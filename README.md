@@ -119,8 +119,7 @@ its scan went stale, or a CI retry it started. A scheduled tick that finds a mic
 `lock_wait` seconds, default 600, and at most a third of the automation's timeout) instead of skipping. Set `"microticks": {"poll": false}` in `config.json` to turn
 the poll off. Set `"microticks": {"local": true}` to also
 queue one the moment a local agent pane goes from working to done or waiting, or exits, and run `auto.py watch` to
-drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events
-can queue micro-ticks too, through `webhooks.py serve`, a signed listener on 127.0.0.1 (see its docstring).
+drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown.
 
 Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch; `ssh <host>` in a terminal must connect without asking for a password or a yes), or set `GREENLIGHT_HOST`. Update that checkout with `git pull` there, or `make deploy` here. `scripts/sync.sh` is for trying a branch on a host without a checkout: it copies this one there.
 When a remote host is selected, Greenlight Center combines its workspaces with those on the local Mac, regardless of which host runs Chief or each repo. The Basement also lists workspaces from both machines; its other SSH hosts are shell destinations.
@@ -549,7 +548,6 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/decisions.py` | the decision record: every question Greenlight asked you, the situation, and your answer (`~/.greenlight/decisions.jsonl`) |
 | `scripts/auto.py` | Greenlight's own cron-style automations (`--orchestrator`: the deterministic tick instead of an agent) |
 | `scripts/microtick.py` | the micro-tick queue: debounced, cooled-down single-workspace ticks (`enqueue`, `drain`, `poll`, `watch`) |
-| `scripts/webhooks.py` | opt-in GitHub/GitLab webhook listener (HMAC / token verified, loopback by default) that queues micro-ticks |
 | `scripts/web_terminal.py` | opt-in read-only web/phone server for `app/terminal.html` over loopback or Tailscale (`init-token`, `check`, `serve`; see [docs/web-terminal.md](docs/web-terminal.md)) |
 | `scripts/phone_api.py` | opt-in server for the iPhone app: pair and revoke phones, open questions out, answers in, on loopback behind `tailscale serve` (`check`, `pair`, `revoke`, `install`; see [docs/iphone.md](docs/iphone.md)) |
 | `scripts/phone_answers.py` | what a paired phone may see and answer; merges, sign-offs, promotions, verdicts and trust stay on the Mac |
