@@ -674,7 +674,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     _pick(r, text)
-    if r.get("via") == "ping" and ":publish@" not in str(r.get("key") or "") and not r.get("answered_head"):
+    if r.get("via") == "ping" and ":publish@" not in str(r.get("key") or "") and not r.get("answered_head") and by_tick(r):
         pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
         if pred.get("local_head_sha"):
             r["answered_head"] = pred["local_head_sha"]

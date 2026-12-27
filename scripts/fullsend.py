@@ -546,15 +546,19 @@ def hold_key(row, head, status):
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
 
 
+def publication_identity_matches(row, rec):
+    """Non-handoff identity of a publication question (worktree, goal, repo, forge, branch, MR, PR head, target)."""
+    mr = row.get("mr") or {}
+    return ((rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (
+            row.get("id"), row.get("goal"), mr.get("target_branch"))
+            and (rec.get("repo"), rec.get("forge"), rec.get("branch"), rec.get("mr"), rec.get("sha")) ==
+            (row.get("project"), row.get("forge"), row.get("branch"), mr.get("ref"), mr.get("sha")))
+
+
 def publication_current(row, rec):
     """The key binds both heads. A new handoff in the same second must also invalidate the old question."""
-    mr = row.get("mr") or {}
-    if (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) != (
-            row.get("id"), row.get("goal"), mr.get("target_branch")):
-        return False
-    return bool(rec.get("fs_generation") and rec["fs_generation"] == generation(row) and
-                (rec.get("repo"), rec.get("forge"), rec.get("branch"), rec.get("mr"), rec.get("sha")) ==
-                (row.get("project"), row.get("forge"), row.get("branch"), mr.get("ref"), mr.get("sha")))
+    return bool(rec.get("fs_generation") and rec["fs_generation"] == generation(row)
+                and publication_identity_matches(row, rec))
 
 
 def push_approval(row, sha):
@@ -609,16 +613,6 @@ def parse_publish_key(key, card):
     return (m[1], m[2], m[3]) if m else None
 
 
-def _is_override_answer(rec, act=None):
-    """Whether an answered record overrides a block, accepts a failed check, or discards work."""
-    import asks  # noqa: PLC0415
-    chosen_act = act if act is not None else asks.chosen(rec)
-    if chosen_act is not None:
-        return asks.is_override_act(chosen_act, rec.get("raw") or "")
-    ans = str(rec.get("answer") or "")
-    return bool(asks.OVERRIDE_RE.search(ans) or asks.risky_say(ans) or asks.risky_say(ans, pattern=asks._OVERRIDE_SAY_RE))
-
-
 def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_override=False):
     """Whether an answered `publish@` record applies to `(head, status)` for `row`: exact match on the same commit and
     state, or a fast-forward follow-up commit on top of the answered head (`ahead`, or `diverged` for a `tell` answer)
@@ -646,11 +640,12 @@ def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_overri
             return False
         if local_gates._git(row["path"], "merge-base", "--is-ancestor", ans_head, head) is None:
             return False
-    return bool((same and allow_same_override) or not _is_override_answer(rec, act=chosen_act))
+    return bool((same and allow_same_override) or not asks.is_override_answer(rec, act=chosen_act))
 
 
-def newest_publish_record(row, *, recs=None):
-    """The newest effective publish answer for this workspace, PR head, and hand-off, or None if none or withdrawn."""
+def newest_publish_record(row, *, recs=None, fs_generation=None):
+    """The newest effective publish answer for this workspace, PR head, and hand-off, or None if none, withdrawn,
+    or blocked by an unconfirmed claim. Pass `fs_generation` when Full send is off to match records from that handoff."""
     card = row.get("card")
     if not card:
         return None
@@ -660,11 +655,14 @@ def newest_publish_record(row, *, recs=None):
             continue
         if d.get("undone") or d.get("did") == "undone":
             continue
-        if not publication_current(row, d):
+        if fs_generation is not None:
+            if d.get("fs_generation") != fs_generation or not publication_identity_matches(row, d):
+                continue
+        elif not publication_current(row, d):
             continue
-        if d.get("undo_of") and d.get("answer") is None:
+        if (d.get("undo_of") and d.get("answer") is None) or d.get("did") == "unconfirmed":
             return None
-        if d.get("answer") is None or d.get("did") in ("failed", "stale", "late", "unconfirmed"):
+        if d.get("answer") is None or d.get("did") in ("failed", "stale", "late", "expired"):
             continue
         return d
     return None
@@ -701,7 +699,8 @@ def left_local(row, sha, status):
     if not m or not sha:
         return False
     recs = decisions.load()
-    rec = next((d for d in reversed(recs) if d.get("answer") is not None and d.get("did") != "undone" and not d.get("undone")
+    rec = next((d for d in reversed(recs) if d.get("answer") is not None and not d.get("undone")
+                and d.get("did") not in ("undone", "stale", "failed", "late", "unconfirmed", "expired")
                 and str(d.get("key") or "").startswith(prefix)), None)
     if rec is not None:
         return _is_non_pushing_user_reply(row, rec, m)
