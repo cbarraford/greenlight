@@ -1567,8 +1567,13 @@ test("Runway: a track is bright where the change moved since you last looked, wh
     assert.deepEqual([at.back.label, at.back.bright, at.back.say], ["In Review", false, "Sent back to Review, 10m"]);
     assert.equal(at.early.label, "In Build", "checks that come before the review are part of building");
     assert.match(at.new.label, /^In Review, moved/); assert.equal(at.fwd.had, "26h");
-    assert.equal((await p.$$eval("li.rwytrack .rwyname", es => es.map(e => e.textContent.toLowerCase())))[0], "fwd", "closest to merging first");
+    const order = async () => { const es = await p.$$eval("li.rwytrack", es => es.map(e => [e.querySelector(".rwyname").textContent.toLowerCase(), e.querySelector(".rwyline").getAttribute("aria-label").match(/^In ([A-Z][a-z]+(?: it out)?)/)[1]])); return [es[0][0], es.at(-1)[0], es.map(e => e[1])] };
+    const down = ["early", "fwd", ["Build", "Review", "Review", "Review", "Try it out"]];
+    assert.deepEqual(await order(), down, "the earliest stage first: a change moves down as it goes");
     assert.match(await p.textContent(".rwyhead p"), /2 moved forward since you last looked/);
+    await p.evaluate(() => { const s = structuredClone(ui.snap), f = s.pucks.find(x => x.name === "fwd"); f.agent = {...f.agent, state: "waiting", since: Date.now() - 6e4, last: "Which store?"}; s.scanned++; mc.update(s) });
+    assert.match(await p.textContent("li.rwytrack:last-child .rwysay"), /^Waiting on your answer/);
+    assert.deepEqual(await order(), down, "one that needs you keeps its place: the card above is what asks");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -1601,6 +1606,32 @@ test("Runway: merges stay, newest first, until you clear them; each links to its
       assert.deepEqual([await q.locator(".rwy").count(), await q.locator(".rwym").count()], [1, 0]);
       assert.deepEqual(q._errs, []);
     } finally { await q.close() }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: Merged hides down to its count, stays hidden through a scan and a restart, and a search still finds what's in it", async page => {
+  const now = Math.floor(Date.now() / 1000), ctx = page.context().browser(), p = await boot(ctx, {view: "runway"});
+  try {
+    const merged = iid => ({...puck("m" + iid, "Change " + iid, "idle"), mr: {iid, ref: "#" + iid, forge: "github", title: "Change " + iid, state: "merged", merged_at: new Date((now - iid) * 1000).toISOString()}});
+    const s = n => ({ts: now, scanned: now + n, merged: Array.from({length: n}, (_, i) => merged(i + 1)), pucks: []}), look = q => q.evaluate(() => [document.querySelectorAll(".rwym").length, document.querySelector("#rwy-merged h2 .muted").textContent, ["rwy-hide", "rwy-clear", "rwy-all"].filter(id => document.getElementById(id))]);
+    await p.evaluate(s => mc.update(s), s(12));
+    assert.deepEqual(await look(p), [10, "12", ["rwy-hide", "rwy-clear", "rwy-all"]]);
+    await p.click("#rwy-hide");
+    assert.deepEqual(await look(p), [0, "12", ["rwy-hide"]], "nothing you can't see can be cleared");
+    assert.deepEqual(await p.evaluate(() => [document.activeElement.id, document.activeElement.textContent, document.activeElement.getAttribute("aria-expanded")]), ["rwy-hide", "Show", "false"]);
+    await p.evaluate(s => mc.update(s), s(13));
+    assert.deepEqual(await look(p), [0, "13", ["rwy-hide"]], "a new merge only moves the count");
+    const kept = await p.evaluate(() => dashSnapState().runway), q = await boot(ctx, {view: "runway"});
+    try {
+      await q.evaluate(([st, s]) => { mc.restoreState({view: "runway", runway: st}); mc.update(s) }, [kept, s(13)]);
+      assert.deepEqual(await look(q), [0, "13", ["rwy-hide"]], "still hidden after a restart");
+      assert.deepEqual(q._errs, []);
+    } finally { await q.close() }
+    await p.evaluate(() => { ui.q = "Change 13"; renderMain() });
+    assert.equal(await p.locator(".rwym").count(), 1, "a search looks inside");
+    await p.evaluate(() => { ui.q = ""; renderMain() });
+    await p.click("#rwy-hide");
+    assert.deepEqual(await look(p), [10, "13", ["rwy-hide", "rwy-clear", "rwy-all"]]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
