@@ -115,6 +115,9 @@ def test_only_what_blocks_you(host):
     ask(2, deadline={"at": time.time() + 900, "label": "14:00", "choice": "yes"})  # answers itself
     tick()
     assert host.sent == []
+    ask(3, kind="cleanup")  # once attention.py marks it interrupting, kind no longer suppresses it
+    tick()
+    assert [b["question"] for _, _, b in host.sent] == ["q3"]
 
 
 def test_a_reminder_is_a_second_push_and_both_come_down_as_one(host):
@@ -289,10 +292,16 @@ def test_away_hours_hold_it_until_they_end_and_only_if_it_is_still_open(host):
     ask(2)
     ask(3, kind="automation-failed")
     tick(noon)
-    assert host.sent == []  # no kind is exempt
+    # Per the unified attention rule, away hours hold all interrupting alerts regardless of legacy away.interrupt kinds.
+    assert host.sent == []
     settle(2)
     tick(noon + 2 * 3600)
-    assert [b["questions"] for _, _, b in host.sent] == [["q1", "q3"]]
+    # After away hours end, still-open q1 and q3 are pushed together as an alert; settled q2 is not pushed.
+    [(_, headers, body)] = host.sent
+    assert (headers["apns-push-type"], headers["apns-priority"]) == ("alert", "10")
+    assert body["questions"] == ["q1", "q3"] and body["aps"]["sound"] == "default"
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["told"] == ["q1", "q3"]
 
 
 def test_a_dead_token_is_dropped_and_a_blip_is_tried_again_later(host):
