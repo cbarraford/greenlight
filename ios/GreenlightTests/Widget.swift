@@ -24,6 +24,7 @@ import WidgetKit
         let later = Glance.look([(a, []), (b, nil)], was: first.known, at: t0 + 600)
         #expect(later.glance.words == "1 answer needed")
         #expect(later.glance.asOf == t0)
+        #expect(later.glance.detail?.hasPrefix("Export is waiting, as of ") == true)
         #expect(later.known["b"]?.at == t0)
 
         // and an unpaired host's count goes with it
@@ -33,6 +34,21 @@ import WidgetKit
     @Test func neverClaimsNothingNeedsYouWithoutAnAnswer() throws {
         #expect(Glance.look([(try host("a"), nil)], was: [:]).glance.words == "Can't reach your host")
         #expect(Glance.look([], was: [:]).glance.words == "Pair a host")
+    }
+
+    /// Nothing open and every host answering is the only time it says so: a silent host could need you.
+    @Test func aSilentHostBreaksThePromise() throws {
+        let hosts = [try host("a"), try host("b")], t0 = Date(timeIntervalSince1970: 1_000_000)
+        let quiet = Glance.look([(hosts[0], []), (hosts[1], [])], was: [:], at: t0)
+        #expect(quiet.glance.words == "Nothing needs you" && quiet.glance.icon == "check")
+        #expect(quiet.glance.detail?.hasPrefix("Checked at ") == true)
+
+        let lost = Glance.look([(hosts[0], []), (hosts[1], nil)], was: quiet.known, at: t0 + 600).glance
+        #expect((lost.words, lost.detail, lost.icon) == ("Can't promise quiet", "No answer from b", "alert"))
+        #expect(Glance.look([(hosts[0], []), (hosts[1], nil)], was: [:], at: t0).glance.words == "Can't promise quiet", "one that never answered counts too")
+        #expect(Glance.look([(hosts[0], nil), (hosts[1], nil)], was: quiet.known, at: t0).glance.detail == "No answer from 2 hosts")
+        #expect(Glance.unread(was: quiet.known).words == "Can't promise quiet", "locked: what it knew can't be checked")
+        #expect(Glance.look([(hosts[0], []), (hosts[1], [])], was: quiet.known, at: t0 + 900).glance.words == "Nothing needs you")
     }
 
     @Test func pairingsThatCannotBeReadAreNotNone() throws {
@@ -49,7 +65,8 @@ import WidgetKit
 
     /// Pictures of each face, for looking at next to the design.
     @Test func pictures() throws {
-        let states = ["asks": Glance(count: 2, about: "Faster sign-in"), "clear": Glance(count: 0), "old": Glance(count: 2, about: "Faster sign-in", asOf: Date(timeIntervalSince1970: 1_800_000_000)),
+        let states = ["asks": Glance(count: 2, about: "Faster sign-in"), "clear": Glance(count: 0, checked: Date(timeIntervalSince1970: 1_800_000_000)),
+                      "lost": Glance(count: 0, asOf: Date(timeIntervalSince1970: 1_800_000_000), silent: ["studio"]), "old": Glance(count: 2, about: "Faster sign-in", asOf: Date(timeIntervalSince1970: 1_800_000_000), silent: ["studio"]),
                       "down": Glance(), "unpaired": Glance(paired: false)]
         let sizes: [(String, WidgetFamily, CGSize)] = [("small", .systemSmall, .init(width: 170, height: 170)), ("lock", .accessoryRectangular, .init(width: 172, height: 76)),
                                                        ("circle", .accessoryCircular, .init(width: 76, height: 76))]
