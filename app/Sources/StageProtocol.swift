@@ -45,10 +45,14 @@ private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\
 /// Whether a reply's lines are code, read top to bottom: a ``` or ~~~ fence and all that's in it.
 private struct CodeFence {
     private var open: (ch: Character, len: Int)?
+    var oneLiners = true  // a line that opens and closes its own backticks opens a fence, as _take_count and tasks.py read it
     mutating func covers(_ line: String) -> Bool {
         guard let m = taskFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)), let r = Range(m.range(at: 1), in: line) else { return open != nil }
         let tok = line[r], ch = tok.first!
-        if open == nil { open = (ch, tok.count) }
+        if open == nil {
+            if !oneLiners, ch == "`", line[r.upperBound...].contains("`") { return false }
+            open = (ch, tok.count)
+        }
         else if open!.ch == ch, tok.count >= open!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { open = nil }
         return true
     }
@@ -69,6 +73,25 @@ private func takeCount(_ s: String, words: Bool = false) -> (text: String, said:
         said = said ?? inner
     }
     return (out.joined(separator: "\n"), said)
+}
+
+/// Takes out the `[question: …]` lines by which Chief marks a question answered or replaced, outside code, closed or the last one still
+/// being written. One between blank lines takes the gap under it along. The same rule as decisions.py hide_marks.
+private func hideQuestionMarks(_ s: String) -> String {
+    guard s.range(of: "[question:", options: .caseInsensitive) != nil else { return s }
+    let lines = s.components(separatedBy: "\n"), blank = { (l: String) in l.allSatisfy(\.isWhitespace) }
+    var out = [String](), hid = false, fence = CodeFence()
+    fence.oneLiners = false
+    for (i, line) in lines.enumerated() {
+        if !fence.covers(line), hid || line.range(of: "[question:", options: .caseInsensitive) != nil {
+            let mark = i == lines.count - 1 ? #"^[ \t]*`?\[question:[^\]]*(\]`?[ \t]*)?$"# : #"^[ \t]*`?\[question:[^\]]*\]`?[ \t]*$"#
+            if line.range(of: mark, options: [.regularExpression, .caseInsensitive]) != nil { hid = true; continue }
+            if hid, blank(line), out.last.map(blank) ?? true { continue }
+        }
+        hid = false
+        out.append(line)
+    }
+    return out.joined(separator: "\n")
 }
 
 /// Strips hidden `[task: …]` ledger markers on marker-only lines (closed or still streaming) outside fenced code blocks,
@@ -143,6 +166,7 @@ private func _stagedUncached(_ s: String) -> Staged {
         if stage == nil { stage = String(text[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines) }  // the first is drawn
         text.removeSubrange(open.lowerBound..<close.upperBound)
     }
+    text = hideQuestionMarks(text)  // once the stage blocks are out, as in chat.py asked_question
     var screen: String?
     if let r = screenMark(text) {  // the gist is spoken; what follows is only shown
         screen = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1065,6 +1089,8 @@ func applePick(_ reply: String, _ pucks: [[String: Any]], asked: Bool, named: [S
 }
 
 
+/// Above a dashboard button's prompt to Chief, so it never answers an open question (decisions.py BUTTON).
+let buttonNote = "(Greenlight's button, not typed by the user: they clicked it on the dashboard, and it asks you this.)\n"
 let voiceNote = "(Voice mode: the user is talking to you out loud. Your reply has two parts. First the spoken part, read aloud: the gist, "
     + "one or two short sentences, the answer first, no preamble or recap, like a person talking; no markdown, links or lists. Write it for the ear: "
     + "never read out commit hashes, MR or PR numbers, IDs, branch names, file paths, URLs or symbols; say \"the latest commit\" or \"the three reviews on the API\" "

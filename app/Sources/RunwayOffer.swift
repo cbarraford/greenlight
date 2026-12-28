@@ -54,7 +54,7 @@ extension Core {
         sendLit = on; board?()?.sendMatch(on ? input : "")
     }
     /// It's one of the open question's own choices, so it answers that. Any other "send …" does what the lit board shows.
-    func answersOpen(_ t: String) -> Bool { openChatQuestion?.options.contains { $0.caseInsensitiveCompare(t) == .orderedSame } == true }
+    func answersOpen(_ t: String) -> Bool { openChatQuestion.flatMap { pickedOption($0.options, t) } != nil }
     /// Return on "send …": the page sends what it names, with no Chief turn. True: it has the message, and hands it to Chief if it can't.
     func sendSaid(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)

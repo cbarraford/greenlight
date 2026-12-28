@@ -530,7 +530,7 @@ extension App {
 
         case .askChief(let text, let shown):
             if target.isPrimary { setChat(hidden: false) }
-            chief.send(text, shown: shown)
+            chief.send(buttonNote + text, shown: shown ?? text)
 
         case .resetAttempts(let path):
             let h = workspaceHost(path: path, fallback: winHost)

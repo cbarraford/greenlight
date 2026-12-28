@@ -6931,6 +6931,74 @@ test("OSC 8 resize does not merge separate same-URI links across unlinked text (
   assert.deepEqual(got.afterMutate, [got.uri, null, got.uri], "mutating unlinked middle text leaves both same-URI links valid");
 });
 
+test("OSC 8 resize sequence from #1217 never freezes WASM, strips hyperlinks from WASM, and keeps links clickable across resizes", async page => {
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    const linkAt = (absRow, col) => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength();
+      const vy = absRow - (sb - Math.floor(t.viewportY || 0));
+      if (vy < 0 || vy >= t.rows) return null;
+      return cellLinkAt(p, {clientX: r.left + (col + .5) * t.renderer.charWidth, clientY: r.top + (vy + .5) * t.renderer.charHeight})?.url || null;
+    };
+    const anyWasmHyperlink = () => {
+      const buf = t.buffer.active, total = t.getScrollbackLength() + t.rows;
+      for (let y = 0; y < total; y++) {
+        const line = buf.getLine(y);
+        if (!line) continue;
+        for (const c of line.cells) if (c?.hyperlink_id) return true;
+      }
+      return false;
+    };
+    // Exact issue #1217 reproduction sequence: used to loop forever inside ghostty_terminal_resize.
+    t.resize(79, 57);
+    feed("\x1b[r\x1b[2J\x1b[H");
+    feed("\x1b]8;;https://e.x/7\x1b\\" + "k".repeat(72) + "\x1b]8;;\x1b\\");
+    const beforeResize = linkAt(t.getScrollbackLength(), 10);
+    for (const [c, r] of [[159, 105], [79, 57], [159, 29], [88, 105], [159, 96], [159, 105]]) t.resize(c, r);
+    const afterResize = linkAt(t.getScrollbackLength(), 71);
+    const afterNarrow = (() => {
+      t.resize(40, 20);
+      const sb = t.getScrollbackLength();
+      return [linkAt(sb, 0), linkAt(sb, 39), linkAt(sb + 1, 0), linkAt(sb + 1, 31), linkAt(sb + 1, 32)];
+    })();
+    const wasmAfterRepro = anyWasmHyperlink();
+
+    // Pending wrap at the exact right edge (col cols-1) and plain overwrite / partial erases.
+    t.resize(20, 10);
+    feed("\x1b[r\x1b[2J\x1b[H");
+    feed("123456789012345\x1b]8;;https://e.x/edge\x1b\\edges\x1b]8;;\x1b\\\r\n");
+    feed("\x1b]8;;https://e.x/left\x1b\\docs\x1b]8;;\x1b\\ \x1b]8;;https://e.x/right\x1b\\docs\x1b]8;;\x1b\\");
+    const sb0 = t.getScrollbackLength();
+    const edgeBefore = [linkAt(sb0, 14), linkAt(sb0, 15), linkAt(sb0, 19)];
+    // Plain overwrite of identical text without CSI K clears only the overwritten span.
+    feed("\rdocs");
+    const afterPlainOverwrite = [linkAt(sb0 + 1, 1), linkAt(sb0 + 1, 6)];
+    // Partial erase CSI 0K from col 5 clears only the right span.
+    feed("\x1b[2;1H\x1b]8;;https://e.x/left\x1b\\docs\x1b]8;;\x1b\\ \x1b]8;;https://e.x/right\x1b\\docs\x1b]8;;\x1b\\\x1b[2;6H\x1b[K");
+    const afterPartialErase = [linkAt(sb0 + 1, 1), linkAt(sb0 + 1, 6)];
+
+    // Split, aborted, back-to-back, and DCS-wrapped OSC 8 sequences must never leak hyperlink_id into WASM.
+    const tricky = [
+      "\x1b]8;;https://e.x/a\x1b[32mhi\x1b[0m",
+      "\x1b]8;;https://e.x/b\x1b]8;;https://e.x/c\x07ok\x1b]8;;\x07",
+      "\x1b]8;;https://e.x/d\x18aborted",
+      "\x1bPtmux;\x1b\x1b]8;;https://e.x/e\x07\x1b\\dcs",
+    ].join("\r\n");
+    for (const ch of tricky) feed(ch);
+    const wasmAfterTricky = anyWasmHyperlink();
+    for (const [c, r] of [[79, 57], [159, 29], [40, 20]]) t.resize(c, r);
+    return {beforeResize, afterResize, afterNarrow, wasmAfterRepro, edgeBefore, afterPlainOverwrite, afterPartialErase, wasmAfterTricky};
+  });
+  assert.equal(got.beforeResize, "https://e.x/7");
+  assert.equal(got.afterResize, "https://e.x/7");
+  assert.deepEqual(got.afterNarrow, ["https://e.x/7", "https://e.x/7", "https://e.x/7", "https://e.x/7", null]);
+  assert.equal(got.wasmAfterRepro, false, "OSC 8 must never reach Ghostty WASM");
+  assert.deepEqual(got.edgeBefore, [null, "https://e.x/edge", "https://e.x/edge"], "pending-wrap link includes last column");
+  assert.deepEqual(got.afterPlainOverwrite, [null, "https://e.x/right"], "plain overwrite drops only overwritten link");
+  assert.deepEqual(got.afterPartialErase, ["https://e.x/left", null], "CSI K drops only erased link");
+  assert.equal(got.wasmAfterTricky, false, "split/aborted/DCS OSC 8 must never leak hyperlink_id into WASM");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

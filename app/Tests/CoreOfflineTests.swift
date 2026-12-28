@@ -71,6 +71,24 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: true) == gl
           && windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: false) == nil
           && windowScope(paths: nil, repos: nil, shown: true) == nil && windowScope(paths: [], repos: nil, shown: true) == focusScope(["paths": [], "repos": []]))
+    let mark = "[question: answered 18f0a1-ab12]"
+    check("Chief's [question: …] lines are hidden, closed or still streaming, and never part of the text or the options",
+          staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.options == ["Yes", "No"]
+          && staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.shown == "Sure.\nMend it?"
+          && staged("Mend it?\nOptions: Yes | No\n`\(mark)`\n[hexes: selkie]").text == "Mend it?\nOptions: Yes | No"
+          && staged("Sure.\n[question: answ").text == "Sure." && staged("I'd write \(mark) there.").text == "I'd write \(mark) there.")
+    check("a [question: …] line between blank lines leaves one gap, and one inside a code block is an example that stays",
+          staged("Hi.\n\n\(mark)\n\nMend it?\nOptions: Yes | No").parts.shown == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\n\n\(mark)\n\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("So:\n```\n\(mark)\n```\nMend it?").text == "So:\n```\n\(mark)\n```\nMend it?"
+          && staged("Hi.\n[question: answ\nMend it?").text == "Hi.\n[question: answ\nMend it?"
+          && staged("So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\n\(mark)\nMend it?").text == "So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\nMend it?"
+          && staged("```echo hi``` ran.\n\(mark)\nMend it?").text == "```echo hi``` ran.\nMend it?"
+          && staged("Here: ```stage\n{}\n```\n\(mark)\nMend it?").text == "Here: \nMend it?")
+    check("a typed answer is an option only when it is that option, whatever its case, spacing or closing punctuation",
+          pickedOption(["Blue, two coats", "Leave it"], " blue,  two coats. ") == "Blue, two coats"
+          && ["blue", "Leave it as it is", "", "?", "Leave it?"].allSatisfy { pickedOption(["Blue, two coats", "Leave it"], $0) == nil })
     let hp: [[String: Any]] = [["name": "acme/mr-5339", "mr": ["ref": "!5339", "title": "pending liquidity receipts"]], ["name": "selkie"], ["name": "mr-1802"]]
     check("hexes: Chief's [hexes: …] line, stripped and resolved; the model's picks only when the reply points at them",
           staged("Merge it.\nOptions: yes | no\n[hexes: selkie, !5339, nope]").hexes == ["selkie", "!5339", "nope"]
@@ -136,16 +154,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && timeLeft(3000) == "over 20 min left" && timeLeft(0) == nil && timeLeft(-5) == nil)
     do {  // how a run shows its steps (RunLooks.swift)
         func st(_ from: Double, _ to: Double?) -> Step { Step(id: "\(from)", title: "s", detail: "", ok: to.map { _ in true }, start: t0 + from, end: to.map { t0 + $0 }) }
-        check("run look: quick steps stack; one past 20 s is a strip, and stays one after it ends", RunLook.of([], now: t0) == .stack
-              && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 25) == .stack && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 26) == .strip
-              && RunLook.of([st(0, 5), st(5, 26), st(26, nil)], now: t0 + 27) == .strip)
+        check("run look: steps one after another stack, however long one takes", RunLook.of([], now: t0) == .stack
+              && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 600) == .stack && RunLook.of([st(0, 5), st(5, 90), st(90, nil)], now: t0 + 91) == .stack)
         let read = { (from: Double, screens: [AgentScreen]) in var s = st(from, from + 1); s.screens = screens; return s }
         let a = AgentScreen(id: "mc-a", text: "one"), b = AgentScreen(id: "mc-b", text: "two", ask: "Go on?"), a2 = AgentScreen(id: "mc-a", text: "three")
         check("run look: two steps at once make a line map, a brief overlap doesn't, and it stays one after they end", RunLook.of([st(0, 5), st(4.5, nil)], now: t0 + 8) == .stack
               && RunLook.of([st(0, nil), st(5, nil)], now: t0 + 5.5) == .stack && RunLook.of([st(0, nil), st(5, nil)], now: t0 + 7) == .line
               && RunLook.of([st(0, 9), st(1, 2), st(4, 6), st(9, nil)], now: t0 + 90) == .line)
-        check("run look: agents' screens come over every other look, an empty read doesn't, and Phosphor keeps its list and strip", RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50) == .screens
-              && RunLook.of([read(0, [])], now: t0 + 2) == .stack && RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50, mono: true) == .strip)
+        check("run look: agents' screens come over every other look, an empty read doesn't, and Phosphor keeps its list", RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50) == .screens
+              && RunLook.of([read(0, [])], now: t0 + 2) == .stack && RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50, mono: true) == .stack)
         check("agents' screens: each session once, its newest reading in its first place", screensSeen([read(0, [a, b]), st(1, 2), read(2, [a2])]) == [a2, b])
         check("agents' screens: read off chat.py's event, and kept with the reply", AgentScreen(["id": "mc-b", "text": "two", "ask": "Go on?"]) == b && AgentScreen(["id": "mc-b"]) == nil && {
             let m = Msg(.greenlight, "done"); m.steps = [read(0, [b])]; m.count = "3 left"
@@ -174,29 +191,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("a bare tmux pane's screen opens nothing", b.opens && !AgentScreen(id: "%7", text: "x").opens)
         check("dot digits: ten of them, seven rows of five", DotDigits.rows.count == 10 && DotDigits.rows.allSatisfy { $0.count == 7 && $0.allSatisfy { (1..<32).contains($0) } })
         let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
-        check("time strip: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
+        check("line map: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
               bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))
-        check("time strip: a clock behind a step's start draws no negative bar", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
-        check("time strip: room ahead while it runs, all of it once over", stripSpan(5, running: true) == 20 && stripSpan(100, running: true) > 100 && stripSpan(100, running: false) == 100 && stripSpan(0, running: false) > 0)
-        check("time strip: a click takes the nearest bar within reach, its own lane first", barHit(bars, at: 6.2, lane: 0, slop: 2) == 1 && barHit(bars, at: 1, lane: 0, slop: 2) == 0
-              && barHit(bars, at: 12.5, lane: 2, slop: 0) == 3 && barHit(bars, at: 25, lane: 0, slop: 2) == 2 && barHit(bars, at: 40, lane: 0, slop: 2) == nil && barHit([], at: 1, lane: 0, slop: 9) == nil)
+        check("line map: a clock behind a step's start gives no negative time", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
         let same = stepBars((0..<5).map { _ in st(0, nil) }, start: t0, now: t0 + 40)
-        check("time strip: at most four lanes, and of bars on the same spot a click takes the one drawn on top: \(same.map(\.lane))",
-              same.map(\.lane) == [0, 1, 2, 3, 3] && barHit(same, at: 20, lane: 3, slop: 0) == 4
-              && barHit(stepBars([st(0, 0.3), st(0, 0.3), st(0, 0.3)], start: t0, now: t0 + 40), at: 0.1, lane: 0, slop: 1) == 2)
-        // Reduce Motion: drawn at the last tick, 0.8 s ago, a click in the middle of a half-second bar still means that bar
-        let tick = t0 + 30, edge = [st(25, 25.5), st(25.5, nil)], shown = stripTime(end: nil, tick: tick, live: tick + 0.8, still: true)
-        let spot = 25.25 / stripSpan(30, running: true)  // where on the strip it was drawn, 0…1
-        check("time strip: a click is read at the moment on show", shown == tick && stripTime(end: nil, tick: tick, live: tick + 0.8, still: false) == tick + 0.8
-              && stripTime(end: t0, tick: tick, live: tick, still: true) == t0
-              && barHit(stepBars(edge, start: t0, now: shown), at: spot * stripSpan(shown.timeIntervalSince(t0), running: true), lane: 0, slop: 0.1) == 0)
-        check("time strip: ← → step along the bars, from the near end when none is picked, and stop at the ends",
-              stepMove(nil, by: 1, count: 3) == 0 && stepMove(nil, by: -1, count: 3) == 2 && stepMove(0, by: 1, count: 3) == 1 && stepMove(2, by: 1, count: 3) == 2
-              && stepMove(0, by: -1, count: 3) == 0 && stepMove(nil, by: 1, count: 0) == nil)
+        check("line map: at most four lanes: \(same.map(\.lane))", same.map(\.lane) == [0, 1, 2, 3, 3])
         var named = [st(0, 1), st(1, nil)]; named[1].title = "Run the tests"
         check("run card: the status line counts steps only over the card that names the same step, and never hides a lost connection",
               countsSteps(named, status: "Run the tests", look: .stack) && !countsSteps(named, status: "Reconnecting to mini", look: .stack)
-              && !countsSteps(named, status: "Run the tests", look: .strip) && !countsSteps([], status: "", look: .stack))
+              && !countsSteps(named, status: "Run the tests", look: .line) && !countsSteps([], status: "", look: .stack))
         check("card stack: at most four, the newest in front, and one still going ahead of a later one that ended",
               CardStack.order((0..<6).map { st(Double($0), Double($0) + 1) }) == [2, 3, 4, 5] && CardStack.order([st(0, 1), st(1, nil), st(2, 3)]) == [0, 2, 1]
               && CardStack.order([st(0, 9), st(1, 3)]) == [1, 0])
@@ -217,39 +220,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && reloadedOk?.steps[1].end == t0 + 25
               && reloadedLegacyOk.steps.map(\.state) == [.done, .noResult]
               && CardStack.order([st(0, 1), closedOk, st(6, nil)]) == [0, 1, 2])
-        // Issue #1178.1: TimeStrip VoiceOver value announces step state and duration both when picked and in summary form
-        var failStep = st(0, 9); failStep.title = "Run checks"; failStep.ok = false
-        var runStep = st(25, nil); runStep.title = "Wait on CI"
-        let voSteps = [failStep, closedOk, runStep]
-        let voFail = TimeStrip.accessibilitySummary(steps: voSteps, picked: 0, start: t0, end: nil, now: t0 + 40)
-        let voNoRes = TimeStrip.accessibilitySummary(steps: voSteps, picked: 1, start: t0, end: nil, now: t0 + 40)
-        let voRun = TimeStrip.accessibilitySummary(steps: voSteps, picked: 2, start: t0, end: nil, now: t0 + 40)
-        let voAll = TimeStrip.accessibilitySummary(steps: voSteps, picked: nil, start: t0, end: nil, now: t0 + 40)
-        check("time strip: VoiceOver value announces state and duration for picked steps and summary",
-              voFail.contains("Run checks") && voFail.contains("Failed") && voFail.contains("9s")
-              && voNoRes.contains("Check status") && voNoRes.contains("No result") && voNoRes.contains("20s")
-              && voRun.contains("Wait on CI") && voRun.contains("Running") && voRun.contains("15s")
-              && voAll.contains("3 steps") && voAll.contains("1 failed") && voAll.contains("1 running") && voAll.contains("1 no result") && voAll.contains("40s"))
-        // Issue #1178.3: Run.reply preserves picked step index (when in bounds) onto the finished reply
-        let pickedRun = Run("demo", on: "local"); pickedRun.steps = [st(0, 5), st(5, 10)]; pickedRun.picked = 1
-        let oobRun = Run("demo", on: "local"); oobRun.steps = [st(0, 5)]; oobRun.picked = 9
-        check("run reply: preserves valid picked step index and drops out-of-bounds index",
-              pickedRun.reply("Done", ok: true).picked == 1 && oobRun.reply("Done", ok: true).picked == nil)
-        // Issue #1178 (Review 3 B2): failed bar hatch stays off titled bar labels (>= 4.5:1 contrast) and spans full untitled bars
-        let titledBar = CGRect(x: 10, y: 0, width: 120, height: 28)
-        let slimBar = CGRect(x: 10, y: 7, width: 48, height: 10)
-        let titledHatch = TimeStrip.failedHatchRect(box: titledBar, hasTitle: true)
-        let untitledHatch = TimeStrip.failedHatchRect(box: slimBar, hasTitle: false)
-        let failedTitleClip = TimeStrip.titleClipRect(box: titledBar, failed: true)
-        let normalTitleClip = TimeStrip.titleClipRect(box: titledBar, failed: false)
-        check("time strip: failed bar clips hatch to trailing band off titled label and keeps full hatch on untitled bars",
-              untitledHatch == slimBar
-              && titledHatch == CGRect(x: titledBar.maxX - TimeStrip.failedHatchBand, y: titledBar.minY, width: TimeStrip.failedHatchBand, height: titledBar.height)
-              && !failedTitleClip.intersects(titledHatch)
-              && titledHatch.minX - failedTitleClip.maxX == 4
-              && normalTitleClip == titledBar.insetBy(dx: 6, dy: 0))
+        // Issue #1178.1: a step's state is said in words, wherever its row or stop is drawn
+        var failStep = st(0, 9); failStep.ok = false
+        check("a step's state has its own words: done, failed, no result, running",
+              [st(0, 5), failStep, closedOk, st(25, nil)].map(\.state.label) == ["Done", "Failed", "No result", "Running"])
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
-        check("time strip: a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
+        check("a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
     }
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
@@ -1355,6 +1331,20 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && ranReplies.count == 1 && firstArg(ranReplies[0])?["host"] as? String == "gone-host" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
               && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "gone-host")
         check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
+        // A button's prompt says it is one, so chat.py never takes it for an answer (decisions.py BUTTON)
+        let sshSaved = sshOverride
+        var toChief = [String]()
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("chat.py send") { toChief.append(stdin); onLine(#"{"e":"done","ok":true,"text":"ok"}"#) }
+            onExit(0)
+            return Process()
+        }
+        let heardBy = app.center(for: web).core
+        app.dashMessage(["cmd": "askChief", "text": "Why is twin stuck?"], from: web)
+        check("bridge: a dashboard button's prompt reaches Chief under the button note, and shows without it",
+              toChief.count == 1 && toChief[0].hasSuffix(buttonNote + "Why is twin stuck?")
+              && heardBy.msgs.last { $0.role == .you }?.text == "Why is twin stuck?")
+        sshOverride = sshSaved
         mock.reset()
         let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
         app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
