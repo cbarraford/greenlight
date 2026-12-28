@@ -1248,22 +1248,44 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
                       budgetLeft: budgetLeft, budgetTotal: budgetTotal)
 }
 
-/// One meaning per menu bar mark state (#650): lit means agents are working; needs-you appears only when a banner-level item waits.
+/// A machine that stopped answering: what its agents ask can't reach you, so silence proves nothing until it's back.
+struct LostHost: Equatable { let key: String; let name: String; let since: Date; let working: Int }
+
+/// What the notification of a question says: the question as its title when it fits there, and what greenlight would pick.
+func bannerWords(_ q: Question, name: String) -> (title: String, body: String) {
+    let text = q.label.1, pick = q.suggest.map { "I’d say “\($0.choice)”." }
+    guard let pick else { return (name, q.text) }
+    let fits = text.count <= 48 && !text.contains("\n")
+    return fits ? (text, pick) : (q.title(name), "\(text)\n\(pick)")
+}
+
+/// The answers a question's notification offers itself, the suggested one first. macOS shows two at most, so three or more get none:
+/// a click shows them all.
+func bannerAnswers(_ q: Question) -> [String] {
+    guard (1...2).contains(q.options.count) else { return [] }
+    guard let s = q.suggest?.choice, q.options.contains(s) else { return q.options }
+    return [s] + q.options.filter { $0 != s }
+}
+
+/// One meaning per menu bar mark state (#650): lit means agents are working; needs-you appears only when a banner-level item waits;
+/// lost means a machine stopped answering, and wins over both (the count still says how many need you).
 enum MenuBarMarkState: Equatable {
     case idle
     case lit
     case needs(working: Bool)
+    case lost
 
     var token: String {
         switch self {
         case .idle: return "idle"
         case .lit: return "lit"
         case .needs: return "needs"
+        case .lost: return "lost"
         }
     }
     var isWorking: Bool {
         switch self {
-        case .idle: return false
+        case .idle, .lost: return false
         case .lit: return true
         case .needs(let working): return working
         }
@@ -1274,7 +1296,8 @@ enum MenuBarMarkState: Equatable {
     }
 }
 
-func menuBarMarkState(agentsWorking: Bool, bannerWaiting: Int) -> MenuBarMarkState {
+func menuBarMarkState(agentsWorking: Bool, bannerWaiting: Int, lost: Bool = false) -> MenuBarMarkState {
+    if lost { return .lost }
     if bannerWaiting > 0 { return .needs(working: agentsWorking) }
     return agentsWorking ? .lit : .idle
 }

@@ -416,8 +416,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             let un = UNUserNotificationCenter.current()
             un.delegate = self
             if devDir == nil { un.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in } }  // a copy never posts (notify), so never asks
-            let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "Answer greenlight…")
-            un.setNotificationCategories([UNNotificationCategory(identifier: "greenlight", actions: [reply], intentIdentifiers: [])])
+            BannerCategory.install()
             un.getNotificationSettings { s in NSLog("greenlight notifications: authorization %d, alert %d", s.authorizationStatus.rawValue, s.alertSetting.rawValue) }
         }
         greenlight.tailOutbox()
@@ -3222,7 +3221,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var menuBarBadgeCount: Int { greenlight.appScopedBannerWaiting.count }
     /// Menu bar mark state (#650): lit means agents (or Chief) are working; needs-you appears only when a banner-level item waits.
     var currentMenuBarMarkState: MenuBarMarkState {
-        menuBarMarkState(agentsWorking: glance.counts.working > 0 || greenlight.run != nil, bannerWaiting: menuBarBadgeCount)
+        menuBarMarkState(agentsWorking: glance.counts.working > 0 || greenlight.run != nil, bannerWaiting: menuBarBadgeCount,
+                         lost: !greenlight.lostHosts().isEmpty)
     }
 
     @objc func pickEngine(_ m: NSMenuItem) { greenlight.engine = engines[m.tag].0 }
@@ -3500,7 +3500,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 }()
                 self.greenlight.reply(to: info["text"] as? String ?? "", t.userText, questionID: qid,
                                       freeform: freeform, replyTo: targetCore)
-            } else { self.bannerClicked(info) }
+            } else if !self.bannerAnswered(info, action: r.actionIdentifier) { self.bannerClicked(info) }
         }
         done()
     }
@@ -3515,7 +3515,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                   pucks: greenlight.pucks, trees: currentTrees)
     }
 
-    /// A banner clicked (not replied to), by its userInfo: a Desk round, a Basement ping's pane, else the matching Center window's queue/inbox (#664).
+    /// One of the answers under a question's notification: sent from there, Greenlight stays where it is. False for any other
+    /// action, and for a question settled meanwhile: that opens Greenlight, as a click does.
+    func bannerAnswered(_ info: [AnyHashable: Any], action: String) -> Bool {
+        guard action.hasPrefix("answer."), let i = Int(action.dropFirst(7)), let answers = info["answers"] as? [String], answers.indices.contains(i),
+              let qid = (info["questionID"] as? String).flatMap({ UUID(uuidString: $0) }), greenlight.waiting.contains(where: { $0.id == qid }) else { return false }
+        greenlight.recordPingOpen(info: info, via: "banner")
+        menuBar.answer(qid, answers[i])
+        return true
+    }
+
+    /// A banner clicked (not replied to), by its userInfo: a waiting question in the glance, a Desk round, a Basement ping's pane, else the matching Center window's queue/inbox (#664).
     func bannerClicked(_ info: [AnyHashable: Any]) {
         greenlight.recordPingOpen(info: info, via: "banner")
         if let p = info["pane"] as? [String: Any], let wid = p["wid"] as? Int, let number = p["windowNumber"] as? Int, let id = p["pane"] as? Int {
@@ -3544,6 +3554,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             show()
             return
         }
+        if let qid, greenlight.waiting.contains(where: { $0.id == qid }), menuBar.openGlance(on: qid) { return }
         let target = bannerTarget(for: info, qid: qid)
         if case let .l1(id) = target, let l = centers[id], !l.isPrimary {
             if info["session"] as? Int == id && info["openQueue"] as? Bool != true && qid == nil {

@@ -507,7 +507,7 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
 
 ### 8.4 Where the identity shows up
 - **App icon:** one icon. `MergeLight`, `ThreeFloors` and the Dock-tile chooser go away. Settings › General › Dock icon becomes Default / Debug, where Debug is the same icon with a neutral-grey light and is automatic for dev copies (Raycast's approach).
-- **Menu bar item:** a 16pt template glyph of the mark, replacing `star`. While agents work it fills to its "lit" variant. The needs count shows as a number in `label` tabular figures. It is never coloured, because the menu bar stays monochrome.
+- **Menu bar item:** a 16pt template glyph of the mark, replacing `star`. While agents work it fills to its "lit" variant. The needs count shows as a number in `label` tabular figures. When a machine stops answering, the resting mark gets a small × cut out at its lower right, in place of the needs dot: Greenlight can't promise that nothing needs you. It is never coloured, because the menu bar stays monochrome.
 - **Floor badges:** "Runway", "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (runway = the bolt, center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
 
 ### 8.5 Production pipeline

@@ -53,6 +53,48 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     reset(); ask("ws-b", "r2"); interrupt("r2", "someday", 2); interrupt("r-unknown", "blocking", 2); c.ping(#"{"interrupt": "r2"}"#)
     check("interrupt: an unknown reason, an unknown question and a missing reason stay silent", c.lastBanner == nil && open("ws-b").first?.interrupt == nil)
 
+    // What the notification says and the answers it offers
+    func asked(_ text: String, _ options: [String], pick: String? = nil) -> Question {
+        var q = Question(text: text, options: options, ping: true, key: "ws-1")
+        q.suggest = pick.map { Suggest(choice: $0, prob: 0.9, count: 7, agree: 6) }
+        return q
+    }
+    let short = bannerWords(asked("Drop the old orders table?", ["Yes", "No"], pick: "No"), name: "Greenlight")
+    let long = bannerWords(asked(String(repeating: "Drop it? ", count: 12), ["Yes", "No"], pick: "No"), name: "Greenlight")
+    let bare = bannerWords(asked("Drop it?", ["Yes", "No"]), name: "Greenlight")
+    check("notification words: a short question is the title and the pick its body; a long one goes under its workspace; no pick changes nothing",
+          short.title == "Drop the old orders table?" && short.body == "I’d say “No”."
+          && !long.title.hasPrefix("Drop") && long.body.hasPrefix("Drop it?") && long.body.hasSuffix("\nI’d say “No”.")
+          && bare.title == "Greenlight" && bare.body == "Drop it?")
+    check("notification answers: two at most, the pick first; three or more, or none, get no buttons",
+          bannerAnswers(asked("?", ["Yes", "No"], pick: "No")) == ["No", "Yes"] && bannerAnswers(asked("?", ["Yes", "No"])) == ["Yes", "No"]
+          && bannerAnswers(asked("?", ["OK"])) == ["OK"] && bannerAnswers(asked("?", ["A", "B", "C"], pick: "A")).isEmpty && bannerAnswers(asked("?", [])).isEmpty)
+    let cat = BannerCategory.category(["No", "Yes"])
+    check("notification answers: each is a button that leaves the app where it is, then Reply",
+          cat.actions.map(\.identifier) == ["answer.0", "answer.1", "reply"] && cat.actions.prefix(2).map(\.title) == ["No", "Yes"]
+          && cat.actions.allSatisfy { !$0.options.contains(.foreground) } && cat.identifier != BannerCategory.id(["Yes", "No"]) && BannerCategory.id([]) == BannerCategory.plain)
+    let main = Core(session: 0)  // the chat an answer goes to: only its notifications offer any
+    main.awayCalendar = cal; main.awayClock = { clock }
+    main.ping("#start 0")
+    main.ping(#"{"text": "Use it?\nOptions: Yes | No", "key": "ws-n", "record": "r9", "ws": ["ws-n"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+    main.ping(#"{"interrupt": "r9", "why": "blocking", "stuck": 2}"#)
+    check("notification answers: the notification carries its question's answers", main.lastBanner?["answers"] as? [String] == ["Yes", "No"])
+    main.questions = []
+
+    // A machine that stopped answering
+    let realNow = Core.outboxNow, t0 = Date()
+    Core.outboxNow = { t0 }; Core.outboxGrace = 30
+    c.lastBanner = nil; c.loseHost(secs: 10)
+    let brief = c.lostHosts()
+    c.loseHost(secs: 360)
+    c.pucks = [["name": "a", "state": "working"], ["name": "b", "state": "working"], ["name": "c", "state": "idle"]]
+    let lost = c.lostHosts()
+    check("lost machine: not while a dropped connection may still come back, then with since when and who was working there; never a notification",
+          brief.isEmpty && lost.count == 1 && lost[0].since == t0.addingTimeInterval(-360) && lost[0].working == 2 && c.lastBanner == nil)
+    c.ping("#start 0")
+    check("lost machine: found again as soon as it answers", c.lostHosts().isEmpty)
+    c.pucks = []; Core.outboxNow = realNow; Core.outboxGrace = 0
+
     // Answered before the interrupt arrives
     interrupt("r2", "blocking", 2); c.lastBanner = nil
     c.ping(#"{"resolve_record": "r2", "answered": true}"#); interrupt("r2", "reminder", 3)

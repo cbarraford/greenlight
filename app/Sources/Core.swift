@@ -781,6 +781,28 @@ final class Core: ObservableObject {
         if let r = outboxStarted[k] { return now.timeIntervalSince(max(r, outboxWokeAt ?? r)) >= Self.outboxGrace }
         return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
     }
+    /// The machines whose questions this app listens for.
+    static var outboxHosts: [String] { macSide && !sameHost(host, "local") ? [host, "local"] : [host] }
+    /// The ones that stopped answering, once a dropped connection had its grace to come back (and a wake had its own).
+    func lostHosts() -> [LostHost] {
+        let now = Self.outboxNow()
+        if let w = outboxWokeAt, now.timeIntervalSince(w) < Self.outboxGrace { return [] }
+        return Self.outboxHosts.compactMap { h in
+            let k = hostNorm(h), since = outboxDown[k] ?? outboxSince
+            guard outboxStarted[k] == nil, now.timeIntervalSince(since) >= Self.outboxGrace else { return nil }
+            let working = pucks.filter { $0["state"] as? String == "working" && sameHost(($0["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? host, h) }.count
+            return LostHost(key: k, name: isLocalHost(h) ? localShown : h, since: since, working: working)
+        }
+    }
+    /// Try again: connect to the lost machines now rather than at the next retry.
+    func retryLostHosts() {
+        let lost = Set(lostHosts().map(\.key))
+        for h in Self.outboxHosts where lost.contains(hostNorm(h)) { tailOutbox(on: h) }
+    }
+    /// Questions answered for you since midnight.
+    var handledToday: Int { questions.filter { $0.auto != nil && Calendar.current.isDateInToday($0.ts) }.count }
+    /// For the tests: greenlight's host stopped answering `secs` ago.
+    func loseHost(secs: TimeInterval) { outboxStarted[hostNorm(host)] = nil; outboxDown[hostNorm(host)] = Self.outboxNow() - secs }
     // MARK: Window, host, vim & appearance settings (forwarded to shared AppSettings)
 
     var bugReports: String { get { settings.bugReports } set { settings.bugReports = newValue } }
@@ -3711,11 +3733,15 @@ final class Core: ObservableObject {
         let effectiveSubtitle = subtitle ?? breakWhy?.banner
         if let id { activeBannerIDs.insert(id) }
         trackBannerID(bid, questionID: questionID, freeform: freeform, openChat: openChat, pane: pane)
-        var info: [String: Any] = ["title": title, "text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
+        let asks = qIdx.map { questions[$0] }.flatMap { !freeform && pane == nil && canReply ? $0 : nil }
+        let answers = asks.map(bannerAnswers) ?? []
+        let words = asks.flatMap { $0.interrupt == nil ? nil : bannerWords($0, name: name) } ?? (title: title, body: body)
+        var info: [String: Any] = ["text": body, "title": words.title, "body": words.body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let effectiveSubtitle { info["subtitle"] = effectiveSubtitle }
         if let r = breakWhy?.banner { info["bannerReason"] = r }
         if let sr = breakWhy?.short { info["bannerShortReason"] = sr }
         if let questionID { info["questionID"] = questionID.uuidString }
+        if !answers.isEmpty { info["answers"] = answers }
         if freeform { info["freeform"] = true }
         if let pane { info["pane"] = pane }
         if let roundMeta { info["round"] = roundMeta }
@@ -3729,13 +3755,20 @@ final class Core: ObservableObject {
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
         if selftest || uitest || unittest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
         let c = UNMutableNotificationContent()
-        c.title = title
+        c.title = words.title
         if let effectiveSubtitle { c.subtitle = effectiveSubtitle }
-        c.body = body
+        c.body = words.body
         if passive { c.interruptionLevel = .passive } else { c.sound = .default }
-        if canReply { c.categoryIdentifier = "greenlight" }  // a banner reply goes to the main chat: a second window's has none
         c.userInfo = info
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil))
+        let post = { UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil)) }
+        guard canReply else { return post() }  // a banner reply goes to the main chat: a second window's has none
+        guard (asks?.options.count ?? 0) < 3 else { return post() }  // no buttons: a click shows every answer
+        c.categoryIdentifier = BannerCategory.id(answers)
+        guard BannerCategory.register(answers) else { return post() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in  // macOS drops the buttons of a category it hasn't taken in yet
+            if let questionID, self?.waiting.contains(where: { $0.id == questionID }) != true { return }  // settled meanwhile
+            post()
+        }
     }
 
     // MARK: DWIM (forwarded to DwimStore)
@@ -3761,3 +3794,35 @@ final class Core: ObservableObject {
     func undoToast(_ id: UUID? = nil) { dwimStore.undoToast(id) }
 }
 
+/// The buttons under a question's notification: one category per set of answers, since macOS takes a button's title from its category.
+enum BannerCategory {
+    static let plain = "greenlight"
+    nonisolated(unsafe) private static var known = [plain: category([])]  // main thread only
+    static func id(_ answers: [String]) -> String { answers.isEmpty ? plain : "answers:" + answers.joined(separator: "\u{1f}") }
+    static func category(_ answers: [String]) -> UNNotificationCategory {
+        let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "Answer greenlight…")
+        let picks = answers.enumerated().map { UNNotificationAction(identifier: "answer.\($0.offset)", title: $0.element, options: []) }
+        return UNNotificationCategory(identifier: id(answers), actions: picks + [reply], intentIdentifiers: [])
+    }
+    /// True when these answers are new to macOS, which needs a moment before a notification can use them.
+    static func register(_ answers: [String]) -> Bool {
+        guard known[id(answers)] == nil else { return false }
+        known[id(answers)] = category(answers)
+        UNUserNotificationCenter.current().setNotificationCategories(Set(known.values))
+        return true
+    }
+    /// At launch: the plain Reply, plus the buttons of the notifications still in Notification Center.
+    static func install() {
+        let un = UNUserNotificationCenter.current()
+        un.getDeliveredNotifications { ns in
+            let shown = Set(ns.map(\.request.content.categoryIdentifier))
+            un.getNotificationCategories { cs in
+                let kept = cs.filter { shown.contains($0.identifier) }
+                DispatchQueue.main.async {
+                    for c in kept where known[c.identifier] == nil { known[c.identifier] = c }
+                    un.setNotificationCategories(Set(known.values))
+                }
+            }
+        }
+    }
+}
