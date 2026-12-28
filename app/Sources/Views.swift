@@ -74,13 +74,18 @@ struct StepRow: View, Looked {
     let current: Bool
     var n = 0  // 1-based; unused by the two looks, kept for the callers
     var body: some View {
-        let st = s.ok == true ? 0 : s.ok == nil ? 1 : 2  // done, running, failed
+        let (tag, icon, tint): (String, String, Color) = switch s.state {
+        case .done: ("[ok]", "done", dim)
+        case .running: ("[..]", "working", working)
+        case .failed: ("[!!]", "crashed", crashedInk)
+        case .noResult: ("[--]", "ring", dim)
+        }
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Group {
-                if mono { Text(["[ok]", "[..]", "[!!]"][st]).font(ui(DS.TypeRole.body, st == 1 ? .bold : .regular)).foregroundColor(st == 2 ? crashedInk : fg) }
-                else { Image(ds: ["done", "working", "crashed"][st], size: iconSize(DS.TypeRole.body.size)).foregroundColor([dim, working, crashedInk][st]).modifier(Spin(active: st == 1)) }
+                if mono { Text(tag).font(ui(DS.TypeRole.body, s.isRunning ? .bold : .regular)).foregroundColor(s.state == .failed ? crashedInk : s.isNoResult ? dim : fg) }
+                else { Image(ds: icon, size: iconSize(DS.TypeRole.body.size)).foregroundColor(tint).modifier(Spin(active: s.isRunning)) }
             }.frame(minWidth: mono ? 32 : DS.Space.s16, alignment: .leading)
-                .accessibilityLabel(s.ok == true ? "Done" : s.ok == false ? "Failed" : "Running")
+                .accessibilityLabel(s.state.label)
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 Text(s.title).font(ui(DS.TypeRole.body, mono && current ? .bold : nil)).foregroundColor(current ? fg : sub)
                 if !s.detail.isEmpty {
@@ -89,6 +94,7 @@ struct StepRow: View, Looked {
                         .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card))
                 }
                 if !s.out.isEmpty { Text(s.out).font(ui(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(2) }
+                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim).accessibilityHidden(true) }
             }
             Spacer(minLength: DS.Space.s4)
             Text(fmt((s.end ?? now).timeIntervalSince(s.start))).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(current ? fg : dim)
@@ -221,12 +227,12 @@ struct RunCard: View, Looked {
     /// The steps in the run's look, then the slim record and the step picked on either strip.
     @ViewBuilder func steps(_ look: RunLook) -> some View {
         if look == .strip { strip(slim: false) }
-        else if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked) }
+        else if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) }) }
         else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
                 ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
-                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.ok == nil, n: i + 1)
+                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.isRunning, n: i + 1)
                 }
             }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
                 .padding(.top, DS.Space.s8)
@@ -235,7 +241,7 @@ struct RunCard: View, Looked {
         if look != .strip && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
         if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
     }
-    func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked) }
+    func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) }) }
     var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size, call: mono) }  // the default look names the step on its card or strip
     var state: String { r.stopping ? "stopping" : "working" }
     /// Phosphor's prompt and [working] over its box.
@@ -244,7 +250,7 @@ struct RunCard: View, Looked {
     }
     /// The status line: what's happening, the run's clock (large while a step runs long), Stop.
     func head(_ look: RunLook) -> some View {
-        let going = r.steps.last { $0.ok == nil }, counts = !mono && countsSteps(r.steps, status: r.status, look: look)
+        let going = r.steps.last { $0.isRunning }, counts = !mono && countsSteps(r.steps, status: r.status, look: look)
         let title = counts ? "Step \(r.steps.count)" : r.status, big = look == .strip, time = fmt(max(0, c.now.timeIntervalSince(r.start)))
         return VStack(alignment: .leading, spacing: DS.Space.s2) {
             HStack(spacing: DS.Space.s8) {
@@ -497,7 +503,7 @@ struct MsgView: View, Looked {
         if !m.steps.isEmpty || m.duration > 0 {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain)
             if m.duration >= RunLook.record, let t0 = m.start ?? m.steps.map(\.start).min(), !m.steps.isEmpty {
-                TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked)
+                TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) })
                     .onChange(of: m.picked) { c.stepInView = m.picked.map { PickedStep.place(m.id, $0) } }
                 if let i = m.picked, m.steps.indices.contains(i) { PickedStep(owner: m.id, s: m.steps[i], now: Date(), n: i) }
             }

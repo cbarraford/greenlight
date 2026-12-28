@@ -1109,6 +1109,87 @@ def parse_xctest_output(text: str) -> dict[str, Any]:
     }
 
 
+_SUITE_SETUP_RE = re.compile(r"\bsuite\s+set\s*up\b", re.I)
+
+
+def _node_failure_message(node: dict[str, Any]) -> str:
+    msgs: list[str] = []
+    raw_children = node.get("children")
+    children: list[Any] = raw_children if isinstance(raw_children, list) else []
+    for child in children:
+        if isinstance(child, dict) and str(child.get("nodeType") or "").lower() == "failure message":
+            if text := str(child.get("name") or child.get("details") or "").strip():
+                msgs.append(text)
+    return "; ".join(msgs[:3]) if msgs else str(node.get("details") or "").strip()
+
+
+def _collect_suite_setup_nodes(
+    nodes: list[Any], parent_suite: str, out: list[dict[str, Any]]
+) -> tuple[bool, bool]:
+    """Walk xcresult testNodes; return `(has_failed_case, has_suite_setup_failure)`."""
+    any_failed_case = False
+    any_setup_fail = False
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        ntype = str(node.get("nodeType") or "").lower()
+        name = str(node.get("name") or "")
+        ident = str(node.get("nodeIdentifier") or "")
+        res = str(node.get("result") or "").lower()
+        raw_children = node.get("children")
+        children: list[Any] = raw_children if isinstance(raw_children, list) else []
+        next_suite = name if (ntype == "test suite" or "bundle" in ntype) else parent_suite
+        if _SUITE_SETUP_RE.search(name) or _SUITE_SETUP_RE.search(ident):
+            msg = _node_failure_message(node)
+            if res == "failed" or msg:
+                label = ident or (f"{parent_suite}/{name}" if parent_suite and name else name or "Suite Set Up")
+                out.append({"test": label, "file": "", "line": 0, "message": msg or "Suite Set Up failed"})
+                any_setup_fail = True
+            continue
+        child_failed_case, child_setup_fail = _collect_suite_setup_nodes(children, next_suite, out)
+        any_failed_case = any_failed_case or child_failed_case or (ntype == "test case" and res == "failed")
+        any_setup_fail = any_setup_fail or child_setup_fail
+        if ntype == "test suite" and res == "failed" and not child_failed_case and not child_setup_fail:
+            msg = _node_failure_message(node) or "Test Suite failed during set up (unexecuted tests dropped)"
+            out.append({"test": f"{name}/Suite Set Up" if name else "Suite Set Up", "file": "", "line": 0, "message": msg})
+            any_setup_fail = True
+    return any_failed_case, any_setup_fail
+
+
+def _xcresult_suite_setup_failures(bp: Path) -> list[dict[str, Any]]:
+    p = _run(["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(bp)], timeout=30)
+    if p.returncode != 0:
+        return []
+    try:
+        doc = json.loads(p.stdout)
+    except ValueError:
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("testNodes"), list):
+        return []
+    found: list[dict[str, Any]] = []
+    _collect_suite_setup_nodes(doc["testNodes"], "", found)
+    return found
+
+
+def _summary_failures(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    failures: list[dict[str, Any]] = []
+    suite_setup: list[dict[str, Any]] = []
+    raw_failures = doc.get("testFailures")
+    items: list[Any] = raw_failures if isinstance(raw_failures, list) else []
+    for f in items:
+        if not isinstance(f, dict):
+            continue
+        tname = str(f.get("testName") or "")
+        tident = str(f.get("testIdentifierString") or "")
+        is_setup = bool(_SUITE_SETUP_RE.search(tname) or _SUITE_SETUP_RE.search(tident))
+        label = (tident or tname) if is_setup else (tname or tident)
+        entry = {"test": label, "file": "", "line": 0, "message": str(f.get("message") or f.get("failureText") or "")}
+        failures.append(entry)
+        if is_setup:
+            suite_setup.append(entry)
+    return failures, suite_setup
+
+
 def parse_xcresult(bundle_path: str | Path) -> dict[str, Any] | None:
     """Read structured test summary from an .xcresult bundle via xcresulttool when available."""
     bp = Path(bundle_path)
@@ -1121,22 +1202,38 @@ def parse_xcresult(bundle_path: str | Path) -> dict[str, Any] | None:
         doc = json.loads(p.stdout)
     except ValueError:
         return None
-    failures = [
-        {
-            "test": str(f.get("testName") or f.get("testIdentifierString") or ""),
+    if not isinstance(doc, dict):
+        return None
+    failures, suite_setup_failures = _summary_failures(doc)
+    result = str(doc.get("result") or "")
+    executed = int(doc.get("totalTestCount") or 0)
+    passed = int(doc.get("passedTests") or 0)
+    failed = int(doc.get("failedTests") or 0)
+    skipped = int(doc.get("skippedTests") or 0)
+    if result.lower() != "passed" or failed > 0 or failures or executed == 0:
+        seen_setup = {entry["test"].lower() for entry in suite_setup_failures}
+        for entry in _xcresult_suite_setup_failures(bp):
+            if entry["test"].lower() not in seen_setup:
+                seen_setup.add(entry["test"].lower())
+                suite_setup_failures.append(entry)
+                failures.append(entry)
+    if result.lower() == "failed" and failed == 0 and not suite_setup_failures:
+        diag_entry = {
+            "test": "Suite Set Up",
             "file": "",
             "line": 0,
-            "message": str(f.get("message") or ""),
+            "message": "xcresult reported Failed with failedTests=0 (suite set-up failure or unexecuted tests dropped)",
         }
-        for f in (doc.get("testFailures") or [])
-        if isinstance(f, dict)
-    ]
+        suite_setup_failures.append(diag_entry)
+        failures.append(diag_entry)
     return {
-        "result": str(doc.get("result") or ""),
-        "executed": int(doc.get("totalTestCount") or 0),
-        "passed": int(doc.get("passedTests") or 0),
-        "failed": int(doc.get("failedTests") or 0),
-        "skipped": int(doc.get("skippedTests") or 0),
+        "result": result,
+        "executed": executed,
+        "passed": passed,
+        "failed": max(failed, len(suite_setup_failures)),
+        "skipped": skipped,
+        "suite_setup_failures": suite_setup_failures[:50],
+        "unexecuted_suites_dropped": bool(suite_setup_failures),
         "failures": failures[:50],
     }
 
@@ -1270,8 +1367,22 @@ def test_app(
         xc = parse_xcresult(result_bundle)
         tests = xc or parse_xctest_output(combined)
         log_path = _save_log("test", root, combined)
+        suite_setup_failures = tests.get("suite_setup_failures") or []
+        ok = (
+            p.returncode == 0
+            and not suite_setup_failures
+            and str(tests.get("result") or "").lower() != "failed"
+            and int(tests.get("failed") or 0) == 0
+        )
+        error = ""
+        if suite_setup_failures:
+            names = ", ".join(str(f.get("test") or "Suite Set Up") for f in suite_setup_failures[:5])
+            error = (
+                f"XCTest Suite Set Up failed ({names}); unexecuted tests in the failed suite were dropped "
+                f"from totalTestCount with skipped={tests.get('skipped', 0)}."
+            )
         return {
-            "ok": p.returncode == 0,
+            "ok": ok,
             "rc": p.returncode,
             "secs": secs,
             "scheme": chosen_scheme,
@@ -1280,6 +1391,7 @@ def test_app(
             "log": log_path,
             "build_errors": build_info["errors"],
             "tests": tests,
+            **({"error": error} if error else {}),
         }
 
 
@@ -1919,6 +2031,8 @@ def _print_human(cmd: str, res: dict[str, Any]) -> None:
         tests = res.get("tests") or {}
         status = "ok" if res.get("ok") else "FAIL"
         print(f"{status}: test {res.get('scheme', '')} in {res.get('secs', 0)}s ({tests.get('passed', 0)} passed, {tests.get('failed', 0)} failed)")
+        if res.get("error"):
+            print(f"  error: {res['error']}")
         for f in tests.get("failures") or []:
             print(f"  fail: {f.get('test') or f.get('file')}: {f.get('message')}")
         return

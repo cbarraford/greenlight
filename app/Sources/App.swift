@@ -393,6 +393,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                self.greenlight.inboxKey(e) { return nil }  // the inbox's keys, unless a reply is being typed
             if let self, self.capture == nil, e.keyCode == kVK_Escape, case let v = self.liveVoice, v.on || v.starting,  // Esc leaves live chat, or stops it starting (sheets keep theirs)
                !self.greenlight.settingsOpen, !self.greenlight.inboxOpen { v.stopAll(); return nil }
+            if let self, self.capture == nil, e.keyCode == kVK_Escape,
+               e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               let w = e.window, self.handleChatEscape(in: w) { return nil }
             guard let self, self.capture == nil, e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
                   e.keyCode == kVK_UpArrow || e.keyCode == kVK_DownArrow,
                   let w = e.window, let f = self.floorGo[ObjectIdentifier(w)] else { return e }
@@ -634,6 +637,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         private var mouseDownDepth = 0
         var inMouseDown: Bool { mouseDownDepth > 0 }
         override func sendEvent(_ event: NSEvent) {
+            if event.type == .keyDown, event.keyCode == kVK_Escape,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               (NSApp.delegate as? App)?.handleChatEscape(in: self) == true { return }
             let press = Self.isMouseDown(event.type)
             if press { mouseDownDepth += 1 }
             defer { if press { mouseDownDepth -= 1 } }
@@ -643,6 +649,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if let web = r as? CenterWeb, web.leaving > 0, firstResponder !== web { return false }  // ponytail: a page that never answers keeps it refusing; reset on its reload if that bites
             return super.makeFirstResponder(r)
         }
+    }
+
+    /// Clicking a step in the chat sidebar leaves firstResponder on the dashboard WKWebView because SwiftUI taps
+    /// do not transfer AppKit focus; resign only that Center's WKWebView to its window so Escape closes the picked step.
+    func resignDashboardForPickedStep(in core: Core) {
+        guard let center = allCenters.first(where: { $0.core === core }),
+              let w = (center.chat as NSView).window, w.firstResponder is WKWebView else { return }
+        if core.run?.picked != nil || core.msgs.contains(where: { $0.picked != nil }) {
+            w.makeFirstResponder(nil)
+        }
+    }
+
+    func handleChatEscape(in w: NSWindow) -> Bool {
+        guard capture == nil,
+              !(w.firstResponder is WKWebView),
+              let center = allCenters.first(where: { ($0.chat as NSView).window === w }) else { return false }
+        let c = center.core
+        guard !c.settingsOpen, !c.inboxOpen, !c.editingName, c.replyingTo == nil, c.hq == nil else { return false }
+        if let tv = w.firstResponder as? NSTextView {
+            guard tv.isDescendant(of: center.chat), !c.voice.on, !c.vim, c.hp < 0, !tv.hasMarkedText() else { return false }
+        }
+        return c.clearPickedStep()
     }
 
     // MARK: views in their own windows (agents), so each can live on any display; the hive stays in the main window
@@ -662,11 +690,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func beginCancelableRPC(_ key: String) -> Int {
         rpcSeq &+= 1
         rpcLatestToken[key] = rpcSeq
-        if let prev = rpcProcs.removeValue(forKey: key), prev.proc.isRunning { prev.proc.terminate() }  // a Process that never launched throws on terminate()
+        if let prev = rpcProcs.removeValue(forKey: key) { terminateProcessGroup(prev.proc) }
         return rpcSeq
     }
     func trackCancelableRPC(_ key: String, token: Int, proc: Process) {
-        guard rpcLatestToken[key] == token else { if proc.isRunning { proc.terminate() }; return }
+        guard rpcLatestToken[key] == token else { terminateProcessGroup(proc); return }
         rpcProcs[key] = (token, proc)
     }
     func isCurrentRPC(_ key: String, token: Int) -> Bool {
