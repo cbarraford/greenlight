@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -32,6 +33,9 @@ def _isolate_gl_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     gl_home = tmp_path / "gl"
     monkeypatch.setenv("GREENLIGHT_HOME", str(gl_home))
     monkeypatch.setattr(greenlight, "STATE", gl_home)
+    # The developer's own git config stays out: a url.*.insteadOf rule there rewrites the remotes these tests check.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 def _git(path: str | Path, *args: str) -> str:
