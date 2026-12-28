@@ -570,12 +570,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let sentRaw = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("send the report to Bob") == true && mainC.input == "a draft"
     let msgsWas = mainC.msgs.count; mainC.sendRead("send the report to Bob", "s1", "Sent.")
     check("runway: an unread “send …” goes to Chief as it was at Return, and the draft typed since stays", sentRaw && mainC.msgs.count == msgsWas)
+    let msgsKept = mainC.msgs; mainC.msgs = []  // an earlier reply that asks without a card would have it go to Chief
     let afterReturn = Question(text: "What next?", options: ["Send the notes", "Hold"], ping: false); mainC.questions = [afterReturn]; mainC.sendAsking = "s4"; mainC.sendOpen = nil
     mainC.sendRead("send the notes", "s4", nil)
     check("runway: an unread “send …” doesn't answer a question Chief asked after its Return", mainC.questions.first { $0.id == afterReturn.id }?.answer == nil)
     mainC.sendAsking = "s5"; mainC.sendOpen = afterReturn.id; mainC.sendRead("send the notes", "s5", nil)
     check("runway: with the same question open since its Return, it's that question's answer", mainC.questions.first { $0.id == afterReturn.id }?.answer == "Send the notes")
-    mainC.questions = []
+    mainC.questions = []; mainC.msgs = msgsKept
     mainC.input = " send ws-q"; mainC.sendAsking = "s2"; mainC.sendRead(" send ws-q", "s2", "Sent.")
     check("runway: a “send …” with a leading space stays out of the history, as any message does", mainC.input.isEmpty && mainC.sent.first?.t != "send ws-q" && mainC.msgs.last?.text == "Sent.")
     // a board command dwim does alone while the pointing reply still runs: that reply opens its console but arms nothing (#350 review)

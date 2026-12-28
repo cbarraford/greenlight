@@ -61,6 +61,7 @@ extension Core {
         guard sendWords(t), files.isEmpty, !answersOpen(t), attached.allSatisfy(\.sent), let b = board?() else { return false }
         guard sendAsking == nil else { return true }  // a second Return while the page reads the first
         let id = UUID().uuidString, by = Date().addingTimeInterval(2)
+        newerMessage()  // whoever ends up reading it
         sendAsking = id; sendOpen = openChatQuestion?.id
         b.sendSay(t, id: id, by: by) { [weak self] in self?.sendRead(raw, id, $0) }
         // a page that hangs doesn't hold the message, and won't start on it after `by`. One that started just before gets the half second

@@ -407,8 +407,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
         check("runway: the page hears “send …” as it's typed, and once that it stopped", calls.filter { $0.contains("sendMatch") }.count == 3 && calls.last?.contains("[\"\"]") == true)
         core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []
+        core.pointed = Pointed(path: "/w/a", name: "a", host: "h")
         let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []; core.sendAsking = nil  // no late hand-over to Chief
         check("runway: with a question open, its own choice answers it and any other “send …” still goes to the page", !choice && named && calls.filter { $0.contains("sendSay") }.count == 1)
+        check("runway: a “send …” the page reads is a newer message: an earlier reply doesn't carry on by itself", core.pointed == nil)
         var pageUp = false  // the page is up before the stall, as in the app: a WebContent process still starting would answer late whatever the order
         web.evaluateJavaScript("window.mc = {sendMatch: () => 1, sendSay: () => ({reply: 'Sent.'})}; true") { _, _ in pageUp = true }
         let upBy = Date() + 30

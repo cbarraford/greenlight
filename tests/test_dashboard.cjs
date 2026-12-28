@@ -4134,6 +4134,55 @@ test("landing strip: a question you're chatting about with its agent isn't answe
   await upTo(page, 3, threeWs.slice(0, 2)); assert.ok(!(await posts(page, "offer")).pop()?.items.some(x => x.name === "ws-a"));
   await tell(page, "send ws-a"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []);
 });
+test("landing strip: Greenlight's question about a parked copy is asked before its workspace goes or is offered", async page => {
+  const two = [{...puck("ws-a", "A", "working"), _runHost: "hosta"}, {...puck("ws-a", "A", "idle"), path: "/b/ws-a", _runHost: "hostb", hidden: true}], q = ping("q1", ["ws-a"], {host: "hostb"});
+  await upTo(page, 2, two); await bells(page, q); await upTo(page, 3, two);
+  assert.ok(!(await posts(page, "offer")).pop()?.items.some(x => x.name === "ws-a"), "offered past it");
+  await tell(page, "send ws-a"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []); await page.waitForSelector(".sheet .pchips");
+  await redis(page, q); await pingSaid(page, q, "sent"); assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["on", "hosta"]]);
+});
+test("landing strip: Undo right after a send names each one's own host, two workspaces of one name too", async page => {
+  await upTo(page, 2, [{...puck("same", "A", "working"), project: "acme/a", repo: "a", path: "/a/same", _runHost: "hosta"}, {...puck("same", "B", "working"), project: "acme/b", repo: "b", path: "/b/same", _runHost: "hostb"}]);
+  await tell(page, "send everything"); await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => `${m.op} ${m.host}`).sort(), ["off hosta", "off hostb", "on hosta", "on hostb"]);
+});
+test("landing strip: answered from the inbox, its sheet makes way for the next one's question; not delivered, it comes back", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, [threeWs[0], threeWs[1], puck("ws-c", "C", "waiting")]); await bells(page, q); await tell(page, "send ws-a ws-c"); await page.waitForSelector(".sheet .pchips"); await bells(page); await pingSaid(page, q, "sending");
+  await page.waitForFunction(() => ui.answering === "ws-c" || ui.answeringKey?.includes("ws-c")); await agentSaid(page, "ws-c"); assert.deepEqual(await fsOps(page), []);
+  await pingSaid(page, q, "sent"); await page.waitForTimeout(50); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-c"]);
+});
+test("landing strip: a trust prompt that comes up while an answer is on its way is named, and the rest are still asked", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, threeWs); await page.evaluate(q => ansPost(q, "Redis"), q); await pingSaid(page, q, "sending"); await tell(page, "send ws-a ws-b ws-c"); assert.deepEqual(await fsOps(page), []);
+  await upTo(page, 3, [trustOn(puck("ws-a", "A", "waiting")), threeWs[1], puck("ws-c", "C", "waiting")]); await page.waitForSelector(".sheet .abox"); await agentSaid(page, "ws-c");
+  assert.deepEqual((await fsOps(page)).sort(), ["on ws-b", "on ws-c"]); assert.match(await page.locator(".toast").innerText(), /ws-a: answer its trust prompt/);
+});
+test("Tell Chief: naming one leaves a closed stack's hexes hidden", async page => {
+  await upTo(page, 2, [threeWs[0], ...["s-1", "s-2", "s-3"].map(n => puck(n, n, "working"))]); await page.waitForSelector(".fan:not(.open) .fp", {state: "attached"});
+  await page.evaluate(() => mc.sendMatch("send ws-a")); await page.waitForTimeout(400);
+  assert.deepEqual(await page.evaluate(() => [...new Set([...document.querySelectorAll(".fan:not(.open) .fp")].map(e => getComputedStyle(e).opacity))]), ["0"]);
+});
+test("landing strip: a chat with its agent survives an answer to Greenlight's question, and still holds it", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await bells(page, q);
+  await page.evaluate(() => { openAnswer(puckOf("ws-a")); const p = puckOf("ws-a"); askOf(p).chat = {thread: [{who: "agent", text: "Which?"}], at: Date.now()}; sendAnswer(p, "Why?", [{who: "agent", text: "Which?"}]); mc.answered({name: "ws-a", ok: true, since: 9}); closeAnswer() });
+  await upTo(page, 3, threeWs.slice(0, 2)); await page.evaluate(q => ansPost(q, "Redis"), q); await bells(page); await pingSaid(page, q, "sending", "sent");
+  await tell(page, "send ws-a"); await page.waitForTimeout(1200); assert.deepEqual(await fsOps(page), []); assert.ok(await page.evaluate(() => chatOn(ui.rawPuckByKey.get(wsKey(puckOf("ws-a"))))));
+});
+test("landing strip: when its sheet moves on to another question by itself, an answer there counts and closing it lets go", async page => {
+  const q1 = ping("q1", ["ws-a"]), q2 = ping("q2", ["ws-a"]), at = () => page.waitForSelector(".sheet .pchips button:enabled");
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await bells(page, q1); await tell(page, "send ws-a"); await page.waitForSelector(".sheet .abox"); await upTo(page, 3, threeWs.slice(0, 2)); await at();
+  await redis(page, q1); await pingSaid(page, q1, "sent"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-a"], "agent, then Greenlight");
+  const r1 = ping("r1", ["ws-c"]), r2 = ping("r2", ["ws-c"]);
+  await upTo(page, 4, threeWs); await bells(page, r1, r2); await tell(page, "send ws-b ws-c"); await at(); await bells(page, r2); await pingSaid(page, r1, "sending"); await page.waitForTimeout(50);
+  await page.keyboard.press("Escape"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
+  await pingSaid(page, r1, "sent"); await page.waitForTimeout(50); assert.equal(await page.locator(".sheet").count(), 0); assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
+});
+test("Chief offers: one that broke since the card was drawn stays", async page => {
+  await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n))));
+  await upTo(page, 3, [threeWs[0], {...threeWs[1], state: "crashed"}]); await page.evaluate(ks => mc.offerSend(ks, "o1"), ks); assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
 test("landing strip: one answered on its page goes at once, before a scan has seen the answer", async page => {
   await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]);
   await page.evaluate(() => openPage("ws-a")); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => { sendAnswer(puckOf("ws-a"), "Go"); mc.answered({name: "ws-a", ok: true}) });
@@ -4187,7 +4236,7 @@ test("Tell Chief: a stage is only a selection when it says which ones in it", as
 test("Tell Chief: a workspace whose name has a space in it is Chief's to read, never two others", async page => {
   await upTo(page, 2, ["red", "fox", "red fox"].map(n => puck(n, n, "working")));
   assert.equal(await tell(page, "send red fox"), null);
-  await upTo(page, 3, ["all please", "rest", "api", "api."].map(n => puck(n, n, "working"))); for (const t of ["send all please", "send api."]) assert.equal(await tell(page, t), null, t);
+  await upTo(page, 3, ["all please", "rest", "api", "api."].map(n => puck(n, n, "working"))); for (const t of ["send all please", "send all  please", "send api.", "send all changes that are", "send all workspaces that's"]) assert.equal(await tell(page, t), null, t);
   assert.deepEqual(await fsOps(page), []);
 });
 test("Tell Chief: a workspace and a stage in one “send …” is Chief's to read, never a send of everything in that stage", async page => {
