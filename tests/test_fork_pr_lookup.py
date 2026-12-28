@@ -36,6 +36,9 @@ def _isolate_gl_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # The developer's own git config stays out: a url.*.insteadOf rule there rewrites the remotes these tests check.
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # git reads its default ignore and attributes files here
+    for var in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR"):  # these would still win
+        monkeypatch.delenv(var, raising=False)
 
 
 def _git(path: str | Path, *args: str) -> str:
