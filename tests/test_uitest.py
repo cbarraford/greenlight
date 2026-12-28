@@ -3441,7 +3441,8 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     question, quiet and can't-see states, light and dark."""
     run = uuid.uuid4().hex[:6]
     keys = [f"@silence-{n}-{run}" for n in ("two", "many")]
-    box = ui1.home / "outbox.jsonl"
+    box, scan = ui1.home / "outbox.jsonl", ui1.home / "last.json"
+    orig = scan.read_text()
 
     def cli(*args: str) -> None:
         out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
@@ -3478,6 +3479,11 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
 
     try:
         before = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] in ("idle", "lit"), "nothing waiting to start", timeout=20)
+        o = json.loads(orig)  # one of the fixture's workspaces is waiting on you: without it, nothing is
+        scan.write_text(json.dumps(o | {"rows": [r for r in o["rows"] if (r.get("next") or {}).get("owner") != "me"]}))
+        had = len(ui1.action("glanceControls")["controls"])
+        poke_stream(ui1)
+        wait_state(ui1, lambda _s: len(ui1.action("glanceControls")["controls"]) == had - 2, "no decision on the Desk, no round to open", timeout=20)
         quiet = len(shoot("quiet"))
 
         b = ask(keys[0], "Drop the old orders table?", "Keep it | Drop it")
@@ -3509,6 +3515,8 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "answering again: the mark is back", timeout=10)
         print("ok  silence: answered on the notification, a click opens the glance on it, a lost machine only changes the icon; glance shot in 3 states")
     finally:
+        scan.write_text(orig)
+        poke_stream(ui1)
         ui1.action("setAppearance", to="system")
         ui1.action("loseHost", secs=0)
         for k in keys:
