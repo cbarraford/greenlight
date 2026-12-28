@@ -111,7 +111,8 @@ def test_closures_past_what_one_push_holds_go_in_the_next(host):
 
 
 def test_only_what_blocks_you(host):
-    ask(1, attention=None)  # attention.py hasn't said it interrupts you
+    ask(1, kind="cleanup", attention=None)  # attention.py hasn't said it interrupts you
+    ask(2, deadline={"at": time.time() + 900, "label": "14:00", "choice": "yes"})  # answers itself
     tick()
     assert host.sent == []
 
