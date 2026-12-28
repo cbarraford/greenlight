@@ -3590,7 +3590,7 @@ test("Runway: hovering each track dot explains the workspace state and what its 
     const tBack = await hoverTip(p, dotFor("Fix parser"));
     assert.equal(tBack.status, "Sent back");
     assert.match(tBack.text, /^Sent back to Review\. Working through review comments/);
-    assert.match(tBack.rows.Dot, /^Hollow grey circle: sent back to an earlier stage/i);
+    assert.match(tBack.rows.Dot, /^Hollow grey circle: sent back to an earlier step/i);
     assert.equal(tBack.rows.Stage, "Review (2 of 5)");
     assert.equal(tBack.rows.Agent, "Codex, working");
     assert.match(tBack.rows.Moved, /^Back since /);
@@ -3630,7 +3630,7 @@ test("Runway: track dot tooltip opens on keyboard focus, Escape dismisses only t
     const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 3600, steps, step, step_index: steps.indexOf(step),
       mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
     const base = {ts: 1, scanned: 1, pucks: [
-      mk("alpha", "Alpha work", 21, "mr_open"),
+      mk("alpha", "Alpha work", 999, "mr_open"),  // the highest PR: still in view, first of its step, once it moves on
       ...Array.from({length: 25}, (_, i) => mk("fill-" + i, "Filler " + i, 100 + i, "ci_green")),
       mk("omega", "Omega work", 22, "merge"),
     ]};
@@ -3727,6 +3727,93 @@ test("Runway: track dot tooltips stay whole inside narrow and wide windows in li
         }
       }
     }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+const dotPuck = (name, title, iid, step, over = {}) => { const steps = ["mr_open", "reviewed", "threads", "ci_green", "no_conflicts", "verified", "merge"], now = Math.floor(Date.now() / 1000);
+  return {...puck(name, title, "working"), full_send: true, full_send_since: now - 36000, steps, step, step_index: steps.indexOf(step), mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over} };
+const dotOf = name => `li.rwytrack:has(.rwyname:text-is("${name}")) .rwydot`;
+test("Runway: a dot's tip tells its own part's question, never another live part's, and a merged part's only when nothing else waits", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), idle = {state: "idle", type: "claude"}, needs = {state: "needs", agent: idle};
+    const store = dotPuck("store", "Store part", 41, "threads", needs), deploy = dotPuck("deploy", "Deploy part", 42, "threads", needs);
+    deploy.mr.target_branch = "b-store";
+    const qDeploy = {id: "q-deploy", text: "Deploy to prod?", options: ["Yes", "No"], ws: ["deploy"], ts: now - 300}, qStore = {id: "q-store", text: "Which store?", options: ["Redis", "SQLite"], ws: ["store"], ts: now - 3000};
+    const show = (pucks, pings, n) => p.evaluate(([pucks, pings, n]) => { mc.update({ts: n, scanned: n, pucks}); mc.decisions({pings}) }, [pucks, pings, n]);
+    const heldOf = name => p.locator(`li.rwytrack:has(.rwyname:text-is("${name}")) .rwysay`).textContent();
+    // no question in the queue, but it does wait on you: nothing to quote, and never its sibling's
+    await show([store, deploy], [qStore], 1);
+    let t = await hoverTip(p, dotOf("Deploy part"));
+    assert.deepEqual([t.status, t.text, t.when, t.took], ["Needs you", "Waiting on your answer", "In Review", undefined]);
+    // its own, snoozed
+    await show([store, deploy], [qDeploy], 2);
+    await p.click(".rwycard button:has-text('Details…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    await show([store, deploy], [qDeploy, qStore], 3);
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.deepEqual([t.text, t.when, t.took], ["Waiting on your answer (snoozed): Deploy to prod?", "In Review", undefined]);
+    assert.equal(await heldOf("Deploy part"), "Waiting on your answer", "the row doesn't borrow the other question's wait either");
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.match(t.text, /^Waiting on your answer: Which store\?$/); assert.match(t.when, /^Asked /); assert.equal(t.took, "50m");
+    assert.equal(await heldOf("Store part"), "Waiting on your answer, 50m");
+    // a question asked from another workspace with the same PR open is this part's
+    const copy = {...puck("copy", "Copy", "idle"), mr: {...store.mr}}, qCopy = {id: "q-copy", text: "Copy asks?", options: ["Yes", "No"], ws: ["copy"], ts: now - 600};
+    await show([store, copy], [qCopy], 4);
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.equal(t.text, "Waiting on your answer: Copy asks?"); assert.equal(t.took, "10m");
+    // about a part that merged, which has no track: the live one says it, snoozed too
+    const merged = {...store, state: "done", mr: {...store.mr, state: "merged"}}, live = {...deploy, state: "working"};
+    await show([merged, live], [{...qStore, id: "q-old", text: "Keep the flag?"}], 5);
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.equal(t.text, "Waiting on your answer: Keep the flag?");
+    await p.click(".rwycard button:has-text('Details…')"); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.equal(t.text, "Waiting on your answer (snoozed): Keep the flag?");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a dot's tip says the agent waits on Chief while Chief decides, and times the step, not the stage", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), mv = (ago, from, to) => ({ts: now - ago, kind: "stage", summary: `${from} → ${to}`, ok: true});
+    await p.evaluate(([pucks, since]) => { localStorage.setItem("runway", JSON.stringify({since, seen: Date.now() / 1000, at: Date.now()})); mc.update({ts: 1, scanned: 1, pucks}) }, [[
+      dotPuck("dec", "Chief decides", 51, "threads", {state: "queued", deciding: true, full_send_status: "Chief is deciding", agent: {state: "waiting", type: "claude", last: "Rebase?"}}),
+      dotPuck("fwd", "Long review", 52, "threads", {activity: [mv(600, "2.1 reviewed/agent", "2.2 threads/agent"), mv(18000, "1.1 mr_open/agent", "2.1 reviewed/agent")]}),
+      dotPuck("bck", "Back a step", 53, "ci_green", {activity: [mv(300, "3.2 no_conflicts/agent", "3.1 ci_green/ci"), mv(18000, "2.2 threads/agent", "3.2 no_conflicts/agent")]}),
+    ], now - 3600]);
+    let t = await hoverTip(p, dotOf("Chief decides"));
+    assert.deepEqual([t.status, t.text, t.rows.Agent], ["On track", "Chief is deciding", "Claude Code, waiting on Chief"]);
+    assert.match(t.rows.Dot, /nothing needs you/i);
+    t = await hoverTip(p, dotOf("Long review"));
+    assert.match(t.when, /^On this step since /, "in Review for five hours, on this step for ten minutes"); assert.equal(t.took, "10m"); assert.equal(t.rows.Stage, "Review (2 of 5)");
+    t = await hoverTip(p, dotOf("Back a step"));
+    assert.equal(t.status, "Sent back"); assert.match(t.rows.Dot, /sent back to an earlier step/, "both steps are in Check"); assert.equal(t.rows.Stage, "Check (3 of 5)");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a dot's tip put away with Escape stays away through a refresh, an unchanged one isn't rebuilt, and one whose dot leaves the view goes", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const pucks = [dotPuck("first", "First work", 1, "mr_open"), ...Array.from({length: 40}, (_, i) => dotPuck("f" + i, "Filler " + i, 100 + i, "ci_green"))];
+    const show = (pucks, n) => p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [pucks, n]);
+    await show(pucks, 1);
+    await p.click('li.rwytrack .rwyname:text-is("First work")');  // the keys stay on its name
+    await hoverTip(p, dotOf("First work"));
+    await p.evaluate(() => { document.getElementById("fstip")._mine = true });
+    await show([...pucks.slice(0, -1), {...pucks.at(-1), step: "merge", step_index: 6}], 2);
+    assert.equal(await p.evaluate(() => document.getElementById("fstip")?._mine), true, "another row changed: the same tip");
+    await p.keyboard.press("Escape"); assert.equal(await tipOf(p), null);
+    await show(pucks, 3);
+    assert.equal(await p.evaluate(() => document.activeElement.textContent), "First work", "the refresh gave the keys back");
+    await p.waitForTimeout(600);  // longer than the 350ms a tip takes to open
+    assert.equal(await tipOf(p), null, "a refresh under a still pointer brought it back");
+    await p.mouse.move(4, 4);
+    await p.keyboard.press("Tab"); await p.waitForSelector("#fstip");
+    if (!await p.evaluate(() => document.activeElement.matches(".rwydot"))) throw new Error("Tab didn't reach the dot");
+    await show([{...pucks[0], step: "ci_green", step_index: 3}, ...pucks.slice(1)], 4);
+    const [dotTop, mainEnd] = await p.evaluate(() => [document.activeElement.getBoundingClientRect().top, document.getElementById("main").getBoundingClientRect().bottom]);
+    assert.ok(dotTop >= mainEnd, "its row moved below the window");
+    assert.equal(await tipOf(p), null, "no tip over other rows for a dot out of view");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });

@@ -5529,14 +5529,14 @@ function fsTipShow(el, x){
   if (fstOn && fstOn.id !== el.id) document.getElementById(fstOn.id)?.removeAttribute("aria-describedby");
   fstOn = {id: el.id, x};
   if (!old) document.body.append(box);
-  else if (old.outerHTML !== box.outerHTML) { box.style.animation = "none"; old.replaceWith(box) }  // a swap is one tip changing
+  else if (old.innerHTML !== box.innerHTML) { box.style.animation = "none"; old.replaceWith(box) }  // a swap is one tip changing
   el.setAttribute("aria-describedby", "fstip");
   fsTipPlace(fsTipBox(), el);
 }
 function fsTipSync(){  // after a redraw: the same bar's new element, with its new facts; gone when the bar is. A timer already running (to close, or on to the next bar) keeps running
   if (!fstOn) return;
-  const el = document.getElementById(fstOn.id);
-  if (el?._tip) fsTipShow(el, fstOn.x); else fsTipDrop();
+  const el = document.getElementById(fstOn.id), dot = el?.matches(".rwydot") && el.getBoundingClientRect(), box = dot && document.getElementById("main").getBoundingClientRect();
+  if (el?._tip && !(dot && (dot.bottom <= box.top || dot.top >= box.bottom))) fsTipShow(el, fstOn.x); else fsTipDrop();  // a Runway row can move out of view: its tip would explain a dot you can't see
 }
 document.addEventListener("mouseover", e => {
   if (e.target.closest("#fstip")) return clearTimeout(fstT);
@@ -5550,7 +5550,6 @@ document.addEventListener("mouseover", e => {
 });
 document.documentElement.addEventListener("mouseleave", () => { fstHush = null; if (fstOn?.x != null) fsTipLeave(); else if (!fstOn) clearTimeout(fstT) });
 document.addEventListener("focusin", e => {
-  if (fstHush && e.target?.id !== fstHush) fstHush = null;
   const el = e.target.closest?.("[data-tip]");
   if (!el || el !== e.target) return;
   const track = el.closest(".fslt");
@@ -6312,37 +6311,40 @@ const rwyPart = (g, p) => RWY_URGENT.includes(g.kind) && !g.live.some(q => RWY_U
 const chiefCopy = p => isFS(p) ? p : arr(ui.snap?.pucks).find(q => isFS(q) && fsTwin(q) === fsTwin(p)) || p;  // the host's copy Chief drives has his moves, even while the other copy, waiting on you, stands for the part
 const sentBack = ({kind, wait}, t) => t.back && kind === "track" && !wait;
 const RWY_DOT_META = {
-  needs: {status: ["needs-fill", "needs", "Needs you"], short: "Amber diamond",
+  needs: {status: ["needs-fill", "needs", GOAL_KINDS.needs[1]], short: "Amber diamond",
     colour: parked => parked ? "Amber diamond: needs you. Unpark it so Chief can move it on." : "Amber diamond: needs your answer before Chief can continue."},
-  move: {status: ["your-move", "your-move", "Your move"], short: "Yellow diamond",
+  move: {status: ["your-move", "your-move", GOAL_KINDS.move[1]], short: "Yellow diamond",
     colour: () => "Yellow diamond: ready for your move."},
-  off: {status: ["crashed-fill", "crashed", "Off track"], short: "Red dot",
+  off: {status: ["crashed-fill", "crashed", GOAL_KINDS.off[1]], short: "Red dot",
     colour: () => "Red dot: off track. Something stopped or looks off."},
   back: {status: ["undo", "", "Sent back"], short: "Hollow grey circle",
-    colour: () => "Hollow grey circle: sent back to an earlier stage. No colour because Chief has it in hand."},
+    colour: () => "Hollow grey circle: sent back to an earlier step. No colour because Chief has it in hand."},
 };
+const rwyDotStatus = (dot, wait) => RWY_DOT_META[dot]?.status || (wait ? ["waiting", "", "Waiting"] : ["working", "", GOAL_KINDS.track[1]]);
+function rwyAsks(p, g, part, land = false){  // the questions (or go-aheads) behind a track's dot: its own, from any workspace with its PR open. A merged part's only when the goal speaks for this track (rwyPart), never another live part's
+  const all = trailAsks(p, g).filter(({it}) => (it.tier === "land") === land), own = all.filter(x => x.own);
+  return (own.length || part !== g ? own : all).map(x => x.it);
+}
+function rwyDot(p, g, t, part, now){  // what a track's row, dot and tip all say, worked out once. from: when it last changed step, or when its question was asked
+  const {kind, parked} = part, back = sentBack(part, t), asks = kind === "needs" && !parked ? rwyAsks(p, g, part) : [], ts = asks.map(it => num(it.ts)).filter(Boolean);
+  const from = kind === "track" ? t.at : ts.length ? Math.min(...ts) : 0;
+  return {dot: RWY_URGENT.includes(kind) ? kind : back ? "back" : "", back, asks, from, held: from ? dur(now - from) : "", moved: t.now - t.was > .001};
+}
 function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and its colour mean, built only from what the dashboard already knows
-  const of = chiefCopy(p), {kind, say, parked, wait} = part, back = sentBack(part, t);
-  const dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", stage = RWY_STAGES[t.stage];
-  const own = g.items.filter(it => it.tier !== "land"), hit = own.filter(it => askOn(it, p)), asks = hit.length ? hit : own;
-  const askTs = asks.map(it => num(it.ts)).filter(Boolean);
-  const from = kind === "track" ? t.at : kind === "needs" && !parked && askTs.length ? Math.min(...askTs) : 0;
-  const held = from ? dur(now - from) : "", moved = t.now - t.was > .001;
-  const a = p.agent?.state === "working" || p.agent?.state === "waiting" ? p.agent : of.agent?.type ? of.agent : p.agent;
-  const meta = RWY_DOT_META[dot], join = (x, y) => !y ? x : /[.?!…]$/.test(x) ? `${x} ${y}` : `${x}. ${y}`;
-  const status = meta ? meta.status : wait ? ["waiting", "", "Waiting"] : a?.state === "working" ? ["working", "", "On track"] : deciding(p) ? ["spark", "", "On track"] : ["bolt", "", "On track"];
-  const colour = meta ? meta.colour(parked) : wait ? "Grey dot: waiting calmly. No colour means nothing needs you." : "Grey dot: on track with Chief. No colour means nothing needs you.";
-  const when = from ? (kind === "needs" && !parked && askTs.length ? `Asked ${fsDayClock(from, now)}` : `In ${stage} since ${fsDayClock(from, now)}`) : `In ${stage}`;
+  const of = chiefCopy(p), {say, parked, wait} = part, {dot, asks, from, held, moved} = rwyDot(p, g, t, part, now), stage = RWY_STAGES[t.stage];
+  const holder = p.agent?.state === "working" || p.agent?.state === "waiting" || !of.agent?.type ? p : of, a = holder.agent;
+  const join = (x, y) => !y ? x : /[.?!…]$/.test(x) ? `${x} ${y}` : `${x}. ${y}`;
+  const colour = RWY_DOT_META[dot]?.colour(parked) || (wait ? "Grey dot: waiting calmly. No colour means nothing needs you." : "Grey dot: on track with Chief. No colour means nothing needs you.");
+  const when = !from ? `In ${stage}` : asks.length ? `Asked ${fsDayClock(from, now)}` : `On this step since ${fsDayClock(from, now)}`;  // a stage holds several steps, and only the last step's start is known
   const askLine = it => !it ? "" : ["agent", "drift", "land"].includes(it.tier) ? dqLine(it.text || "") : dqLine(it.title || it.text || "");
   let text = say;
   if (dot === "needs" && !parked) {
-    const same = c => c === p || mrKey(p) && mrKey(c) === mrKey(p);
+    const same = c => c === p || mrKey(p) && mrKey(c) === mrKey(p) || part === g && gone(c);
     const qItem = asks[0], snoozed = !qItem && dqAll().find(it => !["land", "info"].includes(it.tier) && g.every.some(c => same(c) && askHits(it, c)));
     const qText = qItem ? askLine(qItem) : snoozed ? askLine(snoozed) : asking(p) ? agentAsk(p) || p.why : p.asked ? p.why : "";
     if (qText) text = `${snoozed ? "Waiting on your answer (snoozed)" : "Waiting on your answer"}: ${short(qText, 240)}`;
   } else if (dot === "move") {
-    const land = g.items.find(it => it.tier === "land" && askOn(it, p)) || g.items.find(it => it.tier === "land");
-    const lText = askLine(land);
+    const lText = askLine(rwyAsks(p, g, part, true)[0]);
     if (lText && !say.includes(lText)) text = join(say, lText);
   } else if (dot === "off") {
     const extra = p.state === "crashed" && p.why && p.why !== say ? p.why : of.full_send_status && of.full_send_status !== say ? of.full_send_status : "";
@@ -6352,11 +6354,11 @@ function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and
   } else if (!wait && of.full_send_status && of.full_send_status !== say) {
     text = join(say, of.full_send_status);
   }
-  const aState = a?.type ? {working: "working", waiting: "waiting on you", idle: "idle", crashed: "stopped"}[a.state] : "";
+  const aState = a?.type ? {working: "working", waiting: deciding(holder) ? "waiting on Chief" : "waiting on you", idle: "idle", crashed: "stopped"}[a.state] : "";
   const agentSay = a?.type ? (aState ? `${fsWho(a.type)}, ${aState}` : fsWho(a.type)) : "";
   const sinceChief = num(of.full_send_since) || num(p.full_send_since), had = sinceChief ? rwyFor(of) || rwyFor(p) : "";
   const withChief = sinceChief ? (had === "now" ? "Since just now" : `${had} (since ${fsDayClock(sinceChief)})`) : "";
-  return {title: short(goalTitle(p), 80), status, when, took: held, text, rows: [
+  return {title: short(goalTitle(p), 80), status: rwyDotStatus(dot, wait), when, took: held, text, rows: [
     ["Dot", colour],
     ["Stage", `${stage} (${t.stage + 1} of ${RWY_STAGES.length})`],
     ["Agent", agentSay],
@@ -6365,11 +6367,10 @@ function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and
     ["Goal", g.ps.length > 1 ? `${g.title} (${g.cur.n} of ${g.cur.of} parts merged)` : ""]]};
 }
 function rwyTrackEl({p, g, t}, since, top){
-  const part = rwyPart(g, p), {kind, say, parked} = part, title = goalTitle(p), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && !parked && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
-  const back = sentBack(part, t), dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
+  const part = rwyPart(g, p), {say, parked} = part, title = goalTitle(p), {dot, back, held, moved} = rwyDot(p, g, t, part, Date.now() / 1000), had = rwyFor(p), pc = x => `${(x * 100).toFixed(1)}%`;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
   const id = fsTwin(p), on = ui.goal === id, flip = () => openGoal(on ? null : id);
-  const dotWord = RWY_DOT_META[dot]?.short || "Grey dot", dotStatus = RWY_DOT_META[dot]?.status[2] || (part.wait ? "Waiting" : "On track");
+  const dotWord = RWY_DOT_META[dot]?.short || "Grey dot", dotStatus = rwyDotStatus(dot, part.wait)[2];
   const dotEl = Object.assign(h("span", {id: "rwy-dot-" + cssId(id), class: "rwydot", role: "img", tabindex: "0", "data-tip": "",
     "aria-label": `${title} · ${dotStatus} · ${dotWord} · ${RWY_STAGES[t.stage]}`, style: `left:${pc(t.now)}`},
     h("i", {class: "d" + (dot && " k-" + dot), "aria-hidden": "true"})),
