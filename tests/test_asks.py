@@ -2439,6 +2439,13 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     assert greenlight._closing_question("Long preamble. " + ("detail. " * 80) + "Should we merge now?", 120) == "Should we merge now?"
     assert greenlight._closing_question("Should I use A? " + ("detail. " * 40) + "Tell me which database to delete.", 120) == "Tell me which database to delete."
     assert greenlight._closing_question("Should I deploy? " + ("detail. " * 40) + "Tests confirm the fix.", 120) == "Should I deploy?"
+    assert greenlight._closing_question("Should I use A? " + ("detail. " * 40) + "Please confirm before I delete the production database.", 120) == "Please confirm before I delete the production database."
+    assert greenlight._closing_question("Migration is ready. " + ("detail. " * 40) + "Please confirm before I delete the production database.", 120) == "Please confirm before I delete the production database."
+    # Plain fallback with extra blank lines inside raw does not duplicate the agent message
+    raw_ws = "A done.\n\n\nShould I go?"
+    q_ws = asks._plain(r, {"agent": {"last_message": raw_ws}, "goal": "Ship", "stage": "reviewed"}, raw_ws, [])
+    txt_ws = asks._text(r, {"agent": {"last_message": raw_ws}, "goal": "Ship", "stage": "reviewed"}, q_ws)
+    assert txt_ws.count("Should I go?") == 1
 
 
 def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(tmp_path, monkeypatch):

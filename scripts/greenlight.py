@@ -2084,7 +2084,7 @@ def _closing_question(text, limit):
     if len(s) <= limit:
         return s
     sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", s) if x.strip()]
-    if sents and LEAD_ASKS_RE.search(sents[-1]):
+    if sents and (LEAD_ASKS_RE.search(sents[-1]) or DIRECTIVE_RE.search(sents[-1])):
         return _clip_words(sents[-1], limit)
     last_q = next((x for x in reversed(sents) if x.endswith("?")), "")
     return _clip_words(last_q or s, limit)

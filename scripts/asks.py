@@ -324,8 +324,7 @@ def _text(row, f, q):
     agent_summary = str(q.get("agent") or "").strip()
     whole_agent = str((f.get("agent") or {}).get("last_message") or "").strip()
     combined_raw = "\n\n".join(x for x in (head, now) if x)
-    combined_single = "\n".join(x for x in (head, now) if x)
-    agent_in_raw = bool(whole_agent) and (whole_agent in combined_raw or whole_agent in combined_single)
+    agent_in_raw = bool(whole_agent) and " ".join(whole_agent.split()) in " ".join(combined_raw.split())
     agent_parts = []
     if agent_summary:
         agent_parts.append(f"Its agent says: {agent_summary}")
