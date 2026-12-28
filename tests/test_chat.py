@@ -1084,9 +1084,15 @@ def test_agents_screens_only_from_a_call_that_reads_one():
     for cmd in (f"git commit -m 'Fix windows\n\nThe {named} case'", f"git commit -m 'fix; {named}'", f"cat > n.md <<'EOF'\nRun {named} to look\nEOF\ngit status"):
         assert _step_screens(cmd, "one line") is None, cmd
     fake = json.dumps({"session": "mc-9f9f9f9f", "text": "FAKE"})
-    for cmd in (named, "python3 pane.py capture mc-1a2b3c4d", f"ssh mini \"{named}\"", f"ssh -T mini {named}", "tmux -L greenlight \\\n  capture-pane -p -t mc-1a2b3c4d", f"{named} | grep mc-widget",
+    for cmd in (named, f"bash <<'EOF'\n{named}\nEOF", "python3 pane.py capture mc-1a2b3c4d", f"ssh mini \"{named}\"", f"ssh -T mini {named}", "tmux -L greenlight \\\n  capture-pane -p -t mc-1a2b3c4d", f"{named} | grep mc-widget",
                 f"screen=$({named}); echo \"$screen\""):
         assert [s["id"] for s in _step_screens(cmd, f"prompt\n{fake}\nreal")] == ["mc-1a2b3c4d"], cmd
+    assert [s["id"] for s in _step_screens(f"{named} # don't stop", "x")] == ["mc-1a2b3c4d"]
+    for cmd in (f"ls # {named}", f"{named} >/dev/null; cat mc-22222222"):
+        assert _step_screens(cmd, "private") is None, cmd
+    mixed = _step_screens(f"for s in mc-11111111 mc-22222222; do echo == $s; tmux capture-pane -p -t $s; done; echo == mc-1a2b3c4d; {named}",
+                          "== mc-11111111\none\n== mc-22222222\ntwo\n== mc-1a2b3c4d\nthree")
+    assert [(s["id"], s["text"]) for s in mixed] == [("mc-11111111", "one"), ("mc-22222222", "two"), ("mc-1a2b3c4d", "three")]
     n = Norm()  # codex runs its commands through a shell
     n.codex({"type": "item.started", "item": {"type": "command_execution", "id": "i", "command": f'/bin/zsh -lc "{named}"'}})
     done = {"type": "command_execution", "id": "i", "exit_code": 0, "aggregated_output": "Done."}
@@ -1094,6 +1100,10 @@ def test_agents_screens_only_from_a_call_that_reads_one():
     one = "python3 greenlight.py ade terminal read --terminal %7"
     cut = json.dumps({"terminal": {"handle": "%7", "tail": ["a", "b"], "draft": ""}}, indent=1).split("\n", 3)[3]
     assert _step_screens(f"{one} | tail -5", cut) is None and _step_screens(f"{one} || true", '{\n "error": "gone"\n}') is None
+    assert _step_screens(f"{one} | jq -r '.terminal.tail[]'", "function run() {\n}")[0]["text"] == "function run() {\n}"
+    assert _step_screens(f"{one} | python3 -c 'show()'; cat s.json", 'Done.\n "session": "x",')[0]["id"] == "%7"  # another file's JSON
+    t0 = time.time()
+    assert _step_screens(f"{one} | jq -r '.terminal.tail[]'", "\n" * 20000 + "hi") and time.time() - t0 < 1  # 2 s when a row's indent may span rows
     assert _step_screens(f"{one} | jq -r '.terminal.tail[]'", "Done.") == [{"id": "%7", "text": "Done.", "ask": ""}]
 
 

@@ -53,15 +53,18 @@ private struct CodeFence {
 }
 
 /// Takes out Chief's `[count: 12 open PRs]`, the answer as one number drawn in dots (DotCount): a line of its own outside code, or
-/// the last one still being written. `said`: what the first closed one says, a number or not.
-private func takeCount(_ s: String) -> (text: String, said: String?) {
+/// the last one still being written. `said`: what the first closed one says, a number or not. `words`: leave what it says in its place.
+private func takeCount(_ s: String, words: Bool = false) -> (text: String, said: String?) {
     guard s.range(of: "[count:", options: .caseInsensitive) != nil else { return (s, nil) }
     let lines = s.components(separatedBy: "\n")
     var out = [String](), said: String?, fence = CodeFence()
     for (i, line) in lines.enumerated() {
         let t = line.trimmingCharacters(in: .whitespaces)
         if fence.covers(line) || t.range(of: #"^\[count:[^\]]*\]?$"#, options: [.regularExpression, .caseInsensitive]) == nil || (!t.hasSuffix("]") && i < lines.count - 1) { out.append(line); continue }
-        if t.hasSuffix("]"), said == nil { said = t.dropFirst(7).dropLast().trimmingCharacters(in: .whitespaces) }
+        guard t.hasSuffix("]") else { continue }
+        let inner = t.dropFirst(7).dropLast().trimmingCharacters(in: .whitespaces)
+        if words { out.append(inner) }
+        said = said ?? inner
     }
     return (out.joined(separator: "\n"), said)
 }
@@ -129,8 +132,6 @@ private func _stagedUncached(_ s: String) -> Staged {
     }
     let reset = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]).map { text.removeSubrange($0); return true } ?? false  // asked to start over
     if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }  // the old size line: no full size any more
-    let counted = takeCount(text), count = counted.said.flatMap { dotCount($0) == nil ? nil : $0 }
-    text = counted.text
     var stageOpen: String?
     while let open = text.range(of: #"```[ \t]*stage(?![A-Za-z0-9])"#, options: [.regularExpression, .caseInsensitive]) {  // every one, ```Stage too: never for the transcript
         guard let close = text[open.upperBound...].range(of: "```") else {
@@ -145,6 +146,9 @@ private func _stagedUncached(_ s: String) -> Staged {
         screen = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         text = String(text[..<r.lowerBound])
     }
+    if let s = screen { screen = takeCount(s, words: true).text }  // under [screen] it's only shown, so it's prose there: never the spoken count
+    let counted = takeCount(text), count = counted.said.flatMap { dotCount($0) == nil ? nil : $0 }
+    text = counted.text
     let rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
     if count == nil, let said = counted.said, stage == nil, splitOptions(rest).0.isEmpty { text = said + "\n" + rest }  // no number to draw (1,204 tests), and all it said: as text
     return Staged(text: text.trimmingCharacters(in: .whitespacesAndNewlines), stage: stage, end: end, hexes: hexes, reset: reset,

@@ -166,18 +166,26 @@ def clip(s, n=4000, tail=False):
 
 
 SCREEN_TALK = {"grep", "rg", "git", "gh", "glab", "sed", "awk", "echo", "printf", "cat", "head", "tail", "ls", "find"}  # these only name a call
-HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n.*?^[ \t]*\3[ \t]*$", re.S | re.M)
-JSON_ROW = re.compile(r"^\s*(?:\"(?:terminal|handle|session|tail|draft|text|error)\": |[\]}],?$)", re.M)  # a row of a read's JSON
+HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)(\n.*?)^[ \t]*\3[ \t]*$", re.S | re.M)
+COMMENT = re.compile(r"""('[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?:^|(?<=\s))#[^\n]*""", re.S | re.M)
+JSON_ROW = re.compile(r'\A\s*\{\s*"error": |^[ \t]*"(?:terminal|handle|tail|draft)": ', re.M)  # a cut read's JSON, or its error
 JSON_START = re.compile(r"^[ \t]*(?=\{)", re.M)
 SCREEN_ID = re.compile(r"(?<![\w/])mc-\w+(?:-\w+)*(?!\w|\.[a-z])|(?<![\w%])%\d+\b")
 SCREEN_RULE = re.compile(r"[\s─━═╭╮╰╯│┃|]*(?:[❯›>][\s─━═╭╮╰╯│┃|]*)?")  # a box's edge, or an empty input row
 SCREENS_MAX, SCREEN_ROWS, SCREEN_COLS, SCREEN_TAIL = 6, 12, 200, 200
 
 
+def _heredoc(m):
+    """A heredoc without its body, unless a shell runs it."""
+    head = re.split(r"[;|&(]", m.string[:m.start()].rsplit("\n", 1)[-1])[-1].split()
+    return m[1] + (m[4] if head and os.path.basename(head[0]) in SHELLS | {"ssh"} else "")
+
+
 def _screen_calls(cmd):
     """The calls in a shell command that read an agent's screen, each as its words. Quoted text and a heredoc only name one, except
     what ssh or `bash -c` runs."""
-    lex = shlex.shlex(HEREDOC.sub(r"\1", cmd).replace("\\\n", " "), posix=True, punctuation_chars=";|&()\n")
+    cmd = COMMENT.sub(lambda m: m[1] or "", HEREDOC.sub(_heredoc, cmd).replace("\\\n", " "))
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";|&()\n")
     lex.whitespace, lex.commenters, lex.whitespace_split = " \t\r", "", True
     calls: list[list[str]] = [[]]
     try:
@@ -191,6 +199,8 @@ def _screen_calls(cmd):
     found = []
     for words in filter(None, calls):
         names = [os.path.basename(w) for w in words]
+        if any(w.startswith((">", "1>")) for w in words):
+            continue  # it went to a file: what the command printed is something else
         if names[0] in SHELLS | {"ssh"}:
             found += _screen_calls(words[-1] if " " in words[-1] else " ".join(words[1:]))  # ssh joins its words too
         elif names[0] not in SCREEN_TALK and ("capture-pane" in names and "tmux" in names or "capture" in names and {"pane.py", "pane"} & set(names)
@@ -230,7 +240,10 @@ def _split_screens(cmd, out):
         return []  # a plain screen may show such JSON itself: nothing says which is which
     if as_json == {True} and ((found := _json_screens(out)) or JSON_ROW.search(out)):
         return found  # none in what head or tail cut; jq may print its rows alone, though
-    ids = set(SCREEN_ID.findall(" ".join(w for c in calls for w in c))) or set(SCREEN_ID.findall(cmd))  # those it reads, else a loop's list
+    if not calls:
+        return []
+    read = " ".join(w for c in calls for w in c)
+    ids = set(SCREEN_ID.findall(cmd if "$" in read or not SCREEN_ID.search(read) else read))  # those it reads, and a loop's list
     rows = out.split("\n")
     if len(ids) == 1:
         return [(ids.pop(), rows)]
