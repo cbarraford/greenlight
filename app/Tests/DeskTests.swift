@@ -205,8 +205,10 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     c.pucks = [["name": "yq-1", "state": "queued", "deciding": true, "agent": ["state": "waiting"]], ["name": "yq-2", "state": "needs", "agent": ["state": "waiting"]]]
     let decidingCount = c.roundDecisionCount()
     c.ping(#"{"text": "yq-1: which?\nOptions: A | B", "key": "yq-1", "ws": ["yq-1"], "ping_kind": "audit", "delivery": "desk"}"#)
-    check("desk round: a waiting agent Chief is deciding for isn't counted; once asked it counts once",
-          decidingCount == 1 && c.roundDecisionCount() == 2)
+    let askedCount = c.roundDecisionCount()
+    c.pucks[0]["deciding"] = nil
+    check("desk round: a waiting agent Chief is deciding for isn't counted; once asked it counts as any asked one does",
+          decidingCount == 1 && askedCount > decidingCount && askedCount == c.roundDecisionCount())
     c.questions = []; c.pucks = []
     // ...a ping newer than the slot (it had its own banner) doesn't open it again...
     c.ping(#"{"text": "ws-new: new?\nOptions: Yes | No", "key": "ws-new", "ping_kind": "watch", "delivery": "banner", "ts": \#(utc(2026, 12, 14, 12, 35).timeIntervalSince1970)}"#)
