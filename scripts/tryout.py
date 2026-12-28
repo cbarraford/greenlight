@@ -82,7 +82,7 @@ GATE_CMDS: dict[str, list[str]] = {
 }
 DEFAULT_GATE_SECS = 600
 GATE_SECS = {
-    "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
+    "test-ios": 3 * 3600 + 300,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
     "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
 }
 IOS_WAIT_SECS = (GATE_SECS["test-ios"] + 300) * 3  # up to three whole suites (and their cleanup) ahead in its queue

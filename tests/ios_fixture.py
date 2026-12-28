@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
+TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
 ACTS = [{"id": "tell", "label": "Retry it", "say": "Run the job again.", "does": "The agent runs the same job once more"},
         {"id": "leave", "label": "Leave it", "say": "", "does": "Nothing happens"}]
@@ -611,7 +612,7 @@ def _run(a: argparse.Namespace) -> int:
         real_env["TEST_RUNNER_GL_CONTROL"] = url1
         real_env["TEST_RUNNER_GL_CONTROL2"] = url2
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        r = ios(real_env, "test", "--cwd", project, "--test-secs", str(TEST_SECS), *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
         if a.shots and r.get("result_bundle"):
             try:
                 export_shots(r["result_bundle"], a.shots)

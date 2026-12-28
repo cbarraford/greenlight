@@ -247,19 +247,7 @@ import XCTest
         XCTAssertEqual(try sent, ["Where are we?"], "Chief got it once")
     }
 
-    /// Another host's question, opened from its banner during a call: asking Chief about it goes to that host's conversation.
-    func testAnotherHostsQuestionKeepsWhatWaited() throws {
-        try openAnotherHostsQuestion { _ in XCUIDevice.shared.press(.home) }
-    }
-
-    /// The same from a banner over Control Center, which leaves the call on until the question opens.
-    func testAnotherHostsQuestionOverControlCenterKeepsWhatWaited() throws {
-        try openAnotherHostsQuestion(callGoesOn: true) { phone in
-            phone.coordinate(withNormalizedOffset: .init(dx: 0.93, dy: 0.001)).press(forDuration: 0.1, thenDragTo: phone.coordinate(withNormalizedOffset: .init(dx: 0.93, dy: 0.6)))
-        }
-    }
-
-    /// The same host paired again from a link opened over the call: its conversation starts anew while the call is on.
+    /// The host paired again from a link opened over the call: its conversation starts anew while the call is on.
     func testPairingAgainDuringACallKeepsWhatWaited() throws {
         try call()
         try state("Listening")
@@ -271,41 +259,6 @@ import XCTest
         title("Chief")
         let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
         XCTAssertEqual(field.value as? String, "And receipts", "what waited is in the message field")
-    }
-
-    private func openAnotherHostsQuestion(callGoesOn: Bool = false, leave: (XCUIApplication) -> Void) throws {
-        let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        defer { phone.terminate() }  // leaves whatever covers the app
-        vault = ""
-        launch("-fresh", "1", "-live-silent", "1", "-pushes", host2.base.absoluteString)
-        try pair(host)
-        let allow = phone.alerts.buttons["Allow"]  // asked once for each install
-        if allow.waitForExistence(timeout: 5) { allow.tap() }
-        app.launchArguments.removeAll { $0 == "-fresh" }  // the link starts the app again, which would forget the first host
-        try pair(host2)
-        try until("the other host knows where to push") { try host2("state")["pushes"] as? Int == 1 }
-        app.tabBars.buttons["Chief"].tap()
-        see(app.buttons["Live Chat"])
-        app.buttons["Live Chat"].tap()
-        try state("Listening")
-        try host("say", ["words": "Look at search, please wait"])
-        try until("Chief started") { try host.heard == 1 }
-        try host("say", ["words": "And receipts"])
-        see(text("Next: “And receipts”"))
-        leave(phone)  // no banner shows over an app in use
-        try host2.ask("job")
-        let n = phone.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'NotificationShortLookView' AND label CONTAINS 'The nightly job failed twice'")).firstMatch
-        see(n, 30)
-        if callGoesOn { XCTAssertTrue(app.staticTexts["call-state"].exists, "the call is still on") }
-        n.tap()
-        see(app.buttons["Ask Chief about this…"])
-        app.buttons["Ask Chief about this…"].tap()
-        see(app.buttons["Host: mini"])
-        app.buttons["Host: mini"].tap()
-        app.buttons["studio"].tap()
-        see(app.buttons["Host: studio"])
-        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
-        XCTAssertEqual(field.value as? String, "And receipts", "what waited is back in that host's message field")
     }
 
     func testWordsThatDidNotArriveAreKeptWhenTheCallIsOver() throws {

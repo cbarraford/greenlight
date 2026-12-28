@@ -139,14 +139,30 @@ def test_this_repos_iphone_app_says_its_bundle_id():
     assert f"GL_BUNDLE_ID = {said}\n" in (app / "Config/App.xcconfig").read_text()
 
 
-def test_a_ui_suite_gets_an_hour(gl_home, tmp_path, monkeypatch):
+def test_a_ui_suite_gets_three_hours_and_a_stuck_test_its_own_limit(gl_home, tmp_path, monkeypatch):
     (tmp_path / "App.xcodeproj").mkdir()
     limits = {}
     monkeypatch.setattr(ios.sys, "platform", "darwin")
     monkeypatch.setattr(ios, "ensure_simulator", lambda *_, **__: {"udid": "U"})
-    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: limits.update({argv[-1]: timeout}) or _cp(argv))
+    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: limits.update({argv[-1]: timeout, "argv": argv}) or _cp(argv))
     ios.test_app(tmp_path, scheme="App")
-    assert limits["test"] == 3600
+    assert limits["test"] == 10800 and "-test-timeouts-enabled" not in limits["argv"]
+    assert ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", "--test-secs", "1200", "--json"]) in (0, 1)
+    assert " ".join(limits["argv"]).endswith("-test-timeouts-enabled YES -default-test-execution-time-allowance 1200 "
+                                             "-maximum-test-execution-time-allowance 1200 test")
+
+
+def test_the_whole_iphone_suite_fits_its_limit():
+    """A UI test takes about a minute on the test Mac, and up to twice that beside other work."""
+    ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
+    tests = sum(len(re.findall(r"^    func test\w+\(\)", f.read_text(), re.M)) for f in ui.glob("*.swift"))
+    assert tests > 100 and tests * 90 <= ios.TEST_SECS, "raise TEST_SECS (scripts/ios.py) and GATE_SECS (scripts/tryout.py), or drop tests"
+
+
+def test_only_the_push_tests_restart_springboard():
+    """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
+    ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
+    assert [f.name for f in ui.glob("*.swift") if re.search(r"\bphone\.terminate\(\)", f.read_text())] == ["Notifications.swift"]
 
 
 def test_a_command_that_times_out_keeps_its_output():
