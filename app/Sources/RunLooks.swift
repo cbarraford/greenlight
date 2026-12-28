@@ -48,7 +48,7 @@ func countsSteps(_ steps: [Step], status: String, look: RunLook) -> Bool {
 /// The step picked on the line map, under it.
 struct PickedStep: View {
     let owner: UUID, s: Step, now: Date, n: Int
-    /// Where a transcript finds it: by its run or reply and its number, since Codex uses its step ids again.
+    /// Where a transcript finds it: by its run and its number, since Codex uses its step ids again.
     static func place(_ owner: UUID, _ n: Int) -> String { "picked-\(owner)-\(n)" }
     var body: some View {
         StepRow(s: s, now: now, current: false, n: n + 1).padding(.horizontal, -DS.Space.s12)

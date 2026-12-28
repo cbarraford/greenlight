@@ -218,10 +218,12 @@ struct RunCard: View, Looked {
             if c.liveLine { activity }
         }.onChange(of: r.picked) { c.stepInView = r.picked.map { PickedStep.place(r.id, $0) } }
     }
-    /// The steps in the run's look, then the step picked on the line map.
+    /// The steps in the run's look. The step picked on the line map goes with it: no other look has a stop to put it away.
     @ViewBuilder func steps(_ look: RunLook) -> some View {
-        if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked) }
-        else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
+        if look == .line {
+            LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked)
+            if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
+        } else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
                 ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
@@ -230,8 +232,8 @@ struct RunCard: View, Looked {
             }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
                 .padding(.top, DS.Space.s8)
                 .overlay(alignment: .top) { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) }
-        } else if !mono { CardStack(steps: r.steps, now: c.now) }
-        if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
+                .background(UITestTag(id: "runList"))
+        } else if !mono { CardStack(steps: r.steps, now: c.now).background(UITestTag(id: "runStack")) }
     }
     var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size, call: mono) }  // the default look names the step itself
     var state: String { r.stopping ? "stopping" : "working" }
@@ -491,10 +493,10 @@ struct MsgView: View, Looked {
     }
     @ViewBuilder var work: some View {
         if !m.steps.isEmpty || m.duration > 0 {
-            Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain)
+            Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain).background(UITestTag(id: "replyWorked"))
             if m.expanded && !m.steps.isEmpty {
                 VStack(spacing: 0) { ForEach(Array(m.steps.enumerated()), id: \.element.id) { i, s in StepRow(s: s, now: Date(), current: false, n: i + 1) } }
-                    .padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(card))
+                    .padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(card)).background(UITestTag(id: "replySteps"))
             }
         }
     }

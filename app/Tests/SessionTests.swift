@@ -238,12 +238,16 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         }
         defer { w.orderOut(nil); w.contentView = nil }
         func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        func tag(_ id: String) -> NSView? { w.contentView.map(all)?.first { $0.identifier?.rawValue == id } }
         func clickLast(again: Bool = false, height: CGFloat = 640, voice: Bool = false) {  // the map's last stop
             if !again { host(height, voice: voice) }
-            guard let k = w.contentView.map(all)?.first(where: { $0.identifier?.rawValue == "runLine" }) else { return }
-            let f = k.convert(k.bounds, to: nil)
+            click("runLine") { NSPoint(x: $0.midX, y: $0.minY + 12) }
+        }
+        func click(_ id: String, at: (NSRect) -> NSPoint = { NSPoint(x: $0.midX, y: $0.midY) }) {
+            guard let k = tag(id) else { return }
+            let p = at(k.convert(k.bounds, to: nil))
             for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                NSEvent.mouseEvent(with: t, location: NSPoint(x: f.midX, y: f.minY + 12), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                    windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(w.sendEvent)
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
@@ -267,6 +271,14 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             let at = inSight()
             check("session: the step picked on the line map scrolls into view\(voice ? " in voice mode too" : ""): \(at)", c.run?.picked == 5 && rows().count == 1 && at.ok)
         }
+        c.run?.picked = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        clickLast()
+        let open = rows().count
+        c.run?.steps[0].screens = [AgentScreen(id: "%7", text: "CI is green")]
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        check("session: a picked step goes with the line map once the agents' screens take its place: \(open) \(rows().count)",
+              open == 1 && tag("runLine") == nil && tag("runPane") != nil && rows().isEmpty)
         c.run = nil; UITestServer.runDemo(c, "long")
         let began = c.run?.start
         if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }  // the real end of a run
@@ -276,6 +288,25 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         if let r = c.run { r.stopping = true; c.finish(r, ok: false, text: "Stopped.") }
         let cut = c.msgs.last?.steps.last
         check("session: a stopped run's open step ends as interrupted, not still running", cut?.ok == false && cut?.end != nil && cut?.out == "interrupted")
+
+        let was = c.voice.look
+        defer { c.voice.look = was }
+        for (look, shown, other) in [("default", "runStack", "runList"), ("phosphor", "runList", "runStack")] {
+            c.voice.look = lookNamed(look)
+            c.msgs = []; c.run = nil  // so it's all in sight from the start
+            UITestServer.runDemo(c, "long"); host(640)
+            check("session: a long step stays on the \(look) look's own steps", tag(shown) != nil && tag(other) == nil && tag("runLine") == nil)
+            if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }
+            host(640)
+            let shut = tag("replySteps") == nil
+            click("replyWorked")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            let opened = (tag("replySteps")?.frame.height ?? 0) > 60  // four steps, not an empty box
+            click("replyWorked")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            check("session: a click on a reply's Worked line opens its finished steps, and a second one shuts them, \(look): \(shut) \(opened)",
+                  shut && opened && tag("replySteps") == nil && c.msgs.last?.steps.count == 4)
+        }
     }
 
     // 9. ChatScrollObserver: clearing chat cancels a pending savedScroll restore so later tall content stays at bottom
