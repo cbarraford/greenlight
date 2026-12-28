@@ -1209,10 +1209,11 @@ def _tree_new_launch(
 ) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import lifestage  # noqa: PLC0415
+    from orch.briefs import with_test_rig_safety  # noqa: PLC0415
     from prompt_store import PUSH_RULE, launch_flags  # noqa: PLC0415
 
     agent = (greenlight.CONFIG.get("agents") or ["claude"])[0]
-    prompt = (
+    prompt = with_test_rig_safety(
         goal
         + (gate or {}).get("brief", "")
         + PUSH_RULE
