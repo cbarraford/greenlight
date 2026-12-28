@@ -757,13 +757,15 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwynext{display:flex;flex-direction:column;align-items:flex-start;margin-top:var(--ds-space-8)!important} .rwynext .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .rwypr{flex-shrink:0;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap} a.rwypr{color:var(--ds-accent-fg);text-decoration:none;border-radius:var(--ds-radius-xs)} a.rwypr:hover{text-decoration:underline} a.rwypr:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 /* a change on its way: a line from Build to Merge, bright where it moved since you last looked */
-.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px 28px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover{background:var(--ds-element-rest)} li.rwytrack.open{--rwy-under:var(--ds-bg-surface);background:var(--ds-bg-surface);border-radius:var(--ds-radius-md);margin-block:var(--ds-space-8);box-shadow:inset 0 0 0 1px var(--ds-border-subtle)}
+.rwytrack{display:grid;grid-template-columns:minmax(120px,1.1fr) minmax(180px,1.6fr) minmax(130px,1fr) 64px 28px;align-items:center;column-gap:var(--ds-space-24);min-height:36px;margin:0 calc(-1 * var(--ds-space-8));padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} li.rwytrack:hover{--rwy-under:var(--ds-element-rest);background:var(--ds-element-rest)} li.rwytrack.open{--rwy-under:var(--ds-bg-surface);background:var(--ds-bg-surface);border-radius:var(--ds-radius-md);margin-block:var(--ds-space-8);box-shadow:inset 0 0 0 1px var(--ds-border-subtle)}
 .rwytrack.hd{min-height:28px} .rwytrack.hd,.rwytrack.hd .rwyfor{font:var(--ds-type-caption);color:var(--ds-fg-muted)} .rwyt0{display:flex;align-items:center;gap:var(--ds-space-8);min-width:0} .rwyt0 .ic{flex-shrink:0;color:var(--ds-fg-faint)} :is(.rwytrack,.rwymrow) .rwyt0 .rwypr,.rwyparts .rwypr{min-width:44px} .rwytrack .rwyfor{text-align:right;font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .rwysince{display:flex;flex-wrap:wrap;gap:0 var(--ds-space-12)} .rwysince span{white-space:nowrap}
 .rwystages{display:grid;grid-template-columns:repeat(5,1fr)} .rwystages span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rwykey{display:inline-block;width:16px;height:4px;border-radius:var(--ds-radius-full);background:var(--ds-neutral-11);vertical-align:middle;margin-right:var(--ds-space-4)}
-.rwyline{position:relative;height:36px} .rwyline i{position:absolute;top:16px;left:0;height:4px;border-radius:var(--ds-radius-full)} .rwyline .a{right:0;background:var(--ds-neutral-4)} .rwyline .b{background:var(--ds-neutral-7)} .rwyline .c{background:var(--ds-neutral-11);transition:width var(--ds-duration-slow) var(--ds-easing-out)}
-.rwyline::after{content:"";position:absolute;top:16px;left:0;right:0;height:4px;background:repeating-linear-gradient(to right,transparent 0 calc(20% - 2px),var(--rwy-under,var(--ds-bg-canvas)) calc(20% - 2px) 20%)} .rwyline .d{z-index:1;top:12px;width:12px;height:12px;margin-left:-6px;background:var(--ds-neutral-11);box-shadow:0 0 0 3px var(--rwy-under,var(--ds-bg-canvas))} .rwyline .d.k-back{box-sizing:border-box;border:3px solid var(--ds-neutral-11);background:var(--rwy-under,var(--ds-bg-canvas))} .rwyline .d.k-needs,.rwyline .d.k-move{border-radius:calc(var(--ds-radius-xs) / 2);transform:rotate(45deg);background:var(--ds-status-needs-solid)} .rwyline .d.k-move{background:var(--ds-status-your-move-solid)} .rwyline .d.k-off{background:var(--ds-status-crashed-solid)}
+.rwyline{position:relative;height:36px} .rwyline>i{position:absolute;top:16px;left:0;height:4px;border-radius:var(--ds-radius-full);pointer-events:none} .rwyline .a{right:0;background:var(--ds-neutral-4)} .rwyline .b{background:var(--ds-neutral-7)} .rwyline .c{background:var(--ds-neutral-11);transition:width var(--ds-duration-slow) var(--ds-easing-out)}
+.rwyline::after{content:"";position:absolute;top:16px;left:0;right:0;height:4px;pointer-events:none;background:repeating-linear-gradient(to right,transparent 0 calc(20% - 2px),var(--rwy-under,var(--ds-bg-canvas)) calc(20% - 2px) 20%)}
+.rwydot{position:absolute;z-index:1;top:6px;width:24px;height:24px;margin-left:-12px;display:flex;align-items:center;justify-content:center;border-radius:var(--ds-radius-full)} .rwydot:focus-visible{z-index:2;outline:none;box-shadow:var(--ds-ring)}
+.rwyline .d{width:12px;height:12px;border-radius:var(--ds-radius-full);background:var(--ds-neutral-11);box-shadow:0 0 0 3px var(--rwy-under,var(--ds-bg-canvas))} .rwyline .d.k-back{box-sizing:border-box;border:3px solid var(--ds-neutral-11);background:var(--rwy-under,var(--ds-bg-canvas))} .rwyline .d.k-needs,.rwyline .d.k-move{border-radius:calc(var(--ds-radius-xs) / 2);transform:rotate(45deg);background:var(--ds-status-needs-solid)} .rwyline .d.k-move{background:var(--ds-status-your-move-solid)} .rwyline .d.k-off{background:var(--ds-status-crashed-solid)}
 /* what merged, and why Chief was sure */
 .rwym{border-bottom:1px solid var(--ds-border-subtle)} .rwym:last-child{border-bottom:0} .rwymrow{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,180px) 96px 28px;align-items:center;column-gap:var(--ds-space-12);min-height:40px;cursor:default}
 .rwymrow .rwysum,.rwymrow time{font:var(--ds-type-label);color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .rwymrow time{text-align:right;font-variant-numeric:tabular-nums}
@@ -791,7 +793,7 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwycalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .rwycalls li:last-child{border-bottom:0} .rwycalls div{min-width:0} .rwycalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .rwycalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .rwycalls .btn{flex-shrink:0}
 .rwynone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .rwynone .ic{color:var(--ds-fg-faint)} .rwynone h2{font:var(--ds-type-title-sm)} .rwynone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
 @container (max-width:860px){.rwyt .rwyc-done{display:none}}
-@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
+@container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline>i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwydot{top:-2px} .rwystages{display:none}
   .rwymrow{grid-template-columns:minmax(0,1fr) auto 28px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
 @container (max-width:640px){.rwyt .rwyc-at{display:none} .rwysay.pk{flex-wrap:wrap} .rwysay.pk .btn{margin-left:0} .rwytrack.open .rwyt0{grid-column:1/3} .rwytrack.open .rwysay{grid-column:1/-1;grid-row:3}}  /* an open row says its whole name: its status goes under the line */
 @media (prefers-reduced-motion:reduce){.rwyline .c{transition:none}}
@@ -5467,7 +5469,7 @@ function fsTipEl(d){
   const [ic, tone, word] = d.status || [], [events, more] = d.events || [[], 0], rows = arr(d.rows).filter(([, v]) => v);
   return h("div", {id: "fstip", role: "tooltip"},
     h("div", {class: "fsth"}, h("b", {}, d.title), word ? h("span", {class: "fstst" + (tone ? " s-" + tone : "")}, icon(ic, 14), word) : null),
-    h("p", {class: "fstwh"}, h("span", {}, d.when), d.took ? h("b", {}, d.took) : null),
+    d.when || d.took ? h("p", {class: "fstwh"}, h("span", {}, d.when || ""), d.took ? h("b", {}, d.took) : null) : null,
     d.text ? h("p", {class: "fstx"}, short(d.text, 300)) : null,
     rows.length ? h("dl", {class: "fstd"}, rows.flatMap(([k, v, sw]) => [h("dt", {}, k), h("dd", {}, sw ? h("i", {class: sw, "aria-hidden": "true"}) : null, String(v))])) : null,
     events.length ? h("ul", {class: "fstev"}, events.map(e => h("li", {class: e.ok === false ? "bad" : null}, h("time", {}, fsClock(num(e.ts))), h("span", {}, short(e.summary || e.kind, 120)), e.detail ? h("small", {}, short(e.detail, 140)) : null)),
@@ -5505,7 +5507,7 @@ function fsTrackKey(e){
 }
 // §10.13's timing: 350ms for the pointer to settle, then its neighbours at once; 250ms to reach the tip itself. Escape or a press puts it away until the pointer leaves
 const FST = {open: 350, warm: 40, warmFor: 300, leave: 250};
-let fstT = 0, fstOn = null, fstHush = null, fstGone = -1e9;  // fstOn: {id, x}, x the pointer's when it opened, null on focus; fstHush: the trigger put away
+let fstT = 0, fstOn = null, fstHush = null, fstGone = -1e9, fstRestoring = false;  // fstOn: {id, x}, x the pointer's when it opened, null on focus; fstHush: the trigger put away; fstRestoring: quiet focus restore across a redraw
 const fsTipBox = () => document.getElementById("fstip");
 function fsTipHide(hush){ clearTimeout(fstT); fsTipDrop(hush) }
 function fsTipDrop(hush){
@@ -5515,9 +5517,9 @@ function fsTipDrop(hush){
   fsTipBox()?.remove(); fstOn = null; fstGone = performance.now();
 }
 function fsTipLeave(){ clearTimeout(fstT); fstT = setTimeout(fsTipDrop, FST.leave) }
-function fsTipPlace(box, el){  // under its bar and beside the pointer, so moving on to the next lane never runs into it; over the bar when there's no room
-  const r = el.getBoundingClientRect(), clip = el.closest(".fslsc").getBoundingClientRect(), w = box.offsetWidth, ht = box.offsetHeight, foot = document.getElementById("foot")?.offsetHeight || 0;
-  const at = fstOn.x ?? Math.max(r.left, clip.left), left = fstOn.x == null ? at : at + 12 + w <= innerWidth - 8 ? at + 12 : at - 12 - w, x = Math.max(8, Math.min(left, innerWidth - w - 8));
+function fsTipPlace(box, el){  // under its trigger and beside the pointer, so moving on to the next lane never runs into it; over the trigger when there's no room
+  const r = el.getBoundingClientRect(), clip = el.closest(".fslsc")?.getBoundingClientRect(), w = box.offsetWidth, ht = box.offsetHeight, foot = document.getElementById("foot")?.offsetHeight || 0;
+  const at = fstOn.x ?? (clip ? Math.max(r.left, clip.left) : r.left), left = fstOn.x == null ? at : at + 12 + w <= innerWidth - 8 ? at + 12 : at - 12 - w, x = Math.max(8, Math.min(left, innerWidth - w - 8));
   const floor = innerHeight - foot - 8, under = r.bottom + 8 + ht <= floor, over = r.top - 8 - ht >= 8, y = under ? r.bottom + 8 : over ? r.top - 8 - ht : Math.max(8, floor - ht);
   box.style.left = `${x}px`; box.style.top = `${y}px`; box.style.transformOrigin = `${at - x}px ${under ? 0 : ht}px`;
 }
@@ -5527,7 +5529,7 @@ function fsTipShow(el, x){
   if (fstOn && fstOn.id !== el.id) document.getElementById(fstOn.id)?.removeAttribute("aria-describedby");
   fstOn = {id: el.id, x};
   if (!old) document.body.append(box);
-  else if (old.textContent !== box.textContent) { box.style.animation = "none"; old.replaceWith(box) }  // a swap is one tip changing
+  else if (old.outerHTML !== box.outerHTML) { box.style.animation = "none"; old.replaceWith(box) }  // a swap is one tip changing
   el.setAttribute("aria-describedby", "fstip");
   fsTipPlace(fsTipBox(), el);
 }
@@ -5548,14 +5550,21 @@ document.addEventListener("mouseover", e => {
 });
 document.documentElement.addEventListener("mouseleave", () => { fstHush = null; if (fstOn?.x != null) fsTipLeave(); else if (!fstOn) clearTimeout(fstT) });
 document.addEventListener("focusin", e => {
+  if (fstHush && e.target?.id !== fstHush) fstHush = null;
   const el = e.target.closest?.("[data-tip]");
   if (!el || el !== e.target) return;
-  for (const x of el.closest(".fslt").querySelectorAll('[data-tip][tabindex="0"]')) x.tabIndex = -1;
-  el.tabIndex = 0;
-  if (el.matches(":focus-visible") && el.id !== fstHush && el.id !== fstOn?.id) { clearTimeout(fstT); fsTipShow(el, null) }
+  const track = el.closest(".fslt");
+  if (track) {
+    for (const x of track.querySelectorAll('[data-tip][tabindex="0"]')) x.tabIndex = -1;
+    el.tabIndex = 0;
+  }
+  if (!fstRestoring && el.matches(":focus-visible") && el.id !== fstHush && el.id !== fstOn?.id) { clearTimeout(fstT); fsTipShow(el, null) }
 });
 document.addEventListener("focusout", e => {  // a refresh gives the keys straight back to the same bar: look once it has
-  if (e.target.closest?.("[data-tip]")) setTimeout(() => { if (fstOn && fstOn.x == null && document.activeElement?.id !== fstOn.id) fsTipHide(); if (document.activeElement?.id !== fstHush) fstHush = null }, 0);
+  if (e.target.closest?.("[data-tip]")) {
+    if (e.relatedTarget && e.relatedTarget.id !== fstHush) fstHush = null;
+    setTimeout(() => { if (fstOn && fstOn.x == null && document.activeElement?.id !== fstOn.id) fsTipHide(); if (document.activeElement?.id !== fstHush) fstHush = null }, 0);
+  }
 });
 addEventListener("wheel", e => { if (!e.target.closest?.("#fstip")) fsTipHide() }, {passive: true});
 document.addEventListener("pointerdown", e => {
@@ -6302,14 +6311,72 @@ const RWY_URGENT = ["needs", "off", "move"];
 const rwyPart = (g, p) => RWY_URGENT.includes(g.kind) && !g.live.some(q => RWY_URGENT.includes(g.part.get(q)?.kind)) ? g : g.part.get(p);  // what waits can be about a part that merged, with no track: the goal's own say it
 const chiefCopy = p => isFS(p) ? p : arr(ui.snap?.pucks).find(q => isFS(q) && fsTwin(q) === fsTwin(p)) || p;  // the host's copy Chief drives has his moves, even while the other copy, waiting on you, stands for the part
 const sentBack = ({kind, wait}, t) => t.back && kind === "track" && !wait;
+const RWY_DOT_META = {
+  needs: {status: ["needs-fill", "needs", "Needs you"], short: "Amber diamond",
+    colour: parked => parked ? "Amber diamond: needs you. Unpark it so Chief can move it on." : "Amber diamond: needs your answer before Chief can continue."},
+  move: {status: ["your-move", "your-move", "Your move"], short: "Yellow diamond",
+    colour: () => "Yellow diamond: ready for your move."},
+  off: {status: ["crashed-fill", "crashed", "Off track"], short: "Red dot",
+    colour: () => "Red dot: off track. Something stopped or looks off."},
+  back: {status: ["undo", "", "Sent back"], short: "Hollow grey circle",
+    colour: () => "Hollow grey circle: sent back to an earlier stage. No colour because Chief has it in hand."},
+};
+function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and its colour mean, built only from what the dashboard already knows
+  const of = chiefCopy(p), {kind, say, parked, wait} = part, back = sentBack(part, t);
+  const dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", stage = RWY_STAGES[t.stage];
+  const own = g.items.filter(it => it.tier !== "land"), hit = own.filter(it => askOn(it, p)), asks = hit.length ? hit : own;
+  const askTs = asks.map(it => num(it.ts)).filter(Boolean);
+  const from = kind === "track" ? t.at : kind === "needs" && !parked && askTs.length ? Math.min(...askTs) : 0;
+  const held = from ? dur(now - from) : "", moved = t.now - t.was > .001;
+  const a = p.agent?.state === "working" || p.agent?.state === "waiting" ? p.agent : of.agent?.type ? of.agent : p.agent;
+  const meta = RWY_DOT_META[dot], join = (x, y) => !y ? x : /[.?!…]$/.test(x) ? `${x} ${y}` : `${x}. ${y}`;
+  const status = meta ? meta.status : wait ? ["waiting", "", "Waiting"] : a?.state === "working" ? ["working", "", "On track"] : deciding(p) ? ["spark", "", "On track"] : ["bolt", "", "On track"];
+  const colour = meta ? meta.colour(parked) : wait ? "Grey dot: waiting calmly. No colour means nothing needs you." : "Grey dot: on track with Chief. No colour means nothing needs you.";
+  const when = from ? (kind === "needs" && !parked && askTs.length ? `Asked ${fsDayClock(from, now)}` : `In ${stage} since ${fsDayClock(from, now)}`) : `In ${stage}`;
+  const askLine = it => !it ? "" : ["agent", "drift", "land"].includes(it.tier) ? dqLine(it.text || "") : dqLine(it.title || it.text || "");
+  let text = say;
+  if (dot === "needs" && !parked) {
+    const same = c => c === p || mrKey(p) && mrKey(c) === mrKey(p);
+    const qItem = asks[0], snoozed = !qItem && dqAll().find(it => !["land", "info"].includes(it.tier) && g.every.some(c => same(c) && askHits(it, c)));
+    const qText = qItem ? askLine(qItem) : snoozed ? askLine(snoozed) : asking(p) ? agentAsk(p) || p.why : p.asked ? p.why : "";
+    if (qText) text = `${snoozed ? "Waiting on your answer (snoozed)" : "Waiting on your answer"}: ${short(qText, 240)}`;
+  } else if (dot === "move") {
+    const land = g.items.find(it => it.tier === "land" && askOn(it, p)) || g.items.find(it => it.tier === "land");
+    const lText = askLine(land);
+    if (lText && !say.includes(lText)) text = join(say, lText);
+  } else if (dot === "off") {
+    const extra = p.state === "crashed" && p.why && p.why !== say ? p.why : of.full_send_status && of.full_send_status !== say ? of.full_send_status : "";
+    if (extra) text = join(say, extra);
+  } else if (dot === "back") {
+    text = join(`Sent back to ${stage}`, say);
+  } else if (!wait && of.full_send_status && of.full_send_status !== say) {
+    text = join(say, of.full_send_status);
+  }
+  const aState = a?.type ? {working: "working", waiting: "waiting on you", idle: "idle", crashed: "stopped"}[a.state] : "";
+  const agentSay = a?.type ? (aState ? `${fsWho(a.type)}, ${aState}` : fsWho(a.type)) : "";
+  const sinceChief = num(of.full_send_since) || num(p.full_send_since), had = sinceChief ? rwyFor(of) || rwyFor(p) : "";
+  const withChief = sinceChief ? (had === "now" ? "Since just now" : `${had} (since ${fsDayClock(sinceChief)})`) : "";
+  return {title: short(goalTitle(p), 80), status, when, took: held, text, rows: [
+    ["Dot", colour],
+    ["Stage", `${stage} (${t.stage + 1} of ${RWY_STAGES.length})`],
+    ["Agent", agentSay],
+    ["Moved", moved ? `Forward since ${fsDayClock(since)}` : t.back ? `Back since ${fsDayClock(since)}` : ""],
+    ["With Chief", withChief],
+    ["Goal", g.ps.length > 1 ? `${g.title} (${g.cur.n} of ${g.cur.of} parts merged)` : ""]]};
+}
 function rwyTrackEl({p, g, t}, since, top){
   const part = rwyPart(g, p), {kind, say, parked} = part, title = goalTitle(p), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && !parked && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
   const back = sentBack(part, t), dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
   const id = fsTwin(p), on = ui.goal === id, flip = () => openGoal(on ? null : id);
+  const dotWord = RWY_DOT_META[dot]?.short || "Grey dot", dotStatus = RWY_DOT_META[dot]?.status[2] || (part.wait ? "Waiting" : "On track");
+  const dotEl = Object.assign(h("span", {id: "rwy-dot-" + cssId(id), class: "rwydot", role: "img", tabindex: "0", "data-tip": "",
+    "aria-label": `${title} · ${dotStatus} · ${dotWord} · ${RWY_STAGES[t.stage]}`, style: `left:${pc(t.now)}`},
+    h("i", {class: "d" + (dot && " k-" + dot), "aria-hidden": "true"})),
+    {_tip: () => rwyTipDot(p, g, t, since, part, Date.now() / 1000)});
   return h("li", {class: "rwytrack" + (on ? " open" : ""), onclick: e => { if (!e.target.closest("a, button, .rwytrail")) flip() }},
     h("div", {class: "rwyt0"}, prSlot(p.mr), h("button", {type: "button", id: "tr-" + cssId(id), class: "rwyname", "aria-expanded": String(on), title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: flip}, title), icon(on ? "chevron-down" : "chevron-right", 12)),
-    h("div", {class: "rwyline", role: "img", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a"}), h("i", {class: "b", style: `width:${pc(t.was)}`}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`}) : null, h("i", {class: "d" + (dot && " k-" + dot), style: `left:${pc(t.now)}`})),
+    h("div", {class: "rwyline", role: "group", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a", "aria-hidden": "true"}), h("i", {class: "b", style: `width:${pc(t.was)}`, "aria-hidden": "true"}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`, "aria-hidden": "true"}) : null, dotEl),
     h("div", {class: "rwysay" + (parked ? " pk" : ""), title: text}, held ? `${text}, ${held}` : text, parked ? h("button", {type: "button", id: "tu-" + cssId(id), class: "btn sm", "aria-label": `Unpark ${title}`, onclick: () => { ui.runwayAt = Date.now(); park([p], false); document.getElementById("tr-" + cssId(id))?.focus({preventScroll: true}) }}, "Unpark") : null), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
     h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)),  // a double-click's second would send back the row that slid up
     on ? h("div", {class: "rwytrail"}, rwyTrail(p, g, top)) : null);
@@ -8527,7 +8594,6 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.snap && !ui.page && ui.view === "overview" && main.querySelector(":scope > .whead,:scope > .empty")) main._ov = {size: mainSize(main), drill: ui.drill};
   if (ui.fsDrag && !fsDragOn(ui.fsDrag)) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
-  fsTipSync();
   if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
   main.scrollTop = top; rwyKeepPlace(main, top);
   hexAfter(main, was);
@@ -8541,6 +8607,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     if (fsv2.dataset.k === "fleet" && prevFsK !== "fleet" && ui.fsFleetTop != null) { ui.fsPb = ["fleet", ui.fsFleetTop]; ui.fsFleetTop = null }
     if (pb && ui.fsPb && fsv2.dataset.k === ui.fsPb[0]) pb.scrollTop = ui.fsPb[1];
   }  // ponytail: matched by order; key them if a layout ever reorders logs
+  fsTipSync();
   // a Full send row, Retry: never focus() with the keys in the composer; a Connect that now waits hands it to its Copy beside it
   if (fid) keysHere(() => {
     if (main._screen !== screen || inDialog(false)) return;
@@ -8571,7 +8638,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
     // whatever else a refresh took off a page or Full send's log: a control there that is always drawn and that a second Enter can safely press
     if (!fi || fi.disabled) fi = ui.page ? !ui.page.goal && document.getElementById("wp-goal") || main.querySelector(".wtabs [aria-selected='true']")
       : ui.view === "fullsend" ? document.getElementById("fs-close") : fi;
-    if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fi.focus({preventScroll: true}); if (quiet) ui.cardBack = false; caretBack(fi, fsel) }
+    if (fi && !fi.disabled && main.contains(fi) && fi !== document.activeElement) { const quiet = fi.matches?.(NAV); if (quiet) ui.cardBack = true; fstRestoring = true; fi.focus({preventScroll: true}); fstRestoring = false; if (quiet) ui.cardBack = false; caretBack(fi, fsel) }
   });
   if (fname && keysAway && navEl(fname, fkey)) { if (document.activeElement === fe) fe.blur(); ringLater = fname; ringKeyLater = fkey }  // the keys are elsewhere: rung once they're back (a reused cell/row still held focus until blurred)
   else if (ringLater && !navEl(ringLater, ringKeyLater)) { ringLater = ""; ringKeyLater = null }  // its workspace is gone (or out of view): nothing waits

@@ -3541,6 +3541,195 @@ test("Runway: a relaunch opens the goal you had open, whichever host's board com
     } finally { await g.close() }
   }
 });
+test("Runway: hovering each track dot explains the workspace state and what its colour and shape mean, without guessing", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+    const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 5400, steps, step, step_index: steps.indexOf(step),
+      mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
+    const evil = "<img src=x onerror=window.__pwned=1>";
+    const s = {ts: 1, scanned: 1, pucks: [
+      mk("on-track", "Build cache", 10, "mr_open", {full_send_status: "Writing tests", activity: [{ts: now - 300, kind: "stage", summary: "(new) → 1.1 mr_open/agent", ok: true}]}),
+      mk("wait-pr", "Stacked fix", 11, "threads", {auto_parked: true, owner: "dependency", action: "parked until #12 merges", agent: {state: "idle", type: ""}}),
+      mk("sent-back", "Fix parser", 12, "threads", {full_send_since: 0, agent: {state: "working", type: "codex"}, activity: [{ts: now - 120, kind: "stage", summary: "3.4 verified/agent → 2.2 threads/agent", ok: true}, {ts: now - 7200, kind: "stage", summary: "(new) → 3.4 verified/agent", ok: true}]}),
+      mk("needs-ask", "Pick store", 13, "ci_green", {state: "needs", agent: {state: "idle", type: "claude"}}),
+      mk("needs-park", "Paused job", 14, "ci_green", {state: "queued", hidden: true, agent: {state: "idle", type: ""}}),
+      mk("your-move", "Ready ship", 15, "merge", {state: "raised", why: "Ready for you", agent: {state: "idle", type: "claude"}}),
+      mk("off-track", "Broken run", 16, "verified", {state: "crashed", why: "Worker exited 1", agent: {state: "crashed", type: "claude"}}),
+    ]};
+    await p.evaluate(([s, since, evil]) => {
+      localStorage.setItem("runway", JSON.stringify({since, seen: since + 1800, at: Date.now()}));
+      mc.update(s);
+      mc.decisions({pings: [{id: "q-ask", text: `Which store? ${evil}`, options: ["SQLite", "Postgres"], ws: ["needs-ask"], ts: since + 600}]});
+    }, [s, now - 3600, evil]);
+    const dotFor = name => `li.rwytrack:has(.rwyname:text-is("${name}")) .rwydot`;
+    const sizes = await p.$$eval("li.rwytrack .rwydot", es => es.map(e => { const r = e.getBoundingClientRect(); return r.width >= 24 && r.height >= 24 }));
+    assert.ok(sizes.length === 7 && sizes.every(Boolean), "every Runway dot has at least a 24px hit target");
+
+    const tTrack = await hoverTip(p, dotFor("Build cache"));
+    assert.equal(tTrack.title, "Build cache");
+    assert.equal(tTrack.status, "On track");
+    assert.match(tTrack.text, /Being built\. Writing tests/);
+    assert.match(tTrack.rows.Dot, /^Grey dot:.*nothing needs you/i);
+    assert.equal(tTrack.rows.Stage, "Build (1 of 5)");
+    assert.equal(tTrack.rows.Agent, "Claude Code, working");
+    assert.match(tTrack.rows.Moved, /^Forward since /);
+    assert.match(tTrack.rows["With Chief"], /since /);
+    assert.ok(tTrack.inside && !tTrack.scrolls);
+    assert.equal(await p.locator("#fstip button, #fstip a").count(), 0);
+    // pointer can move onto the tip without closing it (WCAG 1.4.13)
+    await p.mouse.move(tTrack.box[0] + 24, tTrack.box[1] + 24, {steps: 3}); await p.waitForTimeout(350);
+    assert.ok(await tipOf(p), "moving pointer onto the Runway dot tip kept it open");
+
+    const tWait = await hoverTip(p, dotFor("Stacked fix"));
+    assert.equal(tWait.status, "Waiting");
+    assert.match(tWait.text, /Waiting on #12 to merge/);
+    assert.match(tWait.rows.Dot, /^Grey dot: waiting calmly/i);
+    assert.equal(tWait.rows.Agent, undefined, "does not invent an agent when none is known");
+
+    const tBack = await hoverTip(p, dotFor("Fix parser"));
+    assert.equal(tBack.status, "Sent back");
+    assert.match(tBack.text, /^Sent back to Review\. Working through review comments/);
+    assert.match(tBack.rows.Dot, /^Hollow grey circle: sent back to an earlier stage/i);
+    assert.equal(tBack.rows.Stage, "Review (2 of 5)");
+    assert.equal(tBack.rows.Agent, "Codex, working");
+    assert.match(tBack.rows.Moved, /^Back since /);
+    assert.equal(tBack.rows["With Chief"], undefined, "does not invent With Chief time when unknown");
+
+    const tAsk = await hoverTip(p, dotFor("Pick store"));
+    assert.equal(tAsk.status, "Needs you");
+    assert.match(tAsk.text, /Waiting on your answer: Which store\?/);
+    assert.ok(tAsk.text.includes(evil), "raw text stays escaped text");
+    assert.equal(await p.evaluate(() => window.__pwned || document.querySelectorAll("#fstip img").length), 0);
+    assert.match(tAsk.rows.Dot, /^Amber diamond: needs your answer/i);
+    assert.equal(tAsk.rows.Stage, "Check (3 of 5)");
+
+    const tPark = await hoverTip(p, dotFor("Paused job"));
+    assert.equal(tPark.status, "Needs you");
+    assert.match(tPark.text, /Parked\. Nothing happens until you unpark it/);
+    assert.match(tPark.rows.Dot, /^Amber diamond: needs you\. Unpark it/i);
+
+    const tMove = await hoverTip(p, dotFor("Ready ship"));
+    assert.equal(tMove.status, "Your move");
+    assert.match(tMove.text, /Ready for you/);
+    assert.match(tMove.rows.Dot, /^Yellow diamond: ready for your move/i);
+    assert.equal(tMove.rows.Stage, "Merge (5 of 5)");
+
+    const tOff = await hoverTip(p, dotFor("Broken run"));
+    assert.equal(tOff.status, "Off track");
+    assert.match(tOff.text, /Its agent stopped unexpectedly\. Worker exited 1/);
+    assert.match(tOff.rows.Dot, /^Red dot: off track/i);
+    assert.equal(tOff.rows.Stage, "Try it out (4 of 5)");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: track dot tooltip opens on keyboard focus, Escape dismisses only the tip, and board refreshes update it in place", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+    const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 3600, steps, step, step_index: steps.indexOf(step),
+      mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
+    const base = {ts: 1, scanned: 1, pucks: [
+      mk("alpha", "Alpha work", 21, "mr_open"),
+      ...Array.from({length: 25}, (_, i) => mk("fill-" + i, "Filler " + i, 100 + i, "ci_green")),
+      mk("omega", "Omega work", 22, "merge"),
+    ]};
+    await p.evaluate(s => mc.update(s), base);
+    // open Alpha's row, then Tab from its name button onto its dot
+    await p.click('li.rwytrack .rwyname:text-is("Alpha work")');
+    await p.focus('li.rwytrack .rwyname:text-is("Alpha work")');
+    await p.keyboard.press("Tab");
+    const focused = await p.evaluate(() => [document.activeElement.id, document.activeElement.className, document.activeElement.getAttribute("aria-describedby"), getComputedStyle(document.activeElement).boxShadow]);
+    assert.equal(focused[1], "rwydot", "Tab reaches the track dot");
+    assert.equal(focused[2], "fstip");
+    assert.notEqual(focused[3], "none", "focused dot shows focus ring");
+    const t1 = await tipOf(p);
+    assert.ok(t1 && t1.inside && t1.title === "Alpha work" && t1.status === "On track");
+
+    // Escape closes only the tooltip, keeps focus on the dot and leaves the row open
+    await p.keyboard.press("Escape");
+    assert.equal(await tipOf(p), null);
+    assert.equal(await p.evaluate(() => document.activeElement.id), focused[0]);
+    assert.equal(await p.locator("li.rwytrack.open").count(), 1, "Escape did not close the open row");
+
+    // Tab away then Shift+Tab back reopens the tooltip
+    await p.keyboard.press("Tab");
+    assert.equal(await tipOf(p), null);
+    await p.keyboard.press("Shift+Tab");
+    assert.equal((await tipOf(p))?.title, "Alpha work");
+
+    // Board refresh while focused updates the tooltip in place and keeps focus on the dot
+    const next = structuredClone(base);
+    next.ts = 2; next.scanned = 2;
+    Object.assign(next.pucks[0], {state: "needs", step: "ci_green", step_index: 2, agent: {state: "waiting", type: "claude", last: "Run slow tests?"}, why: "Run slow tests?"});
+    await p.evaluate(s => mc.update(s), next);
+    const t2 = await tipOf(p);
+    assert.equal(await p.evaluate(() => document.activeElement.id), focused[0], "refresh kept keyboard focus on the dot");
+    assert.equal(await p.getAttribute("#" + focused[0], "aria-describedby"), "fstip");
+    assert.equal(t2?.status, "Needs you");
+    assert.match(t2?.rows.Dot || "", /^Amber diamond:/);
+    assert.match(t2?.text || "", /Run slow tests\?/);
+
+    // Refresh while hovered and scrolled down keeps tip aligned near the scrolled dot and updates facts
+    await p.keyboard.press("Escape");
+    await p.evaluate(() => { document.getElementById("main").scrollTop = 600 });
+    const tOmega = await hoverTip(p, 'li.rwytrack:has(.rwyname:text-is("Omega work")) .rwydot');
+    assert.equal(tOmega.status, "On track");
+    const omegaNext = structuredClone(next);
+    omegaNext.ts = 3; omegaNext.scanned = 3;
+    const om = omegaNext.pucks.find(x => x.name === "omega");
+    Object.assign(om, {state: "crashed", why: "Tests timed out", agent: {state: "crashed", type: "claude"}});
+    await p.evaluate(s => mc.update(s), omegaNext);
+    const tOmega2 = await tipOf(p);
+    const dotBox = await p.locator('li.rwytrack:has(.rwyname:text-is("Omega work")) .rwydot').boundingBox();
+    assert.equal(tOmega2?.status, "Off track");
+    assert.match(tOmega2?.rows.Dot || "", /^Red dot:/);
+    assert.ok(tOmega2.inside && Math.abs(tOmega2.box[1] - dotBox.y) < 260, `tip stayed near scrolled dot: tip=${tOmega2.box[1]}, dot=${dotBox.y}`);
+
+    // Workspace leaving Runway closes its tooltip cleanly
+    const gone = structuredClone(omegaNext);
+    gone.ts = 4; gone.scanned = 4;
+    gone.pucks = gone.pucks.filter(x => x.name !== "omega");
+    await p.evaluate(s => mc.update(s), gone);
+    assert.equal(await tipOf(p), null, "tip closed when its workspace left Runway");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: track dot tooltips stay whole inside narrow and wide windows in light and dark mode, including snoozed questions", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), steps = ["mr_open", "threads", "ci_green", "verified", "merge"];
+    const mk = (name, title, iid, step, over = {}) => ({...puck(name, title, "working"), full_send: true, full_send_since: now - 1800, steps, step, step_index: steps.indexOf(step),
+      mr: {iid, state: "opened", title, source_branch: "b-" + name, target_branch: "main", role: "author"}, ...over});
+    const s = {ts: 1, scanned: 1, pucks: [
+      mk("left-edge", "Early build", 30, "mr_open"),
+      mk("snoozed-ws", "Snoozed ask", 31, "ci_green", {state: "needs", agent: {state: "idle", type: "claude"}}),
+      mk("right-edge", "Final merge", 32, "merge", {state: "raised", why: "Ready to merge"}),
+    ]};
+    await p.evaluate(s => {
+      mc.update(s);
+      mc.decisions({pings: [{id: "q-snz", text: "Deploy to prod?", options: ["Yes", "No"], ws: ["snoozed-ws"], ts: 100}]});
+    }, s);
+    await p.click(".rwycard button:has-text('Details…')");
+    await p.keyboard.press("z");
+    await p.keyboard.press("Escape");
+    for (const [width, height] of [[480, 760], [1280, 800]]) {
+      await resizeTo(p, width, height);
+      for (const colorScheme of ["light", "dark"]) {
+        await p.emulateMedia({colorScheme});
+        for (const name of ["Early build", "Snoozed ask", "Final merge"]) {
+          const t = await hoverTip(p, `li.rwytrack:has(.rwyname:text-is("${name}")) .rwydot`);
+          assert.ok(t && t.inside && !t.scrolls, `${name} cut off at ${width}x${height} ${colorScheme}: ${JSON.stringify(t?.box)}`);
+          if (name === "Snoozed ask") {
+            assert.match(t.text, /\(snoozed\): Deploy to prod\?/);
+            assert.match(t.rows.Dot, /^Amber diamond:/);
+          }
+        }
+      }
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 /* ---------- Full send ---------- */
 const fsSnap = (over = {}) => {  // plan-a needs you, plan-b works, plan-c is Chief's
   const s = JSON.parse(JSON.stringify(SNAP));
