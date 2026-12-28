@@ -235,26 +235,38 @@ def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_pa
     cfg = {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"], "allow_workers": False}
     ran = []
 
-    def unreachable(target, *_a, **_k):
-        ran.append(target)
-        return {"ok": False, "gates": [], "telemetry": {"ssh_rc": 255}}
+    def remote(target, _r, _o, gates, *_a, **_k):
+        ran.append((target, gates))
+        if target == "mini":
+            return {"ok": False, "gates": [], "telemetry": {"ssh_rc": 255}}
+        return {"ok": True, "gates": [{"name": g, "ok": True} for g in gates]}
 
-    def run(gates):
+    def run(gates, shots=False):
         ran.clear()
-        tryout._run_remote_with_failover("mini", ["mini", "spare"], tmp_path, tmp_path / "out", gates, "macos", "~/x", cfg, False, False)
-        return list(ran)
+        return tryout._run_remote_with_failover("mini", ["mini", "spare"], tmp_path, tmp_path / "out", gates, "macos", "~/x", cfg, False, shots)
 
-    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=unreachable), \
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=remote), \
          mock.patch.object(tryout, "exec_local", side_effect=AssertionError("ran the app here")), \
          mock.patch.object(tryout, "_is_this_machine", return_value=False):
-        assert run(["test-ui"]) == ["mini"]
-        assert run(["test-ios"]) == ["mini", "spare"]
+        run(["test-ui"])
+        assert ran == [("mini", ["test-ui"])]
+        assert run(["test-ios"])["ok"] and ran == [("mini", ["test-ios"]), ("spare", ["test-ios"])]
+        # A mixed batch: the jobs that open no windows still move, and what can't is said, not passed.
+        b = run(["typecheck", "test-ui"], shots=True)
+        assert ran == [("mini", ["typecheck", "test-ui"]), ("spare", ["typecheck"])]
+        assert b["ok"] is False and [g["name"] for g in b["gates"]] == ["typecheck"]
+        assert [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`", "screenshots"]
 
 
-@pytest.mark.parametrize("here", [False, True])
-def test_with_no_desktop_on_any_host_the_app_opens_nowhere(env, tmp_path, monkeypatch, here):
-    home, tryout, _ = env
-    (home / "config.json").write_text(json.dumps({"tryout": {"host": "spare", "windowless_hosts": ["spare"], "allow_workers": False}}))
+@pytest.mark.parametrize("here, day_worker", [(False, False), (True, False), (False, True)])
+def test_with_no_desktop_on_any_host_the_app_opens_nowhere(env, tmp_path, monkeypatch, here, day_worker):
+    home, tryout, tw = env
+    (home / "config.json").write_text(json.dumps({"tryout": {"host": "spare", "windowless_hosts": ["spare"], "allow_workers": day_worker}}))
+    if day_worker:  # a Mac that takes no app jobs by day is no desktop either
+        _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=False)
+        assert tryout.configured_hosts(tryout.load_config(tmp_path)) == ["spare", "worker:macbook"]
+        monkeypatch.setattr(tryout, "_probe_host_slot", lambda h, _r, _p, _m, win: {
+            "host": h, "reachable": True, "busy": False, "eligible": h == "spare" or not win})
     monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
     ran = []
 
