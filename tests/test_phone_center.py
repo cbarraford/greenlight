@@ -207,9 +207,10 @@ def test_words_that_do_the_macs_part_arent_typed(agent, text):
     *((f"Next step: merge main and PR 7{more}", "yes", "held") for more in ("\n\nTests passed. Proceed?", "\nChecks are green.\n\nShall I proceed?")),
     ("Next step: merge PR 7. So what I proposed sounds good to you?", "yes", "held"), ("Should I merge main and PR 7's changes into release?", "yes", "held"),
     ("Should I merge from main into production?", "yes", "held"), ("Should I merge the main branch into this one?", "yes", "sent"),
-    ("Say go and I'll turn on extra usage.", "go", "held"), ("Shall I merge PR 7?", "You have my permission", "held"), ("Shall I merge PR 7?", "I looked at it and you have my permission", "held"), ("Shall I merge PR 7?", "Permission granted", "held"),
-    *(("Shall I merge PR 7?", t, "sent") for t in ("update the docs first", "run the tests again", "No, you do not have my permission", "you don't have my permission", "Fix the file permission bug in the uploader first")),
-    ("Did you merge PR 7?", "yes", "sent"), ("I can merge it later.\n\nI updated the header.\n\nWhat title do you want?", "Faster menu", "sent"),
+    ("Say go and I'll turn on extra usage.", "go", "held"), ("Shall I merge PR 7?", "You have my permission", "held"), ("Shall I merge PR 7?", "I looked at it and you have my permission", "held"), *(("Shall I merge PR 7?", t, "held") for t in ("Permission granted, and thanks for checking", "You have permission", "You've got my permission", "I give you permission", "I grant you permission to continue", "Go right ahead", "You may continue")),
+    *(("Shall I merge PR 7?", t, "sent") for t in ("update the docs first", "run the tests again", "No, you do not have my permission", "you don't have my permission", "Don't merge it until you have my approval", "Not until you have my approval", "Wait until you have my ok", "Fix the file permission bug in the uploader first")),
+    *((f"Did you merge PR 7?{q}", "yes", "held") for q in ("", " Or should I do it now?", " Should I go ahead?", "\n\nProceed?", " I can do it now if you want.")),
+    *((f"I can merge it later.\n\nI updated the header.\n\n{q}", "Faster menu", "sent") for q in ("What title do you want?", "Which colour would you like?", "How do you want it to look?", "So which tests should we have?")),
     ("Next step: merge PR 7. Should I execute that plan?", "yes", "held"), ("Did you merge PR 7 or should I do it now?", "yes", "held"), ("Reply yes and I won't stop. I'll allow all of them.", "yes", "held"),
     ("Fixed the menu. Let me know if you hit more merge conflicts.", "now update the docs", "sent"), ("I can add an approval step to the form later.", "now update the docs", "sent"),
     ("I'll always show the title now.", "make it bold", "sent")])

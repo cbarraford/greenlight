@@ -41,9 +41,13 @@ MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_r
 TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()(?:\d+[hms]\s?)+")  # "✻ Waiting for 2 background agents… (3m 12s)"
 CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")  # its question's own "esc to interrupt", however it wraps
 # What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
-NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel|i\s+(?:don['’]t|do not)\s+(?:approve|agree|want))\b", re.I)
+NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel)\b", re.I)
 YES = re.compile(r"^\W*(?:i\s+(?:do\s+)?)?(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm|approve|agree)\b|[,;.!]\s*yes\b|"
-                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|have my (?:permission|approval|consent|blessing|okay|ok)|permission granted|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
+                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
+# A yes that gives leave, unless there's a no or a condition in it: "Not until you have my approval"
+GRANTS = re.compile(r"\b(?:have|got|give|grant)\b(?:\s+[\w'’]+){0,2}\s+(?:permission|approval|consent|blessing|okay|ok)\b|\bpermission granted\b|"
+                    r"\bgo right ahead\b|\byou (?:may|can) (?:continue|start|begin|go)\b", re.I)
+REFUSES = re.compile(r"\b(?:no|not|never|until|unless|wait|before|first)\b|n['’]t\b", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 
@@ -171,7 +175,7 @@ def _message(ag: dict[str, Any]) -> str:
 
 
 def _agrees(text: str) -> bool:
-    return bool(YES.search(text)) or len(text.split()) < 3 and not NO.search(text)
+    return bool(YES.search(text)) or bool(GRANTS.search(text)) and not REFUSES.search(text) or len(text.split()) < 3 and not NO.search(text)
 
 
 def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:

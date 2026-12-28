@@ -109,7 +109,7 @@ def words_held(question: str, waiting: bool = True) -> str | None:
     """Why this can't be answered in words from the phone, where a bare "yes" would be the Mac's yes: the last sentences that ask, each with
     the one before it, and what its last paragraph waits to hear, count, not all it reported. What waits for you asks in its last sentence,
     however it's put; a finished agent's may only report."""
-    question = ASKED_BACK.sub("work?", NOT_LANDING.sub("work", question.strip()))
+    question = NOT_LANDING.sub("work", question.strip())
     said = [x for x in re.split(r"(?<=[.!?])\s+|\n+", question) if x.strip()]
     ends = [i for i, x in enumerate(said) if ASKS.search(x) or waiting and i == len(said) - 1][-3:]
     asked = " ".join(x for i in ends for x in said[max(0, i - 1):i + 1])
@@ -119,7 +119,7 @@ def words_held(question: str, waiting: bool = True) -> str | None:
 def _waits_to_land(question: str) -> bool:
     """Whether a "go on" would land something, by the last questions, or by what the last paragraph waits to hear without asking."""
     asked = " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
-    paras = re.split(r"\n\s*\n", question)
+    paras = re.split(r"\n\s*\n", ASKED_BACK.sub("work?", question))
 
     def said(part: str) -> list[str]:
         return [x.strip(" *_`\"'()•-") for x in re.split(r"(?<=[.!?])[*_`\"')]*\s+|\n", part)]
