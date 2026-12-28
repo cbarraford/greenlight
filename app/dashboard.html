@@ -6419,6 +6419,7 @@ function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and
     ["With Chief", withChief],
     ["Goal", g.ps.length > 1 ? `${g.title} (${g.cur.n} of ${g.cur.of} parts merged)` : ""]]};
 }
+const rwyTip = ({p, g, t}, since) => () => rwyTipDot(p, g, t, since, rwyPart(g, p), Date.now() / 1000);  // worked out only as it opens: a board with 100 tracks comes every few seconds
 function rwyTrackEl({p, g, t}, since, top){
   const part = rwyPart(g, p), {say, parked} = part, title = goalTitle(p), {dot, back, held, moved} = rwyDot(p, g, t, part, Date.now() / 1000), had = rwyFor(p), pc = x => `${(x * 100).toFixed(1)}%`;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
@@ -6427,7 +6428,7 @@ function rwyTrackEl({p, g, t}, since, top){
   const dotEl = Object.assign(h("span", {id: "rwy-dot-" + cssId(id), class: "rwydot", role: "img", tabindex: "0", "data-tip": "",
     "aria-label": `${title} · ${dotStatus} · ${dotWord} · ${RWY_STAGES[t.stage]}`, style: `left:${pc(t.now)}`},
     h("i", {class: "d" + (dot && " k-" + dot), "aria-hidden": "true"})),
-    {_tip: () => rwyTipDot(p, g, t, since, part, Date.now() / 1000)});
+    {_tip: rwyTip({p, g, t}, since)});
   return h("li", {class: "rwytrack" + (on ? " open" : ""), onclick: e => { if (!e.target.closest("a, button, .rwytrail")) flip() }},
     h("div", {class: "rwyt0"}, prSlot(p.mr), h("button", {type: "button", id: "tr-" + cssId(id), class: "rwyname", "aria-expanded": String(on), title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: flip}, title), icon(on ? "chevron-down" : "chevron-right", 12)),
     h("div", {class: "rwyline", role: "group", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a", "aria-hidden": "true"}), h("i", {class: "b", style: `width:${pc(t.was)}`, "aria-hidden": "true"}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`, "aria-hidden": "true"}) : null, dotEl),
@@ -6516,16 +6517,15 @@ function runwaySig(s){
     tracks.map(({p, g, t}) => {
       const part1 = rwyPart(g, p), own = g.items.filter(it => it.tier !== "land");
       return [rwyHostKey(p), g.held.map(rwyHostKey), goalTitle(p), g.title, g.ps.length, p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "",
-        t.stage, t.now.toFixed(4), t.was.toFixed(4), t.back, t.at, part1.kind, part1.say, !!part1.parked,
-        rwyFor(p), num(p.full_send_since), own.map(it => num(it.ts)), ui.goal === fsTwin(p),
-        {...rwyTipDot(p, g, t, since, part1, now), took: ""}];  // its dot's tip reads what it was drawn with, so all it says counts here; not how long, which it works out as it opens
+        t.stage, t.now.toFixed(4), t.was.toFixed(4), t.back, t.at, part1.kind, part1.say, !!part1.parked, !!part1.wait,
+        rwyFor(p), num(p.full_send_since), own.map(it => num(it.ts)), ui.goal === fsTwin(p)];  // what only its dot's tip says stays out: an unchanged page gets fresh tips instead (rwyTip)
     }),
     open ? [ui.goal, ui.rwyPicked, ui.fsFilter, ui.fsWin || "", ui.fsCardWin || "", !!ui.fsLegend,
       openOf ? ui.fsRanges[fsId(openOf)] || null : null, open.cur,
       open.ps.map(q => [rwyHostKey(q), goalTitle(q), q.mr?.iid || 0, q.mr?.ref || "", open.part.get(q)?.say || "", open.chief.includes(q)]),
       openP ? [openP.name, openP._runHost || "", openP.path || "", openP.resume || null, basementTip(openP)] : null,
       openOf ? [openOf._runHost || "", openOf.full_send_status || "", openOf.asked || null, openOf.why || "",
-        asksYou(openOf), asking(openOf) ? agentAsk(openOf) : "", fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
+        asksYou(openOf), asking(openOf) ? agentAsk(openOf) : "", openOf.agent?.state || "", openOf.agent?.type || "", num(openOf.full_send_since), fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
       openP ? trailAsks(openP, open).map(x => [x.own, x.it === (find ? null : ask), rwyAskSig(x.it, open, now)]) : null,
       fsPucks().map(x => [x.name, arr(x.activity).length])] : null,
     backEl ? [ui.rwyBack?.title, ui.rwyBack?.ks] : null,
@@ -6570,7 +6570,10 @@ function renderRunway(main, keep, liveRwy){  // returns where to leave the scrol
   const openOf = openP ? chiefCopy(openP) : null;
   const rwySig = runwaySig({now, head, sub, noGoals, bad, say, find, hits, more1, reviews, since, ask, askGoal: goalOf(ask), next, tracks, open, openP, openOf, backEl,
     clearedAt, hidden, tucked, allMergedMatches, undo, merged, some, folds, shut, rows, calls, allCallMatches, shownCalls});
-  if (liveRwy && liveRwy._rwySig === rwySig) return open && away ? away.top : keep;
+  if (liveRwy && liveRwy._rwySig === rwySig) {
+    liveRwy.querySelectorAll(".rwydot").forEach((dot, i) => { dot._tip = rwyTip(tracks[i], since) });  // same tracks, same order: nothing drawn changed, but a tip also says what the row doesn't
+    return open && away ? away.top : keep;
+  }
   const runwayEmpty = () => {
     const [ic, h2, body, btn] = find
       ? ["search", "Nothing on Runway matches", more1 ? `${more1} workspace${more1 > 1 ? "s" : ""} in Center ${more1 > 1 ? "match" : "matches"}.` : "Center's search looks through every workspace.", h("button", {type: "button", id: "rwy-center", class: "btn", onclick: () => toView("overview")}, "Search in Center")]

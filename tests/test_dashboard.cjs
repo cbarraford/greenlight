@@ -3855,10 +3855,33 @@ test("Runway: a closed row's dot tip follows facts only the tip shows, under a s
     t = await tipOf(p);
     assert.match(t.text, /Writing docs$/, "the open tip kept the old status"); assert.equal(t.rows.Agent, "Claude Code, idle");
     assert.equal(await say(), row, "the row itself says the same words, so only the tip could show it");
+    assert.equal(await p.evaluate(() => document.querySelector("#main > .rwy") === window.__rwy), true, "only the tip's words changed: the page isn't redrawn for them");
     await p.mouse.move(4, 4); await p.waitForFunction(() => !document.getElementById("fstip"));
     await show(working, 4);
     t = await hoverTip(p, dotOf("First work"));
     assert.match(t.text, /Writing tests$/, "a tip opened after the refresh told the old status"); assert.equal(t.rows.Agent, "Claude Code, working");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: an open row's timeline follows its agent stopping, and when the host Chief drives took it, though the row says the same", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), agent = state => ({state, type: "claude"});
+    const mine = {...dotPuck("one", "First work", 1, "threads", {agent: agent("working"), activity: [{ts: now - 600, kind: "stage", summary: "2.1 reviewed/agent → 2.2 threads/agent", ok: true}]}), _runHost: "box1"};
+    const show = (pucks, n) => p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [pucks, n]);
+    const seen = () => p.evaluate(() => { const r = document.querySelector("#main > .rwy"), was = window.__rwy; window.__rwy = r; return [r !== was, r.querySelector("li.rwytrack .rwysay").textContent] });
+    await p.evaluate(t => { Date.now = () => t }, now * 1000);  // Runway redraws as each minute turns: not in this test
+    await show([mine], 1);
+    await p.click('li.rwytrack .rwyname:text-is("First work")');
+    const [, say] = await seen();
+    await show([mine], 2); assert.deepEqual(await seen(), [false, say], "nothing changed: not redrawn");
+    await show([{...mine, agent: agent("idle")}], 3); assert.deepEqual(await seen(), [true, say], "its timeline still counts an agent that stopped");
+    // the copy on another host stands for the row; the timeline is the driven copy's
+    const other = {...mine, _runHost: "box2", state: "needs", full_send: false, full_send_since: 0};
+    await show([mine, other], 4);
+    assert.equal(await p.evaluate(() => { const g = runwayGoals().goals[0], q = g.chief[0]; return q._runHost + " " + chiefCopy(q)._runHost }), "box2 box1", "the fixture: the other host's copy stands for it");
+    const [, both] = await seen();
+    await show([{...mine, full_send_since: now - 7200}, other], 5); assert.deepEqual(await seen(), [true, both], "its timeline still starts when Chief had it before");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
