@@ -452,6 +452,7 @@ def secrets(text, diff=False):
 
 TEST_FILE_RE = re.compile(r"(^|/)(tests?|spec|__tests__)/|(_test|_spec|\.test|\.spec)\.\w+$|(^|/)test_[^/]*$")
 WEAK_RE = re.compile(r"\b(skip|xfail|skipIf|skipUnless|pytest\.mark\.skip|t\.Skip|it\.skip|describe\.skip|xit|\.only\(|@Disabled|@Ignore)\b")
+AGENT_FLAG_RE = re.compile(r"--dangerously-skip-permissions(?![\w-])")  # Claude's own flag: the "skip" in it skips no test
 ASSERT_RE = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal)\w*)\b")
 
 
@@ -480,7 +481,7 @@ def test_signals(diff):
             add += bool(assertion)
             # An expected string is data. Still flag a directive or call elsewhere on the same line.
             signal = re.sub(r"""(?:==|!=)\s*(["'])skip\1|(["'])skip\2\s*(?:==|!=)""", "", line) if assertion else line
-            if WEAK_RE.search(signal):
+            if WEAK_RE.search(AGENT_FLAG_RE.sub("", signal)):
                 skips.append(f"{f}: {line[1:].strip()[:100]}")
     if not (rm or add or skips):
         return ""

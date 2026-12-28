@@ -385,6 +385,16 @@ assert "Skip/only added:" in audit.test_signals(outcome + skip_diff)
 assert "Skip/only added:" in audit.test_signals(outcome.rstrip() + ' or pytest.skip("unavailable")\n')
 gone = "diff --git a/tests/test_y.py b/tests/test_y.py\ndeleted file mode 100644\n--- a/tests/test_y.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-def test_y():\n-    assert y()\n"
 assert audit.test_signals(gone) == "Test files: 1 assertion lines removed, 0 added."  # deleting the whole test file counts
+flag = """diff --git a/tests/test_argv.py b/tests/test_argv.py
+--- a/tests/test_argv.py
++++ b/tests/test_argv.py
+@@ -1,0 +1,1 @@
++    assert "--dangerously-skip-permissions" not in argv
+"""
+assert audit.test_signals(flag) == "Test files: 0 assertion lines removed, 1 added."  # the word is in a flag's name: no test is skipped
+assert "Skip/only added:" in audit.test_signals(flag.rstrip() + ' or pytest.skip("unavailable")\n')
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--skip"))
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--dangerously-skip-permissions-tests"))
 sql = "diff --git a/tests/q.sql b/tests/q.sql\n--- a/tests/q.sql\n+++ b/tests/q.sql\n@@ -1,2 +1,1 @@\n--- assert rows\n-select 1;\n"
 assert audit.test_signals(sql) == "Test files: 1 assertion lines removed, 0 added."  # a removed "-- ..." line isn't a header
 calls.clear()
