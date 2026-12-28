@@ -516,4 +516,110 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         check("session: ChatScrollObserver cancels stale pendingRestore after clear() when chat later grows",
               hadSeeded && c.savedScroll == nil && maxY > 400 && clipY > maxY - 60)
     }
+
+    // 10. DotField rendering: starts from injected random dot, stays still under Reduce Motion, and re-inks on light/dark flip
+    do {
+        let keepAppearance = ud.string(forKey: "appearance"), keepNSAppearance = NSApp.appearance
+        let s = -9106, c = Core(session: s)
+        defer {
+            c.restyle { ud.set(keepAppearance, forKey: "appearance") }
+            NSApp.appearance = keepNSAppearance
+            ud.removeObject(forKey: Core.draftKey(s))
+            ud.removeObject(forKey: Core.scrollKey(s))
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        c.light = { _, _ in }
+
+        func renderDots(dark: Bool, reduceMotion: Bool, pick: @escaping (Int) -> Int) -> (NSWindow, NSHostingView<AnyView>, NSBitmapImageRep?) {
+            let root = AnyView(DotField(dark: dark, pick: pick).frame(width: 350).environment(\.reduceMotionOverride, reduceMotion))
+            let h = NSHostingView(rootView: root)
+            let w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: CardStack.height),
+                             styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentView = h
+            w.orderBack(nil)
+            h.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return (w, h, nil) }
+            h.cacheDisplay(in: h.bounds, to: rep)
+            return (w, h, rep)
+        }
+        func snap(_ h: NSView) -> NSBitmapImageRep? {
+            h.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return nil }
+            h.cacheDisplay(in: h.bounds, to: rep)
+            return rep
+        }
+        func diffPixels(_ a: NSBitmapImageRep?, _ b: NSBitmapImageRep?) -> Int {
+            guard let a, let b, a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh else { return -1 }
+            var n = 0
+            for y in 0..<a.pixelsHigh {
+                for x in 0..<a.pixelsWide {
+                    guard let p = a.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                          let q = b.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    if max(abs(p.redComponent - q.redComponent), abs(p.greenComponent - q.greenComponent), abs(p.blueComponent - q.blueComponent)) > 20.0 / 255 { n += 1 }
+                }
+            }
+            return n
+        }
+        func blueScore(_ rep: NSBitmapImageRep?, in rect: CGRect, bounds: CGRect) -> Double {
+            guard let rep, bounds.width > 0, bounds.height > 0 else { return 0 }
+            let sx = Double(rep.pixelsWide) / Double(bounds.width), sy = Double(rep.pixelsHigh) / Double(bounds.height)
+            let x0 = max(0, Int((Double(rect.minX) * sx).rounded(.down)))
+            let x1 = min(rep.pixelsWide - 1, Int((Double(rect.maxX) * sx).rounded(.up)))
+            let y0 = max(0, Int((Double(rect.minY) * sy).rounded(.down)))
+            let y1 = min(rep.pixelsHigh - 1, Int((Double(rect.maxY) * sy).rounded(.up)))
+            var best = 0.0
+            for y in y0...y1 {
+                for x in x0...x1 {
+                    guard let p = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                    best = max(best, Double(p.blueComponent - p.redComponent))
+                }
+            }
+            return best
+        }
+
+        let (w1, h1, rep1) = renderDots(dark: true, reduceMotion: true) { _ in 0 }
+        let rep1Later = snap(h1)
+        let (w2, h2, rep2) = renderDots(dark: true, reduceMotion: true) { n in n - 1 }
+        let b1 = h1.bounds
+        let topLeftZone = CGRect(x: 0, y: 0, width: 28, height: 28)
+        let bottomRightZone = CGRect(x: b1.width - 28, y: b1.height - 28, width: 28, height: 28)
+        let tlBlue1 = blueScore(rep1, in: topLeftZone, bounds: b1)
+        let brBlue1 = blueScore(rep1, in: bottomRightZone, bounds: b1)
+        let tlBlue2 = blueScore(rep2, in: topLeftZone, bounds: h2.bounds)
+        let brBlue2 = blueScore(rep2, in: bottomRightZone, bounds: h2.bounds)
+        let stillDiff = diffPixels(rep1, rep1Later)
+        let originsDiff = diffPixels(rep1, rep2)
+        w1.orderOut(nil); w1.contentView = nil
+        w2.orderOut(nil); w2.contentView = nil
+
+        // Animated mode (reduceMotion: false) also renders blue right at the injected start dot
+        let (wAnim, hAnim, repAnim) = renderDots(dark: true, reduceMotion: false) { _ in 0 }
+        let animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds)
+        wAnim.orderOut(nil); wAnim.contentView = nil
+
+        // Flip dark -> light on a live RunCard hosting DotField under Reduce Motion and verify it re-inks
+        c.restyle { ud.set("dark", forKey: "appearance") }; NSApp.appearance = appAppearance
+        let run = Run("demo", on: "local"); run.status = "Thinking"; c.run = run
+        let cardHost = NSHostingView(rootView: RunCard(r: run, c: c).frame(width: 350).environment(\.reduceMotionOverride, true))
+        let wCard = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: 220),
+                             styleMask: [.borderless], backing: .buffered, defer: false)
+        wCard.isReleasedWhenClosed = false
+        wCard.contentView = cardHost
+        wCard.orderBack(nil)
+        let darkCard = snap(cardHost)
+        c.restyle { ud.set("light", forKey: "appearance") }; NSApp.appearance = appAppearance
+        let lightCard = snap(cardHost)
+        wCard.orderOut(nil); wCard.contentView = nil
+
+        check("session: DotField renders blue at its injected start dot, stays still under Reduce Motion, and re-inks on dark/light flip",
+              stillDiff == 0 && originsDiff > 0
+              && tlBlue1 > 0.25 && brBlue1 < 0.1
+              && brBlue2 > 0.25 && tlBlue2 < 0.1
+              && animTlBlue > 0.25
+              && diffPixels(darkCard, lightCard) > 0)
+    }
 }

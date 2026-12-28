@@ -471,28 +471,163 @@ struct ScreenWindows: View, Looked {
     }
 }
 
+/// One grid dot coordinate (`0..<cols`, `0..<rows`) in `DotField`.
+struct DotCell: Equatable { let col: Int, row: Int }
+
+/// Grid geometry for `DotField`: dots `step` apart, centred inside `size`.
+struct DotGrid: Equatable {
+    static let step: CGFloat = 14
+    let cols: Int, rows: Int, left: CGFloat, top: CGFloat
+    init(size: CGSize) {
+        cols = max(0, Int(size.width / Self.step))
+        rows = max(0, Int(size.height / Self.step))
+        left = (size.width - CGFloat(cols - 1) * Self.step) / 2
+        top = (size.height - CGFloat(rows - 1) * Self.step) / 2
+    }
+    var count: Int { cols * rows }
+    func point(col: Int, row: Int) -> CGPoint {
+        CGPoint(x: left + CGFloat(col) * Self.step, y: top + CGFloat(row) * Self.step)
+    }
+    func point(_ cell: DotCell) -> CGPoint {
+        guard cols > 0, rows > 0 else { return .zero }
+        return point(col: min(max(0, cell.col), cols - 1), row: min(max(0, cell.row), rows - 1))
+    }
+    func cell(index: Int) -> DotCell {
+        guard cols > 0 else { return DotCell(col: 0, row: 0) }
+        return DotCell(col: index % cols, row: index / cols)
+    }
+}
+
+/// One expanding blue wave emitted from a picked dot at `startTime`.
+struct DotRing: Equatable {
+    let cycle: Int, cell: DotCell, origin: CGPoint, startTime: TimeInterval
+}
+
+/// Picks a random starting dot when `DotField` starts and a fresh dot on each new wave cycle.
+/// Injectable `pick` (`(Int) -> Int`, returning `0..<count`) makes the origin sequence deterministic in tests.
+final class DotFieldWave: ObservableObject {
+    static let speed: Double = 2.4
+    static let period: TimeInterval = 2 * .pi / speed
+    static let wavelengthScale: CGFloat = 22
+    static let yStretch: CGFloat = 1.6
+
+    private let pick: (Int) -> Int
+    private var startedAt: Date?
+    private var origins: [Int: DotCell] = [:]
+    private var lastPicked: DotCell?
+
+    init(pick: @escaping (Int) -> Int = { Int.random(in: 0..<$0) }) {
+        self.pick = pick
+    }
+
+    /// Seconds elapsed since this animation started, anchored on the first frame's clock.
+    func elapsed(at now: Date) -> TimeInterval {
+        if startedAt == nil { startedAt = now }
+        return max(0, now.timeIntervalSince(startedAt ?? now))
+    }
+
+    /// Selects a dot index in `0..<count`, avoiding `excluding` when there is more than one dot.
+    static func pickIndex(count: Int, excluding prev: Int?, using pick: (Int) -> Int) -> Int {
+        guard count > 0 else { return 0 }
+        if let prev, (0..<count).contains(prev), count > 1 {
+            let span = count - 1
+            let raw = ((pick(span) % span) + span) % span
+            return raw >= prev ? raw + 1 : raw
+        }
+        return ((pick(count) % count) + count) % count
+    }
+
+    /// Returns (and caches) the origin dot for `cycle` within `grid`.
+    func origin(forCycle cycle: Int, in grid: DotGrid) -> DotCell {
+        if let existing = origins[cycle] { return existing }
+        guard grid.count > 0 else { return DotCell(col: 0, row: 0) }
+        let prevCell = origins[cycle - 1] ?? lastPicked
+        let prevIndex: Int? = prevCell.flatMap { c in
+            (0..<grid.cols).contains(c.col) && (0..<grid.rows).contains(c.row) ? c.row * grid.cols + c.col : nil
+        }
+        let idx = Self.pickIndex(count: grid.count, excluding: prevIndex, using: pick)
+        let cell = grid.cell(index: idx)
+        origins[cycle] = cell
+        lastPicked = cell
+        return cell
+    }
+
+    /// Active cycle indices whose expanding waves can reach `size` at `elapsed`.
+    static func activeCycleRange(at elapsed: TimeInterval, size: CGSize) -> ClosedRange<Int> {
+        let t = max(0, elapsed)
+        let maxFar = hypot(size.width, size.height * yStretch)
+        let maxCycle = max(0, Int(floor((t + period / 4) / period)))
+        let minRaw = Int(floor((t - (Double(maxFar / wavelengthScale) + .pi / 2) / speed) / period))
+        let minCycle = max(0, min(maxCycle, minRaw))
+        return minCycle...maxCycle
+    }
+
+    /// Expanding rings currently crossing `grid` at `elapsed`, pruning finished cycles (keeping cycle 0 for Reduce Motion).
+    func activeRings(at elapsed: TimeInterval, in grid: DotGrid, size: CGSize) -> [DotRing] {
+        guard grid.count > 0 else { return [] }
+        let range = Self.activeCycleRange(at: elapsed, size: size)
+        let rings = range.map { k -> DotRing in
+            let cell = origin(forCycle: k, in: grid)
+            return DotRing(cycle: k, cell: cell, origin: grid.point(cell), startTime: Double(k) * Self.period)
+        }
+        if origins.count > rings.count + 1 {
+            origins = origins.filter { $0.key == 0 || $0.key >= range.lowerBound }
+        }
+        return rings
+    }
+
+    /// Wave intensity (`0...1`) at `point` from active expanding `rings` at `elapsed`.
+    static func intensity(at point: CGPoint, elapsed: TimeInterval, rings: [DotRing]) -> Double {
+        let t = max(0, elapsed)
+        var restFactor = 1.0
+        for ring in rings {
+            let far = hypot(point.x - ring.origin.x, (point.y - ring.origin.y) * yStretch)  // taller than round: the field is low and wide, and only the curve makes it a ring
+            let theta = Double(far / wavelengthScale) - (t - ring.startTime) * speed
+            if abs(theta) < .pi / 2 {
+                let wk = pow(cos(theta), 3)
+                restFactor *= (1 - wk)
+            }
+        }
+        return 1 - restFactor
+    }
+
+    /// Static wave intensity (`0...1`) under Reduce Motion: concentric rings around the starting dot.
+    static func staticIntensity(at point: CGPoint, origin: CGPoint) -> Double {
+        let far = hypot(point.x - origin.x, (point.y - origin.y) * yStretch)
+        return pow(max(0, cos(Double(far / wavelengthScale))), 3)
+    }
+}
+
 /// Dots a slow wave goes through while Chief thinks, before its first step: as tall as the card stack that takes its place.
 struct DotField: View, Looked {
+    let dark: Bool
+    @StateObject private var wave: DotFieldWave
     @Environment(\.accessibilityReduceMotion) private var sysStill
     @Environment(\.reduceMotionOverride) private var stillOverride
     private var still: Bool { stillOverride ?? sysStill }
+    init(dark: Bool = chatLook.dark, pick: @escaping (Int) -> Int = { Int.random(in: 0..<$0) }) {
+        self.dark = dark
+        _wave = StateObject(wrappedValue: DotFieldWave(pick: pick))
+    }
     var body: some View {
-        let rest = state(DS.Palette.borderHover), lit = state(DS.Palette.statusWorkingSolid)
+        let rest = Color(DS.Palette.borderHover, dark: dark), lit = Color(DS.Palette.statusWorkingSolid, dark: dark)
         Group {
             // ponytail: 20 redraws a second of one canvas, as the time strip's
-            if still { field(0, rest, lit) } else { TimelineView(.animation(minimumInterval: 1 / 20)) { ctx in field(ctx.date.timeIntervalSinceReferenceDate, rest, lit) } }
+            if still { field(0, rest, lit, still: true) }
+            else { TimelineView(.animation(minimumInterval: 1 / 20)) { ctx in field(wave.elapsed(at: ctx.date), rest, lit, still: false) } }
         }
         .frame(height: CardStack.height).accessibilityElement().accessibilityLabel("Thinking")
     }
-    private func field(_ t: TimeInterval, _ rest: Color, _ lit: Color) -> some View {
+    private func field(_ t: TimeInterval, _ rest: Color, _ lit: Color, still: Bool) -> some View {
         SwiftUI.Canvas { g, size in
-            let step: CGFloat = 14, cols = Int(size.width / step), rows = Int(size.height / step)
-            let left = (size.width - CGFloat(cols - 1) * step) / 2, top = (size.height - CGFloat(rows - 1) * step) / 2
-            for i in 0..<max(0, cols) {
-                for j in 0..<max(0, rows) {
-                    let p = CGPoint(x: left + CGFloat(i) * step, y: top + CGFloat(j) * step)
-                    let far = hypot(p.x - size.width / 2, (p.y - size.height / 2) * 1.6)  // taller than round: the field is low and wide, and only the curve makes it a ring
-                    let w = pow(max(0, cos(far / 22 - t.truncatingRemainder(dividingBy: 2 * .pi / 2.4) * 2.4)), 3)  // rings going out from the middle
+            let grid = DotGrid(size: size)
+            guard grid.count > 0 else { return }
+            let startOrigin = still ? grid.point(wave.origin(forCycle: 0, in: grid)) : .zero
+            let rings = still ? [] : wave.activeRings(at: t, in: grid, size: size)
+            for i in 0..<grid.cols {
+                for j in 0..<grid.rows {
+                    let p = grid.point(col: i, row: j)
+                    let w = still ? DotFieldWave.staticIntensity(at: p, origin: startOrigin) : DotFieldWave.intensity(at: p, elapsed: t, rings: rings)
                     let r = 1.25 + 1.5 * w, dot = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
                     g.fill(dot, with: .color(rest))
                     if w > 0.05 { g.fill(dot, with: .color(lit.opacity(w))) }

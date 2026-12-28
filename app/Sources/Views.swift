@@ -218,7 +218,7 @@ struct RunCard: View, Looked {
             if mono { label; framed(VStack(alignment: .leading, spacing: DS.Space.s12) { head(look); bar; steps(look) }) }
             else {
                 head(look)
-                if r.thinks { DotField() } else if r.steps.isEmpty { bar } else { steps(look) }
+                if r.thinks { DotField(dark: lk.dark).id(r.id) } else if r.steps.isEmpty { bar } else { steps(look) }
             }
             if !r.live.isEmpty { liveText }
             if c.liveLine { activity }

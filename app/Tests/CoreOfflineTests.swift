@@ -250,6 +250,87 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && normalTitleClip == titledBar.insetBy(dx: 6, dy: 0))
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         check("time strip: a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
+        // DotField: random starting dot (injectable), fresh pick on each start and each cycle, smooth multi-ring wave, Reduce Motion & edge cases
+        let dotSize = CGSize(width: 350, height: 132), dotGrid = DotGrid(size: dotSize)
+        let centerCell = DotCell(col: dotGrid.cols / 2, row: dotGrid.rows / 2)
+        let cornerWave = DotFieldWave { _ in 0 }
+        let cornerRings0 = cornerWave.activeRings(at: 0, in: dotGrid, size: dotSize)
+        let cornerAtOrigin = DotFieldWave.intensity(at: dotGrid.point(DotCell(col: 0, row: 0)), elapsed: 0, rings: cornerRings0)
+        let cornerAtCenter = DotFieldWave.intensity(at: dotGrid.point(centerCell), elapsed: 0, rings: cornerRings0)
+        let farCornerWave = DotFieldWave { n in n - 1 }
+        let farRings0 = farCornerWave.activeRings(at: 0, in: dotGrid, size: dotSize)
+        let farCell = DotCell(col: dotGrid.cols - 1, row: dotGrid.rows - 1)
+        let farAtOrigin = DotFieldWave.intensity(at: dotGrid.point(farCell), elapsed: 0, rings: farRings0)
+        let farAtCenter = DotFieldWave.intensity(at: dotGrid.point(centerCell), elapsed: 0, rings: farRings0)
+        check("dot field: starts from the injected random dot rather than always the center",
+              dotGrid.cols == 25 && dotGrid.rows == 9
+              && cornerRings0.count == 1 && cornerRings0[0].cell == DotCell(col: 0, row: 0)
+              && cornerAtOrigin > 0.99 && cornerAtCenter < 0.01
+              && farRings0.count == 1 && farRings0[0].cell == farCell
+              && farAtOrigin > 0.99 && farAtCenter < 0.01)
+        var startSeq = [0, 17, dotGrid.count - 1], startCursor = 0
+        let nextStart: (Int) -> Int = { _ in defer { startCursor += 1 }; return startSeq[startCursor % startSeq.count] }
+        let startCells = (0..<3).map { _ in DotFieldWave(pick: nextStart).origin(forCycle: 0, in: dotGrid) }
+        check("dot field: each animation start picks a fresh starting dot from the injected sequence",
+              startCells == [DotCell(col: 0, row: 0), DotCell(col: 17, row: 0), farCell] && startCursor == 3)
+        // Re-picking across cycles: caches within a cycle, picks a distinct dot on each new cycle, smoothly blends in and expands
+        var cycleCalls = 0
+        let constWave = DotFieldWave { _ in cycleCalls += 1; return 0 }
+        let r0a = constWave.activeRings(at: 0, in: dotGrid, size: dotSize)
+        let r0b = constWave.activeRings(at: DotFieldWave.period * 0.5, in: dotGrid, size: dotSize)
+        let callsAfterCycle0 = cycleCalls
+        let rBefore1 = constWave.activeRings(at: DotFieldWave.period * 0.74, in: dotGrid, size: dotSize)
+        let rOnset1 = constWave.activeRings(at: DotFieldWave.period * 0.76, in: dotGrid, size: dotSize)
+        let r1 = constWave.activeRings(at: DotFieldWave.period, in: dotGrid, size: dotSize)
+        let r2 = constWave.activeRings(at: DotFieldWave.period * 2, in: dotGrid, size: dotSize)
+        let c0 = r1.first { $0.cycle == 0 }?.cell, c1 = r1.first { $0.cycle == 1 }?.cell, c2 = r2.first { $0.cycle == 2 }?.cell
+        let onsetAtC1 = c1.map { DotFieldWave.intensity(at: dotGrid.point($0), elapsed: DotFieldWave.period * 0.76, rings: rOnset1) } ?? -1
+        let peakAtC1 = c1.map { DotFieldWave.intensity(at: dotGrid.point($0), elapsed: DotFieldWave.period, rings: r1) } ?? -1
+        // After one full period, ring 0 has travelled one wavelength (~138.2 pt ≈ 10 columns) from (0, 0)
+        let expandedRing0 = DotFieldWave.intensity(at: dotGrid.point(DotCell(col: 10, row: 0)), elapsed: DotFieldWave.period, rings: r1)
+        check("dot field: picks a distinct dot on each new cycle without re-picking mid-cycle, with smooth onset and expansion",
+              r0a.map(\.cell) == [DotCell(col: 0, row: 0)] && r0b.map(\.cell) == [DotCell(col: 0, row: 0)] && callsAfterCycle0 == 1
+              && rBefore1.map(\.cycle) == [0] && rOnset1.map(\.cycle) == [0, 1]
+              && c0 == DotCell(col: 0, row: 0) && c1 == DotCell(col: 1, row: 0) && c2 == DotCell(col: 0, row: 0)
+              && c0 != c1 && c1 != c2
+              && onsetAtC1 > 0 && onsetAtC1 < 0.05 && peakAtC1 > 0.99 && expandedRing0 > 0.9)
+        // Wave timing/profile matches the original cos^3 formula, and overlapping rings stay bounded in 0...1
+        let singleRing = [DotRing(cycle: 0, cell: centerCell, origin: dotGrid.point(centerCell), startTime: 0)]
+        let probePt = dotGrid.point(DotCell(col: centerCell.col + 2, row: centerCell.row))
+        let probeT = 0.45
+        let expectedFar = hypot(probePt.x - dotGrid.point(centerCell).x, (probePt.y - dotGrid.point(centerCell).y) * 1.6)
+        let expectedW = pow(max(0, cos(Double(expectedFar / 22) - probeT * 2.4)), 3)
+        let actualW = DotFieldWave.intensity(at: probePt, elapsed: probeT, rings: singleRing)
+        let overlapRings = [DotRing(cycle: 0, cell: DotCell(col: 0, row: 0), origin: dotGrid.point(DotCell(col: 0, row: 0)), startTime: 0),
+                            DotRing(cycle: 1, cell: DotCell(col: 1, row: 0), origin: dotGrid.point(DotCell(col: 1, row: 0)), startTime: 0)]
+        let overlapW = DotFieldWave.intensity(at: dotGrid.point(DotCell(col: 0, row: 0)), elapsed: 0, rings: overlapRings)
+        check("dot field: keeps original wave profile/timing and keeps overlapping rings bounded in 0...1",
+              abs(actualW - expectedW) < 1e-9 && overlapW >= 0.99 && overlapW <= 1.0)
+        // Edge cases: zero-size canvas, single-dot grid, negative picker wrap, resize clamp, sleep jump pruning, Reduce Motion static
+        var zeroCalls = 0
+        let zeroWave = DotFieldWave { _ in zeroCalls += 1; return 0 }
+        let zeroRings = zeroWave.activeRings(at: 0, in: DotGrid(size: .zero), size: .zero)
+        let tinyGrid = DotGrid(size: CGSize(width: 14, height: 14))
+        let wrappedIdx = DotFieldWave.pickIndex(count: 10, excluding: nil) { _ in -3 }
+        let clampedPt = DotGrid(size: CGSize(width: 70, height: 42)).point(farCell)
+        var sleepCalls = 0
+        let sleepWave = DotFieldWave { _ in sleepCalls += 1; return 5 }
+        let sleepRings = sleepWave.activeRings(at: 1800, in: dotGrid, size: dotSize)
+        var stillCalls = 0
+        let stillWave = DotFieldWave { _ in stillCalls += 1; return 12 }
+        let stillOrigin = dotGrid.point(stillWave.origin(forCycle: 0, in: dotGrid))
+        let stillAgain = dotGrid.point(stillWave.origin(forCycle: 0, in: dotGrid))
+        let staticAtOrigin = DotFieldWave.staticIntensity(at: stillOrigin, origin: stillOrigin)
+        let clockWave = DotFieldWave()
+        let clock0 = clockWave.elapsed(at: t0), clockFwd = clockWave.elapsed(at: t0 + 3.5), clockBack = clockWave.elapsed(at: t0 - 2)
+        check("dot field: handles zero/tiny grids, negative picker wrap, resize clamp, sleep jumps, elapsed clock, and static Reduce Motion",
+              zeroRings.isEmpty && zeroCalls == 0
+              && tinyGrid.count == 1 && DotFieldWave.pickIndex(count: 1, excluding: 0) { _ in 0 } == 0
+              && wrappedIdx == 7
+              && clampedPt == DotGrid(size: CGSize(width: 70, height: 42)).point(col: 4, row: 2)
+              && !sleepRings.isEmpty && sleepRings.count <= 5 && sleepCalls == sleepRings.count
+              && stillOrigin == stillAgain && stillCalls == 1 && abs(staticAtOrigin - 1.0) < 1e-9
+              && clock0 == 0 && abs(clockFwd - 3.5) < 1e-9 && clockBack == 0)
     }
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
