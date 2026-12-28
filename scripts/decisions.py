@@ -871,12 +871,24 @@ def _follow_superseded_chat(recs, rec, chat):
     return cur
 
 
-def _card_answer(message, match, question):
-    """What a reply says under the question it quotes after `match`, else None. The app quotes the whole reply that asked, the record
-    keeps its end (chat.py asked_question), and the two may space it differently: the quote has to end with the record's words."""
-    words = r"\s+".join(map(re.escape, question.split()))
-    end = re.compile(words + r'\s*"\)\n').search(message, match.end())
-    return message[end.end():].strip() or None if end else None
+def _quotes(quoted, question):
+    """Whether the app's text of a question is this record's. The app has the whole reply that asked, the record only its last
+    paragraphs or 1000 characters (chat.py asked_question), and the two may space it differently."""
+    words = question.split()
+    said = quoted.rsplit(None, len(words)) if words else quoted.split()
+    above = said.pop(0) if len(said) > len(words) > 0 else ""
+    if said == words and (not above or re.match(r"\s*\n\s*\n", quoted[len(above):])):
+        return True  # all of it, or whole paragraphs above it: half its sentence is another question
+    # cut short, maybe inside a word: too long to match by chance
+    return len(question) >= 200 and len(said) == len(words) and said[1:] == words[1:] and said[0].endswith(words[0])
+
+
+def _card_answer(message, start, question):
+    """What a reply says under the question it quotes from `start`, else None. The quote may hold quotes and newlines itself."""
+    for end in re.finditer(r'"\)\n', message[start:]):
+        if _quotes(message[start:start + end.start()], question):
+            return message[start + end.end():].strip() or None
+    return None
 
 
 def chat_reply_target(message, recs=None, chat=None):
@@ -888,7 +900,7 @@ def chat_reply_target(message, recs=None, chat=None):
         recs = load()
     if match[2]:
         named = next((r for r in recs if r.get("via") == "chat" and r.get("chat") == chat and r.get("id") == match[2]), None)
-        answer = _card_answer(message, match, named["question"]) if named else None
+        answer = _card_answer(message, match.end(), named["question"]) if named else None
         if named is None or answer is None:
             return None
         target = named if is_open(named) else _follow_superseded_chat(recs, named, chat)
@@ -1305,7 +1317,8 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
     question = split_options(text)[0]
     dups: list[str] = []
     with book() as recs:
-        matches = [r for r in recs if is_open(r) and r["via"] == ("ping" if ping else "chat") and r["question"] == question
+        matches = [r for r in recs if is_open(r) and r["via"] == ("ping" if ping else "chat")
+                   and (r["question"] == question or not ping and r["id"] == decision_id and _quotes(question, r["question"]))
                    and ((ping and r["key"] == key) or (not ping and r.get("chat") == chat))]
         target = (next((r for r in matches if r["id"] == decision_id), None) if decision_id is not None
                   else matches[ordinal - 1] if isinstance(ordinal, int) and 0 < ordinal <= len(matches)

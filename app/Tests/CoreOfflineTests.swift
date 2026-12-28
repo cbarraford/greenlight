@@ -82,6 +82,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && staged("Hi.\n\n\(mark)\n\n\(mark)\n\nMend it?").text == "Hi.\n\nMend it?"
           && staged("Hi.\n\n\(mark)\nMend it?").text == "Hi.\n\nMend it?"
           && staged("So:\n```\n\(mark)\n```\nMend it?").text == "So:\n```\n\(mark)\n```\nMend it?"
+          && staged("Hi.\n[question: answ\nMend it?").text == "Hi.\n[question: answ\nMend it?"
+          && staged("So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\n\(mark)\nMend it?").text == "So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\nMend it?"
           && staged("```echo hi``` ran.\n\(mark)\nMend it?").text == "```echo hi``` ran.\nMend it?"
           && staged("Here: ```stage\n{}\n```\n\(mark)\nMend it?").text == "Here: \nMend it?")
     check("a typed answer is an option only when it is that option, whatever its case, spacing or closing punctuation",

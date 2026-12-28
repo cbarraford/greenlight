@@ -347,7 +347,39 @@ def test_a_mark_between_blank_lines_leaves_one_gap_and_one_in_code_stays():
                          (f"Hi.\n\n{mark}\nMend it?", "Hi.\n\nMend it?"), (f"So:\n```\n{mark}\n```\nMend it?",) * 2,
                          (f"```echo hi``` ran.\n{mark}\nMend it?", "```echo hi``` ran.\nMend it?"),
                          (f"Here: ```stage\n{{}}\n```\n{mark}\nMend it?", "Here: \nMend it?")):
-        assert chat.asked_question(reply) == shown, reply
+        assert decisions.hide_marks(chat._STAGE_RE.sub("", reply)) == chat.asked_question(reply) == shown, reply
+    for reply, shown in (("Hi.\n[question: answ\nMend it?",) * 2,
+                         (f"So:\n~~~~\n```\n~~~\n{mark}\n~~~~\n{mark}\nMend it?", f"So:\n~~~~\n```\n~~~\n{mark}\n~~~~\nMend it?")):
+        assert decisions.hide_marks(reply) == shown, reply
+
+
+@pytest.mark.parametrize(("quoted", "question", "same"), [
+    ("Done.\n\nShip?", "Ship?", True), ("Ship?", "Ship?", True), ("Now  ship\nit?", "Now ship it?", True), ("Do not ship?", "ship?", False),
+    ("Do not\nship?", "ship?", False), ("Ship?", "Done.\n\nShip?", False), ("", "", True), ("Another?", "", False), ("", "Ship?", False),
+    ("Ship?\n\nOr hold?", "Ship?", False), ("abc" + " and on" * 40, "c" + " and on" * 40, True),
+    ("Go" + " and on" * 40, "and on" + " and on" * 39, True), ("Go.\n\nabc" + " and on" * 40, "c" + " and on" * 40, True), ("a b c", "c", False)])
+def test_a_quote_is_a_records_when_it_ends_with_all_of_it(quoted, question, same):
+    assert decisions._quotes(quoted, question) is same
+
+
+def test_the_answer_starts_where_the_quote_ends(home):
+    rec = ask("All set.\n\nReady?\nOptions: Yes | No")
+    head = f'(Replying to your chat question #1@{rec}: "'
+    said = lambda text: (decisions.chat_reply_target(head + text, chat=chat.chat_identity()) or (None, None))[1]
+    assert said('The log says ("All set.\n\nReady?")\nand more.\n\nAll set.\n\nReady?")\nYes') == "Yes"
+    assert said('Other?")\nMy log says ("All set.\n\nReady?")\nYes') is None
+    assert said('All set.\n\nReady?")\nThe log says "ok")\nYes') == 'The log says "ok")\nYes'
+    t0 = time.process_time()
+    assert said("All " * 50000 + 'Ready!")\nYes') is None and said('x")\n' * 5000 + 'y")\nYes') is None
+    assert time.process_time() - t0 < 2
+
+
+def test_dismissing_a_card_closes_its_record_however_long_the_reply(home):
+    rec = ask("The shed needs a colour.\n\nBlue for it?\nOptions: Blue | No")
+    whole = "The fence is done.\n\nThe shed needs a colour.\n\nBlue for it?"
+    where = {"ping": False, "chat": chat.chat_identity(), "decision_id": rec}
+    assert decisions.dismiss("Blue for it?", **where) is None
+    assert decisions.dismiss(whole, **where)["id"] == rec and still_open() == []
 
 
 @pytest.mark.parametrize(("reply", "quoted"), [

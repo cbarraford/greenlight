@@ -45,7 +45,7 @@ private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\
 /// Whether a reply's lines are code, read top to bottom: a ``` or ~~~ fence and all that's in it.
 private struct CodeFence {
     private var open: (ch: Character, len: Int)?
-    var oneLiners = true  // a line that opens and closes its own backticks counts as an opened fence
+    var oneLiners = true  // a line that opens and closes its own backticks opens a fence, as _take_count and tasks.py read it
     mutating func covers(_ line: String) -> Bool {
         guard let m = taskFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)), let r = Range(m.range(at: 1), in: line) else { return open != nil }
         let tok = line[r], ch = tok.first!
@@ -83,7 +83,7 @@ private func hideQuestionMarks(_ s: String) -> String {
     var out = [String](), hid = false, fence = CodeFence()
     fence.oneLiners = false
     for (i, line) in lines.enumerated() {
-        if !fence.covers(line) {
+        if !fence.covers(line), hid || line.range(of: "[question:", options: .caseInsensitive) != nil {
             let mark = i == lines.count - 1 ? #"^[ \t]*`?\[question:[^\]]*(\]`?[ \t]*)?$"# : #"^[ \t]*`?\[question:[^\]]*\]`?[ \t]*$"#
             if line.range(of: mark, options: [.regularExpression, .caseInsensitive]) != nil { hid = true; continue }
             if hid, blank(line), out.last.map(blank) ?? true { continue }
