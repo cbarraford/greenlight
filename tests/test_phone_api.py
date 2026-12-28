@@ -579,6 +579,11 @@ def test_an_answer_chief_must_act_on_is_held_when_it_is_the_macs(srv, monkeypatc
     r_race = send(srv, token, shown, "Retry it")
     assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
     assert "chief" not in rec_of(q["id"])
+    # Nor when it's back on by the time land() asks again: no tick was promised this answer
+    flips = iter([True, False])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, True))
+    again = send(srv, token, shown, "Retry it")
+    assert (again.code, again.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
 
 
 def test_an_answer_chief_must_act_on_is_recorded_for_chief(srv, monkeypatch):
