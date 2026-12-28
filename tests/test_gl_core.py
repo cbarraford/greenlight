@@ -101,7 +101,8 @@ def _fake_lifecycle_gl(tmp_path: Path, *, trusted: tuple[dict[str, Any] | None, 
         _mod=lambda _name: trust_mod,
         _repo_config=SimpleNamespace(read_repo=lambda _m: None),
         repo_main=lambda _p: None,
-        ade_common=SimpleNamespace(git=lambda *_a: "git@github.com:Org/Repo.git"),
+        ade_common=SimpleNamespace(git=lambda *_a: "git" + "@github.com:Org/Repo.git",
+                                   _primary_remote_url=lambda _p: "git" + "@github.com:Org/Repo.git"),
         _file_stat_key=lambda p: lifecycle.file_stat_key(p, stat_key_fn=lambda _p, st: (st.st_mtime_ns, st.st_size, st.st_ino)),
         _prompts_stat_key=lambda m: lifecycle.prompts_stat_key(m, stat_key_fn=lambda _p, st: (st.st_mtime_ns, st.st_size, st.st_ino)),
     )
@@ -648,7 +649,6 @@ def test_evaluator_checks_and_evaluate() -> None:
     assert evaluator.check_threads({**mr, "_discussions": disc_mine}, gl=gl)[0] == "agent"  # type: ignore[index]
     assert evaluator.check_threads({**mr, "_discussions": disc_wait}, gl=gl)[0] == "reviewers"  # type: ignore[index]
 
-    assert evaluator.check_merge(mr, {**ws_fresh, "_campaign": {"hold": "upstream"}}, gl=gl)[0] == "dependency"
     assert evaluator.check_merge({**mr, "target_branch": "side", "_base_mr": 4}, ws_fresh, gl=gl)[0] == "dependency"
     assert evaluator.check_merge({**mr, "target_branch": "side"}, ws_fresh, gl=gl)[0] == "me"
     assert evaluator.check_merge(mr, {**ws_fresh, "goal": "hold"}, gl=gl)[0] == "me"

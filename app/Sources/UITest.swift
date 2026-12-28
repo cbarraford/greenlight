@@ -381,7 +381,6 @@ final class UITestServer {
         case "setup": return app.setupWindow
         case "update": return app.updateWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
-        case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         case "glance": return UITestServer.glanceWin  // the glance in its stand-in panel, once the "glance" step opened it
         case "popover": return NSApp.windows.first { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }  // a SwiftUI .popover's own window, while it's up
@@ -1585,8 +1584,8 @@ final class UITestServer {
 }
 
 extension UITestServer {
-    /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
-    /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
+    /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents,
+    /// a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
     func press(_ step: String, app: App) -> String? {
         func key(_ c: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = [.command, .shift]) {
             guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0, windowNumber: 0,
@@ -1596,7 +1595,6 @@ extension UITestServer {
         switch step {
         case "toggle": key("T", 17)  // ⌘⇧T: Window › Basement (Terminal)
         case "up": key("G", 5)  // ⌘⇧G: Window › Up to Greenlight Center
-        case "orb": app.orbState.tap()
         case "floorBar:basement": app.floorGo[ObjectIdentifier(app.window)]?.1("basement")
         case "floorBar:center": app.floorGo[ObjectIdentifier(app.termWindow)]?.1("greenlight")
         case "glance:basement": app.glanceDid(.basement)
@@ -1613,7 +1611,7 @@ extension UITestServer {
     }
 
     /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, `glance` among them): "click:<control>@<window>"
-    /// (a mouse click on it, viewFrame; none: the window's middle, the orb), "key:<c>@<window>" (one key, or return/tab/escape/space/left/right, to whatever has
+    /// (a mouse click on it, viewFrame; none: the window's middle), "key:<c>@<window>" (one key, or return/tab/escape/space/left/right, to whatever has
     /// that window's keys) and "keys@<window>" (its page takes the keys). An error string when it can't be taken.
     private func pressMore(_ step: String, app: App) -> String? {
         guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
@@ -1644,7 +1642,7 @@ extension UITestServer {
 
     /// A left click delivered as AppKit delivers the window server's: NSWindow.sendEvent hit-tests it to the view under the
     /// point (no Accessibility grant: the events never leave the process). The mouse-up is queued first, so a control that
-    /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle (the orb).
+    /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle.
     private func click(_ win: NSWindow, _ spec: String) -> String? {
         guard win.isVisible else { return "window not visible" }  // nobody clicks a hidden one
         win.contentView?.superview?.layoutSubtreeIfNeeded()  // the title bar's controls too: the floor bar's segments change width with the floor
