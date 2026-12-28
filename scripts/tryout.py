@@ -1038,6 +1038,14 @@ def _capture_shots_budgeted(
     return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env, deadline=deadline, cancel_event=cancel_event)
 
 
+class SlotTimeout(TimeoutError):
+    """No slot came free. It carries how long the run queued, so the wait survives the thread it is raised in."""
+
+    def __init__(self, message: str, wait_secs: float) -> None:
+        super().__init__(message)
+        self.wait_secs = round(wait_secs, 1)
+
+
 _waited = threading.local()  # secs: how long this thread's exec_local has queued for slots (its pools run one after another)
 
 
@@ -1050,18 +1058,12 @@ def _try_acquire_slot(
         t0, acquired = time.monotonic(), True
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
-        except TimeoutError:
+        except TimeoutError as e:
             if not (_cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios")):  # after other pools: keep what they passed
-                raise
+                raise SlotTimeout(str(e), getattr(_waited, "secs", 0.0) + time.monotonic() - t0) from e
             acquired = False
-        finally:
-            _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
+        _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
         yield acquired
-
-
-def _queued() -> float:
-    """How long this thread's last exec_local queued, also when it raised because no slot came free."""
-    return round(getattr(_waited, "secs", 0.0), 1)
 
 
 def _run_pool_phase(
@@ -1265,7 +1267,7 @@ def exec_local(
                         )
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
-    telemetry["wait_secs"] = _queued()
+    telemetry["wait_secs"] = round(_waited.secs, 1)
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
     telemetry["gates_failed"] = sum(1 for r in results if not r["ok"])
     if skipped:
@@ -2214,9 +2216,8 @@ def run_tryout(
                 had_mac_gates=had_mac_gates, budget_secs=budget_secs,
                 explicit_host=bool(host),
             )
-        except TimeoutError:  # no slot came free here: the longest wait of all
-            if waited := _queued():  # 0: it queued on a hybrid run's other thread, so leave it out
-                sp["wait_secs"] = waited
+        except SlotTimeout as e:  # no slot came free here: the longest wait of all
+            sp["wait_secs"] = e.wait_secs
             raise
         sp["wait_secs"] = _wait_secs(bundle)
     after_tree, after_base = _tree_and_base(root, base)
@@ -2865,8 +2866,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         res = {"ok": False, "error": str(e)}
-        if a.cmd == "_exec-local":
-            res["telemetry"] = {"wait_secs": _queued()}  # the caller records it
+        if isinstance(e, SlotTimeout):
+            res["telemetry"] = {"wait_secs": e.wait_secs}  # the caller records it
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) is not False else 1
 

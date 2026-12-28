@@ -1417,6 +1417,16 @@ def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, 
     runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
     assert "err" in runs[-1] and runs[-1]["wait_secs"] >= 0.9
 
+    # A hybrid run queues here on another thread: its wait is recorded, never one this thread had before.
+    tryout._waited.secs = 500.0
+    plan = {"tier": "swift", "sha": "", "required_gates": ["lint", "test-ui"], "host": "mini", "unproven": []}
+    monkeypatch.setattr(tryout, "make_plan", lambda *a, **k: dict(plan))
+    monkeypatch.setattr(tryout, "_execute_remote_mac", lambda *a, **k: {"ok": True, "gates": [], "runner": "mini", **b})
+    with tryout.acquire_slot(tryout.tryout_root() / "locks", wait_secs=1, label="other PR"), pytest.raises(TimeoutError):
+        tryout.run_tryout(root, host="mini", use_cache=False)
+    runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
+    assert "err" in runs[-1] and 0.9 <= runs[-1]["wait_secs"] < 60
+
 
 @pytest.mark.parametrize("split", [True, False])
 def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):

@@ -1643,6 +1643,11 @@ test("Runway: of one PR in two workspaces, a parked copy never speaks for the on
       assert.deepEqual([await p.locator("li.rwytrack").count(), await p.textContent(".rwyhead h1"), await p.locator("li.rwytrack button:has-text('Unpark')").count()], [1, "Nothing needs you", 0]);
       assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on checks/);
     }
+    const waiting = {...live, hidden: true, owner: "dependency", auto_parked: true, action: "waiting on #12 to merge first"};  // it comes back by itself, so it isn't stopped either
+    for (const pucks of [[waiting, parked], [parked, waiting]]) {
+      await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), pucks.map(q => ({...q, sig: "w" + q.name + pucks[0].name})));
+      assert.deepEqual([await p.textContent("li.rwytrack .rwysay"), await p.textContent(".rwyhead h1"), await p.locator("li.rwytrack button:has-text('Unpark')").count()], ["Waiting on #12 to merge", "Nothing needs you", 0]);
+    }
     await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), [{...parked, name: "base", path: live.path, sig: "p1"}, {...parked, sig: "p2"}]);
     await p.click("li.rwytrack button:has-text('Unpark')");
     assert.deepEqual((await posts(p, "park")).map(m => [m.name, m.on]), [["base", false]], "both parked: the row's own");

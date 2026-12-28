@@ -6098,7 +6098,7 @@ const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on 
 const askHits = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
 const askOn = (it, p) => it.on.has(fsTwin(p));  // on: runwayGoals' own, the workspaces it's about, whichever host's copy asks
 const SIBLING = /^Waiting on sibling · stacked on (.+?)(?: \(([#!]\d+)\))?, which an agent /;  // planner.wait_state's words for a deferral (conflict_radar.deferrals)
-const waitSay = p => (m => m && `Waiting on ${m[2] || m[1]}, which an agent is still changing`)(SIBLING.exec(p.full_send_status || "")) || (p.owner === "dependency" || p.auto_parked ? cap(short(String(p.action || "").replace(/^targets \S+: /, "").replace(/ to merge first(?: \(the goal says after [!#]\d+\))?$/, " to merge").replace(/^parked until ([!#]\d+) merges$/, "waiting on $1 to merge"), 160)) : "");  // what it waits on, in the scan's words
+const waitSay = p => (m => m && `Waiting on ${m[2] || short(m[1], 120)}, which an agent is still changing`)(SIBLING.exec(p.full_send_status || "")) || (p.owner === "dependency" || p.auto_parked ? cap(short(String(p.action || "").replace(/^targets \S+: /, "").replace(/ to merge first(?: \(the goal says after [!#]\d+\))?$/, " to merge").replace(/^parked until ([!#]\d+) merges$/, "waiting on $1 to merge"), 160)) : "");  // what it waits on, in the scan's words
 function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
   const answer = {kind: "needs", say: "Waiting on your answer"}, wait = isFS(p) && !busy && waitSay(p);
@@ -6127,7 +6127,7 @@ function runwayGoals(){  // {goals, reviews}: every goal of yours in this window
     const copies = new Map(), part = new Map();
     for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
     const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
-      const p = cs.find(c => driven(c) && !isParked(c)) || cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
+      const p = cs.find(c => driven(c) && !isParked(c)) || cs.find(c => driven(c) && c.auto_parked) || cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
       part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits, asked)})).filter(({c, kind, parked}) => c === p || !parked && (!driven(p) || kind === "needs" || asks.some(it => askOn(it, c))))));  // needs: one you snoozed isn't in asks. parked: another copy's park stops only that copy
       return p;
     });

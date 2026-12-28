@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import functools
 import io
 import json
 import os
@@ -276,7 +277,7 @@ def test_app_switch_off_and_unplug_and_lock_stop_running_jobs_for_reroute(env, t
 # ---- 5. Server <-> worker queue, artifact transfer, failover & drop recovery ----
 
 
-def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_path):
+def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_path, monkeypatch):
     _, tryout, tw = env
     root = tryout.tryout_root()
     repo = tmp_path / "repo"
@@ -357,6 +358,14 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
     assert res["ok"] is True and res["runner"] == "worker:macbook"
     assert res["telemetry"]["wait_secs"] == 15.0  # until it was claimed, then for its slot
     assert len(res["screenshots"]) == 1 and Path(res["screenshots"][0]).is_file()
+
+    # A job no worker takes: the whole wait counts, and then the run goes elsewhere.
+    monkeypatch.setattr(tryout, "_poll_worker_job", functools.partial(tryout._poll_worker_job, claim_timeout=1.0, poll_secs=0.05))
+    res = tryout._run_worker_tryout(
+        "worker:macbook", repo, tmp_path / "unclaimed", ["test-ui"], "swift",
+        {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24}, False, True,
+    )
+    assert res["reroute_reason"] == "host_dropped" and 0.9 <= res["telemetry"]["wait_secs"] < 30
 
 
 def test_failover_on_0830_cutoff_sleep_drop_and_ssh_drop(env, tmp_path):
@@ -832,6 +841,18 @@ def test_claimed_job_drop_artifact_failures_and_bounded_capacity(env, tmp_path, 
     with tryout.acquire_slot(client.local_root / "locks", max_slots=1, wait_secs=1, label="other job"):
         client._run_job("s1")
     assert finished_payloads[-1]["reroute_reason"] == "worker_error" and finished_payloads[-1]["telemetry"]["wait_secs"] >= 0.9
+
+    # 3c. It queued for its first phase as well: both waits count.
+    def two_phases(**kw):
+        if kw["gates"] == ["lint"]:
+            return {"ok": True, "gates": [{"name": "lint", "ok": True}], "telemetry": {"wait_secs": 10.0}}
+        raise tryout.SlotTimeout("busy", 30.0)
+
+    job = {"gates": ["lint", "test-ui"], "worker_id": "w"}
+    sensors = {"enabled": True, "ac_power": True, "in_gui_window": True, "gui_secs_remaining": 3600.0, "screen_locked": False}
+    with pytest.raises(tryout.SlotTimeout) as gave_up:
+        tw.execute_worker_job(src, tmp_path / "o", job, sensors_fn=lambda: sensors, exec_fn=two_phases)
+    assert gave_up.value.wait_secs == 40.0
 
     # 4. Bounded worker capacity: server_heartbeat returns at most max_slots claimable jobs & skips when busy.
     tw.server_enqueue_job(root, "capmac", {"job_id": "c1", "gates": ["test-ios"], "needs_window": False}, b"s")
