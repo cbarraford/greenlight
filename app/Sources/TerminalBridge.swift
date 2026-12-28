@@ -187,7 +187,7 @@ extension App {
         case .history(let tid, let session, let ws):  // ⌘F History: capture newest 2 MB of unwrapped tmux scrollback for unified search
             guard let at = paneTarget(ws) else { return }
             let id = "\(wid):\(tid)"
-            historyProcs.removeValue(forKey: id)?.terminate()
+            if let p = historyProcs.removeValue(forKey: id) { terminateProcessGroup(p) }
             var out = ""
             historyProcs[id] = ssh("\(App.tmux) capture-pane -p -J -S -10000 -t \(shellQuote("=" + session + ":")) 2>/dev/null | tail -c 2000000", on: at.host,
                 onLine: { if out.utf8.count < 2_100_000 { out += String($0.suffix(500_000)) + "\n" } },
