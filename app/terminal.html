@@ -1833,7 +1833,7 @@ function cellLinkAt(p, e){
   if (rowLinks) {
     const line = t.buffer.active.getLine(absRow);
     for (const {label, uri, x0, x1} of rowLinks) {
-      if (col < x0 || col > x1 || !line?.cells[col]?.hyperlink_id ||
+      if (col < x0 || col > x1 || !line ||
           line.translateToString(false, x0, x1 + 1) !== label) continue;
       const file = /^file:\/\//i.test(uri) ? parseFileTarget(uri) : null;
       return {kind: file ? "file" : "url", url: uri, label, file, x0, x1, vy};
@@ -1900,7 +1900,7 @@ function reconnect(p, manual){
   clearTimeout(p.noCursorT); p.noCursorT = 0;
   if (manual) p.reconnN = 0;
   p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
-  p.control = p.linkStart = p.region = null; p.clips = p.wheel = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
+  p.control = p.linkStart = p.region = null; p.clips = p.wheel = p.osc8Strip = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
   // A new PTY negotiates its modes again, including a live tmux reattach.
   // Cancel partial escapes, leave alternate screen, and reset any scroll region without destroying history.
   p.t.write("\x18\x1b[?1049l\x1b7\x1b[r\x1b8\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
@@ -2200,8 +2200,8 @@ function applyOsc7501(p, info){
     if (was === "work") { p.idleAt = Date.now(); ping(p, `${who} finished`, info.msg || paneTitle(p), "Finished") }
   }
 }
-// getHyperlinkUri is a stub in this build, but each cell still exposes
-// whether it has a hyperlink. Keep the URI on the span written between OSCs.
+// OSC 8 is stripped before reaching Ghostty WASM (coder/ghostty-web issue 240), so
+// track hyperlink spans purely in JS from the bytes written between OSC 8s.
 function markLink(p, uri){
   const t = p.t, cursor = t.wasmTerm.getCursor(), row = t.getScrollbackLength() + cursor.y;
   const start = p.linkStart;
@@ -2214,7 +2214,8 @@ function markLink(p, uri){
     if (!line) continue;
     const x0 = y === start.row ? start.col : 0;
     let x1 = y === row ? cursor.x - 1 : t.cols - 1;
-    if (x1 === t.cols - 2 && line.cells[t.cols - 1]?.hyperlink_id) x1++;  // pending wrap
+    const last = line.cells[t.cols - 1];
+    if (x1 === t.cols - 2 && last && (last.codepoint || last.width === 0)) x1++;  // pending wrap
     if (x1 < x0) continue;
     const links = (p.osc8Rows.get(y) || []).filter(l => l.x1 < x0 || l.x0 > x1);
     links.push({x0, x1, label: line.translateToString(false, x0, x1 + 1), uri: start.uri});
@@ -6384,23 +6385,89 @@ function trimHistory(p, count){
     fnd.t = null; fnd.hits = [];  // the next Find rescans, including new output
   }
 }
+// Strip OSC 8 sequences before bytes reach Ghostty WASM (coder/ghostty-web issue 240:
+// ghostty_terminal_resize can loop forever once a terminal has held a hyperlink).
+// States: 0 ground, 1 held ESC, 2 held ESC ], 3 held ESC ] 8, 4 inside OSC 8, 5 OSC 8 after ESC.
+function stripOsc8(p, bytes){
+  let s = p.osc8Strip || 0;
+  if (!s && bytes.indexOf(27) < 0) return bytes;
+  let out = s ? new Uint8Array(bytes.length + 3) : null, outLen = 0, copyFrom = 0;
+  const ensure = extra => {
+    if (!out) {
+      out = new Uint8Array(bytes.length + 3);
+      if (copyFrom > 0) { out.set(bytes.subarray(0, copyFrom)); outLen = copyFrom }
+    } else if (outLen + extra > out.length) {
+      const next = new Uint8Array(Math.max(out.length * 2, outLen + extra));
+      next.set(out.subarray(0, outLen)); out = next;
+    }
+  };
+  const emit = (...xs) => {
+    ensure(xs.length);
+    for (let k = 0; k < xs.length; k++) out[outLen++] = xs[k];
+  };
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (s === 0) {
+      if (b === 27) {
+        if (out && i > copyFrom) { ensure(i - copyFrom); out.set(bytes.subarray(copyFrom, i), outLen); outLen += i - copyFrom }
+        else if (!out) copyFrom = i;
+        s = 1;
+      }
+      continue;
+    }
+    if (s === 1) {
+      if (b === 93) { s = 2; continue }
+      if (b === 27) { emit(27); copyFrom = i + 1; continue }
+      if (!out && copyFrom === i - 1) { s = 0; copyFrom = 0; continue }
+      emit(27, b); s = 0; copyFrom = i + 1;
+    } else if (s === 2) {
+      if (b === 56) { s = 3; continue }
+      if (b === 27) { emit(27, 93); s = 1; copyFrom = i + 1; continue }
+      if (!out && copyFrom === i - 2) { s = 0; copyFrom = 0; continue }
+      emit(27, 93, b); s = 0; copyFrom = i + 1;
+    } else if (s === 3) {
+      if (b === 59) { ensure(0); s = 4; continue }
+      if (b === 27) { emit(27, 93, 56); s = 1; copyFrom = i + 1; continue }
+      if (!out && copyFrom === i - 3) { s = 0; copyFrom = 0; continue }
+      emit(27, 93, 56, b); s = 0; copyFrom = i + 1;
+    } else if (s === 4) {
+      if (b === 7 || b === 24 || b === 26) { s = 0; copyFrom = i + 1 }
+      else if (b === 27) s = 5;
+    } else {
+      if (b === 92 || b === 7 || b === 24 || b === 26) { s = 0; copyFrom = i + 1 }
+      else if (b === 93) s = 2;
+      else if (b === 27) s = 1;
+      else { emit(27, b); s = 0; copyFrom = i + 1 }
+    }
+  }
+  p.osc8Strip = s;
+  if (!out) return s === 0 ? bytes : bytes.subarray(0, copyFrom);
+  if (s === 0 && copyFrom < bytes.length) {
+    ensure(bytes.length - copyFrom);
+    out.set(bytes.subarray(copyFrom), outLen);
+    outLen += bytes.length - copyFrom;
+  }
+  return out.subarray(0, outLen);
+}
 // `scrolled`: the rows these bytes push off the top, when the caller knows. Returns the rows evicted from the history.
 function writeOutput(p, bytes, scrolled){
+  const out = stripOsc8(p, bytes);
+  if (!out.length) return 0;
   const t = p.t, before = t.getScrollbackLength(), view = t.viewportY;
   // No eviction counter is exported. On a rolling log, account for lines
   // appended in the same write that retired a page, including large batches.
   const tracked = view || p.osc8Rows?.size || p.linkStart || t.selectionManager.selectionStart || cm.p === p;
   const watch = before && tracked && !t.wasmTerm.isAlternateScreen();
   const start = watch ? t.buffer.active.cursorY : 0;
-  t.write(bytes);
+  t.write(out);
   if (!watch || t.wasmTerm.isAlternateScreen()) return 0;
   const after = t.getScrollbackLength();
   let lost = 0;
-  if (after < before || bytes.length > 128) {
+  if (after < before || out.length > 128) {
     let lines = 0;
-    for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10 || bytes[i] === 11 || bytes[i] === 12) lines++;
+    for (let i = 0; i < out.length; i++) if (out[i] === 10 || out[i] === 11 || out[i] === 12) lines++;
     const added = scrolled ?? start + lines - t.buffer.active.cursorY;
-    if (after < before || (added > after - before && bytes.indexOf(27) < 0)) {
+    if (after < before || (added > after - before && out.indexOf(27) < 0)) {
       lost = Math.min(before, Math.max(0, before - after + Math.max(0, added)));
     }
   }
@@ -6439,49 +6506,103 @@ function terminalControl(p, code){
     p.reply(`\x1b]11;rgb:${rgb}\x1b\\`);
   }
 }
-// Collect hyperlinked cells bottom-up (newest row first) so indices stay invariant under reflow and top scrollback eviction.
-function collectLinkTokens(t, fromRow, maxCount = Infinity){
-  const buf = t.buffer.active, total = t.getScrollbackLength() + t.rows, tokens = [];
-  for (let y = total - 1; y >= fromRow && tokens.length < maxCount; y--) {
-    const line = buf.getLine(y);
-    if (!line) continue;
-    for (let x = line.cells.length - 1; x >= 0 && tokens.length < maxCount; x--) {
-      const c = line.cells[x];
-      if (!c?.hyperlink_id || !c.codepoint) continue;
-      tokens.push({y, x0: x, x1: x + Math.max(1, c.width || 1) - 1});
-    }
-  }
-  return tokens;
+function dropLinksIn(p, row, x0, x1){
+  const links = p.osc8Rows?.get(row);
+  if (!links) return;
+  const kept = links.filter(l => l.x1 < x0 || l.x0 > x1);
+  if (kept.length) p.osc8Rows.set(row, kept);
+  else p.osc8Rows.delete(row);
 }
+function hasLinksAtOrBelow(p){
+  if (!p.osc8Rows?.size) return false;
+  const minY = p.t.getScrollbackLength() + p.t.wasmTerm.getCursor().y;
+  for (const y of p.osc8Rows.keys()) if (y >= minY) return true;
+  return false;
+}
+function eraseLinks(p, code){
+  if (!p.osc8Rows?.size) return;
+  const t = p.t, sb = t.getScrollbackLength(), cur = t.wasmTerm.getCursor(), row = sb + cur.y;
+  const m = /^\[(\d*)([KJXP@])$/.exec(code);
+  if (!m) return;
+  const n = +m[1] || 0, op = m[2];
+  if (op === "K") {
+    if (n === 0) dropLinksIn(p, row, cur.x, t.cols - 1);
+    else if (n === 1) dropLinksIn(p, row, 0, cur.x);
+    else if (n === 2) p.osc8Rows.delete(row);
+  } else if (op === "J") {
+    if (n === 0) {
+      dropLinksIn(p, row, cur.x, t.cols - 1);
+      for (const y of [...p.osc8Rows.keys()]) if (y > row) p.osc8Rows.delete(y);
+    } else if (n === 1) {
+      dropLinksIn(p, row, 0, cur.x);
+      for (const y of [...p.osc8Rows.keys()]) if (y >= sb && y < row) p.osc8Rows.delete(y);
+    }
+  } else if (op === "X") {
+    dropLinksIn(p, row, cur.x, cur.x + Math.max(1, n) - 1);
+  } else {
+    dropLinksIn(p, row, cur.x, t.cols - 1);
+  }
+}
+// Index non-empty cells bottom-up (newest row first) so indices stay invariant
+// under reflow, height changes, and top scrollback eviction without WASM hyperlink_id.
 function snapshotLinksBeforeResize(p){
   const t = p.t, buf = t.buffer.active, total = t.getScrollbackLength() + t.rows;
   let minRow = total;
   for (const y of p.osc8Rows?.keys() || []) if (y < minRow) minRow = y;
   if (p.linkStart && p.linkStart.row >= 0 && p.linkStart.row < minRow) minRow = p.linkStart.row;
   if (minRow >= total) return null;
-  const tokens = collectLinkTokens(t, Math.max(0, minRow));
-  const atCell = new Map();
-  for (let i = 0; i < tokens.length; i++) atCell.set(`${tokens[i].y}:${tokens[i].x0}`, i);
-  const items = [];
-  for (const y of [...(p.osc8Rows?.keys() || [])].sort((a, b) => a - b)) {
+  minRow = Math.max(0, minRow);
+
+  const byRow = new Map();
+  for (const [y, links] of p.osc8Rows || []) {
+    if (y < minRow || y >= total) continue;
     const line = buf.getLine(y);
     if (!line) continue;
-    const rowLinks = [...p.osc8Rows.get(y)].sort((a, b) => a.x0 - b.x0);
-    for (const {x0, x1, label, uri} of rowLinks) {
-      if (line.translateToString(false, x0, x1 + 1) !== label) continue;
-      let startIdx = -1, endIdx = Infinity;
-      for (let x = x0; x <= x1; x++) {
-        const idx = atCell.get(`${y}:${x}`);
-        if (idx === undefined) continue;
-        if (idx > startIdx) startIdx = idx;
-        if (idx < endIdx) endIdx = idx;
+    const valid = [];
+    for (const l of links) {
+      if (line.translateToString(false, l.x0, l.x1 + 1) === l.label) {
+        valid.push({x0: l.x0, x1: l.x1, uri: l.uri, startIdx: -1, endIdx: Infinity});
       }
+    }
+    if (valid.length) byRow.set(y, valid);
+  }
+
+  const cur = t.wasmTerm.getCursor(), curRow = t.getScrollbackLength() + cur.y;
+  const needLinkStartIdx = !!p.linkStart && !(p.linkStart.row === curRow && p.linkStart.col === cur.x);
+  let linkStartIdx = -1, idx = 0;
+  for (let y = total - 1; y >= minRow; y--) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const spans = byRow.get(y), cells = line.cells;
+    for (let x = cells.length - 1; x >= 0; x--) {
+      if (!cells[x]?.codepoint) continue;
+      if (spans) {
+        for (let j = 0; j < spans.length; j++) {
+          const sp = spans[j];
+          if (x >= sp.x0 && x <= sp.x1) {
+            if (idx > sp.startIdx) sp.startIdx = idx;
+            if (idx < sp.endIdx) sp.endIdx = idx;
+          }
+        }
+      }
+      if (needLinkStartIdx && (y > p.linkStart.row || (y === p.linkStart.row && x >= p.linkStart.col))) {
+        linkStartIdx = idx;
+      }
+      idx++;
+    }
+  }
+
+  const items = [];
+  for (const y of [...byRow.keys()].sort((a, b) => a - b)) {
+    const line = buf.getLine(y);
+    const rowSpans = byRow.get(y).sort((a, b) => a.x0 - b.x0);
+    for (const {x0, x1, uri, startIdx, endIdx} of rowSpans) {
       if (startIdx < 0) continue;
       const prev = items[items.length - 1];
       let contiguous = false;
       if (prev && prev.uri === uri && prev.endIdx === startIdx + 1) {
         if (prev.lastY === y && x0 === prev.lastX1 + 1) contiguous = true;
-        else if (prev.lastY + 1 === y && line.isWrapped && x0 === 0) {
+        else if (prev.lastY + 1 === y && line?.isWrapped && x0 === 0) {
           const prevLine = buf.getLine(prev.lastY);
           contiguous = !!prevLine;
           for (let x = prev.lastX1 + 1; contiguous && x < prevLine.cells.length; x++) {
@@ -6494,56 +6615,64 @@ function snapshotLinksBeforeResize(p){
       else items.push({uri, startIdx, endIdx, lastY: y, lastX1: x1});
     }
   }
+
   let linkStart = null;
   if (p.linkStart) {
-    const cur = t.wasmTerm.getCursor(), curRow = t.getScrollbackLength() + cur.y;
-    if (p.linkStart.row === curRow && p.linkStart.col === cur.x) {
-      linkStart = {mode: "cursor", uri: p.linkStart.uri};
-    } else {
-      let idx = -1;
-      for (let i = tokens.length - 1; i >= 0; i--) {
-        const tok = tokens[i];
-        if (tok.y > p.linkStart.row || (tok.y === p.linkStart.row && tok.x0 >= p.linkStart.col)) { idx = i; break }
-      }
-      linkStart = idx >= 0 ? {mode: "token", idx, uri: p.linkStart.uri} : {mode: "cursor", uri: p.linkStart.uri};
-    }
+    linkStart = !needLinkStartIdx || linkStartIdx < 0
+      ? {mode: "cursor", uri: p.linkStart.uri}
+      : {mode: "token", idx: linkStartIdx, uri: p.linkStart.uri};
   }
   return {items, linkStart};
 }
 function remapLinksAfterResize(p, snap){
-  const t = p.t, buf = t.buffer.active;
+  const t = p.t, buf = t.buffer.active, total = t.getScrollbackLength() + t.rows;
+  const items = [...snap.items].sort((a, b) => a.endIdx - b.endIdx);
   let need = 0;
-  for (const it of snap.items) if (it.startIdx + 1 > need) need = it.startIdx + 1;
-  if (snap.linkStart?.mode === "token" && snap.linkStart.idx + 1 > need) need = snap.linkStart.idx + 1;
-  const tokens = need ? collectLinkTokens(t, 0, need) : [];
+  for (const it of items) if (it.startIdx + 1 > need) need = it.startIdx + 1;
+  const lsIdx = snap.linkStart?.mode === "token" ? snap.linkStart.idx : -1;
+  if (lsIdx + 1 > need) need = lsIdx + 1;
+
   const rows = new Map();
-  for (const {uri, startIdx, endIdx} of snap.items) {
-    if (endIdx >= tokens.length) continue;
-    const from = Math.min(startIdx, tokens.length - 1);
-    let curY = -1, x0 = 0, x1 = -1;
-    const flush = () => {
-      if (curY < 0 || x1 < x0) return;
-      const line = buf.getLine(curY);
-      if (!line) return;
+  let k = 0, curY = -1, curX0 = 0, curX1 = -1, lsPos = null;
+  const flush = () => {
+    if (curY < 0 || curX1 < curX0) return;
+    const line = buf.getLine(curY);
+    if (line) {
       const links = rows.get(curY) || [];
-      links.push({x0, x1, label: line.translateToString(false, x0, x1 + 1), uri});
+      links.push({x0: curX0, x1: curX1, label: line.translateToString(false, curX0, curX1 + 1), uri: items[k].uri});
       rows.set(curY, links);
-    };
-    for (let i = from; i >= endIdx; i--) {
-      const tok = tokens[i];
-      if (tok.y !== curY || tok.x0 > x1 + 1) { flush(); curY = tok.y; x0 = tok.x0; x1 = tok.x1 }
-      else { if (tok.x0 < x0) x0 = tok.x0; if (tok.x1 > x1) x1 = tok.x1 }
     }
-    flush();
+    curY = -1; curX1 = -1;
+  };
+
+  let idx = 0;
+  for (let y = total - 1; y >= 0 && idx < need; y--) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const cells = line.cells;
+    for (let x = cells.length - 1; x >= 0 && idx < need; x--) {
+      const c = cells[x];
+      if (!c?.codepoint) continue;
+      if (idx === lsIdx) lsPos = {row: y, col: x};
+      while (k < items.length && idx > items[k].startIdx) { flush(); k++ }
+      if (k < items.length && idx >= items[k].endIdx) {
+        const x0 = x, x1 = x + Math.max(1, c.width || 1) - 1;
+        if (y !== curY || x1 + 1 < curX0) { flush(); curY = y; curX0 = x0; curX1 = x1 }
+        else { if (x0 < curX0) curX0 = x0; if (x1 > curX1) curX1 = x1 }
+        if (idx === items[k].startIdx) { flush(); k++ }
+      }
+      idx++;
+    }
   }
-  p.osc8Rows = rows;
+  if (k < items.length) flush();
+
+  p.osc8Rows = new Map([...rows.entries()].reverse());
   if (snap.linkStart) {
     if (snap.linkStart.mode === "cursor") {
       const cur = t.wasmTerm.getCursor();
       p.linkStart = {row: t.getScrollbackLength() + cur.y, col: cur.x, uri: snap.linkStart.uri};
-    } else if (snap.linkStart.idx < tokens.length) {
-      const tok = tokens[snap.linkStart.idx];
-      p.linkStart = {row: tok.y, col: tok.x0, uri: snap.linkStart.uri};
+    } else if (lsPos) {
+      p.linkStart = {row: lsPos.row, col: lsPos.col, uri: snap.linkStart.uri};
     } else {
       p.linkStart = null;
     }
@@ -6626,10 +6755,47 @@ function writeStream(p, bytes){
   let start = 0, c = p.control;
   const linked = () => p.osc8Rows?.size || p.linkStart;
   const trackScroll = () => linked() && (partRegion(p) || p.t.wasmTerm.isAlternateScreen());
+  const writeRun = (a, b) => {
+    if (b <= a) return;
+    if (p.linkStart || !hasLinksAtOrBelow(p)) {
+      if (trackScroll()) writePlainScrolled(p, bytes, a, b);
+      else writeOutput(p, bytes.subarray(a, b));
+      return;
+    }
+    const t = p.t, c0 = t.wasmTerm.getCursor(), sb0 = t.getScrollbackLength(), row0 = sb0 + c0.y, col0 = c0.x;
+    let lost = 0;
+    if (trackScroll()) writePlainScrolled(p, bytes, a, b);
+    else lost = writeOutput(p, bytes.subarray(a, b));
+    const sb1 = t.getScrollbackLength(), c1 = t.wasmTerm.getCursor(), row1 = sb1 + c1.y, col1 = c1.x;
+    const startRow = Math.max(0, row0 - lost);
+    for (let y = startRow; y <= row1; y++) {
+      const x0 = y === startRow ? col0 : 0;
+      let x1 = y === row1 ? col1 - 1 : t.cols - 1;
+      if (y === row1 && col1 === t.cols - 1) {
+        let chars = 0;
+        for (let k = a; k < b; k++) if ((bytes[k] & 0xc0) !== 0x80) chars++;
+        if (row1 > startRow || col0 === t.cols - 1 || chars >= t.cols - col0 || t.buffer.active.getLine(y)?.cells[t.cols - 1]?.width === 0) x1 = t.cols - 1;
+      }
+      if (x1 >= x0) dropLinksIn(p, y, x0, x1);
+    }
+  };
   const flushPlain = to => {
     if (to <= start) return;
-    if (trackScroll()) writePlainScrolled(p, bytes, start, to);
-    else writeOutput(p, bytes.subarray(start, to));
+    if (!p.linkStart && hasLinksAtOrBelow(p)) {
+      let pos = start;
+      while (pos < to) {
+        let end = pos;
+        while (end < to && (bytes[end] < 32 || bytes[end] === 127)) end++;
+        if (end > pos) { writeOutput(p, bytes.subarray(pos, end)); pos = end }
+        end = pos;
+        while (end < to && bytes[end] >= 32 && bytes[end] !== 127) end++;
+        if (end > pos) { writeRun(pos, end); pos = end }
+      }
+    } else if (trackScroll()) {
+      writePlainScrolled(p, bytes, start, to);
+    } else {
+      writeOutput(p, bytes.subarray(start, to));
+    }
     start = to;
   };
   const scroll = (from, end, kind, n) => {
@@ -6642,7 +6808,7 @@ function writeStream(p, bytes){
       else i = bytes.indexOf(27, i);
       if (i < 0 || i >= bytes.length) break;
       if (bytes[i] === 10 || bytes[i] === 11 || bytes[i] === 12) { scroll(i, i + 1, "IND", 1); continue }
-      if (i > start && trackScroll()) flushPlain(i);
+      if (i > start && (trackScroll() || (!p.linkStart && hasLinksAtOrBelow(p)))) flushPlain(i);
       c = {type: "", data: []};
       continue;
     }
@@ -6657,7 +6823,7 @@ function writeStream(p, bytes){
       }
       if ("DEM".includes(c.type) && linked()) scroll(i - 1, i + 1, c.type === "M" ? "RI" : "IND", 1);
       if (!"[]P^_X".includes(c.type)) {
-        if (start <= i && trackScroll()) { writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1 }
+        if (start <= i && (trackScroll() || (p.osc8Rows?.size && !p.linkStart))) { writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1 }
         c = null;
       }
       continue;
@@ -6689,22 +6855,27 @@ function writeStream(p, bytes){
         writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
       } else if (m && m[2] === undefined && linked()) scroll(i - c.data.length - 1, i + 1, CSI_SCROLL[n], +m[1] || 1);
     }
-    if ((c.type === "[" && "ctJlh".includes(String.fromCharCode(n))) ||
+    if ((c.type === "[" && "ctJlhKXP@".includes(String.fromCharCode(n))) ||
         c.type === "]" && !c.ignore && c.data.length <= 4096) {
       const code = c.type + STREAM_DEC.decode(new Uint8Array(c.data));
       if (code.startsWith("]8;") || code === "]11;?" || /^\[(?:>?0?c|18t|[23]J|\?1049l)$/.test(code)) {
         writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
         terminalControl(p, code);
+      } else if (/^\[\d*[KJXP@]$/.test(code) && p.osc8Rows?.size) {
+        writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
+        eraseLinks(p, code);
       } else if (/^\[\?(?:47|1047|1049)h$/.test(code)) {
         writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
       }
     }
-    if (start <= i && trackScroll()) { writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1 }
+    if (start <= i && (trackScroll() || (p.osc8Rows?.size && !p.linkStart && (hasLinksAtOrBelow(p) || c.type !== "[" || n !== 109)))) {
+      writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
+    }
     c = null;
   }
   p.control = c;
   if (start < bytes.length) {
-    if (!c && trackScroll()) writePlainScrolled(p, bytes, start, bytes.length);
+    if (!c && (trackScroll() || (!p.linkStart && hasLinksAtOrBelow(p)))) flushPlain(bytes.length);
     else writeOutput(p, bytes.subarray(start));
   }
 }

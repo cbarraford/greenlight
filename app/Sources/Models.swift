@@ -96,6 +96,7 @@ final class Msg: ObservableObject, Identifiable {
     var duration: TimeInterval = 0
     var options: [String] = []
     var questionExpired = false
+    var asksPlainly = false  // it asked a question without options, so no card shows it
     var failed = false
     var canvas = false  // this reply drew the chat's canvas (#208): "Updated the canvas" under it
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
@@ -103,23 +104,23 @@ final class Msg: ObservableObject, Identifiable {
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
-    @Published var picked: Int?  // the step shown under its time strip
-    var start: Date? = nil  // when its run began: the time strip's zero
+    var start: Date? = nil  // when its run began: dots that come together only as the reply lands
     var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil, asksPlainly: Bool? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count,
+                             asksPlainly: asksPlainly ? true : nil) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host; start = s.start; count = s.count
+        host = s.host; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false
     }
 }
 
@@ -392,6 +393,15 @@ func splitOptions(_ text: String) -> (String, [String]) {
     lines.removeLast()
     return (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
             last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+}
+
+/// The option a typed message is, whatever its case, spacing or closing punctuation (decisions.py chat_pick), else nil. "Merge it?" asks back.
+func pickedOption(_ options: [String], _ text: String) -> String? {
+    let plain = { (s: String) in
+        s.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ").replacingOccurrences(of: #"[ .!,;:]+$"#, with: "", options: .regularExpression)
+    }
+    let t = plain(text)
+    return t.isEmpty ? nil : options.first { plain($0) == t }
 }
 
 /// The watch's diff: workspaces (name -> why) needing the user in this snapshot, and those that weren't in the last one.
@@ -731,7 +741,7 @@ final class Run: ObservableObject {
     let question: String
     let runHost: String
     var start = Date()  // var: the UI tests' runDemo backdates it
-    @Published var picked: Int?  // the step shown under its time strip
+    @Published var picked: Int?  // the step shown under its line map
     @Published var status: String
     @Published var steps: [Step] = []
     @Published var live = ""
@@ -771,7 +781,6 @@ final class Run: ObservableObject {
         let m = Msg(.greenlight, body), now = Date()
         m.steps = steps.map { $0.closed(ok: ok && !stopping, at: now) }
         m.start = start; m.duration = now.timeIntervalSince(start); m.failed = !ok
-        m.picked = picked.flatMap { m.steps.indices.contains($0) ? $0 : nil }
         return m
     }
 }

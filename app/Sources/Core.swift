@@ -129,18 +129,13 @@ final class Core: ObservableObject {
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
-    @Published var stepInView: String?  // the step just picked on a time strip (PickedStep.place): the transcript scrolls to it
-    /// Closes any picked step on the active run or a reply's strip; returns true if a visible picked step was cleared.
+    @Published var stepInView: String?  // the step just picked on a line map (PickedStep.place): the transcript scrolls to it
+    /// Puts away the step picked on the active run's line map; true if it was in view (another look may have taken the map's place).
     @discardableResult
     func clearPickedStep() -> Bool {
-        var cleared = false
-        if let r = run, r.picked != nil { r.picked = nil; cleared = true }
-        for m in msgs where m.picked != nil {
-            m.picked = nil
-            if m.duration >= RunLook.record { cleared = true }
-        }
-        if cleared { stepInView = nil }
-        return cleared
+        guard let r = run, let i = r.picked else { return false }
+        r.picked = nil; stepInView = nil
+        return r.steps.indices.contains(i) && RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
     }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
@@ -1736,11 +1731,17 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
-        if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
+        let q = t.isEmpty ? nil : openChatQuestion
+        let option = q.flatMap { pickedOption($0.options, t) }
+        let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
+        let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
+        if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false); settleAnswer(q.id) }; send(t, files: fs) }  // with files: no answerBack
+        // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
+        // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
+        let newest = replies.last { $0.asksPlainly || $0.questionExpired || question(for: $0).map { $0.answer == nil } ?? false }
+        if let q, let option, fs.isEmpty, newest?.options.isEmpty != true { answer(q, option) } else { send(t, files: fs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -2380,6 +2381,7 @@ final class Core: ObservableObject {
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired
+        m.asksPlainly = questionStatus == "saved" && options.isEmpty
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
