@@ -662,7 +662,7 @@ def test_what_the_mac_must_answer_is_held_in_words_too(srv, question, options, t
 
 
 def test_an_answer_for_chief_leaves_every_screen_once(srv, chief, home, monkeypatch):  # noqa: F811
-    """Nothing else announces a phone's answer. A write that fails is made up for by the retry, and Chief's turn doesn't say it again."""
+    """At once, before Chief is free. A write that fails is made up for by the retry, and Chief's turn doesn't say it again."""
     box = home / "outbox.jsonl"
     def told():
         return [e for x in (box.read_text().splitlines() if box.exists() else []) if (e := json.loads(x)).get("resolve_record") == q["id"]]
