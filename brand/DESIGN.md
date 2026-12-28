@@ -446,9 +446,9 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 | occasional | menus and hover cards (150–200ms, `out`, from scale .96 plus opacity, from their trigger); sheets and dialogs (`slow`, `out`); toasts (`base`, rising 8px); the sidebar (`drawer`/320ms) | standard |
 | rare | the first launch, a hex arriving, leaving, moving or changing state (§10.9), switching floors | can delight, 400ms or less |
 
-- **Properties:** animate `transform` and `opacity` only, plus colour on hover and the outline an arriving hex draws (§10.9). Never `transition: all`. Every animation is interruptible.
+- **Properties:** animate `transform` and `opacity` only, plus colour on hover and the outline an arriving hex draws (§10.9). Never `transition: all`. Every animation is interruptible. The dots of a number answer (§10.17) move into place, once.
 - **Loops:**
-  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9, and the time strip's playhead in §10.17 while a run goes), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
+  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9, and the time strip's playhead in §10.17 while a run goes), the chat's dot field before a run's first step (§10.17), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
   - The needs pulse runs 3 cycles of 2.4s when a workspace becomes needs-you, then rests on a static halo. No other breathing segments, no ambient pulses.
 - **Spinners** wait 200ms before appearing and stay at least 400ms. Updates are optimistic with Undo.
 - **The ride between floors** stays, as the rare moment:
@@ -855,12 +855,16 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The chat pane uses the system tokens. You: right-aligned bubble in `element.rest`, radius `md`, `body-copy`. Greenlight: no bubble, full width, `body-copy`.
   - Tool and status lines are `caption` `fg.muted` with a glyph.
   - A turn holds together: 12 between your bubble, the reply and its status line, 24 before the next bubble.
-- **A run's steps** (`RunLooks.swift`): the app picks the look from the steps alone, and a run never goes back to an earlier one.
+- **A run's steps** (`RunLooks.swift`): the app picks the look from the steps alone, each over the ones listed before it, and a run never goes back to an earlier one.
+  - **Dot field**, before the first step: dots 14 apart in `border.hover`, as tall as the card stack that takes its place, with rings of `status.working.solid` going out from the middle.
   - **Card stack**, the usual look: the step going now is a card in front (`bg.raised`, `border.default`, radius `lg`; its command and output on `bg.sunken`), and up to three finished ones show behind it, each 8 higher and 4.5% smaller. A new card rises 40px into place at `drawer`; the stack's height never changes. The status line counts steps, since the card names them.
   - **Time strip**, once a step passes 20s: every step is a bar as long as it took, on `bg.sunken`, `control-height.md` tall with a time scale under it. Working is `status.working.solid`, failed `status.crashed.solid`, finished `fg.faint` (in dark, on the full strip, `fg.muted`, so its title reads). Steps that run at once share the height in lanes. The run's clock grows to `display`.
-  - **Slim strip**, 10 tall in a 24 hit area: under the stack from 30s, and kept under the reply of a run that took 30s or more.
+  - **Line map**, once two steps run at the same time: a row per step, the last seven, 28 tall. The first lane is a trunk in `border.hover`, 2 wide; a step beside it leaves the trunk above its stop and joins it again below. A stop is 10 wide: filled while it goes, a ring once it's over.
+  - **Agents' screens**, once a step reads them: each is a small window (`bg.raised`, radius `md`) with the workspace's name and its last four rows on `bg.sunken`, two to a row in the chat, coming up 240ms apart. One that asks the user something opens across the full width under them in `status.needs.*`. A click opens that terminal; a bare tmux pane has none to open, so its window is only a picture. When the reply then asks about that workspace, its window stays in the question's card, with no edge of its own. They're still captures, never live terminals.
+  - **Number answer**: a reply that is one count shows it in dots, 5 by 7 to a digit and 7 apart in `fg.default`, its words beside it in `title`. The dots come together once, as the reply lands.
+  - **Slim strip**, 10 tall in a 24 hit area: under every look but the full strip from 30s, and kept under the reply of a run that took 30s or more.
   - A click on a bar, or ← → with the keys on the strip, shows that step's title, command, output and time under it; the same bar again puts it away.
-  - Phosphor keeps its step list in place of the stack. Under reduced motion cards change without sliding and the strip moves once a second.
+  - Phosphor keeps its step list in place of the stack, and has the strips but none of the other looks. Under reduced motion cards change without sliding, the strip moves once a second, the dots stand still and the windows are all there at once.
 - **Header:** a bar like the top bar (§10.11): 44 on `bg.chrome` with its hairline, so the band and the line continue across the window.
   - The name is `title-sm`; where it runs follows in `caption` `fg.muted`. A state shows only while working or offline; idle says nothing.
   - Its actions are on the right: the look, voice and pop-out icon buttons.
@@ -998,7 +1002,7 @@ Every ban comes with the move to make instead. The critique agent (§13) checks 
 | Shape | Radii outside 4/6/8/12/full; a child rounder than its parent | The radius tokens, concentric (inner = outer − padding) |
 | Shape | Hexagons as decoration | The hex only for the workspace cell and the mark |
 | Motion | Animating frequent or keyboard actions (⌘K, tabs, row selection) | Instant |
-| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), the time strip's playhead while a run goes (§10.17), and the stage's thinking field while Chief works (§10.18) only |
+| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), the time strip's playhead while a run goes and the dot field before its first step (§10.17), and the stage's thinking field while Chief works (§10.18) only |
 | Motion | `transition: all`, animating layout properties, ease-in, starting from `scale(0)` | `transform` and `opacity` with the `out` curve, from scale .96 (a hex's flood starts at .3, over its old fill) |
 | Motion | Ignoring Reduce Motion in any file | A 150ms fade, loops stopped, nothing hidden |
 | Buttons | More than one primary per view; ghost, gradient or shadowed buttons; one-off variants | The five button variants (§10.2), one primary |
