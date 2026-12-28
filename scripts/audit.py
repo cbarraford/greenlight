@@ -2121,8 +2121,7 @@ RETRY = 600  # an error, or a pass no model looked at, is asked again after this
 
 def _retryable_rejudge(c):
     """A failed second-judge attempt caused by a transient error or unanswered model should expire after RETRY."""
-    for field in ("scope_rejudge", "rejudged"):
-        rec = c.get(field)
+    for rec in (c.get("scope_rejudge"), c.get("rejudged"), *(c.get("rejudged_each") or {}).values()):
         if not isinstance(rec, dict) or rec.get("passed"):
             continue
         if rec.get("error"):
@@ -2281,6 +2280,35 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
     return out
 
 
+def _merge_rejudge_each(path, state, res, *, goal="", diff="", outbound=""):
+    """_merge_rejudge for each failed contract by itself, so one a model blocked without evidence gets its second read whatever
+    else failed. One that passes leaves `failed`; evidence, a scan hit and a fallback judge's word block as they do alone."""
+    by: dict = {}
+    for f in res.get("failed") or []:
+        by.setdefault(_base_check(f.get("check")), []).append(f)
+    if len(by) < 2:
+        return _merge_rejudge(path, state, res, goal=goal, diff=diff, outbound=outbound)
+    records = {}
+    for base, fs in by.items():
+        got = _merge_rejudge(path, state, {**res, "failed": fs, "unverified": False}, goal=goal, diff=diff, outbound=outbound)
+        if got.get("rejudged"):
+            records[base] = got["rejudged"]
+    if not records:
+        return res
+    left = {b: fs for b, fs in by.items() if not (records.get(b) or {}).get("passed")}
+    out = {**res, "ok": not left, "failed": [f for fs in left.values() for f in fs], "rejudged_each": records}
+    if "diff_matches_goal" not in left:
+        out.pop("inconclusive", None)  # it's about the scope objection only
+    if not left and out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
+        out["ok"], out["error"] = False, _no_model_error()
+    return out
+
+
+def _scope_reread(res):
+    """True once the merge audit's second judge has read the scope objection, alone or beside other failed contracts."""
+    return "rejudged" in res or "diff_matches_goal" in (res.get("rejudged_each") or {})
+
+
 PUSH_REJUDGE = ("tests_not_weakened", "no_secrets_or_pii")
 
 
@@ -2362,7 +2390,7 @@ def _fs_cache_valid(c, path, project, iid, forge, row=None, *, scoped=False, use
     """Backstop for callers reusing a fixed cache tag (ident() already keys on Full send state): Full send scope verdicts
     expire if membership, generation, pinned model or scope evidence changed, and pre-enrollment blocks re-run once eligible."""
     rejudged = "scope_rejudged" in c or "scope_rejudge" in c
-    pending_rejudge = scoped and not rejudged and bool(c.get("inconclusive")) and "rejudged" not in c and _only_scope(c)
+    pending_rejudge = scoped and not rejudged and bool(c.get("inconclusive")) and not _scope_reread(c) and _only_scope(c)
     if not (rejudged or pending_rejudge):
         return True
     if not scoped:
@@ -2446,8 +2474,8 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
         outbound = "\n".join((messages, history)) if scoped else ""
         state = {"cwd": path, "action": "merge", "sha": sha, **({"retry": time.time_ns()} if refresh else {})}
         res = contracts(state, MERGE_CHECKS, goal=merge_goal, diff=diff, outbound=outbound, scope_review=False)
-        res = _merge_rejudge(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
-        if refs and res.get("inconclusive") and "rejudged" not in res:
+        res = _merge_rejudge_each(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
+        if refs and res.get("inconclusive") and not _scope_reread(res):
             res = _merge_scope_rejudge(path, state, res, merge_goal, diff, target, refs[2],
                                        project=project, iid=iid, forge=forge)
         if refs:
