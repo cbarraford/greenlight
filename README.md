@@ -553,6 +553,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
+| `scripts/phone_runway.py` | the phone's Runway: Chief's tracks over five stages, recent step moves, and merged changes with recorded proof |
 | `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |

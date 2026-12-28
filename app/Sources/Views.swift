@@ -74,13 +74,18 @@ struct StepRow: View, Looked {
     let current: Bool
     var n = 0  // 1-based; unused by the two looks, kept for the callers
     var body: some View {
-        let st = s.ok == true ? 0 : s.ok == nil ? 1 : 2  // done, running, failed
+        let (tag, icon, tint): (String, String, Color) = switch s.state {
+        case .done: ("[ok]", "done", dim)
+        case .running: ("[..]", "working", working)
+        case .failed: ("[!!]", "crashed", crashedInk)
+        case .noResult: ("[--]", "ring", dim)
+        }
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Group {
-                if mono { Text(["[ok]", "[..]", "[!!]"][st]).font(ui(DS.TypeRole.body, st == 1 ? .bold : .regular)).foregroundColor(st == 2 ? crashedInk : fg) }
-                else { Image(ds: ["done", "working", "crashed"][st], size: iconSize(DS.TypeRole.body.size)).foregroundColor([dim, working, crashedInk][st]).modifier(Spin(active: st == 1)) }
+                if mono { Text(tag).font(ui(DS.TypeRole.body, s.isRunning ? .bold : .regular)).foregroundColor(s.state == .failed ? crashedInk : s.isNoResult ? dim : fg) }
+                else { Image(ds: icon, size: iconSize(DS.TypeRole.body.size)).foregroundColor(tint).modifier(Spin(active: s.isRunning)) }
             }.frame(minWidth: mono ? 32 : DS.Space.s16, alignment: .leading)
-                .accessibilityLabel(s.ok == true ? "Done" : s.ok == false ? "Failed" : "Running")
+                .accessibilityLabel(s.state.label)
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 Text(s.title).font(ui(DS.TypeRole.body, mono && current ? .bold : nil)).foregroundColor(current ? fg : sub)
                 if !s.detail.isEmpty {
@@ -89,6 +94,7 @@ struct StepRow: View, Looked {
                         .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card))
                 }
                 if !s.out.isEmpty { Text(s.out).font(ui(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(2) }
+                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim).accessibilityHidden(true) }
             }
             Spacer(minLength: DS.Space.s4)
             Text(fmt((s.end ?? now).timeIntervalSince(s.start))).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(current ? fg : dim)
@@ -221,13 +227,13 @@ struct RunCard: View, Looked {
     /// The steps in the run's look. The step picked on the line map goes with it: no other look has a stop to put it away.
     @ViewBuilder func steps(_ look: RunLook) -> some View {
         if look == .line {
-            LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked)
+            LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) })
             if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
         } else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
                 ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
-                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.ok == nil, n: i + 1)
+                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.isRunning, n: i + 1)
                 }
             }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
                 .padding(.top, DS.Space.s8)

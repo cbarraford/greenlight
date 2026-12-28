@@ -231,8 +231,12 @@ def file_lock(path: str | Path, *, nonblock: bool = False, mode: int | None = No
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def pid_alive(pid: int) -> bool:
-    """Return True if process `pid` appears alive on this machine."""
+def pid_alive(pid: int, *, allow_eperm: bool = True) -> bool:
+    """Return True if process `pid` appears alive on this machine.
+
+    When `allow_eperm` is False, `PermissionError` returns False (used when checking
+    whether a PID we launched is still ours, rather than recycled by another user).
+    """
     if pid <= 0:
         return False
     try:
@@ -241,7 +245,7 @@ def pid_alive(pid: int) -> bool:
     except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
-        return True
+        return allow_eperm
 
 
 def read_slot_pid(slot_dir: Path) -> int | None:

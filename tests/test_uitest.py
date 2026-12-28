@@ -615,6 +615,9 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
         shot = shot_dir / f"chat-run-{to}{"" if style == "default" else "-" + style}.png"
         assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
         assert_png(shot)
+        if picks:
+            press(ui, "key:escape@dashboard")
+            wait_state(ui, lambda s: s["runPicked"] == -1, "Escape puts the picked step away")
     assert ui.action("runDemo", to="off", look="default")["ok"]
     assert ui.action("runDemo", to="ask")["ok"]
     wait_state(ui, lambda s: s["runLook"] == "screens", "the agents' screens again")

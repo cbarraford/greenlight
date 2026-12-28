@@ -40,9 +40,21 @@ func stepBars(_ steps: [Step], start: Date, now: Date) -> [StepBar] {
     }
 }
 
+private struct ReduceMotionOverrideKey: EnvironmentKey {
+    static let defaultValue: Bool? = nil
+}
+
+extension EnvironmentValues {
+    /// Test-only seam to exercise the Reduce Motion (`accessibilityReduceMotion`) code paths in unit/UI tests.
+    var reduceMotionOverride: Bool? {
+        get { self[ReduceMotionOverrideKey.self] }
+        set { self[ReduceMotionOverrideKey.self] = newValue }
+    }
+}
+
 /// The front card names the step going now, so over the stack the status line counts the steps, unless it says something else (Reconnecting…).
 func countsSteps(_ steps: [Step], status: String, look: RunLook) -> Bool {
-    look == .stack && steps.last { $0.ok == nil }?.title == status
+    look == .stack && steps.last { $0.isRunning }?.title == status
 }
 
 /// The step picked on the line map, under it.
@@ -67,45 +79,61 @@ extension View {
 /// The run's steps as a stack: the step going now in front, the finished ones pushed back behind it.
 struct CardStack: View, Looked {
     let steps: [Step], now: Date
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     private static let peek = DS.Space.s8, behind = 3
     private static var face: CGFloat { 108 * fontSize / 13 }
     static var height: CGFloat { face + peek * CGFloat(behind) }  // the dots before the first step are as tall
 
     /// Steps back to front: finished ones as they ended, then those still going (a parallel step that ends first slides behind the other).
     static func order(_ steps: [Step]) -> [Int] {
-        Array((steps.indices.filter { steps[$0].ok != nil }.sorted { (steps[$0].end ?? steps[$0].start, $0) < (steps[$1].end ?? steps[$1].start, $1) } + steps.indices.filter { steps[$0].ok == nil }).suffix(behind + 1))
+        Array((steps.indices.filter { !steps[$0].isRunning }.sorted { (steps[$0].end ?? steps[$0].start, $0) < (steps[$1].end ?? steps[$1].start, $1) } + steps.indices.filter { steps[$0].isRunning }).suffix(behind + 1))
     }
     var body: some View {
         let order = Self.order(steps), e = DS.Easing.drawer
+        let cardTransition: AnyTransition = still
+            ? .opacity
+            : .asymmetric(insertion: .offset(y: 40).combined(with: .opacity), removal: .opacity)
         ZStack(alignment: .top) {
             ForEach(order, id: \.self) { i in
                 let d = CGFloat(order.count - 1 - (order.firstIndex(of: i) ?? 0))
                 face(steps[i])
                     .scaleEffect(1 - 0.045 * d, anchor: .top).offset(y: -Self.peek * d).zIndex(-Double(d))
                     .accessibilityHidden(d > 0).allowsHitTesting(d == 0)
-                    .transition(.asymmetric(insertion: .offset(y: 40).combined(with: .opacity), removal: .opacity))
+                    .transition(cardTransition)
             }
         }
         .padding(.top, Self.peek * CGFloat(Self.behind))  // always the full stack's room, so nothing under it moves as it fills
-        .animation(still ? nil : .timingCurve(e.0, e.1, e.2, e.3, duration: DS.Duration.drawer), value: order)
+        .animation(still ? .easeInOut(duration: DS.Duration.fast) : .timingCurve(e.0, e.1, e.2, e.3, duration: DS.Duration.drawer), value: order)
     }
     private func face(_ s: Step) -> some View {
-        let st = s.ok == true ? 0 : s.ok == nil ? 1 : 2, r = RoundedRectangle(cornerRadius: DS.Radius.lg)
+        let r = RoundedRectangle(cornerRadius: DS.Radius.lg)
+        let (icon, tint): (String, Color) = switch s.state {
+        case .done: ("done", dim)
+        case .running: ("working", working)
+        case .failed: ("crashed", crashedInk)
+        case .noResult: ("ring", dim)
+        }
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             HStack(spacing: DS.Space.s8) {
-                Image(ds: ["done", "working", "crashed"][st], size: iconSize(DS.TypeRole.body.size)).foregroundColor([dim, working, crashedInk][st]).modifier(Spin(active: st == 1))
-                    .accessibilityLabel(["Done", "Running", "Failed"][st])
+                Image(ds: icon, size: iconSize(DS.TypeRole.body.size)).foregroundColor(tint).modifier(Spin(active: s.isRunning))
+                    .accessibilityLabel(s.state.label)
                 Text(s.title).font(ui(DS.TypeRole.strong)).foregroundColor(fg).lineLimit(1)
                 Spacer(minLength: DS.Space.s4)
+                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim).accessibilityHidden(true) }
                 Text(fmt(max(0, (s.end ?? now).timeIntervalSince(s.start)))).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim)
             }
-            VStack(alignment: .leading, spacing: DS.Space.s4) {
-                if !s.detail.isEmpty { Text(s.detail).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).lineLimit(s.out.isEmpty ? 2 : 1) }
-                if !s.out.isEmpty { Text(s.out).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(dim).lineLimit(s.detail.isEmpty ? 2 : 1) }
+            if !s.detail.isEmpty || !s.out.isEmpty {
+                VStack(alignment: .leading, spacing: DS.Space.s4) {
+                    if !s.detail.isEmpty { Text(s.detail).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).lineLimit(s.out.isEmpty ? 2 : 1) }
+                    if !s.out.isEmpty { Text(s.out).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(dim).lineLimit(s.detail.isEmpty ? 2 : 1) }
+                }
+                .padding(DS.Space.s8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(state(DS.Palette.bgSunken)))
+            } else {
+                Spacer(minLength: 0)
             }
-            .padding(DS.Space.s8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(state(DS.Palette.bgSunken)))
         }
         .padding(DS.Space.s12).frame(height: Self.face)
         .background(r.fill(state(DS.Palette.bgRaised))).overlay(r.strokeBorder(state(DS.Palette.borderDefault)))
@@ -118,7 +146,10 @@ struct CardStack: View, Looked {
 struct LineMap: View, Looked {
     let steps: [Step], start: Date, now: Date
     @Binding var picked: Int?
-    @Environment(\.accessibilityReduceMotion) private var still
+    var onPick: (() -> Void)? = nil
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     private static let shown = 7, lane: CGFloat = 14, stop: CGFloat = 10
     private var scale: CGFloat { fontSize / 13 }
     private var row: CGFloat { (28 * scale).rounded() }
@@ -129,30 +160,34 @@ struct LineMap: View, Looked {
         VStack(alignment: .leading, spacing: 0) {
             if bars.count > rows.count { Text("\(bars.count - rows.count) earlier").font(ui(DS.TypeRole.caption)).foregroundColor(dim).padding(.leading, inset).padding(.bottom, DS.Space.s4) }
             ForEach(rows, id: \.step) { b in
-                Button { picked = picked == b.step ? nil : b.step } label: { stopRow(b.step).padding(.leading, inset).frame(height: row).contentShape(Rectangle()) }
+                Button {
+                    picked = picked == b.step ? nil : b.step
+                    if picked != nil { onPick?() }
+                } label: { stopRow(b.step).padding(.leading, inset).frame(height: row).contentShape(Rectangle()) }
                     .buttonStyle(.plain)
                     .transition(still ? .identity : .offset(y: -DS.Space.s8).combined(with: .opacity))
             }
         }
         .background(alignment: .bottomLeading) { rails(rows, track: track).frame(width: inset, height: row * CGFloat(rows.count)) }
         .background(UITestTag(id: "runLine"))
+        .onExitCommand { if picked != nil { picked = nil } }
         .animation(still ? nil : .timingCurve(e.0, e.1, e.2, e.3, duration: DS.Duration.drawer), value: steps.count)
     }
     private func stopRow(_ i: Int) -> some View {
         let s = steps[i]
         return HStack(spacing: DS.Space.s8) {
-            Text(s.title).font(ui(s.ok == nil ? DS.TypeRole.strong : DS.TypeRole.body)).foregroundColor(s.ok == false ? crashedInk : fg).lineLimit(1).layoutPriority(1)
-            Text(s.out).font(ds(DS.TypeRole.caption, mono: true)).foregroundColor(dim).lineLimit(1)
+            Text(s.title).font(ui(s.isRunning ? DS.TypeRole.strong : DS.TypeRole.body)).foregroundColor(s.ok == false ? crashedInk : fg).lineLimit(1).layoutPriority(1)
+            Text(s.out.isEmpty && s.isNoResult ? "no result" : s.out).font(ds(DS.TypeRole.caption, mono: true)).foregroundColor(dim).lineLimit(1)
             Spacer(minLength: DS.Space.s4)
             Text(fmt(max(0, (s.end ?? now).timeIntervalSince(s.start)))).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim).fixedSize()
         }
         .padding(.horizontal, DS.Space.s4)
         .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(picked == i ? state(DS.Palette.bgSunken) : .clear).padding(.vertical, 2))
-        .accessibilityElement(children: .combine).accessibilityValue(s.ok == nil ? "Running" : s.ok == true ? "Done" : "Failed")
+        .accessibilityElement(children: .combine).accessibilityValue(s.state.label)
     }
     private func rails(_ rows: [StepBar], track: CGFloat) -> some View {
         let h = row, steps = steps, rail = state(DS.Palette.borderHover), ground = page
-        let ink = rows.map { b in steps[b.step].ok == nil ? state(DS.Palette.statusWorkingSolid) : steps[b.step].ok == true ? dim : crashed }
+        let ink = rows.map { b in steps[b.step].isRunning ? state(DS.Palette.statusWorkingSolid) : steps[b.step].ok == false ? crashed : dim }
         return SwiftUI.Canvas { g, size in
             let x = { (lane: Int) in track + CGFloat(lane) * Self.lane }, y = { (i: Int) in (CGFloat(i) + 0.5) * h }
             var line = Path()
@@ -162,15 +197,20 @@ struct LineMap: View, Looked {
                 let on = CGPoint(x: x(b.lane), y: y(i)), off = h * 0.8
                 line.move(to: CGPoint(x: x(0), y: on.y - off))
                 line.addCurve(to: on, control1: CGPoint(x: x(0), y: on.y - off * 0.3), control2: CGPoint(x: on.x, y: on.y - off * 0.7))
-                if steps[b.step].ok != nil && i < rows.count - 1 {  // over: back to the trunk; one still going has no way back yet
+                if !steps[b.step].isRunning && i < rows.count - 1 {  // over: back to the trunk; one still going has no way back yet
                     line.addCurve(to: CGPoint(x: x(0), y: on.y + off), control1: CGPoint(x: on.x, y: on.y + off * 0.7), control2: CGPoint(x: x(0), y: on.y + off * 0.3))
                 }
             }
             g.stroke(line, with: .color(rail), style: StrokeStyle(lineWidth: 2, lineCap: .round))
             for (i, b) in rows.enumerated() {
+                let s = steps[b.step]
                 let box = CGRect(x: x(b.lane) - Self.stop / 2, y: y(i) - Self.stop / 2, width: Self.stop, height: Self.stop)
-                g.fill(Path(ellipseIn: box), with: .color(steps[b.step].ok == nil ? ink[i] : ground))
-                g.stroke(Path(ellipseIn: box.insetBy(dx: 1, dy: 1)), with: .color(ink[i]), lineWidth: 2)
+                g.fill(Path(ellipseIn: box), with: .color(s.isRunning ? ink[i] : ground))
+                if s.isNoResult {
+                    g.stroke(Path(ellipseIn: box.insetBy(dx: 1, dy: 1)), with: .color(ink[i]), style: StrokeStyle(lineWidth: 1.5, dash: [2, 2]))
+                } else {
+                    g.stroke(Path(ellipseIn: box.insetBy(dx: 1, dy: 1)), with: .color(ink[i]), lineWidth: 2)
+                }
             }
         }.accessibilityHidden(true)
     }
@@ -203,7 +243,9 @@ final class CameIn: ObservableObject {
 struct ScreenWindows: View, Looked {
     let screens: [AgentScreen], c: Core
     @StateObject private var up: CameIn  // how many have come up
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     private static let most = 6
     private var scale: CGFloat { fontSize / 13 }
     private let nested: Bool
@@ -261,7 +303,9 @@ struct ScreenWindows: View, Looked {
 
 /// Dots a slow wave goes through while Chief thinks, before its first step: as tall as the card stack that takes its place.
 struct DotField: View, Looked {
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     var body: some View {
         let rest = state(DS.Palette.borderHover), lit = state(DS.Palette.statusWorkingSolid)
         Group {
@@ -330,7 +374,9 @@ struct DotDigits: Shape {
 struct DotCount: View, Looked {
     let n: String, words: String
     @StateObject private var settled: CameIn
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     init(n: String, words: String, fresh: Bool) { self.n = n; self.words = words; _settled = StateObject(wrappedValue: CameIn(fresh ? 0 : 1)) }
     var body: some View {
         let e = DS.Easing.out

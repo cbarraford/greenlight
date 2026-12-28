@@ -933,3 +933,84 @@ def test_host_selection_local_failover_shared_budget_corrupt_heartbeat_gc_and_di
     assert any("old-done" in r for r in rm_w2) and tw.job_dir(root, "w1", "active-1").is_dir()
 
 
+def test_worker_phase2_slot_timeout_preserves_phase1_gates_end_to_end(env, tmp_path, monkeypatch):
+    """Phase-2 SlotTimeout on a pull worker preserves phase-1 passed gates through WorkerClient and failover."""
+    _, tryout, tw = env
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x")
+
+    # 1. execute_worker_job attaches partial bundle with phase-1 passed gates and combined wait_secs.
+    def two_phases(**kw):
+        if kw["gates"] == ["typecheck"]:
+            return {"ok": True, "gates": [{"name": "typecheck", "ok": True, "secs": 2.1}], "telemetry": {"wait_secs": 10.0}}
+        raise tryout.SlotTimeout("gui busy", 25.0)
+
+    job = {"job_id": "p2t", "gates": ["typecheck", "test-ui"], "want_screenshots": True, "worker_id": "macbook"}
+    sensors = {"enabled": True, "ac_power": True, "in_gui_window": True, "gui_secs_remaining": 3600.0, "screen_locked": False}
+    with pytest.raises(tryout.SlotTimeout) as exc:
+        tw.execute_worker_job(src, tmp_path / "out", job, sensors_fn=lambda: sensors, exec_fn=two_phases)
+    assert exc.value.wait_secs == 35.0
+    partial = exc.value.partial
+    assert isinstance(partial, dict)
+    assert partial["ok"] is False
+    assert [g["name"] for g in partial["gates"]] == ["typecheck"] and partial["gates"][0]["ok"] is True
+    assert partial["reroute_reason"] == "worker_error"
+    assert partial["reroute_gates"] == ["test-ui"] and partial["reroute_screenshots"] is True
+    assert partial["telemetry"]["wait_secs"] == 35.0
+    assert any("SlotTimeout" in u for u in partial["unproven"])
+
+    # 2. WorkerClient._run_job reports that partial bundle (not an empty gates=[]) to `finish`.
+    finished: list[dict] = []
+    client = tw.WorkerClient("srv", worker_id="macbook", local_root=tmp_path / "wlocal")
+
+    def fake_ssh(subcmd, extra_args, *, input_bytes=None, timeout=30):  # noqa: ARG001
+        if subcmd == "claim":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "job": job}).encode())
+        if subcmd == "fetch":
+            return mock.MagicMock(returncode=0, stdout=tw.pack_dir_tar(src))
+        if subcmd == "finish":
+            finished.append(json.loads((input_bytes or b"{}").decode()))
+            return mock.MagicMock(returncode=0, stdout=b'{"ok":true}')
+        return mock.MagicMock(returncode=0, stdout=b'{"ok":true}')
+
+    monkeypatch.setattr(client, "_ssh", fake_ssh)
+    monkeypatch.setattr(tw, "execute_worker_job", mock.Mock(side_effect=exc.value))
+    client._run_job("p2t")
+    assert len(finished) == 1
+    sent = finished[0]
+    assert sent["ok"] is False
+    assert [g["name"] for g in sent["gates"]] == ["typecheck"]
+    assert sent["reroute_gates"] == ["test-ui"] and sent["reroute_screenshots"] is True
+    assert sent["telemetry"]["wait_secs"] == 35.0
+
+    # 3. Failover dispatches only remaining windowed work and merges phase-1 gates + waits cleanly.
+    fallback_calls: list[tuple[list[str], bool]] = []
+
+    def fake_fallback(_target, _root, _out, cur_gates, *_a, **kw):
+        # _run_remote_tryout positional args: target, root, local_out, cur_gates, tier, remote_root, cfg, cur_fuzz, cur_shots
+        cur_shots = _a[4]
+        fallback_calls.append((list(cur_gates), bool(cur_shots)))
+        return {
+            "ok": True, "tier": "swift", "runner": "mini",
+            "gates": [{"name": "test-ui", "ok": True}], "screenshots": ["dash.png"],
+            "defects": [], "unproven": [], "telemetry": {"wait_secs": 5.0},
+        }
+
+    with (
+        mock.patch.object(tryout, "_run_worker_tryout", return_value=sent),
+        mock.patch.object(tryout, "_run_remote_tryout", side_effect=fake_fallback),
+        mock.patch.object(tryout, "select_remote_host", return_value="mini"),
+    ):
+        merged = tryout._run_remote_with_failover(
+            "worker:macbook", ["worker:macbook", "mini"], src, tmp_path / "fo",
+            ["typecheck", "test-ui"], "swift", "~/.gl", {"max_slots": 1}, False, True, allow_failover=True,
+        )
+    assert fallback_calls == [(["test-ui"], True)]
+    assert merged["ok"] is True
+    assert [g["name"] for g in merged["gates"]] == ["typecheck", "test-ui"]
+    assert merged["screenshots"] == ["dash.png"]
+    assert merged["telemetry"]["wait_secs"] == 40.0
+    assert not any("worker execution error" in u for u in merged["unproven"])
+
+

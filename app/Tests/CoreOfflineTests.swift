@@ -189,6 +189,23 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let cut = Msg(.greenlight, "Stopped."); cut.failed = true; cut.steps = [st(0, 5), st(5, nil)]; cut.steps[1].end = t0 + 40  // as saved before a reply closed its steps
         let cutSteps = Msg(cut.saved).steps
         check("a stopped reply saved with its last step open doesn't load as still running", cutSteps.map(\.ok) == [true, false] && cutSteps[1].end == t0 + 40 && cutSteps[1].out == "interrupted")
+        // Issue #1178.2: an open step under a successful reply ends as "no result" (ok == nil, end != nil), including across JSON save/reload
+        var openUnderOk = st(5, nil); openUnderOk.title = "Check status"
+        let closedOk = openUnderOk.closed(ok: true, at: t0 + 25)
+        let okReply = Msg(.greenlight, "All set."); okReply.steps = [st(0, 5), closedOk]; okReply.start = t0; okReply.duration = 40
+        let reloadedOk = (try? JSONEncoder().encode(okReply.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        let legacyOpen = Msg(.greenlight, "Old ok."); legacyOpen.steps = [st(0, 5), st(5, nil)]
+        let reloadedLegacyOk = Msg(legacyOpen.saved)
+        check("step closed under a successful reply stays no result (not done) across save/reload, while done/failed steps keep their status",
+              closedOk.ok == nil && closedOk.end == t0 + 25 && closedOk.state == .noResult && !closedOk.isRunning && closedOk.isNoResult
+              && reloadedOk?.steps.map(\.state) == [.done, .noResult]
+              && reloadedOk?.steps[1].end == t0 + 25
+              && reloadedLegacyOk.steps.map(\.state) == [.done, .noResult]
+              && CardStack.order([st(0, 1), closedOk, st(6, nil)]) == [0, 1, 2])
+        // Issue #1178.1: a step's state is said in words, wherever its row or stop is drawn
+        var failStep = st(0, 9); failStep.ok = false
+        check("a step's state has its own words: done, failed, no result, running",
+              [st(0, 5), failStep, closedOk, st(25, nil)].map(\.state.label) == ["Done", "Failed", "No result", "Running"])
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         check("a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
     }

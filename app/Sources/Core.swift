@@ -130,6 +130,13 @@ final class Core: ObservableObject {
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
     @Published var stepInView: String?  // the step just picked on a line map (PickedStep.place): the transcript scrolls to it
+    /// Puts away the step picked on the active run's line map; true if it was in view (another look may have taken the map's place).
+    @discardableResult
+    func clearPickedStep() -> Bool {
+        guard let r = run, r.picked != nil else { return false }
+        r.picked = nil; stepInView = nil
+        return RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
+    }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
@@ -2407,9 +2414,9 @@ final class Core: ObservableObject {
                 if !supersededSet.isEmpty {
                     closeSending(where: { !$0.ping && sameHost(askedOn($0), r.runHost) && $0.decisionID.map { supersededSet.contains($0) } == true }, as: "(superseded)")
                 }
-                let retired = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
+                _ = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
                 questions.append(q); chatQ = q
-                if retired { onQuestionsChanged() }
+                onQuestionsChanged()
             }
         }
         if ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)

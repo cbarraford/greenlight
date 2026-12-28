@@ -287,6 +287,24 @@ def plan_pending_interrupted(
     return {"do": "fork", "sig": sig_val, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
 
 
+_SIBLING_WAIT_RE = re.compile(
+    r"^(?:Waiting on sibling · |deferred: )?stacked on (.+?)(?: \(([#!]\d+)\))?, which an agent "
+)
+
+
+def waiting_on_sibling(text: str | None) -> dict[str, str] | None:
+    """Extract structured `{"kind": "sibling", "name": ..., "ref"?: ...}` from a sibling deferral line."""
+    if not isinstance(text, str) or not text:
+        return None
+    m = _SIBLING_WAIT_RE.match(text)
+    if not m:
+        return None
+    out: dict[str, str] = {"kind": "sibling", "name": m.group(1)}
+    if m.group(2):
+        out["ref"] = m.group(2)
+    return out
+
+
 def wait_state(
     r: dict[str, Any],
     a: dict[str, Any],
@@ -369,4 +387,5 @@ __all__ = [
     "stuck_key",
     "verifier_entry",
     "wait_state",
+    "waiting_on_sibling",
 ]

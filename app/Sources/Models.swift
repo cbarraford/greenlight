@@ -49,6 +49,18 @@ struct AgentScreen: Codable, Equatable, Identifiable {
 }
 
 struct Step: Identifiable, Codable {
+    enum State: Equatable {
+        case running, done, failed, noResult
+        var label: String {
+            switch self {
+            case .running: return "Running"
+            case .done: return "Done"
+            case .failed: return "Failed"
+            case .noResult: return "No result"
+            }
+        }
+    }
+
     let id: String
     var title: String, detail: String
     var out = ""
@@ -56,11 +68,21 @@ struct Step: Identifiable, Codable {
     var start = Date()
     var end: Date? = nil
     var screens: [AgentScreen]? = nil  // the agents' screens it read; optional: transcripts saved before them still load
-    /// The step once its run is over: one still going then never got its result, so it ends with the run and shares its outcome.
+    var state: State {
+        if let ok { return ok ? .done : .failed }
+        return end == nil ? .running : .noResult
+    }
+    var isRunning: Bool { ok == nil && end == nil }
+    var isNoResult: Bool { ok == nil && end != nil }
+    /// The step once its run is over: one still going then never got its result. Under a failed or stopped run it ends failed
+    /// ("interrupted"); under a successful reply it keeps `ok == nil` with `end != nil` so it shows as "no result", never "done".
     func closed(ok run: Bool, at: Date) -> Step {
         guard ok == nil else { return self }
-        var s = self; s.ok = run; s.end = end ?? at
-        if !run && out.isEmpty { s.out = "interrupted" }
+        var s = self; s.end = end ?? at
+        if !run {
+            s.ok = false
+            if out.isEmpty { s.out = "interrupted" }
+        }
         return s
     }
 }
@@ -768,18 +790,19 @@ func timeLeft(_ s: Double) -> String? {
 /// and no time left (the stage only redraws on events).
 /// Only what the agent's events say: no filler, no time left without a plan that's paced itself.
 func byline(_ r: Run, now: Date, lead: Bool) -> String {
-    let fin = r.steps.filter { $0.ok != nil }, failed = fin.filter { $0.ok == false }.count
+    let fin = r.steps.filter { !$0.isRunning }, failed = fin.filter { $0.ok == false }.count
     var parts = [String]()
     if lead {
         let plan = r.plan.flatMap { $0.title.isEmpty || $0.done >= $0.total ? nil : $0.title }
-        parts.append(r.steps.last { $0.ok == nil }?.title ?? (r.thinking ? plan ?? "Thinking" : r.status))  // parallel calls: the newest still going
+        parts.append(r.steps.last { $0.isRunning }?.title ?? (r.thinking ? plan ?? "Thinking" : r.status))  // parallel calls: the newest still going
     }
     if let p = r.plan, p.total > 0 { parts.append("\(p.done) of \(p.total) tasks done") }
     else if lead && !fin.isEmpty { parts.append("\(fin.count) step\(fin.count == 1 ? "" : "s") done" + (failed > 0 ? ", \(failed) failed" : "")) }
     // the time left only where the clock redraws it (the card); the stage changes only on events, where it would go stale
     if !lead, let p = r.plan, let e = p.eta, let left = timeLeft(e - now.timeIntervalSince(p.at)) { parts.append(left) }
     if let l = fin.max(by: { ($0.end ?? $0.start) < ($1.end ?? $1.start) }), !(lead && parts.first == l.title) {
-        parts.append("\(l.ok == true ? "✓" : "✗") \(l.title.count > 40 ? l.title.prefix(39) + "…" : l.title)")
+        let mark = l.ok == true ? "✓" : l.ok == false ? "✗" : "·"
+        parts.append("\(mark) \(l.title.count > 40 ? l.title.prefix(39) + "…" : l.title)")
     }
     return parts.filter { !$0.isEmpty }.joined(separator: " · ")
 }
