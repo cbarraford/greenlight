@@ -934,12 +934,13 @@ def open_chat(chat, recs=None):
 
 def chat_pick(message, recs=None, chat=None):
     """(question, answer) when a message clearly answers one of this chat's open questions: a reply on its card, or, typed or
-    spoken, exactly an option of the newest one (any case, any closing punctuation). Anything else is for Chief to mark."""
+    spoken, exactly an option of the newest one (any case or closing
+    punctuation, but "Merge it?" asks back). Anything else is for Chief to mark."""
     message = reply_of(message)
     if re.search(r'(?m)^\(Replying to your chat question #', message):
         return chat_reply_target(message, recs, chat)
     message = message.partition("\n\nAPPROVED RUN:")[0]
-    plain = lambda t: " ".join(t.lower().split()).rstrip(" .!?,;:")
+    plain = lambda t: " ".join(t.lower().split()).rstrip(" .!,;:")
     waiting = open_chat(chat, recs) if plain(message) else []
     option = next((o for o in waiting[-1].get("options") or [] if plain(o) == plain(message)), None) if waiting else None
     return (waiting[-1], option) if option else None
@@ -1164,11 +1165,16 @@ def heard(message, chat=None):
     return _retire_chat_answer(r, dups, chat)
 
 
-CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:[ \t]*(answered|replaced)[ \t]+([0-9a-f]+-[0-9a-f]+)[ \t]*\]`?[ \t]*$\n?", re.I | re.M)
+# Any `[question: …]` line, even a malformed or cut-off one: the app hides them all (StageProtocol.swift staged)
+CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:([^\]\n]*)(\]`?[ \t]*(?:\n|\Z)|\Z)", re.I | re.M)
+_FENCED_RE = re.compile(r"^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1|\Z)", re.M | re.S)
 
 
 def _marked(reply, what):
-    return {m[2].lower() for m in CHAT_MARK_RE.finditer(reply or "") if m[1].lower() == what}
+    """The ids a reply's closed marks name as `what`, one or several on a line. One shown in a code block is an example."""
+    said = [m[1] for m in CHAT_MARK_RE.finditer(_FENCED_RE.sub("", reply or "")) if m[2]]
+    named = [ids for mark in said for ids in re.findall(rf"\b{what}\b(.*?)(?=\b(?:answered|replaced)\b|\Z)", mark, re.I)]
+    return {i.lower() for ids in named for i in re.findall(r"[0-9a-f]+-[0-9a-f]+", ids, re.I)}
 
 
 def chat_marked(reply, message, chat=None):

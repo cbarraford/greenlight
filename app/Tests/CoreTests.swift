@@ -1089,6 +1089,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                     onLine(#"{"e":"done","ok":true,"text":"Merge #42 too?\nOptions: merge | hold"}"#)
                 case "reset":
                     onLine(#"{"e":"done","ok":true,"text":"Resetting remote.\n[chat: reset]"}"#)
+                case "plain question":
+                    onLine(#"{"e":"done","ok":true,"text":"Want me to look at the gate?\n[screen]\nIt squeaks.","question_status":"saved","question_id":"1a-2b"}"#)
                 default:
                     onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
                 }
@@ -1151,6 +1153,36 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.input = "next week."; xh.submit()
         check("core: typing an option answers the open chat question with it; anything else goes to Chief and leaves it open",
               otherLeftOpen && xhSends.count == 2 && xh.questions[0].answer == "Next week")
+
+        // An option typed right after a newer question without options answers that one: it goes as typed, whatever ends the reply
+        xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
+        replyMode = "plain question"
+        xh.input = "how is the gate?"; xh.submit()
+        let asked = xh.msgs.last
+        let savedAsk = asked.flatMap { try? JSONEncoder().encode($0.saved) }.flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        replyMode = "plain"; xhSends.removeAll()
+        xh.input = "today"; xh.submit()
+        check("core: an option typed after a newer question without a card leaves the older card open",
+              asked?.text.hasSuffix("It squeaks.") == true && savedAsk?.asksPlainly == true && xhSends.count == 1
+              && xhSends[0].stdin.hasSuffix("today") && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
+
+        // A board command runs at once while an older question waits, but goes to Chief right after one: it may be the answer
+        var dwims = 0
+        let sshBefore = sshOverride
+        sshOverride = { remote, h, stdin, onLine, onExit in
+            guard remote.contains("dwim.py") else { return sshBefore!(remote, h, stdin, onLine, onExit) }
+            dwims += 1; onExit(1); return Process()
+        }
+        xh.input = "park the two auth ones"; xh.submit()
+        let ranAtOnce = dwims == 1 && xh.questions[0].answer == nil
+        replyMode = "options"
+        xh.input = "what now?"; xh.submit()
+        xhSends.removeAll()
+        replyMode = "plain"
+        xh.input = "park the two auth ones"; xh.submit()
+        check("core: an open question holds back a board command only right after it was asked",
+              ranAtOnce && dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("park the two auth ones"))
+        sshOverride = sshBefore
         xh.questions = []
 
         // Cross-host follow-up Options: propagates host, does not hijack chatHost submit(), and routes choose() to "srv" without closing chatHost questions

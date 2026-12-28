@@ -79,7 +79,7 @@ def test_an_option_typed_or_spoken_closes_with_that_option(home, said):
     assert (got["answer"], got["choice"]) == ("Blue, two coats", 0) and still_open() == []
 
 
-@pytest.mark.parametrize("said", ["Draw me a map of the garden", "What would two coats cost?", "blue", "ok go ahead", "Today", ".", BUTTON + "Blue, two coats",
+@pytest.mark.parametrize("said", ["Draw me a map of the garden", "What would two coats cost?", "blue", "ok go ahead", "Today", ".", "Leave it?", BUTTON + "Blue, two coats",
                                   VOICE + BUTTON + "Why is lamp stuck?", FOCUS + BUTTON + "Leave it"])
 def test_anything_else_leaves_it_open(home, said):
     ask(FENCE), ask(PAINT)  # "Today" picks for the older question: not clear enough
@@ -87,7 +87,7 @@ def test_anything_else_leaves_it_open(home, said):
     assert still_open() == ["Mend the fence", "Paint the shed"]
 
 
-def test_a_ping_reply_under_the_voice_note_answers_the_ping(home):
+def test_a_ping_reply_under_the_voice_note_is_read_as_one(home):
     ask(PAINT)
     decisions.asked("lamp: retry it?\nOptions: Retry | Skip", via="ping", key="lamp", kind="agent-stuck")
     prefix = next(iter(decisions.REPLY.values()))
@@ -128,7 +128,117 @@ def test_a_mark_only_counts_for_this_chat_and_on_its_own_line(home):
     me = chat.chat_identity()
     assert decisions.chat_marked(f"[question: answered {there}]", "sure", me) is None
     assert decisions.chat_marked(f"I'd write [question: answered {here}] here.", "sure", me) is None
+    assert decisions.chat_marked(f"```text\n[question: answered {here}]\n```", "show me an example", me) is None
     assert decisions.is_open(record("Paint")) and decisions.is_open(record("Mend"))
+
+
+@pytest.mark.parametrize("mark", ["[question: answered {a}, {b}]", "[question: answered #{a} and {b}]", "[question: answered {a}]\n[question: answered {b}]"])
+def test_one_message_can_answer_two_questions_and_the_next_card_still_works(chief, mark):
+    chief("hello", PAINT)
+    chief("what else?", FENCE)
+    a, b = record("Paint")["id"], record("Mend")["id"]
+    chief("blue, and mend it whenever", mark.format(a=a, b=b) + "\nSweep the path?\nOptions: Yes | No")
+    assert still_open() == ["Sweep the path"] and record("Mend")["answer"] == "blue, and mend it whenever"
+    chief(card("Sweep", "Yes"))
+    assert record("Sweep")["answer"] == "Yes"
+
+
+def test_a_mark_names_only_the_ids_after_its_own_word():
+    both = "[question: answered 1a-1, replaced 2b-2]"
+    assert (decisions._marked(both, "answered"), decisions._marked(both, "replaced")) == ({"1a-1"}, {"2b-2"})
+    assert decisions._marked("Sure.\n[question: answered 1a-1", "answered") == set()  # cut off: hidden, but no mark
+    assert chat.asked_question("Mend it?\nOptions: Yes | No\n[question: answ") == "Mend it?\nOptions: Yes | No"
+
+
+def card(start, answer):
+    """What the app sends for a reply on a question's card."""
+    r = record(start)
+    return f'(Replying to your chat question #1@{r["id"]}: "{r["question"]}")\n{answer}'
+
+
+def test_a_question_that_expires_as_it_is_asked_leaves_the_others_to_answer(chief, monkeypatch):
+    chief("hello", PAINT)
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_check_live_merge", lambda targets: False)
+        chief("what about the fence?", FENCE)
+    assert record("Mend")["closed"] == "resolved: stale" and still_open() == ["Paint the shed"]
+    sent, _ = chief("Today")  # for the expired one: it must not land on the shed
+    assert "STALE QUESTION (" in sent and record("Paint")["id"] in sent and still_open() == ["Paint the shed"]
+
+
+def test_a_card_reply_or_a_mark_right_after_another_question_expired_still_counts(chief, monkeypatch):
+    for reply, message in (("On it.", None), ("On it.\n[question: answered {}]", "the blue one is nice")):
+        chief("hello", PAINT)
+        old = [r for r in decisions.load() if decisions.is_open(r)][-1]
+        with monkeypatch.context() as mp:
+            mp.setattr(chat, "_check_live_merge", lambda targets: False)
+            chief("what about the fence?", FENCE)
+        pinned = f'(Replying to your chat question #1@{old["id"]}: "{old["question"]}")\nLeave it'
+        sent, _ = chief(message or pinned, reply.format(old["id"]))
+        assert ("STALE QUESTION (" in sent) is bool(message)
+        assert next(r for r in decisions.load() if r["id"] == old["id"])["answer"] == (message or "Leave it") and still_open() == []
+
+
+def bind(start, **target):
+    with decisions.book() as recs:
+        next(r for r in recs if r["question"].startswith(start)).update(target)
+
+
+def live(monkeypatch, *worktrees):
+    calls = []
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: calls.append(a) or {"worktrees": [
+        {"worktreeId": w, "branch": "b", "comment": ""} for w in worktrees]})
+    return calls
+
+
+@pytest.mark.parametrize(("moved", "left"), [("Paint", "Mend the fence"), ("Mend", "Paint the shed")])
+def test_a_live_check_closes_only_the_question_that_moved(chief, monkeypatch, moved, left):
+    ask(PAINT), ask(FENCE)
+    for start in ("Paint", "Mend"):
+        bind(start, worktree_id=start, branch="b")
+    monkeypatch.setattr(chat, "stale_pending_question", lambda snapshot: False)
+    monkeypatch.setattr(chat, "_stale_pending_detail", lambda *a: None)
+    calls = live(monkeypatch, "Mend" if moved == "Paint" else "Paint")
+    sent, _ = chief("how is it going?")
+    assert record(moved)["closed"] == "resolved: stale" and still_open() == [left]
+    assert ("STALE QUESTION (" in sent) is (moved == "Mend") and record(left[:5])["id"] in sent
+    assert len(calls) == 2  # once for all, once more to tell them apart, however many are open
+
+
+def test_an_older_question_dismissed_during_the_live_check_does_not_close_the_current_one(home, monkeypatch):
+    ask(PAINT), ask(FENCE)
+    bind("Paint", worktree_id="gone", branch="b")
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **kw: decisions.dismiss(PAINT, ping=False, chat=chat.chat_identity()) or {"worktrees": []})
+    status, _, _ = chat._live_question_status(("", dash.BoardAllow()), "hi")
+    assert status == "valid" and still_open() == ["Mend the fence"]
+
+
+def identity(wid, branch):
+    return ("", "", "", "", "", "", wid, branch, "")
+
+
+@pytest.mark.parametrize(("moved", "left"), [("Paint", "Mend the fence"), ("Mend", "Paint the shed")])
+def test_a_board_check_closes_only_the_question_that_moved(chief, monkeypatch, moved, left):
+    ask(PAINT), ask(FENCE)
+    for start in ("Paint", "Mend"):
+        bind(start, worktree_id=start, branch="b")
+    board = dash.BoardAllow({w: identity(w, "other" if w == moved else "b") for w in ("Paint", "Mend")})
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", board))
+    live(monkeypatch, "Paint", "Mend")
+    sent, _ = chief("how is it going?")
+    assert record(moved)["closed"] == "resolved: stale" and still_open() == [left]
+    assert ("STALE QUESTION (" in sent) is (moved == "Mend")
+
+
+def test_saving_a_new_question_drops_an_older_one_whose_workspace_moved(chief, monkeypatch):
+    chief("hello", PAINT)
+
+    def reply(text):  # it moves while Chief writes
+        bind("Paint", worktree_id="Paint", branch="b")
+        return FENCE
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({"Paint": identity("Paint", "other")})))
+    chief("what about the fence?", reply)
+    assert record("Paint")["closed"] == "resolved: stale" and still_open() == ["Mend the fence"]
 
 
 def test_a_reworded_question_replaces_the_old_one(chief):
