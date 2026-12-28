@@ -5,7 +5,7 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const fs = require("fs"), path = require("path"), os = require("os"), assert = require("assert");
-const { launchBrowser, ENGINE, chromium, browserPath, shard, strayNull } = require("./js_harness.cjs");
+const { launchBrowser, ENGINE, chromium, browserPath, openFullSend, shard, strayNull } = require("./js_harness.cjs");
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 // Playwright WebKit doesn't intercept file:// subresources via page.route(), so stage terminal.html + ghostty-web.js side by side.
@@ -2300,7 +2300,7 @@ test("our own words follow the workspace's forge: PR on GitHub, MR on GitLab, an
     await p.click("#bar .back");
 
     // Full send view via real click: fleet bar, stage bar, agent run tooltip, stage tooltip, and activity log step metadata say PR on GitHub
-    await p.evaluate(() => toView("fullsend"));
+    await openFullSend(p);
     assert.match(await p.locator(".fsfl[data-fs='gh-fs'] .fsbar").first().textContent(), /Open PR/);
     await p.click(".fsfl[data-fs='gh-fs'] .fsfn");
     const stageBar = p.locator(".fsl[data-lane='stage'] .fsbar").first();
@@ -3564,7 +3564,7 @@ test("full send: recovery status is visible in the row and log as plain text", a
   const s = fsSnap(), p = s.pucks.at(-1);
   p.full_send_status = "Rebase interrupted · 2 unresolved files · <img src=x>";
   await page.evaluate(s => mc.update(s), s);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.equal(await page.textContent("#fs-plan-c .fsnow"), p.full_send_status);
   await page.setViewportSize({width: 480, height: 800});
   assert.ok(await page.isVisible("#fs-plan-c .fsnow"));
@@ -3576,7 +3576,7 @@ test("full send: the decision banner uses the same status glyph as its row", asy
   const s = fsSnap(), p = s.pucks.at(-1);
   p.full_send_status = "Waiting for test Mac";
   await page.evaluate(s => mc.update(s), s);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   await page.click("#fs-plan-c");
   const glyph = () => page.getAttribute(".fsask svg", "data-icon");
   assert.equal(await glyph(), "info");
@@ -3607,7 +3607,7 @@ const fsDrag = async (page, from) => {  // a pointer drag from an element onto t
 test("full send: it has no segment in the bar; once open it sticks, a segment or the floor bar leaves and comes back, and so does the palette", async page => {
   await page.evaluate(s => mc.update(s), fsSnap());
   assert.deepEqual(await page.$$eval("#bar .seg button", es => es.map(e => e.textContent)), ["Overview", "List"]);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.ok(await page.isVisible(".fshead"), "Full send didn't open");
   assert.equal(await page.evaluate(() => localStorage.getItem("view")), "fullsend");
   await page.evaluate(() => { mc.floor("runway"); mc.floor("greenlight") });
@@ -3631,7 +3631,7 @@ test("full send: a workspace in it leaves the Overview, the List and the counts,
   assert.equal(await page.isVisible("#strip"), false, "an idle strip over the board");
   await page.click("#bar .seg button:has-text('List')");
   assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name).sort()), ["plan-a", "plan-b"]);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.deepEqual(await page.$$eval(".fsrow", es => es.map(e => e.dataset.fs)), ["plan-c"]);
   assert.match(await page.textContent(".fshead"), /Full send\s*1 driving\s*Opus 5\.5 · high/, "an older backend's default model label");
   await page.click(".fshead .fschip");
@@ -3643,7 +3643,7 @@ test("full send: dropping a hex on the landing strip sends it to the Runway and 
   await fsDrag(page, ".cell[data-name='plan-b']");
   assert.equal(await page.evaluate(() => document.body.classList.contains("striphot")), true, "the strip isn't lit under the pointer");
   assert.equal(await page.textContent("#strip .slane.drop .sname"), "Drop to send");
-  assert.match(await page.textContent(".ghost .gl"), /^Release to send .* to the Runway$/);
+  assert.equal(await page.textContent(".ghost .gl"), "Release to send plan-b to the Runway");
   await page.mouse.up();
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
@@ -3656,7 +3656,7 @@ test("full send: dropping a hex on the landing strip sends it to the Runway and 
   // a stack of three alike: one message per member
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["s-1", "s-2", "s-3"].map(n => puck(n, n, "working")));
   await fsDrag(page, "#main .fan .hub");
-  assert.match(await page.textContent(".ghost .gl"), /^Release to send .* to the Runway$/);
+  assert.equal(await page.textContent(".ghost .gl"), "Release to send Goal · 3 to the Runway");
   await page.mouse.up();
   assert.deepEqual((await posts(page, "fullsend")).slice(1).map(m => [m.op, m.name]), [["on", "s-1"], ["on", "s-2"], ["on", "s-3"]]);
   assert.equal(await page.locator("#main .fan, #main .cell").count(), 0);
@@ -3702,6 +3702,17 @@ test("full send: at a 480px page with the parked rail out, the ⌘-click toast s
     return [b.left, b.right, innerWidth, s.scrollWidth > s.clientWidth] });
   assert.ok(l >= 16 && r <= vw - 16, `the toast runs past the window: ${l}–${r} in ${vw}`);
   assert.equal(cut, false, "the toast's line is cut off: the toast was squeezed to the map's width");
+});
+test("full send: the toast leaves the landing strip clear, so a drag right after sending one lands the next (#419)", async page => {
+  await resizeTo(page, 787, 760);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck("ws-a", "Ship it", "working"), {...puck("ws-b", "Later", "working"), step: "s2"}]);
+  await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]});
+  await page.waitForSelector(".toast"); await fsDrag(page, "#main .cell[data-name='ws-b']");  // no waiting for the toast to go
+  const [t, b] = await page.evaluate(() => [".toast", "#strip"].map(s => { const e = document.querySelector(s); e.getAnimations().forEach(a => a.finish()); const r = e.getBoundingClientRect(); return {l: r.left, r: r.right, t: r.top, b: r.bottom} }));
+  assert.ok(t.r > b.l && t.l < b.r, "the toast isn't over the strip's columns: this checks nothing");
+  assert.ok(t.t >= b.b, `the toast covers the landing strip: ${JSON.stringify([t, b])}`);
+  await page.mouse.up();
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["on", "ws-a"], ["on", "ws-b"]]);
 });
 const laneNames = page => page.$$eval("#strip .slane:not(.drop) .sname", es => es.map(e => e.textContent));
 const threeWs = ["ws-a", "ws-b", "ws-c"].map((n, i) => ({...puck(n, n, "working"), step: "s" + i}));  // a step each: no stack
@@ -4024,7 +4035,7 @@ test("full send: a workspace on both hosts is one row; returning it gives back e
   await page.evaluate(s => mc.update(s), twins(true, true));
   assert.match(await page.textContent(".fsrow[data-fs='plan-c']"), /#441/, "the row isn't greenlight's host's twin");
   assert.match(await page.textContent(".fshead"), /1 driving/);
-  assert.equal(await fsBox(page), "1 driving, no asks", "the box counts the twin twice");
+  assert.equal(await fsBox(page), "1 driving, no asks", "the view counts the twin twice");
   await page.click(".fsrow[data-fs='plan-c']");
   await page.click("#fs-pret");
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "off", name: "plan-c", host: "devbox"}, {cmd: "fullsend", op: "off", name: "plan-c", host: "local"}]);
@@ -4294,7 +4305,7 @@ test("full send twins: one host's failed Return brings its twin back, another wi
   await page.evaluate(s => mc.update(s), twins(true, true, "", {state: "needs"}));
   assert.equal(await rows(), 1);
   assert.equal(await page.locator(".fsrow.asks[data-fs='plan-c']").count(), 1, "the row lost the Mac twin's needs-you");
-  assert.equal(await fsBox(page), "1 driving, 1 needs you", "the box lost the Mac twin's needs-you");
+  assert.equal(await fsBox(page), "1 driving, 1 needs you", "the view lost the Mac twin's needs-you");
   // another repo's plan-c, second in the snapshot: its own Return reaches its own host, and the first row stays
   const before = (await posts(page, "fullsend")).length;
   await page.evaluate(s => mc.update(s), twins(true, false, "local"));
@@ -4530,7 +4541,7 @@ test("full send: an unchanged PR and a pending conflict check aren't two rebases
       move(6, "no_conflicts/me", "verified/me", "a"),
       move(90, "verified/working", "no_conflicts/me", "a")]});
   await page.evaluate(s => mc.update(s), s);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.equal(await page.locator(".fsoff").count(), 0);
   assert.match(await page.textContent(".fsfl[data-fs=plan-c] .fsfnow"), /Checking conflicts/);
   await page.setViewportSize({width: 480, height: 900});
@@ -4562,7 +4573,7 @@ test("full send: a narrow fleet bar keeps every alert pin visible after resize",
   p.activity = [60, 120, 180].map(age => ({kind: "dispatch", ts: now - age, agent: "claude", routed: "agy"}));
   p.activity.push({kind: "stage", ts: now - 2170, summary: "(new) → verified/agent"});
   await page.evaluate(s => mc.update(s), s);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   await page.setViewportSize({width: 480, height: 900});
   const pins = page.locator(".fsfl[data-fs=plan-c] .fsbar .fspin");
   assert.equal(await pins.count(), 3);
@@ -5752,7 +5763,7 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   assert.equal(await page.evaluate(() => document.body.classList.contains("fsscrub") || !!ui.fsDrag), false, "switching view mid-drag should cancel drag and clear body class");
   await page.mouse.move(preCancel.br.x - 200, preCancel.br.y + preCancel.br.height / 2, {steps: 3});
   await page.mouse.up();
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   const afterCancel = await state();
   assert.ok(Math.abs(afterCancel.w0 - midCancel.w0) <= 2 && Math.abs(afterCancel.w1 - midCancel.w1) <= 2, "pointer movement after view switch shouldn't mutate custom range");
 
@@ -5774,12 +5785,13 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   assert.equal(await page.evaluate(() => Object.hasOwn(ui.fsRanges, "plan-c")), false, "Return to the board should prune workspace's custom range");
   assert.deepEqual(page._errs, []);
 });
-test("full send: when Chief stops to ask, its box shows the needs badge and the row's Answer opens its question with a Jump down to its session", async page => {
+test("full send: when Chief stops to ask, its row and Center's title count it, and the row's Answer opens its question with a Jump down to its session", async page => {
   const s = fsSnap();
   Object.assign(s.pucks[2], {state: "needs"}); Object.assign(s.pucks[2].agent, {state: "waiting", last: "Rebase or merge main?"});
   await page.evaluate(s => mc.update(s), s);
-  assert.equal(await fsBox(page), "1 driving, 1 needs you", "an ask isn't signalled on the box");
-  await page.evaluate(() => toView("fullsend"));
+  assert.equal(await fsBox(page), "1 driving, 1 needs you", "an ask isn't signalled in the view");
+  assert.equal(await page.textContent("#bar .title .count"), "2", "the board's title doesn't count Chief's workspace that needs you beside plan-a");
+  await openFullSend(page);
   assert.equal(await page.locator(".fsrow[data-fs='plan-a']").count(), 0, "a board workspace in the table");
   await page.click("button[aria-label='Answer plan-c']");
   assert.ok(await page.isVisible(".sheet .abox"), "Answer didn't open its question");
@@ -5875,7 +5887,7 @@ test("full send: stage matrix keeps Now readable on 8-10 step lifecycles, draws 
   await page.evaluate(s => { mc.update(s) }, s);
   assert.equal(await page.textContent(".acard[data-name='plan-rev'] .astep b"), "Reviewed", "agent card fell back from STEP_GOALS.reviewed");
 
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   for (const width of [1004, 1095, 1120]) {
     await page.setViewportSize({width, height: 900}); await page.waitForTimeout(120);
     assert.ok(await page.isVisible(".fssec .fscols"), `matrix mode inactive at ${width}px`);
@@ -6070,7 +6082,7 @@ test("full send: a ping lifts only its own host's workspace: a same-named twin o
   assert.equal(await page.evaluate(() => puckOf("plan-c").asked && puckOf("plan-c").asked.id), "q1", "this Mac's ping didn't lift its plan-c");
   assert.deepEqual(await page.evaluate(([l, r]) => [dqWs("plan-c", l).ws, dqWs("plan-c", r).ws], [ask("local", false)[0], ask("server", true)[0]]),
                    ["plan-c", undefined], "the Decision Queue's row jumps to the asking host's workspace, never its twin");
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
   assert.deepEqual(page._errs || [], []);
 });
@@ -6235,9 +6247,9 @@ test("full send: the stage groups' order holds whoever comes first or asks; a li
 test("full send: Chief's own question (a ping, its agent not waiting) badges the box, counts in the title, and Answer opens it over the view, never its page", async page => {
   await page.evaluate(s => { mc.update(s); mc.bell(1, false, [{id: "q1", text: "Rebase onto main or merge it?", options: ["Rebase", "Merge"], ws: ["plan-c"], ts: 1}]) }, fsSnap());
   assert.equal(await page.evaluate(() => puckOf("plan-c").agent.state), "working", "the fixture's agent is waiting");
-  assert.equal(await fsBox(page), "1 driving, 1 needs you", "an ask isn't signalled on the box");
+  assert.equal(await fsBox(page), "1 driving, 1 needs you", "an ask isn't signalled in the view");
   assert.equal(await page.textContent("#bar .title .count"), "2", "the title doesn't count Chief's workspace that needs you");
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.equal(await page.textContent("#fsans-plan-c"), "Answer");
   await page.click("#fsans-plan-c");
   assert.deepEqual(await page.evaluate(() => [ui.page, ui.answering]), [null, "plan-c"], "Answer opened its page");
@@ -6427,7 +6439,12 @@ test("answer sheet: on the board, a ping that names the workspace never hides wh
   assert.match(await shown("plan-c", ["plan-c"]), /Set the milestone/);
   assert.deepEqual(page._errs || [], []);
 });
-const tabToFullSend = page => page.evaluate(() => toView("fullsend"));  // under an open sheet
+const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, to the search field, then its note's switch
+  const alt = ENGINE === "webkit" ? "Alt+" : "", on = id => page.evaluate(id => document.activeElement.id === id, id);
+  const tabTo = async (id, key) => { for (let i = 0; i < 80 && !await on(id); i++) await page.keyboard.press(key); assert.ok(await on(id), `${key} never reached #${id}`) };
+  await tabTo("q", `Shift+${alt}Tab`); await page.keyboard.type("plan-c");
+  await tabTo("qn-other", `${alt}Tab`); await page.keyboard.press("Enter");
+};
 test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
   const s = fsSnap(), q = "Which colour theme should the demo page use?";
   Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
@@ -6662,7 +6679,7 @@ test("full send: a full kept log says its tiles count only it; Esc clears the se
   if (!(await page.evaluate(() => ui.drill))) await page.evaluate(() => drill(stackUp(shown()).find(p => p.members).name));
   const d = await page.evaluate(() => ui.drill);
   assert.ok(d, "no drill to keep");
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.equal(await page.locator(".fsfl[data-fs='plan-c'] .fsbar.cut").count(), 1, "a fleet row cut short at 500 moves has no dashed start");
   await page.click(".fsrow[data-fs='plan-c']");
   assert.equal(await page.textContent(".fskept"), "From the last 500 moves");
@@ -6695,6 +6712,7 @@ test("full send: a parked workspace in full send isn't in Show parked; the empty
   assert.match(await page.textContent("#main"), /Working on it/);
 });
 test("full send: with none in it, the view says how to start and goes back to the Overview", async page => {
+  assert.equal(await page.isVisible("#strip"), false, "a strip with nothing to land");
   await page.evaluate(() => mc.paletteAction("view", "fullsend"));  // a stored view, or the last one left while you watched
   assert.equal(await page.textContent(".fsempty h2"), "Nothing in full send");
   assert.equal(await page.textContent(".fsempty p"), "On the board, drag a workspace up to the landing strip or ⌘-click it. Chief drives it to merge and asks you only when it has to.");
@@ -7964,7 +7982,7 @@ test("search: at 480, 560 and 640 wide the note fits its heading row in Overview
       await page.click(".lchip:has-text('Working')");  // a chip on: the note carries all three buttons
       await check(`${at}: List, Working only`, "lgrp", 4);
       await page.click(".lchip:has-text('Working')");
-      await page.evaluate(() => toView("fullsend"));
+      await page.click("#qn-other");
       await check(`${at}: Full send`, "fshead", 2);
       assert.ok(await page.evaluate(() => Math.abs(document.getElementById("fs-model").getBoundingClientRect().right - document.querySelector(".fshead").getBoundingClientRect().right) <= 1),
         `${at}: Full send's model chip left the heading's right end`);
@@ -7988,7 +8006,7 @@ test("overview: the board's heading grows when its counts wrap, never over the b
 test("full send: a heading that wraps never squeezes the rows under their least: with the log dragged to the top the log gives up the lines, and a whole row and its button still show", async page => {
   await resizeTo(page, 480, 760);
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), FIT_PS(12));
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   const geo = () => page.evaluate(() => { const r = q => document.querySelector(q).getBoundingClientRect(), tw = r(".fstw"), row = r(".fsrow");
     return {head: r(".fshead").height, log: r(".fslog").height, rows: tw.height, whole: row.top >= tw.top - .5 && row.bottom <= tw.bottom + .5} });
   const g0 = await geo(), grip = await page.locator("#fs-grip").boundingBox(), x = grip.x + grip.width / 2;
@@ -9202,7 +9220,7 @@ test("full send: a timeline that starts on another day says which, and time in f
     await ny.close();
   }
   await page.evaluate(s => mc.update(s), s);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   await page.click(".fsrow[data-fs='plan-c']");
   await page.waitForSelector(".fswh");
   assert.match(await page.textContent(".fswh"), /1h in full send/);
@@ -9222,7 +9240,7 @@ test("full send: every time on another day names it: the range's end, its handle
   s.pucks.push({...puck("plan-d", "Delta", "done"), state: "done", full_send: true, full_send_since: noon - 40 * 3600, activity: [{kind: "merge", ts: noon - 30 * 3600, summary: "Merged #99"}]});
   const day = t => page.evaluate(t => `${new Date(t * 1000).toLocaleDateString([], {weekday: "short"})} ${fsClock(t)}`, t);
   await page.evaluate(s => mc.update(s), s);
-  await page.evaluate(() => toView("fullsend"));
+  await openFullSend(page);
   assert.equal(await page.textContent(".fsfl[data-fs='plan-d'] .fsfnow"), `Merged ${await day(noon - 30 * 3600)}`);
   await page.click("#fsfw-24h");
   const from = await day(noon - 86400);
@@ -9262,7 +9280,7 @@ test("full send: the axis's day names never run into each other, however long or
     p.full_send_since = now - days * 86400;
     p.activity = [{kind: "stage", ts: now - 600, summary: "(new) → building"}, {kind: "agent_done", ts: now - days * 86400, secs: 600, summary: "first draft"}];
     await page.evaluate(s => mc.update(s), s);
-    if (days === 5) { await page.evaluate(() => toView("fullsend")); await page.click(".fsrow[data-fs='plan-c']") }
+    if (days === 5) { await openFullSend(page); await page.click(".fsrow[data-fs='plan-c']") }
     await page.click("#fsw-all");
     await check(`${days} days`, 2);
   }
@@ -9310,7 +9328,7 @@ test("full send: the axis's day names never run into each other, however long or
     parked.ts = parked.scanned = at;
     Object.assign(parked.pucks.find(p => p.name === "plan-c"), {full_send_since: at - 20 * 86400, activity: [{kind: "stage", ts: at - 600, summary: "(new) → building"}, {kind: "agent_done", ts: at - 20 * 86400, secs: 600, summary: "first draft"}]});
     await bp.evaluate(s => mc.update(s), parked);
-    await bp.evaluate(() => toView("fullsend"));
+    await openFullSend(bp);
     await bp.click(".fsrow[data-fs='plan-c']");
     await bp.click("#fsw-all");
     await check("20 days in Portuguese", 2, bp);
@@ -9337,7 +9355,7 @@ test("full send: the axis's day names never run into each other, however long or
     p.full_send_since = at - 10 * 86400;
     p.activity = [{kind: "stage", ts: at - 600, summary: "(new) → building"}, {kind: "agent_done", ts: at - 10 * 86400, secs: 600, summary: "first draft"}];
     await np.evaluate(s => mc.update(s), s);
-    await np.evaluate(() => toView("fullsend"));
+    await openFullSend(np);
     await np.click(".fsrow[data-fs='plan-c']");
     await np.evaluate(w0 => { ui.fsRanges["plan-c"] = {w0, w1: w0 + 1800, atNow: false}; renderMain() }, at - 517800);
     assert.match(await np.textContent("#fs-wrange"), /^Mar 4 /);
@@ -12076,6 +12094,7 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
     tasksTab: !!document.querySelector(".bar .seg button[data-view=tasks]"),
   }));
   assert.deepEqual(badges, {title: "12", tasksTab: false}, `worst-case badges must render without a tasks tab: ${JSON.stringify(badges)}`);
+  assert.equal(await fsBox(page), "12 driving, 12 need you", "Full send's own count of what needs you");
   for (const width of [900, 641, 600, 583, 561, 560, 480]) {
     await page.setViewportSize({width, height: 700});
     const geom = await page.evaluate(() => {

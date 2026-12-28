@@ -5,7 +5,7 @@
 //
 // The browser is $CHROME, else the newest Playwright headless shell under ~/.cache/ms-playwright.
 const path = require("path"), assert = require("assert");
-const { launchBrowser, ENGINE } = require("./js_harness.cjs");  // ENGINE: WebKit on a Mac tabs to buttons with ⌥⇥
+const { launchBrowser, ENGINE, openFullSend } = require("./js_harness.cjs");  // ENGINE: WebKit on a Mac tabs to buttons with ⌥⇥
 
 const PAGE = "file://" + path.join(__dirname, "../app/", "dashboard.html");
 const puck = (name, goal, state, extra = {}) => ({name, path: "/w/" + name, project: "acme/widgets", goal, state, why: "", progress: 0, steps: [], step_index: 0,
@@ -983,7 +983,7 @@ test("a refresh with the keys in the composer never focus()es the search field, 
   assert.deepEqual(await page.evaluate(() => [document.activeElement.id, document.activeElement.value, document.activeElement.selectionStart]), ["q", "bil", 1], "the search field didn't get the keys back, caret and all");
   await page.fill("#q", "");
   const FS = {...SNAP, pucks: SNAP.pucks.map(p => ({...p, full_send: true, full_send_since: 1700000000}))};
-  await page.evaluate(u => mc.update(u), FS); await page.evaluate(() => toView("fullsend")); await page.focus(".fsrow");
+  await page.evaluate(u => mc.update(u), FS); await openFullSend(page); await page.focus(".fsrow");
   const row = (await active(page)).id; assert.ok(row.startsWith("fs-"), row);
   await away(moved(FS, 4), moved(FS, 5));
   assert.equal((await active(page)).id, row, "the Full send row didn't get the keys back");

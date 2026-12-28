@@ -154,8 +154,23 @@ function strayNull() {
   }
 }
 
+// Open Center's Full send view as a person does: "Go to Full send" when that's where everything is, else search for one Chief
+// drives, click the note's "N in Full send", and clear the field.
+async function openFullSend(page) {
+  if (await page.isVisible("#none-fs")) await page.click("#none-fs");
+  else {
+    const name = await page.evaluate(() => fsPucks()[0]?.name);
+    if (!name) throw new Error("nothing is in full send, so no control opens its view");
+    await page.click("#q"); await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type(name);
+    await page.click("#qn-other");
+    await page.click("#q"); await page.keyboard.press("Escape"); await page.keyboard.press("Escape");  // clears the field, then leaves it
+  }
+  const at = await page.evaluate(() => [ui.view, ui.q]);
+  if (at.join() !== "fullsend,") throw new Error(`Full send didn't open: ${at}`);
+}
+
 module.exports = {
-  strayNull,
+  openFullSend, strayNull,
   pw,
   chromium,
   webkit,
