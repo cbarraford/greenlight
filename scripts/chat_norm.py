@@ -168,7 +168,9 @@ def clip(s, n=4000, tail=False):
 SCREEN_TALK = {"grep", "rg", "git", "gh", "glab", "sed", "awk", "echo", "printf", "cat", "head", "tail", "ls", "find"}  # these only name a call
 HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)(\n.*?)^[ \t]*\3[ \t]*$", re.S | re.M)
 COMMENT = re.compile(r"""('[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?:^|(?<=\s))#[^\n]*""", re.S | re.M)
-JSON_ROW = re.compile(r'\A\s*\{\s*"error": |^[ \t]*"(?:terminal|handle|tail|draft)": ', re.M)  # a cut read's JSON, or its error
+JSON_ROW = re.compile(r'\A\s*\{\s*"error": |^[ \t]*"(?:terminal|handle|pane_id|tail|draft)": |^[ \t]*"text": ".*"\s*\}\s*\Z', re.M)  # a cut read's JSON, or its error
+RUN_BY_SHELL = re.compile(  # what comes before a heredoc of commands
+    r"""(?:^|[\s/'"])(?:sh|bash|zsh)(?:\s+-\S+)*['"]?\s*$|^\s*ssh(?:\s+-(?:[opilJF]\s*)?\S+)*\s+[^\s'"-]\S*\s*$""")
 JSON_START = re.compile(r"^[ \t]*(?=\{)", re.M)
 SCREEN_ID = re.compile(r"(?<![\w/])mc-\w+(?:-\w+)*(?!\w|\.[a-z])|(?<![\w%])%\d+\b")
 SCREEN_RULE = re.compile(r"[\s─━═╭╮╰╯│┃|]*(?:[❯›>][\s─━═╭╮╰╯│┃|]*)?")  # a box's edge, or an empty input row
@@ -177,15 +179,18 @@ SCREENS_MAX, SCREEN_ROWS, SCREEN_COLS, SCREEN_TAIL = 6, 12, 200, 200
 
 def _heredoc(m):
     """A heredoc without its body, unless a shell runs it."""
-    head = re.split(r"[;|&(]", m.string[:m.start()].rsplit("\n", 1)[-1])[-1].split()
-    return m[1] + (m[4] if head and os.path.basename(head[0]) in SHELLS | {"ssh"} else "")
+    return m[1] + (m[4] if RUN_BY_SHELL.search(re.split(r"[;|&(]", m.string[:m.start()].rsplit("\n", 1)[-1])[-1]) else "")
+
+
+def _shell_text(cmd):
+    """A shell command without its comments and the heredocs it only passes on."""
+    return COMMENT.sub(lambda m: m[1] or "", HEREDOC.sub(_heredoc, cmd).replace("\\\n", " "))
 
 
 def _screen_calls(cmd):
     """The calls in a shell command that read an agent's screen, each as its words. Quoted text and a heredoc only name one, except
     what ssh or `bash -c` runs."""
-    cmd = COMMENT.sub(lambda m: m[1] or "", HEREDOC.sub(_heredoc, cmd).replace("\\\n", " "))
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";|&()\n")
+    lex = shlex.shlex(_shell_text(cmd), posix=True, punctuation_chars=";|&()\n")
     lex.whitespace, lex.commenters, lex.whitespace_split = " \t\r", "", True
     calls: list[list[str]] = [[]]
     try:
@@ -196,17 +201,17 @@ def _screen_calls(cmd):
                 calls.append([])
     except ValueError:  # an open quote: not a command to read anything into
         return []
-    found = []
+    found: list[list[str]] = []
+    shown = False
     for words in filter(None, calls):
-        names = [os.path.basename(w) for w in words]
-        if any(w.startswith((">", "1>")) for w in words):
-            continue  # it went to a file: what the command printed is something else
+        names, had = [os.path.basename(w) for w in words], len(found)
         if names[0] in SHELLS | {"ssh"}:
             found += _screen_calls(words[-1] if " " in words[-1] else " ".join(words[1:]))  # ssh joins its words too
         elif names[0] not in SCREEN_TALK and ("capture-pane" in names and "tmux" in names or "capture" in names and {"pane.py", "pane"} & set(names)
                                               or " ade terminal read " in f" {' '.join(words)} "):
             found.append(words)
-    return found
+        shown = shown or len(found) > had and not any(w.startswith((">", "1>")) for w in words)
+    return found if shown else []  # all sent to a file: what the command printed is something else
 
 
 def _screen_id(row):
@@ -242,8 +247,8 @@ def _split_screens(cmd, out):
         return found  # none in what head or tail cut; jq may print its rows alone, though
     if not calls:
         return []
-    read = " ".join(w for c in calls for w in c)
-    ids = set(SCREEN_ID.findall(cmd if "$" in read or not SCREEN_ID.search(read) else read))  # those it reads, and a loop's list
+    named = [SCREEN_ID.findall(" ".join(c)) for c in calls]
+    ids = {i for n in named for i in n} if all(named) else set(SCREEN_ID.findall(_shell_text(cmd)))  # those it reads, and a loop's list
     rows = out.split("\n")
     if len(ids) == 1:
         return [(ids.pop(), rows)]

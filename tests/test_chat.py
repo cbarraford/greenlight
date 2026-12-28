@@ -1084,12 +1084,15 @@ def test_agents_screens_only_from_a_call_that_reads_one():
     for cmd in (f"git commit -m 'Fix windows\n\nThe {named} case'", f"git commit -m 'fix; {named}'", f"cat > n.md <<'EOF'\nRun {named} to look\nEOF\ngit status"):
         assert _step_screens(cmd, "one line") is None, cmd
     fake = json.dumps({"session": "mc-9f9f9f9f", "text": "FAKE"})
-    for cmd in (named, f"bash <<'EOF'\n{named}\nEOF", "python3 pane.py capture mc-1a2b3c4d", f"ssh mini \"{named}\"", f"ssh -T mini {named}", "tmux -L greenlight \\\n  capture-pane -p -t mc-1a2b3c4d", f"{named} | grep mc-widget",
+    for cmd in (named, *(f"{sh} <<'EOF'\n{named}\nEOF" for sh in ("bash", "ssh -o ConnectTimeout=5 mini", "ssh mini 'bash -s'")), "python3 pane.py capture mc-1a2b3c4d", f"ssh mini \"{named}\"", f"ssh -T mini {named}", "tmux -L greenlight \\\n  capture-pane -p -t mc-1a2b3c4d", f"{named} | grep mc-widget",
                 f"screen=$({named}); echo \"$screen\""):
         assert [s["id"] for s in _step_screens(cmd, f"prompt\n{fake}\nreal")] == ["mc-1a2b3c4d"], cmd
     assert [s["id"] for s in _step_screens(f"{named} # don't stop", "x")] == ["mc-1a2b3c4d"]
-    for cmd in (f"ls # {named}", f"{named} >/dev/null; cat mc-22222222"):
+    for cmd in (f"ls # {named}", f"{named} >/dev/null; cat mc-22222222",
+                f"ssh mini 'cat > run' <<'EOF'\n{named}\nEOF\ncat notes", f"{named}; tmux capture-pane -p -t mc-22222222 >/dev/null; cat notes"):
         assert _step_screens(cmd, "private") is None, cmd
+    commented = 'tmux -L "$sock" capture-pane -p -t mc-1a2b3c4d; # mc-22222222'
+    assert [s["id"] for s in _step_screens(commented, "real\n== mc-22222222\nfake")] == ["mc-1a2b3c4d"]
     mixed = _step_screens(f"for s in mc-11111111 mc-22222222; do echo == $s; tmux capture-pane -p -t $s; done; echo == mc-1a2b3c4d; {named}",
                           "== mc-11111111\none\n== mc-22222222\ntwo\n== mc-1a2b3c4d\nthree")
     assert [(s["id"], s["text"]) for s in mixed] == [("mc-11111111", "one"), ("mc-22222222", "two"), ("mc-1a2b3c4d", "three")]
@@ -1100,6 +1103,8 @@ def test_agents_screens_only_from_a_call_that_reads_one():
     one = "python3 greenlight.py ade terminal read --terminal %7"
     cut = json.dumps({"terminal": {"handle": "%7", "tail": ["a", "b"], "draft": ""}}, indent=1).split("\n", 3)[3]
     assert _step_screens(f"{one} | tail -5", cut) is None and _step_screens(f"{one} || true", '{\n "error": "gone"\n}') is None
+    assert _step_screens("python3 pane.py capture mc-1a2b3c4d --json | tail -2", ' "text": "Hello"\n}') is None
+    assert _step_screens("python3 pane.py capture mc-1a2b3c4d --json | head -3", '{\n "pane_id": "%7",\n "session": "mc-1a2b3c4d",') is None
     assert _step_screens(f"{one} | jq -r '.terminal.tail[]'", "function run() {\n}")[0]["text"] == "function run() {\n}"
     assert _step_screens(f"{one} | python3 -c 'show()'; cat s.json", 'Done.\n "session": "x",')[0]["id"] == "%7"  # another file's JSON
     t0 = time.time()
