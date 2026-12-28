@@ -250,7 +250,7 @@ struct GlanceView: View {
             Image(ds: glyph, size: 12).foregroundColor(ink ?? dim).accessibilityHidden(true)
             Text(label).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1)
             Spacer(minLength: DS.Space.s8)
-            Text(value).font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(ink ?? sub).lineLimit(1)
+            Text(value).font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(ink == nil ? sub : StatusInk.crashedInk).lineLimit(1)
         }.frame(minHeight: DS.Layout.controlHeightMd).accessibilityElement(children: .combine)
     }
 
@@ -311,13 +311,14 @@ struct GlanceView: View {
         let globalBanners = c.appScopedBannerWaiting.filter { $0.targetWorkspaces.isEmpty }.count
         let needsCount = n.needs + globalBanners
         let urgentNeeds = needsCount > 0 && g.desk.state != .roundPending
+        let unsure = !g.lost.isEmpty
         return HStack(spacing: DS.Space.s4) {
-            GlanceChip(count: needsCount, label: "Needs you", glyph: urgentNeeds ? "needs-fill" : "needs", ink: urgentNeeds ? StatusInk.needs : nil) {
+            GlanceChip(count: needsCount, label: "Needs you", glyph: urgentNeeds ? "needs-fill" : "needs", ink: urgentNeeds ? StatusInk.needs : nil, unsure: unsure) {
                 act(n.needs == 0 && globalBanners > 0 ? .inbox : .filter("you"))
             }
-            GlanceChip(count: n.working, label: "Working", glyph: "working", ink: nil, spin: n.working > 0) { act(.filter("working")) }
-            GlanceChip(count: n.merge, label: "To merge", glyph: "merge", ink: nil) { act(.filter("merge")) }
-            GlanceChip(count: n.blocked, label: "Blocked", glyph: n.blocked > 0 ? "crashed-fill" : "crashed", ink: n.blocked > 0 ? StatusInk.crashed : nil) { act(.filter("crashed")) }
+            GlanceChip(count: n.working, label: "Working", glyph: "working", ink: nil, spin: n.working > 0, unsure: unsure) { act(.filter("working")) }
+            GlanceChip(count: n.merge, label: "To merge", glyph: "merge", ink: nil, unsure: unsure) { act(.filter("merge")) }
+            GlanceChip(count: n.blocked, label: "Blocked", glyph: n.blocked > 0 ? "crashed-fill" : "crashed", ink: n.blocked > 0 ? StatusInk.crashed : nil, unsure: unsure) { act(.filter("crashed")) }
         }
     }
 
@@ -444,14 +445,16 @@ func glanceSays(_ b: GlanceBar?) -> String { b.map { $0.pct.map { "\(Int($0.roun
 struct GlanceChip: View {
     let count: Int, label: String, glyph: String, ink: Color?
     var spin = false
+    var unsure = false  // a machine isn't answering: none that I know of isn't none
     let action: () -> Void
     @StateObject private var hover = Flag()
+    private var none: Bool { unsure && count == 0 }
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 HStack(spacing: DS.Space.s4) {
                     Image(ds: glyph, size: 12).foregroundColor(ink ?? dim).modifier(Spin(active: spin))
-                    Text("\(count)").font(ds(DS.TypeRole.titleSm).monospacedDigit()).foregroundColor(count > 0 ? fg : dim)
+                    Text(none ? "–" : "\(count)").font(ds(DS.TypeRole.titleSm).monospacedDigit()).foregroundColor(count > 0 ? fg : dim)
                 }
                 Text(label).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).minimumScaleFactor(0.85)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)
@@ -459,7 +462,7 @@ struct GlanceChip: View {
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hover.on = $0 }
             .help("Open Greenlight Center filtered to \(label.lowercased())")
-            .accessibilityLabel("\(count) \(label.lowercased()). Open in Greenlight Center")
+            .accessibilityLabel("\(none ? "Unknown" : "\(count)") \(label.lowercased()). Open in Greenlight Center")
     }
 }
 
