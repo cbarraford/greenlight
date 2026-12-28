@@ -346,7 +346,8 @@ def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
     src = _source_repo(env["tmp"] / "src")
     git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
-    names = ["scripts/gone é.py", "scripts/stale.py", "scripts/edited.py", "scripts/back.py", "memory/note.md"]
+    names = ["scripts/gone é.py", "scripts/stale.py", "scripts/edited.py", "scripts/back.py",
+             "scripts/merge_drop.py", "memory/note.md"]
     (src / "memory").mkdir(exist_ok=True)
     for n in names:
         (src / n).write_text(f"# {n}\n")
@@ -362,6 +363,13 @@ def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
     (skill / "scripts" / "own.py").write_text("# never in the repo\n")
     (skill / "EXTRA_LINK.md").unlink()
     (skill / "EXTRA_LINK.md").symlink_to("SKILL.md")  # user retargeted symlink must stay
+    # Side branch keeps scripts/merge_drop.py so only the merge commit itself drops it (exercises git log -m)
+    default_branch = _git_at(src, "rev-parse", "--abbrev-ref", "HEAD")
+    subprocess.run([*git, "checkout", "-qb", "side"], check=True)
+    (src / "scripts" / "side.py").write_text("# side\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "side work"], check=True)
+    subprocess.run([*git, "checkout", "-q", default_branch], check=True)
     # Commit 1: delete one file and edit stale.py before later deleting it (skipped release)
     subprocess.run([*git, "rm", "-q", "scripts/gone é.py"], check=True)
     (src / "scripts" / "stale.py").write_text("# v2 before delete\n")
@@ -371,12 +379,17 @@ def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
     subprocess.run([*git, "rm", "-q", "scripts/stale.py", "scripts/edited.py", "scripts/back.py",
                     "memory/note.md", "GEMINI.md", "EXTRA_LINK.md"], check=True)
     subprocess.run([*git, "commit", "-qm", "drop the rest"], check=True)
+    # Merge commit drops scripts/merge_drop.py while both parents still have it
+    subprocess.run([*git, "merge", "--no-ff", "--no-commit", "-q", "side"], check=True)
+    subprocess.run([*git, "rm", "-q", "scripts/merge_drop.py"], check=True)
+    subprocess.run([*git, "commit", "-qm", "merge and drop merge_drop"], check=True)
     (src / "scripts" / "back.py").write_text("# scripts/back.py\n")  # deleted once, then put back unchanged
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "one returns"], check=True)
     assert update.deploy(wait=1)["did"] == "deployed"
     assert not (skill / "scripts" / "gone é.py").exists(), "a file the repo deleted is still in the copy"
     assert not (skill / "scripts" / "stale.py").exists(), "an unmodified file edited before deletion stayed"
+    assert not (skill / "scripts" / "merge_drop.py").exists(), "a file dropped in a merge commit stayed"
     assert not os.path.lexists(skill / "GEMINI.md"), "a deleted repo symlink stayed in the copy"
     assert (skill / "EXTRA_LINK.md").is_symlink() and os.readlink(skill / "EXTRA_LINK.md") == "SKILL.md"
     assert (skill / "scripts" / "edited.py").read_text() == "# mine now\n"
@@ -388,27 +401,47 @@ def test_deploy_never_deletes_through_symlinks_or_overwrites_concurrent_edit(env
     src = _source_repo(env["tmp"] / "src")
     git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
-    (src / "docs").mkdir(exist_ok=True)
-    (src / "docs" / "outside.md").write_text("# same bytes\n")
-    (src / "scripts" / "reg.py").write_text("target.txt")
-    (src / "scripts" / "race.py").write_text("# original\n")
+    for rel, text in [
+        ("docs/outside.md", "# same bytes\n"),
+        ("old/moved.py", "# relocated unchanged\n"),
+        ("docs_mem/note.md", "# protected memory note\n"),
+        ("scripts/reg.py", "target.txt"),
+        ("scripts/race.py", "# original\n"),
+    ]:
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(text)
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "add guard fixtures"], check=True)
     env["skill"].mkdir(parents=True)
     assert update.deploy(wait=1)["did"] == "deployed"
     skill = env["skill"]
-    # Replace skill/docs with a symlink to an outside directory containing byte-identical content
+    # 1) External directory symlink
     outside = env["tmp"] / "outside_docs"
     outside.mkdir()
     (outside / "outside.md").write_text("# same bytes\n")
     shutil.rmtree(skill / "docs")
     (skill / "docs").symlink_to(outside)
-    # Replace regular file with a user symlink whose target string matches the regular file's bytes
+    # 2) Internal directory symlink to a live relocated directory (old -> new)
+    (skill / "new").mkdir(exist_ok=True)
+    (skill / "new" / "moved.py").write_text("# relocated unchanged\n")
+    shutil.rmtree(skill / "old")
+    (skill / "old").symlink_to("new")
+    # 3) Internal directory symlink pointing into SKIP'd memory/
+    (skill / "memory").mkdir(exist_ok=True)
+    (skill / "memory" / "note.md").write_text("# protected memory note\n")
+    shutil.rmtree(skill / "docs_mem")
+    (skill / "docs_mem").symlink_to("memory")
+    # 4) Replace regular file with a user symlink whose target string matches the regular file's bytes
     (skill / "scripts" / "reg.py").unlink()
     (skill / "scripts" / "reg.py").symlink_to("target.txt")
-    subprocess.run([*git, "rm", "-q", "docs/outside.md", "scripts/reg.py", "scripts/race.py"], check=True)
-    subprocess.run([*git, "commit", "-qm", "drop guard fixtures"], check=True)
-    # Simulate an editor saving race.py during copytree
+    # Repo moves old/moved.py -> new/moved.py unchanged and deletes the other fixtures
+    (src / "new").mkdir(exist_ok=True)
+    (src / "new" / "moved.py").write_text("# relocated unchanged\n")
+    subprocess.run([*git, "rm", "-q", "docs/outside.md", "old/moved.py", "docs_mem/note.md",
+                    "scripts/reg.py", "scripts/race.py"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "move and drop guard fixtures"], check=True)
+    # 5) Simulate an editor saving race.py during copytree
     real_copytree = shutil.copytree
 
     def copytree_with_edit(*args, **kwargs):
@@ -418,7 +451,9 @@ def test_deploy_never_deletes_through_symlinks_or_overwrites_concurrent_edit(env
 
     monkeypatch.setattr(shutil, "copytree", copytree_with_edit)
     assert update.deploy(wait=1)["did"] == "deployed"
-    assert (outside / "outside.md").read_text() == "# same bytes\n", "deploy deleted through a symlinked directory"
+    assert (outside / "outside.md").read_text() == "# same bytes\n", "deploy deleted through an external directory symlink"
+    assert (skill / "new" / "moved.py").read_text() == "# relocated unchanged\n", "deploy deleted live file through internal symlink"
+    assert (skill / "memory" / "note.md").read_text() == "# protected memory note\n", "deploy bypassed SKIP through internal symlink"
     assert (skill / "scripts" / "reg.py").is_symlink() and os.readlink(skill / "scripts" / "reg.py") == "target.txt"
     assert (skill / "scripts" / "race.py").read_text() == "# saved mid-deploy\n"
 

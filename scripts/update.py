@@ -527,6 +527,7 @@ def _left_partial() -> bool:
     return time.time() - (skill_path() / "VERSION").stat().st_mtime > 60
 
 
+_Blob = tuple[bool, str]
 _BLOB_MODES = frozenset({"100644", "100755", "120000"})
 
 
@@ -534,78 +535,54 @@ def _git_blob_oid(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 
-def _parse_raw_blobs(raw: str) -> dict[Path, set[tuple[bool, str]]]:
-    """Parse `git log -z --no-renames --raw --no-abbrev --format=` output into {rel_path: {(is_symlink, blob_oid)}}."""
-    blobs: dict[Path, set[tuple[bool, str]]] = {}
-    for row in raw.split("\0:"):
-        meta, sep, rest = row.partition("\0")
-        name = rest.rstrip("\0")
-        if not sep or not name:
-            continue
-        parts = meta.lstrip("\n:").split()
-        if len(parts) < 4:
-            continue
-        rel = Path(name)
-        for mode, oid in ((parts[0], parts[2]), (parts[1], parts[3])):
-            if mode in _BLOB_MODES:
-                blobs.setdefault(rel, set()).add((mode == "120000", oid))
-    return blobs
-
-
-def _copy_entry_blob(at: Path, base: Path) -> tuple[bool, str] | None:
-    """(is_symlink, git_blob_oid) for a file or symlink contained in base, else None (never follows symlinks)."""
+def _copy_entry_blob(base: Path, rel: Path) -> _Blob | None:
+    """(is_symlink, git_blob_oid) for a file or symlink at base / rel with no symlinked parent directory, else None."""
     try:
-        if not at.parent.resolve().is_relative_to(base):
+        if any((base / p).is_symlink() for p in rel.parents if p != Path(".")):
             return None
+        at = base / rel
         if at.is_symlink():
             return (True, _git_blob_oid(os.fsencode(os.readlink(at))))
-        if not at.is_file() or not at.resolve().is_relative_to(base):
+        if not at.is_file():
             return None
         return (False, _git_blob_oid(at.read_bytes()))
     except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _deleted_blobs(src: Path, sha: str, root: Path) -> dict[Path, set[tuple[bool, str]]]:
-    """Paths sha's history deleted that aren't in root, mapped to their pre-deletion (is_symlink, blob_oid) set."""
-    raw = _git(src, "log", "-m", "-z", "--no-renames", "--diff-filter=D", "--raw", "--no-abbrev", "--format=", sha)
-    return {
-        rel: blobs for rel, blobs in _parse_raw_blobs(raw).items()
-        if not rel.is_absolute() and ".." not in rel.parts and not (SKIP & set(rel.parts)) and not os.path.lexists(root / rel)
-    }
-
-
-def _dropped_candidates(src: Path, sha: str, deleted: dict[Path, set[tuple[bool, str]]]) -> list[tuple[Path, set[tuple[bool, str]]]]:
-    """The copy's files and symlinks whose path sha's history deleted and whose current bytes match any historical repo
-    version of that path (so skipped releases still clean up, while edited files and the user's own stay; emptied parent
-    directories stay). Only queries full per-path history when the installed copy doesn't match a pre-deletion blob."""
-    skill = skill_path()
-    base = skill.resolve()
-    present: list[tuple[Path, Path, tuple[bool, str]]] = []
-    need_history: list[str] = []
-    for rel, blobs in deleted.items():
-        at = skill / rel
-        cur_blob = _copy_entry_blob(at, base)
-        if cur_blob is None:
+def _deleted_blobs(src: Path, sha: str, root: Path) -> dict[Path, set[_Blob]]:
+    """Paths sha's history deleted that aren't in root, mapped to every historical (is_symlink, blob_oid) version they had
+    (so skipped releases still clean up, while edited files and the user's own stay; emptied parent directories stay)."""
+    raw = _git(src, "log", "-m", "-z", "--no-renames", "--raw", "--no-abbrev", "--format=", sha)
+    blobs: dict[Path, set[_Blob]] = {}
+    was_deleted: set[Path] = set()
+    skip_cache: dict[str, bool] = {}
+    for row in raw.split("\0:"):
+        meta, sep, rest = row.partition("\0")
+        name = rest.rstrip("\0")
+        if not sep or not name or skip_cache.get(name):
             continue
-        present.append((rel, at, cur_blob))
-        if cur_blob not in blobs:
-            need_history.append(rel.as_posix())
-    for i in range(0, len(need_history), 200):
-        raw = _git(src, "--literal-pathspecs", "log", "-m", "-z", "--no-renames", "--raw", "--no-abbrev", "--format=",
-                   sha, "--", *need_history[i:i + 200])
-        for rel, hist in _parse_raw_blobs(raw).items():
-            if rel in deleted:
-                deleted[rel].update(hist)
-    return [(at, deleted[rel]) for rel, at, cur_blob in present if cur_blob in deleted[rel]]
+        rel = Path(name)
+        if name not in skip_cache:
+            ignored = rel.is_absolute() or ".." in rel.parts or bool(SKIP & set(rel.parts)) or os.path.lexists(root / rel)
+            skip_cache[name] = ignored
+            if ignored:
+                continue
+        old_mode, new_mode, old_oid, new_oid, status = meta.lstrip("\n:").split()
+        if status == "D":
+            was_deleted.add(rel)
+        for mode, oid in ((old_mode, old_oid), (new_mode, new_oid)):
+            if mode in _BLOB_MODES:
+                blobs.setdefault(rel, set()).add((mode == "120000", oid))
+    return {rel: blobs[rel] for rel in was_deleted if rel in blobs}
 
 
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
     """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
     "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
     tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them; ones the repo
-    deleted go (_deleted_blobs/_dropped_candidates). Never for a versioned install (it updates itself). A git checkout whose
-    "source" is the checkout itself fast-forwards instead (_deploy_git)."""
+    deleted go (_deleted_blobs). Never for a versioned install (it updates itself). A git checkout whose "source" is the
+    checkout itself fast-forwards instead (_deploy_git)."""
     src, ref = cfg[0].expanduser(), cfg[1]
     if managed() == "git" and src.resolve() == skill_path().resolve():
         return _deploy_git(src, ref, wait)
@@ -627,7 +604,8 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             raise UpdateError("smoke", why)
         deleted = _deleted_blobs(src, sha, root)  # full-history walk stays outside drained(wait)
         with drained(wait):
-            dropped = _dropped_candidates(src, sha, deleted)  # before the copy is marked partial: a git failure here changes nothing
+            base = skill_path().resolve()
+            dropped = [(rel, blobs) for rel, blobs in deleted.items() if _copy_entry_blob(base, rel) in blobs]
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
             _mark_copy(PARTIAL + sha)
@@ -638,10 +616,9 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
                                                      or n == "VERSION" and Path(d) == root])
-            base = skill_path().resolve()
-            for at, allowed in dropped:
-                if _copy_entry_blob(at, base) in allowed:  # re-verify right before unlink so concurrent edits survive
-                    at.unlink(missing_ok=True)
+            for rel, allowed in dropped:
+                if _copy_entry_blob(base, rel) in allowed:  # re-verify right before unlink so concurrent edits survive
+                    (base / rel).unlink(missing_ok=True)
             _mark_copy(sha)
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
 
