@@ -131,6 +131,8 @@ def _same_question(a: Row, b: Row) -> bool:
 
 def sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
     """What was sent about this question: on its record, or on the superseded chain it replaced when it was only asked again."""
+    if rec.get("via") != "ping" or rec.get("deadline") or rec.get("kind") not in KNOWN_PING_KINDS:
+        return None
     att = rec.get("attention")
     if isinstance(att, dict):
         return att

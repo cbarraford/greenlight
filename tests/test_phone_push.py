@@ -195,6 +195,59 @@ def test_superseded_before_first_push_closes_pushed_id(host):
     assert [b["closed"] for _, _, b in host.sent[1:]] == [["q2"]]
 
 
+def test_superseded_by_deadline_question_does_not_push_and_closes_old(host):
+    now = time.time()
+    # Unpushed q1 superseded by a deadline question q2: q2 answers itself, so the phone must not buzz.
+    ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "q1"})
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q1?", "ping", "w1", [], "agent-stuck") | {"id": "q2", "deadline": {"at": int(now) + 900}})
+    tick(now + 10)
+    assert host.sent == []
+
+    # Already-pushed q3 superseded by a deadline question q4: q3's notification comes down and q4 does not push.
+    ask(3, key="w3", attention={"why": "blocking", "ts": int(now), "stuck": ["w4"], "origin": "q3"})
+    tick(now + 20)
+    assert [b["question"] for _, _, b in host.sent] == ["q3"]
+    with decisions.book() as recs:
+        recs[2]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q3?", "ping", "w3", [], "agent-stuck") | {"id": "q4", "deadline": {"at": int(now) + 900}})
+    tick(now + 30)
+    assert [b["closed"] for _, _, b in host.sent[1:]] == [["q3"]]
+
+
+def test_registering_preserves_and_seeds_superseded_ids(host):
+    now = time.time()
+    reg = lambda **d: phone_push.register(phone_api._devices, "phone1", {"token": TOKEN, "topic": "a.b", "sandbox": False} | d)  # noqa: E731
+
+    # Same-token re-registration preserves pushed ids from a superseded reminder so close clears both notifications.
+    ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "q1"})
+    tick(now)
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q1?", "ping", "w1", [], "agent-stuck") | {
+            "id": "q2", "attention": {"why": "blocking", "ts": int(now), "stuck": ["w2", "w3"], "origin": "q1", "reminded": int(now) + 10}})
+    tick(now + 10)
+    assert [b["question"] for _, _, b in host.sent] == ["q1", "q2"]
+    assert reg()  # same token keeps pushed ids
+    settle(2)
+    tick(now + 20)
+    assert [b["closed"] for _, _, b in host.sent[2:]] == [["q1", "q2"]]
+
+    # New-token registration seeds told + ids for an older superseded open question (via attention.sent) without rebuzzing.
+    old = int(now) - 60
+    ask(3, key="w3", attention={"why": "blocking", "ts": old, "stuck": ["w4"], "origin": "q3"})
+    with decisions.book() as recs:
+        recs[-1]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q3?", "ping", "w3", [], "agent-stuck") | {"id": "q4"})
+    assert reg(token="cd" * 32)
+    tick(now + 30)
+    assert len(host.sent) == 3  # no duplicate buzz for q4
+    settle(4)
+    tick(now + 40)
+    assert [b["closed"] for _, _, b in host.sent[3:]] == [["q4"]]
+
+
 def test_away_hours_hold_it_until_they_end_and_only_if_it_is_still_open(host):
     noon = time.time() // 86400 * 86400 + 12 * 3600
     away.save(NOON | {"start": 660, "end": 780, "interrupt": ["automation-failed"], "at": 2})

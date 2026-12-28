@@ -118,13 +118,12 @@ def send(cfg: dict[str, str], to: dict[str, Any], payload: dict[str, Any], colla
     raise NotSent(why, gone=why in GONE)
 
 
-def news(rec: dict[str, Any], att: dict[str, Any] | None = None) -> str | None:
+def news(rec: dict[str, Any], att: dict[str, Any] | None) -> str | None:
     """What a phone is told of this open question: its origin id, `id+` for its reminder, None while it doesn't interrupt you."""
-    sent = rec.get("attention") if att is None else att
-    if not isinstance(sent, dict):
+    if not isinstance(att, dict):
         return None
-    origin = str(sent.get("origin") or rec["id"])
-    return f"{origin}+" if sent.get("reminded") else origin
+    origin = str(att.get("origin") or rec["id"])
+    return f"{origin}+" if att.get("reminded") else origin
 
 
 def payload(device: str, ids: list[str]) -> dict[str, Any]:
@@ -163,8 +162,6 @@ def tick(devices: Any, now: float | None = None) -> None:
                     closed_ids = list(dict.fromkeys(rid for i in closed for rid in (ids.get(i.rstrip("+")) or [i.rstrip("+")])))
                     send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed_ids}, f"closed {closed[0]}", now)
                     told = [i for i in told if i not in closed]
-                    for i in closed:
-                        ids.pop(i.rstrip("+"), None)
                     _note(devices, d, told, ids)
                 if new:
                     new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
@@ -175,8 +172,7 @@ def tick(devices: Any, now: float | None = None) -> None:
                         pushed = list(ids.get(origin) or ([origin] if origin in told_set else []))
                         if rid not in pushed:
                             pushed.append(rid)
-                        if pushed != [origin]:
-                            ids[origin] = pushed
+                        ids[origin] = pushed
                     told = [i for i in told if i not in replaced] + new_tags
                     _note(devices, d, told, ids)
             except NotSent as e:
