@@ -9943,11 +9943,11 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
 
 /* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
    with it goes when the questions are done with; closing one unanswered leaves it on the board */
-let NEXT = {};  // {k, name, p, todo, ready, wait, o, ask}. wait: copies held until every question on their workspace is answered. ask: the id of Chief's question its sheet shows, when it's that and not its agent's
-function askNext(todo, ready, wait, o){
-  const trust = todo.filter(trustAsking); todo = todo.filter(p => !trustAsking(p)); hideCard();
-  if (trust.length) o = {...o, trust: [...arr(o.trust), ...trust.map(p => p.name)]};  // only its terminal can answer that: it stays, and the rest go on
-  const p = todo[0], stuck = new Set(trust.map(fsTwin)); wait = wait.filter(q => !stuck.has(fsTwin(q)));
+let NEXT = {};  // {k, name, p, todo, ready, wait, said, o, ask}. wait: copies held until every question on their workspace is answered. said: the answered ones' keys (they read as asking until a scan). ask: the id of Chief's question its sheet shows, when it's that and not its agent's
+function askNext(todo, ready, wait, o, said = new Set()){
+  const trust = todo.filter(trustAsking), stuck = new Set(trust.map(fsTwin)), goes = q => !stuck.has(fsTwin(q)); todo = todo.filter(goes); wait = wait.filter(goes); hideCard();
+  if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
+  const p = todo[0];
   if (!p) {
     NEXT = {};
     if (ready.length) return void runwaySend(ready, {...o, answered: true});
@@ -9955,16 +9955,16 @@ function askNext(todo, ready, wait, o){
     return openPuck(trust[0]);
   }
   ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();  // its draw drops a NEXT with no sheet up: set after it
-  NEXT = {k: wsKey(p), name: p.name, p, todo: todo.slice(1), ready, wait, o};
+  NEXT = {k: wsKey(p), name: p.name, p, todo: todo.slice(1), ready, wait, said, o, ask: pingAsks(p) ? p.asked.id : null};  // answerSheet keeps ask up to date, but isn't redrawn when p's sheet is already up
   openAnswer(p);
 }
 const nextOut = () => ui.ask[NEXT.k]?.sending || !!NEXT.ask && ui.ansd[NEXT.name]?.id === NEXT.ask && ui.ansd[NEXT.name].state === "sending";  // its answer is on the way
 function sendNextHeard(k, ok){  // an answer reached its agent (ok), or didn't
   if (!NEXT.k || NEXT.k !== k || !ok) return;
-  const {p, ready, wait, o} = NEXT, now = NEXT.todo.map(q => ui.puckByKey?.get(wsKey(q)) || q), todo = now.filter(askFirst); NEXT = {};
+  const {p, ready, wait, o} = NEXT, said = new Set([...NEXT.said, k]), now = [...wait, ...NEXT.todo].map(q => ui.puckByKey?.get(wsKey(q)) || q), asks = q => !said.has(wsKey(q)) && askFirst(q), todo = now.filter(asks); NEXT = {};
   const open = new Set(todo.map(fsTwin)), held = [];
-  for (const q of [...wait, p, ...now.filter(q => !askFirst(q))]) (open.has(fsTwin(q)) ? held : ready).push(q);  // one question can be about several: they're answered too
-  if (todo.length) return askNext(todo, ready, held, o);
+  for (const q of [p, ...now.filter(q => !asks(q))]) (open.has(fsTwin(q)) ? held : ready).push(q);  // one question can be about several: they're answered too. A held copy can have come to ask
+  if (todo.length) return askNext(todo, ready, held, o, said);
   if (ui.answering === p.name) closeAnswer();
   runwaySend(ready, {...o, at: null, answered: true});
 }
@@ -10014,7 +10014,7 @@ function sendNamed(text){  // "send tile-cache and everything in review" → its
   return hit.size ? [...hit] : null;
 }
 function sendReply(ps, o){  // sends, and what Chief says about it in the chat
-  const {sent, asks} = runwaySend(ps, o), names = ps => [...new Set(ps.map(p => p.name))], stuck = names(asks.filter(trustAsking)), qs = names(asks.filter(p => !trustAsking(p))), one = qs.length === 1, more = qs.length > 3 ? ` and ${qs.length - 3} more` : "";
+  const {sent, asks} = runwaySend(ps, o), names = ps => [...new Set(ps.map(p => p.name))], held = new Set(asks.filter(trustAsking).map(fsTwin)), stuck = names(asks.filter(trustAsking)), qs = names(asks.filter(p => !held.has(fsTwin(p)))), one = qs.length === 1, more = qs.length > 3 ? ` and ${qs.length - 3} more` : "";
   const trust = stuck.length ? trustSay(stuck) : "", and = s => ({reply: [s, trust].filter(Boolean).join(" ")});
   if (qs.length) return and(`${qs.slice(0, 3).join(", ")}${more} ${one ? "asks" : "ask"} you something first. ${one ? "It goes" : "They go"} once you answer${sent ? `, and the other${sent === 1 ? " one goes" : ` ${sent} go`} then too` : ""}.`);
   return and(!sent ? trust ? "" : "Already on the Runway." : sent === 1 ? "Sent. It comes back here if it needs you." : `Sent ${sent}. They come back here if they need you.`);
