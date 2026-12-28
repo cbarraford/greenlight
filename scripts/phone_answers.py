@@ -121,8 +121,4 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
             if why := held(r, text):
                 return {"did": "held", "why": why}
         return r, text
-    res = decisions.land(find, "inbox", device, tick_only=True, held_why=NEEDS_CHIEF)  # "inbox": the push gate and full send act on an answer you gave, and only on that
-    if res["did"] == "tick":  # on a retry too: the first try may have died before this line, and a second one changes nothing
-        import greenlight  # noqa: PLC0415
-        greenlight.outbox({"resolve_record": rec_id, "reason": "answered on your phone"})
-    return res
+    return decisions.land(find, "inbox", device, tick_only=True, held_why=NEEDS_CHIEF)  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() emits resolve_record on outbox.jsonl
