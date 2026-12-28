@@ -128,11 +128,10 @@ import XCTest
         see(text("Checking now"), 8)
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
         XCTAssertFalse(text("Can't reach").exists)
-        try host("delay", ["secs": "8", "path": "/v1/host"])  // the voice service: the conversation doesn't wait for it
+        try host("delay", ["secs": "20", "path": "/v1/host"])  // the voice service: the conversation doesn't wait for it
         chief()
         see(text("Where are we?"), 8)
-        XCTAssertTrue(text("Checking now").exists)
-        XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
+        XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 5), "it waits for the voice service")
 
         try host("delay", ["secs": "8", "path": "/v1/questions"])  // it's there, and hasn't answered yet
         relaunch([])
