@@ -141,6 +141,21 @@ def pr_state(row):
     return f"{summary} → {target}" if summary and target else summary
 
 
+def _norm_said(text):
+    """Linear-time plain whitespace-collapsed text matching dash_rpc.transcripts.last_said's markdown stripping."""
+    s = str(text or "")
+    s = re.sub(r"```\w*|\*\*|`", "", s)
+    s = re.sub(r"\[([^\[\]\n]+)\]\([^)\s]+\)", r"\1", s)
+    s = re.sub(r"(?:^|\s)Next: none\.?$", "", s.rstrip(), flags=re.I)
+    return " ".join(s.split())
+
+
+def contains_said(haystack, needle):
+    """True when `needle` already appears inside `haystack`, ignoring markdown formatting stripped by transcripts.last_said."""
+    n = _norm_said(needle)
+    return bool(n) and n in _norm_said(haystack)
+
+
 def _read_whole_said(path):
     """Return the newest assistant message in full without truncating the opening."""
     if not isinstance(path, str) or not path:
@@ -305,7 +320,7 @@ def _plain(row, f, raw, acts, *, verbatim=False):
     v_block = ("The verifier's list:\n" + "\n".join(f"- {_line(x, 200)}" for x in found[:6])) if found else ""
     now_parts = [p for p in (rest.strip(), v_block if v_block and v_block not in rest else "") if p]
     last = str((f.get("agent") or {}).get("last_message") or "").strip()
-    include_agent = bool(last) and last not in raw_s
+    include_agent = bool(last) and not contains_said(raw_s, last)
     return {"question": head.strip(), "now": "\n\n".join(now_parts), "agent": last if include_agent else "",
             "answers": answers, "confidence": 0.0}
 
@@ -326,7 +341,7 @@ def _text(row, f, q):
     agent_summary = str(q.get("agent") or "").strip()
     whole_agent = str((f.get("agent") or {}).get("last_message") or "").strip()
     combined_raw = "\n\n".join(x for x in (head, now) if x)
-    agent_in_raw = bool(whole_agent) and " ".join(whole_agent.split()) in " ".join(combined_raw.split())
+    agent_in_raw = bool(whole_agent) and contains_said(combined_raw, whole_agent)
     agent_parts = []
     if agent_summary:
         agent_parts.append(f"Its agent says: {agent_summary}")

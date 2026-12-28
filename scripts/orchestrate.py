@@ -3670,7 +3670,7 @@ def _ask_unasked(r):
         import asks  # noqa: PLC0415
         ag = r.get("agent") if isinstance(r.get("agent"), dict) else {}
         whole = asks._read_whole_said(r.get("path")) or str(ag.get("said") or ag.get("last") or "").strip()
-        shown_q = whole if whole and " ".join(q.split()) in " ".join(whole.split()) else q
+        shown_q = whole if whole and asks.contains_said(whole, q) else q
         text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{shown_q}"
     recs = greenlight.decisions.load()
     if any(greenlight.decisions.is_open(d) and (d.get("key") == r["id"] or str(d.get("key")).startswith(stuck)) for d in recs):

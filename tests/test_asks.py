@@ -2576,4 +2576,58 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
     q_unasked = after_unasked[-1]["question"]
     assert q_unasked.count(closing_para) == 1 and q_unasked.count("OPENING_MULTI_HOLD:") == 1, q_unasked
 
+    # 5. Real transcript JSONL file on disk (unmocked dash.last_said) whose ask has backticks, bold, and a link
+    import pathlib
+    from dash_rpc import transcripts
+    monkeypatch.undo()
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+    md_ask = "Should I keep `append` in `exporter.py`, switch to **block**, or check [PR #1160](https://example.com/pr/1160)?"
+    plain_ask = "Should I keep append in exporter.py, switch to block, or check PR #1160?"
+    md_full = f"OPENING_REAL_TRANSCRIPT: Audited every exporter path.\n\n{long_para}\n\n{md_ask}"
+    tr_file = pathlib.Path(row["path"]) / "real-session.jsonl"
+    tr_file.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": md_full}]}}) + "\n")
+    monkeypatch.setattr(transcripts, "transcript_files", lambda _p: [(tr_file, "claude")])
+    md_waiting = dict(row, agent={"state": "waiting", "type": "claude", "last": md_full,
+                                  "asking": {"kind": "reply", "text": md_ask}})
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [md_waiting]}))
+    for status, key, verbatim in (("ahead", "@hold:md-ahead", False), ("rebase", "@hold:md-rebase", True)):
+        raw_md = fullsend.hold_question(md_waiting, status, "dddd4444")
+        res_md = greenlight.ping(raw_md, key, [md_waiting["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        assert res_md and res_md.get("asked")
+        q_md = decisions.load()[-1]["question"]
+        assert q_md.count(plain_ask) == 1 and q_md.count(md_ask) == 0, (status, q_md)
+        assert q_md.count("OPENING_REAL_TRANSCRIPT:") == 1
+
+    greenlight.remember_ask(row["id"], md_ask, 1_700_000_000_000)
+    md_ended = dict(row, agent={"state": "none", "type": "claude", "last": md_full}, rebase=None)
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [md_ended]}))
+    with decisions.book() as recs:
+        for r in recs:
+            r["closed"] = "resolved:test"
+    before_md = len(decisions.load())
+    orchestrate._ask_unasked(md_ended)
+    after_md = decisions.load()
+    assert len(after_md) == before_md + 1
+    q_md_end = after_md[-1]["question"]
+    assert q_md_end.count(plain_ask) == 1 and q_md_end.count("OPENING_REAL_TRANSCRIPT:") == 1, q_md_end
+
+    # 6. ade_common.keep_said snaps >20k cuts to clean sentence/whitespace boundaries while keeping said_hash identical
+    import ade_common
+    huge_text = "OPENING_CLEAN: " + ("Sentence body covering one check completely. " * 600) + "FINAL_SENTENCE: Should we ship?"
+    kept_huge = ade_common.keep_said(huge_text)
+    head_part, tail_part = kept_huge.split("\n\n…\n\n", 1)
+    assert head_part.endswith(".") and tail_part.startswith("Sentence body"), (head_part[-30:], tail_part[:30])
+    assert ade_common.said_hash(kept_huge) == ade_common.said_hash(huge_text)
+    # Newline- and tab-separated long text (no spaces or blank paragraphs) also snaps cleanly on whitespace and keeps said_hash
+    tab_text = "OPENING_TAB\n" + "\n".join(f"row_{i}\tvalue_{i}" for i in range(1800)) + "\nFINAL_TAB?"
+    kept_tab = ade_common.keep_said(tab_text)
+    th, tt = kept_tab.split("\n\n…\n\n", 1)
+    assert th.splitlines()[-1].startswith("row_") and not tt.startswith("_") and tt.startswith(("row_", "value_"))
+    assert ade_common.said_hash(kept_tab) == ade_common.said_hash(tab_text)
+
+    # 7. _norm_said runs in linear time on adversarial repeated brackets and whitespace
+    t0 = time.monotonic()
+    assert asks.contains_said("[" * 80_000 + " " * 80_000 + "ok", "ok")
+    assert time.monotonic() - t0 < 0.5
+
 

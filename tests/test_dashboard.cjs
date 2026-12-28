@@ -12698,6 +12698,10 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Details: https://example.com/run?id=4"}}}), urlQueryMsg),
     "Fallback title", "URL with ? in asking.text must not become heading");
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), urlQueryMsg), "Fallback title");
+  // Single-sentence closing ask over 200 chars stays in Runway headline instead of falling back to PR title
+  const longSingleAsk = "Should we keep the existing append-only storage layout across all multi-host snapshots, migrate every caller to the normalized block schema in one shot, or stage the rollout behind a compatibility flag first?";
+  assert.ok(longSingleAsk.length > 200);
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), `Opening analysis.\n\n${longSingleAsk}`), longSingleAsk);
 });
 
 (async () => {

@@ -765,14 +765,35 @@ SAID_H_TAIL = 2000  # chars of a reply its hash covers: always inside SAID_TAIL_
 
 
 def keep_said(text: str | None, limit: int = MAX_SAID_CHARS) -> str:
-    """Keep a reply's opening and closing intact within `limit` chars so opening context, closing questions, and said_hash all survive."""
+    """Keep a reply's opening and closing intact within `limit` chars on clean boundaries so opening context, closing questions, and said_hash all survive."""
     s = str(text or "")
     if len(s) <= limit:
         return s
     sep = "\n\n…\n\n"
     tail = min(SAID_TAIL_KEEP, max(0, limit // 4))
     head = max(0, limit - tail - len(sep))
-    return s[:head].rstrip() + sep + s[-tail:] if tail and head else s[:limit]
+    if not (tail and head):
+        return s[:limit]
+    h = s[:head]
+    para = h.rfind("\n\n")
+    sent = max(h.rfind(". "), h.rfind("? "), h.rfind("! "))
+    if para >= head * 0.5:
+        h = h[:para]
+    elif sent >= head * 0.5:
+        h = h[:sent + 1]
+    elif (hm := re.search(r"\s+\S*$", h)) and hm.start() >= head * 0.5:
+        h = h[:hm.start()]
+    t_raw = s[-tail:]
+    slack = len(t_raw) - SAID_H_TAIL
+    if slack > 0:
+        prefix = t_raw[:slack]
+        if (t_para := prefix.find("\n\n")) >= 0:
+            t_raw = t_raw[t_para + 2:]
+        elif (t_sent := min((i for i in (prefix.find(". "), prefix.find("? "), prefix.find("! ")) if i >= 0), default=-1)) >= 0:
+            t_raw = t_raw[t_sent + 2:]
+        elif (tm := re.search(r"\s+", prefix)):
+            t_raw = t_raw[tm.end():]
+    return h.rstrip() + sep + t_raw
 
 
 def said_hash(said):

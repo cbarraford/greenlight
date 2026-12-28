@@ -2036,9 +2036,12 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Show more drops duplicate closing-question heading");
   assert.ok((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), "waiting-agent item expands whole in place");
 
-  // 2. Composed ping arrives later: supersedes the raw waiting-agent item (no duplicate) and expands past old 1600-char cutoff
+  // 2. Half-typed draft keeps raw waiting-agent row visible beside arriving composed ping; clearing the draft lets composed ping supersede immediately
+  await page.fill("#dq-reply", "half-typed answer");
   await page.evaluate(q => window.mc.decisions({pings: [q], approvals: []}), longPing);
-  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-long"], "composed ping replaces raw agent item");
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-long", "w:guard-verifier-rm"], "half-typed draft keeps raw agent row visible");
+  await page.fill("#dq-reply", "");
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-long"], "clearing draft lets composed ping replace raw agent row immediately");
   const before = await page.textContent("#dq .dqsel .dqx");
   assert.ok(before.startsWith("Goal: Guard verifiers") && !before.includes("QUEUE_TAIL_MARKER"));
   const beforeClipped = await page.evaluate(() => {

@@ -784,7 +784,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
         whole = asks._read_whole_said(row["path"])
     whole = whole or str(ag.get("said") or ag.get("last") or "").strip()
-    said = (whole if whole and (not pt or " ".join(pt.split()) in " ".join(whole.split())) else pt) or (row.get("rebase") or {}).get("question") or ""
+    said = (whole if whole and (not pt or asks.contains_said(whole, pt)) else pt) or (row.get("rebase") or {}).get("question") or ""
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
