@@ -2726,6 +2726,6 @@ def test_a_long_message_never_pushes_the_facts_out_of_the_writers_prompt():
     prompt = asks._prompt(f, [])
     assert all(x in prompt for x in ("GOAL_FACT", "LOG_FACT", "FAILED_FACT", "ws: push?")) and prompt.count("Should we release?") == 1
     assert f["greenlight_says"].endswith(long) and f["agent"]["last_message"] == long  # the question itself keeps all of it
-    own = f | {"greenlight_says": "ws: push? " + "Checked a file. " * 320 + "CALLER_WARNING " + "Checked a file. " * 320}
+    own = f | {"greenlight_says": "ws: push? " + "Checked a file. " * 1000 + "CALLER_WARNING " + "Checked a file. " * 1000 + "CALLER_END"}
     prompt = asks._prompt(own, [])
-    assert all(x in prompt for x in ("GOAL_FACT", "LOG_FACT", "FAILED_FACT", "CALLER_WARNING"))
+    assert all(x in prompt for x in ("GOAL_FACT", "LOG_FACT", "FAILED_FACT", "CALLER_WARNING", "CALLER_END"))
