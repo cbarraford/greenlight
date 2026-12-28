@@ -3076,9 +3076,10 @@ final class Core: ObservableObject {
             let owner = p["owner"] as? String ?? ""
             let hidden = p["hidden"] as? Bool ?? false
             if hidden || owner == "parked" { continue }
-            if agentState(p) == "waiting" { boardDecisions += 1 }
+            let wasAsked = asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String))
+            if agentState(p) == "waiting", p["deciding"] as? Bool != true || wasAsked { boardDecisions += 1 }  // deciding: Chief answers it (dqAll)
             if p["steward_drift"] != nil && !(p["steward_drift"] is NSNull) { boardDecisions += 1 }
-            if p["state"] as? String == "raised" && !asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String)) { boardDecisions += 1 }
+            if p["state"] as? String == "raised" && !wasAsked { boardDecisions += 1 }
         }
         return actionablePings + openApprovals + boardDecisions
     }

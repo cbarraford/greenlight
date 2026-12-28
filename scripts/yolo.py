@@ -7,7 +7,8 @@ send workspace comes here first, and is answered with what gets its PR merged so
 
 Parked, never asked: a suspected secret, an answer that would lose work, a trust prompt, a step that can't go on. Left as it is:
 your own holds, sign-offs and unsent drafts. When a workspace's tries are used up, one other agent gets a turn; after that a
-verdict or an audit objection is taken as good and its leftovers become follow-ups. A failed gate or red CI never is."""
+verdict or an audit objection is taken as good and its leftovers become follow-ups. A failed gate, red CI, a weakened test, or
+a fault about consent, security or lost data never is, and a review is never skipped."""
 import argparse
 import hashlib
 import json
@@ -26,6 +27,7 @@ from _gl import state_io  # noqa: E402
 TRIES = 3        # answers Greenlight gives itself on one step in a day before another agent gets a turn
 LIVE_TRIES = 10  # ...and replies to a waiting agent's own questions, which are progress and not retries
 DAY = 24 * 3600
+DECIDE = 30 * 60  # a waiting agent's question is Greenlight's to answer this long; then it shows as yours again
 _NOUN = r"\b(?:(?:api|private|signing|ssh)[- ]?keys?|secrets?|credentials?|passwords?|(?:access|auth|bearer|session|api)[- ]?tokens?)\b"
 _LEAKED = r"\b(?:leak\w*|expos\w*|commit(?:s|ted)|hard-?coded|suspected)\b"
 _NEAR = r"[^.;\n]{0,60}"
@@ -38,13 +40,23 @@ FOUND_SECRET_RE = re.compile(rf"{SECRET_RE.pattern}|{_NOUN}|\.env\b", re.I)
 SECURITY_RE = re.compile(r"secur|vulnerab|exploit|credential|secret|password|\btokens?\b|inject|\bxss\b|csrf|traversal|\bauth", re.I)
 YOURS = frozenset(("signoff", "goal", "keep-draft", "ready", "promotion", "demotion", "delete-workspace", "cleanup"))
 AUDIT_RE = re.compile(r"semantic audit|blocked publication", re.I)
-OBJECTIONS = ("NoScopeCreep", "GenuineFix", "NoBrushOff")
+PASSABLE = ("NoScopeCreep", "NoBrushOff")  # objections that may be taken as good. GenuineFix (a weakened test) parks: that one is yours
+PUSH_RE = re.compile(r"\bpush|\bgate\b|\baudit|\bpublication\b|" + "|".join((*PASSABLE, "GenuineFix")), re.I)
+# a verifier's defect that is never accepted for you, unless it marked it minor
+SERIOUS_RE = re.compile(rf"{SECURITY_RE.pattern}|consent|permission|approv|\byes\b|without asking|data[- ]loss|\bcorrupt|\boverwr|\bdelet"
+                        r"|\b(?:los(?:es?|ing|t)|wip(?:es?|ed|ing)|discard\w*|destroy\w*)\b", re.I)
+SKIP_REVIEW_RE = re.compile(r"\bmark\w*\b[^.;\n]{0,40}\breviewed\b|\b(?:add|set|apply)\b[^.;\n]{0,40}\breviewed\b"
+                            r"|\b(?:skip\w*|without|no|not|don't|never)\b[^.;\n]{0,40}\b(?:re-?)?reviews?\b", re.I)
 RULE = ("Nobody will answer this: the workspace is in YOLO mode, and your first answer is carried out at once. Put first the one that gets this PR "
         "merged soonest. Side work (it was there before this PR, a nit, an improvement) goes under Follow-ups, never into this PR. "
         "Recommend another round only for a fault this PR caused, something the goal fails without, or a security or data-loss risk. ")
 SAY = ("Nobody will answer: this workspace is in YOLO mode. Decide it yourself. Take the option you recommend that gets this PR merged soonest, without "
-       "losing work, spending money or publishing a secret. List the choice under \"Decisions I made\" in the PR description, put side work under "
+       "losing work, spending money or publishing a secret. Never skip a review the lifecycle asks for. List the choice under \"Decisions I made\" in the PR description, put side work under "
        "\"Follow-ups\" there instead of in this PR, and keep going.")
+REVIEW = {"id": "tell", "label": "Run the review first", "does": "Tells its agent to run the review this step asks for before the label goes on.",
+          "say": "Don't add the reviewed label yet, and don't skip the review. Run the review this step asks for on the current commit now, with "
+                 "independent reviewers; one that already ran on this exact commit counts. Fix what blocks, put the rest under \"Follow-ups\" in "
+                 "the PR description, then add the label and keep going."}
 PARK = {"id": "park", "label": "Park it", "does": "Adds (parked) to the goal so Greenlight stops dispatching until you unpark it."}
 
 
@@ -103,7 +115,7 @@ def _objections(res):
     if any(FOUND_SECRET_RE.search(str(f.get("evidence") or "")) for f in failed):
         return None
     names = {str(f.get("contract")) for f in failed}
-    return names if names <= set(OBJECTIONS) else None
+    return names if names <= set(PASSABLE) else None
 
 
 def _keep_objections(row, res):
@@ -129,7 +141,9 @@ def passes_push(row, sha, res):
     if not names or not on(row):
         return False
     prefix = fullsend.hold_key(row, sha, "")  # this commit over this PR head, whatever state the checkout was in
-    rec = next((r for r in reversed(decisions.load()) if str(r.get("key") or "").startswith(prefix) and ":audit:" in r["key"]), None)
+    pr_head = (row.get("mr") or {}).get("sha")
+    rec = next((r for r in reversed(decisions.load()) if str(r.get("key") or "").startswith(prefix) and ":audit:" in r["key"]
+                or (decisions.chosen(r) or {}).get("past_head") == sha and r.get("sha") == pr_head), None)  # a waiting agent's (_refusal)
     act = decisions.chosen(rec) if rec else None
     if not (rec and act and rec.get("worktree_id") == row.get("id") and rec.get("answer_via") == "auto" and not rec.get("undone")
             and names <= set(act.get("past_audit") or ())):
@@ -148,7 +162,20 @@ def _yours(row, slug, raw):
     return slug in YOURS or slug in ("merge-held", "merge") and not AUDIT_RE.search(raw)
 
 
-def _escalated(row, raw):
+def deciding(row, parked=False, now=None):
+    """Greenlight is about to answer this waiting agent itself, so nothing should call it yours. Not once it's parked, nor
+    after DECIDE: a tick that stopped running must not hide a question for good."""
+    agent = row.get("agent") or {}
+    if agent.get("state") != "waiting" or parked or (agent.get("asking") or {}).get("kind") == "trust" or not on(row):
+        return False
+    since = agent.get("since")  # milliseconds
+    if not isinstance(since, int | float) or (now or time.time()) - since / 1000 > DECIDE:
+        return False
+    step = decisions.slug((row.get("next") or {}).get("step") or "")
+    return step != "signoff" and not _yours(row, "agent-waiting", "")
+
+
+def _escalated(row, recs):
     """The answer to a verifier's last word: count it as a pass and keep what it found for later; None when it isn't one."""
     import greenlight  # noqa: PLC0415
     v = (row.get("mr") or {}).get("verify") or {}
@@ -159,6 +186,10 @@ def _escalated(row, raw):
     left = [str(x) for x in (*(v.get("defects") or ()), *(v.get("unproven") or ()))]
     if any(FOUND_SECRET_RE.search(x) for x in left) or any(greenlight.SIGNOFF_GAP_RE.search(str(u)) for u in v.get("unproven") or ()):
         return PARK
+    if any(SERIOUS_RE.search(str(d)) and not re.match(r"\s*(?:minor|nit)\b", str(d), re.I) for d in v.get("defects") or ()):
+        fixes = [r for r in _mine(row, recs) if (decisions.chosen(r) or {}).get("id") == "fix"]
+        return PARK if len(fixes) >= TRIES else {"id": "fix", "label": "Fix them and verify again",
+                                                 "does": "Sends a builder the verifier's list, then a fresh verifier checks it."}
     later(row, left)
     return {"id": "accept", "label": "Accept it as is", "does": "Every round is used up: counts this verdict as a pass, and what it found becomes follow-ups."}
 
@@ -178,10 +209,44 @@ def _composed(q, raw, slug, key, ask):
 
 
 def _push_act(text):
-    """Send the agent through the push gate past the contracts it named, or None when this question isn't about them."""
-    names = [c for c in OBJECTIONS if c in text]
-    if "blocked publication" not in text or not names:
+    """What to do once the push gate's own question says its tries are used up, or None when this isn't that question."""
+    if "blocked publication" not in text:
         return None
+    if "GenuineFix" in text:
+        return PARK
+    names = [c for c in PASSABLE if c in text]
+    return _push_past(names) if names else None
+
+
+def _refusal(row, recs, text):
+    """The answer to a waiting agent whose push the gate refused, whatever words it asks in: the gate's own record of this commit
+    says why. Each answer is a try. None when the gate has nothing against the commit."""
+    import audit  # noqa: PLC0415
+    import local_gates  # noqa: PLC0415
+    if not PUSH_RE.search(text):
+        return None
+    head = local_gates.head_sha(row["path"])
+    target = local_gates._git(row["path"], "rev-parse", "--verify", f"refs/remotes/origin/{(row.get('mr') or {}).get('target_branch')}")
+    block = audit.push_objection(row, head, target.strip()) if head and target else None
+    if not block:
+        return None
+    names = block["blocked"]
+    if "SafeToPublish" in names:
+        return PARK
+    acts = [decisions.chosen(r) or {} for r in _mine(row, recs)]
+    if sum(bool(a.get("refused")) for a in acts) < TRIES:
+        return {"id": "tell", "label": "Fix what the push gate refused", "refused": names,
+                "does": "Tells its agent to fix what the gate named and run it again.",
+                "say": f"The push gate refused {head[:12]}: {', '.join(names)}. Fix exactly what it named, inside the goal, commit, and run the gate "
+                       "again. Never delete, skip or loosen a test to get past it: put back what was removed. If a check only couldn't run, "
+                       f"wait ten minutes and run it again. {SAY}"}
+    if set(names) <= set(PASSABLE) and not any(a.get("past_head") == head for a in acts):
+        return _push_past(names) | {"past_head": head}
+    return PARK
+
+
+def _push_past(names):
+    """Send the agent through the push gate past the contracts it named."""
     return {"id": "tell", "label": "Push it as it is", "does": "Sends an agent to push this commit as it is; the objection becomes a follow-up.",
             "pushes": True, "past_audit": names,
             "say": f"The push audit's objection ({', '.join(names)}) used up its tries and is accepted for this exact commit. Change nothing and commit "
@@ -209,7 +274,10 @@ def _choose(row, text, raw, key, slug, compose, ask):
     asking = ((row.get("agent") or {}).get("asking") or {}).get("kind")
     if (FOUND_SECRET_RE if AUDIT_RE.search(raw) else SECRET_RE).search(text) or asking == "trust" or str(key).startswith("@drift:"):
         return PARK, None
-    if act := _escalated(row, raw) or _push_act(text):
+    if waiting and (act := _refusal(row, recs, text)):
+        return act, None
+    # A waiting agent asks something of its own: an answer to the verifier's last word isn't one to it.
+    if act := (None if waiting else _escalated(row, recs)) or _push_act(text):
         again = any((decisions.chosen(r) or {}).get("label") == act["label"] and r.get("key") == key and r.get("sha") == row["mr"].get("sha")
                     for r in _mine(row, recs))
         return (_last_turn(row, recs, raw) if again and act is not PARK else act), None  # it didn't move this commit on the first time
@@ -218,6 +286,8 @@ def _choose(row, text, raw, key, slug, compose, ask):
     if used >= (LIVE_TRIES if waiting else TRIES) or q and q.get("loop"):
         return _last_turn(row, recs, raw), None
     act = _composed(q, raw, slug, key, ask)
+    if (row.get("next") or {}).get("step") == "reviewed" and SKIP_REVIEW_RE.search(f"{act['label']}. {act.get('say') or ''}" if act else raw):
+        return REVIEW, q
     return act or {"id": "tell", "label": "Decide it and keep going", "does": "Tells its agent to take its own recommendation and get the PR merged.",
                    "say": f"{SAY}\n\nWhat stopped:\n{raw}"}, q
 
