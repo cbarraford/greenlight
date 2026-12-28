@@ -147,22 +147,25 @@ def test_a_ui_suite_gets_three_hours_and_a_stuck_test_its_own_limit(gl_home, tmp
     monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: limits.update({argv[-1]: timeout, "argv": argv}) or _cp(argv))
     ios.test_app(tmp_path, scheme="App")
     assert limits["test"] == 10800 and "-test-timeouts-enabled" not in limits["argv"]
-    assert ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", "--test-secs", "1200", "--json"]) in (0, 1)
+    assert ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", "--each-test-secs", "1200", "--json"]) in (0, 1)
     assert " ".join(limits["argv"]).endswith("-test-timeouts-enabled YES -default-test-execution-time-allowance 1200 "
                                              "-maximum-test-execution-time-allowance 1200 test")
 
 
 def test_the_whole_iphone_suite_fits_its_limit():
-    """A UI test takes about a minute on the test Mac, and up to twice that beside other work."""
+    """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac."""
     ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
     tests = sum(len(re.findall(r"^    func test\w+\(\)", f.read_text(), re.M)) for f in ui.glob("*.swift"))
-    assert tests > 100 and tests * 90 <= ios.TEST_SECS, "raise TEST_SECS (scripts/ios.py) and GATE_SECS (scripts/tryout.py), or drop tests"
+    assert tests, "no test found: has their form changed?"
+    assert tests * 90 <= ios.SUITE_SECS, "raise SUITE_SECS (scripts/ios.py) and GATE_SECS (scripts/tryout.py), or drop tests"
 
 
 def test_only_the_push_tests_restart_springboard():
     """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
     ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
-    assert [f.name for f in ui.glob("*.swift") if re.search(r"\bphone\.terminate\(\)", f.read_text())] == ["Notifications.swift"]
+    uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
+    others = [line for name, line in uses if name != "Notifications.swift"]
+    assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
 
 
 def test_a_command_that_times_out_keeps_its_output():

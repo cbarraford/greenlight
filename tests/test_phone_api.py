@@ -972,6 +972,7 @@ if __name__ == "__main__":
     out = {"ok": bool(os.environ.get("PASSES")), "log": "the.log", "result_bundle": os.environ.get("BUNDLE", ""), **json.loads(os.environ.get("RESULT", "{}"))}
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
+    SIM.with_name("argv").write_text(" ".join(sys.argv[1:]))
     SIM.write_text("booted")
     if not os.environ.get("RUN_ENDS"):
         time.sleep(120)
@@ -1140,6 +1141,12 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
     (co / "bin/xcrun").write_text(f"#!/bin/sh\n{xcrun}\n")
     p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
     assert p.returncode == 1 and '"log": "the.log"' in p.stdout and f"iPhone tests failed: {said}" in p.stderr
+
+
+def test_ios_fixture_gives_one_stuck_test_its_own_limit(tmp_path):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, check=False)
+    assert "--each-test-secs 1200" in (tmp_path / "argv").read_text()
 
 
 def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):

@@ -17,8 +17,6 @@ from unittest import mock
 
 import pytest
 
-import ios
-
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -1364,13 +1362,15 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
 
 def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     """Its 107 UI tests take about two hours on the test Mac, and the gate must outlast ios.py's own limit."""
+    import ios
+
     _, _, tryout, *_ = isolated_env
     given = {}
     with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
         for g in ("test-ios", "typecheck"):
             tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
         assert given == {"test-ios": 11100, "typecheck": None}  # None: the runner's own 600
-        assert given["test-ios"] > ios.TEST_SECS
+        assert given["test-ios"] >= ios.SUITE_SECS + 300
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
         assert given["test-ios"] == 40
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
