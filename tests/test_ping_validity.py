@@ -1041,6 +1041,7 @@ def test_damaged_last_json_ignores_non_text_project_and_keeps_healthy_twins(isol
         res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
         assert res and res.get("asked")
         rec = decisions.load()[-1]
+        # Single-workspace pings now append structured Goal/Stage/PR context after the exact headline line.
         assert rec["question"].splitlines()[0] == "dark-mode: reply?"
         assert "Goal: ship it" in rec["question"]
         assert rec["repo"] is None
