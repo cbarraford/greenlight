@@ -2471,7 +2471,9 @@ function shown(){  // the workspaces in the picked project (all of them when non
   return ui.snap.pucks.filter(p => view.has(fsTwin(p)) && (ui.showParked || !isParked(p)) && !isActing(p) && !fs.has(fsTwin(p)));  // acting: a card action is on it; full send: Chief has it, in its own view
 }
 const MINE = ["needs", "raised", "crashed"];  // the board's "needs attention": the title's count, the list's rows
-const fsNeeds = p => asking(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
+const deciding = p => !!p.deciding && !p.asked;  // its agent waits, but on Chief: YOLO answers it (yolo.deciding). A question that did reach you is yours
+const asksYou = p => asking(p) && !deciding(p);
+const fsNeeds = p => asksYou(p) || MINE.includes(p.state);  // a full-send workspace that waits on you: its agent asks, or Chief does (a ping lifts it to needs)
 const fsTwin = p => `${p.project || p.repo || ""}\n${p.name}`;  // the same workspace on both hosts (the server's checkout and the Mac's): one row
 const fsId = p => ui.dupNames?.has(p.name) ? fsTwin(p) : p.name;  // a Full send row's own id: its name, with its repo when two repos share the name
 const fsFind = (id, all = fsPucks()) => all.find(p => fsTwin(p) === id) || all.find(p => p.name === id);
@@ -4858,7 +4860,7 @@ function fsSelect(name, opts = {}){  // open a workspace's log (from the top, or
   document.getElementById("fs-" + cssId(name))?.focus({preventScroll: true});
 }
 function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, class, label]
-  if (asking(p) || p.state === "needs" || (p.state === "raised" && ["approval", "human"].includes(p.full_send_flow?.state))) return ["needs-fill", "needs", "Needs you"];
+  if (asksYou(p) || p.state === "needs" || (p.state === "raised" && ["approval", "human"].includes(p.full_send_flow?.state))) return ["needs-fill", "needs", "Needs you"];
   if (p.state === "crashed") return ["crashed-fill", "crashed", "Crashed"];
   if (p.state === "raised") return ["your-move", "your-move", "Your move"];
   if (p.state === "done") return ["done", "done", "Done"];
@@ -4871,7 +4873,7 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
 const fsChecking = p => p.step === "no_conflicts" && p.owner === "ci";
 function fsNow(p){  // what it's on: your answer on its way, its agent's question, Chief's, else Chief's latest move, else what the scan says
   if (p.answering || p.answerErr) return ansSay(p.answering || p.answerErr);
-  if (asking(p)) return short(agentAsk(p) || p.why, 200);
+  if (asksYou(p)) return short(agentAsk(p) || p.why, 200);
   if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
   if (fsChecking(p)) return "Checking conflicts";
@@ -5674,7 +5676,7 @@ function fsSwimBody(p, acts, data){
     you: [...measured("human", "approval"),
       ...fsYours(sp, spans).filter(s => seen(s)).map(s => bar("yours", s, `Your turn · ${dur(s.t1 - s.t0)}`, "q", "Your turn", () => fsTipStage(s, c))),
       ...acts.filter(e => inW(e) && e.kind === "decided" && /ask the user/i.test(String(e.summary))).map(e => mark("you", e, "needs-fill", "needs")),
-      (asking(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
+      (asksYou(p) || p.asked) && atNow ? tipOn(h("span", {class: "fsmk needs", style: "left:100%"}, icon("needs-fill", 16, "")), "you-now", short(asking(p) ? agentAsk(p) || p.why : p.why, 200) || "Waiting on you", () => fsTipAsk(c)) : null]};
   const span = Math.max(1, w1 - w0), step = [60, 120, 300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].find(s => span / s <= (now - w0 > 514800 ? 5 : 6)) || Math.ceil(span / 216000) * 43200, ticks = [];  // six days back (less an hour, for clocks going forward) the labels can be dates, wider than a time in some languages: five at most
   for (let t = Math.ceil(w0 / step) * step; t < w1 - span * .1; t += step) ticks.push([t, fsDay(t)]);
   const lane = (k, label) => h("div", {class: "fsl", "data-lane": k}, h("span", {}, label), fsTrack(label, [...lanes[k],
@@ -5953,7 +5955,7 @@ function fsPanel(all, old){  // the selected workspace's log, or every workspace
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask" + (tone && tone !== "needs" ? " " + tone : "")}, icon(glyph, 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
-    (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
+    (asking(p) || p.asked) && !ui.answering ? h("section", {class: deciding(p) ? "fsans" : "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) && !deciding(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     ...fsTrail(p, all)], old);
 }
@@ -6098,6 +6100,7 @@ function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goa
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
   if (own.some(it => it.tier !== "land") || asked.has(fsTwin(p)) || !gone(p) && waits.has(fsTwin(p))) return {kind: "needs", say: "Waiting on your answer"};
   if (gone(p)) return {kind: "done", say: "Done"};
+  if (deciding(p)) return {kind: "track", say: "Chief is deciding"};
   if (off) return {kind: "off", say: off};
   if (p.state === "raised") return {kind: "move", say: /same situation/.test(sayOf(p)) ? "An agent already tried this once. Try again?" : cap(short(sayOf(p) || "Ready for you", 160))};
   if (own.length) return {kind: "move", say: "Ready for you"};
@@ -6110,7 +6113,7 @@ function runwayGoals(){  // {goals, reviews}: every goal of yours in this window
   for (const p of arr(ui.snap?.pucks)) { const k = fsTwin(p), q = best.get(k); if (view.has(k) && (!q || fsStand(p) > fsStand(q))) best.set(k, p) }
   const all = [...best.values()].filter(p => !isParked(p) || driven(p)), usual = fsUsual(all.filter(isFS), now), queue = dqLive(), asks = dqRanked(queue).filter(it => it.tier !== "info"), rank = [...Object.keys(GOAL_KINDS), "done"];
   const open = dqAll().filter(it => !["land", "info"].includes(it.tier));  // every question, a snoozed one too
-  const waits = wsKeys(p => (asking(p) || p.state === "needs") && (isFS(p) || !isParked(p))), asked = wsKeys(p => open.some(it => askHits(it, p)));  // on you, on either host; asked: by a question still open, about a merged part too
+  const waits = wsKeys(p => (asksYou(p) || p.state === "needs") && (isFS(p) || !isParked(p))), asked = wsKeys(p => open.some(it => askHits(it, p)));  // on you, on either host; asked: by a question still open, about a merged part too
   for (const it of asks) it.on = wsKeys(p => askHits(it, p));
   const urgent = xs => xs.sort((a, b) => rank.indexOf(a.kind) - rank.indexOf(b.kind))[0];
   const goals = goalSets(all.filter(p => mine(p) && p.mr?.state !== "closed")).map(every => {
@@ -6992,7 +6995,7 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
 /* After an answer goes, the sheet moves straight on to the next agent that needs you, and a line on top says where the answer
    is: sending, sent, or not delivered (Retry). The last one waiting stays to show "Sent" and closes as before. */
 const justSwapped = () => Date.now() - (ui.answerAt || 0) < 400;  // the sheet changed agent a moment ago: a second tap or click was meant for the last one
-function waitingQueue(){ return arr(ui.snap && ui.snap.pucks).filter(p => asking(p) && !isActing(p)).sort((a, b) => (waitMins(b) ?? 0) - (waitMins(a) ?? 0)) }  // oldest question first
+function waitingQueue(){ return arr(ui.snap && ui.snap.pucks).filter(p => asksYou(p) && !isActing(p)).sort((a, b) => (waitMins(b) ?? 0) - (waitMins(a) ?? 0)) }  // oldest question first
 function nextWaiting(p){
   const k = wsKey(p), all = waitingQueue(), i = all.findIndex(x => wsKey(x) === k);
   return (i < 0 ? all : all.slice(i + 1).concat(all.slice(0, i))).find(x => wsKey(x) !== k) || null;
@@ -9899,7 +9902,7 @@ function dqAll(){  // every item, in queue order, before skips and snoozes
   const out = [...dqPings().map(dqPingItem), ...(ui.decisions ? arr(ui.decisions.approvals) : []).map(dqApprovalItem)];
   for (const p of ui.snap ? ui.snap.pucks : []) {
     if (!inView(p) || isParked(p) || isActing(p)) continue;  // one outside this window's projects or in flight is skipped, as its hex is
-    if (p.agent && p.agent.state === "waiting") out.push(dqAgentItem(p));
+    if (p.agent && p.agent.state === "waiting" && !deciding(p)) out.push(dqAgentItem(p));
     if (p.steward_drift) out.push(dqDriftItem(p));
     if ((p.answering ? p.was : p.state) === "raised") out.push(dqLandItem(p));  // a question answered on it leaves its merge or sign-off waiting
   }
