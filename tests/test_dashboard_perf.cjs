@@ -177,6 +177,7 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
   const check = await page.evaluate(baseSnap => {
     const main = document.getElementById("main");
+    const fsv0 = main.querySelector(".fsv");
     const fsMain0 = main.querySelector(".fsmain");
     const dial0 = document.getElementById("fs-dial");
     const sec0 = main.querySelector("section.fssec");
@@ -184,12 +185,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     const row2_0 = document.getElementById("fs-fs-2");
     const log0 = main.querySelector("aside.fslog");
 
-    // 1. Update only an unrelated non-fullsend workspace: all Full Send inner subtrees stay identical.
+    // 1. Update only an unrelated non-fullsend workspace: all Full Send subtrees (including .fsv) stay identical.
     const s2 = structuredClone(baseSnap);
     s2.rev = "fs:2";
     s2.pucks[2].why = "unrelated change";
     mc.update(s2);
     const unrelated = {
+      sameFsv: main.querySelector(".fsv") === fsv0,
       sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
@@ -198,12 +200,13 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
       sameLog: main.querySelector("aside.fslog") === log0,
     };
 
-    // 2. Update only fs-1's full_send_status: .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
+    // 2. Update only fs-1's full_send_status: .fsv, .fsmain, #fs-dial, .fssec, and fs-2 stay identical; fs-1 updates.
     const s3 = structuredClone(s2);
     s3.rev = "fs:3";
     s3.pucks[0].full_send_status = "Waiting for test Mac · Position 1";
     mc.update(s3);
     const oneRow = {
+      sameFsv: main.querySelector(".fsv") === fsv0,
       sameFsMain: main.querySelector(".fsmain") === fsMain0,
       sameDial: document.getElementById("fs-dial") === dial0,
       sameSec: main.querySelector("section.fssec") === sec0,
@@ -213,11 +216,256 @@ test("renderFullSend reconciles .fsv, #fs-dial, groups, rows, and .fslog without
     return {unrelated, oneRow};
   }, base);
   assert.deepEqual(check.unrelated, {
-    sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
+    sameFsv: true, sameFsMain: true, sameDial: true, sameSec: true, sameRow1: true, sameRow2: true, sameLog: true,
   });
   assert.deepEqual(check.oneRow, {
-    sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
+    sameFsv: true, sameFsMain: true, sameDial: true, sameSec: true, sameRow2: true, row1Updated: true,
   });
+});
+
+test("renderFullSend keeps focus on #fs-logtog and .fsmain controls across unchanged and log-rebuilding refreshes when unfocused", async page => {
+  await page.clock.setFixedTime(new Date());
+  const now = Math.floor(Date.now() / 1000);
+  const base = {
+    ts: now, scanned: now, rev: "fs-focus:1",
+    full_send: {model: "claude-opus-4-6", effort: "high", label: "Opus 4.6 · high", min_confidence: 0.7, zone: "balanced", yolo: false},
+    pucks: [
+      mkPuck("fs-1", "working", {full_send: true, full_send_since: now - 600, activity: [{ts: now - 300, kind: "stage", step: "ci_green", summary: "ci"}]}),
+      mkPuck("other-1", "raised", {full_send: false}),
+    ],
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
+  const res = await page.evaluate(baseSnap => {
+    const origHasFocus = document.hasFocus.bind(document);
+    document.hasFocus = () => false;  // background window (e.g. --uitest): renderMain must not drop focus by detaching .fsv or .fslog
+    try {
+      const fsv0 = document.querySelector(".fsv");
+      const log0 = document.querySelector("aside.fslog");
+      const tog0 = document.getElementById("fs-logtog");
+      const fsum0 = document.getElementById("fs-fsum");
+      tog0.focus();
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "fs-focus:2";
+      s2.pucks[1].why = "background tick";
+      mc.update(s2);
+      const afterUnchangedLog = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        sameFsum: document.getElementById("fs-fsum") === fsum0,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Activity update changes fsPanelSig: #fslog-b's body rebuilds, while .fsv, aside.fslog and #fs-logtog stay attached and focused.
+      const s3 = structuredClone(s2);
+      s3.rev = "fs-focus:3";
+      s3.pucks[0].activity = [...s3.pucks[0].activity, {ts: baseSnap.ts - 60, kind: "dispatch", step: "ci_green", summary: "Started claude"}];
+      mc.update(s3);
+      const fsum1 = document.getElementById("fs-fsum");
+      const afterLogRebuildOnToggle = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        rebuiltBody: fsum1 !== null && fsum1 !== fsum0,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Folding via click mutates ui.fsLogOpen (so next refresh's fsPanelSig differs); focus stays on #fs-logtog across the refresh.
+      tog0.click();
+      tog0.focus();
+      const s4 = structuredClone(s3);
+      s4.rev = "fs-focus:4";
+      s4.pucks[1].why = "after fold";
+      mc.update(s4);
+      const afterFoldThenRefresh = {
+        sameLog: document.querySelector("aside.fslog") === log0,
+        folded: document.getElementById("fslog-b")?.hidden === true,
+        activeId: document.activeElement?.id || "",
+        sameTog: document.activeElement === tog0,
+      };
+
+      // Focus in .fsmain also stays intact across a log body rebuild.
+      const boldBtn = document.getElementById("fs-conf-z-bold");
+      boldBtn.focus();
+      const s5 = structuredClone(s4);
+      s5.rev = "fs-focus:5";
+      s5.pucks[0].activity = [...s5.pucks[0].activity, {ts: baseSnap.ts - 30, kind: "agent_done", step: "ci_green", summary: "claude finished"}];
+      mc.update(s5);
+      const afterLogRebuildOnDial = {
+        sameFsv: document.querySelector(".fsv") === fsv0,
+        sameLog: document.querySelector("aside.fslog") === log0,
+        activeId: document.activeElement?.id || "",
+        sameBtn: document.activeElement === boldBtn,
+      };
+
+      // Switching from a scrolled fleet log to a workspace log resets #fslog-b.scrollTop to 0.
+      tog0.click();  // reopen
+      const pb = document.getElementById("fslog-b");
+      pb.style.maxHeight = "60px"; pb.style.overflowY = "auto";
+      pb.scrollTop = 40;
+      const fleetScrollBefore = pb.scrollTop;
+      document.getElementById("fs-fs-1").click();
+      const wsScrollAfterSwitch = document.getElementById("fslog-b").scrollTop;
+
+      // Scroll workspace log while open, fold it, then pick the same workspace row: opens visible from the top (scrollTop 0).
+      const pbWs = document.getElementById("fslog-b");
+      pbWs.style.maxHeight = "60px"; pbWs.style.overflowY = "auto";
+      pbWs.scrollTop = 40;
+      const wsScrollBeforeFold = pbWs.scrollTop;
+      tog0.click();  // fold
+      document.getElementById("fs-fs-1").click();  // re-select same workspace
+      const pbResel = document.getElementById("fslog-b");
+      const wsScrollAfterReselect = {hidden: pbResel.hidden, scrollTop: pbResel.scrollTop};
+      return {
+        afterUnchangedLog, afterLogRebuildOnToggle, afterFoldThenRefresh, afterLogRebuildOnDial,
+        fleetScrollBefore, wsScrollAfterSwitch, wsScrollBeforeFold, wsScrollAfterReselect,
+      };
+    } finally {
+      document.hasFocus = origHasFocus;
+    }
+  }, base);
+  assert.deepEqual(res.afterUnchangedLog, {sameFsv: true, sameLog: true, sameFsum: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuildOnToggle, {sameFsv: true, sameLog: true, rebuiltBody: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterFoldThenRefresh, {sameLog: true, folded: true, activeId: "fs-logtog", sameTog: true});
+  assert.deepEqual(res.afterLogRebuildOnDial, {sameFsv: true, sameLog: true, activeId: "fs-conf-z-bold", sameBtn: true});
+  assert.ok(res.fleetScrollBefore > 0, `expected fleet log to scroll before switch, got ${res.fleetScrollBefore}`);
+  assert.equal(res.wsScrollAfterSwitch, 0, "switching to workspace log should reset #fslog-b scrollTop to 0");
+  assert.ok(res.wsScrollBeforeFold > 0, `expected workspace log to scroll before fold, got ${res.wsScrollBeforeFold}`);
+  assert.deepEqual(res.wsScrollAfterReselect, {hidden: false, scrollTop: 0}, "re-selecting a folded workspace row should open visible at scrollTop 0");
+
+  // Load with log already folded (fsLog="0"): pick workspace, scroll, fold, close back to fleet, then unfold -> fleet opens visible at 0.
+  const foldedFleet = await page.evaluate(baseSnap => {
+    const sty = document.createElement("style");
+    sty.textContent = "#fslog-b{max-height:60px !important;overflow-y:auto !important}";
+    document.head.append(sty);
+    try {
+      ui.fsSel = null; ui.fsPb = null; ui.fsFleetTop = null; ui.fsLogOpen = false; localSet("fsLog", "0");
+      mc.update({...structuredClone(baseSnap), rev: "fs-folded-start:1"});
+      document.getElementById("fs-fs-1").click();
+      const pb = document.getElementById("fslog-b");
+      pb.scrollTop = 40;
+      const scrolledWs = pb.scrollTop;
+      document.getElementById("fs-logtog").click();  // fold (saves ws scroll in ui.fsPb)
+      document.getElementById("fs-close").click();   // back to fleet while folded
+      document.getElementById("fs-logtog").click();  // unfold fleet
+      const pbFleet = document.getElementById("fslog-b");
+      return {scrolledWs, hidden: pbFleet.hidden, scrollable: pbFleet.scrollHeight > pbFleet.clientHeight, fleetScrollAfterUnfold: pbFleet.scrollTop};
+    } finally {
+      sty.remove();
+    }
+  }, base);
+  assert.ok(foldedFleet.scrolledWs > 0, `expected workspace log to scroll, got ${foldedFleet.scrolledWs}`);
+  assert.deepEqual(
+    {hidden: foldedFleet.hidden, scrollable: foldedFleet.scrollable, scrollTop: foldedFleet.fleetScrollAfterUnfold},
+    {hidden: false, scrollable: true, scrollTop: 0},
+    "closing a scrolled folded workspace log must open Chief's moves visible at scrollTop 0",
+  );
+});
+
+test("renderFullSend preserves unfocused focus when a row, its buttons, stage header, or model chip rebuilds, never crosses workspaces or steals composer keys", async page => {
+  const now = 1700000000;
+  await page.clock.setFixedTime(new Date(now * 1000));
+  const base = {
+    ts: now, scanned: now, rev: "fs-ctrl:1",
+    full_send: {model: "claude-opus-4-6", effort: "high", label: "Opus 4.6 · high", min_confidence: 0.7, zone: "balanced", yolo: false},
+    pucks: [
+      mkPuck("fs-1", "working", {
+        repo: "acme/app", project: "acme/app", path: "/w/app/fs-1", full_send: true,
+        full_send_since: now - 300, step: "ci_green", steps: ["mr_open", "ci_green", "merge"], step_index: 1,
+        activity: [{ts: now - 120, kind: "stage", step: "ci_green", summary: "ci"}],
+      }),
+      mkPuck("other-1", "raised", {repo: "acme/app", project: "acme/app", path: "/w/app/other-1", full_send: false}),
+    ],
+  };
+  await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, base);
+  const res = await page.evaluate(baseSnap => {
+    const origHasFocus = document.hasFocus.bind(document);
+    document.hasFocus = () => false;
+    let rev = 1, cur = structuredClone(baseSnap);
+    const step = mut => { mut(cur); cur.rev = `fs-ctrl:${++rev}`; mc.update(structuredClone(cur)) };
+    const focusAfter = (id, mut) => {
+      const before = document.getElementById(id);
+      before.focus();
+      step(mut);
+      const after = document.getElementById(id);
+      return {rebuilt: before !== after, activeId: document.activeElement?.id || ""};
+    };
+    try {
+      // 1. Row itself rebuilt by activity, full_send_status, why, and age text ticking over.
+      const rowActivity = focusAfter("fs-fs-1", s => { s.pucks[0].activity.push({ts: baseSnap.ts - 30, kind: "dispatch", step: "ci_green", summary: "Started claude"}) });
+      const rowStatus = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_status = "Waiting for test Mac · Position 1" });
+      const rowWhy = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_status = ""; s.pucks[0].why = "CI rerunning" });
+      const rowAge = focusAfter("fs-fs-1", s => { s.pucks[0].full_send_since = baseSnap.ts - 7200 });
+
+      // 2. Row's Jump and Return buttons rebuilt when the row changes.
+      const jumpBtn = focusAfter("fsans-fs-1", s => { s.pucks[0].full_send_status = "Retrying CI" });
+      const retBtn = focusAfter("fsret-fs-1", s => { s.pucks[0].full_send_status = "Checking review" });
+
+      // 3. Stage header rebuilt when another workspace moves into its stage, and model chip rebuilt when driving count changes.
+      const stageHead = focusAfter("fsgt-step_3a_ci_5f_green", s => {
+        s.pucks[1].full_send = true; s.pucks[1].full_send_since = baseSnap.ts - 60;
+        s.pucks[1].state = "working"; s.pucks[1].step = "ci_green"; s.pucks[1].steps = ["mr_open", "ci_green", "merge"]; s.pucks[1].step_index = 1;
+      });
+      const modelChip = focusAfter("fs-model", s => { s.pucks[1].full_send = false });
+
+      // 4. Same-named workspace from a different repo with identical path/basename/render inputs must rebuild and NOT inherit focus.
+      const prevRow = document.getElementById("fs-fs-1");
+      document.getElementById("fsret-fs-1").focus();
+      step(s => {
+        s.pucks[0] = {...s.pucks[0], repo: "other/app", project: "other/app"};
+      });
+      const crossRepo = {rebuilt: document.getElementById("fs-fs-1") !== prevRow, activeId: document.activeElement?.id || ""};
+
+      // 5. Duplicate-name transition: a second repo adds fs-1 (id changes to twin id), focus follows the original row via fsKeysFor.
+      document.getElementById("fs-fs-1").focus();
+      step(s => {
+        s.pucks.push({...structuredClone(s.pucks[0]), repo: "second/repo", project: "second/repo", path: "/w/second/fs-1", full_send_since: baseSnap.ts - 60});
+      });
+      const dupFollowed = {
+        activeId: document.activeElement?.id || "",
+        activeFocusKey: document.activeElement?._focusKey || "",
+      };
+
+      // 6. Row moving into a folded group hands focus to that group's #fsgt-* header.
+      const mergeRowId = dupFollowed.activeId;
+      ui.fsFold.add("step:merge");
+      document.getElementById(mergeRowId).focus();
+      step(s => { s.pucks[0].step = "merge"; s.pucks[0].step_index = 2 });
+      const foldedHeaderId = document.activeElement?.id || "";
+      ui.fsFold.delete("step:merge");
+      step(s => { s.pucks.pop(); s.pucks[0].step = "ci_green"; s.pucks[0].step_index = 1 });
+
+      // 7. While chat composer holds the keys (keysLeft), a row rebuild must NOT call focus() synchronously.
+      document.getElementById("fs-fs-1").focus();
+      keysLeft();
+      let focusedWhileAway = false;
+      const origFocus = HTMLElement.prototype.focus;
+      HTMLElement.prototype.focus = function(...a){ focusedWhileAway = true; return origFocus.apply(this, a) };
+      try {
+        step(s => { s.pucks[0].full_send_status = "Composer keeps keys" });
+      } finally {
+        HTMLElement.prototype.focus = origFocus;
+      }
+      dispatchEvent(new Event("focus"));
+      const afterReturn = document.activeElement?.id || "";
+
+      return {rowActivity, rowStatus, rowWhy, rowAge, jumpBtn, retBtn, stageHead, modelChip, crossRepo, dupFollowed, foldedHeaderId, focusedWhileAway, afterReturn};
+    } finally {
+      document.hasFocus = origHasFocus;
+    }
+  }, base);
+  for (const [k, want] of [
+    ["rowActivity", "fs-fs-1"], ["rowStatus", "fs-fs-1"], ["rowWhy", "fs-fs-1"], ["rowAge", "fs-fs-1"],
+    ["jumpBtn", "fsans-fs-1"], ["retBtn", "fsret-fs-1"], ["stageHead", "fsgt-step_3a_ci_5f_green"], ["modelChip", "fs-model"],
+  ]) {
+    assert.deepEqual(res[k], {rebuilt: true, activeId: want}, `${k}: ${JSON.stringify(res[k])}`);
+  }
+  assert.deepEqual(res.crossRepo, {rebuilt: true, activeId: ""}, "identical-path cross-repo swap must rebuild row and drop focus");
+  assert.equal(res.dupFollowed.activeFocusKey, "other/app\nfs-1", "duplicate-name transition must keep focus on the original workspace");
+  assert.ok(res.dupFollowed.activeId.startsWith("fs-") && res.dupFollowed.activeId !== "fs-fs-1", res.dupFollowed);
+  assert.equal(res.foldedHeaderId, "fsgt-step_3a_merge", "row moving into a folded group should hand focus to its stage header");
+  assert.equal(res.focusedWhileAway, false, "refresh while chat composer has the keys must not call focus()");
+  assert.equal(res.afterReturn, "fs-fs-1", "focus should return to the row once the page gets the keys back");
 });
 
 test("window.glSetPaused pauses animations & periodic timers, defers updates, and flushes cleanly on unpause", async page => {
@@ -338,6 +586,417 @@ test("renderFullSend syncs #fs-logtog aria-expanded, title, and chevron when reo
   assert.equal(res.reopened.expanded, "true");
   assert.match(res.reopened.title, /Hide the log/);
   assert.equal(res.reopened.icon, "chevron-down");
+});
+
+test("h() sets inline styles via setAttribute under CSP without touching style.cssText", async page => {
+  const res = await page.evaluate(async () => {
+    const violations = [];
+    const onViolate = e => violations.push(`${e.violatedDirective}:${e.blockedURI}`);
+    document.addEventListener("securitypolicyviolation", onViolate);
+    let cssTextSets = 0, styleAttrSets = 0;
+    const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    const origSetAttr = Element.prototype.setAttribute;
+    Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true,
+      get() { return cssDesc.get.call(this); },
+      set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+    });
+    Element.prototype.setAttribute = function(k, v) {
+      if (k === "style") styleAttrSets++;
+      return origSetAttr.call(this, k, v);
+    };
+    let styled, empty;
+    try {
+      styled = h("div", {style: "color:rgb(12, 34, 56);--test-var:42px"}, "ok");
+      empty = h("div", {style: ""}, "empty");
+      document.body.append(styled, empty);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cs = getComputedStyle(styled);
+      return {
+        cssTextSets,
+        styleAttrSets,
+        attr: styled.getAttribute("style"),
+        hasEmptyAttr: empty.hasAttribute("style"),
+        color: cs.color,
+        customProp: cs.getPropertyValue("--test-var").trim(),
+        violations,
+      };
+    } finally {
+      styled?.remove();
+      empty?.remove();
+      document.removeEventListener("securitypolicyviolation", onViolate);
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+      Element.prototype.setAttribute = origSetAttr;
+    }
+  });
+  assert.equal(res.cssTextSets, 0, "dashboard.html: h() must not assign e.style.cssText");
+  assert.equal(res.styleAttrSets, 1, "dashboard.html: h() must use setAttribute('style', v) for non-empty style");
+  assert.equal(res.hasEmptyAttr, false, "dashboard.html: h() must omit empty style strings");
+  assert.equal(res.color, "rgb(12, 34, 56)", "dashboard.html: inline style must apply under page CSP");
+  assert.equal(res.customProp, "42px", "dashboard.html: CSS custom property must apply under page CSP");
+  assert.deepEqual(res.violations, [], "dashboard.html: zero CSP violations");
+});
+
+test("renderOverview reuses .fieldwrap, .fan stacks, .cell, and .acard across redraws, clock skew, and text/tool updates", async page => {
+  const now = Math.floor(Date.now() / 1000) - 5;  // 5s behind local clock so hostSkewMs is active (>= 3s) while footer stays Live (< 45s)
+  const base = {
+    ts: now, scanned: now, rev: "ovm:1",
+    pucks: [
+      mkPuck("ag-live", "working", {
+        mr: {iid: 1, ref: "#1", title: "Live agent", state: "opened", pipeline: "running"},
+        agent: {state: "working", type: "claude", tool: "Bash", input: "make lint", since: (now - 120) * 1000, last: "Running lint"},
+      }),
+      mkPuck("solo-hex", "raised", {why: "ready for review", mr: {iid: 2, ref: "#2", title: "Solo", state: "opened", pipeline: "success"}}),
+      // 3 identical (state, step, owner) workspaces fold into a stack fan
+      mkPuck("st-1", "queued", {step: "ci_green", owner: "greenlight", why: "waiting 1", mr: {iid: 3, ref: "#3", title: "Stack 1", state: "opened", pipeline: "pending"}}),
+      mkPuck("st-2", "queued", {step: "ci_green", owner: "greenlight", why: "waiting 2", mr: {iid: 4, ref: "#4", title: "Stack 2", state: "opened", pipeline: "pending"}}),
+      mkPuck("st-3", "queued", {step: "ci_green", owner: "greenlight", why: "waiting 3", mr: {iid: 5, ref: "#5", title: "Stack 3", state: "opened", pipeline: "pending"}}),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "overview"; mc.update(s) }, base);
+  const res = await page.evaluate(baseSnap => {
+    const main = document.getElementById("main");
+    const wrap0 = main.querySelector(":scope > .fieldwrap");
+    const fan0 = wrap0.querySelector(":scope > .fan");
+    const hub0 = fan0.querySelector(":scope > .hub");
+    const backdrop0 = fan0.querySelector(":scope > svg.backdrop");
+    const fps0 = [...fan0.querySelectorAll(":scope > .fp")];
+    fan0.__reusedFan = true; fps0[0].__reusedFp = true;
+    const cell0 = wrap0.querySelector(":scope > .cell[data-name='solo-hex']");
+    const card0 = main.querySelector(".acard[data-name='ag-live']");
+    const since0 = Number(card0.querySelector("[data-since]").dataset.since);
+    const segsHaveNoInlineStyle = [...card0.querySelectorAll(".segs i")].every(i => !i.hasAttribute("style"));
+
+    let createdEl = 0, createdNS = 0, cssTextSets = 0;
+    const origCreate = document.createElement.bind(document);
+    const origCreateNS = document.createElementNS.bind(document);
+    const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    document.createElement = (...a) => { createdEl++; return origCreate(...a) };
+    document.createElementNS = (...a) => { createdNS++; return origCreateNS(...a) };
+    Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true,
+      get() { return cssDesc.get.call(this); },
+      set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+    });
+
+    try {
+      // 1. Redraw with shifted snapshot ts (+30s more skew, still < 45s so footer stays Live), updated why/action on cell & fan member, and updated agent tool/input/last
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "ovm:2";
+      s2.ts = baseSnap.ts - 30;  // shifts ui.skew by +30s so data-since & displayed clock must adjust in place
+      s2.pucks[0].agent.tool = "Edit";
+      s2.pucks[0].agent.input = "app/dashboard.html";
+      s2.pucks[0].agent.last = "Updated renderOverview";
+      s2.pucks[1].why = "updated solo status";
+      s2.pucks[2].why = "updated stack member status";
+      mc.update(s2);
+
+      const fps1 = [...fan0.querySelectorAll(":scope > .fp")];
+      const since1 = Number(card0.querySelector("[data-since]").dataset.since);
+      const clockText1 = card0.querySelector("[data-since]").textContent;
+      const afterUpdate = {
+        createdEl, createdNS, cssTextSets,
+        sameWrap: main.querySelector(":scope > .fieldwrap") === wrap0,
+        sameFan: wrap0.querySelector(":scope > .fan") === fan0,
+        sameHub: fan0.querySelector(":scope > .hub") === hub0,
+        sameBackdrop: fan0.querySelector(":scope > svg.backdrop") === backdrop0,
+        sameFps: fps0.length === 3 && fps0.every((el, i) => el === fps1[i]),
+        sameCell: wrap0.querySelector(":scope > .cell[data-name='solo-hex']") === cell0,
+        sameCard: main.querySelector(".acard[data-name='ag-live']") === card0,
+        cellAriaUpdated: cell0.getAttribute("aria-label").includes("updated solo status"),
+        fpAriaUpdated: fps1[0].getAttribute("aria-label").includes("updated stack member status"),
+        cardLineUpdated: card0.querySelector(".aline .mono").textContent === "Edit: app/dashboard.html",
+        freshDockRef: ui.dk["st-1"]?.why === "updated stack member status" && ui.dk["solo-hex"]?.why === "updated solo status",
+        skewShiftMs: since1 - since0,
+        clockMatches: clockText1 === clock(since1),
+      };
+
+      // 2. Search toggle (keeping ag-live matched so strip height stays constant) dims non-matching stacks without rebuilding DOM
+      createdEl = createdNS = cssTextSets = 0;
+      setSearch("live");
+      const searchRes = {
+        createdEl, createdNS, cssTextSets,
+        sameWrap: main.querySelector(":scope > .fieldwrap") === wrap0,
+        sameFan: wrap0.querySelector(":scope > .fan") === fan0,
+        cellDim: cell0.classList.contains("dim"),
+        hubDim: hub0.classList.contains("dim"),
+      };
+      setSearch("");
+      return {segsHaveNoInlineStyle, afterUpdate, searchRes};
+    } finally {
+      document.createElement = origCreate;
+      document.createElementNS = origCreateNS;
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+    }
+  }, base);
+
+  assert.equal(res.segsHaveNoInlineStyle, true, "agentCard .segs i must use CSS classes, not inline width styles");
+  const {skewShiftMs: ovSkewMs, ...ovRest} = res.afterUpdate;
+  assert.ok(ovSkewMs >= 28_000 && ovSkewMs <= 32_000, `expected ~+30000ms skew shift on reused card, got ${ovSkewMs}`);
+  assert.deepEqual(ovRest, {
+    createdEl: 0, createdNS: 0, cssTextSets: 0,
+    sameWrap: true, sameFan: true, sameHub: true, sameBackdrop: true,
+    sameFps: true, sameCell: true, sameCard: true,
+    cellAriaUpdated: true, fpAriaUpdated: true, cardLineUpdated: true, freshDockRef: true,
+    clockMatches: true,
+  });
+  assert.equal(res.searchRes.cssTextSets, 0);
+  assert.equal(res.searchRes.sameWrap, true);
+  assert.equal(res.searchRes.sameFan, true);
+  assert.equal(res.searchRes.cellDim, true);
+  assert.equal(res.searchRes.hubDim, true);
+
+  // Real click on the SAME original reused stack member (never recreated since initial render) opens its workspace page
+  await page.hover("#main .fan .hub");
+  await page.waitForSelector("#main .fan.open");
+  assert.deepEqual(await page.evaluate(() => [
+    !!document.querySelector("#main .fan")?.__reusedFan,
+    !!document.querySelector("#main .fan .fp[data-name='st-1']")?.__reusedFp,
+  ]), [true, true], "hover and click must target the reused fan and member");
+  await page.click("#main .fan .fp[data-name='st-1']");
+  assert.equal(await page.evaluate(() => ui.page?.name), "st-1");
+  await page.evaluate(() => closePage());
+
+  // Hovering an agent card lights its hex; rebuilding the hex while hovered inherits .hl, and filtering the card out clears stale .hl
+  await page.hover(".acard[data-name='ag-live']");
+  assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), true);
+  const rebuiltHl = await page.evaluate(s => {
+    const before = document.querySelector(".cell[data-name='ag-live']");
+    const sNext = structuredClone(s);
+    sNext.rev = "ovm:rebuilt-hl";
+    sNext.pucks[0].steward = true;  // forces ag-live's hex cell to rebuild while its .acard stays hovered
+    mc.update(sNext);
+    const after = document.querySelector(".cell[data-name='ag-live']");
+    return {rebuilt: after !== before, hasHl: after?.classList.contains("hl")};
+  }, base);
+  assert.deepEqual(rebuiltHl, {rebuilt: true, hasHl: true}, "rebuilt hex must inherit .hl while its agent card stays hovered");
+  await page.evaluate(() => setSearch("solo-hex"));
+  assert.equal(await page.$eval(".cell[data-name='ag-live']", e => e.classList.contains("hl")), false, "stale .hl must clear when hovered source card disappears");
+  await page.evaluate(() => setSearch(""));
+});
+
+test("renderOverview keeps working-step hstep pulses in phase across rebuilds and pause/resume", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const sPulse = {
+    ts: now, scanned: now, rev: "pulse:1",
+    pucks: [
+      mkPuck("w-1", "working", {step_index: 1, mr: {iid: 21, ref: "#21", title: "W1", state: "opened", pipeline: "running"}}),
+      mkPuck("w-2", "working", {step_index: 1, mr: {iid: 22, ref: "#22", title: "W2", state: "opened", pipeline: "running"}}),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "overview"; mc.update(s) }, sPulse);
+  await page.waitForTimeout(350);
+  const pulseSync = await page.evaluate(s => {
+    const s2 = structuredClone(s);
+    s2.rev = "pulse:2";
+    s2.pucks[1].step_index = 2;  // rebuilds w-2's cell inside the reused .fieldwrap
+    mc.update(s2);
+    const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+    return {
+      both: anims.every(Boolean),
+      starts: anims.map(a => a?.startTime),
+      diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+    };
+  }, sPulse);
+  assert.equal(pulseSync.both, true);
+  assert.deepEqual(pulseSync.starts, [0, 0], "rebuilt working hex must share startTime = 0");
+  assert.ok(pulseSync.diff < 1, `working hex pulses drifted by ${pulseSync.diff}ms`);
+
+  // Hidden/paused redraw followed by resume without another render also resyncs hstep animations
+  const resumeSync = await page.evaluate(async s => {
+    document.body.classList.add("gl-hidden");
+    const s3 = structuredClone(s);
+    s3.rev = "pulse:3";
+    s3.pucks[1].step_index = 0;  // rebuilt while animations are paused under gl-hidden
+    mc.update(s3);
+    await new Promise(r => setTimeout(r, 150));
+    document.body.classList.remove("gl-hidden");
+    window.glSetPaused(true);
+    window.glSetPaused(false);
+    const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+    return {
+      both: anims.every(Boolean),
+      starts: anims.map(a => a?.startTime),
+      diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+    };
+  }, sPulse);
+  // Real visibilitychange resume path (without calling glSetPaused) also resyncs hstep animations after a hidden redraw
+  const visResumeSync = await page.evaluate(async s => {
+    let hidden = true;
+    const origDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden");
+    Object.defineProperty(document, "hidden", {configurable: true, get: () => hidden});
+    try {
+      document.dispatchEvent(new Event("visibilitychange"));
+      const s4 = structuredClone(s);
+      s4.rev = "pulse:4";
+      s4.pucks[1].step_index = 2;  // rebuilt while animations are paused under visibilitychange -> gl-hidden
+      mc.update(s4);
+      await new Promise(r => setTimeout(r, 150));
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+      const anims = ["w-1", "w-2"].map(n => document.querySelector(`.cell[data-name='${n}'] .step`)?.getAnimations().find(a => a.animationName === "hstep"));
+      return {
+        both: anims.every(Boolean),
+        starts: anims.map(a => a?.startTime),
+        diff: anims.every(Boolean) ? Math.abs(anims[0].currentTime - anims[1].currentTime) : Infinity,
+      };
+    } finally {
+      Object.defineProperty(document, "hidden", origDesc);
+      document.body.classList.remove("gl-hidden");
+    }
+  }, sPulse);
+  assert.equal(visResumeSync.both, true);
+  assert.deepEqual(visResumeSync.starts, [0, 0], "visibilitychange resume must resync working hexes to startTime = 0");
+  assert.ok(visResumeSync.diff < 1, `visibilitychange resumed working hex pulses drifted by ${visResumeSync.diff}ms`);
+});
+
+test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws, clock skew, and in-place row updates", async page => {
+  const now = Math.floor(Date.now() / 1000) - 5;
+  const base = {
+    ts: now, scanned: now, rev: "lm:1",
+    pucks: [
+      mkPuck("row-work", "working", {
+        step_index: 1,
+        why: "initial working reason",
+        mr: {iid: 11, ref: "#11", title: "Work PR", state: "opened", pipeline: "running", conflicts: false, threads: 0, approvals: 0, approvals_required: 2},
+        agent: {state: "working", type: "claude", tool: "Bash", input: "make test", since: (now - 90) * 1000, idle_h: 0.5},
+      }),
+      mkPuck("row-needs", "needs", {
+        why: "initial needs reason",
+        mr: {iid: 12, ref: "#12", title: "Needs PR", state: "opened", pipeline: "success", conflicts: false, threads: 1, approvals: 1, approvals_required: 2},
+        agent: {state: "none", type: "claude", idle_h: 1.0},
+      }),
+      mkPuck("row-quiet", "quiet", {
+        why: "waiting on Alice",
+        mr: {iid: 13, ref: "#13", title: "Quiet PR", state: "opened", pipeline: "success"},
+        agent: {state: "none", type: "claude", idle_h: 2.0},
+      }),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "list"; mc.update(s) }, base);
+  const res = await page.evaluate(baseSnap => {
+    const main = document.getElementById("main");
+    const sum0 = main.querySelector(".lsum");
+    const head0 = main.querySelector(".lrow.lhead");
+    const secs0 = [...main.querySelectorAll("h2.lsec")];
+    const rWork0 = main.querySelector("article.lrow[data-name='row-work']");
+    const rNeeds0 = main.querySelector("article.lrow[data-name='row-needs']");
+    const rQuiet0 = main.querySelector("article.lrow[data-name='row-quiet']");
+    const workSince0 = Number(rWork0.querySelector("[data-since]").dataset.since);
+    const needsMineClass = rNeeds0.classList.contains("mine") && !rWork0.classList.contains("mine");
+    const doneSegsHaveClass = rWork0.querySelector(".lsegs span")?.classList.contains("done") && !rWork0.querySelector(".lsegs span")?.hasAttribute("style");
+
+    let createdEl = 0, createdNS = 0, cssTextSets = 0;
+    const origCreate = document.createElement.bind(document);
+    const origCreateNS = document.createElementNS.bind(document);
+    const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+    document.createElement = (...a) => { createdEl++; return origCreate(...a) };
+    document.createElementNS = (...a) => { createdNS++; return origCreateNS(...a) };
+    Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+      configurable: true,
+      get() { return cssDesc.get.call(this); },
+      set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+    });
+
+    try {
+      // 1. Unchanged redraw with shifted clock skew (+30s, still < 45s Live): zero elements allocated, data-since & clock text sync in place
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "lm:2";
+      s2.ts = baseSnap.ts - 30;
+      mc.update(s2);
+      const workSince1 = Number(rWork0.querySelector("[data-since]").dataset.since);
+      const unchanged = {
+        createdEl, createdNS, cssTextSets,
+        sameSum: main.querySelector(".lsum") === sum0,
+        sameHead: main.querySelector(".lrow.lhead") === head0,
+        sameSecs: secs0.every((el, i) => el === main.querySelectorAll("h2.lsec")[i]),
+        sameRows: main.querySelector("article.lrow[data-name='row-work']") === rWork0
+          && main.querySelector("article.lrow[data-name='row-needs']") === rNeeds0
+          && main.querySelector("article.lrow[data-name='row-quiet']") === rQuiet0,
+        skewShiftMs: workSince1 - workSince0,
+        clockMatches: rWork0.querySelector("[data-since]").textContent === clock(workSince1),
+      };
+
+      // 2. In-place row updates: title, why, quiet reason, step_index, and age all update with 0 element creations!
+      createdEl = createdNS = cssTextSets = 0;
+      const s3 = structuredClone(s2);
+      s3.rev = "lm:3";
+      s3.pucks[0].mr.title = "Work PR v2";
+      s3.pucks[0].why = "running final checks";
+      s3.pucks[0].step_index = 2;
+      s3.pucks[0].agent.idle_h = 3.0;
+      s3.pucks[2].why = "waiting on Bob";
+      mc.update(s3);
+      const patched = {
+        createdEl, createdNS, cssTextSets,
+        sameWorkRow: main.querySelector("article.lrow[data-name='row-work']") === rWork0,
+        sameQuietRow: main.querySelector("article.lrow[data-name='row-quiet']") === rQuiet0,
+        title: rWork0.querySelector(".t b").textContent,
+        why: rWork0.querySelector(".lwhy").textContent,
+        doneSegs: rWork0.querySelectorAll(".lsegs span.done").length,
+        age: rWork0.querySelector(".lage").textContent,
+        quietLag: rQuiet0.querySelector(".lag").textContent,
+      };
+
+      // 3. Empty-string reason transitions ("" -> text -> "") must create and remove .lwhy cleanly
+      const s4 = structuredClone(s3);
+      s4.rev = "lm:4"; s4.pucks[0].why = ""; s4.pucks[0].action = "";
+      mc.update(s4);
+      const afterClearWhy = rWork0.querySelector(".lwhy");
+      const s5 = structuredClone(s4);
+      s5.rev = "lm:5"; s5.pucks[0].why = "Waiting for approval";
+      mc.update(s5);
+      const afterRestoreWhy = rWork0.querySelector(".lwhy")?.textContent || null;
+
+      // 4. Filter out and restore row-work after a skew shift updates its detached clock too
+      setSearch("row-needs");
+      ui.skew = (ui.skew || 0) + 40;
+      setSearch("");
+      const restoredSince = Number(rWork0.querySelector("[data-since]").dataset.since);
+      const restoredClockMatches = rWork0.querySelector("[data-since]").textContent === clock(restoredSince);
+
+      // 5. Update row-needs snapshot with a new mr.title while keeping lagSig identical, then verify row._p is fresh
+      const s6 = structuredClone(s5);
+      s6.rev = "lm:6";
+      s6.pucks[1].mr.title = "Needs PR fresh";
+      mc.update(s6);
+      const freshNeedsPuckTitle = rNeeds0._p?.mr?.title;
+      return {needsMineClass, doneSegsHaveClass, unchanged, patched, afterClearWhy: !!afterClearWhy, afterRestoreWhy,
+        restoredSkewShiftMs: restoredSince - workSince1, restoredClockMatches, freshNeedsPuckTitle};
+    } finally {
+      document.createElement = origCreate;
+      document.createElementNS = origCreateNS;
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+    }
+  }, base);
+
+  assert.equal(res.needsMineClass, true);
+  assert.equal(res.doneSegsHaveClass, true);
+  const {skewShiftMs: listSkewMs, ...listUnchanged} = res.unchanged;
+  assert.ok(listSkewMs >= 28_000 && listSkewMs <= 32_000, `expected ~+30000ms skew shift on reused row, got ${listSkewMs}`);
+  assert.deepEqual(listUnchanged, {
+    createdEl: 0, createdNS: 0, cssTextSets: 0,
+    sameSum: true, sameHead: true, sameSecs: true, sameRows: true,
+    clockMatches: true,
+  });
+  assert.deepEqual(res.patched, {
+    createdEl: 0, createdNS: 0, cssTextSets: 0,
+    sameWorkRow: true, sameQuietRow: true,
+    title: "Work PR v2",
+    why: "running final checks",
+    doneSegs: 2,
+    age: "3h",
+    quietLag: "waiting on Bob",
+  });
+  assert.equal(res.afterClearWhy, false, "clearing why to empty string must remove .lwhy");
+  assert.equal(res.afterRestoreWhy, "Waiting for approval", "restoring why from empty string must render .lwhy");
+  assert.ok(res.restoredSkewShiftMs >= 38_000 && res.restoredSkewShiftMs <= 42_000, `expected ~+40000ms skew shift on restored row, got ${res.restoredSkewShiftMs}`);
+  assert.equal(res.restoredClockMatches, true, "restored list row clock text must match updated data-since");
+  assert.equal(res.freshNeedsPuckTitle, "Needs PR fresh", "reused row._p must reference the latest snapshot puck");
+
+  // Real click on a reused row's action button opens the workspace page with the latest puck
+  await page.click("article.lrow[data-name='row-needs'] .lbtn");
+  assert.deepEqual(await page.evaluate(() => [ui.page?.name, pagePuck()?.mr?.title]), ["row-needs", "Needs PR fresh"]);
 });
 
 (async () => {

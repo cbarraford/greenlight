@@ -44,10 +44,9 @@ jobs:
           set -f  # Pass wildcards to Git so they match deleted files too.
           # The Mac jobs and the page tests run on a PR only when it changes the app, those tests or what runs them.
           # A script the app calls can still break it: main runs every job and shows that right after the merge.
-          # web_terminal.py is listed because its only browser test is one of the page tests.
           app_paths=(.github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
             tests/ssh_loopback.py tests/test_uitest*.py
-            scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage,web_terminal}.py)
+            scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage}.py)
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.
           perf_paths=(.github/workflows/tests.yml scripts/ app/*.html app/vendor/
             tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})

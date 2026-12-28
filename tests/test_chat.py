@@ -1238,6 +1238,46 @@ def test_done_note_a_workspace_with_no_worktree_needs_no_scan(tmp_path, monkeypa
     assert gone_note in note and chat.SCAN_ONE not in note, note
 
 
+def test_done_note_truncation_keeps_newest_and_requests_full_rescan(tmp_path, monkeypatch):
+    a, = _done_rows(tmp_path, monkeypatch, ("alpha", "a", "octo/app", "main", True))
+    # Multi-line overflow: drops oldest lines, keeps whole newest lines in order, prepends DONE_MORE once, and asks for RESCAN
+    # even when every surviving line touches the one known workspace.
+    old_lines = [f"- park on old-{i} (#{i}): {'x' * 950}: done" for i in range(10)]
+    newest = "- merge on alpha (#1): done"
+    raw = "\n".join([chat.DONE_MORE, *old_lines, newest])
+    note = chat.done_note(raw)
+    body = note.split(")\n", 1)[1].rstrip("\n")
+    assert len(body) <= chat.DONE_MAX_CHARS, len(body)
+    assert body.startswith(chat.DONE_MORE + "\n") and body.count(chat.DONE_MORE) == 1, body
+    assert body.endswith(newest) and "old-0" not in body and "old-9" in body, body
+    assert _full_first(note) and chat.SCAN_ONE not in note, note
+    # Exact 8000-character boundary is kept untouched (and single-workspace refresh still applies).
+    exact_prefix = "- park on alpha (#1): "
+    exact_line = exact_prefix + "z" * (chat.DONE_MAX_CHARS - len(exact_prefix) - len(": done")) + ": done"
+    assert len(exact_line) == chat.DONE_MAX_CHARS
+    exact_note = chat.done_note(exact_line)
+    assert exact_note.split(")\n", 1)[1].rstrip("\n") == exact_line
+    assert _scans_first(exact_note, a), exact_note
+    # Single line over 8000 characters keeps the newest tail with a leading ellipsis and falls back to RESCAN
+    # even if the surviving tail contains text matching a workspace name.
+    huge_single = "OLD_START " + "y" * chat.DONE_MAX_CHARS + " on alpha (#1): done NEW_END"
+    single_note = chat.done_note(huge_single)
+    single_body = single_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(single_body) == chat.DONE_MAX_CHARS and single_body.startswith("…"), len(single_body)
+    assert "NEW_END" in single_body and "OLD_START" not in single_body
+    assert _full_first(single_note) and chat.SCAN_ONE not in single_note, single_note
+    # An oversized newest line following an older line keeps DONE_MORE and the newest tail within DONE_MAX_CHARS.
+    after_old = "- park on old-one: done\n" + "OLD_NEWEST " + "q" * chat.DONE_MAX_CHARS + " TAIL_MARK"
+    after_note = chat.done_note(after_old)
+    after_body = after_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(after_body) == chat.DONE_MAX_CHARS
+    assert after_body.startswith(chat.DONE_MORE + "\n…") and after_body.endswith("TAIL_MARK") and "OLD_NEWEST" not in after_body
+    assert _full_first(after_note), after_note
+    # Repeated DONE_MORE lines over the limit collapse cleanly to one marker.
+    only_more = chat.done_note("\n".join([chat.DONE_MORE] * 250))
+    assert only_more.split(")\n", 1)[1].rstrip("\n") == chat.DONE_MORE and _full_first(only_more)
+
+
 def test_board_context_uses_current_card_identity(tmp_path, monkeypatch):
     import dash, ws_state
     monkeypatch.setattr(dash.greenlight, "STATE", tmp_path)
@@ -2824,7 +2864,9 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setattr(chat, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("run should not be called")))
     (tmp_path / chat.RESETTING).write_text("resetting")
-    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "rotate_generation_unlocked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Clear" in events[-1]["text"]
     (tmp_path / chat.RESETTING).unlink()
     my_birth = chat.auto.process_start(os.getpid())
@@ -2847,6 +2889,11 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     assert events[-1]["ok"] is False and "Claude" in events[-1]["text"]
     assert [r["rule"] for r in chat.take_approvals([aid])] == ["WebSearch"]
     assert chat.take_approvals([aid]) == []
+    # When finishing an interrupted Clear succeeds, stale approvals are cleared and never run.
+    aid2 = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q2"}}])[0]["id"]
+    (tmp_path / chat.RESETTING).write_text("")
+    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid2,))
+    assert events[-1]["ok"] is False and not (tmp_path / chat.RESETTING).exists() and chat.take_approvals([aid2]) == []
 
 
 # A fake `claude -p`: denied a compound command, and fine once Greenlight hands it the approved run's output.
@@ -6220,3 +6267,245 @@ def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path
     (tmp_path / "instructions.md").write_bytes("Always say hi.".encode("utf-16-le"))
     prompt = chat._turn_prompt(None)
     assert "Always say hi." in prompt and "\x00" not in prompt
+
+
+def _reset_chat(tmp_path, monkeypatch):
+    """A chat dir with a live session and the real decision journal; returns (dir, events, what each turn that ran saw)."""
+    d = tmp_path / "chat"
+    (d / chat.TURNS).mkdir(parents=True)
+    monkeypatch.setattr(chat, "DIR", str(d))
+    monkeypatch.setattr(chat, "CHAT", None)
+    monkeypatch.setattr(chat, "PIDFILE", str(d / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(d / "bg.json"))
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(chat.decisions, "file", lambda: tmp_path / "decisions.jsonl")
+    chat.decisions.clear_cache()
+    for k in ("GREENLIGHT_ONLY", chat.TURN_GEN, chat._cc_fast.TURN_STOP):
+        monkeypatch.delenv(k, raising=False)
+    (d / "session").write_text("live-session")
+    events, ran = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+
+    def owned(text, *a, **kw):
+        ran.append((text, chat.session("claude"), chat.TURN.get("stale_note", "")))
+        return {"e": "done", "ok": True, "text": "reply", "context": 0, "window": None, "ms": None}
+
+    monkeypatch.setattr(chat, "_turn_owned", owned)
+    return d, events, ran
+
+
+def _disk_full(*a, **kw):
+    import errno
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _open_questions():
+    return [r["question"] for r in chat.decisions.load() if chat.decisions.is_open(r)]
+
+
+def _fail_clear(monkeypatch):
+    import pytest
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_write_private", _disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            chat.clear_chat()
+
+
+def test_send_on_a_full_disk_fails_with_a_disk_full_traceback(tmp_path):
+    """What the app reads: nothing on stdout, exit 1, and stderr that classifies as a full disk."""
+    import diag
+    d = tmp_path / "chat"
+    d.mkdir()
+    code = ("import errno, os, sys\n"
+            f"sys.path.insert(0, {os.path.dirname(chat.__file__)!r})\n"
+            "from chat_core import fast_entry\n"
+            "real = os.open\n"
+            "def full(path, *a, **k):\n"
+            "    if str(path).endswith('.in'): raise OSError(errno.ENOSPC, 'No space left on device', path)\n"
+            "    return real(path, *a, **k)\n"
+            "os.open = full\n"
+            f"sys.exit(fast_entry.maybe_run_fast({chat.__file__!r}, ['send']))\n")
+    p = subprocess.run([sys.executable, "-c", code], input="hello", capture_output=True, text=True, timeout=60,
+                       env=os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(d)})
+    assert p.returncode == 1 and p.stdout == "" and "Traceback" in p.stderr and diag.classify(p.stderr) == "disk_full", p
+
+
+def test_next_send_finishes_a_clear_a_full_disk_interrupted(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    chat.decisions.asked("Merge #1?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+    (d / "asked").write_text("Merge #1?")
+    _fail_clear(monkeypatch)
+    assert (d / chat.RESETTING).read_text() == "" and (d / "session").exists()
+    mine, other = "a" * 32, "b" * 32
+    for tid in (mine, other):  # both past TURN_GRACE with no runner on file: only `keep` saves the one that is running
+        (d / chat.TURNS / f"{tid}.jsonl").write_text("")
+        os.utime(d / chat.TURNS / f"{tid}.jsonl", (1, 1))
+    monkeypatch.setattr(chat, "RUN_TID", mine)
+    monkeypatch.setenv(chat.TURN_GEN, chat._turn_markers()[0])
+    chat.turn("hello", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and ran == [("hello", None, "")], events
+    assert not (d / chat.RESETTING).exists() and not (d / "asked").exists() and _open_questions() == []
+    assert (d / chat.TURNS / f"{mine}.jsonl").exists() and not (d / chat.TURNS / f"{other}.jsonl").exists()
+
+
+def test_message_sent_before_an_interrupted_clear_never_runs(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    before = chat._turn_markers()[0]
+    _fail_clear(monkeypatch)
+    monkeypatch.setenv(chat.TURN_GEN, before)
+    chat.turn("old message", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is False and events[-1]["text"] == "Cleared before it started." and ran == []
+    monkeypatch.setenv(chat.TURN_GEN, chat._turn_markers()[0])
+    chat.turn("new message", "claude-haiku-5-5", None)
+    assert ran == [("new message", None, "")]
+
+
+def test_interrupted_clear_still_failing_says_why(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    (d / chat.RESETTING).write_text("")
+    for err, said in ((_disk_full, "The disk is full where Greenlight runs, so this chat's Clear couldn't be finished. Free some space and send again."),
+                      (lambda **kw: (_ for _ in ()).throw(OSError("busy")), "This chat's Clear was interrupted; clear it again before sending.")):
+        with monkeypatch.context() as mp:
+            mp.setattr(chat.decisions, "forget_chat", err)
+            chat.turn("hi", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is False and events[-1]["text"] == said
+        assert ran == [] and (d / chat.RESETTING).exists() and (d / "session").exists()
+
+
+def test_compact_after_an_interrupted_clear_has_nothing_to_compact(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    (d / chat.RESETTING).write_text("")
+    chat.turn("/compact", "claude-haiku-5-5", None, compact=True)
+    assert events[-1]["ok"] is True and events[-1]["text"] == "Nothing to compact yet." and ran == []
+    assert not (d / chat.RESETTING).exists() and not (d / "session").exists()
+
+
+def _fail_question_save(monkeypatch, marker_fails=False):
+    """The real save, with the journal's writes (and, on a really full disk, the marker's) failing."""
+    import dash
+    write = chat._write_private
+    with monkeypatch.context() as mp:
+        mp.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+        mp.setattr(chat.decisions, "asked", _disk_full)
+        mp.setattr(chat.decisions, "forget_chat", _disk_full)
+        if marker_fails:
+            mp.setattr(chat, "_write_private", lambda path, text: _disk_full() if path.endswith(chat.RESETTING) else write(path, text))
+        with chat.scope_lock():
+            assert chat._save_reply_question_unlocked("Approve?", ("", dash.BoardAllow()), ("tok", "gen"), None, True, set()) is False
+
+
+def test_question_a_full_disk_lost_never_clears_the_chat(tmp_path, monkeypatch):
+    """Nobody pressed Clear: the next send closes the old question, says so, and keeps the conversation."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    for marker_fails in (False, True):
+        chat.decisions.asked("Old?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+        _fail_question_save(monkeypatch, marker_fails)
+        assert (d / chat.RESETTING).exists() is not marker_fails and _open_questions() == ["Old?"]
+        if not marker_fails:
+            with monkeypatch.context() as mp:
+                mp.setattr(chat.decisions, "forget_chat", _disk_full)
+                chat.turn("yes", "claude-haiku-5-5", None)
+            assert events[-1]["text"].startswith("The disk is full") and "last question couldn't be closed" in events[-1]["text"]
+            assert ran == [] and (d / chat.RESETTING).exists()
+        chat.turn("yes", "claude-haiku-5-5", None)
+        text, session, note = ran.pop()
+        assert (text, session) == ("yes", "live-session") and note.startswith("STALE QUESTION")
+        assert not (d / chat.RESETTING).exists() and _open_questions() == [] and (d / "session").read_text() == "live-session"
+
+
+def test_lost_question_recovery_waits_for_the_running_turn(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    _fail_question_save(monkeypatch)
+    active = json.dumps({"id": "other", "pid": os.getpid(), "birth": chat.auto.process_start(os.getpid())})
+    (d / chat.ACTIVE_TURN).write_text(active)
+    chat.turn("yes", "claude-haiku-5-5", None)
+    assert events[-1]["text"] == "Another message is still running in this chat." and ran == []
+    assert (d / chat.ACTIVE_TURN).read_text() == active and (d / chat.RESETTING).exists()
+
+
+def test_lost_question_is_closed_in_the_scope_that_asked_it(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"paths": ["/w/a"], "repos": ["octo/app"]}))
+    chat.decisions.asked("Old?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+    _fail_question_save(monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    delivery.unlink()  # its own write failed too
+    monkeypatch.delenv("GREENLIGHT_ONLY")
+    chat.turn("hi", "claude-haiku-5-5", None)
+    assert ran == [("hi", "live-session", "")] and _open_questions() == [] and delivery.read_text() == "stale"
+
+
+def test_enospc_on_turn_active_preserves_delivery_marker_and_stale_reason(tmp_path, monkeypatch):
+    """#1129: deferring question.delivery removal until after turn.active is written keeps STALE QUESTION across ENOSPC."""
+    import pytest
+    for state, saved_reason, want in (
+        ("stale", "head moved while composing", "head moved while composing"),
+        ("pending", "", "interrupted before its question reached the user"),
+    ):
+        case_dir = tmp_path / state
+        case_dir.mkdir()
+        d, events, ran = _reset_chat(case_dir, monkeypatch)
+        delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+        reason_file = d / os.path.basename(chat._stale_reason_path())
+        delivery.write_text(state)
+        if saved_reason:
+            reason_file.write_text(saved_reason)
+        real_write = chat._write_private
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                chat,
+                "_write_private",
+                lambda path, text, _w=real_write: _disk_full() if os.path.basename(path) == chat.ACTIVE_TURN else _w(path, text),
+            )
+            with pytest.raises(OSError, match="No space left"):
+                chat.turn("yes", "claude-haiku-5-5", None)
+        assert ran == [] and delivery.read_text() == state
+        if saved_reason:
+            assert reason_file.read_text() == saved_reason
+        # Once space returns, the next turn still injects STALE QUESTION with the original reason and then clears the marker.
+        chat.turn("yes", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is True and len(ran) == 1
+        assert ran[0][0] == "yes" and "STALE QUESTION" in ran[0][2] and want in ran[0][2]
+        assert not delivery.exists() and not reason_file.exists()
+
+
+def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reason(tmp_path, monkeypatch):
+    """#1129: an approval refusal leaves delivery + reason untouched; os.remove(delivery) failure rolls back turn.active and keeps approvals."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    reason_file = d / os.path.basename(chat._stale_reason_path())
+    delivery.write_text("stale")
+    reason_file.write_text("target branch changed")
+    # Approval refusal before turn.active must leave both marker and saved reason intact.
+    chat.turn("yes", "codex", None, approve_ids=("a1",), always=True)
+    assert events[-1]["ok"] is False and "Always allow requires Claude" in events[-1]["text"]
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed" and ran == []
+    # Failing os.remove(delivery) after turn.active is written must remove turn.active and leave valid approvals unconsumed.
+    aid = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
+    real_remove = os.remove
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os,
+            "remove",
+            lambda p, _r=real_remove: (_ for _ in ()).throw(OSError("unlink denied")) if p == str(delivery) else _r(p),
+        )
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is False and "interrupted question" in events[-1]["text"]
+    assert not any(e.get("e") == "approval_accepted" for e in events)
+    assert not (d / chat.ACTIVE_TURN).exists() and delivery.read_text() == "stale" and ran == []
+    # Failing approval commit (e.g. ENOSPC on approvals.json) must roll back turn.active and leave delivery + saved reason
+    # untouched on disk without removing or rewriting them.
+    delivery_ino, reason_ino = delivery.stat().st_ino, reason_file.stat().st_ino
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_write_approvals", _disk_full)
+        mp.setattr(chat, "_mark_question_stale_unlocked", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not rewrite delivery")))
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is False and not (d / chat.ACTIVE_TURN).exists() and ran == []
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed"
+    assert (delivery.stat().st_ino, reason_file.stat().st_ino) == (delivery_ino, reason_ino)
+    # Retry with the same approval ID succeeds once both writes and unlink work, preserving the stale reason.
+    chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is True and any(e.get("e") == "approval_accepted" for e in events)
+    assert len(ran) == 1 and "target branch changed" in ran[0][2]
+    assert chat.take_approvals([aid]) == []
