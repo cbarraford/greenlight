@@ -153,30 +153,38 @@ def test_superseded_question_does_not_rebuzz_phone_and_reminder_pushes_current_i
     assert [b["question"] for _, _, b in host.sent] == ["q1"]
 
     # Supersede q1 with q2 (same question re-asked): even if phone_push ticks BEFORE attention.check()
-    # (normal 5s race or during away hours), neither a spurious close nor a duplicate buzz is sent.
+    # (normal 5s race or during away hours), the phone gets the live id q2 quietly (no second buzz) and dead q1 is retracted.
     with decisions.book() as recs:
         recs[0]["closed"] = "superseded"
         recs.append(decisions.record("SECRET q1 reworded?", "ping", "w1", ["ws1"], "agent-stalled") | {"id": "q2", "worktree_id": "w1"})
     tick(now + 30)  # before attention.check() runs
-    assert len(host.sent) == 1
+    assert len(host.sent) == 3
+    _, q_headers, q_body = host.sent[1]
+    assert q_body["question"] == "q2" and "sound" not in q_body["aps"] and q_body["aps"]["interruption-level"] == "passive"
+    assert (q_headers["apns-push-type"], q_headers["apns-priority"], q_headers["apns-collapse-id"]) == ("alert", "5", "q1")
+    assert host.sent[2][2]["closed"] == ["q1"]
     assert attention.check(now + 60) == []
     tick(now + 60)
-    assert len(host.sent) == 1  # no closure and no duplicate buzz
+    assert len(host.sent) == 3  # idempotent: no duplicate quiet push or closure
 
-    # Another workspace gets stuck: one reminder pushes the live question id (q2) and replaces q1 in told
+    # Another workspace gets stuck: one reminder buzzes with the live question id (q2) and replaces q1 in told
     rows.append({"id": "w3", "name": "ws3", "path": "/w/3", "project": "acme/app", "forge": "github", "branch": "b3", "goal": "",
                  "next": {"owner": "me", "step": "threads", "action": ""}, "mr": {"iid": 3, "ref": "#3", "state": "opened", "target_branch": "b1"}})
     (host.home / "last.json").write_text(json.dumps({"rows": rows}))
     assert attention.check(now + 120) == ["reminder"]
     tick(now + 120)
-    assert [b["question"] for _, _, b in host.sent] == ["q1", "q2"]
+    assert len(host.sent) == 4
+    _, r_headers, r_body = host.sent[3]
+    assert r_body["question"] == "q2" and r_body["aps"]["sound"] == "default"
+    assert (r_headers["apns-push-type"], r_headers["apns-priority"], r_headers["apns-collapse-id"]) == ("alert", "10", "q1+")
     with phone_api._devices() as doc:
         assert doc["devices"][0]["push"]["told"] == ["q1+"]
+        assert doc["devices"][0]["push"]["ids"] == {"q1": ["q2"]}
 
-    # Closing q2 takes down BOTH q1 (initial push) and q2 (reminder push)
+    # Closing q2 takes down q2 cleanly (q1 was already retracted when q2 replaced it)
     settle(2)
     tick(now + 180)
-    assert [b["closed"] for _, _, b in host.sent[2:]] == [["q1", "q2"]]
+    assert [b["closed"] for _, _, b in host.sent[4:]] == [["q2"]]
     with phone_api._devices() as doc:
         assert "ids" not in doc["devices"][0]["push"]
 
@@ -220,12 +228,31 @@ def test_superseded_by_deadline_question_does_not_push_and_closes_old(host):
     tick(now + 40)
     assert len(host.sent) == 2
 
+    # A pushed superseded replacement (q6 -> q7) that later gains a deadline in-place stays open without
+    # active attention under closed origin q6: it must NOT be retracted until q7 actually closes.
+    ask(6, key="w6", attention={"why": "blocking", "ts": int(now), "stuck": ["w7"], "origin": "q6"})
+    tick(now + 50)
+    with decisions.book() as recs:
+        next(r for r in recs if r["id"] == "q6")["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q6 again?", "ping", "w6", [], "agent-stuck") | {"id": "q7"})
+    tick(now + 60)  # quiet update q7 + close q6 -> told=["q6"], ids={"q6": ["q7"]}
+    with decisions.book() as recs:
+        next(r for r in recs if r["id"] == "q7")["deadline"] = {"at": int(now) + 900}
+    before = len(host.sent)
+    tick(now + 70)
+    assert len(host.sent) == before  # q7 is still open: no premature closed push
+    settle(7)
+    tick(now + 80)
+    assert len(host.sent) == before + 1 and host.sent[before][2]["closed"] == ["q7"]
+    with phone_api._devices() as doc:
+        assert "q6" not in doc["devices"][0]["push"]["told"]
+
 
 def test_registering_preserves_and_seeds_superseded_ids(host):
     now = time.time()
     reg = lambda **d: phone_push.register(phone_api._devices, "phone1", {"token": TOKEN, "topic": "a.b", "sandbox": False} | d)  # noqa: E731
 
-    # Same-token re-registration preserves pushed ids from a superseded reminder so close clears both notifications.
+    # Same-token re-registration preserves pushed ids from a superseded reminder so close clears the live notification.
     ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "q1"})
     tick(now)
     with decisions.book() as recs:
@@ -233,11 +260,12 @@ def test_registering_preserves_and_seeds_superseded_ids(host):
         recs.append(decisions.record("SECRET q1?", "ping", "w1", [], "agent-stuck") | {
             "id": "q2", "attention": {"why": "blocking", "ts": int(now), "stuck": ["w2", "w3"], "origin": "q1", "reminded": int(now) + 10}})
     tick(now + 10)
-    assert [b["question"] for _, _, b in host.sent] == ["q1", "q2"]
-    assert reg()  # same token keeps pushed ids
+    assert [b["question"] for _, _, b in host.sent if "question" in b] == ["q1", "q2"]
+    assert host.sent[2][2]["closed"] == ["q1"]
+    assert reg()  # same token keeps pushed ids ({"q1": ["q2"]})
     settle(2)
     tick(now + 20)
-    assert [b["closed"] for _, _, b in host.sent[2:]] == [["q1", "q2"]]
+    assert [b["closed"] for _, _, b in host.sent[3:]] == [["q2"]]
 
     # New-token registration seeds told + ids for an older superseded open question (via attention.sent) without rebuzzing.
     old = int(now) - 60
@@ -247,10 +275,10 @@ def test_registering_preserves_and_seeds_superseded_ids(host):
         recs.append(decisions.record("SECRET q3?", "ping", "w3", [], "agent-stuck") | {"id": "q4"})
     assert reg(token="cd" * 32)
     tick(now + 30)
-    assert len(host.sent) == 3  # no duplicate buzz for q4
+    assert len(host.sent) == 4  # no duplicate buzz or quiet push for already-seeded q4
     settle(4)
     tick(now + 40)
-    assert [b["closed"] for _, _, b in host.sent[3:]] == [["q4"]]
+    assert [b["closed"] for _, _, b in host.sent[4:]] == [["q4"]]
 
 
 def test_away_hours_hold_it_until_they_end_and_only_if_it_is_still_open(host):
@@ -422,16 +450,19 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     assert [b["question"] for _, _, b in host.sent] == [qid, qid, qid]
     assert all("closed" not in b for _, _, b in host.sent)
 
-    # Superseding a fast-reopened question must NOT emit a spurious close for the earlier bare generation
+    # Superseding a fast-reopened question quietly replaces qid with live q_sup (no buzz) and retracts dead qid
     q_sup = decisions.asked("Build failed reworded?\nOptions: Retry | Park", "ping", key="@t:reopen", ws=["ws1"], kind="agent-stalled")
     assert q_sup != qid
     tick(now + 80)
-    assert len(host.sent) == 3  # no spurious close and no duplicate buzz
+    assert len(host.sent) == 5
+    _, sup_h, sup_b = host.sent[3]
+    assert sup_b["question"] == q_sup and "sound" not in sup_b["aps"] and sup_b["aps"]["interruption-level"] == "passive"
+    assert sup_h["apns-collapse-id"] == f"{qid}#2" and host.sent[4][2]["closed"] == [qid]
 
-    # Resolving after reopen + supersede retracts once, cleanly
+    # Resolving after reopen + supersede retracts the live q_sup cleanly
     decisions.resolve("@t:reopen", "fixed for good")
     tick(now + 90)
-    assert host.sent[-1][2]["closed"] == [qid]
+    assert host.sent[-1][2]["closed"] == [q_sup]
 
     # ios_fixture.Control.ask() seeds attention so iOS push UI tests receive notifications
     spec = importlib.util.spec_from_file_location("ios_fixture_push_test", Path(__file__).resolve().parent / "ios_fixture.py")
@@ -451,7 +482,8 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
 
 
 def test_partial_closure_retry_and_mixed_mapping_batch_boundary(host, monkeypatch):
-    # 1. Partial closure + failed replacement: a+ owns [qa, qb]; qb reopens as qb#1; qa closes, qb alert fails, then retry succeeds
+    # 1. Partial closure + failed replacement: post-push close of q1 fails leaving q1+ -> [q1, q2];
+    # then q2 reopens as q2#1; q1 closes, q2 alert fails, then retry succeeds
     now = time.time()
     ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "q1"})
     tick(now)
@@ -459,9 +491,6 @@ def test_partial_closure_retry_and_mixed_mapping_batch_boundary(host, monkeypatc
         recs[0]["closed"] = "superseded"
         recs.append(decisions.record("SECRET q2?", "ping", "w1", [], "agent-stuck") | {
             "id": "q2", "attention": {"why": "blocking", "ts": int(now), "stuck": ["w2", "w3"], "origin": "q1", "reminded": int(now) + 10}})
-    tick(now + 10)  # told=["q1+"], ids={"q1": ["q1", "q2"]}
-    with decisions.book() as recs:
-        recs[1]["attention"] = {"why": "blocking", "ts": int(now + 20), "stuck": ["w2"], "origin": "q2#1"}
     calls = 0
 
     def fail_second(url, headers, body):
@@ -471,23 +500,31 @@ def test_partial_closure_retry_and_mixed_mapping_batch_boundary(host, monkeypatc
         return (500, "{}") if calls == 2 else (200, "")
 
     monkeypatch.setattr(phone_push, "_curl", fail_second)
-    tick(now + 20)
+    tick(now + 10)  # reminder q2 succeeds, post-push close of q1 fails -> told=["q1+"], ids={"q1": ["q1", "q2"]}
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["told"] == ["q1+"]
+        assert doc["devices"][0]["push"]["ids"] == {"q1": ["q1", "q2"]}
+    t_reopen = now + 10 + phone_push.RETRY_SECS
+    with decisions.book() as recs:
+        recs[1]["attention"] = {"why": "blocking", "ts": int(t_reopen), "stuck": ["w2"], "origin": "q2#1"}
+    calls = 0
+    tick(t_reopen)
     assert host.sent[-2][2]["closed"] == ["q1"]  # only dead q1 closed; q2 kept under q1+ after alert failed
     with phone_api._devices() as doc:
         assert doc["devices"][0]["push"]["told"] == ["q1+"]
         assert doc["devices"][0]["push"]["ids"] == {"q1": ["q2"]}
     monkeypatch.setattr(phone_push, "_curl", lambda u, h, b: (host.sent.append((u, h, json.loads(b))) or (200, "")))
-    tick(now + 20 + phone_push.RETRY_SECS)
+    tick(t_reopen + phone_push.RETRY_SECS)
     assert host.sent[-1][2]["question"] == "q2"
     with phone_api._devices() as doc:
         assert doc["devices"][0]["push"]["told"] == ["q2#1"]
         assert doc["devices"][0]["push"]["ids"] == {"q2#1": ["q2"]}
     settle(2)
-    tick(now + 100)
+    tick(t_reopen + 2 * phone_push.RETRY_SECS)
     assert host.sent[-1][2]["closed"] == ["q2"]
 
     # 2. MAX_IDS closure batch fills before mixed mapping qa+ -> [qa, qb]; qb reopens as qb#1 then is superseded by qc:
-    # next tick closes ONLY dead qa and never retracts still-active qb
+    # next tick closes dead qa first, quietly updates qb#1 to live qc, then retracts dead qb
     host.sent.clear()
     with phone_api._devices(write=True) as doc:
         doc["devices"][0]["push"]["told"] = [f"old{i}" for i in range(phone_push.MAX_IDS)] + ["qa+"]
@@ -503,4 +540,180 @@ def test_partial_closure_retry_and_mixed_mapping_batch_boundary(host, monkeypatc
         recs[-1]["closed"] = "superseded"
         recs.append(decisions.record("SECRET qc?", "ping", "wb", [], "agent-stuck") | {"id": "qc"})
     tick(now + 210)
-    assert host.sent[-1][2]["closed"] == ["qa"]  # never retracts qb while qc inherits qb#1
+    assert host.sent[2][2]["closed"] == ["qa"]
+    assert host.sent[3][2]["question"] == "qc" and "sound" not in host.sent[3][2]["aps"]
+    assert host.sent[4][2]["closed"] == ["qb"]
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["ids"] == {"qb#1": ["qc"]}
+
+
+def test_superseded_chain_quiet_updates_away_hours_and_retry_recovery(host, monkeypatch):
+    import phone_answers
+
+    noon = time.time() // 86400 * 86400 + 12 * 3600
+    ask(1, key="@auto-fail:orch", kind="automation-failed", attention={"why": "stopped", "ts": int(noon - 600), "stuck": [], "origin": "q1"})
+    tick(noon - 600)
+    assert len(host.sent) == 1 and host.sent[0][2]["question"] == "q1" and host.sent[0][2]["aps"]["sound"] == "default"
+
+    # Supersede q1 -> q2 -> q3: each replacement updates the phone quietly with the live id, retracts the dead id,
+    # never buzzes again, and keeps phone_push ids bounded to the live id (matching GET /v1/questions).
+    for prev_i, nxt_i, offset in ((0, 2, -300), (1, 3, -120)):
+        with decisions.book() as recs:
+            recs[prev_i]["closed"] = "superseded"
+            recs.append(decisions.record(f"SECRET fail {nxt_i}?", "ping", "@auto-fail:orch", [], "automation-failed") | {"id": f"q{nxt_i}"})
+        before = len(host.sent)
+        tick(noon + offset)
+        _, hdrs, body = host.sent[before]
+        assert body["question"] == f"q{nxt_i}" and "sound" not in body["aps"] and body["aps"]["interruption-level"] == "passive"
+        assert (hdrs["apns-push-type"], hdrs["apns-priority"], hdrs["apns-collapse-id"]) == ("alert", "5", "q1")
+        assert host.sent[before + 1][2]["closed"] == [f"q{nxt_i - 1}"]
+        assert [q["id"] for q in phone_answers.questions()] == [f"q{nxt_i}"]
+        with phone_api._devices() as doc:
+            assert doc["devices"][0]["push"]["ids"] == {"q1": [f"q{nxt_i}"]}
+
+    # During away hours: an already-told superseded question still gets its quiet id update (no buzz),
+    # while an untold new interrupting question stays held until away hours end.
+    away.save(NOON | {"start": 660, "end": 780, "at": 2})  # 11:00–13:00 UTC
+    with decisions.book() as recs:
+        recs[2]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET fail 4?", "ping", "@auto-fail:orch", [], "automation-failed") | {"id": "q4"})
+    ask(5, key="w5", attention={"why": "blocking", "ts": int(noon), "stuck": ["w6"], "origin": "q5"})
+    before = len(host.sent)
+    tick(noon)
+    assert len(host.sent) == before + 2
+    assert host.sent[before][2]["question"] == "q4" and host.sent[before][2]["aps"]["interruption-level"] == "passive"
+    assert host.sent[before + 1][2]["closed"] == ["q3"]
+
+    # After a reminder (tag "q1+"), a quiet replacement collapses on "q1+", and transient APNs failures retry cleanly:
+    # first fail the quiet update (dead id must NOT be closed), then succeed quiet update + fail post-push close, then retry close only.
+    away.save(NOON | {"at": 3})
+    with decisions.book() as recs:
+        recs[3]["attention"] = {"why": "stopped", "ts": int(noon - 600), "stuck": ["w2"], "origin": "q1", "reminded": int(noon + 10)}
+    tick(noon + 10)  # sends q1+ reminder + q5 alert
+    with decisions.book() as recs:
+        recs[3]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET fail 6?", "ping", "@auto-fail:orch", [], "automation-failed") | {"id": "q6"})
+    host.says = (500, "{}")
+    before = len(host.sent)
+    tick(noon + 20)
+    assert len(host.sent) == before + 1 and host.sent[before][2]["question"] == "q6"
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["ids"]["q1"] == ["q4"]  # dead q4 not retracted while q6 failed
+
+    attempt = 0
+
+    def fail_post_close(url, headers, body):
+        nonlocal attempt
+        attempt += 1
+        host.sent.append((url, headers, json.loads(body)))
+        return (500, "{}") if attempt == 2 else (200, "")
+
+    monkeypatch.setattr(phone_push, "_curl", fail_post_close)
+    before = len(host.sent)
+    tick(noon + 20 + phone_push.RETRY_SECS)
+    assert host.sent[before][1]["apns-collapse-id"] == "q1+" and host.sent[before][2]["question"] == "q6"
+    assert host.sent[before + 1][2]["closed"] == ["q4"]
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["ids"]["q1"] == ["q4", "q6"]
+
+    monkeypatch.setattr(phone_push, "_curl", lambda u, h, b: (host.sent.append((u, h, json.loads(b))) or (200, "")))
+    before = len(host.sent)
+    tick(noon + 20 + 2 * phone_push.RETRY_SECS)
+    assert len(host.sent) == before + 1 and host.sent[before][2]["closed"] == ["q4"]  # only close retried; no duplicate quiet push
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["ids"]["q1"] == ["q6"]
+
+
+def test_new_alerts_precede_failing_quiet_update_and_pending_reminder_refreshes_during_away(host, monkeypatch):
+    noon = time.time() // 86400 * 86400 + 12 * 3600
+    # 1. Failing quiet replacement must not starve an unrelated urgent new alert in the same tick.
+    ask(1, key="w1", attention={"why": "blocking", "ts": int(noon - 600), "stuck": ["w2"], "origin": "q1"})
+    tick(noon - 600)
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q1 again?", "ping", "w1", [], "agent-stuck") | {"id": "q2"})
+    ask(3, key="w3", attention={"why": "blocking", "ts": int(noon - 300), "stuck": ["w4"], "origin": "q3"})
+    calls = 0
+
+    def fail_quiet_only(url, headers, body):
+        nonlocal calls
+        calls += 1
+        doc = json.loads(body)
+        host.sent.append((url, headers, doc))
+        return (500, "{}") if doc["aps"].get("interruption-level") == "passive" else (200, "")
+
+    monkeypatch.setattr(phone_push, "_curl", fail_quiet_only)
+    before = len(host.sent)
+    tick(noon - 300)
+    assert host.sent[before][2]["question"] == "q3" and host.sent[before][2]["aps"]["sound"] == "default"
+    assert host.sent[before + 1][2]["question"] == "q2" and host.sent[before + 1][2]["aps"]["interruption-level"] == "passive"
+    with phone_api._devices() as doc:
+        assert "q3" in doc["devices"][0]["push"]["told"]  # new alert persisted even though quiet update failed
+
+    # Retry succeeds for the quiet update without re-buzzing q3.
+    monkeypatch.setattr(phone_push, "_curl", lambda u, h, b: (host.sent.append((u, h, json.loads(b))) or (200, "")))
+    before = len(host.sent)
+    tick(noon - 300 + phone_push.RETRY_SECS)
+    assert [b.get("question") or b.get("closed") for _, _, b in host.sent[before:]] == ["q2", ["q1"]]
+
+    # 2. Reminder marked right before away hours start, then superseded during away hours:
+    # quiet update refreshes live id on existing tag "q3" without buzzing, and loud reminder "q3+" still fires after away ends.
+    away.save(NOON | {"start": 660, "end": 780, "at": 2})  # 11:00–13:00 UTC
+    with decisions.book() as recs:
+        q3 = next(r for r in recs if r["id"] == "q3")
+        q3["attention"] |= {"reminded": int(noon - 10), "stuck": ["w4", "w5"]}
+        q3["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q3 again?", "ping", "w3", [], "agent-stuck") | {"id": "q4"})
+    before = len(host.sent)
+    tick(noon)
+    assert len(host.sent) == before + 2
+    _, upd_h, upd_b = host.sent[before]
+    assert upd_b["question"] == "q4" and "sound" not in upd_b["aps"] and upd_b["aps"]["interruption-level"] == "passive"
+    assert upd_h["apns-collapse-id"] == "q3" and host.sent[before + 1][2]["closed"] == ["q3"]
+    with phone_api._devices() as doc:
+        assert "q3" in doc["devices"][0]["push"]["told"] and "q3+" not in doc["devices"][0]["push"]["told"]
+        assert doc["devices"][0]["push"]["ids"]["q3"] == ["q4"]
+
+    before = len(host.sent)
+    tick(noon + 2 * 3600)  # away hours end -> loud reminder fires for live q4
+    assert len(host.sent) == before + 1
+    _, rem_h, rem_b = host.sent[before]
+    assert rem_b["question"] == "q4" and rem_b["aps"]["sound"] == "default" and rem_h["apns-collapse-id"] == "q3+"
+    with phone_api._devices() as doc:
+        assert "q3+" in doc["devices"][0]["push"]["told"] and doc["devices"][0]["push"]["ids"]["q3"] == ["q4"]
+
+
+def test_oversized_single_origin_partial_retraction_open_and_closed(host):
+    now = time.time()
+    # 1. Open origin with MAX_IDS + 5 dead ids plus 1 live id: retracts all dead ids across two ticks, keeps live id.
+    dead_open = [f"od{i}" for i in range(phone_push.MAX_IDS + 5)]
+    ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "o1"})
+    with decisions.book() as recs:
+        recs[0]["id"] = "olive"
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0]["push"]["told"] = ["o1"]
+        doc["devices"][0]["push"]["ids"] = {"o1": [*dead_open, "olive"]}
+    tick(now)
+    tick(now + 10)
+    tick(now + 20)
+    assert [b["closed"] for _, _, b in host.sent] == [dead_open[:phone_push.MAX_IDS], dead_open[phone_push.MAX_IDS:]]
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["told"] == ["o1"]
+        assert doc["devices"][0]["push"]["ids"] == {"o1": ["olive"]}
+
+    # 2. Closed origin with MAX_IDS + 10 dead ids: keeps told entry until final batch, retracts every dead id once.
+    host.sent.clear()
+    dead_closed = [f"cd{i}" for i in range(phone_push.MAX_IDS + 10)]
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0]["push"]["told"] = ["o1", "c1"]
+        doc["devices"][0]["push"]["ids"] = {"o1": ["olive"], "c1": list(dead_closed)}
+    tick(now + 30)
+    with phone_api._devices() as doc:
+        assert "c1" in doc["devices"][0]["push"]["told"]
+        assert doc["devices"][0]["push"]["ids"]["c1"] == dead_closed[phone_push.MAX_IDS:]
+    tick(now + 40)
+    tick(now + 50)
+    assert [b["closed"] for _, _, b in host.sent] == [dead_closed[:phone_push.MAX_IDS], dead_closed[phone_push.MAX_IDS:]]
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["told"] == ["o1"]
+        assert "c1" not in doc["devices"][0]["push"].get("ids", {})

@@ -1,7 +1,9 @@
 """Push for the iPhone app, from this host straight to Apple (phone_api.py runs it).
 
 A phone hears about a question when attention.py says it interrupts you, and once more for its one reminder; away hours hold both. The
-push names the question by id and says nothing about it; the phone fetches the words over Tailscale. When a question it was told about closes, a silent push lets the phone take the notification down.
+push names the question by id and says nothing about it; the phone fetches the words over Tailscale. When an already-told question is
+superseded by the same question, a passive soundless push hands the phone the live id (including during away hours) and retracts the
+superseded id. When a question it was told about closes, a silent push lets the phone take the notification down.
 
 config.json `phone.push`: {"key": "~/.greenlight/apns.p8", "key_id": "…", "team_id": "…"}, from developer.apple.com › Keys. Without it
 nothing is sent. Apple needs HTTP/2 and an ES256 signature, which Python's standard library has neither of: curl and openssl do them."""
@@ -13,7 +15,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import attention
 import away
@@ -102,10 +104,12 @@ def send(cfg: dict[str, str], to: dict[str, Any], payload: dict[str, Any], colla
     """One push to one phone: `to` is its {"token", "topic", "sandbox"}. NotSent when Apple refuses it."""
     global _jwt
     now = time.time() if now is None else now
-    silent = "alert" not in payload["aps"]
+    aps = payload["aps"]
+    silent = "alert" not in aps
+    passive = aps.get("interruption-level") == "passive"
     code, text = _curl(f"{APPLE[to['sandbox']]}/3/device/{to['token']}", {
         "authorization": f"bearer {token(cfg, now)}", "apns-topic": to["topic"], "apns-push-type": "background" if silent else "alert",
-        "apns-priority": "5" if silent else "10", "apns-expiration": str(int(now) + EXPIRES_SECS), "apns-collapse-id": collapse[:64],
+        "apns-priority": "5" if silent or passive else "10", "apns-expiration": str(int(now) + EXPIRES_SECS), "apns-collapse-id": collapse[:64],
         "content-type": "application/json"}, json.dumps(payload, separators=(",", ":")))
     if code == 200:
         return
@@ -126,37 +130,110 @@ def news(rec: dict[str, Any], att: dict[str, Any] | None) -> str | None:
     return f"{origin}+" if att.get("reminded") else origin
 
 
-def payload(device: str, ids: list[str]) -> dict[str, Any]:
-    """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question."""
+def payload(device: str, ids: list[str], *, quiet: bool = False) -> dict[str, Any]:
+    """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question.
+    `quiet`: passive replacement for a superseded question so the phone keeps the live id without a second buzz."""
     body = "Something needs your answer." if len(ids) == 1 else f"{len(ids)} things need your answer."
-    return {"aps": {"alert": {"title": "Greenlight", "body": body}, "sound": "default", "mutable-content": 1, "category": "question", "thread-id": "questions"},
-            "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids})}
+    aps: dict[str, Any] = {"alert": {"title": "Greenlight", "body": body}, "mutable-content": 1, "category": "question", "thread-id": "questions"}
+    if quiet:
+        aps["interruption-level"] = "passive"
+    else:
+        aps["sound"] = "default"
+    return {"aps": aps, "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids})}
 
 
-def _stale_closures(told: list[str], ids: dict[str, list[str]], open_origins: set[str], active_rids: set[str]) -> tuple[list[str], list[str]]:
-    """(told entries fully closed, record ids to retract) excluding any record id that is still active."""
+class _OpenSnap(NamedTuple):
+    items: list[tuple[str, str]]
+    due: list[tuple[str, str]]
+    origins: set[str]
+    active_rids: set[str]
+    ping_ids: set[str]
+
+
+def _dead_ids(origin: str, mapped: list[str], snap: _OpenSnap) -> list[str]:
+    """Dead record ids under `origin`: for an open origin, only superseded ids once a live active id is already pushed."""
+    if origin in snap.origins and not any(rid in snap.active_rids for rid in mapped):
+        return []
+    return [rid for rid in mapped if rid not in snap.ping_ids]
+
+
+def _stale_closures(told: list[str], ids: dict[str, list[str]], snap: _OpenSnap) -> tuple[list[str], list[str]]:
+    """(told entries fully closed, record ids to retract) excluding active or still-open record ids."""
     closed: list[str] = []
     closed_ids: list[str] = []
     seen: set[str] = set()
     for i in told:
         origin = i.rstrip("+")
-        if origin in open_origins:
-            continue
         mapped = ids.get(origin) or [origin]
-        dead = [rid for rid in mapped if rid not in active_rids]
+        dead = _dead_ids(origin, mapped, snap)
         if not dead:
             continue
         extra = [rid for rid in dead if rid not in seen]
         if closed_ids and len(closed_ids) + len(extra) > MAX_IDS:
             break
-        if len(dead) == len(mapped):
+        take = extra[:MAX_IDS - len(closed_ids)]
+        seen.update(take)
+        closed_ids.extend(take)
+        if origin not in snap.origins and len(dead) == len(mapped) and len(take) == len(extra):
             closed.append(i)
-        for rid in extra:
-            seen.add(rid)
-            closed_ids.append(rid)
         if len(closed_ids) >= MAX_IDS:
             break
-    return closed, closed_ids[:MAX_IDS]
+    return closed, closed_ids
+
+
+def _superseded_updates(
+    open_items: list[tuple[str, str]],
+    told: list[str],
+    told_set: set[str],
+    ids: dict[str, list[str]],
+    skip_origins: set[str],
+) -> list[tuple[str, str]]:
+    """Already-told interrupting questions whose live open record id changed (superseded), needing a quiet id refresh.
+    Matches by origin (skipping origins handled by `new`) so a pending reminder held by away hours still refreshes its live id."""
+    told_by_origin = {t.rstrip("+"): t for t in told}
+    out: list[tuple[str, str]] = []
+    for tag, rid in open_items:
+        origin = tag.rstrip("+")
+        if origin in skip_origins:
+            continue
+        existing = tag if tag in told_set else told_by_origin.get(origin)
+        if existing is None:
+            continue
+        if rid not in (ids.get(origin) or [origin]):
+            out.append((existing, rid))
+            if len(out) >= MAX_IDS:
+                break
+    return out
+
+
+def _record_pushed(ids: dict[str, list[str]], origin: str, rid: str, *, seed_origin: bool) -> None:
+    """Append `rid` to `ids[origin]` if not already tracked, seeding `[origin]` when that origin was already told."""
+    pushed = list(ids.get(origin) or ([origin] if seed_origin else []))
+    if rid not in pushed:
+        pushed.append(rid)
+    ids[origin] = pushed
+
+
+def _retract_closed(
+    cfg: dict[str, str],
+    devices: Any,
+    phone: dict[str, Any],
+    told: list[str],
+    ids: dict[str, list[str]],
+    closed: list[str],
+    closed_ids: list[str],
+    snap: _OpenSnap,
+    now: float,
+) -> list[str]:
+    """Send a silent closure push, strip retracted ids from `ids`, and persist the phone's updated push state."""
+    send(cfg, phone["push"], {"aps": {"content-available": 1}, "host": phone["id"], "closed": closed_ids}, f"closed {closed_ids[0]}", now)
+    closed_set = set(closed_ids)
+    for k, v in list(ids.items()):
+        if k not in snap.origins or any(rid in snap.active_rids for rid in v):
+            ids[k] = [rid for rid in v if rid not in closed_set]
+    told = [i for i in told if i not in closed]
+    _note(devices, phone, told, ids)
+    return told
 
 
 def _retire_replaced(told: list[str], ids: dict[str, list[str]], new: list[tuple[str, str]]) -> list[str]:
@@ -178,6 +255,48 @@ def _retire_replaced(told: list[str], ids: dict[str, list[str]], new: list[tuple
     return out
 
 
+def _push_phone(cfg: dict[str, str], devices: Any, d: dict[str, Any], snap: _OpenSnap, now: float) -> bool:
+    """Sync one phone's notifications; returns False on a retryable NotSent failure."""
+    told = list(d["push"].get("told") or ())
+    ids = {k: list(v) for k, v in (d["push"].get("ids") or {}).items() if isinstance(v, list)}
+    told_set = set(told)
+    new = [(tag, rid) for tag, rid in snap.due if tag not in told_set][:MAX_IDS]
+    new_origins = {tag.rstrip("+") for tag, _ in new}
+    updates = _superseded_updates(snap.items, told, told_set, ids, new_origins)
+    closed, closed_ids = _stale_closures(told, ids, snap)
+    if not new and not updates and not closed_ids:
+        return True
+    outcome = "new" if new else "update" if updates else "closed"
+    with diag.span("phone", op="push", outcome=outcome, name_h=diag.h(d["id"])) as sp:
+        try:
+            if closed_ids:
+                told = _retract_closed(cfg, devices, d, told, ids, closed, closed_ids, snap, now)
+            if new:
+                new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
+                send(cfg, d["push"], payload(d["id"], new_ids), new_tags[0] if len(new_tags) == 1 else f"several {new_tags[0]}", now)
+                for tag, rid in new:
+                    origin = tag.rstrip("+")
+                    _record_pushed(ids, origin, rid, seed_origin=origin in told_set)
+                told = _retire_replaced(told, ids, new) + new_tags
+                _note(devices, d, told, ids)
+            for tag, rid in updates:
+                send(cfg, d["push"], payload(d["id"], [rid], quiet=True), tag, now)
+                _record_pushed(ids, tag.rstrip("+"), rid, seed_origin=True)
+                _note(devices, d, told, ids)
+            if touched := {tag.rstrip("+") for tag, _ in updates + new}:
+                post_told = [i for i in told if i.rstrip("+") in touched]
+                post_closed, post_ids = _stale_closures(post_told, ids, snap)
+                if post_ids:
+                    _retract_closed(cfg, devices, d, told, ids, post_closed, post_ids, snap, now)
+        except NotSent as e:
+            sp["did"] = "gone" if e.gone else "retry"
+            if e.gone:
+                _note(devices, d, None)
+            else:
+                return False
+    return True
+
+
 def tick(devices: Any, now: float | None = None) -> None:
     """Tell each phone what's new since the last tick, and what closed. `devices`: phone_api's, which keeps each phone's
     `push` {"token", "topic", "sandbox", "told": [question ids]}."""
@@ -191,44 +310,17 @@ def tick(devices: Any, now: float | None = None) -> None:
     all_recs = decisions.load()
     open_pings = [(idx, r) for idx, r in enumerate(all_recs) if r.get("via") == "ping" and decisions.is_open(r)]
     open_items = [(n, r["id"]) for idx, r in open_pings if (n := news(r, attention.sent(r, all_recs, idx)))]
-    open_origins = {tag.rstrip("+") for tag, _ in open_items} | {r["id"] for _, r in open_pings}
-    active_rids = {rid for _, rid in open_items}
-    due = [] if away.holds("", now, hours) else open_items
+    ping_ids = {r["id"] for _, r in open_pings}
+    snap = _OpenSnap(
+        items=open_items,
+        due=[] if away.holds("", now, hours) else open_items,
+        origins={tag.rstrip("+") for tag, _ in open_items} | ping_ids,
+        active_rids={rid for _, rid in open_items},
+        ping_ids=ping_ids,
+    )
     for d in phones:
-        told = list(d["push"].get("told") or ())
-        ids = {k: list(v) for k, v in (d["push"].get("ids") or {}).items() if isinstance(v, list)}
-        told_set = set(told)
-        new = [(tag, rid) for tag, rid in due if tag not in told_set][:MAX_IDS]
-        closed, closed_ids = _stale_closures(told, ids, open_origins, active_rids)
-        if not new and not closed_ids:
-            continue
-        with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
-            try:
-                if closed_ids:
-                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed_ids}, f"closed {closed_ids[0]}", now)
-                    closed_set = set(closed_ids)
-                    for k, v in list(ids.items()):
-                        if k not in open_origins:
-                            ids[k] = [rid for rid in v if rid not in closed_set]
-                    told = [i for i in told if i not in closed]
-                    _note(devices, d, told, ids)
-                if new:
-                    new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
-                    send(cfg, d["push"], payload(d["id"], new_ids), new_tags[0] if len(new_tags) == 1 else f"several {new_tags[0]}", now)
-                    for tag, rid in new:
-                        origin = tag.rstrip("+")
-                        pushed = list(ids.get(origin) or ([origin] if origin in told_set else []))
-                        if rid not in pushed:
-                            pushed.append(rid)
-                        ids[origin] = pushed
-                    told = _retire_replaced(told, ids, new) + new_tags
-                    _note(devices, d, told, ids)
-            except NotSent as e:
-                sp["did"] = "gone" if e.gone else "retry"
-                if e.gone:
-                    _note(devices, d, None)
-                else:
-                    _quiet_until = now + RETRY_SECS
+        if not _push_phone(cfg, devices, d, snap, now):
+            _quiet_until = now + RETRY_SECS
 
 
 def _note(devices: Any, phone: dict[str, Any], told: list[str] | None, ids: dict[str, list[str]] | None = None) -> None:
