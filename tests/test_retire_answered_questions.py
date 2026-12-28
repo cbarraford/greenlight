@@ -317,6 +317,10 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "The staging deploy and production migration are ready. Proceed?\nOptions: Yes | No"),
         ("Ready for staging. Should I deploy it?\nOptions: Yes | No",
          "Ready for staging and production. Should I deploy it?\nOptions: Yes | No"),
+        ("Staging only.\n\nShould I restart services?\nOptions: Yes | No",
+         "Production too.\n\nShould I restart services?\nOptions: Yes | No"),
+        ("Reminder: should I restart all services?\nOptions: Yes | No",
+         "Should I restart all services, not only this host?\nOptions: Yes | No"),
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -426,6 +430,20 @@ def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env)
     settled3 = decisions.heard(f'(Replying to your chat question #1@{q5}: "{q5_text}")\nYes')
     assert settled3 is not None and settled3["id"] == q5
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q6]
+    for first_q, wider_q in [
+        ("Staging only.\n\nShould I restart services?\nOptions: Yes | No",
+         "Production too.\n\nShould I restart services?\nOptions: Yes | No"),
+        ("Reminder: should I restart all services?\nOptions: Yes | No",
+         "Should I restart all services, not only this host?\nOptions: Yes | No"),
+    ]:
+        decisions.forget_chat()
+        qa_id = decisions.said(first_q)
+        qa_text = next(r["question"] for r in decisions.load() if r["id"] == qa_id)
+        qb_id = decisions.said(wider_q)
+        assert {r["id"] for r in decisions.load() if decisions.is_open(r)} == {qa_id, qb_id}
+        ans = decisions.heard(f'(Replying to your chat question #1@{qa_id}: "{qa_text}")\nYes')
+        assert ans is not None and ans["id"] == qa_id
+        assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [qb_id]
 
 
 def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):

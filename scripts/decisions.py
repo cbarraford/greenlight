@@ -621,6 +621,10 @@ _REMINDER_CUE_RE = re.compile(
     re.I,
 )
 _DEFINITE_REF_RE = re.compile(r"\bthe\s+[a-z0-9_-]+\b", re.I)
+_NAMED_TARGET_STEMS = frozenset({
+    "stag", "staging", "production", "prod", "dev", "canary", "main", "master",
+    "local", "localhost", "remote", "greenlight", "mini", "mac", "iphone",
+})
 _LEADING_ASK_RE = re.compile(
     r"^(?:(?:are you )?ready to|(?:do you )?want me to|would you like me to|should i|can i) (?:go ahead(?: and)? )?",
     re.I,
@@ -884,13 +888,19 @@ def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
         return True
     exact_prompt = bool(qa.norm_prompt and qa.norm_prompt == qb.norm_prompt and len(qa.norm_prompt.split()) >= 2)
     same_seq = bool(len(qa.prompt_seq) >= 2 and qa.prompt_seq == qb.prompt_seq)
-    same_core_reminder = bool((qa.has_cue or qb.has_cue) and len(qa.core_prompt_seq) >= 2 and qa.core_prompt_seq == qb.core_prompt_seq)
+    seq_a = qa.core_prompt_seq if qa.has_cue else qa.prompt_seq
+    seq_b = qb.core_prompt_seq if qb.has_cue else qb.prompt_seq
+    same_core_reminder = bool((qa.has_cue or qb.has_cue) and len(seq_a) >= 2 and seq_a == seq_b)
     if exact_prompt or same_seq or same_core_reminder:
         if not _compatible_options(qa, qb):
             return False
         definite_ref = bool(_DEFINITE_REF_RE.search(qa.norm_prompt) or _DEFINITE_REF_RE.search(qb.norm_prompt))
+        named_target = not definite_ref and any(
+            t in _NAMED_TARGET_STEMS or any(c in t for c in "-_0123456789#!")
+            for t in qa.core_prompt_tokens
+        )
         needs_ctx = qa.anaphoric or qb.anaphoric or (
-            not qa.prompt_targets and (len(qa.core_prompt_tokens) <= 1 or (len(qa.core_prompt_tokens) == 2 and definite_ref))
+            not qa.prompt_targets and (len(qa.core_prompt_tokens) <= 1 or (len(qa.core_prompt_tokens) == 2 and not named_target))
         )
         if (qa.anaphoric or qb.anaphoric) and qa.options != qb.options:
             return False
