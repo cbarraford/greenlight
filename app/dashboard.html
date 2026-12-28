@@ -9806,9 +9806,9 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
 function runwayFor(name){  // R: the hex, row or page the keys are on. The ring moves on to its neighbour
   const p = puckOf(name); if (!p) return;
   if (ui.page) { const q = pagePuck() || p; return finished(q) ? undefined : runwaySend([q]) }  // as its button, off once there's nothing to drive
-  const el = document.activeElement?.closest?.("[data-dock]"), it = el && dkAt(el), ps = it?.members || [it || p]; hideCard();
-  if (!ps.some(q => askFirst(fsWorker(q)))) { if (navMove(1) && el && document.activeElement === el) navMove(-1) }
-  runwaySend(ps, {title: it?.members && stackTitle(it)});
+  const el = document.activeElement?.closest?.("[data-dock]"), q = el && dkAt(el) || p; hideCard();  // never a stack: the keys go to its members
+  if (!askFirst(fsWorker(q))) { if (navMove(1) && el && document.activeElement === el) navMove(-1) }
+  runwaySend([q]);
 }
 
 /* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
@@ -9883,9 +9883,10 @@ function sendNamed(text){  // "send tile-cache and everything in review" → its
   return hit.size ? [...hit] : null;
 }
 function sendReply(ps, o){  // sends, and what Chief says about it in the chat
-  const {sent, asks} = runwaySend(ps, o), one = asks.length === 1, more = asks.length > 3 ? ` and ${asks.length - 3} more` : "";
-  if (asks.length) return {reply: `${asks.slice(0, 3).map(p => p.name).join(", ")}${more} ${one ? "asks" : "ask"} you something first. ${one ? "It goes" : "They go"} once you answer${sent ? `, and the other${sent === 1 ? " one goes" : ` ${sent} go`} then too` : ""}.`};
-  return {reply: !sent ? "Already on the Runway." : sent === 1 ? "Sent. It comes back here if it needs you." : `Sent ${sent}. They come back here if they need you.`};
+  const {sent, asks} = runwaySend(ps, o), stuck = asks.filter(trustAsking).map(p => p.name), qs = asks.filter(p => !trustAsking(p)), one = qs.length === 1, more = qs.length > 3 ? ` and ${qs.length - 3} more` : "";
+  const trust = stuck.length ? `${stuck.join(", ")}: answer its trust prompt in the terminal, then send it again.` : "", and = s => ({reply: [s, trust].filter(Boolean).join(" ")});
+  if (qs.length) return and(`${qs.slice(0, 3).map(p => p.name).join(", ")}${more} ${one ? "asks" : "ask"} you something first. ${one ? "It goes" : "They go"} once you answer${sent ? `, and the other${sent === 1 ? " one goes" : ` ${sent} go`} then too` : ""}.`);
+  return and(!sent ? trust ? "" : "Already on the Runway." : sent === 1 ? "Sent. It comes back here if it needs you." : `Sent ${sent}. They come back here if they need you.`);
 }
 
 /* ---------- the toast: a card action's outcome (new tasks start from Chief, in the chat) ---------- */

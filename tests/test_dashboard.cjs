@@ -3820,7 +3820,9 @@ test("landing strip: with several sent, closing the question unanswered still se
 });
 test("landing strip: one at a trust prompt stays, and the rest still go, with the toast saying so beside its Undo", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, puck("plan-a", "Alpha", "waiting"), {...puck("plan-t", "Trust", "waiting"), agent: {...puck("plan-t", "Trust", "waiting").agent, asking: {kind: "trust", text: "Trust this folder?"}}}]);
-  await page.evaluate(() => mc.sendSay("send ws-a plan-t plan-a", "m1", Date.now() + 2000));
+  assert.equal((await page.evaluate(() => mc.sendSay("send plan-t", "m0", Date.now() + 2000))).reply, "plan-t: answer its trust prompt in the terminal, then send it again.");
+  assert.match(await page.textContent(".toast"), /Answer its trust prompt first/); assert.equal(await page.evaluate(() => ui.page?.name), "plan-t"); await page.evaluate(() => closePage());
+  assert.match((await page.evaluate(() => mc.sendSay("send ws-a plan-t plan-a", "m1", Date.now() + 2000))).reply, /^plan-a asks you something first\. It goes once you answer, and the other one goes then too\. plan-t: answer its trust prompt/);
   await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.answering), "plan-a", "the question behind the trust prompt was dropped");
   await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter");
   await page.evaluate(() => mc.answered({name: "plan-a", ok: true})); await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
@@ -3855,6 +3857,18 @@ test("landing strip: more than it has room for share a last lane that counts the
   await page.evaluate(() => mc.sendSay("send " + Array.from({length: 30}, (_, i) => "w" + i).join(" "), "m3", Date.now() + 2000));
   const lanes = await laneNames(page); assert.ok(lanes.length > 2 && lanes.length < 30, `${lanes.length} lanes`);
   assert.equal(lanes.at(-1), `${30 - (lanes.length - 1)} more`);
+});
+test("landing strip: two that ask are asked one after the other, and go together after the last; an answer that didn't arrive sends nothing", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [puck("plan-a", "Alpha", "waiting"), puck("plan-q", "Quebec", "waiting"), ...threeWs]);
+  await page.evaluate(() => mc.sendSay("send plan-a plan-q", "m1", Date.now() + 2000));
+  const say = async (name, r) => { await page.waitForFunction(n => ui.answering === n && document.querySelector(".sheet .abox textarea:enabled"), name); await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter"); await page.evaluate(r => mc.answered(r), {name, ...r}) };
+  await say("plan-a", {error: "no host"}); assert.deepEqual(await fsOps(page), []); assert.equal(await page.evaluate(() => ui.answering), "plan-a");
+  await say("plan-a", {ok: true}); assert.deepEqual(await fsOps(page), [], "it went before the second was asked");
+  await say("plan-q", {ok: true}); assert.deepEqual((await fsOps(page)).sort(), ["on plan-a", "on plan-q"]);
+});
+test("landing strip: R in a stack sends the member the ring is on, and only it", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["m1", "m2", "m3", "m4"].map(n => ({...puck(n, n, "working"), step: "s1"})));
+  await page.focus("#main .fp[data-name='m2']"); await page.keyboard.press("r"); assert.deepEqual(await fsOps(page), ["on m2"]);
 });
 test("landing strip: R held down sends one workspace, not the next ones too", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
@@ -3903,11 +3917,12 @@ test("Chief offers: one that stopped being ready while its page hid the board do
 });
 test("Tell Chief: “everything in …” takes the stage it names, and never a held or parked one, asking or not", async page => {
   const at = (n, step, goal, st = "working") => ({...puck(n, goal || n, st), steps: ["mr_open", "reviewed", "ci_green", "merge"], step});
-  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [at("ws-a", "mr_open"), at("ws-b", "reviewed"), at("ws-q", "reviewed", "", "waiting"), at("ws-h", "reviewed", "ws-h (hold)", "waiting")]);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [at("ws-a", "mr_open"), at("ws-b", "reviewed"), at("ws-q", "reviewed", "", "waiting"), at("ws-h", "reviewed", "ws-h (hold)", "waiting"), {...at("ws-r", "reviewed", "", "waiting"), mr: {iid: 9, state: "opened", role: "review"}}]);
   const named = t => page.evaluate(t => { mc.sendMatch(t); return [...OFFER.lit || []].map(k => JSON.parse(k)[2]).sort() }, t);
   assert.deepEqual(await named("send everything in review"), ["ws-b", "ws-q"]);
   assert.deepEqual(await named("send everything"), ["ws-a", "ws-b", "ws-q"]);
   assert.deepEqual(await named("send ws-h"), ["ws-h"], "named by itself, it's yours to send");
+  assert.deepEqual([await named("send #9"), await named("send !9"), await named("send #8")], [["ws-r"], ["ws-r"], []]);
 });
 test("Chief offers: its buttons work with a workspace's page open, and Undo brings the card back", async page => {
   const last = async () => (await posts(page, "offer")).pop().items.map(x => x.name);
