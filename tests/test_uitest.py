@@ -599,18 +599,16 @@ def _typed(ui1: uitest.UITestSession, ws: str) -> dict:
 def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """A run's steps (RunLooks.swift): a card stack, a time strip once a step runs long, and a slim strip kept on the reply; a real
     click on the strip shows the step under it."""
-    strip = "click:HostingClipView~-1@dashboard"  # the last control in the conversation
     n = ui.state()["chatMsgCount"]
-    for to, look, picks in (("stack", "stack", None), ("record", "stack", 1), ("strip", "strip", 3), ("reply", "", 3)):
+    for to, look, picks in (("stack", "stack", ()), ("record", "stack", (1, 2)), ("strip", "strip", (3,)), ("reply", "", (3,))):
         if to != "reply":  # a reply ends the run on show
             assert ui.action("runDemo", to="off")["ok"]
         assert ui.action("runDemo", to=to)["ok"]
-        wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] in (-1, 3), f"the {to} look")
+        wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look")
         time.sleep(0.5)  # the cards settle (drawer, 320 ms)
-        if picks is not None:
-            if ui.state()["runPicked"] == -1:
-                press(ui, strip)
-            wait_state(ui, lambda s, picks=picks: s["runPicked"] == picks, f"the {to} strip's click picks step {picks}")
+        if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two
+            press(ui, "click:id:runStrip@dashboard")
+            wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"the {to} strip's click picks one of {picks}")
         shot = shot_dir / f"chat-run-{to}.png"
         assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
         assert_png(shot)

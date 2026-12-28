@@ -71,6 +71,7 @@ struct TimeStrip: View, Looked {
         }
         .frame(height: height)
         .focusable(interactions: .activate)
+        .background(UITestTag(id: "runStrip"))
         .onMoveCommand { d in if d == .left { move(-1) } else if d == .right { move(1) } }
         .accessibilityElement().accessibilityLabel("Steps over time")
         .accessibilityValue(picked.flatMap { steps.indices.contains($0) ? "Step \($0 + 1) of \(steps.count): \(steps[$0].title)" : nil } ?? "\(steps.count) step\(steps.count == 1 ? "" : "s")")
