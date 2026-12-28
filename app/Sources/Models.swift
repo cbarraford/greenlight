@@ -103,8 +103,7 @@ final class Msg: ObservableObject, Identifiable {
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
-    @Published var picked: Int?  // the step shown under its time strip
-    var start: Date? = nil  // when its run began: the time strip's zero
+    var start: Date? = nil  // when its run began: dots that come together only as the reply lands
     var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
@@ -731,7 +730,7 @@ final class Run: ObservableObject {
     let question: String
     let runHost: String
     var start = Date()  // var: the UI tests' runDemo backdates it
-    @Published var picked: Int?  // the step shown under its time strip
+    @Published var picked: Int?  // the step shown under its line map
     @Published var status: String
     @Published var steps: [Step] = []
     @Published var live = ""
@@ -771,7 +770,6 @@ final class Run: ObservableObject {
         let m = Msg(.greenlight, body), now = Date()
         m.steps = steps.map { $0.closed(ok: ok && !stopping, at: now) }
         m.start = start; m.duration = now.timeIntervalSince(start); m.failed = !ok
-        m.picked = picked.flatMap { m.steps.indices.contains($0) ? $0 : nil }
         return m
     }
 }

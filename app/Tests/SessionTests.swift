@@ -218,7 +218,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
               tallDocH > finalVisH && tallClipY > 0 && finalDocH < finalVisH && finalClipY <= 1)
     }
 
-    // 8b. The time strip (RunLooks.swift): a real click on a bar picks its step, on a live run (full and slim) and on the reply it leaves
+    // 8b. The line map (RunLooks.swift): a real click on a stop picks its step; and what a run leaves in its reply
     do {
         let s = -9105, c = Core(session: s)
         defer {
@@ -240,15 +240,16 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         }
         defer { w.orderOut(nil); w.contentView = nil }
         func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
-        func strip() -> NSView? {  // the newest; it's the only control as wide as the conversation
-            w.contentView.map(all)?.filter { String(describing: type(of: $0)) == "KeyViewProxy" && $0.frame.width > 300 }.max { $0.convert($0.bounds, to: nil).minY > $1.convert($1.bounds, to: nil).minY }
-        }
-        func clickStrip(again: Bool = false, height: CGFloat = 640, voice: Bool = false, reduceMotion: Bool? = nil) {  // its middle
+        func tag(_ id: String) -> NSView? { w.contentView.map(all)?.first { $0.identifier?.rawValue == id } }
+        func clickLast(again: Bool = false, height: CGFloat = 640, voice: Bool = false, reduceMotion: Bool? = nil) {  // the map's last stop
             if !again { host(height, voice: voice, reduceMotion: reduceMotion) }
-            guard let k = strip() else { return }
-            let f = k.convert(k.bounds, to: nil)
+            click("runLine") { NSPoint(x: $0.midX, y: $0.minY + 12) }
+        }
+        func click(_ id: String, at: (NSRect) -> NSPoint = { NSPoint(x: $0.midX, y: $0.midY) }) {
+            guard let k = tag(id) else { return }
+            let p = at(k.convert(k.bounds, to: nil))
             for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                NSEvent.mouseEvent(with: t, location: NSPoint(x: f.midX, y: f.midY), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                    windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(w.sendEvent)
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
@@ -261,98 +262,61 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             let at = row.map { $0.convert($0.bounds, to: nil) } ?? .zero, seen = clip.map { $0.convert($0.bounds, to: nil) } ?? .zero
             return (at, seen, at.height > 0 && seen.insetBy(dx: -1, dy: -1).contains(at))
         }
-        var arrows: [Int] = []
-        UITestServer.runDemo(c, "record"); clickStrip(height: 330)
-        let slim = c.run?.picked, liveBelow = inSight()
-        check("session: the step picked under a live run scrolls into view: \(liveBelow)", slim == 1 && liveBelow.ok)
-        c.run = nil; UITestServer.runDemo(c, "strip"); clickStrip()
-        let full = c.run?.picked
-        var escCleared = false
-        if let k = strip() {  // the arrow keys and Escape, with the keys on the strip
-            w.makeFirstResponder(k)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.2))  // SwiftUI's focus follows a turn later
-            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                             windowNumber: w.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53).map(w.sendEvent)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-            escCleared = c.run?.picked == nil
-            clickStrip(again: true)  // re-pick step 3 before arrow test
-            w.makeFirstResponder(k)
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-            for (code, ch) in [(UInt16(123), NSLeftArrowFunctionKey), (123, NSLeftArrowFunctionKey), (124, NSRightArrowFunctionKey)] {
-                let s = String(UnicodeScalar(ch)!)
-                NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
-                                 windowNumber: w.windowNumber, context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code).map(w.sendEvent)
-                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-                arrows.append(c.run?.picked ?? -1)
-            }
+        UITestServer.runDemo(c, "parallel"); clickLast()
+        let live = c.run?.picked
+        clickLast(again: true)
+        check("session: a click on a stop of the line map picks its step, and a second one lets go: \(live ?? -1)", live == 5 && c.run != nil && c.run?.picked == nil)
+        clickLast(reduceMotion: true)
+        let calm = c.run?.picked
+        clickLast(again: true)
+        check("session: the line map's stops are clicked the same under Reduce Motion: \(calm ?? -1)", calm == 5 && c.run != nil && c.run?.picked == nil)
+        for voice in [false, true] {  // so short that the step opens below the fold, in the chat and in voice mode's transcript
+            c.run?.picked = nil
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))  // put away while the last window still shows it
+            clickLast(height: 330, voice: voice)
+            let at = inSight()
+            check("session: the step picked on the line map scrolls into view\(voice ? " in voice mode too" : ""): \(at)", c.run?.picked == 5 && rows().count == 1 && at.ok)
         }
-        check("session: Escape closes a picked step on the time strip", escCleared)
-        check("session: ← ← → on the time strip step along its bars: \(arrows)", arrows == [2, 1, 2])
+        c.run?.picked = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        clickLast()
+        let open = rows().count
+        c.run?.steps[0].screens = [AgentScreen(id: "%7", text: "CI is green")]
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        check("session: a picked step goes with the line map once the agents' screens take its place: \(open) \(rows().count)",
+              open == 1 && tag("runLine") == nil && tag("runPane") != nil && rows().isEmpty)
+        c.run = nil; UITestServer.runDemo(c, "long")
         let began = c.run?.start
         if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }  // the real end of a run
         let finishedSteps = c.msgs.last?.steps ?? []
-        check("session: a finished run's reply keeps when it began, how long it took, its picked step, and marks an unreturned step no result",
+        check("session: a finished run's reply keeps when it began and how long it took, and marks an unreturned step no result",
               c.msgs.last?.start == began && began != nil && (c.msgs.last?.duration ?? 0) >= 85
-              && c.msgs.last?.picked == 2
               && finishedSteps.count == 4
               && finishedSteps.prefix(3).allSatisfy { $0.state == .done && $0.end != nil }
               && finishedSteps.last?.state == .noResult && finishedSteps.last?.end != nil
               && c.msgs.last?.failed == false)
-        clickStrip(height: 330)  // so short that the step opens below the fold
-        let reply = c.msgs.last?.picked, below = inSight()
-        check("session: the step picked under a reply scrolls into view: \(below)", below.ok)
-        clickStrip(again: true)
-        check("session: a click on the time strip picks the step under it, live and on the reply, and a second one lets go: \(slim ?? -1) \(full ?? -1) \(reply ?? -1)",
-              slim == 1 && full == 3 && reply == 3 && c.msgs.last?.picked == nil && c.run == nil)
-        c.msgs.last?.expanded = true; clickStrip()
-        check("session: a bar shows its step with the whole list open too", c.msgs.last?.picked == 3 && rows().count == 1)
-        c.msgs.last?.expanded = false
-
-        // a second reply whose steps have the first one's ids (Codex starts at item_0 every turn), with the first one's same step open
-        UITestServer.runDemo(c, "strip")
+        UITestServer.runDemo(c, "long")
         if let r = c.run { r.stopping = true; c.finish(r, ok: false, text: "Stopped.") }
         let cut = c.msgs.last?.steps.last
         check("session: a stopped run's open step ends as interrupted, not still running", cut?.ok == false && cut?.end != nil && cut?.out == "interrupted")
-        clickStrip(height: 330)
-        let twin = inSight()
-        check("session: the same step id open under an older reply doesn't keep the newer one's out of view: \(twin)", c.msgs.last?.picked == 3 && rows().count == 2 && twin.ok)
-        c.msgs.last?.picked = nil
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))  // put away while the chat still shows it
-        clickStrip(height: 330, voice: true)
-        let spoken = inSight()
-        check("session: voice mode's transcript scrolls to a picked step too: \(spoken)", c.msgs.last?.picked == 3 && spoken.ok)
 
         let was = c.voice.look
         defer { c.voice.look = was }
-        c.voice.look = lookNamed("phosphor")
-        c.msgs = []  // so the run is in sight from the start
-        var phosphor: [Int] = []
-        for to in ["record", "strip"] { c.run = nil; UITestServer.runDemo(c, to); clickStrip(); phosphor.append(c.run?.picked ?? -1) }
-        c.run = nil
-        check("session: Phosphor's run card has the same strips to click: \(phosphor)", phosphor == [1, 3])
-        c.voice.look = was
-
-        // Issue #1178.4: clicking a TimeStrip with Reduce Motion enabled hits the bar drawn at c.now (not live Date())
-        do {
-            c.msgs = []
-            let rmStart = Date(timeIntervalSinceNow: -120)
-            let rmRun = Run("reduce-motion", on: c.chatHost)
-            rmRun.start = rmStart
-            rmRun.steps = [
-                Step(id: "rm0", title: "Long setup", detail: "", out: "", ok: true, start: rmStart, end: rmStart + 21),
-                Step(id: "rm1", title: "Quick check", detail: "", out: "", ok: true, start: rmStart + 21, end: rmStart + 25),
-                Step(id: "rm2", title: "Still running", detail: "", out: "", ok: nil, start: rmStart + 25, end: nil),
-            ]
-            rmRun.status = "Still running"
-            c.now = rmStart + 35  // at tick=35s, span=39.2s so midX=19.6s hits step 0 (whereas live 120s would hit step 2)
-            c.run = rmRun
-            clickStrip(reduceMotion: true)
-            let rmPicked = c.run?.picked
-            clickStrip(again: true)
-            let rmCleared = c.run?.picked == nil
-            c.run = nil
-            check("session: clicking a TimeStrip with Reduce Motion enabled uses the ticked time and toggles cleanly: \(rmPicked ?? -1)",
-                  rmPicked == 0 && rmCleared)
+        for (look, shown, other) in [("default", "runStack", "runList"), ("phosphor", "runList", "runStack")] {
+            c.voice.look = lookNamed(look)
+            c.msgs = []; c.run = nil  // so it's all in sight from the start
+            UITestServer.runDemo(c, "long"); host(640)
+            check("session: a long step stays on the \(look) look's own steps", tag(shown) != nil && tag(other) == nil && tag("runLine") == nil)
+            if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }
+            host(640)
+            let shut = tag("replySteps") == nil
+            click("replyWorked")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            let opened = (tag("replySteps")?.frame.height ?? 0) > 60  // four steps, not an empty box
+            click("replyWorked")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            check("session: a click on a reply's Worked line opens its finished steps, and a second one shuts them, \(look): \(shut) \(opened)",
+                  shut && opened && tag("replySteps") == nil && c.msgs.last?.steps.count == 4)
         }
 
         // Issue #1178 (Review 3 B1): Escape closes a picked step while the chat composer NSTextView has focus,
@@ -370,6 +334,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             }
             escCore.light = { _, _ in }
             escCore.vim = false
+            escCore.voice.look = lookNamed("default")  // the loop above ends on Phosphor, which has no line map
             let app = App()
             let escCenter = CenterWindowController(id: 91, core: escCore)
             app.centers[91] = escCenter
@@ -384,7 +349,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             escWin.contentView = root
             escWin.orderBack(nil)
             defer { escWin.orderOut(nil); escWin.contentView = nil }
-            UITestServer.runDemo(escCore, "strip")
+            UITestServer.runDemo(escCore, "parallel")
             escCenter.chat.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.4))
 
@@ -398,31 +363,36 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             escCore.run?.picked = 2
             let clearedRun = app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
 
-            // Pick a step on a finished long reply and close it via Escape with composer focused
-            if let r = escCore.run { escCore.finish(r, ok: true, text: "Done.") }
-            escCore.msgs.last?.picked = 1
-            let clearedReply = app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == nil
+            // A step picked before the agents' screens took the map's place isn't in view, so Escape isn't used up on it
+            escCore.run?.picked = 2
+            escCore.run?.steps[0].screens = [AgentScreen(id: "%7", text: "CI is green")]
+            let hiddenLetsEscapeBy = !app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
+            escCore.run?.steps[0].screens = nil
+            escCore.run?.picked = 2
+            escCore.voice.look = lookNamed("phosphor")  // nor is it in Phosphor's list
+            let phosphorLetsEscapeBy = !app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
+            escCore.voice.look = lookNamed("default")
 
             // Vim mode: Escape must not hijack vim
-            escCore.msgs.last?.picked = 1
+            escCore.run?.picked = 1
             escCore.vim = true
-            let keptInVim = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            let keptInVim = !app.handleChatEscape(in: escWin) && escCore.run?.picked == 1
             escCore.vim = false
 
             // History recall (hp >= 0): Escape must not hijack history recall
             escCore.hp = 0
-            let keptInHistory = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            let keptInHistory = !app.handleChatEscape(in: escWin) && escCore.run?.picked == 1
             escCore.hp = -1
 
             // History search (hq != nil): Escape must not hijack Ctrl-R search
             escCore.hq = "test"
-            let keptInSearch = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            let keptInSearch = !app.handleChatEscape(in: escWin) && escCore.run?.picked == 1
             escCore.hq = nil
 
             // NSTextView outside chat: Escape must not clear chat's picked step
             _ = escWin.makeFirstResponder(outsideField)
             let isOutsideTV = escWin.firstResponder is NSTextView
-            let keptOutside = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            let keptOutside = !app.handleChatEscape(in: escWin) && escCore.run?.picked == 1
 
             // Dashboard WKWebView keeps Escape while focused, and resignDashboardForPickedStep(in:) hands Escape to only that Center's chat
             let sEscB = -9107
@@ -447,7 +417,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             escWinB.contentView = rootB
             escWinB.orderBack(nil)
             defer { escWinB.orderOut(nil); escWinB.contentView = nil }
-            UITestServer.runDemo(escCoreB, "strip")
+            UITestServer.runDemo(escCoreB, "parallel")
             escCoreB.run?.picked = 1
 
             let dashWeb = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
@@ -455,16 +425,16 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             _ = escWin.makeFirstResponder(dashWeb)
             _ = escWinB.makeFirstResponder(dashWebB)
             let webFocused = escWin.firstResponder is WKWebView && escWinB.firstResponder is WKWebView
-            let keptForWeb = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            let keptForWeb = !app.handleChatEscape(in: escWin) && escCore.run?.picked == 1
             app.resignDashboardForPickedStep(in: escCoreB)
             let otherUnchanged = escWin.firstResponder is WKWebView
             let targetResigned = !(escWinB.firstResponder is WKWebView)
             app.resignDashboardForPickedStep(in: escCore)
             let webResigned = !(escWin.firstResponder is WKWebView)
-            let clearedAfterResign = app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == nil
+            let clearedAfterResign = app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
 
             check("session: Escape closes picked step while composer NSTextView has focus without hijacking vim, history, or external text views",
-                  focusedComposer && isComposerTV && clearedRun && clearedReply
+                  focusedComposer && isComposerTV && clearedRun && hiddenLetsEscapeBy && phosphorLetsEscapeBy
                   && keptInVim && keptInHistory && keptInSearch && isOutsideTV && keptOutside
                   && webFocused && keptForWeb && otherUnchanged && targetResigned && webResigned && clearedAfterResign)
         }
@@ -520,8 +490,10 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
     // 10. DotField rendering: starts from injected random dot, stays still under Reduce Motion, and re-inks on light/dark flip
     do {
         let keepAppearance = ud.string(forKey: "appearance"), keepNSAppearance = NSApp.appearance
-        let s = -9106, c = Core(session: s)
+        let s = -9106, c = Core(session: s), keepLiveLine = c.liveLine
+        c.liveLine = false  // its row would go under the dots
         defer {
+            c.liveLine = keepLiveLine
             c.restyle { ud.set(keepAppearance, forKey: "appearance") }
             NSApp.appearance = keepNSAppearance
             ud.removeObject(forKey: Core.draftKey(s))
@@ -552,11 +524,14 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             h.cacheDisplay(in: h.bounds, to: rep)
             return rep
         }
-        func diffPixels(_ a: NSBitmapImageRep?, _ b: NSBitmapImageRep?) -> Int {
+        func diffPixels(_ a: NSBitmapImageRep?, _ b: NSBitmapImageRep?, in rect: CGRect? = nil) -> Int {
             guard let a, let b, a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh else { return -1 }
+            let k = CGFloat(a.pixelsWide) / 350  // every view here is 350 wide
+            let xs = rect.map { Int($0.minX * k)..<min(a.pixelsWide, Int($0.maxX * k)) } ?? 0..<a.pixelsWide
+            let ys = rect.map { Int($0.minY * k)..<min(a.pixelsHigh, Int($0.maxY * k)) } ?? 0..<a.pixelsHigh
             var n = 0
-            for y in 0..<a.pixelsHigh {
-                for x in 0..<a.pixelsWide {
+            for y in ys {
+                for x in xs {
                     guard let p = a.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
                           let q = b.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
                     if max(abs(p.redComponent - q.redComponent), abs(p.greenComponent - q.greenComponent), abs(p.blueComponent - q.blueComponent)) > 20.0 / 255 { n += 1 }
@@ -598,13 +573,18 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
 
         // Animated mode (reduceMotion: false) also renders blue right at the injected start dot
         let (wAnim, hAnim, repAnim) = renderDots(dark: true, reduceMotion: false) { _ in 0 }
-        let animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds)
+        var animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds)
+        let animDeadline = Date().addingTimeInterval(DotFieldWave.period * 2)  // a slow Mac can miss the first wave there: the next one starts beside it
+        while animTlBlue <= 0.25 && Date() < animDeadline { animTlBlue = blueScore(snap(hAnim), in: topLeftZone, bounds: hAnim.bounds) }
         wAnim.orderOut(nil); wAnim.contentView = nil
 
         // Flip dark -> light on a live RunCard hosting DotField under Reduce Motion and verify it re-inks
         c.restyle { ud.set("dark", forKey: "appearance") }; NSApp.appearance = appAppearance
         let run = Run("demo", on: "local"); run.status = "Thinking"; c.run = run
-        let cardHost = NSHostingView(rootView: RunCard(r: run, c: c).frame(width: 350).environment(\.reduceMotionOverride, true))
+        // The dots are the card's last row, so they sit at the bottom of its frame: compare only those, not the header over them
+        func card(_ r: Run) -> some View { RunCard(r: r, c: c).frame(width: 350, height: 220, alignment: .bottom).environment(\.reduceMotionOverride, true) }
+        let dotsRect = CGRect(x: 0, y: 220 - CardStack.height, width: 350, height: CardStack.height)
+        let cardHost = NSHostingView(rootView: card(run))
         let wCard = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: 220),
                              styleMask: [.borderless], backing: .buffered, defer: false)
         wCard.isReleasedWhenClosed = false
@@ -613,6 +593,16 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         let darkCard = snap(cardHost)
         c.restyle { ud.set("light", forKey: "appearance") }; NSApp.appearance = appAppearance
         let lightCard = snap(cardHost)
+        // As the app wires it, with no injected pick: a refresh of the card keeps its dots, and each new run in its place picks again
+        run.status = "Mulling"
+        let refreshedCard = snap(cardHost)
+        let nextCards = (0..<6).map { i -> NSBitmapImageRep? in
+            let next = Run("next \(i)", on: "local"); next.status = "Thinking"; c.run = next
+            cardHost.rootView = card(next)
+            return snap(cardHost)
+        }
+        let refreshDiff = diffPixels(lightCard, refreshedCard, in: dotsRect), refreshSeen = diffPixels(lightCard, refreshedCard)
+        let nextDiffs = nextCards.map { diffPixels(lightCard, $0, in: dotsRect) }
         wCard.orderOut(nil); wCard.contentView = nil
 
         check("session: DotField renders blue at its injected start dot, stays still under Reduce Motion, and re-inks on dark/light flip",
@@ -620,6 +610,8 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
               && tlBlue1 > 0.25 && brBlue1 < 0.1
               && brBlue2 > 0.25 && tlBlue2 < 0.1
               && animTlBlue > 0.25
-              && diffPixels(darkCard, lightCard) > 0)
+              && diffPixels(darkCard, lightCard, in: dotsRect) > 0)
+        check("session: a thinking card keeps its random dot when it refreshes, and each new run in its place picks its own",
+              refreshSeen > 0 && refreshDiff == 0 && !nextDiffs.contains(-1) && Set(nextDiffs).count > 1)
     }
 }

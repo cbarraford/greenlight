@@ -129,18 +129,13 @@ final class Core: ObservableObject {
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
-    @Published var stepInView: String?  // the step just picked on a time strip (PickedStep.place): the transcript scrolls to it
-    /// Closes any picked step on the active run or a reply's strip; returns true if a visible picked step was cleared.
+    @Published var stepInView: String?  // the step just picked on a line map (PickedStep.place): the transcript scrolls to it
+    /// Puts away the step picked on the active run's line map; true if it was in view (another look may have taken the map's place).
     @discardableResult
     func clearPickedStep() -> Bool {
-        var cleared = false
-        if let r = run, r.picked != nil { r.picked = nil; cleared = true }
-        for m in msgs where m.picked != nil {
-            m.picked = nil
-            if m.duration >= RunLook.record { cleared = true }
-        }
-        if cleared { stepInView = nil }
-        return cleared
+        guard let r = run, let i = r.picked else { return false }
+        r.picked = nil; stepInView = nil
+        return r.steps.indices.contains(i) && RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
     }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
