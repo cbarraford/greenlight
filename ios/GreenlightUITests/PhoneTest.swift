@@ -118,7 +118,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
             default: false
             }
-            return fine || known(issue) ? nil : "\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")"
+            return fine || known(issue) ? nil : "\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "(\(issue.detailedDescription))")"
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
         let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
@@ -209,8 +209,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         XCTAssertGreaterThan(bar.height, 20, "\(name): no tab bar", line: line)
         let screen = app.frame
         let above = CGRect(x: 0, y: screen.height * 0.25, width: screen.width, height: max(20, bar.minY - screen.height * 0.25 - 4))
-        // Skip the top 8 pt rim of the floating Liquid Glass pill, whose bevel refracts the edge just above the bar.
-        let below = CGRect(x: 0, y: bar.minY + 8, width: screen.width, height: max(10, screen.maxY - bar.minY - 8))
+        // Skip the top 16 pt bevel of the floating Liquid Glass pill, which refracts bright edges above bar.minY by up to ~19 RGB.
+        let below = CGRect(x: 0, y: bar.minY + 16, width: screen.width, height: max(10, screen.maxY - bar.minY - 16))
         // Drag in the right margin gutter (inside the 16 pt horizontal padding) so the gesture never lands on a button or left-edge back swipe.
         let from = app.coordinate(withNormalizedOffset: .init(dx: 0.97, dy: down ? 0.40 : 0.60))
         let to = app.coordinate(withNormalizedOffset: .init(dx: 0.97, dy: down ? 0.60 : 0.40))
