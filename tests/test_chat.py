@@ -7062,7 +7062,10 @@ def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
                   f"Watch {ref}? Or that?", f"I can watch {ref}. Or may I?",
                   f"Watch {ref} and should I?", f"Watch {ref}, or I can now?",
                   f"Watch {ref}, or this one?", f"Watch {ref}, or what about that?", f"Watch {ref}, or that too?",
-                  f"Which do you want, or watch {ref}?", f"If you want, or watch {ref}?", f"Which one, or watch {ref}?"):
+                  f"Which do you want, or watch {ref}?", f"If you want, or watch {ref}?", f"Which one, or watch {ref}?",
+                  "I'll hold it unless you want me to.", "I'll hold it until you want me to.",
+                  "Should I hold it unless you want me to?", f"Tell me if you want me to, or I can watch {ref}.",
+                  "Should I hold it (or do you want me to)?", f"Should I keep watching {ref} (or would you like me to)?"):
             assert chat.head_bound(lead + q), q
     # a choice that names its own action, declines, or picks among the action's targets stays free
     for q in (
@@ -7072,7 +7075,8 @@ def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
         "Which would you like: watch #42 or hold #42?", "Which should I watch: #42 or #43?",
         "Which should I watch, #42 or #43?",
         "Would you like me to:\n- watch #42, or\n- hold #42?", "Should I (for now) watch #42?", "I can, if you want, watch #42.",
-        "I can watch #42 if you want me to.", "Should I watch #42 if you want me to?", "Watch #42 or #43? Or both?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
+        "I can watch #42 if you want me to.", "Should I watch #42 if you want me to?", "Watch #42 or #43? Or both?",
+        "Turn full send on for #42 and #43, or just one of them?", "Turn full send on for #42 and #43, or all of them?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
         "Watch #42, ok?", "Watch #42 today or tomorrow?",
         "Turn full send on for #42 and #43? Both, or just one?", "Do you want me to: watch #42, or hold it?",
     ):
@@ -7088,6 +7092,9 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "it has yet to be reviewed", "there's no review of it", "I skipped reviewing it", "it's awaiting review",
         "it's pending review", "I still need to review it", "I haven't looked since the push",
         "it hasn't been checked by anyone", "I haven't looked closely at it", "I didn't look carefully at it",
+        "I haven't gotten around to checking it yet", "I haven't had a chance to take a look", "I haven't finished reading the diff",
+        "I haven't manually tested it", "nobody else has checked it", "it hasn't been thoroughly tested yet",
+        "I haven't had any time to check it", "I haven't re-checked it",
     ):
         for q in (f"bbbb999 just landed and {claim}. Approve !42?", f"bbbb999 just landed. {claim}. Approve !42?"):
             assert not chat._reply_reports_head(q, sha_b), q
@@ -7107,6 +7114,12 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "bbbb999 (old) => aaaa111. Approve !42?",
         "bbbb999 is the old head. Approve !42?",
         "bbbb999 is no longer the head. Approve !42?",
+        "The head moved bbbb999 -> new HEAD. Approve !42?",
+        "The head changed: bbbb999 is now aaaa111. Approve !42?",
+        "bbbb999 became aaaa111. Approve !42?",
+        "The head moved bbbb999 > aaaa111. Approve !42?",
+        "CI passed on bbbb999 (previous head of !42). Approve !42?",
+        "bbbb999 just landed. No code review yet. Approve !42?",
         "The base bbbb999 is behind. Approve !42?",
         "It sits on top of bbbb999. Approve !42?",
         "aaaa111 <- bbbb999. Approve !42?",
@@ -7151,8 +7164,12 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
     assert chat._reply_reports_head("The head moved bbbb999 -> aaaa111. Approve !42?", sha_a)
     assert chat._reply_reports_head(
         "I reviewed #43 at cccc333, and #42 replaced aaaa111 with bbbb999. Approve #42?", sha_b, target_ref="#42")
+    for q in ("I reviewed #42, which is stacked on #41, at the previous head aaaa111. Your push landed at bbbb999. Approve #42?",
+              "I reviewed #42 after #41 merged, at the previous head aaaa111. Your push landed at bbbb999. Approve #42?"):
+        assert not chat._reply_reports_head(q, sha_b, target_ref="#42"), q
     t0 = time.monotonic()
     chat._reply_reports_head("not " * 8000 + "bbbb999 ->" * 4000 + " Approve !42?", sha_b)
     chat.head_bound("do you want to, " * 4000 + "watch #42?")
     chat.head_bound("watch #42 or " * 4000 + "#43?")
+    chat.head_bound("Want me to watch #42" + " " * 32000 + "now?")
     assert time.monotonic() - t0 < 2
