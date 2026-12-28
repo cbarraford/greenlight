@@ -449,7 +449,7 @@ extension App {
             guard let self, let l else { return }
             let ws = q.targetWorkspaces
             self.syncQuestionsUI()
-            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
+            let payload: [String: Any] = ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                           "why": why as Any? ?? NSNull()].merging(l.core.hostFields(q)) { $1 }
             l.web.dashboardJS.answerState(payload)
         }

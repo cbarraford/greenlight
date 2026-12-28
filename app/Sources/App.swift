@@ -332,7 +332,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             guard let self else { return }
             let ws = q.targetWorkspaces
             self.syncQuestionsUI()  // immediately retire from bell, Decision Queue, Runway, Glance, menubar, and all windows
-            let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
+            let payload: [String: Any] = ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                           "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
