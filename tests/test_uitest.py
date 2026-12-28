@@ -607,6 +607,9 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
         if to not in ("reply", "asked", "count"):  # a reply ends the run on show
             assert ui.action("runDemo", to="off", look=style)["ok"]
         assert ui.action("runDemo", to=to)["ok"]
+        if to == "reply":  # finishing a run keeps its picked step open; Escape closes it
+            wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == 3, f"the {to} look keeps picked step, {style}")
+            press(ui, "key:escape@dashboard")
         wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look, {style}")
         time.sleep(1.3 if look == "screens" else 0.5)  # the cards settle (drawer, 320 ms), the four windows come up 240 ms apart
         if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two; the map's is between two stops

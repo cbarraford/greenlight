@@ -1549,7 +1549,17 @@ function newPane(tab, cmd, session = sid(), from){  // from: the pane whose live
       }
       reconnect(p, true); render();
     });
-    t.onResize(({cols, rows}) => { p.region = null; post({cmd: "size", id, cols, rows}) });  // the core drops its scroll region too
+    const origResize = t.resize.bind(t);
+    t.resize = (cols, rows) => {
+      p._resizeSnap = (cols !== t.cols || rows !== t.rows) && !t.wasmTerm.isAlternateScreen() && (p.osc8Rows?.size || p.linkStart)
+        ? snapshotLinksBeforeResize(p) : null;
+      try { return origResize(cols, rows) } finally { p._resizeSnap = null }
+    };
+    t.onResize(({cols, rows}) => {
+      p.region = null;
+      if (p._resizeSnap) remapLinksAfterResize(p, p._resizeSnap);
+      post({cmd: "size", id, cols, rows});
+    });  // the core drops its scroll region too
     // cmd is typed, as you would, when it fits the TTY's line: typed before the shell reads it, a line waits in a buffer that on
     // macOS holds 1024 bytes and drops the rest, Enter too. Longer (an agent's brief): the pane's session runs it (paneCmd's run),
     // sent again by a reconnect until paneCmd says it has it (RUN_MARK).
@@ -1892,8 +1902,8 @@ function reconnect(p, manual){
   p.dead = p.tmux = p.hist = false; p.kept = p.noCursor = p.c52 = null;
   p.control = p.linkStart = p.region = null; p.clips = p.wheel = 0; p.oscBuf = p.c52t = ""; p.dec = new TextDecoder();
   // A new PTY negotiates its modes again, including a live tmux reattach.
-  // Cancel partial escapes and leave alternate screen without destroying history.
-  p.t.write("\x18\x1b[?1049l\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
+  // Cancel partial escapes, leave alternate screen, and reset any scroll region without destroying history.
+  p.t.write("\x18\x1b[?1049l\x1b7\x1b[r\x1b8\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
   p.aliveT = setTimeout(() => { if (panes.has(p.id) && !p.dead) p.reconnN = 0 }, 5000);  // stable connection resets backoff (not ssh stderr)
   post(openMsg(p));
 }
@@ -6391,7 +6401,7 @@ function writeOutput(p, bytes, scrolled){
   let lost = 0;
   if (after < before || bytes.length > 128) {
     let lines = 0;
-    for (let i = bytes.indexOf(10); i >= 0; i = bytes.indexOf(10, i + 1)) lines++;
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10 || bytes[i] === 11 || bytes[i] === 12) lines++;
     const added = scrolled ?? start + lines - t.buffer.active.cursorY;
     if (after < before || (added > after - before && bytes.indexOf(27) < 0)) {
       lost = Math.min(before, Math.max(0, before - after + Math.max(0, added)));
@@ -6432,18 +6442,119 @@ function terminalControl(p, code){
     p.reply(`\x1b]11;rgb:${rgb}\x1b\\`);
   }
 }
+// Collect hyperlinked cells bottom-up (newest row first) so indices stay invariant under reflow and top scrollback eviction.
+function collectLinkTokens(t, fromRow, maxCount = Infinity){
+  const buf = t.buffer.active, total = t.getScrollbackLength() + t.rows, tokens = [];
+  for (let y = total - 1; y >= fromRow && tokens.length < maxCount; y--) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    for (let x = line.cells.length - 1; x >= 0 && tokens.length < maxCount; x--) {
+      const c = line.cells[x];
+      if (!c?.hyperlink_id || !c.codepoint) continue;
+      tokens.push({y, x0: x, x1: x + Math.max(1, c.width || 1) - 1});
+    }
+  }
+  return tokens;
+}
+function snapshotLinksBeforeResize(p){
+  const t = p.t, buf = t.buffer.active, total = t.getScrollbackLength() + t.rows;
+  let minRow = total;
+  for (const y of p.osc8Rows?.keys() || []) if (y < minRow) minRow = y;
+  if (p.linkStart && p.linkStart.row >= 0 && p.linkStart.row < minRow) minRow = p.linkStart.row;
+  if (minRow >= total) return null;
+  const tokens = collectLinkTokens(t, Math.max(0, minRow));
+  const atCell = new Map();
+  for (let i = 0; i < tokens.length; i++) atCell.set(`${tokens[i].y}:${tokens[i].x0}`, i);
+  const items = [];
+  for (const y of [...(p.osc8Rows?.keys() || [])].sort((a, b) => a - b)) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const rowLinks = [...p.osc8Rows.get(y)].sort((a, b) => a.x0 - b.x0);
+    for (const {x0, x1, label, uri} of rowLinks) {
+      if (line.translateToString(false, x0, x1 + 1) !== label) continue;
+      let startIdx = -1, endIdx = Infinity;
+      for (let x = x0; x <= x1; x++) {
+        const idx = atCell.get(`${y}:${x}`);
+        if (idx === undefined) continue;
+        if (idx > startIdx) startIdx = idx;
+        if (idx < endIdx) endIdx = idx;
+      }
+      if (startIdx < 0) continue;
+      const prev = items[items.length - 1];
+      let contiguous = false;
+      if (prev && prev.uri === uri && prev.endIdx === startIdx + 1) {
+        if (prev.lastY === y && x0 === prev.lastX1 + 1) contiguous = true;
+        else if (prev.lastY + 1 === y && line.isWrapped && x0 === 0) {
+          const prevLine = buf.getLine(prev.lastY);
+          contiguous = !!prevLine;
+          for (let x = prev.lastX1 + 1; contiguous && x < prevLine.cells.length; x++) {
+            const c = prevLine.cells[x];
+            if (c && c.codepoint && c.width !== 0) contiguous = false;
+          }
+        }
+      }
+      if (contiguous) { prev.endIdx = endIdx; prev.lastY = y; prev.lastX1 = x1 }
+      else items.push({uri, startIdx, endIdx, lastY: y, lastX1: x1});
+    }
+  }
+  let linkStart = null;
+  if (p.linkStart) {
+    const cur = t.wasmTerm.getCursor(), curRow = t.getScrollbackLength() + cur.y;
+    if (p.linkStart.row === curRow && p.linkStart.col === cur.x) {
+      linkStart = {mode: "cursor", uri: p.linkStart.uri};
+    } else {
+      let idx = -1;
+      for (let i = tokens.length - 1; i >= 0; i--) {
+        const tok = tokens[i];
+        if (tok.y > p.linkStart.row || (tok.y === p.linkStart.row && tok.x0 >= p.linkStart.col)) { idx = i; break }
+      }
+      linkStart = idx >= 0 ? {mode: "token", idx, uri: p.linkStart.uri} : {mode: "cursor", uri: p.linkStart.uri};
+    }
+  }
+  return {items, linkStart};
+}
+function remapLinksAfterResize(p, snap){
+  const t = p.t, buf = t.buffer.active;
+  let need = 0;
+  for (const it of snap.items) if (it.startIdx + 1 > need) need = it.startIdx + 1;
+  if (snap.linkStart?.mode === "token" && snap.linkStart.idx + 1 > need) need = snap.linkStart.idx + 1;
+  const tokens = need ? collectLinkTokens(t, 0, need) : [];
+  const rows = new Map();
+  for (const {uri, startIdx, endIdx} of snap.items) {
+    if (endIdx >= tokens.length) continue;
+    const from = Math.min(startIdx, tokens.length - 1);
+    let curY = -1, x0 = 0, x1 = -1;
+    const flush = () => {
+      if (curY < 0 || x1 < x0) return;
+      const line = buf.getLine(curY);
+      if (!line) return;
+      const links = rows.get(curY) || [];
+      links.push({x0, x1, label: line.translateToString(false, x0, x1 + 1), uri});
+      rows.set(curY, links);
+    };
+    for (let i = from; i >= endIdx; i--) {
+      const tok = tokens[i];
+      if (tok.y !== curY || tok.x0 > x1 + 1) { flush(); curY = tok.y; x0 = tok.x0; x1 = tok.x1 }
+      else { if (tok.x0 < x0) x0 = tok.x0; if (tok.x1 > x1) x1 = tok.x1 }
+    }
+    flush();
+  }
+  p.osc8Rows = rows;
+  if (snap.linkStart) {
+    if (snap.linkStart.mode === "cursor") {
+      const cur = t.wasmTerm.getCursor();
+      p.linkStart = {row: t.getScrollbackLength() + cur.y, col: cur.x, uri: snap.linkStart.uri};
+    } else if (snap.linkStart.idx < tokens.length) {
+      const tok = tokens[snap.linkStart.idx];
+      p.linkStart = {row: tok.y, col: tok.x0, uri: snap.linkStart.uri};
+    } else {
+      p.linkStart = null;
+    }
+  }
+}
 // The scroll region (CSI r) when it is only part of the screen. A resize or ESC c resets it.
 function partRegion(p){ const g = p.region; return g && (g.top > 0 || g.bottom < p.t.rows - 1) ? g : null }
-// tmux scrolls part of the screen without redrawing the text in it, so that text's links move here. `seq` is the bytes
-// that may scroll, `kind` their final letter: D line feed, M reverse index; S T L N are CSI S, T, L and M.
-function scrollLinks(p, seq, kind, n){
-  const t = p.t, y = t.wasmTerm.getCursor().y;
-  let {top, bottom} = partRegion(p) || {top: 0, bottom: t.rows - 1}, up = "DSN".includes(kind) ? n : -n;
-  if (kind === "D" && y !== bottom || kind === "M" && y !== top) up = 0;  // only moves the cursor
-  if (kind === "L" || kind === "N") { if (y < top || y > bottom) up = 0; else top = y }
-  up = Math.min(up, bottom - top + 1);
-  const was = t.getScrollbackLength(), sb = was - writeOutput(p, seq, top ? 0 : Math.max(0, up));
-  const grew = t.getScrollbackLength() - sb;  // rows that left the top may have gone to the history
+function shiftLinks(p, top, bottom, up, sb, grew){
   if (!up && !grew) return;
   const to = row => {
     const at = row - sb, now = at - up;
@@ -6456,6 +6567,60 @@ function scrollLinks(p, seq, kind, n){
   p.osc8Rows = rows;
   if (p.linkStart) p.linkStart.row = to(p.linkStart.row);
 }
+// tmux scrolls part of the screen without redrawing the text in it, so that text's links move here. `seq` is the bytes
+// that may scroll, `kind` is the VT scroll op: IND (LF/VT/FF/ESC D/E), RI (ESC M), SU (CSI S), SD (CSI T), IL (CSI L), DL (CSI M).
+const CSI_SCROLL = {83: "SU", 84: "SD", 76: "IL", 77: "DL"};
+function scrollLinks(p, seq, kind, n){
+  const t = p.t, y = t.wasmTerm.getCursor().y;
+  let {top, bottom} = partRegion(p) || {top: 0, bottom: t.rows - 1}, up = (kind === "IND" || kind === "SU" || kind === "DL") ? n : -n;
+  if (kind === "IND" && y !== bottom || kind === "RI" && y !== top) up = 0;  // only moves the cursor
+  if (kind === "IL" || kind === "DL") { if (y < top || y > bottom) up = 0; else top = y }
+  up = Math.min(up, bottom - top + 1);
+  const was = t.getScrollbackLength(), sb = was - writeOutput(p, seq, top ? 0 : Math.max(0, up));
+  const grew = t.getScrollbackLength() - sb;  // rows that left the top may have gone to the history
+  shiftLinks(p, top, bottom, up, sb, grew);
+}
+// Write plain (non-escape, non-LF/VT/FF) bytes while tracking printable auto-wrap scrolls at the bottom of a scroll region or alternate screen.
+function writePlainScrolled(p, bytes, from, to){
+  if (to <= from) return;
+  const t = p.t, alt = t.wasmTerm.isAlternateScreen(), region = partRegion(p) || (alt ? {top: 0, bottom: t.rows - 1} : null);
+  const slice = bytes.subarray(from, to);
+  if (!region || !t.getMode(7)) { writeOutput(p, slice); return }
+  const cur0 = t.wasmTerm.getCursor();
+  if (cur0.y > region.bottom) { writeOutput(p, slice); return }
+  const rem = (region.bottom - cur0.y) * t.cols + Math.max(0, t.cols - 1 - cur0.x);
+  if (slice.indexOf(9) < 0 && slice.length <= rem) { writeOutput(p, slice); return }
+  let pos = from;
+  while (pos < to) {
+    const cur = t.wasmTerm.getCursor();
+    if (cur.y > region.bottom) { writeOutput(p, bytes.subarray(pos, to)); break }
+    if (cur.y < region.bottom || cur.x < t.cols - 2) {
+      const safe = (region.bottom - cur.y) * t.cols + Math.max(0, t.cols - 2 - cur.x);
+      let end = pos;
+      while (end < to && end - pos < safe && bytes[end] !== 9 && bytes[end] < 0x80) end++;
+      if (end > pos) { writeOutput(p, bytes.subarray(pos, end)); pos = end; continue }
+    }
+    const b0 = bytes[pos];
+    const len = b0 < 0x80 ? 1 : (b0 & 0xe0) === 0xc0 ? 2 : (b0 & 0xf0) === 0xe0 ? 3 : 4;
+    const end = Math.min(to, pos + len);
+    const printable = b0 >= 32 && b0 !== 127;
+    if (!printable || cur.y !== region.bottom || cur.x < t.cols - 2) {
+      writeOutput(p, bytes.subarray(pos, end));
+    } else {
+      const was = t.getScrollbackLength(), wasWrapped = t.wasmTerm.isRowWrapped(region.bottom);
+      const lost0 = writeOutput(p, bytes.subarray(pos, end), 0);
+      const afterCur = t.wasmTerm.getCursor();
+      const wrapped = afterCur.y === region.bottom && (afterCur.x < cur.x || (t.cols <= 2 && t.wasmTerm.isRowWrapped(region.bottom) && (!wasWrapped || afterCur.x === cur.x)));
+      if (wrapped) {
+        const afterSb = t.getScrollbackLength();
+        let lost = lost0;
+        if (!region.top && !alt && was && afterSb <= was) { trimHistory(p, 1); lost += 1 }
+        shiftLinks(p, region.top, region.bottom, 1, was - lost, afterSb - (was - lost));
+      }
+    }
+    pos = end;
+  }
+}
 const STREAM_DEC = new TextDecoder();
 function writeStream(p, bytes){
   // Write the raw bytes untouched. Split only at link boundaries, queries and
@@ -6463,16 +6628,24 @@ function writeStream(p, bytes){
   // order with the core's DSR.
   let start = 0, c = p.control;
   const linked = () => p.osc8Rows?.size || p.linkStart;
+  const trackScroll = () => linked() && (partRegion(p) || p.t.wasmTerm.isAlternateScreen());
+  const flushPlain = to => {
+    if (to <= start) return;
+    if (trackScroll()) writePlainScrolled(p, bytes, start, to);
+    else writeOutput(p, bytes.subarray(start, to));
+    start = to;
+  };
   const scroll = (from, end, kind, n) => {
-    if (from > start) writeOutput(p, bytes.subarray(start, from));
+    if (from > start) flushPlain(from);
     scrollLinks(p, bytes.subarray(Math.max(start, from), end), kind, n); start = end;
   };
   for (let i = 0; i < bytes.length; i++) {
     if (!c) {
-      if (linked() && partRegion(p)) while (i < bytes.length && bytes[i] !== 27 && bytes[i] !== 10) i++;
+      if (trackScroll()) while (i < bytes.length && bytes[i] !== 27 && bytes[i] !== 10 && bytes[i] !== 11 && bytes[i] !== 12) i++;
       else i = bytes.indexOf(27, i);
       if (i < 0 || i >= bytes.length) break;
-      if (bytes[i] === 10) { scroll(i, i + 1, "D", 1); continue }
+      if (bytes[i] === 10 || bytes[i] === 11 || bytes[i] === 12) { scroll(i, i + 1, "IND", 1); continue }
+      if (i > start && trackScroll()) flushPlain(i);
       c = {type: "", data: []};
       continue;
     }
@@ -6481,9 +6654,15 @@ function writeStream(p, bytes){
     if (!c.type) {
       if (n === 27) continue;
       c.type = String.fromCharCode(n);
-      if (c.type === "c") p.region = null;
-      if ("DEM".includes(c.type) && linked()) scroll(i - 1, i + 1, c.type === "M" ? "M" : "D", 1);
-      if (!"[]P^_X".includes(c.type)) c = null;
+      if (c.type === "c") {
+        writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
+        p.region = null; p.osc8Rows?.clear(); p.linkStart = null;
+      }
+      if ("DEM".includes(c.type) && linked()) scroll(i - 1, i + 1, c.type === "M" ? "RI" : "IND", 1);
+      if (!"[]P^_X".includes(c.type)) {
+        if (start <= i && trackScroll()) { writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1 }
+        c = null;
+      }
       continue;
     }
     if (c.type === "[") {
@@ -6510,20 +6689,27 @@ function writeStream(p, bytes){
       if (m && n === 114) {
         const top = (+m[1] || 1) - 1, bottom = Math.min(+m[2] || rows, rows) - 1;
         if (top < bottom) p.region = {top, bottom};  // the core ignores any other
-      } else if (m && m[2] === undefined && linked()) scroll(i - c.data.length - 1, i + 1, n === 77 ? "N" : String.fromCharCode(n), +m[1] || 1);
+        writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
+      } else if (m && m[2] === undefined && linked()) scroll(i - c.data.length - 1, i + 1, CSI_SCROLL[n], +m[1] || 1);
     }
-    if ((c.type === "[" && "ctJl".includes(String.fromCharCode(n))) ||
+    if ((c.type === "[" && "ctJlh".includes(String.fromCharCode(n))) ||
         c.type === "]" && !c.ignore && c.data.length <= 4096) {
       const code = c.type + STREAM_DEC.decode(new Uint8Array(c.data));
       if (code.startsWith("]8;") || code === "]11;?" || /^\[(?:>?0?c|18t|[23]J|\?1049l)$/.test(code)) {
         writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
         terminalControl(p, code);
+      } else if (/^\[\?(?:47|1047|1049)h$/.test(code)) {
+        writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1;
       }
     }
+    if (start <= i && trackScroll()) { writeOutput(p, bytes.subarray(start, i + 1)); start = i + 1 }
     c = null;
   }
   p.control = c;
-  if (start < bytes.length) writeOutput(p, bytes.subarray(start));
+  if (start < bytes.length) {
+    if (!c && trackScroll()) writePlainScrolled(p, bytes, start, bytes.length);
+    else writeOutput(p, bytes.subarray(start));
+  }
 }
 function feedOne(p, b, deferRender){
   writeStream(p, b); p.out = Date.now();

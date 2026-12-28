@@ -27,6 +27,8 @@ final class UITestServer {
     private var listenFD: Int32 = -1
     private var stopped = false
     private var lastActivity = Date()
+    var lastActivityDate: Date { stateLock.withLock { lastActivity } }
+    var requestHandlerOverride: (([String: Any], @escaping ([String: Any]) -> Void) -> Void)?
     private var watchdogTimer: DispatchSourceTimer?
     private let watchdogQ = DispatchQueue(label: "dev.greenlight.uitest.watchdog", qos: .utility)
 
@@ -293,9 +295,12 @@ final class UITestServer {
         func get() -> [String: Any] { lock.lock(); defer { lock.unlock() }; return value }
     }
 
-    private func handleClient(_ fd: Int32) {
-        defer { close(fd) }
+    func handleClient(_ fd: Int32) {
         stateLock.withLock { lastActivity = Date() }
+        defer {
+            stateLock.withLock { lastActivity = Date() }
+            close(fd)
+        }
         var tv = timeval(tv_sec: 10, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -320,15 +325,22 @@ final class UITestServer {
         }
         let sem = DispatchSemaphore(value: 0)
         let box = ReplyBox()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let app = self.app else {
-                box.set(["ok": false, "error": "app gone"])
-                sem.signal()
-                return
-            }
-            self.dispatch(req, app: app) { out in
+        if let override = requestHandlerOverride {
+            override(req) { out in
                 box.set(out)
                 sem.signal()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let app = self.app else {
+                    box.set(["ok": false, "error": "app gone"])
+                    sem.signal()
+                    return
+                }
+                self.dispatch(req, app: app) { out in
+                    box.set(out)
+                    sem.signal()
+                }
             }
         }
         _ = sem.wait(timeout: .now() + 30)

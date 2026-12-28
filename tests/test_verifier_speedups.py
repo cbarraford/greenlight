@@ -793,3 +793,46 @@ def test_tryout_budget_deadline_edge_cases(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(TimeoutError, match="inner"), tryout._try_acquire_slot(tmp_path, 1, 1, "x", deadline=time.monotonic() + 10) as got:
         assert got is True
         raise TimeoutError("inner")
+
+
+def test_run_proc_with_cancel_shared_by_gate_and_group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shared _run_proc_with_cancel powers both _run_gate_cancellable (bounded tail) and _run_group_with_cancel."""
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path / "gl"))
+    import tryout
+
+    # 1. _run_group_with_cancel: normal exit, cancel, and timeout.
+    ev = threading.Event()
+    rc, out, err, timed_out, aborted = tryout._run_group_with_cancel(
+        [sys.executable, "-c", "import sys; print('hello'); print('oops', file=sys.stderr)"],
+        cwd=tmp_path, timeout=10, cancel_event=ev,
+    )
+    assert rc == 0 and out.strip() == "hello" and err.strip() == "oops" and not timed_out and not aborted
+
+    ev_cancel = threading.Event()
+    threading.Timer(0.15, ev_cancel.set).start()
+    rc_c, _o, _e, to_c, ab_c = tryout._run_group_with_cancel(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=tmp_path, timeout=10, cancel_event=ev_cancel,
+    )
+    assert rc_c == 130 and ab_c is True and to_c is False
+
+    rc_t, _o2, _e2, to_t, ab_t = tryout._run_group_with_cancel(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=tmp_path, timeout=1, cancel_event=threading.Event(),
+    )
+    assert to_t is True and ab_t is False and rc_t != 0
+
+    # 2. _run_gate_cancellable: preserves bounded tail read on >200KB output and fail-fast cancellation.
+    t0 = time.monotonic()
+    big = tryout._run_gate_cancellable(
+        tmp_path, "lint", [sys.executable, "-c", "print('X' * 200000); import sys; sys.exit(1)"],
+        dict(os.environ), 10, threading.Event(), t0,
+    )
+    assert big["ok"] is False and big["rc"] == 1 and len(big["detail"]) <= 240
+
+    ev_pre = threading.Event()
+    ev_pre.set()
+    aborted_gate = tryout._run_gate_cancellable(
+        tmp_path, "lint", [sys.executable, "-c", "print('never')"], dict(os.environ), 10, ev_pre, time.monotonic(),
+    )
+    assert aborted_gate["aborted"] is True and aborted_gate["rc"] == 130

@@ -6742,6 +6742,218 @@ test("host sidebar row updates bell indicator via _rowSig and OverlayStack handl
   await page.evaluate(() => { OverlayStack.pop("test-esc-child"); delete window._ovEvents; delete window._ovEscEvents; });
 });
 
+test("OSC 8 links reposition across narrowing and widening resize, including wrapped links and open linkStart (1171.1)", async page => {
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    const linkAt = (absRow, col) => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength();
+      const vy = absRow - (sb - Math.floor(t.viewportY || 0));
+      if (vy < 0 || vy >= t.rows) return null;
+      return cellLinkAt(p, {clientX: r.left + (col + .5) * t.renderer.charWidth, clientY: r.top + (vy + .5) * t.renderer.charHeight})?.url || null;
+    };
+    const scanAll = () => {
+      const sb = t.getScrollbackLength(), total = sb + t.rows, found = [];
+      for (let y = 0; y < total; y++) {
+        const l = t.buffer.active.getLine(y);
+        if (!l) continue;
+        const text = l.translateToString(true);
+        const urls = (p.osc8Rows?.get(y) || []).map(x => `${x.label}@${x.x0}-${x.x1}=${x.uri.split("/").pop()}`);
+        if (urls.length) found.push(`${y}:${text.trim()}[${urls.join(",")}]`);
+      }
+      return found;
+    };
+    t.resize(40, 10);
+    feed("\x1b[r\x1b[2J\x1b[H");
+    feed("A".repeat(30) + "\r\n");
+    feed("\x1b]8;;https://example.org/first\x1b\\docs\x1b]8;;\x1b\\ 1\r\n");
+    feed("B".repeat(18) + "\x1b]8;;https://example.org/wrapped\x1b\\link2\x1b]8;;\x1b\\\r\n");
+    feed("C".repeat(30) + "\r\n");
+    feed("\x1b]8;;https://example.org/third\x1b\\docs\x1b]8;;\x1b\\ 3\r\n");
+    // Open an unclosed OSC 8 link before narrowing, then close it after narrowing.
+    feed("\x1b]8;;https://example.org/open\x1b\\pending");
+    t.resize(20, 10);
+    feed("Link\x1b]8;;\x1b\\");
+    const narrowMap = scanAll();
+    const sbNarrow = t.getScrollbackLength();
+    const narrowClicks = [
+      linkAt(sbNarrow + 2, 1),   // docs 1 moved down below wrapped A line
+      linkAt(sbNarrow + 3, 18),  // first half "li" of wrapped link2
+      linkAt(sbNarrow + 4, 1),   // second half "nk2" of wrapped link2
+      linkAt(sbNarrow + 7, 1),   // docs 3 moved down below wrapped C line
+      linkAt(sbNarrow + 8, 2),   // open linkStart repositioned and closed after resize
+    ];
+    t.resize(40, 10);
+    const sbWide = t.getScrollbackLength();
+    const wideClicks = [
+      linkAt(sbWide + 1, 1),    // docs 1 back on row 1
+      linkAt(sbWide + 2, 20),   // link2 rejoined on row 2
+      linkAt(sbWide + 4, 1),    // docs 3 back on row 4
+      linkAt(sbWide + 5, 2),    // pendingLink on row 5
+    ];
+    return {narrowMap, narrowClicks, wideClicks};
+  });
+  assert.deepEqual(got.narrowClicks, [
+    "https://example.org/first",
+    "https://example.org/wrapped",
+    "https://example.org/wrapped",
+    "https://example.org/third",
+    "https://example.org/open",
+  ], "narrowed links remain clickable at their reflowed rows: " + JSON.stringify(got.narrowMap));
+  assert.deepEqual(got.wideClicks, [
+    "https://example.org/first",
+    "https://example.org/wrapped",
+    "https://example.org/third",
+    "https://example.org/open",
+  ], "widened links remain clickable at their unwrapped rows");
+});
+
+test("scrollLinks clamps oversized CSI S counts to region height under scrollback growth and eviction (1171.2)", async page => {
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t;
+    const enc = s => new TextEncoder().encode(s);
+    const runCase = (beforeSb, afterSb) => {
+      let sb = beforeSb;
+      const fake = {
+        region: {top: 0, bottom: 9},
+        osc8Rows: new Map([
+          [50, [{x0: 0, x1: 3, label: "hist", uri: "https://example.org/hist"}]],
+          [beforeSb + 2, [{x0: 0, x1: 3, label: "inrg", uri: "https://example.org/inrg"}]],
+          [beforeSb + 11, [{x0: 0, x1: 3, label: "belw", uri: "https://example.org/belw"}]],
+        ]),
+        linkStart: {row: beforeSb + 11, col: 0, uri: "https://example.org/open"},
+        t: {
+          rows: 14, cols: 40, viewportY: 0,
+          getScrollbackLength: () => sb,
+          write: () => { sb = afterSb },
+          wasmTerm: {getCursor: () => ({x: 0, y: 0}), isAlternateScreen: () => false},
+          buffer: {active: {cursorY: 0}},
+          selectionManager: {},
+        },
+      };
+      scrollLinks(fake, enc("\x1b[99S"), "SU", 99);
+      return {
+        rows: [...fake.osc8Rows.entries()].map(([y, ls]) => [y, ls[0].uri.split("/").pop()]),
+        linkStartRow: fake.linkStart.row,
+      };
+    };
+    return {
+      // 10 lines pushed into scrollback without eviction: in-region row 3 lands at 102, not 13.
+      growth: runCase(100, 110),
+      // 10 lines pushed and 30 evicted (before=100, after=80): hist 50->20, inrg 102->72, belw 111->91.
+      eviction: runCase(100, 80),
+    };
+  });
+  assert.deepEqual(got.growth, {
+    rows: [[50, "hist"], [102, "inrg"], [121, "belw"]],
+    linkStartRow: 121,
+  }, "oversized CSI 99S in 10-row region clamps scrollback shift to 10");
+  assert.deepEqual(got.eviction, {
+    rows: [[20, "hist"], [72, "inrg"], [91, "belw"]],
+    linkStartRow: 91,
+  }, "oversized CSI 99S under eviction trims only actual region height, preserving scrollback and in-region links");
+});
+
+test("OSC 8 links track auto-wrap, VT/FF, alternate screen scrolling, ESC c reset, and reconnect CSI r (1171.3)", async page => {
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    const link = n => `\x1b[${n};1H\x1b]8;;https://example.org/${n}\x1b\\docs\x1b]8;;\x1b\\ ${n}.`;
+    const look = () => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength(), rows = [];
+      for (let y = 0; y < t.rows; y++) {
+        const text = t.buffer.active.getLine(sb + y).translateToString(true);
+        const url = cellLinkAt(p, {clientX: r.left + 1.5 * t.renderer.charWidth, clientY: r.top + (y + .5) * t.renderer.charHeight})?.url || "";
+        if (text.startsWith("docs") || url) rows.push(`${text.slice(5, -1)}=${url.split("/").pop()}@${y + 1}`);
+      }
+      return rows.join(" ");
+    };
+    t.resize(20, 12);
+    // 1. Auto-wrap at the bottom of a scroll region (2..8): printable bytes wrap twice, scrolling rows 3 & 6 up by 2.
+    feed("\x1b[r\x1b[2J" + [3, 6, 10].map(link).join(""));
+    feed("\x1b[2;8r\x1b[8;1H" + "x".repeat(42));
+    const autoWrap = look();
+
+    // 2. VT (0x0b) and FF (0x0c) scroll a partial region like LF.
+    feed("\x1b[r\x1b[2J" + [3, 6, 10].map(link).join(""));
+    feed("\x1b[2;8r\x1b[8;1H\x0b\x0c");
+    const vtFf = look();
+
+    // 3. Full-screen alternate screen scrolling (scrollback stays 0) via LF, VT/FF, auto-wrap, and CSI S.
+    feed("\x1b[r\x1b[?1049h\x1b[2J" + [3, 6, 9].map(link).join(""));
+    feed(`\x1b[${t.rows};1H\n\x0b`);
+    const altLf = look(), altSb = t.getScrollbackLength();
+    feed(`\x1b[${t.rows};1H` + "z".repeat(22));
+    const altWrap = look();
+    feed("\x1b[?1049l");
+
+    // 4. ESC c (RIS) clears osc8Rows and linkStart completely.
+    feed("\x1b[r\x1b[2J" + link(3) + "\x1b]8;;https://example.org/open\x1b\\open");
+    const beforeRis = [p.osc8Rows.size > 0, !!p.linkStart];
+    feed("\x1bc");
+    const afterRis = [p.osc8Rows.size, p.linkStart];
+
+    // 5. reconnect sends CSI r so the WASM core resets any prior partial scroll region.
+    feed("\x1b[2;5r\x1b[3;1HROW3");
+    term.exited(p.id, 255);
+    reconnect(p, true);
+    feed("\x1b[5;1H\n");
+    const afterReconnectCursorY = t.wasmTerm.getCursor().y;  // row 6 (y=5) if region was reset; stayed y=4 if core kept 2..5r
+
+    return {autoWrap, vtFf, altLf, altSb, altWrap, beforeRis, afterRis, afterReconnectCursorY};
+  });
+  assert.equal(got.autoWrap, "6=6@4 10=10@10", "auto-wrap at region bottom shifts in-region links and keeps below-region links");
+  assert.equal(got.vtFf, "6=6@4 10=10@10", "VT and FF scroll links in a partial region like LF");
+  assert.equal(got.altSb, 0, "alternate screen keeps scrollback at 0");
+  assert.equal(got.altLf, "3=3@1 6=6@4 9=9@7", "full-screen alternate-screen LF/VT shifts OSC 8 links");
+  assert.equal(got.altWrap, "6=6@3 9=9@6", "full-screen alternate-screen auto-wrap shifts OSC 8 links");
+  assert.deepEqual(got.beforeRis, [true, true]);
+  assert.deepEqual(got.afterRis, [0, null], "ESC c clears osc8Rows and linkStart");
+  assert.equal(got.afterReconnectCursorY, 5, "reconnect resets the WASM core's scroll region with CSI r");
+});
+
+test("OSC 8 resize does not merge separate same-URI links across unlinked text (1171.4)", async page => {
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    const linkAt = (absRow, col) => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength();
+      const vy = absRow - (sb - Math.floor(t.viewportY || 0));
+      if (vy < 0 || vy >= t.rows) return null;
+      return cellLinkAt(p, {clientX: r.left + (col + .5) * t.renderer.charWidth, clientY: r.top + (vy + .5) * t.renderer.charHeight})?.url || null;
+    };
+    const uri = "https://example.org/same";
+    t.resize(40, 10);
+    feed("\x1b[r\x1b[2J\x1b[H");
+    feed(`\x1b]8;;${uri}\x1b\\first\x1b]8;;\x1b\\ plain middle \x1b]8;;${uri}\x1b\\second\x1b]8;;\x1b\\`);
+    // Narrow so the row wraps, then widen back to 40 cols.
+    t.resize(16, 10);
+    const sbNarrow = t.getScrollbackLength();
+    const narrow = [
+      linkAt(sbNarrow + 0, 1),   // "first"
+      linkAt(sbNarrow + 0, 8),   // "plain"
+      linkAt(sbNarrow + 1, 0),   // wrapped middle text
+      linkAt(sbNarrow + 1, 6),   // "second"
+    ];
+    t.resize(40, 10);
+    const sbWide = t.getScrollbackLength();
+    const wide = [
+      linkAt(sbWide + 0, 1),     // "first" (cols 0..4)
+      linkAt(sbWide + 0, 8),     // "plain" (cols 6..10)
+      linkAt(sbWide + 0, 14),    // "middle" (cols 12..17)
+      linkAt(sbWide + 0, 21),    // "second" (cols 19..24)
+    ];
+    // Overwrite/mutate the unlinked middle text in place: both separate links must remain valid and clickable.
+    feed("\x1b[1;7HCHANGED TEXT");
+    const afterMutate = [
+      linkAt(sbWide + 0, 1),     // "first"
+      linkAt(sbWide + 0, 8),     // "CHANGED"
+      linkAt(sbWide + 0, 21),    // "second"
+    ];
+    return {uri, narrow, wide, afterMutate};
+  });
+  assert.deepEqual(got.narrow, [got.uri, null, null, got.uri], "narrowed same-URI links keep unlinked middle unclickable");
+  assert.deepEqual(got.wide, [got.uri, null, null, got.uri], "widened same-URI links keep unlinked middle unclickable");
+  assert.deepEqual(got.afterMutate, [got.uri, null, got.uri], "mutating unlinked middle text leaves both same-URI links valid");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

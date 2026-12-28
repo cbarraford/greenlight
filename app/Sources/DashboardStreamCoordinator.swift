@@ -1123,8 +1123,8 @@ final class DashboardStreamCoordinator {
     }
 
     func terminateHungTreeFetches() {
-        if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }
-        if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }
+        if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { terminateProcessGroup(p) }
+        if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { terminateProcessGroup(p) }
     }
 
     func stopAll() {
