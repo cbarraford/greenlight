@@ -174,6 +174,14 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .back{background:none;color:var(--text2);padding:0 var(--sp-2) 0 var(--sp-1);font-size:var(--fs-3)} .back:hover:not(:disabled){color:var(--text)}
 main{flex-grow:1;position:relative;overflow:auto}
 body.hasdock main{padding-right:var(--dock-w)}
+/* Coming back: what needs you and what changed since your last visit, beside the board; a narrow window puts it above */
+#cback{display:none} body.hascback #cback{display:flex;flex-direction:column;gap:var(--ds-space-16);flex:0 1 auto;max-height:50%;overflow:auto;margin:var(--ds-space-16) var(--ds-space-16) 0;padding:var(--ds-space-16);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface)}
+body.hasdock #cback{margin-right:calc(var(--dock-w) + var(--ds-space-16))}
+#cback h1{font:var(--ds-type-title)} #cback :is(h1,h2,p,ul){margin:0} #cback p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)} #cback .rwycard{gap:var(--ds-space-12);margin:0;padding:0;border:0;background:none} #cback .rwyopt{grid-template-columns:minmax(0,1fr)}
+#cback ul{display:flex;flex-direction:column;gap:var(--ds-space-12);padding:0;list-style:none} #cback li{display:grid;grid-template-columns:12px minmax(0,1fr) auto;gap:0 var(--ds-space-8);align-items:baseline;font:var(--ds-type-body)} #cback li .ic,#cback li time,#cback li small{color:var(--ds-fg-muted)}
+#cback li time{font:var(--ds-type-caption);font-variant-numeric:tabular-nums} #cback li small{grid-column:2/-1;font:var(--ds-type-caption);overflow-wrap:anywhere} #cback li span{overflow-wrap:anywhere}
+#cback hr{width:100%;margin:0;border:0;border-top:1px solid var(--ds-border-default)} #cback footer{position:sticky;bottom:calc(-1*var(--ds-space-16));margin:0 0 calc(-1*var(--ds-space-16));padding:var(--ds-space-12) 0;background:var(--ds-bg-surface);display:flex;align-items:center;gap:var(--ds-space-8);color:var(--ds-fg-muted);font:var(--ds-type-caption)} #cback footer .btn:first-of-type{margin-left:auto}
+@media (min-width:960px){body.hascback #cback{position:absolute;z-index:2;top:calc(var(--bar-h) + var(--ds-space-24));left:var(--ds-space-24);width:400px;max-height:calc(100% - var(--bar-h) - 80px);box-sizing:border-box;margin:0} body.hascback #main{margin-left:424px}}
 
 /* footer: status only */
 .foot .fst{display:inline-flex;align-items:center;gap:var(--sp-1);white-space:pre} .foot .fst .sh,.foot.tight .fst .lbl{display:none} .foot.tight .fst .sh{display:inline} .foot.tighter .fst:not(.ask),.foot.tightest .scan,.foot.tightest .scanerr .scanfix{display:none}
@@ -1527,6 +1535,7 @@ body:has(>main.ov){background:var(--canvas)}
 </head>
 <body>
 <div class="bar" id="bar"></div>
+<section id="cback" aria-label="Since you were last here"></section>
 <main id="main" class="ov"><div class="empty" role="status"><span class="ehex wait" aria-hidden="true"><i class="spin"></i></span><h2 class="eh sm">Connecting</h2><p class="ep">Loading your workspaces and agent activity.</p><small class="etry"></small></div></main>
 <div id="hexfx" aria-hidden="true"></div>
 <div class="foot" id="foot"></div>
@@ -3589,12 +3598,8 @@ function setPathFilter(r, repos, dirs){
   ui.pathSet = Array.isArray(r) ? new Set(r) : null;
   ui.repoSet = Array.isArray(ui.repos) ? new Set(ui.repos) : null;
 }
-function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
+function barTail(){  // the chat toggle; what waits on you is in the menu bar and the Decision Queue (⌘⇧U); new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
-    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: e => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle(false, e.currentTarget) },  // the bell is the Decision Queue: every gate waiting on you
-        title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
-      bellSvg(16, !!n),
-      n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
     ui.only ? null : h("button", {id:"bar-chat", class:"btn ico" + (ui.chat.open ? " on" : ""), "aria-pressed": String(ui.chat.open), onclick: () => post({cmd:"toggleChat"}),
         title: (ui.chat.open ? "Hide" : "Show") + " the chat  ⌘⇧C",
         "aria-label": ui.chat.open ? "Hide the chat" : `Show the chat${ui.chat.n ? `, ${ui.chat.n} new` : ""}`},
@@ -7334,9 +7339,78 @@ function sendNotes(){
 }
 const setLiveGoal = (p, g) => { const raw = puckOf(p.name, true); rememberRow(raw); p.goal_live = g; if (raw) raw.goal_live = g; searchStale() };
 // dash.py tree diff|goal|hold|info|rm|feedback answered (mc.tree): each lands on the page that asked, if it's still open
+/* ---------- Coming back: Center opens with what needs you and what changed since your last visit ----------
+   Each machine keeps the last visit and works out what changed (brief.coming_back), so your phone and Mac agree. It's asked only when
+   you arrive: at launch, or back after BACK_GAP away. Nothing appears while you sit here. Until Got it, the last visit stays where it was. */
+const BACK_GAP = 900, BACK_AT = "/center", BACK_SHOWN = 5;
+ui.back = {on: false, got: {}, reqs: new Map(), req: 0, left: 0, told: 0, begun: false, sig: ""};  // got: each machine's answer; left: when you left (0: here); told: when the last visit was last saved
+const backOwn = () => !ui.only && shows("hex"), backHere = () => document.hasFocus() && document.visibilityState === "visible";
+function backAsk(text){
+  for (const [id, r] of ui.back.reqs) if (Date.now() - r.at > 60e3) ui.back.reqs.delete(id);  // that machine never answered
+  for (const {host} of halves(ui.snap)) {
+    const req = ++ui.back.req;
+    if (text === "look") ui.back.reqs.set(req, {host: host || "", at: Date.now()});
+    post({cmd: "tree", op: "back", path: BACK_AT, text, req, ...(host ? {host} : {})});
+  }
+}
+function backSeen(every = 60e3){  // your visit so far has been seen. ponytail: at most once a minute, so what changed in its last minute may be listed again
+  const b = ui.back, now = Date.now();
+  if (!b.begun || b.on || b.reqs.size || !ui.decisions || now - b.told < every) return;
+  b.told = now; b.got = {}; backAsk("seen");
+}
+function backLeft(){ if (!ui.back.left) { ui.back.left = Date.now(); if (ui.snap && backOwn()) backSeen() } }
+function backArrived(){
+  const b = ui.back, gone = b.left && Date.now() - b.left;
+  b.left = 0;
+  if (gone >= BACK_GAP * 1000 && ui.snap && backOwn()) backAsk("look");
+}
+function backTick(){  // each snapshot
+  if (!ui.snap || !backOwn()) return;
+  if (!ui.back.begun) { ui.back.begun = true; backAsk("look") }
+  else if (backHere()) backSeen(300e3);  // a long visit that ends in a quit was still a visit
+}
+function backTold(o){
+  const b = ui.back, r = b.reqs.get(o.req);
+  if (!r) return;
+  b.reqs.delete(o.req);
+  if (o.error || !o.ok) return;
+  b.got[r.host] = {since: num(o.since), away: num(o.away), at: num(o.since) + num(o.away), items: arr(o.items), more: num(o.more), handled: num(o.handled)};
+  render();
+}
+const backAsks = () => dqRanked(dqLive()).filter(it => it.tier !== "info");
+function backDone(){ const b = ui.back; b.on = false; b.got = {}; b.told = Date.now(); b.reqs.clear(); backAsk("seen"); render() }
+function backItems(got){  // newest first; a PR both machines saw merge is one change
+  const seen = new Set();
+  return got.flatMap(g => g.items).sort((a, b) => num(b.ts) - num(a.ts)).filter(x => { const k = `${x.ws}\n${x.text}`; return !seen.has(k) && seen.add(k) });
+}
+function renderBack(){
+  const b = ui.back, el = document.getElementById("cback"), got = Object.values(b.got).filter(g => g.away >= BACK_GAP), items = backItems(got), asks = got.length ? backAsks() : [];
+  if (!b.on && (items.length || asks.some(it => got.some(g => it.ts > g.since && it.ts <= g.at)))) b.on = true;  // a question you had already seen isn't news
+  else if (b.on && !items.length && !asks.length) { b.on = false; b.got = {}; b.told = 0 }  // its one question is answered: nothing left to read
+  const show = b.on && !ui.page && ui.view !== "runway" && backOwn();
+  document.body.classList.toggle("hascback", show);
+  if (!show) { b.sig = ""; return el.replaceChildren() }
+  const ask = asks[0], card = ask && runwayDecision(ask, null, false), n = asks.length, since = Math.min(...got.map(g => g.since)), now = Date.now() / 1000;
+  const more = got.reduce((t, g) => t + g.more, 0) + Math.max(0, items.length - BACK_SHOWN), handled = got.reduce((t, g) => t + g.handled, 0);
+  const sig = JSON.stringify([n, card?.dataset.ask, card?.textContent, since, items, more, handled]);
+  if (sig === b.sig) return;  // an unchanged card keeps your place, your words and the keys
+  const f = document.activeElement, id = el.contains(f) && f.id, caret = id && f.selectionStart != null ? [f.selectionStart, f.selectionEnd] : null;
+  b.sig = sig;
+  el.replaceChildren(...[
+    h("div", {}, h("h1", {}, n ? `${COUNT[n] || n} thing${n > 1 ? "s need" : " needs"} you` : "Here’s what changed"), h("p", {}, `You were last here ${backWhen(since, now, "at ")}.`)),
+    card, n > 1 ? h("button", {type: "button", id: "cback-more", class: "btn quiet sm", style: "align-self:flex-start", onclick: () => window.mc.queue(true)}, `${n - 1} more waiting…`) : null,
+    card && items.length ? h("hr") : null,
+    items.length ? h("ul", {}, items.slice(0, BACK_SHOWN).map(x => h("li", {}, x.kind === "told" ? icon("bell", 12) : icon("merge", 12), h("span", {}, x.text), h("time", {}, backWhen(num(x.ts), now)),
+      x.note ? h("small", {}, x.kind === "told" ? `Your note: ${x.note}` : x.note) : null))) : null,
+    h("footer", {}, [more && `${more} more change${more > 1 ? "s" : ""}`, handled && `${handled} handled without you`].filter(Boolean).join(" · "),
+      h("button", {type: "button", id: "cback-ok", class: "btn sm", onclick: backDone}, "Got it"))].filter(Boolean));
+  if (id) { const to = document.getElementById(id); to?.focus(); if (caret && to?.setSelectionRange) to.setSelectionRange(...caret) }
+}
+const backWhen = (t, now, at = "") => { const d = new Date(t * 1000); return (d.toDateString() === new Date(now * 1000).toDateString() ? at : d.toLocaleDateString([], {month: "short", day: "numeric"}) + ", ") + fsClock(t) };
 function pageTree(o){
   const pg = ui.page, p = pg && pagePuck(), mine = !!p && p.path === o.path, who = (p && p.name) || String(o.path || "").split("/").pop();
   if (o.op === "diff") return diffShown(o);
+  if (o.op === "back") return backTold(o);
   if (o.op === "edit") return o.error ? note("Didn't open the editor", o.error, true) : undefined;
   if (o.op === "feedback") {
     const batch = sends.get(o.req);
@@ -8883,7 +8957,7 @@ document.addEventListener("visibilitychange", () => {
   document.body.classList.toggle("gl-hidden", document.hidden);
   syncTimers();
   if (document.hidden && ui.out) saveOutLooked(ui.out);
-  if (document.hidden) flushDashSave();
+  if (document.hidden) { flushDashSave(); backLeft() }
   else if (!document.body.classList.contains("paused")) {
     if (pausedDirty) flushPausedRender();
     else { syncHstep(); tickClocks(); footer(); if (ui.dq.open) dqTickDeadlines() }
@@ -8961,13 +9035,13 @@ function keysBack(){  // the app says so when CenterWeb takes them back (a non-k
     else if (n && document.activeElement === document.body && !ui.page && !inDialog()) ringBack(n, false, rk);  // never scrolled: a click may be landing
   });
 }
-addEventListener("blur", keysLeft);
+addEventListener("blur", keysLeft); addEventListener("blur", backLeft);
 addEventListener("focusin", e => {
   ringLater = ""; ringKeyLater = null; focusLater = null;
   const rn = navName(e.target);
   if (rn && rn !== lastRinged) { lastRinged = rn; scheduleDashSave() }
 });  // something else took the focus: nothing waits any more
-addEventListener("focus", keysBack);
+addEventListener("focus", keysBack); addEventListener("focus", backArrived);
 const ringNow = () => navName(document.activeElement) || (document.activeElement === document.body && ringLater) || null;
 const ringKeyNow = () => navKey(document.activeElement) || (document.activeElement === document.body && ringKeyLater) || null;
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
@@ -9370,7 +9444,7 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  renderPark(true); renderDock(true); topBar(driving); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  renderPark(true); renderDock(true); topBar(driving); renderBack(); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -11249,6 +11323,7 @@ function receiveBoard(snap, sameRows = false, fromHeartbeat = false){
   if (sameRows && hadSnap) ui.snap = {...snap, pucks: ui.snap.pucks};
   else relift();
   dropGone();
+  backTick();
   for (const [key, live] of liveCI) {
     const p = arr(ui.snap?.pucks).find(x => reviewKey(x) === key);
     if (live.target !== ciTarget(p)) liveCI.delete(key);

@@ -1012,6 +1012,24 @@ def test_handoff_after_midnight_holds_this_mornings_tasks():
                        for d in ("2026-12-17", "2026-12-18")]}
     assert [t["due"] for t in _handoff({"tasks.json": tasks}, now, tokyo)["held_for_morning"]["tasks"]] == ["2026-12-17"]
 
+def test_coming_back_lists_what_changed_since_the_last_visit():
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        assert brief.coming_back(home, now=NOW - 7200)["items"] == [], "the first look only starts the count"
+        _write_json(home / "last.json", {"rows": [
+            {"name": "billing", "project": "acme/api", "forge": "github", "mr": {"iid": 7, "state": "merged", "title": "Bill", "merged_at": _iso(NOW - 600)}},
+            {"name": "index", "project": "acme/api", "forge": "github", "mr": {"iid": 8, "state": "merged", "title": "Index", "merged_at": _iso(NOW - 900)}},
+            {"name": "old", "project": "acme/api", "forge": "github", "mr": {"iid": 9, "state": "merged", "title": "Old", "merged_at": _iso(NOW - 9000)}}]})
+        _write_jsonl(home / "outbox.jsonl", [
+            {"ts": NOW - 590, "told": "t1", "title": "billing merged", "body": "Your note: Send the link\nMerged.", "ws": ["/w/billing"]},
+            {"ts": NOW - 580, "text": "a question isn't something you asked to be told"}])
+        got = brief.coming_back(home, now=NOW)
+        assert [(i["text"], i["kind"], i["note"]) for i in got["items"]] == [("billing merged", "told", "Send the link"), ("index merged", "merged", "Index")]
+        assert (got["away"], got["more"]) == (7200, 0)
+        assert brief.coming_back(home, now=NOW + 5)["items"] == got["items"], "looking doesn't move the last visit"
+        assert brief.coming_back(home, seen=True, now=NOW + 9)["items"] == []
+        assert brief.coming_back(home, now=NOW + 99)["items"] == [], "Got it does"
+
 
 def test_brief_uses_the_timezone_the_app_saved():
     # 2026-12-16 16:00 UTC is 2026-12-17 01:00 in Asia/Tokyo: a task due 2026-12-17 is due today in Tokyo, not in UTC.

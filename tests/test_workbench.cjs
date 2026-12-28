@@ -981,7 +981,7 @@ test("a twin opened before its snapshot asks its own host, and Diff opened early
   // The remote twin isn't on the board yet: its page request still names the remote host.
   await page.evaluate(() => mc.openPage("feat-x", {host: "remote", tab: "diff"}));
   assert.equal((await lastPost(page, "page")).host, "remote");
-  assert.equal(await posts(page, "tree").then(t => t.length), 0);
+  assert.equal(await posts(page, "tree").then(t => t.filter(m => m.op !== "back").length), 0);  // Center asks what changed at launch
   await page.evaluate(() => {
     const req = window.__posts.filter(m => m.cmd === "page").pop().req;
     mc.page({name: "feat-x", req, error: "not found"});

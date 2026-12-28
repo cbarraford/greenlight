@@ -2333,6 +2333,13 @@ def tree_tell(path: str, raw: str) -> dict[str, Any]:
     return {"ok": True, "cancelled": False, "asked": asked, "asked_rev": rev}
 
 
+def tree_back(raw: str) -> dict[str, Any]:
+    """Center's "since you were last here": what changed on this host; {"seen": true} makes now the last visit."""
+    import brief  # noqa: PLC0415
+
+    return {"ok": True, **brief.coming_back(seen=raw.strip() == "seen")}
+
+
 def listeners(lsof: str) -> dict[int, tuple[str, set[int]]]:
     out: dict[int, tuple[str, set[int]]] = {}
     pid, cmd = None, ""

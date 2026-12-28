@@ -48,8 +48,8 @@ const rows = page => page.$$eval("#dq .dqrow", es => es.map(e => ({key: e.datase
 const sel = async page => (await rows(page)).find(r => r.sel);
 const open = async page => { await page.keyboard.press("Meta+Shift+U"); await page.waitForSelector("#dq") };
 
-test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell's badge counts what's actionable", async page => {
-  assert.equal(await page.textContent(".dqbtn .badge"), "5", "info pings don't count: 1 question, 1 approval, 1 agent, 1 drift, 1 merge");
+test("⌘⇧U opens one queue with all five gates, grouped by urgency; its count is what's actionable", async page => {
+  assert.equal(await page.evaluate(() => dqCount()), 5, "info pings don't count: 1 question, 1 approval, 1 agent, 1 drift, 1 merge");
   assert.equal(await page.$("#dq"), null);
   await open(page);
   assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [
@@ -59,12 +59,12 @@ test("⌘⇧U opens one queue with all five gates, grouped by urgency; the bell'
     ["Questions and approvals", "Agents waiting", "Steward paused", "Your move", "For your information"]);
   assert.equal(await page.locator("#dq .dqb").count(), 1, "only the selected item is expanded");
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555");
-  assert.equal(await page.getAttribute(".dqbtn", "aria-pressed"), "true");
+  assert.equal(await page.evaluate(() => ui.dq.open), true); assert.equal(await page.$("#bar .dqbtn, #bar-dq"), null, "no bell in the top bar");
   assert.equal(await page.$eval("#dq .dqrow[data-key='q:p-i'] .dqg", e => e.style.color), "", "an informational ping stays neutral");
   assert.match(await page.$eval("#dq .dqrow[data-key='m:land-ws'] .dqg", e => e.style.color), /yellow/);
 });
 
-test("j/k and the arrows step through; Esc closes and the badge button opens it too", async page => {
+test("j/k and the arrows step through; Esc closes and ⌘⇧U opens it again", async page => {
   await open(page);
   await page.keyboard.press("j"); assert.equal((await sel(page)).key, "q:p-q");
   await page.keyboard.press("ArrowDown"); assert.equal((await sel(page)).key, "w:ask-ws");
@@ -72,8 +72,8 @@ test("j/k and the arrows step through; Esc closes and the badge button opens it 
   assert.equal((await sel(page)).key, "a:11111111-2222-3333-4444-555555555555", "clamped at the top");
   await page.keyboard.press("Escape");
   assert.equal(await page.$("#dq"), null);
-  await page.click(".dqbtn");
-  assert.ok(await page.$("#dq"), "the bell opens the queue");
+  await open(page);
+  assert.ok(await page.$("#dq"), "the shortcut opens the queue again");
   await page.click(".dqbg", {position: {x: 5, y: 5}});
   assert.equal(await page.$("#dq"), null, "a click outside closes it");
 });
@@ -130,7 +130,7 @@ test("S skips to the end for the session; Z snoozes into localStorage; B goes do
   assert.equal((await sel(page)).key, "w:ask-ws");
   await page.reload();
   await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [SNAP, DEC]);
-  assert.equal(await page.textContent(".dqbtn .badge"), "4", "a reload keeps the snooze");
+  assert.equal(await page.evaluate(() => dqCount()), 4, "a reload keeps the snooze");
   await open(page);
   assert.equal(await page.$("#dq .dqrow[data-key='q:p-q']"), null);
   await page.keyboard.press("j");  // the waiting agent
@@ -399,7 +399,7 @@ test("the queue opened before any board came says it's loading, then why it coul
 
 test("Inbox zero: a calm empty state once everything is resolved", async page => {
   await page.evaluate(() => { window.mc.decisions({pings: [], approvals: [], busy: false}); window.mc.update({ts: 2, scanned: 2, pucks: []}) });
-  assert.equal(await page.$(".dqbtn .badge"), null);
+  assert.equal(await page.evaluate(() => dqCount()), 0);
   await open(page);
   assert.match(await page.textContent("#dq .dqzero"), /Inbox zero/);
   assert.equal(await page.textContent("#dq .dqhd .dqm"), "All clear");
@@ -426,7 +426,7 @@ test("workspaces without an agent still show Steward drift and ready MRs; parked
     ui.parking[parkKey(ui.snap.pucks[2])] = true;
     render();
   }, SNAP);
-  assert.equal(await page.textContent(".dqbtn .badge"), "2");
+  assert.equal(await page.evaluate(() => dqCount()), 2);
   await open(page);
   assert.deepEqual((await rows(page)).map(r => [r.tier, r.key]), [
     ["drift", "d:drift-no-agent"], ["land", "m:land-no-agent"],
@@ -606,7 +606,7 @@ test("delivery policy: Decision Queue lists banner and desk pings and drops boar
       {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], ping: true, delivery: "board"},
     ]});
   });
-  assert.equal(await page.textContent(".dqbtn .badge"), "3", "badge counts banner, desk, and legacy pings — never board");
+  assert.equal(await page.evaluate(() => dqCount()), 3, "badge counts banner, desk, and legacy pings — never board");
   await open(page);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-banner", "q:p-desk", "q:p-legacy"],
     "Decision Queue lists banner, desk, and omitted-delivery pings and drops board");
@@ -627,8 +627,8 @@ test("delivery policy: Decision Queue lists banner and desk pings and drops boar
       {id: "p-board", text: "Board-only note on ws-board", options: ["Got it", "Ignore"], ts: 30, ws: ["ws-board"], delivery: "board"},
     ]);
   });
-  assert.equal(await page.textContent(".dqbtn .badge"), "2", "fallback badge counts banner + desk and excludes board");
-  await page.click(".dqbtn");
+  assert.equal(await page.evaluate(() => dqCount()), 2, "fallback badge counts banner + desk and excludes board");
+  await open(page);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-banner", "q:p-desk-2"], "fallback Decision Queue keeps desk and drops board");
   await page.keyboard.press("Escape");
 
@@ -1439,8 +1439,7 @@ test("Issue #664: Decision Queue and bell count scope pings and board items to t
   // Window 1 scoped to Auth: only Auth ping, project-less ping, and Auth waiting agent
   await page.evaluate(() => window.mc.paths(["/wt/auth/fix-auth"], ["auth"]));
   assert.equal(await page.evaluate(() => dqCount()), 3);
-  await page.click("button.dqbtn");
-  await page.waitForSelector("#dq");
+  await open(page);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:p-auth", "q:p-global", "w:fix-auth"]);
   await page.keyboard.press("Escape");
 
@@ -2087,6 +2086,81 @@ test("Issue #1126: Decision Queue selection uses a single canonical sel field an
   await page.evaluate(([st, s]) => { window.mc.restoreState(st); window.mc.decisions({busy: false, claude: true, approvals: [], pings: []}); window.mc.update(s) }, [legacyState, {ts: 6301, scanned: 6301, pucks: board}]);
   await page.waitForSelector("#dq");
   assert.deepEqual(await titles(page), ["Ship 31", "Ship 32 *"], "legacy selId restores the second twin");
+});
+
+// Coming back: the card Center opens with. HOST answers dash.py tree back as one machine would.
+const SINCE = 1799990000, GONE = 7200, BACK = {op: "back", path: "/center", ok: true, since: SINCE, away: GONE, more: 0, handled: 11, items: [
+  {text: "billing merged", note: "Send Priya the new export link", ws: "billing", ts: SINCE + 6000, kind: "told"},
+  {text: "search-index merged", note: "Index the archive", ws: "search-index", ts: SINCE + 4000, kind: "merged"}]};
+const ASK = {pings: [{id: "p-new", text: "Drop the old orders table?", options: ["Keep it 7 days", "Drop it now"], ts: SINCE + 500, ws: [], ping: true}], approvals: [], busy: false};
+const QUIET = {pings: [], approvals: [], busy: false}, EMPTY = {ts: 2, scanned: 2, pucks: [puck("idle-ws", "Nothing to do", "working", "working")]};
+const asked = async (page, text) => (await posts(page, "tree")).filter(m => m.op === "back" && m.text === text);
+async function arrive(page, dec, answer, snap = EMPTY){  // a fresh launch, answered by each machine it asks
+  await page.reload();
+  await page.evaluate(([s, d]) => { window.mc.update(s); window.mc.decisions(d) }, [snap, dec]);
+  for (const m of await asked(page, "look")) await page.evaluate(o => window.mc.tree(o), {...(answer[m.host || ""] || answer), req: m.req});
+}
+const card = page => page.evaluate(() => document.body.classList.contains("hascback") ? document.getElementById("cback").innerText : null);
+
+test("coming back: the question first, then what changed with your note, until Got it", async page => {
+  await arrive(page, ASK, BACK);
+  const said = await card(page);
+  assert.match(said, /^One thing needs you\s+You were last here /);
+  const at = t => { const i = said.indexOf(t); assert.ok(i >= 0, `${t} is missing: ${said}`); return i };
+  assert.ok(at("Drop the old orders table?") < at("billing merged") && at("billing merged") < at("search-index merged"), said);
+  assert.ok(at("Your note: Send Priya the new export link") && at("11 handled without you"));
+  assert.equal((await asked(page, "seen")).length, 0, "the last visit stays put while the card is up");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")) });
+  assert.equal((await asked(page, "seen")).length, 0, "leaving without Got it keeps it too"); assert.ok(await card(page));
+  await page.click("#cback-ok");
+  assert.equal(await card(page), null); assert.equal((await asked(page, "seen")).length, 1);
+  assert.equal(await page.evaluate(() => dqCount()), 1, "the question still waits in the queue");
+  await page.evaluate(s => window.mc.update({...s, ts: 3}), EMPTY);
+  assert.equal(await card(page), null, "it stays gone");
+});
+
+test("coming back: its question can be answered on the card", async page => {
+  await arrive(page, ASK, {...BACK, items: []});
+  await page.click("#cback .rwyopt:has-text('Keep it 7 days')");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => [m.id, m.text]), [["p-new", "Keep it 7 days"]]);
+  await page.evaluate(d => window.mc.decisions(d), QUIET);
+  assert.equal(await card(page), null, "nothing left to read: the card goes by itself");
+});
+
+test("coming back: no card when nothing changed, for a question you had already seen, or after a few minutes", async page => {
+  const none = {...BACK, items: []};
+  await arrive(page, QUIET, none); assert.equal(await card(page), null, "work handled without you is no news by itself");
+  await arrive(page, {...ASK, pings: [{...ASK.pings[0], ts: SINCE - 60}]}, none); assert.equal(await card(page), null, "an old question");
+  await arrive(page, ASK, {...BACK, away: 600}); assert.equal(await card(page), null, "ten minutes isn't a visit apart");
+  await arrive(page, QUIET, {op: "back", path: "/center", error: "no answer"}); assert.equal(await card(page), null, "a machine that didn't answer");
+});
+
+test("coming back: a question that arrives while you sit in Center opens no card", async page => {
+  await arrive(page, QUIET, {...BACK, items: []});
+  await page.evaluate(d => window.mc.decisions(d), {...ASK, pings: [{...ASK.pings[0], ts: SINCE + GONE + 30}]});
+  assert.equal(await page.evaluate(() => dqCount()), 1); assert.equal(await card(page), null);
+  const n = (await asked(page, "look")).length;
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); dispatchEvent(new Event("focus")) });
+  assert.equal((await asked(page, "look")).length, n, "a glance away isn't a new visit");
+  await page.evaluate(() => { dispatchEvent(new Event("blur")); ui.back.left -= 3600e3; dispatchEvent(new Event("focus")) });
+  assert.equal((await asked(page, "look")).length, n + 1, "an hour away is");
+});
+
+test("coming back: each machine is asked, and a PR both saw merge is listed once", async page => {
+  const two = {...EMPTY, halves: [{host: "local", ts: 1800000000}, {host: "studio", ts: 1800000000}]};
+  await arrive(page, QUIET, {local: {...BACK, items: [BACK.items[1]]}, studio: BACK}, two);
+  assert.deepEqual((await asked(page, "look")).map(m => m.host), ["local", "studio"]);
+  assert.equal((await page.$$("#cback li")).length, 2); assert.match(await card(page), /^Here’s what changed/);
+  await page.click("#cback-ok");
+  assert.deepEqual((await asked(page, "seen")).map(m => m.host), ["local", "studio"]);
+});
+
+test("coming back: words typed on the card survive a refresh", async page => {
+  await arrive(page, ASK, BACK);
+  await page.click("#cback .rwyreply input"); await page.keyboard.type("Ask Priya fi");
+  await page.evaluate(([s, d]) => { window.mc.update({...s, ts: 9}); window.mc.decisions(d) }, [EMPTY, {...ASK, pings: [...ASK.pings, {...ASK.pings[0], id: "p-2", text: "Another?", ts: SINCE + 900}]}]);
+  await page.keyboard.type("rst");
+  assert.equal(await page.inputValue("#cback .rwyreply input"), "Ask Priya first"); assert.match(await card(page), /^Two things need you/);
 });
 
 (async () => {

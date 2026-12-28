@@ -94,10 +94,10 @@ KIND_LABELS: dict[str, str] = {
 
 SIDEBAR_OPS: tuple[str, ...] = (
     "info", "rm", "goal", "cfg", "merge", "ready", "signoff", "new", "diff", "attempt",
-    "reset-attempts", "preview", "feedback", "hold", "tell",
+    "reset-attempts", "preview", "feedback", "hold", "tell", "back",
 )
 PAGE_TREE_OPS: tuple[str, ...] = (
-    "info", "rm", "goal", "diff", "feedback", "hold", "tell",
+    "info", "rm", "goal", "diff", "feedback", "hold", "tell", "back",
 )
 ACTED_VERB: dict[str, str] = {
     "merge": "merge",
@@ -112,4 +112,5 @@ ACTED_VERB: dict[str, str] = {
     "feedback": "send review notes to its agent",
     "hold": "set the merge hold",
     "tell": "tell me when",
+    "back": "check what changed",
 }

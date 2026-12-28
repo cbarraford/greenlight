@@ -3212,7 +3212,7 @@ def verify_trust_prompt(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         ui1.wait_for("dashboard", on_page, timeout=5)
         print("ok  the card of an agent at a trust prompt says Open, and opens the workspace")
         ok("closePage()")
-        assert ui1.native_click("dashboard", ".dqbtn")["ok"]
+        assert ui1.eval("dashboard", "(window.mc.queue(true), true)")["ok"]  # what the menu's ⌘⇧U sends
         ui1.wait_for("dashboard", "ui.dq.open && Boolean(document.querySelector('#dq'))", timeout=5)
         ui1.wait_for("dashboard", f"dqItems().some(i => i.key === 'w:{TRUST}')", timeout=5)
         for k in "j" * 12 + "k" * 24:  # j (then k) to the probe's item
@@ -3655,6 +3655,40 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 cli("resolve", k, "uitest done")
             with contextlib.suppress(Exception), open(box, "a") as f:
                 f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
+
+
+def verify_coming_back(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Coming back after two hours: the card lists what merged since, through the real dash.py; Got it moves the last visit
+    on the host and the card stays gone. There's no bell in the top bar."""
+    scan, visit = ui1.home / "last.json", ui1.home / "visit.json"
+    orig, name = scan.read_text(), "fix-auth"
+    on = "document.body.classList.contains('hascback')"
+    arrive = "(() => { dispatchEvent(new Event('blur')); ui.back.left = Date.now() - 7200e3; dispatchEvent(new Event('focus')); return true })()"
+    try:
+        o = json.loads(orig)
+        row = next(r for r in o["rows"] if r["name"] == name)
+        row["mr"] |= {"state": "merged", "merged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))}
+        scan.write_text(json.dumps(o))
+        ui1.wait_for("dashboard", "ui.back.begun && !ui.back.reqs.size", timeout=20)
+        visit.write_text(json.dumps({"seen": int(time.time()) - 7200}))
+        assert ui1.eval("dashboard", arrive)["ok"]
+        ui1.wait_for("dashboard", f"{on} && document.getElementById('cback').innerText.includes('{name} merged')", timeout=20)
+        assert ui1.eval("dashboard", "!document.getElementById('bar-dq')")["result"] is True, "the bell is back"
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            shot = shot_dir / f"coming-back-{theme}.png"
+            assert ui1.screenshot(shot, window="dashboard")["ok"]
+            assert_png(shot)
+        assert ui1.native_click("dashboard", "#cback-ok")["ok"]
+        ui1.wait_for("dashboard", f"!({on})", timeout=5)
+        wait_state(ui1, lambda _s: json.loads(visit.read_text())["seen"] > time.time() - 120, "Got it is the last visit now", timeout=20)
+        assert ui1.eval("dashboard", arrive)["ok"]
+        ui1.wait_for("dashboard", "!ui.back.reqs.size", timeout=20)
+        assert ui1.eval("dashboard", on)["result"] is False, "the card came back after Got it"
+        print("ok  coming back: what changed, once, until Got it; no bell in the top bar")
+    finally:
+        scan.write_text(orig)
+        ui1.eval("dashboard", "backDone()")
 
 
 def verify_tell_me_when(ui1: uitest.UITestSession, shot_dir: Path) -> None:
@@ -4728,6 +4762,7 @@ def floors(binary: Path, shot_dir: Path) -> None:
         verify_all_clear_until(ui1, shot_dir)
         verify_silence_promise(ui1, shot_dir)
         verify_tell_me_when(ui1, shot_dir)
+        verify_coming_back(ui1, shot_dir)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)

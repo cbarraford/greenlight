@@ -34,7 +34,7 @@ const posts = (page, cmd) => page.evaluate(c => window.__posts.filter(m => m.cmd
 const active = page => page.evaluate(() => ({id: document.activeElement.id, name: document.activeElement.dataset?.name || null}));
 const list = async page => { await page.click("#bar .seg button:has-text('List')") };
 const taskOpen = page => page.$(".sheet[aria-label='New task']");
-const bellHasFocus = page => page.evaluate(() => document.activeElement.matches("#bar .dqbtn"));
+const barHasFocus = page => page.evaluate(() => document.activeElement.matches("#bar-chat"));
 
 test("no New task anywhere: no bar button, n and ⌘N open nothing (⌘N is the menu's New Window), the empty board points at Chief", async page => {
   assert.deepEqual(await page.evaluate(() => ["#newtask", "#pal-btn", "#bar button[aria-label='New task']", "#bar button[aria-label='Command Palette']"].filter(s => document.querySelector(s))),
@@ -1130,7 +1130,7 @@ test("over a workspace page a dialog still keeps b, a and g: they'd act on the p
 });
 
 test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the focus and gives it back", async page => {
-  await page.focus("#bar .dqbtn");
+  await page.focus("#bar-chat");
   await page.keyboard.press("?");
   const d = await page.$(".kdlg [role=dialog][aria-label='Keyboard shortcuts']");
   assert.ok(d, "? didn't open the sheet");
@@ -1142,10 +1142,10 @@ test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the f
   assert.equal(await page.evaluate(() => document.activeElement.closest(".kdlg") !== null), true, "Tab left the sheet");
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute("aria-label")), "Close", "Tab skipped the sheet's only control");
   await page.keyboard.press("?");
-  assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal(await bellHasFocus(page), true);
+  assert.equal(await page.$(".kdlg"), null, "? didn't toggle the sheet closed"); assert.equal(await barHasFocus(page), true);
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"));
   await page.keyboard.press("Escape");
-  assert.equal(await page.$(".kdlg"), null); assert.equal(await bellHasFocus(page), true);
+  assert.equal(await page.$(".kdlg"), null); assert.equal(await barHasFocus(page), true);
 });
 
 test("keysBack restores deferred ring and control focus without a DOM focus event and holds ring restore during a press", async page => {

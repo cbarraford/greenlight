@@ -12146,12 +12146,12 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
       const dlt = line && line.querySelector(".dlt");
       const seg = bar.querySelector(".seg");
       const search = bar.querySelector(".qwrap .search");
-      const dqbtn = bar.querySelector(".dqbtn");
+      const next = bar.querySelector("#bar-chat");
       const r = svg ? svg.getBoundingClientRect() : null;
       const lr = line ? line.getBoundingClientRect() : null;
       const sr = seg ? seg.getBoundingClientRect() : null;
       const qr = search ? search.getBoundingClientRect() : null;
-      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      const dr = next ? next.getBoundingClientRect() : null;
       return {
         hasIc: !!svg,
         w: r ? r.width : 0,
@@ -12160,7 +12160,7 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
         lineRight: lr ? lr.right : 0,
         segLeft: sr ? sr.left : 0,
         searchRight: qr ? qr.right : 0,
-        dqbtnLeft: dr ? dr.left : 0,
+        nextLeft: dr ? dr.left : 0,
         barScroll: bar.scrollWidth,
         barClient: bar.clientWidth,
         dltScroll: dlt ? dlt.scrollWidth : 0,
@@ -12171,7 +12171,7 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
     assert.ok(iconGeom.w >= 11.9 && iconGeom.h >= 11.9, `banner svg.ic never squashes under truncation at ${width}px: ${JSON.stringify(iconGeom)}`);
     assert.ok(iconGeom.lineW >= 40, `banner deskline stays visible and clickable at ${width}px: ${JSON.stringify(iconGeom)}`);
     assert.ok(iconGeom.lineRight <= iconGeom.segLeft + 0.5, `banner deskline never overlaps .seg at ${width}px: ${JSON.stringify(iconGeom)}`);
-    assert.ok(iconGeom.searchRight <= iconGeom.dqbtnLeft + 0.5, `search input never crowds .dqbtn at ${width}px: ${JSON.stringify(iconGeom)}`);
+    assert.ok(iconGeom.searchRight <= iconGeom.nextLeft + 0.5, `search input never crowds the chat button at ${width}px: ${JSON.stringify(iconGeom)}`);
     assert.ok(iconGeom.barScroll <= iconGeom.barClient + 1, `bar never overflows at ${width}px: ${JSON.stringify(iconGeom)}`);
     if (width <= 640) assert.ok(iconGeom.dltScroll > iconGeom.dltClient, `label actually truncates at ${width}px: ${JSON.stringify(iconGeom)}`);
     if (width === 583) {
@@ -12235,12 +12235,12 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
       const seg = bar.querySelector(".seg");
       const qwrap = bar.querySelector(".qwrap");
       const search = bar.querySelector(".qwrap .search");
-      const dqbtn = bar.querySelector(".dqbtn");
+      const next = bar.querySelector("#bar-chat");
       const dlr = dl ? dl.getBoundingClientRect() : null;
       const sr = seg ? seg.getBoundingClientRect() : null;
       const qwr = qwrap ? qwrap.getBoundingClientRect() : null;
       const qr = search ? search.getBoundingClientRect() : null;
-      const dr = dqbtn ? dqbtn.getBoundingClientRect() : null;
+      const dr = next ? next.getBoundingClientRect() : null;
       return {
         barScroll: bar.scrollWidth, barClient: bar.clientWidth,
         titleRect: title.getBoundingClientRect().width,
@@ -12249,12 +12249,12 @@ test("#650 Center top bar: All clear until, round pending, banner waiting with r
         segLeft: sr ? sr.left : 0,
         qwrapRight: qwr ? qwr.right : 0,
         searchRight: qr ? qr.right : 0,
-        dqbtnLeft: dr ? dr.left : 0,
+        nextLeft: dr ? dr.left : 0,
       };
     });
     assert.ok(geom.barScroll <= geom.barClient + 1, `bar overflow at ${width}px: ${JSON.stringify(geom)}`);
     assert.ok(geom.titleRect > 40, `title intact at ${width}px`);
-    assert.ok(geom.searchRight <= geom.qwrapRight + 0.5 && geom.searchRight <= geom.dqbtnLeft + 0.5, `search stays inside .qwrap without crowding .dqbtn at ${width}px: ${JSON.stringify(geom)}`);
+    assert.ok(geom.searchRight <= geom.qwrapRight + 0.5 && geom.searchRight <= geom.nextLeft + 0.5, `search stays inside .qwrap without crowding the chat button at ${width}px: ${JSON.stringify(geom)}`);
     if (width <= 560) assert.equal(geom.deskHidden, true, `deskwrap hides cleanly at ${width}px`);
     else {
       assert.equal(geom.deskHidden, false, `deskwrap stays visible at ${width}px`);

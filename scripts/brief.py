@@ -42,6 +42,7 @@ MAX_HEADLINE_CHARS = 180
 MAX_SPOKEN_CHARS = 600
 AUTONOMY_GATES = frozenset({"signoff", "merge-held"})
 LOOP_MAX = 11
+BACK_ITEMS = 20  # the page shows a few of both machines' together
 
 _MERGE_CMD_RE = re.compile(
     r"^(?:ran\s+)?(?:gh\s+pr\s+merge\b|glab\s+mr\s+merge\b|.+?[\s/]audit\.py\s+checked-merge\s+(?:github|gitlab)\b)",
@@ -1378,6 +1379,46 @@ def show_latest(state: Path | None = None) -> dict[str, Any] | None:
     st = _state_dir(state)
     latest = _read_json_obj(st / "brief.json").get("latest")
     return latest if isinstance(latest, dict) else None
+
+
+def _told_since(state: Path, since: int, now: int) -> list[dict[str, Any]]:
+    """What you asked to be told and were, each with your note (tasks.told_notice's outbox lines)."""
+    out = []
+    for e in _read_jsonl(state / "outbox.jsonl"):
+        ts = _parse_ts(e.get("ts"))
+        if not e.get("told") or ts is None or not since < ts <= now:
+            continue
+        first = str(e.get("body") or "").split("\n", 1)[0]
+        ws = str((_as_list(e.get("ws")) or [""])[0]).rstrip("/").rsplit("/", 1)[-1]
+        out.append({"text": _clean_text(e.get("title"), 120), "note": first.removeprefix("Your note: ") if first.startswith("Your note: ") else "",
+                    "ws": ws, "ts": ts, "kind": "told"})
+    return out
+
+
+def coming_back(state: Path | None = None, *, seen: bool = False, now: int | None = None) -> dict[str, Any]:
+    """What changed since you were last at Center, for the card it opens with: {since, away, items (newest first), more, handled}.
+
+    The last visit is kept here (visit.json), so every device shares it. seen: you're leaving with nothing left to read, or
+    pressed Got it: this is the last visit now. The first call ever only starts the count."""
+    st = _state_dir(state)
+    now_ts = int(time.time()) if now is None else int(now)
+    with state_io.file_lock(st / "visit.lock", mode=0o600):
+        since = _parse_ts(_read_json_obj(st / "visit.json").get("seen"))
+        if seen or since is None:
+            state_io.write_json_atomic(st / "visit.json", {"seen": now_ts}, mode=0o600, trailing_newline=True)
+            since = now_ts
+    if since >= now_ts:
+        return {"since": since, "away": 0, "items": [], "more": 0, "handled": 0}
+    rows, logs = _load_rows(st), _read_jsonl(st / "log.jsonl")
+    told = _told_since(st, since, now_ts)
+    merged = _collect_merged(rows, logs, since + 1, now_ts)
+    said = {(t["ws"], t["text"]) for t in told}  # one you asked about is listed once, with your note
+    changed = [{"text": f"{m['ws'] or m['mr']} merged", "note": m["title"], "ws": m["ws"], "ts": m["ts"], "kind": "merged"} for m in merged]
+    items = told + [c for c in changed if (c["ws"], c["text"]) not in said]
+    items.sort(key=lambda x: -int(x["ts"]))
+    auto = _collect_auto_decided(_read_jsonl(st / "autonomy.jsonl"), _read_jsonl(st / "decisions.jsonl"), since + 1, now_ts)
+    more = max(0, len(items) - BACK_ITEMS)
+    return {"since": since, "away": now_ts - since, "items": items[:BACK_ITEMS], "more": more, "handled": len(auto)}
 
 
 def main(argv: list[str] | None = None) -> int:

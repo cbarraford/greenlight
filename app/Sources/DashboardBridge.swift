@@ -183,7 +183,7 @@ extension App {
             Diag.event("floor", ["to": at == "runway" ? "runway" : "center"])
 
         case .queue:
-            lastQueue = Date(); greenlight.inboxOpen = false  // the page opened its own queue on ⌘⇧U or the bell: close the native inbox and dedupe the menu key
+            lastQueue = Date(); greenlight.inboxOpen = false  // the page opened its own queue on ⌘⇧U: close the native inbox and dedupe the menu key
 
         case .approve(let id, let always):
             // The Decision Queue's Approve & run / Deny of a Chief call (this window's Chief; the page arms Bash first)
@@ -510,12 +510,13 @@ extension App {
             })
 
         case .tree(let op, let path, let text, let force, let req, let rawHost, let comparisonRaw):
-            // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|tell|info|rm|feedback <path>, answered with mc.tree
+            // The workspace page's Diff, Edit goal, Hold and Delete: dash.py tree diff|goal|hold|tell|info|rm|feedback|back <path>, answered with mc.tree
             let who = greenlight.wsName(path: path), h = resolvePageHost(rawHost) ?? workspaceHost(path: path, fallback: winHost)
             let comparison = op == "feedback" ? " " + shellQuote(comparisonRaw) : ""
-            let isReadOnly = op == "info" || op == "diff"
+            let isReadOnly = op == "info" || op == "diff" || op == "back"
             if !isReadOnly { greenlight.log(.greenlight, who, .action, actedVerb[op] ?? op) }
-            let slotKey = isReadOnly ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(path)" : nil
+            // each machine has its own slot: Center asks them all what changed at once. "seen" is a write: nothing cancels it
+            let slotKey = isReadOnly && text != "seen" ? "\(ObjectIdentifier(from).hashValue):tree:\(op):\(h):\(path)" : nil
             let token = slotKey.map { beginCancelableRPC($0) }
             let proc = defaultExecutor.run("\(pyCmd(on: h))/dash.py tree \(op) \(shellQuote(path))\(comparison)\(force ? " --force" : "")", on: h, stdin: text,
                 onFinish: { [weak self, weak from] result in
