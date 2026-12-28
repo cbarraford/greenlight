@@ -416,6 +416,7 @@ _COUNTED = [
     ("Which one?\n[screen]\n[count: 2 red]\nBoth on CI.\nOptions: a | b", "2 red\nBoth on CI.\n\nWhich one?"),
     ("[count: 12 open PRs]\n[screen]\nOptions: Review | Later", "12 open PRs"),
     ("[count: 1,204 tests]\nOptions: Run | Skip\n[screen]\nTwo failed.\n```stage\n{}\n```", "Two failed."),
+    ("[count: 1,204 tests]\nOptions: Run | Skip\n[screen]\nTwo failed.\n```stage\n{", "1,204 tests\n\nTwo failed."),
     ("Run it?\nOptions: Yes | No\n[count: 12\n[hexes: a]", "Run it?"),
     ("Run it?\nOptions: Yes | No\n[hexes: a]\n[count: 3 left]\n[chat: reset]", "Run it?"),
 ]
@@ -436,7 +437,13 @@ def test_a_reply_that_is_only_a_count_asks_nothing():
     assert chat.asked_question("[count: 12 open PRs]\n[hexes:]") is None
 
 
-def test_a_counted_reply_with_a_long_blank_run_is_read_quickly():
+def test_a_cut_count_with_a_line_after_it_hides_the_options_as_in_the_app():
+    assert chat.asked_question("Run it?\nOptions: Yes | No\n[count: 12\n") is None
+
+
+@pytest.mark.parametrize("tail", [" " * 50_000 + "[hexes:]", " " * 50_000 + "[count: 2]", "[open: x]\n" * 200 + "[count: 2]"])
+def test_a_counted_reply_with_a_long_run_at_its_end_is_read_quickly(tail):
     started = time.perf_counter()
-    assert chat.asked_question("[count: 2]\nReview?\nOptions: Yes | No\n" + " " * 100_000 + "[hexes:]") == "Review?\nOptions: Yes | No"
+    assert chat.asked_question("[count: 2]\nReview?\nOptions: Yes | No\n" + tail) == "Review?\nOptions: Yes | No"
+    assert chat.asked_question("[open: x]\n" * 200 + "Go?") is not None
     assert time.perf_counter() - started < 5

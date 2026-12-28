@@ -2177,7 +2177,7 @@ def stop_shell(task_id):
 
 _STAGE_RE = re.compile(r"```[ \t]*stage(?![A-Za-z0-9]).*?(?:```|\Z)", re.I | re.S)
 _SCREEN_MARK = r"[*_]*\[screen\][*_]*:?[*_]*"
-_SCREEN_RE = re.compile(rf"(?im)^[ \t]*{_SCREEN_MARK}[ \t]*|[ \t]+{_SCREEN_MARK}[ \t]*$|^[ \t]*`\[screen\]:?`:?[ \t]*$")
+_SCREEN_RE = re.compile(rf"(?im)^[ \t]*{_SCREEN_MARK}[ \t]*|(?<![ \t])[ \t]+{_SCREEN_MARK}[ \t]*$|^[ \t]*`\[screen\]:?`:?[ \t]*$")
 
 
 def _split_screen(text):
@@ -2210,15 +2210,16 @@ def _take_count(text, words=False):
     return "\n".join(out), said
 
 
-_END_MARKER = r"(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]"
-_END_MARKERS_RE = re.compile(rf"(?:\s*\[{_END_MARKER})+\s*\Z")
-_END_NOT_COUNT_RE = re.compile(rf"(?:\s*\[(?!(?i:count):){_END_MARKER})+\s*\Z")
+# one way to read a name and one place to start, so a long run of markers or blanks can't backtrack
+_END_MARKER = r"(?:[a-z]+|(?![a-z]+:)(?i:task|hexe?s?|voice|console|open|chat|stage)):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]"
+_END_MARKERS_RE = re.compile(rf"(?<!\s)(?:\s*\[{_END_MARKER})+\s*\Z")
+_END_NOT_COUNT_RE = re.compile(rf"(?<!\s)(?:\s*\[(?!(?i:count):){_END_MARKER})+\s*\Z")
 
 
 def _without_count(reply, staged):
     """The reply's text as the app keeps it: a count's line is gone, or says its words when nothing else is said. The app quotes
-    a question by that text, so an answer finds its record only when both agree. `staged`: it drew on the stage too."""
-    gist, detail = _split_screen(_END_NOT_COUNT_RE.sub("", reply).strip())
+    a question by that text, so an answer finds its record only when both agree. `staged`: it drew on the stage too, its block closed."""
+    gist, detail = _split_screen(_END_NOT_COUNT_RE.sub("", reply))
     gist, said = _take_count(gist)
     if detail is not None:
         detail = _take_count(detail, words=True)[0]
@@ -2234,7 +2235,7 @@ def asked_question(reply):
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
     text = _STAGE_RE.sub("", reply or "")
     if "[count:" in text.lower():
-        text = _without_count(text, staged=text != reply)
+        text = _without_count(text, staged=any(re.search(r"stage.*```\Z", m[0], re.I | re.S) for m in _STAGE_RE.finditer(reply)))
     text = _END_MARKERS_RE.sub("", text).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
