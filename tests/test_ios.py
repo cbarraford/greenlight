@@ -312,6 +312,32 @@ def test_sim_clone_reuse_actions_and_prune(gl_home, tmp_path, monkeypatch):
     assert "gl-stray-00000000" in pruned["removed_sims"]
 
 
+def test_a_killed_runs_clones_go_with_their_workspace(gl_home, tmp_path, monkeypatch):
+    """xcodebuild deletes the clones it spread the tests over, unless it was killed. Another workspace's are left alone."""
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    for ws in (mine, other):
+        ws.mkdir()
+        ios.save_workspace_record(ws, {})
+    names = [f"Clone 1 of gl-{ios.workspace_slug(mine)}", f"Clone 2 of gl-{ios.workspace_slug(mine)}",
+             f"Clone 1 of gl-{ios.workspace_slug(other)}", "Clone 1 of gl-gone-00000000", "Clone 1 of iPhone 16"]
+    clones = [{"udid": n, "name": n} for n in names]
+
+    def fake_run(argv, **_kw):
+        if argv[:4] == ["xcrun", "simctl", "--set", "testing"]:
+            if argv[4] == "list":
+                return _cp(argv, 0, _sim_list_json(clones))
+            if argv[4] == "delete":
+                clones[:] = [c for c in clones if c["udid"] != argv[5]]
+        return _cp(argv, 0, _sim_list_json([]) if "list" in argv else "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+    ios.cleanup_workspace(mine)
+    assert [c["name"] for c in clones] == names[2:]
+    assert ios.prune_orphans()["removed_sims"] == ["Clone 1 of gl-gone-00000000"]
+    assert [c["name"] for c in clones] == [names[2], "Clone 1 of iPhone 16"]
+
+
 # ---- Parsers, build, test, run, crashes
 
 
@@ -455,6 +481,9 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     assert t["ok"] is True and t["tests"]["passed"] == 2
     ios.test_app(ws, only="DemoTests/testA,OtherTests")
     assert [x for x in asked[-1] if x.startswith("-only")] == ["-only-testing:DemoTests/testA", "-only-testing:OtherTests"]
+    assert not any(x.startswith("-parallel") for x in asked[-1])
+    ios.test_app(ws, workers=3)
+    assert asked[-1][-5:] == ["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", "3", "test"]
 
     r = ios.run_app(ws, launch_args=["-uitest"])
     assert r["ok"] is True and r["bundle_id"] == "com.acme.demo"

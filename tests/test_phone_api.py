@@ -890,6 +890,8 @@ if __name__ == "__main__":
     out = {"ok": bool(os.environ.get("PASSES")), "log": "the.log", "result_bundle": os.environ.get("BUNDLE", ""), **json.loads(os.environ.get("RESULT", "{}"))}
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
+    if where := os.environ.get("GL_ENV"):
+        Path(where).write_text(json.dumps([sys.argv, os.environ["TEST_RUNNER_GL_CONTROL"], os.environ["TEST_RUNNER_GL_CONTROL2"]]))
     SIM.write_text("booted")
     if not os.environ.get("RUN_ENDS"):
         time.sleep(120)
@@ -990,6 +992,15 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
     (co / "bin/xcrun").write_text(f"#!/bin/sh\n{xcrun}\n")
     p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
     assert p.returncode == 1 and '"log": "the.log"' in p.stdout and f"iPhone tests failed: {said}" in p.stderr
+
+
+def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", GL_ENV=str(tmp_path / "env"))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--workers", "2"], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    argv, *hosts = json.loads((tmp_path / "env").read_text())
+    assert argv[argv.index("--workers") + 1] == "2"
+    assert [len(h.split(",")) for h in hosts] == [2, 2] and len({u for h in hosts for u in h.split(",")}) == 4
 
 
 def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
