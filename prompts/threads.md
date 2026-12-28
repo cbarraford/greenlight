@@ -16,7 +16,7 @@ Open threads:
    - disagree: you think it's wrong; say why, with the line or test that shows it;
    - already handled: a later commit fixed it; name the commit.
 
-4. Fix the ones to fix as small commits, one per thread when that's natural. Don't touch code no thread asked about. Iterate with targeted tests for what you touched, run final lint/codegen/test checks concurrently, and do a quick self-review of your own `git diff` for regressions or dropped guards before pushing.
+4. Fix the ones to fix as small commits, one per thread when that's natural. Don't touch code no thread asked about. Iterate with targeted tests for what you touched, run final lint/codegen/test checks concurrently, and do a quick self-review of your own `git diff` for regressions or dropped guards before pushing. Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
 
 5. Show me, per thread: the verdict, the diff, and the reply you'd post. If a real bug slipped past earlier verification, suggest one diff-triggered line for the repo's `## Checklist`.
 
