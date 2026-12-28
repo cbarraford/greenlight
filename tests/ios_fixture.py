@@ -111,6 +111,9 @@ def _make_handler(phone_api):
         delay_path = ""
         delay_secs = 0.0
         fail_path = ""
+        blind = False
+        refuse = False
+        slow_until = 0.0
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
@@ -129,18 +132,27 @@ def _make_handler(phone_api):
                 Handler.fail_path = ""
                 self._reply(503, {"error": "down"})
                 return
+            if self.path == "/v1/chief":
+                time.sleep(max(0.0, Handler.slow_until - time.time()))
             super().do_GET()
 
         def do_POST(self):  # noqa: N802
-            if Handler.fail_tell and self.path.endswith("/tell"):
+            if Handler.fail_tell and self.path.endswith(("/tell", "/send")):
                 fail, Handler.fail_tell = Handler.fail_tell, None
                 fail()
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 self._reply(500, {"error": "internal", "why": "Something went wrong on that host."})
                 return
+            if Handler.refuse and self.path.endswith("/send"):
+                Handler.refuse, Handler.slow_until = False, time.time() + 6
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._reply(503, {"did": "failed", "why": "Chief couldn't be started on the host."})
+                return
             super().do_POST()
 
         def _reply(self, code, obj, etag=""):
+            if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
+                raise ConnectionResetError
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError
@@ -168,6 +180,10 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
+        import phone_live  # noqa: PLC0415
+        import voice_standin  # noqa: PLC0415
+        self.voice = voice_standin.Voice()
+        phone_live.connect = self.voice.connect
         self.began = int(time.time() - 720) * 1000
         self.somebody_here = True  # to click Allow
         self.start()
@@ -203,13 +219,19 @@ class Control:
         self.handler_cls.fail_tell = None
         self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
+        self.handler_cls.blind = self.handler_cls.refuse = False
+        self.handler_cls.slow_until = 0.0
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
             if f.name == OWNED_MARKER:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
-        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}, "away": {"enabled": False}}), encoding="utf-8")
+        self.voice.reset()
+        key = self.home / "live.key"
+        key.touch(0o600)
+        key.write_text("not-a-real-key", encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}, "away": {"enabled": False}}), encoding="utf-8")
         (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
         self.start()
         return self.code()
@@ -230,6 +252,30 @@ class Control:
     def go(self, **_):
         """Let a reply told to "please wait" finish."""
         (self.claude / "go").touch()
+
+    def say(self, words, **_):
+        """Said in Live Chat, as the voice service hears it."""
+        self.voice.say(words)
+
+    def overhear(self, words, **_):
+        """Heard in Live Chat, and not taken for something you asked."""
+        self.voice.overhear(words)
+
+    def gemini(self, **_):
+        """The host's voice service is Gemini, not OpenAI."""
+        f = self.home / "config.json"
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        doc["phone"]["live"]["provider"] = "gemini"
+        f.write_text(json.dumps(doc), encoding="utf-8")
+
+    def hangup(self, **_):
+        self.voice.hang_up()
+
+    def novoice(self, how="refuses", **_):
+        """The voice service "refuses" calls, is "down", or was taken out of the host's settings ("gone")."""
+        self.voice.refuse, self.voice.down = how == "refuses", how == "down"
+        if how == "gone":
+            (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
 
     def unsure(self, text, **_):
         """A message the host went down on as it started Chief."""
@@ -313,6 +359,14 @@ class Control:
         """The next answer is recorded and its reply lost; "twice": and so is the next look at Chief's conversation."""
         self.handler_cls.cut = times
 
+    def refuse(self, **_):
+        """Chief can't be started for the next message, and for 6 seconds after that its conversation is slow to come."""
+        self.handler_cls.refuse = True
+
+    def blind(self, on="yes", **_):
+        """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
+        self.handler_cls.blind = on == "yes"
+
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""
         (self.home / "chat-phone/thread.json").chmod(0 if on == "yes" else 0o600)
@@ -325,7 +379,7 @@ class Control:
         self.handler_cls.fail_path = path
 
     def fail_tell(self, asks="", **_):
-        """The next message gets an error, and by then its agent asks something else."""
+        """The next message, to an agent or to Chief, gets an error and isn't taken. By then the agent asks something else."""
         self.handler_cls.fail_tell = lambda: self.agent(asks)
 
     def revoke(self, **_):
@@ -348,10 +402,11 @@ class Control:
 
     def state(self, **_):
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
-        f, heard = self.home / "phone.json", self.claude / "heard"
+        f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed,
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "read": self.voice.read,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
+                "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}
 
 

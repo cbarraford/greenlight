@@ -379,8 +379,11 @@ def _quick(cmd: str) -> bool:
     return p.returncode == 0
 
 
-def stop() -> dict[str, Any]:
+def stop(of: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Stop the last message's reply; with `of`, only if that message goes by one of these ids: another has come since, and isn't what was meant."""
     with _thread() as doc:  # held throughout, or this could stop a turn that started meanwhile
+        if of and (not doc["messages"] or doc["messages"][-1]["id"] not in of):
+            return {"did": "stopped"}
         if not _quick("stop"):
             return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         for m in doc["messages"][-1:]:

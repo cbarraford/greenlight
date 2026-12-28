@@ -47,6 +47,7 @@ import diag
 import phone_answers
 import phone_center
 import phone_chief
+import phone_live
 import phone_loft
 import phone_push
 import update
@@ -250,6 +251,7 @@ class Server(QuickHTTPServer):
         self.tries = LoginRateLimiter()
         self.pair_lock = threading.Lock()
         self.updated = False
+        self.calls = phone_live.Calls()
         self.stopped = threading.Event()
         self.confirm: Callable[[str, str], None] | None = None  # how somebody here is asked about a new phone (serve)
         super().__init__(("127.0.0.1", port), Handler)
@@ -281,7 +283,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _refuse(self, code: int, error: str, why: str) -> None:
         self.close_connection = True  # its body may still be unread
-        self._reply(code, {"error": error, "why": why})
+        self._reply(code, {"error": error, "why": why, "message": why})  # "message" is where the voice code looks
 
     def _allowed(self) -> bool:
         h = self.headers
@@ -387,12 +389,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._handle(self._delete)
 
     def _get(self, path: str) -> None:
-        if self._reject_body() or not self._device():
+        if self._reject_body() or not (device := self._device()):
             return
         if path == "/v1/host":
-            return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
+            return self._reply(200, {"api": API, "name": host_name(), "version": diag.version(), "live": live_voice()})
         if path == "/v1/away":
             return self._reply(200, away.load())
+        if path == "/v1/live":
+            return self._live(device)
         if m := TURN_PATH.fullmatch(path):
             return self._turn(m[1])
         if (doc := self._page(path)) is not None:
@@ -459,6 +463,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         return self._reply(200, got) if got else self._refuse(404, "not_found", "That reply is no longer there.")
 
+    def _live(self, device: str) -> None:
+        """Live Chat: this connection becomes the phone's WebSocket to the voice provider (phone_live.py)."""
+        token = self._token()
+        nonce = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if (self.headers.get("Upgrade") or "").lower() != "websocket" or not phone_live.NONCE.fullmatch(nonce):
+            return self._refuse(400, "bad_request", "Live Chat needs a WebSocket.")
+        cfg = live_settings()
+        if not cfg:
+            return self._refuse(404, "not_found", "Live Chat isn't set up on this host.")
+        self.close_connection = True
+        self.server.calls.begin(device, self.connection)  # before the provider is reached: a slow attempt mustn't end one made after it
+        try:
+            up = phone_live.dial(cfg[0], cfg[1], nonce)
+            with contextlib.closing(up), diag.span("phone", op="live", name_h=diag.h(device)) as sp, contextlib.suppress(OSError, ValueError):
+                sp["outcome"] = "dropped"  # unless it ends in one of pipe's ways
+                self.connection.setblocking(False)
+                early = self.rfile.read1(phone_live.CHUNK)  # sent with the request, before the socket was ours
+                sp["outcome"] = phone_live.pipe(self.connection, up, early or b"", lambda: (_holder(token) or {}).get("id") == device, self.server.stopped)
+        except OSError as e:  # only dial's
+            diag.event("phone", op="live", **diag.failure(e))
+            self._refuse(502, "failed", f"The host couldn't reach {phone_live.PROVIDERS[cfg[0]].name}.")
+        finally:
+            self.server.calls.end(device, self.connection)
+
     def _chief(self, op: str, device: str) -> None:
         if (doc := self._said()) is None:
             return None
@@ -469,6 +497,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._refuse(400, "bad_request", "A message can be up to 4,000 characters.")
         if op == "decide" and not (isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids) and isinstance(yes, bool)):
             return self._refuse(400, "bad_request", "Say which requests, and whether to allow them.")
+        of = doc.get("of")  # what to stop, by the id it was sent or is listed with; older apps don't say
+        if op == "stop" and not (of is None or (isinstance(of, str) and of)):
+            return self._refuse(400, "bad_request", "Say which message to stop.")
         with diag.span("phone", op=f"chief_{op}", name_h=diag.h(device)) as sp:
             mid = f"{device}:{doc.get('id')}"
             if op == "send":
@@ -476,7 +507,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif op == "decide":
                 res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True)
             else:
-                res = phone_chief.stop() if op == "stop" else phone_chief.clear()
+                res = phone_chief.stop((of, f"{device}:{of}") if of else ()) if op == "stop" else phone_chief.clear()
             sp["did"] = res["did"]
         return self._reply(STATUS.get(res["did"], 500), res)
 
@@ -519,6 +550,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._device():
             return
         return self._refuse(404, "not_found", "No such page.")
+
+
+def live_settings() -> tuple[str, str] | None:
+    """Live Chat's provider and its key. None: it's off here, or set up wrong, which `check` explains."""
+    try:
+        return phone_live.settings()
+    except (OSError, ValueError):
+        return None
+
+
+def live_voice() -> str | None:
+    """Which provider Live Chat talks to here, if any: the app speaks that one's protocol."""
+    cfg = live_settings()
+    return cfg[0] if cfg else None
 
 
 def host_name() -> str:
@@ -658,8 +703,12 @@ def check() -> dict[str, Any]:
     up = _listening(cfg["port"])
     try:
         push = "on" if phone_push.settings() else "off: no push key in config.json"
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         push = f"off: {e}"
+    try:
+        live = f"on, with {phone_live.PROVIDERS[got[0]].name}" if (got := phone_live.settings()) else "off: no voice key in config.json"
+    except (OSError, ValueError) as e:
+        live = f"off: {e}"
     if not cfg["enabled"]:
         todo = 'Turn it on: "phone": {"enabled": true} in config.json.'
     elif not up:
@@ -674,7 +723,7 @@ def check() -> dict[str, Any]:
         todo = f"Allow your phone: phone_api.py allow {waiting[-1]}" if waiting else "Pair your phone: phone_api.py pair"
     else:
         todo = ""
-    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "push": push, "next": todo}
+    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "push": push, "live": live, "next": todo}
 
 
 def pair(url: str | None) -> int:

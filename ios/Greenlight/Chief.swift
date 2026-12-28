@@ -1,3 +1,4 @@
+import Live
 import SwiftUI
 
 /// Chief: this phone's own conversation, one per host. A reply streams in, with its choices as buttons and what needs your OK to allow or deny.
@@ -53,9 +54,22 @@ private struct Talk: View {
     @State private var clearing = false
     @State private var beat = 0             // goes up to look at once, not at the next refresh
 
+    @State private var voice: String?       // the Live Chat provider this host is set up with
+    @State private var dialing = false
+    @State private var call: Call?
+    @State private var queued: String?      // said while Chief was still on something else
+    @State private var mine: String?        // what this phone asked last in the call: only its answer is read out
+    @State private var tries = 0            // goes up with each: the same one sent again may be over before the screen is drawn
+
     /// What `.task` runs for: a new one starts over.
     private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
+
+    /// What this phone asked last in a call, once nothing more will come for it: its reply is whole, or it was lost.
+    private var answer: ChatLine? {
+        guard let mine else { return nil }
+        return lines?.last { $0.id.hasSuffix(mine) && ($0.reply?.over == true || $0.lost != nil) }
+    }
 
     private var busy: Bool { going != nil || deciding }
 
@@ -67,6 +81,43 @@ private struct Talk: View {
     }
 
     var body: some View {
+        Group {
+            if let call {
+                LiveChat(call: call, line: lines?.last, next: queued, words: $words, note: note, going: going != nil, send: typed) { r, l in progress(r, l, last: true) }
+                    .toolbar(.hidden, for: .navigationBar, .tabBar)
+            } else { chat }
+        }
+        .task(id: Beat(phase: phase, beat: beat)) {
+            guard phase == .active else { return }
+            if voice == nil { voice = try? await API.voice(host.host) }
+            while !Task.isCancelled {
+                await refresh()
+                if running != nil { await follow() } else { try? await Task.sleep(for: store.every) }
+            }
+        }
+        .onChange(of: running == nil) { was, over in
+            if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
+        }
+        .onChange(of: call?.asked) { if let words = call?.asked?.words { heard(words) } }
+        .onChange(of: busy ? nil : answer.map { "\($0.id) \(tries)" }) { answered() }  // a message sent again keeps its id, and may have its answer already
+        .onChange(of: busy || running != nil) { next() }
+        .task(id: dialing) { if dialing { await dial(); dialing = false } }
+        .onChange(of: call?.phase) {
+            guard case .ended(let why) = call?.phase else { return }
+            if let queued { keep(queued) }  // it never went
+            (call, queued, note) = (nil, nil, why ?? note)
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: phase) { if phase == .background { dialing = false; call?.end() } }  // no microphone behind a locked screen
+        .onDisappear {
+            call?.end()
+            if let queued { keep(queued) }  // another host's Talk may take this one's place, and then nothing above runs
+            queued = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    private var chat: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
                 if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) } else if lines == nil, let trouble { Problem(host: host, trouble: trouble, pair: pair) }
@@ -84,7 +135,7 @@ private struct Talk: View {
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { act("stop", "Couldn't stop it. Try again.") }) {
+                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { stop(lines?.last?.id) }) {
                     Task { await send(words) }
                 }
             }
@@ -94,16 +145,6 @@ private struct Talk: View {
         .confirmationDialog("Start over with Chief?", isPresented: $clearing, titleVisibility: .visible) {
             Button("Start over", role: .destructive) { act("clear", "Couldn't start over. Try again.") }
         } message: { Text("This conversation is forgotten on \(host.host.name). Your goals and workspaces stay as they are.") }
-        .task(id: Beat(phase: phase, beat: beat)) {
-            guard phase == .active else { return }
-            while !Task.isCancelled {
-                await refresh()
-                if running != nil { await follow() } else { try? await Task.sleep(for: store.every) }
-            }
-        }
-        .onChange(of: running == nil) { was, over in
-            if !was, over, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
-        }
     }
 
     private var head: some View {
@@ -137,6 +178,9 @@ private struct Talk: View {
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
             if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
+            if voice != nil, host.trouble == nil {
+                Button { dialing = true } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize().disabled(dialing)
+            }
         }
     }
 
@@ -186,6 +230,11 @@ private struct Talk: View {
     @ViewBuilder private func reply(_ r: Turn, _ l: ChatLine, last: Bool) -> some View {
         if !r.steps.isEmpty { Steps(steps: r.steps, live: !r.over) }
         if !r.text.isEmpty { Prose(text: r.text).accessibilityIdentifier("reply") }
+        progress(r, l, last: last)
+    }
+
+    /// What Chief is doing, what it needs your OK for, and its choices.
+    @ViewBuilder private func progress(_ r: Turn, _ l: ChatLine, last: Bool) -> some View {
         if !r.over {
             HStack(spacing: DS.Space.s8) {
                 ProgressView()
@@ -196,7 +245,7 @@ private struct Talk: View {
         if !r.approvals.isEmpty { approvals(r.approvals, l, last: last) }
         if last, r.over {
             ForEach(r.options, id: \.self) { o in
-                Button { Task { await send(o) } } label: {
+                Button { if !busy { tell(o) } } label: {
                     HStack(spacing: DS.Space.s8) {
                         if going?.text == o { ProgressView() }
                         Text(o)
@@ -236,6 +285,89 @@ private struct Talk: View {
         .accessibilityIdentifier("approval")
     }
 
+    // ---- Live Chat
+
+    /// The host is asked again which service it has: that can have changed since this screen opened.
+    private func dial() async {
+        do throws(Trouble) { voice = try await API.voice(host.host) } catch {
+            if !Task.isCancelled { note = said(error, "Live Chat didn't start.") }
+            return
+        }
+        guard !Task.isCancelled else { return }
+        guard let voice else { note = "Live Chat is no longer set up on \(host.host.name)."; return }
+        let silent = GreenlightApp.argument("live-silent") != nil  // the simulator has no microphone to grant
+        guard let c = Call(kind: voice, at: host.host.url.appending(path: "v1/live"), token: host.host.token, silent: silent) else {
+            note = "This app doesn't know this host's voice service. Update the app."
+            return
+        }
+        (call, note) = (c, nil)
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task { await c.start() }
+    }
+
+    /// Something you said or typed in a call. While Chief is still on the last thing, it waits its turn, and that reply isn't read out.
+    private func heard(_ words: String) {
+        let word = words.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
+        let choice = running == nil && lines?.last?.reply?.options.contains { $0.lowercased() == word } == true
+        if ["stop", "stop it", "stop that", "cancel", "cancel that", "never mind", "nevermind"].contains(word), !choice {
+            queued = nil
+            call?.hush()
+            guard busy else {
+                if running != nil { stop(lines?.last?.id) }
+                return
+            }
+            let sent = mine
+            Task {
+                while busy { try? await Task.sleep(for: .milliseconds(50)) }  // a message on its way has to arrive to be stopped
+                await refresh()
+                // one that never arrived needs no stop, and what came after it isn't what you meant
+                if trouble == nil, let sent, lines?.last?.id.hasSuffix(sent) != true { return }
+                stop(sent)
+            }
+        } else if running != nil || busy {
+            queued = [queued, words].compactMap(\.self).joined(separator: " ")
+        } else { tell(words) }
+    }
+
+    private func typed() {
+        let said = words
+        words = ""
+        heard(said)
+    }
+
+    /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too, and the words are kept.
+    private func tell(_ text: String) {
+        guard let m = begin(text) else { return }
+        let inCall = call != nil, asked = call?.asked  // it may be over before the host has answered, or you may have asked for more
+        call?.wait()
+        Task {
+            guard let why = await post(m), inCall else { return }  // not `note`: a stop that came through meanwhile clears that
+            keep(text)
+            call?.answer(why, last: queued == nil && call?.asked == asked)
+        }
+    }
+
+    /// Back in the message field, after what's there: it's yours to send.
+    private func keep(_ text: String) {
+        if words != text { words = words.isEmpty ? text : words + "\n\n" + text }
+    }
+
+    /// What waited goes once Chief is free.
+    private func next() {
+        guard call != nil, let text = queued, !busy, running == nil else { return }
+        queued = nil
+        tell(text)
+    }
+
+    private func answered() {
+        guard let call, !busy, let l = answer, queued == nil else { return }
+        guard let r = l.reply else { return call.answer("That may not have reached Chief. Say it again.") }
+        var say = [r.text]
+        if r.approvals.contains(where: { !$0.held }), l.decided == nil { say.append("I need your OK for something. It's on the screen.") }
+        if !r.options.isEmpty { say.append("You could say: \(r.options.joined(separator: ", or ")).") }
+        call.answer(say.joined(separator: "\n"))
+    }
+
     // ---- talking to the host
 
     private func refresh() async {
@@ -269,28 +401,40 @@ private struct Talk: View {
         }
     }
 
-    private func send(_ text: String, lost: String? = nil) async {
+    private func send(_ text: String, lost: String? = nil) async { if let m = begin(text, lost: lost) { _ = await post(m) } }
+
+    /// Takes the one place there is for a message on its way, at once: a second tap finds it taken.
+    private func begin(_ text: String, lost: String? = nil) -> Saying? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !text.isEmpty else { return }
+        guard !busy, !text.isEmpty else { return nil }
         let m = Saying.next(text, after: unsure, lost: lost)
-        (going, note) = (m, nil)
+        (going, note, mine, tries) = (m, nil, m.id, tries + 1)
+        return m
+    }
+
+    /// Why it didn't go, or may not have.
+    private func post(_ m: Saying) async -> String? {
+        let why: String?
         defer { going = nil }
         do throws(Trouble) {
-            note = try await API.chief(host.host, "send", m)
-            unsure = nil
-            if note == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == text { words = "" }
+            why = try await API.chief(host.host, "send", m)
+            (note, unsure) = (why, nil)
+            if why == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == m.text { words = "" }
+            await refresh()  // so what waits for this reply sees that there is one
         } catch {
             unsure = m
-            note = said(error, "this may not have arrived. Send it again: Chief gets it once.")
+            why = said(error, "this may not have arrived. Send it again: Chief gets it once.")
+            note = why
         }
         beat += 1
+        return why
     }
 
     private static let unheard = "your answer may not have arrived. This shows it once it has."
 
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
         let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
-        deciding = true
+        (deciding, mine, tries) = (true, d.id, tries + 1)
         Task {
             do throws(Trouble) {
                 note = try await API.chief(host.host, "decide", d)
@@ -305,10 +449,13 @@ private struct Talk: View {
         }
     }
 
+    /// Only that message: what was asked since goes on.
+    private func stop(_ id: String?) { act("stop", "Couldn't stop it. Try again.", id.map { ["of": $0] } ?? [:]) }
+
     /// "stop" or "clear".
-    private func act(_ op: String, _ otherwise: String) {
+    private func act(_ op: String, _ otherwise: String, _ body: [String: String] = [:]) {
         Task {
-            do throws(Trouble) { note = try await API.chief(host.host, op) } catch { note = otherwise }
+            do throws(Trouble) { note = try await API.chief(host.host, op, body) } catch { note = otherwise }
             etag = nil
             beat += 1
         }

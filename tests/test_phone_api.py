@@ -46,6 +46,7 @@ def srv(home):
     s = phone_api.Server(0)
     threading.Thread(target=s.serve_forever, args=(0.01,), daemon=True).start()
     yield s
+    s.stopped.set()
     s.shutdown()
     s.server_close()
 
@@ -897,7 +898,7 @@ def _fixture_checkout(tmp_path, **env):
     repo, co = Path(__file__).resolve().parent.parent, tmp_path / "checkout"
     for d in ("tests", "scripts", "ios", "bin", "../temp"):
         (co / d).mkdir(parents=True)
-    for f in ("ios_fixture.py", "chief_standin.py"):
+    for f in ("ios_fixture.py", "chief_standin.py", "voice_standin.py"):
         shutil.copy(repo / "tests" / f, co / "tests")
     for f in (repo / "scripts").iterdir():
         if f.name not in ("ios.py", "__pycache__"):

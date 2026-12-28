@@ -71,20 +71,21 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.launch()
     }
 
-    func openPairLink(_ target: HostControl? = nil) throws {
+    /// open: how the link gets to the app. By default the app starts again with it.
+    func openPairLink(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
         let h = target ?? host
         let before = try h.phones
         let c = try h("code")
         var link = URLComponents(string: "greenlight://pair")!
         link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
-        app.open(link.url!)
+        if let open { open(link.url!) } else { app.open(link.url!) }
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
         XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
     }
 
-    func pair(_ target: HostControl? = nil) throws {
-        try openPairLink(target)
+    func pair(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
+        try openPairLink(target, open: open)
         app.buttons["pair"].tap()
         XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
     }

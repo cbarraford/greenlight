@@ -46,6 +46,7 @@ targets:
             CFBundleURLSchemes: [greenlight]
         NSFaceIDUsageDescription: Greenlight checks that it's you before it opens. It can answer for you on your computers.
         UIBackgroundModes: [remote-notification]
+        NSMicrophoneUsageDescription: Live Chat sends your voice to the voice service your host is set up with. What you said goes to Chief as text.
     entitlements:
       path: Greenlight/Greenlight.entitlements
       properties:
@@ -54,6 +55,21 @@ targets:
     dependencies:
       - target: Notify
       - target: Widget
+      - target: Live
+  Live:  # Live Chat's voice. The socket and both providers' protocols are the Mac app's files
+    type: library.static
+    platform: iOS
+    sources:
+      - Live
+      - path: ../app/Sources/LiveWebSocket.swift
+        group: Live
+      - path: ../app/Sources/GeminiLive.swift
+        group: Live
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: $(GL_BUNDLE_ID).live
+        SWIFT_OBJC_INTERFACE_HEADER_NAME: ""  # nothing here is for Objective-C, and the script that copies the header fails when it has to replace one
   Notify:  # puts the question's words on a push
     type: app-extension
     platform: iOS
