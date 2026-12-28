@@ -622,20 +622,20 @@ _REMINDER_CUE_RE = re.compile(
 )
 _DEFINITE_REF_RE = re.compile(r"\bthe\s+[a-z0-9_-]+\b", re.I)
 _NAMED_TARGET_STEMS = frozenset({
-    "stag", "staging", "production", "prod", "dev", "canary", "main", "master",
-    "local", "localhost", "remote", "greenlight", "mini", "mac", "iphone",
+    "stag", "staging", "production", "prod", "dev", "canary", "main", "master", "greenlight", "mini", "iphone",
 })
 _LEADING_ASK_RE = re.compile(
     r"^(?:(?:are you )?ready to|(?:do you )?want me to|would you like me to|should i|can i) (?:go ahead(?: and)? )?",
     re.I,
 )
 _TRAILING_NOT_ONLY_RE = re.compile(r",? not only (?:this|that|these|those) [a-z0-9_-]+$", re.I)
-_ANAPHORA_RE = re.compile(r"\b(?:it|them|this|that|these|those|either|both|which\s+one)\b", re.I)
+_ANAPHORA_RE = re.compile(r"\b(?:it|its|them|their|this|that|these|those|either|both|which\s+one)\b", re.I)
+_POSSESSIVE_ANAPHORA_RE = re.compile(r"\b(?:its|their)\b", re.I)
 _CHOICE_PROMPT_RE = re.compile(r"\b(?:which|pick|choose|prefer|option|either)\b", re.I)
 _NUMBER_RE = re.compile(r"(?<![\w#!])(\d+(?:\.\d+)*)(?!\w)")
 _NEGATION_RE = re.compile(r"\b(?:not|don't|dont|never|without)\b(?!\s+only\b)", re.I)
 _PROMPT_REF_RE = re.compile(r"(?<![\w#!])([#!]\d+)(?!\d)")
-_MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\([^)\s]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\([^)\s\[\n]*\)")
 
 
 def _emit_outbox(ev: dict[str, Any]) -> bool:
@@ -775,6 +775,7 @@ class _ChatQuestion(NamedTuple):
     numbers: frozenset[str]
     negated: bool
     anaphoric: bool
+    possessive: bool
     choice_prompt: bool
     has_cue: bool
     prompt_seq: tuple[str, ...]
@@ -799,6 +800,7 @@ def _parse_chat_question(rec: dict[str, Any]) -> _ChatQuestion:
     prompt_targets = _explicit_targets_in(rec, prompt + " " + opts_s)
     para_targets = _explicit_targets_in(rec, para + " " + opts_s)
     context_targets = para_targets or _explicit_targets_in(rec, text + " " + opts_s)
+    cue_free_para = _REMINDER_CUE_RE.sub(" ", para)
     cue_free_text = _REMINDER_CUE_RE.sub(" ", text)
     return _ChatQuestion(
         norm_full=_norm_chat_text(text),
@@ -809,13 +811,14 @@ def _parse_chat_question(rec: dict[str, Any]) -> _ChatQuestion:
         numbers=frozenset(_NUMBER_RE.findall(cue_free)),
         negated=bool(_NEGATION_RE.search(cue_free)),
         anaphoric=bool(_ANAPHORA_RE.search(core_prompt)),
+        possessive=bool(_POSSESSIVE_ANAPHORA_RE.search(core_prompt)),
         choice_prompt=bool(_CHOICE_PROMPT_RE.search(core_prompt)),
         has_cue=has_cue,
         prompt_seq=_chat_ordered_tokens(cue_free),
         core_prompt_seq=_chat_ordered_tokens(core_prompt),
         prompt_tokens=frozenset(_chat_content_tokens(cue_free)),
         core_prompt_tokens=frozenset(_chat_content_tokens(core_prompt)),
-        para_tokens=frozenset(_chat_content_tokens(_REMINDER_CUE_RE.sub(" ", para))),
+        para_tokens=frozenset(_chat_content_tokens(cue_free_para)),
         full_tokens=frozenset(_chat_content_tokens(cue_free_text)),
         option_tokens=frozenset(_chat_content_tokens(opts_s)),
     )
@@ -863,7 +866,8 @@ def _anaphoric_reminder_match(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
         return False
     if qa.prompt_tokens and qa.prompt_tokens <= qb.core_prompt_tokens and qb.core_prompt_tokens <= qa.para_tokens:
         return _compatible_options(qa, qb)
-    if qb.has_cue and len(qa.options) >= 2 and qa.options == qb.options and _has_specific_option(qa.options):
+    if (not qa.possessive and qb.has_cue and len(qa.options) >= 2 and qa.options == qb.options
+            and _has_specific_option(qa.options) and (qb.para_tokens & _NAMED_TARGET_STEMS) <= qa.para_tokens):
         body_shared = ((qa.full_tokens | qa.option_tokens) & qb.para_tokens) - _GENERIC_CHAT_OPTION_TOKENS
         return len(body_shared) >= 2 and (len(body_shared - qa.option_tokens) >= 1 or len(body_shared) >= 3)
     return False
@@ -874,7 +878,7 @@ def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
 
     Requires matching explicit prompt targets, numbers, negation, and ordered prompt tokens (so reversed
     operations, scope changes, and unrelated rewordings stay distinct), plus anaphoric pronoun expansion
-    and bare demonstrative ', not only this/that <noun>' reminder qualifiers.
+    and bare demonstrative ', not only this/that <noun>' reminder qualifiers on universal-scope prompts.
     """
     qa, qb = _parse_chat_question(old), _parse_chat_question(new)
     if (qa.prompt_targets or qb.prompt_targets) and qa.prompt_targets != qb.prompt_targets:
@@ -890,18 +894,22 @@ def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
     same_seq = bool(len(qa.prompt_seq) >= 2 and qa.prompt_seq == qb.prompt_seq)
     seq_a = qa.core_prompt_seq if qa.has_cue else qa.prompt_seq
     seq_b = qb.core_prompt_seq if qb.has_cue else qb.prompt_seq
-    same_core_reminder = bool((qa.has_cue or qb.has_cue) and len(seq_a) >= 2 and seq_a == seq_b)
+    # Only strip a trailing ', not only this/that <noun>' on a cue-bearing reminder when the base prompt already states universal scope ('every').
+    qualifier_stripped = (qa.has_cue and qa.core_prompt_seq != qa.prompt_seq) or (qb.has_cue and qb.core_prompt_seq != qb.prompt_seq)
+    same_core_reminder = bool(
+        (qa.has_cue or qb.has_cue) and len(seq_a) >= 2 and seq_a == seq_b
+        and (not qualifier_stripped or ("every" in qa.core_prompt_tokens and "every" in qb.core_prompt_tokens))
+    )
     if exact_prompt or same_seq or same_core_reminder:
         if not _compatible_options(qa, qb):
             return False
         definite_ref = bool(_DEFINITE_REF_RE.search(qa.norm_prompt) or _DEFINITE_REF_RE.search(qb.norm_prompt))
-        named_target = not definite_ref and any(
-            t in _NAMED_TARGET_STEMS or any(c in t for c in "-_0123456789#!")
-            for t in qa.core_prompt_tokens
-        )
+        named_only = not definite_ref and any(t in _NAMED_TARGET_STEMS for t in qa.core_prompt_tokens)
         needs_ctx = qa.anaphoric or qb.anaphoric or (
-            not qa.prompt_targets and (len(qa.core_prompt_tokens) <= 1 or (len(qa.core_prompt_tokens) == 2 and not named_target))
+            not qa.prompt_targets and (definite_ref or len(qa.core_prompt_tokens) <= 1 or (len(qa.core_prompt_tokens) == 2 and not named_only))
         )
+        if qualifier_stripped and "every" in qa.core_prompt_tokens and not qa.anaphoric and not qb.anaphoric:
+            needs_ctx = False
         if (qa.anaphoric or qb.anaphoric) and qa.options != qb.options:
             return False
         return _context_agrees(qa, qb, require_overlap=needs_ctx)

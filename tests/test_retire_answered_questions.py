@@ -321,6 +321,23 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "Production too.\n\nShould I restart services?\nOptions: Yes | No"),
         ("Reminder: should I restart all services?\nOptions: Yes | No",
          "Should I restart all services, not only this host?\nOptions: Yes | No"),
+        # 3+ content word prompts with definite-article objects or possessive 'its'/'their' must respect surrounding subject context.
+        ("host-a is drained. Should I wipe the data disk?\nOptions: Yes | No",
+         "host-b is drained. Should I wipe the data disk?\nOptions: Yes | No"),
+        ("Staging only. Should I restart the web services?\nOptions: Yes | No",
+         "Production too. Should I restart the web services?\nOptions: Yes | No"),
+        ("`fix-auth` merged. Should I delete its old workspace?\nOptions: Yes | No",
+         "`fix-billing` merged. Should I delete its old workspace?\nOptions: Yes | No"),
+        ("auth branch stale. Should I force delete the branch?\nOptions: Yes | No",
+         "billing branch stale. Should I force delete the branch?\nOptions: Yes | No"),
+        ("Should I restart the services?\nOptions: Yes | No",
+         "Reminder: should I restart the services, not only this host?\nOptions: Yes | No"),
+        ("Staging is offline. Should I delete its old workspace?\nOptions: Yes, delete workspace | No",
+         "Reminder: should I delete the old production workspace?\nOptions: Yes, delete workspace | No"),
+        ("host-a is drained. Should I wipe the data-disk volume?\nOptions: Yes | No",
+         "host-b is drained. Should I wipe the data-disk volume?\nOptions: Yes | No"),
+        ("host-a is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No",
+         "host-b is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No"),
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -435,15 +452,34 @@ def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env)
          "Production too.\n\nShould I restart services?\nOptions: Yes | No"),
         ("Reminder: should I restart all services?\nOptions: Yes | No",
          "Should I restart all services, not only this host?\nOptions: Yes | No"),
+        ("host-a is drained. Should I wipe the data disk?\nOptions: Yes | No",
+         "host-b is drained. Should I wipe the data disk?\nOptions: Yes | No"),
+        ("Staging only. Should I restart the web services?\nOptions: Yes | No",
+         "Production too. Should I restart the web services?\nOptions: Yes | No"),
+        ("`fix-auth` merged. Should I delete its old workspace?\nOptions: Yes | No",
+         "`fix-billing` merged. Should I delete its old workspace?\nOptions: Yes | No"),
+        ("auth branch stale. Should I force delete the branch?\nOptions: Yes | No",
+         "billing branch stale. Should I force delete the branch?\nOptions: Yes | No"),
+        ("Should I restart the services?\nOptions: Yes | No",
+         "Reminder: should I restart the services, not only this host?\nOptions: Yes | No"),
+        ("Staging is offline. Should I delete its old workspace?\nOptions: Yes, delete workspace | No",
+         "Reminder: should I delete the old production workspace?\nOptions: Yes, delete workspace | No"),
+        ("host-a is drained. Should I wipe the data-disk volume?\nOptions: Yes | No",
+         "host-b is drained. Should I wipe the data-disk volume?\nOptions: Yes | No"),
+        ("host-a is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No",
+         "host-b is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No"),
     ]:
         decisions.forget_chat()
         qa_id = decisions.said(first_q)
         qa_text = next(r["question"] for r in decisions.load() if r["id"] == qa_id)
         qb_id = decisions.said(wider_q)
         assert {r["id"] for r in decisions.load() if decisions.is_open(r)} == {qa_id, qb_id}
+        started = time.time() - 1.0
         ans = decisions.heard(f'(Replying to your chat question #1@{qa_id}: "{qa_text}")\nYes')
         assert ans is not None and ans["id"] == qa_id
         assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [qb_id]
+        # Answering first_q mid-turn must never suppress wider_q as already_answered.
+        assert decisions.chat_already_answered(wider_q, since=started) is False
 
 
 def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
@@ -465,9 +501,10 @@ def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
 
 
 def test_markdown_link_regex_is_linear_on_unmatched_brackets():
-    """Malformed input with thousands of unmatched '[' or spaces must normalize in linear time without backtracking stalls."""
+    """Malformed input with thousands of unmatched '[', unclosed '[a](', or spaces must normalize in linear time without backtracking stalls."""
     t0 = time.monotonic()
     assert not decisions.same_chat_question({"question": "[" * 8000, "options": []}, {"question": "abc", "options": []})
+    assert not decisions.same_chat_question({"question": "[a](" * 4000, "options": []}, {"question": "abc", "options": []})
     assert not decisions.same_chat_question({"question": "Merge" + " " * 16000 + "now?", "options": []}, {"question": "abc", "options": []})
     assert time.monotonic() - t0 < 0.2
 
