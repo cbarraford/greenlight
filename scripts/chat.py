@@ -2219,8 +2219,8 @@ _END_NOT_COUNT_RE = re.compile(rf"(?<!\s)(?:\s*\[(?!(?i:count):){_END_MARKER})+\
 def _without_count(reply, staged):
     """The reply's text as the app keeps it: a count's line is gone, or says its words when nothing else is said. The app quotes
     a question by that text, so an answer finds its record only when both agree. `staged`: it drew on the stage too, its block closed."""
-    gist, detail = _split_screen(_END_NOT_COUNT_RE.sub("", reply))
-    gist, said = _take_count(gist)
+    gist, detail = _split_screen(_END_NOT_COUNT_RE.sub("\n", reply))  # the marker's line break stays: a cut count above it isn't the last line
+    gist, said = _take_count(gist if detail is None else gist + "\n")
     if detail is not None:
         detail = _take_count(detail, words=True)[0]
     prose = lambda part: decisions.split_options(_END_MARKERS_RE.sub("", part or ""))[0]
@@ -2235,7 +2235,7 @@ def asked_question(reply):
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
     text = _STAGE_RE.sub("", reply or "")
     if "[count:" in text.lower():
-        text = _without_count(text, staged=any(re.search(r"stage.*```\Z", m[0], re.I | re.S) for m in _STAGE_RE.finditer(reply)))
+        text = _without_count(text, staged=any(m[0].endswith("```") for m in _STAGE_RE.finditer(reply)))
     text = _END_MARKERS_RE.sub("", text).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
