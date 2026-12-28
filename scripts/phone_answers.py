@@ -43,7 +43,7 @@ MERGE_BOTH = re.compile(r"\bmerge\s+" + _MAIN + r"\b" + _ALSO + "(?=" + _PR + _A
 # An order to land something, in words typed on the phone: "merge PR 5", "land it", "push it to main". Not "merge main", "the merge", "merge conflicts" or a name like "merge-fix"
 MAC_TOLD = re.compile(
     MAC_SAY.pattern
-    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!-(?!(?:when|once|if|after|until|as|on|upon|to|into|and|now|all|it|them|this|that|the|pr|mr|train|queue\s+(?:for|on)|\d+)\b)\w|\s*(?:commits?|queue(?!\s+(?:for|on)\b)|requests?)\b|\s*" + _WORK + r"|\s+(?:the\s+)?two\s+(?:helper|function|file|class|test|method|module|section|list)(?:e?s)\b)"
+    + r"|(?<!\bthe )(?<!\ba )\bmerge\b(?!-(?!(?:when|once|if|after|until|as|on|upon|to|into|and|now|all|it|them|this|that|the|pr|mr|train|queue\s+(?:for|on)|\d+)\b)\w|\s*(?:commits?|queue(?!\s+(?:for|on)\b)|requests?)\b|\s*" + _WORK + r"|\s+(?:the\s+)?two\s+(?:helper|function|file|class|test|method|module|section|list)(?:e?s)\b(?![\'’]))"
     + r"|\b(?:land|ship|squash|approve)\s+(?:it|this|that|them|(?:the|these|those|your)\s+(?:pr|mr|branch|pull|changes?)|pr|mr|[#!]?\d+)\b"
     + r"|\bpush\b[^.;\n]*\b(?:main|master)\b"
     # "the merge queue" is a thing; putting a PR in it lands it
@@ -64,7 +64,7 @@ LANDS = re.compile(MAC_ACT.pattern + r"|\b(?:don['’]t|do not|never) ask|\ballo
                    r"\balways\s+(?:\w+\s+)?(?:allow|accept|approve|let|permit|run|use|skip|say|do|apply|push)\b|\b(?:land|ship|squash|approve)\b|"
                    r"\bpush\b[^.\n]*\b(?:main|master)\b|\b(?:your|for) approval\b", re.I)
 NOT_LANDING = re.compile(r"\bmerg(?:e|ing)\s+" + _WORK, re.I)
-ASKED_BACK = re.compile(r"\bdid\s+(?:you|we|they|i)\s+merge\b", re.I)  # about what was done, not what to do
+ASKED_BACK = re.compile(r"\bdid\s+(?:you|we|they|i)\s+merge\s+[\w#]+(?:\s+[#!]?\d+)?\?", re.I)  # only about what was done, not what to do
 # A question that only means something with what was said before it: "Proceed?", "Should I go ahead with it now?", "Can you confirm this?".
 # It is short, or ends with nothing but these words. Not "Should I start on the docs?"
 _BARE = (r"i|we|you|me|us|it|that|this|these|those|them|everything|all|so|now|then|please|just|to|for|with|by|on|your|want|like|have|get|give|be|is|are|"
@@ -107,29 +107,25 @@ def seen(rec: dict[str, Any]) -> str:
 
 def words_held(question: str, waiting: bool = True) -> str | None:
     """Why this can't be answered in words from the phone, where a bare "yes" would be the Mac's yes: the last sentences that ask, each with
-    the one before it unless it's a question of its own, and what its last paragraph waits to hear, count, not all it reported. What waits for you asks in its last sentence,
+    the one before it, and what its last paragraph waits to hear, count, not all it reported. What waits for you asks in its last sentence,
     however it's put; a finished agent's may only report."""
-    question = ASKED_BACK.sub("work", NOT_LANDING.sub("work", question.strip()))
+    question = ASKED_BACK.sub("work?", NOT_LANDING.sub("work", question.strip()))
     said = [x for x in re.split(r"(?<=[.!?])\s+|\n+", question) if x.strip()]
     ends = [i for i, x in enumerate(said) if ASKS.search(x) or waiting and i == len(said) - 1][-3:]
-    asked = " ".join(x for i in ends for x in said[max(0, i - (not said[i].endswith("?") or _goes_on(said[i]))):i + 1])
-    return ON_MAC if MAC_ACT.search(asked) or LASTING.search(asked) or _waits_to_land(question) else None
+    asked = " ".join(x for i in ends for x in said[max(0, i - 1):i + 1])
+    return ON_MAC if MAC_ACT.search(asked) or LASTING.search(asked) or waits_to_land(question) else None
 
 
-def _goes_on(sentence: str) -> bool:
-    """Whether a question only means something with what was said before it: "Proceed?"."""
-    return bool(GO_ON.search(sentence) or SAY_SO.search(sentence) and not OPEN.match(sentence))
-
-
-def _waits_to_land(question: str) -> bool:
+def waits_to_land(question: str) -> bool:
     """Whether a "go on" would land something, by the last questions, or by what the last paragraph waits to hear without asking."""
+    question = NOT_LANDING.sub("work", question.strip())
     asked = " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
     paras = re.split(r"\n\s*\n", question)
 
     def said(part: str) -> list[str]:
         return [x.strip(" *_`\"'()•-") for x in re.split(r"(?<=[.!?])[*_`\"')]*\s+|\n", part)]
     waits = [x for x in said(paras[-1]) if WAITS.search(x)]
-    if any(_goes_on(x) for part in paras[-2:] for x in said(part)):
+    if any(GO_ON.search(x) or SAY_SO.search(x) and not OPEN.match(x) for part in paras[-2:] for x in said(part)):
         waits += paras[-3:]  # "Next: merge it. Proceed?"
     return any(LANDS.search(s) for s in (asked, *waits))
 

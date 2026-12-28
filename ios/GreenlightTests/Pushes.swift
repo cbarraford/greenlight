@@ -115,7 +115,7 @@ import Testing
         srv.stop()
         await store.refreshQuestions(a)
         let asked = Store.Asked(host: a, q: try question("q-1"))
-        #expect(await store.answer(asked, "Retry it") == false)
+        #expect(await store.answer(asked, "Retry it") && store.held.map(\.answer) == ["Retry it"], "it waits for its host")
         #expect(store.why(asked).hasPrefix("studio couldn't be reached"))
     }
 

@@ -68,7 +68,7 @@ struct Workspace: View {
         do throws(Trouble) {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled, mine == fetch else { return }
-            if page == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
+            if etag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
             store.keep(new?.0.kept, "space " + place.id, h)
             (trouble, updated) = (nil, .now)
@@ -199,7 +199,7 @@ struct Workspace: View {
             let no = try await API.tell(h, place.id, m)
             guard going?.id == m.id else { return }  // its host was unpaired meanwhile, and what's here now was begun after
             unsure = nil
-            note = no?.why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
+            note = no ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
         } catch {

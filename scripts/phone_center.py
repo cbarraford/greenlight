@@ -29,7 +29,7 @@ MAC_ACT, LASTING = phone_answers.MAC_ACT, phone_answers.LASTING
 # The same said in your own words. "Merge" and "pay" are ordinary words in code too, so here it's the order to do it that counts. It catches the usual
 # ways to say it, not every one: an agent still has its own rules about what it may do.
 MAC_TELL = re.compile(phone_answers.MAC_SAY.pattern + r"|(?<!\bthe )(?<!\ba )\bmerge(?:\s+(?:now|please|this|that|them|these|everything|all))*\s*(?:$|[.!?;,])|"
-                      r"\bmerge\b(?!\s+(?:conflict|main\b|master\b|origin\b|queue\b|train\b))(?:[^.!?\n]|\.(?=\w)){0,40}(?:\b(?:PR|MR|pull request|merge request)s?\b|[#!]\d|\binto\s+(?:main|master|trunk|develop)\b)|"
+                      r"\bmerge\b(?!\s+(?:conflict|main\b|master\b|origin\b))(?:[^.!?\n]|\.(?=\w)){0,40}(?:\b(?:PR|MR|pull request|merge request)s?\b|[#!]\d|\binto\s+(?:main|master|trunk|develop)\b)|"
                       r"\bmerge\s+(?:this|the|my|our|your)\s+branch\b|\b[pm]r\s+merge\b|\btree\s+(?:(?:auto-)?merge|signoff)\b|(?:pulls|merge_requests)/\d+/merge\b|\bmergePullRequest\b|"
                       r"\bsigning[\s-]*off\b|\bpromot(?:e|es|ing)\b|\b(?:buy|purchase)\b|\bpay\s+(?:for|the|this|that|it|\d+)\b|\b(?:pay|spend|charge)\b(?:[^.!?\n]|\.(?=\d)){0,30}(?:[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b)|"
                       r"\bcharge\s+(?:\w+\s+)?card\b|\bsubscribe\s+(?:(?:me|us)\s+)?to\s+(?:\w+\s+){0,3}plan\b|"
@@ -41,9 +41,9 @@ MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_r
 TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()(?:\d+[hms]\s?)+")  # "✻ Waiting for 2 background agents… (3m 12s)"
 CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")  # its question's own "esc to interrupt", however it wraps
 # What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
-NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel)\b", re.I)
+NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel|i\s+(?:don['’]t|do not)\s+(?:approve|agree|want))\b", re.I)
 YES = re.compile(r"^\W*(?:i\s+(?:do\s+)?)?(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm|approve|agree)\b|[,;.!]\s*yes\b|"
-                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
+                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|permission|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 
@@ -259,6 +259,13 @@ def tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return res
 
 
+def _would_land(said: str, text: str) -> bool:
+    """Whether these words could be the yes to what a finished agent said last. A few words that aren't a no could be one however they're put."""
+    if phone_answers.waits_to_land(said) and len(text.split()) < 5 and not NO.search(text):
+        return True
+    return _agrees(text) and bool(phone_answers.words_held(said, waiting=False))
+
+
 def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
     p = _find(ws)
     t = _term(p) if p else None
@@ -279,7 +286,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return {"did": "held", "why": COMMANDS}
     elif asks.risky_say(text, pattern=MAC_TELL) or phone_answers.told(doc.get("text") or "") or phone_answers.told(text) or ask and ask["typed_held"]:
         return {"did": "held", "why": ON_MAC}
-    elif not ask and _agrees(text) and phone_answers.words_held(_message(t[1]) or last_said(p["path"]), waiting=False):
+    elif not ask and _would_land(_message(t[1]) or last_said(p["path"]), text):
         return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": a no, or something else to do, can still be said
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}

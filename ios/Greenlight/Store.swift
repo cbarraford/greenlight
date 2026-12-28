@@ -545,13 +545,13 @@ struct Draft {
             }
             return false
         }
-        held.removeAll { $0.id == a.id }
         guard hosts.contains(where: { $0.host == a.host }) else {  // unpaired or paired again meanwhile: what the host did still stands
             return switch outcome {
             case .recorded, .passed, .closed: true
             case .changed, .held: false
             }
         }
+        held.removeAll { $0.id == a.id }
         switch outcome {
         case .recorded: settle(a, "Answered: \(text)")
         case .passed: settle(a, "Chief has your answer: \(text)")

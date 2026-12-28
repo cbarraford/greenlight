@@ -57,7 +57,7 @@ def test_the_phone_may_approve(cmd):
     "glab mr create --template release --yes", "glab mr create --fill --yes", "glab mr create -yf", "glab mr create --recover", "glab mr create -d -", "glab mr create --push",
     "gh pr create -T x.md", "gh pr create --fill-verbose", "gh pr create -e", "gh pr create --recover=x", "gh issue comment 5 --attach x", "gh issue edit 5 -w", "glab issue update 5 -d -",
     "glab mr create -t x --description=- --yes", "glab mr create -t x -d=- --yes", "glab issue update 5 --description=-", "glab issue note 5", "glab issue note 5 -m ''",
-    "glab issue note 5 --message=", "gh pr comment 5",
+    "glab issue note 5 --message=", "gh pr comment 5", "gh pr comment 5 --body '/close'", "glab issue note 5 -m /close",
     "gh pr comment", "glab issue note", "gh pr comment 5 --body=hi --body=", "gh pr comment 5 -b hi -b ''", "gh pr comment 5 -b",
     f"python3 {S}/dash.py park foo off", f"python3 {S}/dash.py park foo", f"python3 {S}/dash.py park foo off on", f"python3 {S}/dash.py steward on x",
     # a # in the middle of a word starts no comment; an order to the forge in a comment; an agent told to do it

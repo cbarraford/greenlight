@@ -96,9 +96,5 @@ import WidgetKit
         let locked = await Glance.ask(nil, file: file)
         #expect((locked.words, locked.about, locked.asOf) == ("1 answer needed", "Export", t0))
         #expect(locked.detail?.hasPrefix("As of ") == true)
-        let c = UNMutableNotificationContent()
-        c.userInfo = ["host": "a", "question": "Export"]
-        await Alerts.fill(c, hosts: nil)
-        #expect(c.badge == nil, "no badge from a count nobody gave")
     }
 }

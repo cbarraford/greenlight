@@ -361,7 +361,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
     @Test @MainActor func theHeadingNeverSaysLessThanTheGoalsUnderIt() async throws {
         func heading(_ kinds: [String], down: Bool = false, asked: String = "") async throws -> String {
             let goals = kinds.enumerated().map { goalJSON("g\($0)", $1) }
-            let srv = try LocalHTTP(loft: { _ in loftJSON(goals) }) { _ in down ? .json(503, "{}") : .json(200, #"{"questions":[\#(asked)]}"#) }
+            let srv = try LocalHTTP(loft: { _ in loftJSON(goals) }) { _ in down ? .json(404, "{}") : .json(200, #"{"questions":[\#(asked)]}"#) }
             defer { srv.stop() }
             let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])))
             await store.refresh()
@@ -1483,6 +1483,31 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(newAsk.host.token == "tok-new")
         #expect(srv.requests.first { $0.path == "/v1/pair" }?.auth == "Bearer tok-old")  // so the host doesn't ask about this phone again
         #expect(!store.isStale(newAsk) && store.notes.isEmpty)
+    }
+
+    /// The answer to the old pairing's try is about that one, not the answer that has waited since.
+    @Test @MainActor func aLateReplyToAnOlderPairingDropsNoAnswerThatWaits() async throws {
+        let gate = AsyncGate()
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/pair" { return .json(200, #"{"token":"tok-new","name":"studio","device":"d2"}"#) }
+            guard req.path.hasSuffix("/answer") else { return .json(200, #"{"questions":[\#(questionJSON())]}"#) }
+            guard req.auth == "Bearer tok-old" else { return .init(status: 0, headers: [], body: Data()) }  // out of reach by now
+            gate.blockRequest()
+            return .json(409, #"{"did":"changed"}"#)
+        }
+        defer { gate.openAll(); srv.stop() }
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "tok-old", device: "d")])))
+        await store.refresh()
+        let old = try #require(store.asked.first)
+        let late = Task { await store.answer(old, "Retry it") }
+        try await gate.waitEntered()
+        try await store.pair(PairLink(url: srv.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
+        await store.refresh()
+        #expect(await store.answer(try #require(store.asked.first), "Leave it"))
+        #expect(store.held.map(\.answer) == ["Leave it"])
+        gate.open()
+        _ = await late.value
+        #expect(!gate.timedOut && store.held.map(\.answer) == ["Leave it"])
     }
 
     @Test @MainActor func storeSlowUnpairDoesNotRemoveReplacementPairing() async throws {
