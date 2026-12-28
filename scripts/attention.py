@@ -46,17 +46,34 @@ def _dep(child: Row, base: Row) -> str:
     """How child waits on base: 'hard' (stacked PR or GitLab blocker), 'soft' (goal says '(after #N)'), or ''."""
     if conflict_radar._stacked_on(child, base):
         return "hard"
-    iid = (base.get("mr") or {}).get("iid")
-    if iid is None or not child.get("project") or child.get("project") != base.get("project"):
+    iid, base_proj = (base.get("mr") or {}).get("iid"), base.get("project")
+    if iid is None or not base_proj or (child.get("forge") or "") != (base.get("forge") or ""):
         return ""
-    if iid in ((child.get("mr") or {}).get("_blocked_by") or ()):
-        return "hard"
+    blocked = (child.get("mr") or {}).get("blocked_by")
+    if isinstance(blocked, list):
+        base_lower = str(base_proj).lower()
+        for entry in blocked:
+            if (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str)
+                    and entry[0].lower() == base_lower and entry[1] == iid):
+                return "hard"
+            if isinstance(entry, int) and child.get("project") == base_proj and entry == iid:
+                return "hard"
+    if child.get("project") != base_proj:
+        return ""
     after = {int(next(g for g in m.groups() if g)) for m in greenlight.AFTER_RE.finditer(child.get("goal") or "")}
     return "soft" if iid in after else ""
 
 
+def _stuck_now(row: Row, dep: str) -> bool:
+    """Whether a dependent workspace is actually stuck right now (not still running CI, agent, greenlight or review)."""
+    own = _owner(row)
+    if own in WAITING:
+        return True
+    return dep == "soft" and own in ("agent", "greenlight") and not greenlight._after_allows(row, row.get("next") or {})
+
+
 def stuck_behind(ids: set[str], rows: list[Row]) -> list[str]:
-    """The workspaces that wait on any of `ids`, directly or through one another. One whose agent is still at work isn't stuck yet.
+    """The workspaces currently waiting behind any of `ids`, directly or through one another. One still moving isn't stuck yet.
     ponytail: this host's workspaces only; peers' listings don't carry target branches or goals."""
     live = [r for r in rows if r.get("id") and _open(r)]
     seen, todo, out = set(ids), [r for r in live if r["id"] in ids], set()
@@ -69,14 +86,21 @@ def stuck_behind(ids: set[str], rows: list[Row]) -> list[str]:
             if rid not in seen:
                 seen.add(rid)
                 todo.append(r)
-            if rid not in out and _owner(r) != "working" and (
-                dep == "hard" or _owner(r) not in ("agent", "greenlight") or not greenlight._after_allows(r, r.get("next") or {})
-            ):
+            if rid not in out and _stuck_now(r, dep):
                 out.add(rid)
     return sorted(out)
 
 
-def _login_expired(row: Row) -> bool:
+def _outage_forge(rec: Row) -> str:
+    """The forge a forge-outage ping ('@gitlab-down', '@github-down') names, else ''."""
+    key = str(rec.get("key") or "")
+    return key[1:-5] if key.startswith("@") and key.endswith("-down") and len(key) > 6 else ""
+
+
+def _login_expired(row: Row, outage_classes: dict[str, str] | None = None) -> bool:
+    forge = row.get("forge")
+    if outage_classes and isinstance(forge, str) and forge in outage_classes:
+        return outage_classes[forge] == "auth"
     return bool(row.get("_stale_down")) and row.get("_stale_class") == "auth"
 
 
@@ -107,13 +131,16 @@ def _ids(rec: Row) -> set[str]:
     return {i for i in named if i}
 
 
-def _stops_all(rec: Row, mine: list[Row], elsewhere: dict[str, list[str]], now: float) -> bool:
+def _stops_all(
+    rec: Row, mine: list[Row], elsewhere: dict[str, list[str]], now: float, outage_classes: dict[str, str] | None = None,
+) -> bool:
     """Whether this question is why full-send work stands still. mine: this host's open full-send workspaces."""
     kind, key = rec.get("kind"), str(rec.get("key") or "")
+    all_stopped = all(_owner(r) in WAITING or _login_expired(r, outage_classes) for r in mine)
     if key.startswith("@timer:"):
         peer = key.partition(":")[2]
         return (bool(elsewhere.get(peer))
-                and all(_owner(r) in WAITING or _login_expired(r) for r in mine)
+                and all_stopped
                 and not any(o not in WAITING for p, owners in elsewhere.items() if p != peer for o in owners))
     if any(o not in WAITING for owners in elsewhere.values() for o in owners):
         return False
@@ -122,9 +149,13 @@ def _stops_all(rec: Row, mine: list[Row], elsewhere: dict[str, list[str]], now: 
     if kind == "auth-outage":  # no judgment calls: every review, verdict and push gate waits for you
         return bool(mine)
     if kind == "forge-outage":
-        return bool(mine) and all(_login_expired(r) for r in mine)
-    return (any(_owner(r) == "me" and r["id"] in _ids(rec) for r in mine)
-            and all(_owner(r) in WAITING or _login_expired(r) for r in mine))
+        cls = rec.get("outage_class")
+        if cls is not None and cls != "auth":
+            return False
+        forge = _outage_forge(rec)
+        affected = [r for r in mine if not forge or r.get("forge") == forge]
+        return bool(affected) and all_stopped and any(_login_expired(r, outage_classes) for r in affected)
+    return all_stopped and any(_owner(r) == "me" and r["id"] in _ids(rec) for r in mine)
 
 
 def _same_question(a: Row, b: Row) -> bool:
@@ -157,14 +188,23 @@ def sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
     return None
 
 
+def _eligible(rec: Row) -> bool:
+    return decisions.is_open(rec) and rec.get("via") == "ping" and not rec.get("deadline") and rec.get("kind") in KNOWN_PING_KINDS
+
+
 def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, list[str]], now: float) -> list[Row]:
     """Mark the questions that interrupt now, and return them."""
     mine = [r for r in rows if r.get("id") and _open(r) and fullsend.entry(r, snapshot=members)]
+    outage_classes = {
+        f: str(r["outage_class"]) for r in recs
+        if _eligible(r) and r.get("kind") == "forge-outage" and isinstance(r.get("outage_class"), str)
+        and (f := _outage_forge(r))
+    }
     out: list[Row] = []
     stopped: Row | None = None
     told = False  # you already know of a question that holds everything
     for idx, rec in enumerate(recs):
-        if not decisions.is_open(rec) or rec.get("via") != "ping" or rec.get("deadline") or rec.get("kind") not in KNOWN_PING_KINDS:
+        if not _eligible(rec):
             continue
         stuck, prev_sent = stuck_behind(_ids(rec), rows), sent(rec, recs, idx)
         if prev_sent:
@@ -172,11 +212,11 @@ def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, li
             if not prev_sent.get("reminded") and set(stuck) - set(prev_sent.get("stuck") or ()):
                 rec["attention"] = {"origin": _origin_id(rec)} | prev_sent | {"reminded": int(now), "stuck": stuck}
                 out.append(rec)
-            told = told or _stops_all(rec, mine, elsewhere, now)
+            told = told or _stops_all(rec, mine, elsewhere, now, outage_classes)
         elif stuck:
             rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck, "origin": _origin_id(rec)}
             out.append(rec)
-        elif stopped is None and not told and not out and _stops_all(rec, mine, elsewhere, now):
+        elif stopped is None and not told and not out and _stops_all(rec, mine, elsewhere, now, outage_classes):
             stopped = rec
     if stopped is not None and not told and not out:  # one says it: answer it and work moves again, or the next one is asked at the next tick
         stopped["attention"] = {"why": "stopped", "ts": int(now), "stuck": [], "origin": _origin_id(stopped)}

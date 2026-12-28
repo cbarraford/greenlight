@@ -53,7 +53,7 @@ def host(tmp_path, monkeypatch):
 
 
 def test_two_stuck_is_one_interruption_a_third_one_reminder_and_a_fourth_nothing(host):
-    rows = [row(1), row(2, "dependency", goal="Ship it (after #1)"), row(3, "greenlight", on=1)]
+    rows = [row(1), row(2, "dependency", goal="Ship it (after #1)"), row(3, "dependency", on=1)]
     host.scan(*rows)
     host.ask(1)
     assert attention.check(NOW) == ["blocking"] and attention.check(NOW + 60) == []
@@ -65,15 +65,33 @@ def test_two_stuck_is_one_interruption_a_third_one_reminder_and_a_fourth_nothing
 
 
 def test_gitlab_s_own_blockers_count(host):
-    child = row(2, "dependency")
-    child["mr"]["_blocked_by"] = [1]
-    host.scan(row(1), child)
+    child = row(2, "dependency", forge="gitlab")
+    child["mr"]["blocked_by"] = [1]
+    host.scan(row(1, forge="gitlab"), child)
     host.ask(1)
     assert attention.check(NOW) == ["blocking"]
 
 
+def test_cross_forge_same_project_and_iid_do_not_collide(host):
+    child = row(2, "dependency", forge="gitlab", goal="Ship it (after #1)")
+    child["mr"]["blocked_by"] = [1]
+    host.scan(row(1, forge="github"), child)  # same project ("acme/app") & iid (1), different forge
+    host.ask(1)
+    assert attention.check(NOW) == []
+
+
+def test_malformed_blocked_by_does_not_crash(host):
+    child = row(2, "dependency")
+    child["mr"]["blocked_by"] = 1
+    host.scan(row(1), child)
+    host.ask(1)
+    assert attention.check(NOW) == []
+
+
 @pytest.mark.parametrize("child", [
-    row(2, "working", on=1), row(2, "parked", on=1), row(2, "done", on=1), row(2, "me", on=1, project="acme/other"), row(2, "me")])
+    row(2, "working", on=1), row(2, "ci", on=1), row(2, "agent", on=1), row(2, "greenlight", on=1),
+    row(2, "reviewers", on=1), row(2, "parked", on=1), row(2, "done", on=1),
+    row(2, "me", on=1, project="acme/other"), row(2, "me")])
 def test_a_lone_stalled_agent_is_silent(host, child):
     host.scan(row(1), child, row(3, "agent"))
     host.full_send.update({"w1", "w3"})  # w3 moves, so the work hasn't stopped
@@ -85,7 +103,7 @@ def test_a_cheap_question_goes_out_once_work_piles_up_behind_it(host):
     host.scan(row(1), row(2, "working", on=1))
     host.ask(1)
     assert attention.check(NOW) == []
-    host.scan(row(1), row(2, "greenlight", on=1))
+    host.scan(row(1), row(2, "dependency", on=1))
     assert attention.check(NOW + 60) == ["blocking"]
 
 
@@ -245,15 +263,18 @@ def test_a_different_question_on_the_same_key_still_interrupts(host):
 
 
 def test_stuck_behind_is_order_independent_when_soft_and_hard_edges_meet():
-    # w3 has actionable review fixes (soft "(after #1)" allowed) AND is hard-stacked on w2 (which waits on w1).
-    # Regardless of row order, w3 is blocked by w2.
+    # w3 has a disallowed soft "(after #1)" step (no_conflicts) AND is hard-stacked on w2 (which waits on w1).
+    # Regardless of row order, the soft hold still marks w3 stuck, while an allowed prep step (threads) stays moving.
     w1 = row(1, "me")
     w2 = row(2, "working", on=1)
-    w3 = row(3, "agent", on=2, goal="Ship it (after #1)")
-    assert attention.stuck_behind({"w1"}, [w1, w2, w3]) == ["w3"]
-    assert attention.stuck_behind({"w1"}, [w3, w2, w1]) == ["w3"]
-    assert attention.stuck_behind({"w1", "w2"}, [w2, w1, w3]) == ["w3"]
-    assert attention.stuck_behind({"w1", "w2"}, [w1, w2, w3]) == ["w3"]
+    w3_blocked = row(3, "agent", on=2, goal="Ship it (after #1)", next={"owner": "agent", "step": "no_conflicts", "action": ""})
+    assert attention.stuck_behind({"w1"}, [w1, w2, w3_blocked]) == ["w3"]
+    assert attention.stuck_behind({"w1"}, [w3_blocked, w2, w1]) == ["w3"]
+    assert attention.stuck_behind({"w1", "w2"}, [w2, w1, w3_blocked]) == ["w3"]
+    assert attention.stuck_behind({"w1", "w2"}, [w1, w2, w3_blocked]) == ["w3"]
+    w3_moving = row(3, "agent", on=2, goal="Ship it (after #1)")  # default step is "threads" (moving)
+    assert attention.stuck_behind({"w1"}, [w1, w2, w3_moving]) == []
+    assert attention.stuck_behind({"w1", "w2"}, [w2, w1, w3_moving]) == []
 
 
 def test_legacy_attention_record_without_origin_backfills_origin_on_supersede(host):
@@ -312,3 +333,303 @@ def test_in_place_reopen_clears_stale_attention_and_versions_origin(host):
             next(r for r in recs if r["id"] == q3)["attention_gen"] = bad
         assert decisions.reopen_record(q3)["ok"]
         assert next(r for r in decisions.load() if r["id"] == q3)["attention_gen"] == 1
+
+
+def _setup_gitlab_scan(tmp_path, monkeypatch, mrs_by_iid, *, blocks_by_iid=None, fail_class=None):
+    """Wire a real greenlight.scan(save=True) over a single-forge GitLab workspace pair without network."""
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setenv("GREENLIGHT_ME", "octo")
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"away": NEVER}))
+    monkeypatch.setattr(peers, "read_cache", lambda: {"peers": {}})
+    wts = []
+    for iid, mr in sorted(mrs_by_iid.items()):
+        p = tmp_path / "wt" / f"ws{iid}"
+        p.mkdir(parents=True, exist_ok=True)
+        wts.append({
+            "worktreeId": f"w{iid}", "displayName": f"ws{iid}", "path": str(p), "repoId": "r1",
+            "branch": f"refs/heads/{mr['source_branch']}", "comment": f"Merge !{iid}: ws{iid}",
+            "linkedGitLabMR": iid, "agents": [],
+        })
+    full = [{"id": "r1", "repoId": "r1", "projectId": "git:gitlab.com/acme/widgets"}]
+    blocks = blocks_by_iid or {}
+
+    def fake_orca(*a, **_kw):
+        if a[:2] == ("worktree", "ps"):
+            return {"worktrees": wts}
+        if a[:2] == ("worktree", "list"):
+            return {"worktrees": full}
+        return {"terminals": []}
+
+    def fake_gl_all(path):
+        if fail_class and fail_class[0]:
+            raise greenlight._cmd_error(f"glab api {path}: failed", tool="glab", msg_class=fail_class[0], rc=1, err=fail_class[0])
+        if "merge_requests?state=opened" in path:
+            return [{k: m[k] for k in ("iid", "state", "source_branch", "target_branch", "author",
+                                       "updated_at", "sha", "detailed_merge_status", "has_conflicts", "draft")}
+                    for m in mrs_by_iid.values()]
+        if path.endswith("/discussions"):
+            return []
+        if "/jobs" in path:
+            return [{"name": "unit", "stage": "test", "web_url": "https://gitlab.com/job/1", "id": 1, "status": "failed", "allow_failure": False}]
+        return []
+
+    def fake_gl(path):
+        iid = int(path.split("/merge_requests/")[1].split("/")[0])
+        if path.endswith("/approvals"):
+            return {"approved_by": [{"user": {"username": "alice"}}], "approvals_required": 1, "approvals_left": 0}
+        if path.endswith("/blocks"):
+            return [{"blocking_merge_request": {"iid": b, "state": "opened"}} for b in blocks.get(iid, ())]
+        return json.loads(json.dumps(mrs_by_iid[iid]))
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    monkeypatch.setattr(greenlight, "gl_all", fake_gl_all)
+    monkeypatch.setattr(greenlight, "gl", fake_gl)
+    monkeypatch.setattr(greenlight, "release_milestone", lambda *_a, **_kw: None)
+    monkeypatch.setattr(greenlight.lifestage, "blocks", dict)
+    monkeypatch.setattr(greenlight, "_repo_default_branch", lambda *_a, **_kw: "main")
+
+
+def _gl_mr(iid, **kw):
+    return {
+        "iid": iid, "state": "opened", "title": f"MR {iid}",
+        "web_url": f"https://gitlab.com/acme/widgets/-/merge_requests/{iid}",
+        "author": {"username": "octo"}, "draft": False, "has_conflicts": False, "assignees": [], "reviewers": [],
+        "milestone": None, "head_pipeline": {"id": 9, "status": "success", "web_url": "https://gitlab.com/p/9"},
+        "blocking_discussions_resolved": True, "detailed_merge_status": "mergeable",
+        "sha": f"sha{iid}", "source_branch": f"feat-{iid}", "target_branch": "main", "_default_branch": "main",
+        "updated_at": f"2026-12-28T00:0{iid}:00Z",
+    } | kw
+
+
+def test_gitlab_blocker_interrupts_through_real_saved_scan(tmp_path, monkeypatch):
+    mrs = {
+        1: _gl_mr(1),
+        2: _gl_mr(2, detailed_merge_status="merge_request_blocked"),
+    }
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs, blocks_by_iid={2: [1]})
+    greenlight.scan(save=True)
+    saved = {r["id"]: r for r in json.loads((tmp_path / "last.json").read_text())["rows"]}
+    assert saved["w2"]["mr"]["blocked_by"] == [["acme/widgets", 1]]
+    assert saved["w2"]["next"]["owner"] == "dependency"
+    assert "waiting on !1 to merge first" in saved["w2"]["next"]["action"]
+    decisions.asked("Merge !1 now?\nOptions: Merge | Hold", "ping", key="w1", ws=["ws1"], kind="merge")
+    assert attention.check(NOW) == ["blocking"]
+
+
+def test_gitlab_cross_project_blocker_matches_only_its_project(tmp_path, monkeypatch):
+    mrs = {
+        1: _gl_mr(1, project_id=42),
+        2: _gl_mr(2, project_id=42, detailed_merge_status="merge_request_blocked"),
+    }
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs)
+    orig_gl = greenlight.gl
+
+    def gl_with_cross_project_block(path):
+        if path.endswith("/merge_requests/2/blocks"):
+            return [{"blocking_merge_request": {
+                "iid": 1, "state": "opened", "project_id": 999,
+                "references": {"full": "acme/other!1"},
+            }}]
+        return orig_gl(path)
+
+    monkeypatch.setattr(greenlight, "gl", gl_with_cross_project_block)
+    greenlight.scan(save=True)
+    saved = {r["id"]: r for r in json.loads((tmp_path / "last.json").read_text())["rows"]}
+    assert saved["w2"]["mr"]["blocked_by"] == [["acme/other", 1]]
+    # Same-project !1 (acme/widgets) must NOT match a blocker from acme/other!1
+    decisions.asked("Merge !1 now?\nOptions: Merge | Hold", "ping", key="w1", ws=["ws1"], kind="merge")
+    assert attention.check(NOW) == []
+    # A real tracked workspace for acme/other!1 DOES match (case-insensitively) and interrupts
+    other_row = row(1, "me", forge="gitlab", project="Acme/Other", id="w99", name="ws99")
+    (tmp_path / "last.json").write_text(json.dumps({"rows": [*saved.values(), other_row]}))
+    decisions.asked("Merge other !1?\nOptions: Merge | Hold", "ping", key="w99", ws=["ws99"], kind="merge")
+    assert attention.check(NOW + 60) == ["blocking"]
+
+    # Same project_id keeps the workspace's own project path even when GitLab's references.full differs in case or was renamed
+    from gl_core import forge as gl_forge
+    assert gl_forge._blocker_project({"project_id": 42, "references": {"full": "acme/widgets!1"}}, {"project_id": 42}, "old/Widgets") == "old/Widgets"
+    # Pre-upgrade cached MR without _blocked_by_refs does not mislabel bare iids as same-project
+    assert "blocked_by" not in greenlight.mr_summary(
+        {"forge": "gitlab", "project": "acme/widgets"},
+        _gl_mr(2) | {"_blocked_by": [1], "_discussions": [], "_approved_by": []},
+    )
+
+
+def test_one_forge_expired_login_interrupts_when_all_listings_fail(tmp_path, monkeypatch):
+    import orchestrate
+
+    mrs = {
+        1: _gl_mr(1, head_pipeline={"id": 11, "status": "failed", "web_url": "https://gitlab.com/p/11"}),
+        2: _gl_mr(2, head_pipeline={"id": 12, "status": "failed", "web_url": "https://gitlab.com/p/12"}),
+    }
+    fail: list[str | None] = [None]
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs, fail_class=fail)
+    greenlight.scan(save=True)
+    monkeypatch.setattr(fullsend, "members", lambda: {"w1": {}, "w2": {}})
+    monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: r["id"] in {"w1", "w2"} or None)
+
+    # Network outage on a one-forge host raises without rewriting last.json, and stays silent
+    fail[0] = "network"
+    with pytest.raises(RuntimeError) as exc_net:
+        greenlight.scan(save=True)
+    assert getattr(exc_net.value, "_gl_class", None) == "network"
+    assert attention.check(NOW) == []
+
+    # When the outage becomes an expired login, @gitlab-down upgrades to auth and interrupts immediately
+    fail[0] = "auth"
+    with pytest.raises(RuntimeError) as exc_auth:
+        greenlight.scan(save=True)
+    assert getattr(exc_auth.value, "_gl_class", None) == "auth"
+    open_outage = [r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down"]
+    assert len(open_outage) == 1 and open_outage[0].get("outage_class") == "auth"
+    assert attention.check(NOW + 60) == ["stopped"]
+    assert attention.check(NOW + 120) == []  # never twice
+
+    # Same path through real orchestrate.tick_and_auth() when scan fails with auth
+    with decisions.book() as recs:
+        recs.clear()
+    (tmp_path / "pinged.json").unlink(missing_ok=True)
+    (tmp_path / "outbox.jsonl").unlink(missing_ok=True)
+
+    def fake_script(name, *args):
+        if name == "greenlight.py":
+            try:
+                greenlight.scan(save=True)
+            except RuntimeError as e:
+                return 2, str(e)
+        return 0, ""
+
+    monkeypatch.setattr(orchestrate, "script", fake_script)
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(peers, "boards", lambda **_kw: {})
+    out = orchestrate.tick_and_auth()
+    assert out["error"] == "scan failed: nothing dispatched"
+    assert out["phases"]["attention"]["done"] == ["stopped"]
+
+
+def test_outage_ping_transitions_legacy_answered_and_downgraded(tmp_path, monkeypatch):
+    mrs = {1: _gl_mr(1, head_pipeline={"id": 11, "status": "failed", "web_url": "https://gitlab.com/p/11"})}
+    fail: list[str | None] = [None]
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs, fail_class=fail)
+    greenlight.scan(save=True)
+    monkeypatch.setattr(fullsend, "members", lambda: {"w1": {}})
+    monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: r["id"] == "w1" or None)
+
+    # 1. Pre-upgrade open @gitlab-down ping (no outage_class) records network class on a network failure
+    # (preventing stale _stale_class="auth" rows from firing), and upgrades to auth when login expires
+    greenlight.ping("GitLab unreachable.\nOptions: Fixed it — rescan | Ignore for now",
+                    key="@gitlab-down", kind="forge-outage", ask=True, dedupe=False)
+    fail[0] = "network"
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    open_net = [r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down"]
+    assert len(open_net) == 1 and open_net[0].get("outage_class") == "network"
+    fail[0] = "auth"
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    assert attention.check(NOW) == ["stopped"]
+
+    # 2. Answered/ignored network outage still upgrades when login later expires, while an ignored auth outage does not re-ask
+    with decisions.book() as recs:
+        recs.clear()
+    (tmp_path / "pinged.json").unlink(missing_ok=True)
+    fail[0] = "network"
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    net_id = next(r["id"] for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down")
+    assert decisions.land(lambda recs: (next(r for r in recs if r["id"] == net_id), "Ignore for now"), "inbox")["did"] in ("tick", "chief")
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == net_id))
+    fail[0] = "auth"
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    assert attention.check(NOW + 60) == ["stopped"]
+    auth_id = next(r["id"] for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down")
+    assert decisions.land(lambda recs: (next(r for r in recs if r["id"] == auth_id), "Ignore for now"), "inbox")["did"] in ("tick", "chief")
+    assert not decisions.is_open(next(r for r in decisions.load() if r["id"] == auth_id))
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    assert not [r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down"]
+    assert attention.check(NOW + 120) == []
+
+    # 3. Open auth outage downgraded to network stops treating the forge as expired login
+    with decisions.book() as recs:
+        recs.clear()
+    (tmp_path / "pinged.json").unlink(missing_ok=True)
+    fail[0] = "auth"
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    fail[0] = "network"
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    open_after = [r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down"]
+    assert len(open_after) == 1 and open_after[0].get("outage_class") == "network"
+    assert attention.check(NOW + 180) == []
+
+
+def test_forge_outage_respects_other_forge_progress_and_non_auth_pings(host):
+    host.full_send.update({"w1", "w2"})
+    host.scan(row(1, "agent", forge="gitlab"), row(2, "agent", forge="github"))
+    host.ask(0, kind="forge-outage", key="@gitlab-down", outage_class="auth")
+    assert attention.check(NOW) == []  # GitHub work is still moving
+
+    # When GitHub is only waiting (me/dependency), GitLab's expired login stops all full-send work
+    host.scan(row(1, "agent", forge="gitlab"), row(2, "dependency", forge="github"))
+    assert attention.check(NOW + 60) == ["stopped"]
+
+    # A network outage on GitHub never fires even when GitLab is waiting
+    with decisions.book() as recs:
+        recs.clear()
+    host.scan(row(1, "me", forge="gitlab"), row(2, "agent", forge="github"))
+    host.ask(0, kind="forge-outage", key="@github-down", outage_class="network")
+    assert attention.check(NOW + 120) == []
+
+    # A newer auth outage ping overrides an older saved _stale_down/network row (when the later scan raised),
+    # and a newer downgraded network outage ping overrides an older saved _stale_down/auth row
+    with decisions.book() as recs:
+        recs.clear()
+    host.scan(row(1, "agent", forge="gitlab", _stale_down=True, _stale_class="network"),
+              row(2, "me", forge="github"))
+    host.ask(0, kind="forge-outage", key="@gitlab-down", outage_class="auth")
+    assert attention.check(NOW + 180) == ["stopped"]
+
+    with decisions.book() as recs:
+        recs.clear()
+    host.scan(row(1, "agent", forge="gitlab", _stale_down=True, _stale_class="auth"),
+              row(2, "me", forge="github"))
+    host.ask(0, kind="forge-outage", key="@gitlab-down", outage_class="network")
+    assert attention.check(NOW + 240) == []
+
+
+def test_stacked_child_still_moving_does_not_interrupt_through_real_scan_and_plan(tmp_path, monkeypatch):
+    import orchestrate
+
+    mrs = {
+        1: _gl_mr(1),
+        2: _gl_mr(2, target_branch="feat-1", head_pipeline={"id": 20, "status": "running", "web_url": "https://gitlab.com/p/20"}),
+    }
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs)
+    greenlight.scan(save=True)
+    decisions.asked("Merge !1 now?\nOptions: Merge | Hold", "ping", key="w1", ws=["ws1"], kind="merge")
+    # Child's CI is running (owner == "ci"): still moving, must not interrupt
+    assert attention.check(NOW) == []
+
+    # Child's CI failed (owner == "agent", step == "ci_green"): orchestrate.plan_tick plans dispatch, must not interrupt
+    mrs[2] = _gl_mr(2, target_branch="feat-1", head_pipeline={"id": 21, "status": "failed", "web_url": "https://gitlab.com/p/21"},
+                    updated_at="2026-12-28T00:05:00Z")
+    greenlight.scan(save=True)
+    rows = json.loads((tmp_path / "last.json").read_text())["rows"]
+    child_row = next(r for r in rows if r["id"] == "w2")
+    assert child_row["next"]["owner"] == "agent" and child_row["next"]["step"] == "ci_green"
+    acts = orchestrate.plan_tick(rows, {}, judge=False, peers=rows)
+    assert any(a["id"] == "w2" and a["do"] == "dispatch" for a in acts), acts
+    assert attention.check(NOW + 60) == []
+
+    # Once child passes CI and reaches merge, evaluator marks it owner == "dependency" waiting on !1: now it interrupts
+    mrs[2] = _gl_mr(2, target_branch="feat-1", head_pipeline={"id": 22, "status": "success", "web_url": "https://gitlab.com/p/22"},
+                    updated_at="2026-12-28T00:06:00Z")
+    greenlight.scan(save=True)
+    rows = json.loads((tmp_path / "last.json").read_text())["rows"]
+    child_row = next(r for r in rows if r["id"] == "w2")
+    assert child_row["next"]["owner"] == "dependency"
+    assert attention.check(NOW + 120) == ["blocking"]
