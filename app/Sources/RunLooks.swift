@@ -32,22 +32,41 @@ func stepBars(_ steps: [Step], start: Date, now: Date) -> [StepBar] {
 func stripSpan(_ elapsed: TimeInterval, running: Bool) -> TimeInterval { running ? max(20, elapsed * 1.12) : max(1, elapsed) }
 
 /// The step under a click: the nearest bar within `slop` seconds (a quick step's bar is a few points wide), in that lane first
-/// and then in the closest one (a slim strip's lanes are too thin to aim at).
+/// and then in the closest one (a slim strip's lanes are too thin to aim at). Of bars on the same spot, the last: it's drawn on top.
 func barHit(_ bars: [StepBar], at t: TimeInterval, lane: Int, slop: TimeInterval) -> Int? {
     bars.map { (step: $0.step, off: abs($0.lane - lane), d: max($0.from - t, t - $0.to, 0)) }
-        .filter { $0.d <= slop }.min { ($0.off, $0.d) < ($1.off, $1.d) }?.step
+        .filter { $0.d <= slop }.min { ($0.off, $0.d, -$0.step) < ($1.off, $1.d, -$1.step) }?.step
 }
 
-/// The step picked on a time strip, under it. The chat scrolls just enough to show it: at the bottom it would open out of sight.
+/// The moment a strip shows, for drawing it and for reading a click on it: its run's end, or now (`still`: the last tick, all that moves it).
+func stripTime(end: Date?, tick: Date, live: Date, still: Bool) -> Date { end ?? (still ? tick : live) }
+
+/// ← → on the strip: the step beside the picked one, from the near end when none is.
+func stepMove(_ picked: Int?, by: Int, count: Int) -> Int? {
+    count == 0 ? nil : min(count - 1, max(0, picked.map { $0 + by } ?? (by > 0 ? 0 : count - 1)))
+}
+
+/// The front card names the step going now, so over the stack the status line counts the steps, unless it says something else (Reconnecting…).
+func countsSteps(_ steps: [Step], status: String, look: RunLook) -> Bool {
+    look == .stack && steps.last { $0.ok == nil }?.title == status
+}
+
+/// The step picked on a time strip, under it.
 struct PickedStep: View {
-    let c: Core, s: Step, now: Date, n: Int
-    private var place: String { "picked-\(s.id)" }
+    let owner: UUID, s: Step, now: Date, n: Int
+    /// Where a transcript finds it: by its run or reply and its number, since Codex uses its step ids again.
+    static func place(_ owner: UUID, _ n: Int) -> String { "picked-\(owner)-\(n)" }
     var body: some View {
-        StepRow(s: s, now: now, current: false, n: n).padding(.horizontal, -DS.Space.s12)
+        StepRow(s: s, now: now, current: false, n: n + 1).padding(.horizontal, -DS.Space.s12)
             .background(UITestTag(id: "runStep"))
-            .id(place)
-            .onAppear { c.stepInView = place }
-            .onDisappear { if c.stepInView == place { c.stepInView = nil } }
+            .id(Self.place(owner, n))
+    }
+}
+
+extension View {
+    /// A transcript shows the step just picked on one of its strips: at the bottom it would open out of sight.
+    func showsPickedStep(_ c: Core, _ sv: ScrollViewProxy) -> some View {
+        onChange(of: c.stepInView) { if let s = c.stepInView { DispatchQueue.main.async { sv.scrollTo(s) } } }  // after layout; no anchor: only as far as it takes
     }
 }
 
@@ -71,11 +90,11 @@ struct TimeStrip: View, Looked {
             Group {
                 // ponytail: 20 redraws a second of one canvas, only while the run goes; raise it if the playhead looks stepped
                 if end == nil && !still { TimelineView(.animation(minimumInterval: 1 / 20)) { ctx in canvas(ctx.date) } }
-                else { canvas(end ?? now) }
+                else { canvas(stripTime(end: end, tick: now, live: now, still: still)) }
             }
             .contentShape(Rectangle())
             .onTapGesture { p in
-                let at = end ?? Date(), bars = stepBars(steps, start: start, now: at), lanes = CGFloat((bars.map(\.lane).max() ?? 0) + 1)
+                let at = stripTime(end: end, tick: now, live: Date(), still: still), bars = stepBars(steps, start: start, now: at), lanes = CGFloat((bars.map(\.lane).max() ?? 0) + 1)
                 let perPoint = stripSpan(at.timeIntervalSince(start), running: end == nil) / max(1, g.size.width)
                 let lane = min(lanes - 1, max(0, ((p.y - top) / (barH / lanes)).rounded(.down)))
                 let hit = barHit(bars, at: p.x * perPoint, lane: Int(lane), slop: 12 * perPoint)
@@ -93,18 +112,17 @@ struct TimeStrip: View, Looked {
     }
 
     private func move(_ by: Int) {
-        guard !steps.isEmpty else { return }
-        picked = min(steps.count - 1, max(0, picked.map { $0 + by } ?? (by > 0 ? 0 : steps.count - 1)))
+        picked = stepMove(picked, by: by, count: steps.count)
     }
 
     private func canvas(_ at: Date) -> some View {
         let bars = stepBars(steps, start: start, now: at), lanes = CGFloat((bars.map(\.lane).max() ?? 0) + 1)
         let elapsed = max(0, at.timeIntervalSince(start)), span = stripSpan(elapsed, running: end == nil)
-        let track = mono ? card : state(DS.Palette.bgSunken), rest = mono ? dim : state(DS.Palette.fgFaint), live = mono ? fg : state(DS.Palette.statusWorkingSolid)
-        let bad = crashed, ink = fg, note = dim, onLive = mono ? page : state(DS.Palette.statusWorkingOnSolid), onBad = mono ? page : state(DS.Palette.statusCrashedOnSolid)
-        let onRest = mono ? page : lk.dark ? Color.black : fg  // on fgFaint, white falls short of 4.5:1 in both appearances
+        let track = mono ? card : state(DS.Palette.bgSunken), rest = mono ? dim : state(lk.dark && !slim ? DS.Palette.fgMuted : DS.Palette.fgFaint), live = mono ? fg : state(DS.Palette.statusWorkingSolid)
+        let bad = crashed, ink = fg, note = dim, onLive = mono ? page : state(DS.Palette.statusWorkingOnSolid), onBad = state(DS.Palette.statusCrashedOnSolid)
+        let onRest = mono ? page : lk.dark ? state(DS.Palette.bgCanvas) : fg  // at least 4.5:1 on `rest`
         let label = ui(DS.TypeRole.labelSm), tick = ui(DS.TypeRole.caption).monospacedDigit()
-        let round: CGFloat = mono ? 0 : slim ? 3 : DS.Radius.xs, barH = barH, top = top, slim = slim, picked = picked, steps = steps, running = end == nil
+        let round: CGFloat = mono ? 0 : DS.Radius.xs, barH = barH, top = top, slim = slim, picked = picked, steps = steps, running = end == nil
         return SwiftUI.Canvas { g, size in  // the app has a Canvas of its own
             let k = size.width / span, gap: CGFloat = lanes > 1 ? 1 : 0, h = (barH - gap * (lanes - 1)) / lanes
             g.fill(Path(roundedRect: CGRect(x: 0, y: top, width: size.width, height: barH), cornerRadius: round), with: .color(track))
@@ -135,12 +153,12 @@ struct TimeStrip: View, Looked {
 struct CardStack: View, Looked {
     let steps: [Step], now: Date
     @Environment(\.accessibilityReduceMotion) private var still
-    private static let peek: CGFloat = 8, behind = 3
+    private static let peek = DS.Space.s8, behind = 3
     private var scale: CGFloat { fontSize / 13 }
 
-    /// Steps back to front: finished ones, then those still going (a parallel step that ends first slides behind the other).
+    /// Steps back to front: finished ones as they ended, then those still going (a parallel step that ends first slides behind the other).
     static func order(_ steps: [Step]) -> [Int] {
-        Array((steps.indices.filter { steps[$0].ok != nil } + steps.indices.filter { steps[$0].ok == nil }).suffix(behind + 1))
+        Array((steps.indices.filter { steps[$0].ok != nil }.sorted { (steps[$0].end ?? steps[$0].start, $0) < (steps[$1].end ?? steps[$1].start, $1) } + steps.indices.filter { steps[$0].ok == nil }).suffix(behind + 1))
     }
     var body: some View {
         let order = Self.order(steps), e = DS.Easing.drawer

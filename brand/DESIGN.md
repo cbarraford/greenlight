@@ -850,7 +850,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - A turn holds together: 12 between your bubble, the reply and its status line, 24 before the next bubble.
 - **A run's steps** (`RunLooks.swift`): the app picks the look from the steps alone, and a run never goes back to an earlier one.
   - **Card stack**, the usual look: the step going now is a card in front (`bg.raised`, `border.default`, radius `lg`; its command and output on `bg.sunken`), and up to three finished ones show behind it, each 8 higher and 4.5% smaller. A new card rises 40px into place at `drawer`; the stack's height never changes. The status line counts steps, since the card names them.
-  - **Time strip**, once a step passes 20s: every step is a bar as long as it took, on `bg.sunken`, `control-height.md` tall with a time scale under it. Working is `status.working.solid`, failed `status.crashed.solid`, finished `fg.faint`. Steps that run at once share the height in lanes. The run's clock grows to `display`.
+  - **Time strip**, once a step passes 20s: every step is a bar as long as it took, on `bg.sunken`, `control-height.md` tall with a time scale under it. Working is `status.working.solid`, failed `status.crashed.solid`, finished `fg.faint` (in dark, on the full strip, `fg.muted`, so its title reads). Steps that run at once share the height in lanes. The run's clock grows to `display`.
   - **Slim strip**, 10 tall in a 24 hit area: under the stack from 30s, and kept under the reply of a run that took 30s or more.
   - A click on a bar, or ← → with the keys on the strip, shows that step's title, command, output and time under it; the same bar again puts it away.
   - Phosphor keeps its step list in place of the stack. Under reduced motion cards change without sliding and the strip moves once a second.
@@ -990,7 +990,7 @@ Every ban comes with the move to make instead. The critique agent (§13) checks 
 | Shape | Radii outside 4/6/8/12/full; a child rounder than its parent | The radius tokens, concentric (inner = outer − padding) |
 | Shape | Hexagons as decoration | The hex only for the workspace cell and the mark |
 | Motion | Animating frequent or keyboard actions (⌘K, tabs, row selection) | Instant |
-| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), and the stage's thinking field while Chief works (§10.18) only |
+| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), the time strip's playhead while a run goes (§10.17), and the stage's thinking field while Chief works (§10.18) only |
 | Motion | `transition: all`, animating layout properties, ease-in, starting from `scale(0)` | `transform` and `opacity` with the `out` curve, from scale .96 (a hex's flood starts at .3, over its old fill) |
 | Motion | Ignoring Reduce Motion in any file | A 150ms fade, loops stopped, nothing hidden |
 | Buttons | More than one primary per view; ghost, gradient or shadowed buttons; one-off variants | The five button variants (§10.2), one primary |

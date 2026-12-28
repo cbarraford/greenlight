@@ -216,7 +216,7 @@ struct RunCard: View, Looked {
             }
             if !r.live.isEmpty { liveText }
             if c.liveLine { activity }
-        }
+        }.onChange(of: r.picked) { c.stepInView = r.picked.map { PickedStep.place(r.id, $0) } }
     }
     /// The steps in the run's look, then the slim record and the step picked on either strip.
     @ViewBuilder func steps(_ look: RunLook) -> some View {
@@ -231,7 +231,7 @@ struct RunCard: View, Looked {
                 .overlay(alignment: .top) { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) }
         } else if !mono { CardStack(steps: r.steps, now: c.now) }
         if look == .stack && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
-        if let i = r.picked, r.steps.indices.contains(i) { PickedStep(c: c, s: r.steps[i], now: c.now, n: i + 1).id(i) }
+        if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
     }
     func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked) }
     var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size, call: mono) }  // the default look names the step on its card or strip
@@ -242,16 +242,15 @@ struct RunCard: View, Looked {
     }
     /// The status line: what's happening, the run's clock (large while a step runs long), Stop.
     func head(_ look: RunLook) -> some View {
-        // the front card names the step going now, so over the stack the line counts instead
-        let going = r.steps.last { $0.ok == nil }, counts = !mono && look == .stack && going != nil && !r.stopping
-        let title = counts ? "Step \(r.steps.count)" : r.status, big = look == .strip
+        let going = r.steps.last { $0.ok == nil }, counts = !mono && countsSteps(r.steps, status: r.status, look: look)
+        let title = counts ? "Step \(r.steps.count)" : r.status, big = look == .strip, time = fmt(max(0, c.now.timeIntervalSince(r.start)))
         return VStack(alignment: .leading, spacing: DS.Space.s2) {
             HStack(spacing: DS.Space.s8) {
                 if !mono { Image(ds: "working", size: iconSize(DS.TypeRole.strong.size)).foregroundColor(working).modifier(Spin(active: true)).accessibilityLabel("\(c.name) is \(state)") }
                 Text(mono ? "> \(title.lowercased())" : title).lineLimit(1).foregroundColor(fg).font(ui(DS.TypeRole.strong, mono ? .bold : nil))
                 Spacer(minLength: DS.Space.s4)
-                Text(fmt(max(0, c.now.timeIntervalSince(r.start)))).font(ui(big ? DS.TypeRole.display : DS.TypeRole.caption).monospacedDigit())
-                    .foregroundColor(big ? fg : dim).fixedSize().accessibilityLabel("Time so far")
+                Text(time).font(ui(big ? DS.TypeRole.display : DS.TypeRole.caption).monospacedDigit())
+                    .foregroundColor(big ? fg : dim).fixedSize().accessibilityLabel("Time so far: \(time)")
                 stop
             }
             if big, let d = going?.detail, !d.isEmpty { Text(d).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(sub).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
@@ -276,11 +275,10 @@ struct RunCard: View, Looked {
         if mono { Text("[" + String((0..<10).map { lit($0) ? "#" : "." }) + "]").font(ui(DS.TypeRole.body)).foregroundColor(fg).accessibilityHidden(true) }
         else { ProgressView().progressViewStyle(.linear).tint(working).frame(height: DS.Space.s4).clipped().accessibilityLabel("Working") }
     }
-    /// The card around head, bar and steps: a hairline card (radius md, 12 in), or Phosphor's dashed box.
+    /// Phosphor's dashed box around head, bar and steps.
     func framed<V: View>(_ v: V) -> some View {
         v.padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(mono ? Color.clear : bg))
-            .overlay(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).stroke(line, style: StrokeStyle(lineWidth: 1, dash: mono ? [4, 3] : [])))
+            .overlay(Rectangle().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
     }
     /// The reply as it streams, with the look's cursor.
     var liveText: some View {
@@ -487,7 +485,8 @@ struct MsgView: View, Looked {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain)
             if m.duration >= RunLook.record, let t0 = m.start ?? m.steps.map(\.start).min(), !m.steps.isEmpty {
                 TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked)
-                if let i = m.picked, m.steps.indices.contains(i), !m.expanded { PickedStep(c: c, s: m.steps[i], now: Date(), n: i + 1).id(i) }
+                    .onChange(of: m.picked) { c.stepInView = m.picked.map { PickedStep.place(m.id, $0) } }
+                if let i = m.picked, m.steps.indices.contains(i) { PickedStep(owner: m.id, s: m.steps[i], now: Date(), n: i) }
             }
             if m.expanded && !m.steps.isEmpty {
                 VStack(spacing: 0) { ForEach(Array(m.steps.enumerated()), id: \.element.id) { i, s in StepRow(s: s, now: Date(), current: false, n: i + 1) } }
@@ -681,7 +680,7 @@ struct ChatView: View, Looked {
                 }
                 .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
-                .onChange(of: c.stepInView) { if let s = c.stepInView { DispatchQueue.main.async { sv.scrollTo(s) } } }  // after layout; no anchor: only as far as it takes
+                .showsPickedStep(c, sv)
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }

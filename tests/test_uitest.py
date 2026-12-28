@@ -600,19 +600,20 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
     """A run's steps (RunLooks.swift): a card stack, a time strip once a step runs long, and a slim strip kept on the reply; a real
     click on the strip shows the step under it."""
     n = ui.state()["chatMsgCount"]
-    for to, look, picks in (("stack", "stack", ()), ("record", "stack", (1, 2)), ("strip", "strip", (3,)), ("reply", "", (3,))):
+    runs = (("stack", "stack", ()), ("record", "stack", (1, 2)), ("parallel", "strip", (4,)), ("strip", "strip", (3,)), ("reply", "", (3,)))
+    for style, to, look, picks in [("default", *r) for r in runs] + [("phosphor", *r) for r in runs]:
         if to != "reply":  # a reply ends the run on show
-            assert ui.action("runDemo", to="off")["ok"]
+            assert ui.action("runDemo", to="off", look=style)["ok"]
         assert ui.action("runDemo", to=to)["ok"]
-        wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look")
+        wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look, {style}")
         time.sleep(0.5)  # the cards settle (drawer, 320 ms)
         if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two
             press(ui, "click:id:runStrip@dashboard")
             wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"the {to} strip's click picks one of {picks}")
-        shot = shot_dir / f"chat-run-{to}.png"
+        shot = shot_dir / f"chat-run-{to}{"" if style == "default" else "-" + style}.png"
         assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
         assert_png(shot)
-    assert ui.action("runDemo", to="off")["ok"]
+    assert ui.action("runDemo", to="off", look="default")["ok"]
     wait_state(ui, lambda s: s["chatMsgCount"] == n and not s["coreBusy"], "the chat as it was")
     print("ok  a run shows as a card stack, then a time strip whose bars open their step, and its reply keeps the strip")
 

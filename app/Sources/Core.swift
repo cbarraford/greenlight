@@ -129,7 +129,7 @@ final class Core: ObservableObject {
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
-    @Published var stepInView: String?  // the step just picked on a time strip (PickedStep): the transcript scrolls to it
+    @Published var stepInView: String?  // the step just picked on a time strip (PickedStep.place): the transcript scrolls to it
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
@@ -2277,9 +2277,7 @@ final class Core: ObservableObject {
             voice.failed(parts.detail == nil ? body : parts.gist.isEmpty ? "It stopped. What it wrote is in the transcript." : parts.gist)
         }
         let onChat = sameHost(r.runHost, chatHost)
-        let m = Msg(.greenlight, body)
-        m.steps = r.steps.map { var s = $0; if s.end == nil { s.end = Date() }; return s }
-        m.duration = Date().timeIntervalSince(r.start); m.start = r.start
+        let m = r.reply(body, ok: ok)
         m.options = options
         m.questionExpired = st.questionExpired
         if !onChat { m.host = r.runHost }
@@ -2292,7 +2290,6 @@ final class Core: ObservableObject {
         if r.pendingApproval == nil {
             expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })
         }
-        m.failed = !ok
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         msgs.append(m)
         var chatQ: Question?

@@ -309,6 +309,7 @@ struct StageTranscript: View {
             }.lineLimit(nil)  // Phosphor caps its stage column at 4 lines: not the messages
             .onAppear { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after layout, or it lands short
             .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
+            .showsPickedStep(c, sv)
             .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom") }
         }.id(c.look)
     }

@@ -870,7 +870,8 @@ final class UITestServer {
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
             case "runDemo":  // --to stack|record|strip|parallel|reply|off: the chat as such a run shows it (RunLooks.swift), its steps
-                // backdated, nothing sent; "reply" ends the run on show the way Core.finish does
+                // backdated, nothing sent; "reply" leaves the run's reply in its place. --look default|phosphor: the chat's look
+                if let l = req["look"] as? String { app.greenlight.voice.look = lookNamed(l) }
                 Self.runDemo(app.greenlight, req["to"] as? String ?? "stack")
                 done(["ok": true])
             case "agePointed":  // --secs N: Chief pointed at its agent N s ago (Core.pointed: the 10-minute cutoff)
@@ -1481,10 +1482,7 @@ extension UITestServer {
         if to == "off" { c.run = nil; c.msgs.removeAll { $0.text.hasPrefix("Demo: ") }; return }
         if to == "reply" {
             guard let r = c.run else { return }
-            let m = Msg(.greenlight, "Demo: they pass, 84 passed and 1 was skipped.")
-            m.steps = r.steps.map { var s = $0; if s.end == nil { s.end = Date(); s.ok = true }; return s }
-            m.start = r.start; m.duration = Date().timeIntervalSince(r.start)
-            c.msgs.append(m); c.run = nil
+            c.msgs.append(r.reply("Demo: they pass, 84 passed and 1 was skipped.", ok: true)); c.run = nil
             return
         }
         if c.run == nil { c.msgs.append(Msg(.you, "Demo: run the UI tests and tell me if they pass")) }
