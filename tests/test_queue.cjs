@@ -2179,12 +2179,29 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFoldedList, t0]);
     assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", `Queue .dqask promotes introducing ask for >420-char ${style} list`);
   }
-  // Blank-line-separated list without asking.text still shows introducing bold question in Decision Queue when hidden below fold
+  // Blank-line-separated list without asking.text still shows introducing bold question in Decision Queue when hidden below fold,
+  // even when the last list item contains a "?".
   const blankListQ = `${longIntro}\n\nWhich of these should I do first?\n\n`
-    + Array.from({length: 6}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host and worker`).join("\n\n");
+    + Array.from({length: 5}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host and worker`).join("\n\n")
+    + "\n\n6. Drop the legacy hook right now (or defer it?)";
   const pBlankQ = {...guardPuck, name: "dq-blank-list", path: "/w/dq-blank-list", agent: {state: "waiting", type: "codex", last: blankListQ, since: t0 * 1000}};
   await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pBlankQ, t0]);
-  assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", "Blank-line list without asking.text shows introducing .dqask in Queue");
+  assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", "Blank-line list with ? in last item still shows introducing .dqask in Queue");
+
+  // Decision Queue expands a >300-char goal and all 8 >200-char verifier findings whole in place
+  const longGoalQ = "LONG_GOAL_QUEUE_OPEN: Ensure every question Greenlight puts to the user — Full send or not — carries complete goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence on Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping non-Full-send workspaces manual. LONG_GOAL_QUEUE_END.";
+  const findingsQ = Array.from({length: 8}, (_, k) => `- major: Finding #${k + 1} describes a detailed reproducible failure across multi-host snapshots, remote queue reconciliation, narrow 480px viewports, light and dark themes, and fallback persistence so the user can decide cleanly (DQ_END_FINDING_${k + 1}).`);
+  assert.ok(longGoalQ.length > 350 && findingsQ.every(f => f.length > 220));
+  const vPingQ = {
+    id: "q-dq-v8", key: "@verdict:dq-v8", kind: "review-verdict", ws: ["guard-verifier-rm"], ts: t0 + 120,
+    text: `guard-verifier-rm: verification failed 3/3 rounds\n\nGoal: ${longGoalQ}\nStage: Verified (stage 4 of 5)\nPR: #1160 (ready) · CI passed · no conflicts → main\n\nThe verifier's list:\n${findingsQ.join("\n")}`,
+    options: ["Fix them", "Leave it"],
+  };
+  await page.evaluate(([p, q, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [q], approvals: []}); window.mc.queue(true) }, [{...guardPuck, agent: {state: "done", type: "codex", last: ""}}, vPingQ, t0 + 120]);
+  await page.click("#dq .dqsel .rwyexp");
+  const dqxFull = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(dqxFull.includes(longGoalQ), "Decision Queue expanded ping carries entire >300-char goal");
+  for (const f of findingsQ) assert.ok(dqxFull.includes(f), `Decision Queue expanded ping carries full finding: ${f.slice(0, 40)}`);
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {

@@ -2631,3 +2631,45 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
     assert time.monotonic() - t0 < 0.5
 
 
+def test_plain_fallback_and_verbatim_preserve_long_goal_and_all_long_verifier_findings(member, gl_home, monkeypatch):
+    """_plain and _text never cut a >300-char goal or truncate/drop >6 verifier findings over 200 chars each
+    (both when the model writer is unavailable and on verbatim pings, including the iPhone phone_answers payload)."""
+    import phone_answers
+    row, _say = member
+    long_goal = (
+        "LONG_GOAL_START: Ensure every question Greenlight puts to the user — Full send or not — carries complete "
+        "goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence "
+        "on Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping "
+        "non-Full-send workspaces strictly manual with zero automatic answers. LONG_GOAL_END."
+    )
+    assert len(long_goal) > 350
+    findings = [
+        f"major: Finding #{i} describes a detailed reproducible failure across multi-host snapshots, remote queue "
+        f"reconciliation, narrow 480px viewports, light and dark themes, and fallback persistence so the user has "
+        f"full context to decide without opening logs (END_FINDING_{i})."
+        for i in range(1, 9)
+    ]
+    assert len(findings) == 8 and all(len(x) > 220 for x in findings)
+    row["goal"] = long_goal
+    row["mr"]["verify"] = {"verdict": "fail", "phase": "escalated", "round": 3, "max_rounds": 3,
+                           "defects": findings[:6], "unproven": findings[6:]}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+
+    for label, verbatim in (("writer-unavailable", False), ("verbatim", True)):
+        res = greenlight.ping("footer: verification failed 3/3 rounds\nOptions: fix them | leave it",
+                              f"@verdict:long-{label}", [row["id"]], "review-verdict",
+                              ask=True, verbatim=verbatim, dedupe=False)
+        assert res and res.get("asked"), label
+        rec = decisions.load()[-1]
+        q_text = rec["question"]
+        assert long_goal in q_text, (label, "goal truncated", q_text[:450])
+        for i, f_txt in enumerate(findings, 1):
+            assert f_txt in q_text, (label, f"finding {i} missing or truncated")
+        # iPhone phone_answers reads the exact same full text without truncation
+        phone_qs = phone_answers.questions()
+        mine = next(x for x in phone_qs if x["id"] == rec["id"])
+        assert mine["question"] == q_text and long_goal in mine["question"] and all(f_txt in mine["question"] for f_txt in findings), label
+
+
+

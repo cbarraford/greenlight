@@ -12643,11 +12643,30 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
       const rwyBody = await rp.textContent(".rwycard .rwybody");
       assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(rwyBody) && rwyBody.endsWith("…"), `Runway body must not end on bare number for ${style}, got: ${rwyBody}`);
     }
-    // Blank-line-separated list without asking.text still promotes the introducing question in Runway heading (never PR title)
-    const blankList = "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Third option\n\n4. Fourth option";
-    const pBlankList = {...guardPuck, agent: {...guardPuck.agent, last: blankList, asking: undefined}};
-    await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pBlankList, t0 + 107]);
-    assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", "Blank-line list without asking.text keeps introducing question in Runway heading");
+    // Blank-line-separated list without asking.text still promotes the introducing question in Runway heading (never PR title),
+    // even when the last list item itself contains a "?".
+    for (const [label, blankList] of [
+      ["plain-items", "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Third option\n\n4. Fourth option"],
+      ["question-in-last-item", "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Drop the legacy hook (or defer it?)"],
+    ]) {
+      const pBlankList = {...guardPuck, agent: {...guardPuck.agent, last: blankList, asking: undefined}};
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pBlankList, t0 + 107]);
+      assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", `Blank-line list (${label}) keeps introducing question in Runway heading`);
+    }
+    // Plain fallback / verbatim ping with a >300-char goal and 8 verifier findings (>200 chars each): expanding Show more on Runway reveals every word whole
+    const longGoal370 = "LONG_GOAL_OPEN: Ensure every question Greenlight puts to the user — Full send or not — carries complete goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence across Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping non-Full-send workspaces strictly manual. LONG_GOAL_END.";
+    const findings8 = Array.from({length: 8}, (_, k) => `- major: Finding #${k + 1} describes a detailed reproducible failure across multi-host snapshots, remote queue reconciliation, narrow 480px viewports, light and dark themes, and fallback persistence so the user has complete context to decide cleanly (END_FINDING_${k + 1}).`);
+    assert.ok(longGoal370.length > 350 && findings8.every(f => f.length > 220));
+    const vPing = {
+      id: "q-v8", key: "@verdict:guard", kind: "review-verdict", ws: ["guard-verifier-rm"], ts: t0 + 108,
+      text: `guard-verifier-rm: verification failed 3/3 rounds\n\nGoal: ${longGoal370}\nStage: Verified (stage 4 of 5)\nPR: #1160 (ready) · CI passed · no conflicts → main\n\nThe verifier's list:\n${findings8.join("\n")}\n\nIf you pick:\n- Fix them: Sends a builder the verifier's list.\n- Leave it: Nothing happens.`,
+      options: ["Fix them", "Leave it"],
+    };
+    await rp.evaluate(([p, q, t]) => { mc.update({ts: t, scanned: t, pucks: [{...p, agent: {state: "done", type: "codex", last: ""}}]}); mc.decisions({pings: [q]}) }, [{...guardPuck, goal: longGoal370}, vPing, t0 + 108]);
+    for (const btn of await rp.locator(".rwycard .rwyexp").all()) await btn.click();
+    const rwyFullText = await rp.textContent(".rwycard");
+    assert.ok(rwyFullText.includes(longGoal370), "Runway expanded Goal carries entire >300-char goal");
+    for (const f of findings8) assert.ok(rwyFullText.includes(f), `Runway expanded findings include full finding: ${f.slice(0, 40)}`);
     const fencedOnly = "FENCED_OPEN: " + "Detailed audit summary with no question. ".repeat(12) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
     const pFence = {...guardPuck, agent: {...guardPuck.agent, last: fencedOnly, asking: undefined}};
     await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pFence, t0 + 110]);
@@ -12821,14 +12840,21 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(boundaryRes.ver42Head, "Should we proceed?", "ordinary sentence-ending number 42. still splits cleanly");
   assert.ok(boundaryRes.ver42Clip.text.includes("42."), `clipping after ordinary 42. must preserve 42., got: ${JSON.stringify(boundaryRes.ver42Clip)}`);
   assert.ok(!boundaryRes.in100Clip.text.endsWith("100.…") && !boundaryRes.in100Clip.text.endsWith("100."), `inline 100. list marker must be dropped on clip, got: ${JSON.stringify(boundaryRes.in100Clip)}`);
-  // Rendered Overview agent card for a 602-char numbered-list reply never ends on "1." or another bare number
+  // Rendered Overview agent card for a 602-char numbered-list reply (with real newline-folded asking.text) never ends on "1."
+  // and keeps original line breaks when "Full question" is clicked (not a single run-on line).
   const list602 = "Which of these should I do first?\n" + Array.from({length: 7}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host so we stop paying for it`).join("\n");
-  await page.evaluate(([p, q]) => {
+  const folded602 = list602.replace(/\s+/g, " ").trim();
+  await page.evaluate(([p, q, fq]) => {
     delete ui.fullAsk[p.name];
-    mc.update({ts: 500, scanned: 500, pucks: [{...p, agent: {state: "waiting", type: "codex", last: q, since: 490_000}}]});
-  }, [guardPuck, list602]);
+    mc.update({ts: 500, scanned: 500, pucks: [{...p, agent: {state: "waiting", type: "codex", last: q, asking: {agent: "codex", kind: "reply", text: fq, cmd: ""}, since: 490_000}}]});
+  }, [guardPuck, list602, folded602]);
   const ovListAsk = await page.textContent(".acard .ask");
   assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(ovListAsk) && ovListAsk.endsWith("…"), `Overview card must not end on bare number, got: ${ovListAsk}`);
+  await page.keyboard.press("Escape");
+  await page.click(".acard .fullq");
+  const ovFull = await page.textContent(".acard .ask.full");
+  assert.equal(ovFull, list602, "Overview Full question preserves line breaks of a 1-paragraph numbered list");
+  await page.click(".acard .open.ans");
   // Long single paragraph (>420 chars) ending in inline code question splits cleanly without consuming leading inline code
   const longCodeTail = "LONG_CODE_INTRO: " + "Checked all multi-host snapshots and branch states carefully. ".repeat(8) + "Checks passed. `deploy` or rollback?";
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longCodeTail), "deploy or rollback?");

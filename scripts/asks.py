@@ -317,7 +317,8 @@ def _plain(row, f, raw, acts, *, verbatim=False):
     answers = list(acts) if verbatim else [a for a in acts if a["id"] != "tell"]  # nobody to write its instructions
     v = f.get("verification") or {}
     found = [*(v.get("defects") or []), *(v.get("unproven") or [])]
-    v_block = ("The verifier's list:\n" + "\n".join(f"- {_line(x, 200)}" for x in found[:6])) if found else ""
+    items = [" ".join(str(x or "").split()) for x in found if str(x or "").strip()]
+    v_block = ("The verifier's list:\n" + "\n".join(f"- {x}" for x in items)) if items else ""
     now_parts = [p for p in (rest.strip(), v_block if v_block and v_block not in rest else "") if p]
     last = str((f.get("agent") or {}).get("last_message") or "").strip()
     include_agent = bool(last) and not contains_said(raw_s, last)
@@ -328,7 +329,7 @@ def _plain(row, f, raw, acts, *, verbatim=False):
 def _text(row, f, q):
     row = decisions.clean_row(row)
     mr, name = row.get("mr") or {}, row.get("name") or ""
-    about = q.get("about") or _line(f.get("goal"), 300)
+    about = q.get("about") or " ".join(str(f.get("goal") or "").split())
     pr_line = f.get("pr_state") or pr_state(row)
     head = f"{name}: {q['question']}" if name and not q["question"].startswith(name) else q["question"]
     url = mr.get("web_url") or ""
