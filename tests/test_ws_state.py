@@ -66,11 +66,26 @@ def test_resolve_card_key_by_worktree_path(gl_home, tmp_path, monkeypatch):
             {"id": "id-3", "path": str(tmp_path / "spaces" / "other"), "name": "feat-a"}]
     (gl_home / "last.json").write_text(json.dumps({"rows": rows}))
     monkeypatch.chdir(wt)
-    for arg in (str(wt), f"{wt}/", str(tmp_path / "link"), "."):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for arg in (str(wt), f"{wt}/", str(tmp_path / "link"), ".", "~/spaces/feat-a"):
         assert ws_state.resolve_card_key(arg)[1]["id"] == str(wt), arg
     for arg in ("", str(tmp_path / "spaces"), str(wt / "src")):
         with pytest.raises(LookupError, match="no scanned workspace"):
             ws_state.resolve_card_key(arg)
+
+
+def test_resolve_card_key_path_skips_damaged_rows_and_refuses_two_matches(gl_home, tmp_path):
+    wt = tmp_path / "feat-a"
+    wt.mkdir()
+    (tmp_path / "link").symlink_to(wt)
+    row = {"id": "id-1", "name": "feat-a", "path": str(wt)}
+    damaged = [{"id": "id-2", "name": "number", "path": 42}, {"id": "id-3", "name": "nul", "path": "/a\0b"}]
+    assert ws_state.resolve_card_key(str(wt), rows=[*damaged, row])[1]["id"] == "id-1"
+    with pytest.raises(LookupError, match="no scanned workspace"):
+        ws_state.resolve_card_key("typo", rows=damaged)
+    linked = {"id": "id-4", "name": "linked", "path": str(tmp_path / "link")}
+    with pytest.raises(ValueError, match="ambiguous workspace"):
+        ws_state.resolve_card_key(str(wt), rows=[linked, row])
 
 
 def test_resolve_card_key_and_current_key(gl_home):
