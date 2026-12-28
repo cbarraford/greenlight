@@ -659,3 +659,22 @@ def test_what_the_mac_must_answer_is_held_in_words_too(srv, question, options, t
     token = paired(srv)
     r = send(srv, token, listed(srv, token)[0], text)
     assert (r.code, r.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
+
+
+def test_an_answer_for_chief_leaves_every_screen_once(srv, chief, home, monkeypatch):  # noqa: F811
+    """Nothing else announces a phone's answer. A write that fails is made up for by the retry, and Chief's turn doesn't say it again."""
+    box = home / "outbox.jsonl"
+    def told():
+        return [e for x in (box.read_text().splitlines() if box.exists() else []) if (e := json.loads(x)).get("resolve_record") == q["id"]]
+    (chief / "go").touch()
+    q, token = ask(), paired(srv)
+    shown = listed(srv, token)[0]
+    real = decisions._emit_outbox
+    monkeypatch.setattr(decisions, "_emit_outbox", lambda _ev: False)
+    monkeypatch.setattr(phone_chief, "relay", lambda *_a, **_k: None)  # the first try dies there
+    assert send(srv, token, shown, "Use the smaller fix").doc["did"] == "chief"
+    assert told() == []
+    monkeypatch.setattr(decisions, "_emit_outbox", real)
+    assert [send(srv, token, shown, "Use the smaller fix").doc["did"] for _ in range(2)] == ["chief", "chief"]
+    assert decisions.retire_delivered_ping(f'{decisions.REPLY["inbox"]}{q["question"]}")\nUse the smaller fix') is None
+    assert [(e["answered"], e["reason"]) for e in told()] == [("Use the smaller fix", "answered on your phone")]

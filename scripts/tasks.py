@@ -1025,7 +1025,7 @@ def reopen(
         # a new run: the old stall, due and gone marks don't carry over; its idle and judge clocks start now ("asked"
         # stays: those questions are still to settle when it closes)
         watch = task["watch"] if isinstance(task.get("watch"), dict) else {}
-        for k in ("stalled_at", "due_pinged", "gone_at"):
+        for k in ("stalled_at", "due_pinged", "gone_at", "mrs"):  # mrs: the merges that closed it don't close it again
             watch.pop(k, None)
         task["watch"] = watch | {"moved_at": ts, "judged_at": ts, "since_ns": ts_ns}  # since_ns: _since, even with no note
         if next_check is not None:
@@ -1861,6 +1861,7 @@ def _progress(task: dict[str, Any], found: list[dict[str, Any]], rows: list[dict
         note = "moved: " + ("; ".join(f"{r.get('name')} at {(r.get('next') or {}).get('step')}" for r in found) or "its workspaces left the scan")
     w["sig"] = sig
     _remember_paths(task, rows, w)
+    _remember_mrs(task, rows, w)
     _remember_project(task, found, w)
     carried = _mr_rows(task, [r for r in found if r.get("project")])
     if carried:
@@ -1882,6 +1883,37 @@ def _remember_paths(task: dict[str, Any], rows: list[dict[str, Any]], w: dict[st
             paths[str(ws)] = str(r["path"])
     if paths:
         w["paths"] = paths
+
+
+def _remember_mrs(task: dict[str, Any], rows: list[dict[str, Any]], w: dict[str, Any]) -> None:
+    """Remember the PR each linked workspace carries, for after its cleanup (_all_merged). Public hosts only: nothing else is looked up."""
+    mrs = dict(w.get("mrs") or {})
+    for ws in _links(task).get("workspaces") or ():
+        r = _find_ws(str(ws), rows, (w.get("paths") or {}).get(str(ws)))
+        ref = str(((r or {}).get("mr") or {}).get("ref") or "")
+        if r and not r.get("_stale_forge") and re.fullmatch(r"[#!]\d+", ref) and r.get("project") and _on_public_host(r, ref[0]):
+            mrs[str(ws)] = f"{r['project']}{ref}"
+    if mrs:
+        w["mrs"] = mrs
+
+
+def _all_merged(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], w: dict[str, Any], forge: Any) -> str | None:
+    """Evidence that a manual task's work landed: its workspaces are gone because every PR they carried merged.
+    None when it also links an issue or another PR: those may still be open."""
+    refs = [(w.get("mrs") or {}).get(ws) for ws in missing]
+    links = _links(task)
+    if task.get("done_when") != "manual" or found or links.get("issue") or not _all_gone(task, missing) or not all(refs):
+        return None
+    if links.get("mr"):  # a PR it names itself has to be one of them
+        parts = _ref_parts(str(links["mr"]), [], [], w.get("project"), "mr", w.get("project_forge"))
+        if not parts or f"{parts[0]}{'!' if parts[2] == 'gitlab' else '#'}{parts[1]}".lower() not in {str(r).lower() for r in refs}:
+            return None
+    for ref in dict.fromkeys(map(str, refs)):
+        project, sep, number = re.split(r"([#!])", ref)
+        state = forge("mr", project, int(number), "gitlab" if sep == "!" else "github")
+        if (state[0] if isinstance(state, tuple) else state) != "merged":
+            return None
+    return f"{', '.join(dict.fromkeys(map(str, refs)))} merged"
 
 
 def _remember_project(task: dict[str, Any], found: list[dict[str, Any]], w: dict[str, Any]) -> None:
@@ -1946,6 +1978,8 @@ def _check_due(task: dict[str, Any], found: list[dict[str, Any]], missing: list[
         return reminded
     watched = task | {"watch": w}
     ev = forge_evidence(watched, found, rows, hooks["forge"]) if hooks.get("forge") is not None else None
+    if ev is None and full and hooks.get("forge") is not None:
+        ev = _all_merged(watched, found, missing, w, hooks["forge"])
     if ev is None and task.get("done_when") == "manual":
         ev, judged = _judge(watched, found, missing, hooks.get("judge"), now)
         if judged:

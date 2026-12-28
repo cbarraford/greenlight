@@ -1533,6 +1533,36 @@ test("Runway: what Chief drives is a track, every other goal is one row: stacked
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a question Chief is about to answer is Chief's, in the queue and in Full send too, until it's yours", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const wait = {...puck("base", "Base", "waiting"), full_send: true, mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const deciding = {...wait, state: "queued", why: "Chief is deciding", full_send_status: "Chief is deciding", deciding: true, sig: "d"};
+    const show = q => p.evaluate(q => { mc.update({ts: 1, scanned: 1, pucks: [q]}) }, q), queued = () => p.evaluate(() => dqAll().length);
+    await show(deciding);
+    assert.equal(await p.textContent(".rwyhead h1"), "Nothing needs you");
+    assert.match(await p.textContent("#main"), /Chief is deciding/);
+    assert.doesNotMatch(await p.textContent("#main"), /Waiting on your answer/);
+    assert.equal(await queued(), 0);
+    assert.deepEqual(await p.evaluate(() => { const q = ui.snap.pucks[0]; return [fsNeeds(q), fsGlyph(q)[2], fsNow(q)] }), [false, "Queued", "Chief is deciding"]);
+    await p.evaluate(() => { ui.view = "fullsend"; render() });
+    await p.click("#fs-base");
+    await p.waitForSelector(".fsans");
+    assert.match(await p.textContent(".fsans"), /Answer in its terminal/, "the question can still be read, and answered in its terminal");
+    assert.equal(await p.locator(".fsans textarea, .fsans input, .needs.fsans").count(), 0, "no answer box while Chief is deciding");
+    await show(wait);
+    await p.waitForSelector(".needs.fsans textarea");
+    await show(deciding);
+    await p.evaluate(() => { ui.view = "runway"; render() });
+    await show(wait);  // half an hour on, parked, or with YOLO off: the snapshot stops saying so
+    assert.equal(await p.textContent(".rwyhead h1"), "One answer needed");
+    assert.equal(await queued(), 1);
+    await show(deciding);
+    await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Which one?", options: ["A", "B"], ws: ["base"], ts: 1}]}));
+    assert.equal(await p.textContent(".rwyhead h1"), "One answer needed", "a question that did reach you is yours");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a question shows its context and what each answer does, and answering it there, by click, key or in words, calms the page", async page => {
   const text = "Where should a refund go?\n\nStage: Review\nTried: The sandbox took 5 days.\nWhy you: It's a promise to buyers.\n\nIf you pick:\n- To the card: Nothing for the buyer to do.\n- Store credit: Instant, but can't be taken out.\n\nRecommended: it's what buyers expect";
   const ping = {id: "q1", text, options: ["To the card", "Store credit"], ws: ["base"], ts: 1, suggest: {choice: "To the card", count: 0, agree: 0}};

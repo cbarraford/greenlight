@@ -185,18 +185,34 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
     assert next(r for r in decisions.load() if r["id"] == second)["answer"] is None
     assert decisions.heard("merge")["id"] == second
 
-    same_old = decisions.said("Which run?\nOptions: first | second")
-    same_new = decisions.said("Which run?\nOptions: first | second")
+    # Repeating the same chat question supersedes the earlier open copy so only one stays open.
+    dup_old = decisions.said("Which run?\nOptions: first | second")
+    dup_new = decisions.said("Which run?\nOptions: first | second")
+    by_id = {r["id"]: r for r in decisions.load()}
+    assert by_id[dup_old]["closed"] == "superseded" and by_id[dup_old]["superseded_by"] == dup_new
+    assert decisions.is_open(by_id[dup_new])
+    assert decisions.heard(f'(Replying to your chat question #1@{dup_new}: "Which run?")\nsecond')["id"] == dup_new
+
+    # Legacy pre-existing duplicate records on disk still route by explicit id/ordinal and answering one retires the duplicate.
+    def _seed_dup(text, id_a, id_b):
+        ra, rb = decisions.record(text, "chat") | {"id": id_a}, decisions.record(text, "chat") | {"id": id_b}
+        decisions._append_records([ra, rb])
+        return id_a, id_b
+
+    same_old, same_new = _seed_dup("Which run?\nOptions: first | second", "1111-1", "2222-1")
     assert decisions.chat_reply_target(f'(Replying to your chat question #2@{same_new}: "Which run?")\nsecond', decisions.load())[0]["id"] == same_new
     assert decisions.dismiss("Which run?", ping=False, decision_id=same_old)["id"] == same_old
     assert decisions.heard(f'(Replying to your chat question #2@{same_new}: "Which run?")\nsecond')["id"] == same_new
     assert next(r for r in decisions.load() if r["id"] == same_old)["closed"] == "dismissed"
-    same_old = decisions.said("Which run?\nOptions: first | second")
-    same_new = decisions.said("Which run?\nOptions: first | second")
+    same_old, same_new = _seed_dup("Which run?\nOptions: first | second", "3333-1", "4444-1")
     assert decisions.heard('(Replying to your chat question #1@dead-beef: "Which run?")\nwrong') is None
     assert all(r["answer"] is None for r in decisions.load() if r["id"] in (same_old, same_new))
     assert decisions.heard('(Replying to your chat question #2: "Which run?")\nsecond')["id"] == same_new
     assert next(r for r in decisions.load() if r["id"] == same_old)["answer"] is None
+    by_id = {r["id"]: r for r in decisions.load()}
+    assert by_id[same_new]["answer"] == "second" and by_id[same_old]["closed"] == "superseded"
+    # Answering same_new supersedes same_old; still verify leading focus-changed note stripping on an open chat question.
+    same_old = decisions.said("Which run?\nOptions: first | second")
     assert decisions.heard('(Greenlight, not typed by the user: focus changed)\n(Replying to your chat question #1: "Which run?")\nfirst')["id"] == same_old
 
     spoken = decisions.said("Speak or type?\nOptions: speak | type")
@@ -239,16 +255,17 @@ def test_menubar_chat_questions_and_multi_window_isolation(decisions_env):
 
 
 def test_dismiss_cli_targets_selected_identical_chat_card(decisions_env, monkeypatch):
-    older = decisions.said("Which run?\nOptions: first | second")
-    newer = decisions.said("Which run?\nOptions: first | second")
+    # Pre-existing legacy duplicates on disk can still be targeted individually via explicit decision_id or ordinal.
+    older, newer = "a1-1", "a2-1"
+    decisions._append_records([decisions.record("Which run?\nOptions: first | second", "chat") | {"id": i} for i in (older, newer)])
     payload = [{"text": "Which run?", "ping": False, "decision_id": older, "chat": ""}]
     monkeypatch.setattr(sys, "argv", ["decisions.py", "dismiss"])
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     decisions.main()
     by_id = {r["id"]: r for r in decisions.load()}
     assert by_id[older]["closed"] == "dismissed" and decisions.is_open(by_id[newer])
-    legacy_old = decisions.said("Legacy run?\nOptions: first | second")
-    legacy_new = decisions.said("Legacy run?\nOptions: first | second")
+    legacy_old, legacy_new = "b1-1", "b2-1"
+    decisions._append_records([decisions.record("Legacy run?\nOptions: first | second", "chat") | {"id": i} for i in (legacy_old, legacy_new)])
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps([{"text": "Legacy run?", "ping": False, "ordinal": 1}])))
     decisions.main()
     by_id = {r["id"]: r for r in decisions.load()}
