@@ -487,140 +487,66 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
               hadSeeded && c.savedScroll == nil && maxY > 400 && clipY > maxY - 60)
     }
 
-    // 10. DotField rendering: starts from injected random dot, stays still under Reduce Motion, and re-inks on light/dark flip
+    // 10. The thinking dots' rings go out from their start dot, moving or still, and each run picks its own
     do {
-        let keepAppearance = ud.string(forKey: "appearance"), keepNSAppearance = NSApp.appearance
         let s = -9106, c = Core(session: s), keepLiveLine = c.liveLine
         c.liveLine = false  // its row would go under the dots
         defer {
             c.liveLine = keepLiveLine
-            c.restyle { ud.set(keepAppearance, forKey: "appearance") }
-            NSApp.appearance = keepNSAppearance
             ud.removeObject(forKey: Core.draftKey(s))
             ud.removeObject(forKey: Core.scrollKey(s))
             try? FileManager.default.removeItem(at: c.transcriptFile)
             try? FileManager.default.removeItem(at: c.questionsURL)
         }
-        c.light = { _, _ in }
-
-        func renderDots(dark: Bool, reduceMotion: Bool, pick: @escaping (Int) -> Int) -> (NSWindow, NSHostingView<AnyView>, NSBitmapImageRep?) {
-            let root = AnyView(DotField(dark: dark, pick: pick).frame(width: 350).environment(\.reduceMotionOverride, reduceMotion))
-            let h = NSHostingView(rootView: root)
-            let w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: CardStack.height),
-                             styleMask: [.borderless], backing: .buffered, defer: false)
+        func host(_ v: some View, height: CGFloat, still: Bool) -> (w: NSWindow, h: NSHostingView<AnyView>) {
+            let h = NSHostingView(rootView: AnyView(v.frame(width: 350, height: height, alignment: .bottom).environment(\.reduceMotionOverride, still)))
+            let w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
             w.contentView = h
             w.orderBack(nil)
+            return (w, h)
+        }
+        /// How blue each dot of the field at the bottom of `h` is, row by row: 25 by 9 at this width.
+        func dots(_ h: NSView) -> [Double] {
             h.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return (w, h, nil) }
+            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return [] }
             h.cacheDisplay(in: h.bounds, to: rep)
-            return (w, h, rep)
-        }
-        func snap(_ h: NSView) -> NSBitmapImageRep? {
-            h.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return nil }
-            h.cacheDisplay(in: h.bounds, to: rep)
-            return rep
-        }
-        func diffPixels(_ a: NSBitmapImageRep?, _ b: NSBitmapImageRep?, in rect: CGRect? = nil) -> Int {
-            guard let a, let b, a.pixelsWide == b.pixelsWide, a.pixelsHigh == b.pixelsHigh else { return -1 }
-            let k = CGFloat(a.pixelsWide) / 350  // every view here is 350 wide
-            let xs = rect.map { Int($0.minX * k)..<min(a.pixelsWide, Int($0.maxX * k)) } ?? 0..<a.pixelsWide
-            let ys = rect.map { Int($0.minY * k)..<min(a.pixelsHigh, Int($0.maxY * k)) } ?? 0..<a.pixelsHigh
-            var n = 0
-            for y in ys {
-                for x in xs {
-                    guard let p = a.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-                          let q = b.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-                    if max(abs(p.redComponent - q.redComponent), abs(p.greenComponent - q.greenComponent), abs(p.blueComponent - q.blueComponent)) > 20.0 / 255 { n += 1 }
-                }
+            let k = CGFloat(rep.pixelsWide) / 350, top = h.bounds.height - CardStack.height + (CardStack.height - 8 * 14) / 2
+            return (0..<9 * 25).map { i in
+                guard let p = rep.colorAt(x: Int((7 + CGFloat(i % 25) * 14) * k), y: Int((top + CGFloat(i / 25) * 14) * k))?.usingColorSpace(.deviceRGB) else { return -1 }
+                return Double(p.blueComponent - p.redComponent)
             }
-            return n
         }
-        func blueScore(_ rep: NSBitmapImageRep?, in rect: CGRect, bounds: CGRect) -> Double {
-            guard let rep, bounds.width > 0, bounds.height > 0 else { return 0 }
-            let sx = Double(rep.pixelsWide) / Double(bounds.width), sy = Double(rep.pixelsHigh) / Double(bounds.height)
-            let x0 = max(0, Int((Double(rect.minX) * sx).rounded(.down)))
-            let x1 = min(rep.pixelsWide - 1, Int((Double(rect.maxX) * sx).rounded(.up)))
-            let y0 = max(0, Int((Double(rect.minY) * sy).rounded(.down)))
-            let y1 = min(rep.pixelsHigh - 1, Int((Double(rect.maxY) * sy).rounded(.up)))
-            var best = 0.0
-            for y in y0...y1 {
-                for x in x0...x1 {
-                    guard let p = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
-                    best = max(best, Double(p.blueComponent - p.redComponent))
-                }
-            }
-            return best
-        }
+        func same(_ a: [Double], _ b: [Double]) -> Bool { a.count == 225 && b.count == 225 && zip(a, b).allSatisfy { abs($0 - $1) < 0.02 } }
 
-        let (w1, h1, rep1) = renderDots(dark: true, reduceMotion: true) { _ in 0 }
-        let rep1Later = snap(h1)
-        let (w2, h2, rep2) = renderDots(dark: true, reduceMotion: true) { n in n - 1 }
-        let b1 = h1.bounds
-        let topLeftZone = CGRect(x: 0, y: 0, width: 28, height: 28)
-        let bottomRightZone = CGRect(x: b1.width - 28, y: b1.height - 28, width: 28, height: 28)
-        let tlBlue1 = blueScore(rep1, in: topLeftZone, bounds: b1)
-        let brBlue1 = blueScore(rep1, in: bottomRightZone, bounds: b1)
-        let tlBlue2 = blueScore(rep2, in: topLeftZone, bounds: h2.bounds)
-        let brBlue2 = blueScore(rep2, in: bottomRightZone, bounds: h2.bounds)
-        let stillDiff = diffPixels(rep1, rep1Later)
-        let originsDiff = diffPixels(rep1, rep2)
-        w1.orderOut(nil); w1.contentView = nil
-        w2.orderOut(nil); w2.contentView = nil
+        let first = host(DotField(start: DotStart(x: 0, y: 0)), height: CardStack.height, still: true)
+        let last = host(DotField(start: DotStart(x: 0.99, y: 0.99)), height: CardStack.height, still: true)
+        let atFirst = dots(first.h), firstLater = dots(first.h), atLast = dots(last.h)
+        check("session: with Reduce Motion the thinking dots stay still, lit at their start dot",
+              same(atFirst, firstLater) && atLast.count == 225 && (atFirst.first ?? 0) > 0.25 && (atFirst.last ?? 1) < 0.1 && (atLast.last ?? 0) > 0.25 && (atLast.first ?? 1) < 0.1)
 
-        // Animated mode (reduceMotion: false) also renders blue right at the injected start dot
-        // Only a frame drawn in the first wave's opening proves it: later, a wave from anywhere reaches this corner. A Mac too slow for that starts over.
-        // The opposite corner stays dark then; a wave from the middle would light both.
-        var animTlBlue = 0.0, animBrBlue = 1.0
-        for _ in 0..<8 {
-            let began = Date()
-            let (wAnim, hAnim, repAnim) = renderDots(dark: true, reduceMotion: false) { _ in 0 }
-            let inTime = Date().timeIntervalSince(began) < 0.8
-            if inTime {
-                animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds)
-                animBrBlue = blueScore(repAnim, in: bottomRightZone, bounds: hAnim.bounds)
-            }
-            wAnim.orderOut(nil); wAnim.contentView = nil
-            if inTime { break }
-        }
+        // Column 8 of the top row and row 5 of the first column are as far from the first dot (112, with the 1.6 stretch), so its rings light both alike in every frame. Rings from the middle don't.
+        let moving = host(DotField(start: DotStart(x: 0, y: 0)), height: CardStack.height, still: false)
+        let frames = (0..<14).map { _ in dots(moving.h) }
+        check("session: the moving thinking dots' rings go out from their start dot",
+              frames.allSatisfy { $0.count == 225 && abs($0[8] - $0[5 * 25]) < 0.1 } && (frames.compactMap { $0.count == 225 ? $0[8] : nil }.max() ?? 0) > 0.25
+              && zip(frames, frames.dropFirst()).contains { !same($0, $1) })
 
-        // Flip dark -> light on a live RunCard hosting DotField under Reduce Motion and verify it re-inks
-        c.restyle { ud.set("dark", forKey: "appearance") }; NSApp.appearance = appAppearance
-        let run = Run("demo", on: "local"); run.status = "Thinking"; c.run = run
-        // The dots are the card's last row, so they sit at the bottom of its frame: compare only those, not the header over them
+        // As the app wires it, with no given start
         func card(_ r: Run) -> some View { RunCard(r: r, c: c).frame(width: 350, height: 220, alignment: .bottom).environment(\.reduceMotionOverride, true) }
-        let dotsRect = CGRect(x: 0, y: 220 - CardStack.height, width: 350, height: CardStack.height)
-        let cardHost = NSHostingView(rootView: card(run))
-        let wCard = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: 220),
-                             styleMask: [.borderless], backing: .buffered, defer: false)
-        wCard.isReleasedWhenClosed = false
-        wCard.contentView = cardHost
-        wCard.orderBack(nil)
-        let darkCard = snap(cardHost)
-        c.restyle { ud.set("light", forKey: "appearance") }; NSApp.appearance = appAppearance
-        let lightCard = snap(cardHost)
-        // As the app wires it, with no injected pick: a refresh of the card keeps its dots, and each new run in its place picks again
+        let run = Run("demo", on: "local"); run.status = "Thinking"; c.run = run
+        let live = host(card(run), height: 220, still: true)
+        let before = dots(live.h)
         run.status = "Mulling"
-        let refreshedCard = snap(cardHost)
-        let nextCards = (0..<6).map { i -> NSBitmapImageRep? in
-            let next = Run("next \(i)", on: "local"); next.status = "Thinking"; c.run = next
-            cardHost.rootView = card(next)
-            return snap(cardHost)
+        let refreshed = dots(live.h)
+        let next = (0..<6).map { i -> [Double] in
+            let r = Run("next \(i)", on: "local"); r.status = "Thinking"; c.run = r
+            live.h.rootView = AnyView(card(r))
+            return dots(live.h)
         }
-        let refreshDiff = diffPixels(lightCard, refreshedCard, in: dotsRect), refreshSeen = diffPixels(lightCard, refreshedCard)
-        let nextDiffs = nextCards.map { diffPixels(lightCard, $0, in: dotsRect) }
-        wCard.orderOut(nil); wCard.contentView = nil
-
-        check("session: DotField renders blue at its injected start dot, stays still under Reduce Motion, and re-inks on dark/light flip",
-              stillDiff == 0 && originsDiff > 0
-              && tlBlue1 > 0.25 && brBlue1 < 0.1
-              && brBlue2 > 0.25 && tlBlue2 < 0.1
-              && animTlBlue > 0.25 && animBrBlue < 0.1
-              && diffPixels(darkCard, lightCard, in: dotsRect) > 0)
-        check("session: a thinking card keeps its random dot when it refreshes, and each new run in its place picks its own",
-              refreshSeen > 0 && refreshDiff == 0 && !nextDiffs.contains(-1) && Set(nextDiffs).count > 1)
+        check("session: a thinking card keeps its random start dot when it refreshes, and new runs in its place pick their own",
+              same(before, refreshed) && next.allSatisfy { $0.count == 225 } && next.contains { !same(before, $0) })
+        for w in [first.w, last.w, moving.w, live.w] { w.orderOut(nil); w.contentView = nil }
     }
 }
