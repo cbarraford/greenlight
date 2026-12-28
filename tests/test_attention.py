@@ -502,7 +502,7 @@ def test_one_forge_expired_login_interrupts_when_all_listings_fail(tmp_path, mon
 
     monkeypatch.setattr(orchestrate, "script", fake_script)
     monkeypatch.setattr(orchestrate, "phase_auth", list)
-    monkeypatch.setattr(peers, "boards", lambda **_kw: {})
+    monkeypatch.setattr(peers, "boards", lambda *_a, **_kw: {})
     out = orchestrate.tick_and_auth()
     assert out["error"] == "scan failed: nothing dispatched"
     assert out["phases"]["attention"]["done"] == ["stopped"]
@@ -633,3 +633,102 @@ def test_stacked_child_still_moving_does_not_interrupt_through_real_scan_and_pla
     child_row = next(r for r in rows if r["id"] == "w2")
     assert child_row["next"]["owner"] == "dependency"
     assert attention.check(NOW + 120) == ["blocking"]
+
+
+def test_expired_login_interrupts_beside_older_open_question_when_other_work_was_moving(host):
+    # Three GitLab full-send workspaces: w1 (me, open merge question already sent as blocking w2),
+    # w2 (dependency stacked on w1), w3 (still moving in CI). When GitLab login expires, @gitlab-down
+    # must interrupt with stopped instead of being suppressed by q1.
+    host.full_send.update({"w1", "w2", "w3"})
+    rows = [
+        row(1, "me", forge="gitlab"),
+        row(2, "dependency", on=1, forge="gitlab"),
+        row(3, "ci", forge="gitlab"),
+    ]
+    host.scan(*rows)
+    host.ask(1, kind="merge")
+    assert attention.check(NOW) == ["blocking"]
+    assert host.sent() == [("q1", "blocking", 1)]
+
+    host.ask(0, kind="forge-outage", key="@gitlab-down", outage_class="auth")
+    assert attention.check(NOW + 60) == ["stopped"]
+    assert host.sent() == [("q1", "blocking", 1), ("q2", "stopped", 0)]
+    assert attention.check(NOW + 120) == []  # sent once
+
+    # When the older merge question was NOT yet sent (nothing stuck behind w1), the stopped interrupt
+    # must name @gitlab-down rather than blaming the merge question while w3 was only stopped by login.
+    with decisions.book() as recs:
+        recs.clear()
+    (greenlight.STATE / "outbox.jsonl").unlink(missing_ok=True)
+    host.scan(row(1, "me", forge="gitlab"), row(2, "dependency", forge="gitlab"), row(3, "ci", forge="gitlab"))
+    host.ask(1, kind="merge")
+    host.ask(0, kind="forge-outage", key="@gitlab-down", outage_class="auth")
+    assert attention.check(NOW + 180) == ["stopped"]
+    assert host.sent() == [("q2", "stopped", 0)]
+
+    # When both q1 (newly blocking w2) and @gitlab-down open in the same tick while w3 was moving in CI,
+    # both fire immediately (q1 as blocking, @gitlab-down as stopped).
+    with decisions.book() as recs:
+        recs.clear()
+    (greenlight.STATE / "outbox.jsonl").unlink(missing_ok=True)
+    host.scan(*rows)
+    host.ask(1, kind="merge")
+    host.ask(0, kind="forge-outage", key="@gitlab-down", outage_class="auth")
+    assert attention.check(NOW + 240) == ["blocking", "stopped"]
+    assert host.sent() == [("q1", "blocking", 1), ("q2", "stopped", 0)]
+
+    # Control: when every workspace already waits without the login exemption (no moving w3),
+    # an already-sent question on w1 still satisfies "one says it" and suppresses a second stopped ping.
+    with decisions.book() as recs:
+        recs.clear()
+    (greenlight.STATE / "outbox.jsonl").unlink(missing_ok=True)
+    host.scan(row(1, "me", forge="gitlab"), row(2, "dependency", on=1, forge="gitlab"), row(3, "me", forge="gitlab"))
+    host.ask(3, kind="merge")
+    host.ask(1, kind="merge")
+    assert attention.check(NOW + 300) == ["blocking"]
+    assert host.sent() == [("q2", "blocking", 1)]
+    assert attention.check(NOW + 360) == []
+
+
+def test_expired_login_beside_blocking_question_through_real_scan_and_tick(tmp_path, monkeypatch):
+    import orchestrate
+
+    mrs = {
+        1: _gl_mr(1),
+        2: _gl_mr(2, target_branch="feat-1", head_pipeline={"id": 22, "status": "success", "web_url": "https://gitlab.com/p/22"}),
+        3: _gl_mr(3, head_pipeline={"id": 30, "status": "running", "web_url": "https://gitlab.com/p/30"}),
+    }
+    fail: list[str | None] = [None]
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs, fail_class=fail)
+    greenlight.scan(save=True)
+    monkeypatch.setattr(fullsend, "members", lambda: {"w1": {"since": 1}, "w2": {"since": 1}, "w3": {"since": 1}})
+    monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: {"since": 1} if r["id"] in {"w1", "w2", "w3"} else None)
+
+    q1 = decisions.asked("Merge !1 now?\nOptions: Merge | Hold", "ping", key="w1", ws=["ws1"], kind="merge")
+    assert attention.check(NOW) == ["blocking"]
+    assert next(r for r in decisions.load() if r["id"] == q1)["attention"]["why"] == "blocking"
+
+    # Expire GitLab login and run two ticks: @gitlab-down opens with outage_class="auth" and interrupts once
+    fail[0] = "auth"
+
+    def fake_script(name, *args):
+        if name == "greenlight.py":
+            try:
+                greenlight.scan(save=True)
+                return 0, ""
+            except RuntimeError as e:
+                return 2, str(e)
+        return 0, ""
+
+    monkeypatch.setattr(orchestrate, "script", fake_script)
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(peers, "boards", lambda *_a, **_kw: {})
+    out1 = orchestrate.tick_and_auth()
+    assert out1["error"] == "scan failed: nothing dispatched"
+    assert out1["phases"]["attention"]["done"] == ["stopped"]
+    outage = next(r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down")
+    assert outage.get("outage_class") == "auth"
+    assert outage["attention"]["why"] == "stopped"
+
+    out2 = orchestrate.tick_and_auth()
+    assert out2["phases"]["attention"]["done"] == []

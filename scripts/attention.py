@@ -155,7 +155,7 @@ def _stops_all(
         forge = _outage_forge(rec)
         affected = [r for r in mine if not forge or r.get("forge") == forge]
         return bool(affected) and all_stopped and any(_login_expired(r, outage_classes) for r in affected)
-    return all_stopped and any(_owner(r) == "me" and r["id"] in _ids(rec) for r in mine)
+    return all(_owner(r) in WAITING for r in mine) and any(_owner(r) == "me" and r["id"] in _ids(rec) for r in mine)
 
 
 def _same_question(a: Row, b: Row) -> bool:
@@ -216,9 +216,10 @@ def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, li
         elif stuck:
             rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck, "origin": _origin_id(rec)}
             out.append(rec)
-        elif stopped is None and not told and not out and _stops_all(rec, mine, elsewhere, now, outage_classes):
+            told = told or _stops_all(rec, mine, elsewhere, now, outage_classes)
+        elif stopped is None and not told and _stops_all(rec, mine, elsewhere, now, outage_classes):
             stopped = rec
-    if stopped is not None and not told and not out:  # one says it: answer it and work moves again, or the next one is asked at the next tick
+    if stopped is not None and not told:  # one says it: answer it and work moves again, or the next one is asked at the next tick
         stopped["attention"] = {"why": "stopped", "ts": int(now), "stuck": [], "origin": _origin_id(stopped)}
         out.append(stopped)
     return out
