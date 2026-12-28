@@ -5805,13 +5805,16 @@ test("answer: a long reply keeps its opening in view (Full send and the workspac
   for (const where of [".fslog .fsans", "#main .abox"]) {
     if (where === "#main .abox") await page.evaluate(() => openPage("plan-c"));
     const box = page.locator(where).first();
-    // Goal requires keeping the opening on every surface without cutting mid-sentence; Full message reveals the closing question too.
+    // Goal requires keeping the opening on every surface without cutting mid-sentence while keeping the closing question visible above it; Full message reveals everything in place.
+    assert.equal(await box.locator(".aqhead").textContent(), ask, `${where}: collapsed view keeps the closing question visible as heading`);
     assert.equal(await box.locator(".aq").textContent(), expectedCollapsed, `${where}: collapsed view keeps opening cleanly on a sentence boundary`);
     await box.locator("button.afull:has-text('Full message')").click();
+    assert.equal(await box.locator(".aqhead").count(), 0, `${where}: Full message drops duplicate heading`);
     const full = await box.locator(".aq").textContent();
     assert.equal(full, said, `${where}: Full message has all of it`);
     assert.ok(full.startsWith("Seconds are the Prometheus base unit.") && full.endsWith(ask), `${where}: Full message keeps opening and closing question`);
     await box.locator("button.afull:has-text('Less')").click();
+    assert.equal(await box.locator(".aqhead").textContent(), ask, `${where}: Less restores closing question heading`);
     assert.equal(await box.locator(".aq").textContent(), expectedCollapsed, `${where}: Less restores collapsed opening`);
   }
 });
@@ -12205,13 +12208,16 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.locator("#hcard").count(), 0, "Read full… dismisses hover card");
   assert.equal(await page.evaluate(() => ui.answering), "guard-verifier-rm", "Read full… opens Answer Sheet instead of scrolling inside hover card");
 
-  // Answer Sheet shows workspace context (.actx), keeps opening when collapsed, and Full message reveals all 5 paragraphs
+  // Answer Sheet shows workspace context (.actx), keeps closing question heading + opening when collapsed, and Full message reveals all 5 paragraphs
   await page.evaluate(q => mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}), fiveParas);
   assert.match(await page.textContent(".sheet .actx"), /Stage:.*Reviewed.*PR:.*#1160 \(draft\)/);
+  assert.equal(await page.textContent(".sheet .aqhead"), "PARA_FIVE_CLOSING: Should we add the reviewed label now?",
+    "Answer Sheet collapsed view keeps closing question visible above collapsed opening");
   const sheetCollapsed = await page.textContent(".sheet #aq");
   assert.ok(sheetCollapsed.startsWith("PARA_ONE_OPENING") && !sheetCollapsed.includes("PARA_FIVE_CLOSING"),
     `Answer Sheet collapsed view must keep opening, got: ${sheetCollapsed.slice(0, 60)}`);
   await page.click(".sheet #afull");
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Answer Sheet Full message drops duplicate heading");
   const sheetFull = await page.textContent(".sheet #aq");
   assert.equal(sheetFull, fiveParas, "Answer Sheet Full message keeps paragraph 1 through 5");
 
@@ -12222,6 +12228,18 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.ok(giantCollapsed.startsWith("GIANT_OPENING:") && !giantCollapsed.startsWith("…"), `Giant paragraph must keep opening, got: ${giantCollapsed.slice(0, 60)}`);
   await page.click(".sheet #afull");
   assert.equal(await page.textContent(".sheet #aq"), giantPara);
+
+  // Closing question over 300 chars still promotes to .aqhead when collapsed; non-question closing sign-off does not
+  const longQ = "LONG_QUESTION_HEAD: " + "Should we keep the existing fallback path, migrate every caller to the new schema, or split the rollout across two phases? ".repeat(4).trim();
+  assert.ok(longQ.length > 350);
+  const withLongQ = "LONG_Q_OPENING: " + "Detailed investigation context before the final question. ".repeat(30) + "\n\n" + longQ;
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withLongQ);
+  assert.equal(await page.textContent(".sheet .aqhead"), longQ, "Closing question >300 chars stays visible as heading when collapsed");
+  assert.ok((await page.textContent(".sheet #aq")).startsWith("LONG_Q_OPENING:"));
+  const withSignoff = "SIGNOFF_OPENING: " + "Detailed status summary covering every changed file. ".repeat(32) + "\n\nWaiting on your review.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withSignoff);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Non-question closing sign-off must not be promoted to heading");
+  assert.ok((await page.textContent(".sheet #aq")).startsWith("SIGNOFF_OPENING:"));
 });
 
 (async () => {

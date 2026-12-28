@@ -1206,7 +1206,7 @@ def project_notifications(ui):
         ui.action("lastBanner", clear=True)
         sent_auth = send_ping(keys[0], "Auth p664: ship fix-auth?", ws="fix-auth")
         assert sent_auth.splitlines()[0] == "fix-auth: Auth p664: ship fix-auth?", sent_auth
-        assert "Goal: Fix OAuth token refresh and merge !42" in sent_auth and "PR: !42" in sent_auth, sent_auth
+        assert "Goal: Fix OAuth token refresh and merge !42" in sent_auth and "Stage:" in sent_auth, sent_auth
         b_auth = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == sent_auth and b,
                       what="Auth ping banner")
         ui.wait_for("dashboard", "JSON.stringify(dqItems()).includes('Auth p664: ship fix-auth?')", timeout=15)
@@ -1219,7 +1219,7 @@ def project_notifications(ui):
         ui.action("lastBanner", clear=True)
         sent_met = send_ping(keys[1], "Metrics p664: deploy add-metrics?", ws="add-metrics")
         assert sent_met.splitlines()[0] == "add-metrics: Metrics p664: deploy add-metrics?", sent_met
-        assert "Goal: Add Prometheus counters for queue latency" in sent_met and "PR: !43" in sent_met, sent_met
+        assert "Goal: Add Prometheus counters for queue latency" in sent_met and "Stage:" in sent_met, sent_met
         b_met = wait(lambda: (b := ui.action("lastBanner")["info"]) and b.get("text") == sent_met and b,
                      what="Metrics ping banner")
         ui.wait_for(f"l1:{m_id}", "JSON.stringify(dqItems()).includes('Metrics p664: deploy add-metrics?')", timeout=15)

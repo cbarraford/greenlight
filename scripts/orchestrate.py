@@ -3271,9 +3271,9 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     nonagent = r["next"]["owner"] != "agent"
     said = ""
     if v.get("human_only"):  # only you read this one: a model answering for you keeps judging on the facts alone
-        import dash  # noqa: PLC0415
+        import asks  # noqa: PLC0415
         with contextlib.suppress(Exception):
-            said = dash.last_said(r["path"])
+            said = asks._read_whole_said(r["path"])
     sent_ping = greenlight.ping(
         f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
         + (f"\n\nIts agent's last message:\n{said}\n" if said else "")

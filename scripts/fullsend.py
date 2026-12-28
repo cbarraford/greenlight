@@ -744,7 +744,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     """The question about local work Full send can't send out: what happened, why it's yours, what its agent said, and
     answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
     waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
-    import dash  # noqa: PLC0415
+    import asks  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
@@ -780,7 +780,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
         options = f"I'll finish it | {LEAVE_IT}"
     said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = said or dash.last_said(row["path"])
+        said = said or asks._read_whole_said(row["path"])
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 

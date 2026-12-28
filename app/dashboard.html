@@ -1212,6 +1212,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .abox .shd small{font-size:var(--fs-2);font-weight:400;color:var(--text2)} .abox .shd small .el{color:var(--text3)}
 .abox .shd .afull,.achat .afull{display:flex;align-items:center;gap:var(--sp-1);padding:0;border:0;background:none;font:inherit;font-size:var(--fs-2);color:var(--text2)} .abox .shd .afull[aria-expanded=true] .ic{transform:rotate(90deg)}
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
+.aqhead{margin:0;font:var(--ds-type-body-strong);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
 .actx,.dqctx{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-default)} .actx{margin-top:var(--ds-space-4)} .ctxl{color:var(--ds-fg-muted);font-weight:400} .ctxv{color:var(--ds-fg-default);font-weight:500}
 .sayexp{display:inline-flex;align-items:center;min-height:24px;padding:0 var(--ds-space-8);margin-top:var(--ds-space-2);margin-left:calc(-1 * var(--ds-space-8));border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .sayexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .sayexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
@@ -7173,11 +7174,15 @@ function answerBox(p, onPage){
   const opts = arr(rs.options), menu = rs.kind === "menu", talking = !!st.chat, fresh = talking && !st.chat.thread.length, canChat = menu && !!rs.chat && !talking;
   const said = talking && !fresh && menu && String(rs.said || "").trim(), heard = arr(st.chat && st.chat.thread).filter(e => e.who === "agent").map(e => e.text);
   const more = said && said !== q && !heard.includes(said) ? [{who: "agent", text: said}] : [];  // asked again: its reply came before the picker
-  const whole = q || "Waiting on you.", full = menu ? (whole.length > 1600 ? clipProse(whole, 1600).text : whole) : askTail(whole);  // a picker asks at its top (its options are buttons), a reply keeps its closing question and reveals all paragraphs in Full message
+  const whole = q || "Waiting on you.", full = menu ? (whole.length > 1600 ? clipProse(whole, 1600).text : whole) : askTail(whole);  // a picker asks at its top (its options are buttons); a long reply keeps its opening cleanly collapsed under a distinct closing-question heading and reveals all paragraphs in Full message
   const ctx = !onPage ? wsContextFacts(p, {title: mrTitle(p)}) : [];
   const LI = /^\s*(\d+[.)]|[-*•])\s+/, items = full.split("\n").filter(l => LI.test(l));
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
+  const collapsedText = (lean || full).replace(/\n{2,}/g, "\n").trim();
+  const paras = whole.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+  const lastPara = paras.length > 1 ? paras.at(-1) : "";
+  const askHead = folds && !ui.afull && !menu && lastPara && lastPara.includes("?") && !collapsedText.includes(lastPara) ? lastPara : "";
   const reply = () => sendAnswer(p, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   const askSig = `${st.key || askKey(p)}\0${q}`, asker = JSON.stringify(askerOf(p)), ak = h32(askSig + asker), seenOpt = new Set();
   return Object.assign(h("div", {class:"abox"},
@@ -7189,7 +7194,8 @@ function answerBox(p, onPage){
       folds ? h("button", {type:"button", id:"afull", class:"afull", "aria-expanded": String(!!ui.afull), "aria-controls":"aq", onclick: () => { ui.afull = !ui.afull; render() }}, icon(ui.afull ? "chevron-down" : "chevron-right", 12), ui.afull ? "Less" : "Full message") : null),
     chatThread(st, more),
     ctx.length ? h("div", {class: "actx"}, ...ctxNodes(ctx)) : null,
-    h("p", {class: folds && ui.afull ? "aq afq" : "aq", id:"aq", tabindex:"-1"}, folds && ui.afull ? whole : (lean || full).replace(/\n{2,}/g, "\n").trim()),  // the full message replaces the short one; no blank lines in the short one
+    askHead ? h("p", {class: "aqhead"}, askHead) : null,
+    h("p", {class: folds && (ui.afull || askHead) ? "aq afq" : "aq", id:"aq", tabindex:"-1"}, folds && ui.afull ? whole : collapsedText),  // the full message replaces the short one; no blank lines in the short one
     !st.loading && opts.length ? h("span", {class:"ahint", id:"ahint"}, menu ? "Choosing an option sends it" : "Suggested replies · choosing one sends it") : null,
     st.loading ? h("div", {class:"askel" + (menu || !rs.kind ? " rows" : ""), "aria-label":"Reading the agent's options", role:"status"}, h("i"), h("i"), h("i"))  // the question shows already; its rows hold their place
       : opts.length ? h("div", {class:"aopts" + (menu ? " menu" : " chips"), role:"group", "aria-describedby":"ahint"}, opts.map((o, i) => { const mine = (st.sending || sent) && st.sentText === val(o), ok = `${askSig}\0${val(o)}\0${o.label}`;

@@ -2486,3 +2486,58 @@ def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(t
     assert transcripts.last_said(str(tmp_path), 0) == whole
     assert transcripts.last_said(str(tmp_path), None) == whole
 
+
+def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member, monkeypatch):
+    """Rebase/push holds, human-only forks, and loop diagnostics include the full >700-char last message once with no leading ellipsis."""
+    import orchestrate
+
+    row, _say = member
+    long_para = (
+        "OPENING_HOLD_CHECK: Checked every POSIX path, symlink traversal, and unset-variable guard "
+        + "across all verifier shells and hook entry points. " * 14
+        + "Should I resolve the remaining conflict and re-run checks?"
+    )
+    assert len(long_para) > 800
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+    monkeypatch.setattr(dash, "last_said", lambda _p, limit=700, **_k: ("…" + long_para[-(limit - 1):]) if limit else long_para)
+    row["goal"] = "Guard verifiers against unsafe recursive rm"
+    row["agent"] = {"state": "idle", "type": "claude", "last": ""}
+    row["mr"] = {
+        "ref": "#1160", "iid": 1160, "draft": True, "pipeline": "passed", "conflicts": True,
+        "threads": 0, "target_branch": "main", "sha": "aaaa1111",
+        "web_url": "https://github.com/org/repo/pull/1160",
+    }
+    row["next"] = {"step": "no_conflicts", "owner": "me", "action": "Resolve rebase conflict"}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # 1. Rebase and push-hold questions via fullsend.hold_question + greenlight.ping (writer unavailable)
+    for status, key, verbatim in (("rebase", "@hold:rebase", True), ("ahead", "@hold:ahead", False)):
+        raw = fullsend.hold_question(row, status, "bbbb2222")
+        assert long_para in raw and not any(ln.startswith("…") for ln in raw.splitlines()), (status, raw)
+        res = greenlight.ping(raw, key, [row["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        assert res and res.get("asked")
+        q_text = decisions.load()[-1]["question"]
+        assert q_text.count(long_para) == 1, f"{status} must include whole message exactly once"
+        assert not any(ln.startswith("…") for ln in q_text.splitlines()), f"{status} must not start any line with ellipsis"
+        assert "Goal: Guard verifiers" in q_text and "PR: #1160 (draft)" in q_text
+
+    # 2. Human-only fork question via orchestrate._act_fork_ask_user
+    monkeypatch.setattr(orchestrate, "set_fork", lambda *_a, **_k: True)
+    monkeypatch.setattr(orchestrate, "mark_interrupted", lambda *_a, **_k: None)
+    before_human = len(decisions.load())
+    act = {"why": "repeatedly failed on conflict", "sig": "no_conflicts@aaaa1111"}
+    orchestrate._act_fork_ask_user(row, row["name"], act, row["card"], "#1160",
+                                   {"human_only": True, "ping_key": "@stuck:human-only"}, None)
+    after_human = decisions.load()
+    assert len(after_human) == before_human + 1 and after_human[-1].get("key") == "@stuck:human-only"
+    q_human = after_human[-1]["question"]
+    assert q_human.count(long_para) == 1 and not any(ln.startswith("…") for ln in q_human.splitlines())
+
+    # 3. Loop diagnostic question via asks.diagnostic_ask includes Goal, Stage, PR state, AND whole agent message
+    diag_q = asks.diagnostic_ask(row=row, card={}, raw="", loop={"count": 3, "limit": 3, "step": "no_conflicts"})
+    assert "Goal: Guard verifiers" in diag_q["text"]
+    assert "Stage:" in diag_q["text"] and "PR: #1160 (draft)" in diag_q["text"]
+    assert diag_q["text"].count(long_para) == 1
+    assert not any(ln.startswith("…") for ln in diag_q["text"].splitlines())
+
+
