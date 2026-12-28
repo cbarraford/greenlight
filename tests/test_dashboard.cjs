@@ -3652,7 +3652,7 @@ test("full send: dropping a hex on the landing strip sends it to the Runway and 
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "on", name: "plan-b"}]);
   assert.equal(await page.locator(".cell[data-name='plan-b']").count(), 0, "the hex stayed on the board");
   assert.deepEqual(await page.$$eval("#strip .sname", es => es.map(e => e.textContent)), ["plan-b"], "it landed on a lane of its own, and the drop lane went");
-  assert.equal(await page.evaluate(() => document.body.classList.contains("striphot")), false);
+  assert.equal(await page.evaluate(() => document.body.classList.contains("dragging") || document.body.classList.contains("striphot")), false);
   // Esc mid-drag hands nothing over
   await fsDrag(page, ".cell[data-name='plan-a']");
   await page.keyboard.press("Escape"); await page.mouse.up();
@@ -3671,7 +3671,8 @@ test("full send: a List row drops on the strip too", async page => {
   await fsDrag(page, ".lrow[data-name='plan-b']");
   await page.keyboard.press("Escape");
   await page.mouse.up();
-  await page.waitForSelector("#strip", {state: "hidden"});
+  assert.deepEqual(await page.evaluate(() => [document.body.classList.contains("stripon"), document.querySelectorAll("#strip .slane.drop").length]), [false, 0], "Esc left somewhere to drop it");
+  await page.waitForSelector("#strip", {state: "hidden", timeout: 3000});  // once the board has slid back over it
   assert.deepEqual(await posts(page, "fullsend"), []);
   await fsDrag(page, ".lrow[data-name='plan-b']");
   await page.mouse.up();
