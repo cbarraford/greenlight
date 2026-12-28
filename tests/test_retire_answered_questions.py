@@ -176,6 +176,41 @@ def test_mid_turn_answered_repeat_is_not_reopened(env, monkeypatch):
     assert [r for r in decisions.load() if decisions.is_open(r)] == []
 
 
+def test_short_named_question_repeat_and_mid_turn_through_chat_turn(env, monkeypatch):
+    """Word-for-word repeat of a short named-target question across unrelated lead-ins supersedes open copies and suppresses mid-turn repeats."""
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({})))
+    q_first = "The agent finished.\n\nShould I restart staging?\nOptions: Yes | No"
+    q_second = "CI is green.\n\nShould I restart staging?\nOptions: Yes | No"
+    replies = iter([q_first, q_second, q_second])
+    answer_mid_turn = [False]
+    events: list[dict] = []
+
+    def fake_run(cmd, engine, text, norm, **kw):
+        if answer_mid_turn[0]:
+            open_rec = next(r for r in decisions.load() if decisions.is_open(r))
+            decisions.heard(f'(Replying to your chat question #1@{open_rec["id"]}: "{open_rec["question"]}")\nYes')
+        norm.reply = next(replies)
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+        return "sid-short", None
+
+    monkeypatch.setattr(chat, "run", fake_run)
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+
+    chat.turn("Status?", "claude-haiku-5-5", None)
+    first_id = events[-1]["question_id"]
+    other_id = decisions.said("Ship release notes?\nOptions: Ship | Later")
+    chat.turn(f'(Replying to your chat question #1@{other_id}: "Ship release notes?")\nLater', "claude-haiku-5-5", None)
+    second_id = events[-1]["question_id"]
+    assert events[-1].get("superseded_question_ids") == [first_id]
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [second_id]
+
+    answer_mid_turn[0] = True
+    chat.turn("(Greenlight's watch: CI finished)", "claude-haiku-5-5", None)
+    assert events[-1]["question_status"] == "already_answered"
+    assert "question_id" not in events[-1]
+    assert [r for r in decisions.load() if decisions.is_open(r)] == []
+
+
 def test_distinct_chat_questions_stay_independently_open(env):
     """Distinct questions (different runs, PRs, subjects, identical options on different topics, different windows) never supersede each other."""
     pairs = [
@@ -315,6 +350,16 @@ def test_short_reminder_with_matching_target_supersedes(env):
          "Still open: should I push it?\nOptions: Yes | No"),
         ("Should I restart the runner on host-a?\nOptions: Yes | No",
          "Still open: do you want me to restart the runner on host-a?\nOptions: Yes | No"),
+        ("The agent finished.\n\nShould I restart staging?\nOptions: Yes | No",
+         "CI is green.\n\nShould I restart staging?\nOptions: Yes | No"),
+        ("The agent finished.\n\nShould I restart staging?\nOptions: Yes | No",
+         "Reminder: should I restart staging?\nOptions: Yes | No"),
+        ("The agent finished.\n\nShould I restart staging?\nOptions: Yes | No",
+         "Still waiting on your call: should I restart staging?\nOptions: Yes | No"),
+        ("The agent finished.\n\nWant me to restart staging?\nOptions: Yes | No",
+         "CI is green.\n\nShould I restart staging?\nOptions: Yes | No"),
+        ("One thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\nOptions: Yes, fix the verifiers | No",
+         "Should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No"),
     ]
     for first, second in cases:
         q1 = decisions.said(first)

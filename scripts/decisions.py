@@ -614,11 +614,13 @@ _GENERIC_CHAT_OPTIONS = frozenset({
     "neither", "all", "none", "approve", "deny", "confirm", "retry", "keep", "drop", "wait", "hold",
 })
 _REMINDER_CUE_RE = re.compile(
-    r"\b(?:still\s+(?:open|waiting|pending|needs?\s+your\s+(?:call|answer|decision|input|go[- ]?ahead))|"
+    r"\b(?:still\s+waiting\s+on\s+your\s+(?:call|answer|decision)|"
+    r"still\s+(?:open|waiting|pending|needs?\s+your\s+(?:call|answer|decision|input|go[- ]?ahead))|"
     r"one\s+thing\s+still\s+open|open\s+question|as\s+asked|waiting\s+on\s+your\s+(?:call|answer|decision)|"
     r"reminder)\b",
     re.I,
 )
+_DEFINITE_REF_RE = re.compile(r"\bthe\s+[a-z0-9_-]+\b", re.I)
 _LEADING_ASK_RE = re.compile(
     r"^(?:(?:are you )?ready to|(?:do you )?want me to|would you like me to|should i|can i) (?:go ahead(?: and)? )?",
     re.I,
@@ -882,11 +884,14 @@ def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
         return True
     exact_prompt = bool(qa.norm_prompt and qa.norm_prompt == qb.norm_prompt and len(qa.norm_prompt.split()) >= 2)
     same_seq = bool(len(qa.prompt_seq) >= 2 and qa.prompt_seq == qb.prompt_seq)
-    same_core_reminder = bool(qb.has_cue and len(qa.core_prompt_seq) >= 2 and qa.core_prompt_seq == qb.core_prompt_seq)
+    same_core_reminder = bool((qa.has_cue or qb.has_cue) and len(qa.core_prompt_seq) >= 2 and qa.core_prompt_seq == qb.core_prompt_seq)
     if exact_prompt or same_seq or same_core_reminder:
         if not _compatible_options(qa, qb):
             return False
-        needs_ctx = qa.anaphoric or qb.anaphoric or (not qa.prompt_targets and len(qa.core_prompt_tokens) <= 2)
+        definite_ref = bool(_DEFINITE_REF_RE.search(qa.norm_prompt) or _DEFINITE_REF_RE.search(qb.norm_prompt))
+        needs_ctx = qa.anaphoric or qb.anaphoric or (
+            not qa.prompt_targets and (len(qa.core_prompt_tokens) <= 1 or (len(qa.core_prompt_tokens) == 2 and definite_ref))
+        )
         if (qa.anaphoric or qb.anaphoric) and qa.options != qb.options:
             return False
         return _context_agrees(qa, qb, require_overlap=needs_ctx)
