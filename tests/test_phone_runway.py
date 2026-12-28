@@ -443,6 +443,7 @@ def _run_mac_runway_js(snap: dict[str, Any], questions: list[dict[str, Any]], si
         _extract_stmt(PAGE, r"^const RWY_STAGES = .*?$"),
         _extract_stmt(PAGE, r"^const RWY_AT = .*?$"),
         _extract_block(PAGE, "function rwyPos("),
+        _extract_block(PAGE, "function rwyHere("),
         _extract_block(PAGE, "function rwyTrack("),
         _extract_stmt(PAGE, r"^const GOAL_SAY = .*?^\s*milestone:.*?;$"),
         _extract_stmt(PAGE, r"^const WAITS = .*?$"),
