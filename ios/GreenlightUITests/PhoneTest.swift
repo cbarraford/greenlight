@@ -195,7 +195,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// On Xcode 27.2, `performAccessibilityAudit` can scroll a scrolled `ScrollView` back to the top
     /// mid-audit (or report pre-scroll frames against scrolled pixels); when an element's frame shifts
     /// from its pre-audit snapshot, `readsWell` measures it in the pictures.
-    /// Words that stayed under a bar aren't measured here: the caller scrolls them clear and measures them there.
+    /// Words that stayed under a bar can't be: what `underTheBar` collected is measured by its caller once it's scrolled clear.
     func underBars(top: CGFloat) throws -> (XCUIAccessibilityAuditIssue) -> Bool {
         let preShot = app.screenshot().image
         let screen = CGRect(origin: .zero, size: preShot.size)
@@ -227,15 +227,17 @@ struct Refused: Error, CustomStringConvertible { let description: String }
                 abs(c.minX - liveFrame.minX) <= 2 && abs(c.width - liveFrame.width) <= 2 && abs(c.height - liveFrame.height) <= 2
                     && (!moved || abs((c.minY + delta) - liveFrame.minY) <= 2)
             }) else { return false }
-            let open = CGRect(x: 0, y: top, width: screen.width, height: max(0, bar.minY - top))  // clear of both bars: in plain sight, whatever else stops a tap
-            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: self.app.screenshot().image, visible: e.isHittable || open.contains(liveFrame), moved: moved)
+            let open = CGRect(x: 0, y: top, width: screen.width, height: max(0, bar.minY - top))
+            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: self.app.screenshot().image, hittable: e.isHittable, open: open, moved: moved)
         }
     }
 
     /// Whether the pictures prove that words which changed place read well: 4.5 or more wherever they can be seen, now and before.
-    /// Words that aren't `visible` now (off the screen or under a bar) count by where they were, and only if the page is known to have
+    /// They can be seen if they can be touched, or if their middle is in the `open` between the bars, whatever else stops a tap.
+    /// Words that can't be seen now (off the screen or under a bar) count by where they were, and only if the page is known to have
     /// `moved`: without that, the frame before may be another element's with the same label. No measurement is no proof.
-    func readsWell(was: CGRect, in before: UIImage, now: CGRect, in after: UIImage, visible: Bool, moved: Bool) -> Bool {
+    func readsWell(was: CGRect, in before: UIImage, now: CGRect, in after: UIImage, hittable: Bool, open: CGRect, moved: Bool) -> Bool {
+        let visible = hittable || open.contains(CGPoint(x: now.midX, y: now.midY))
         let wasSeen = was.intersection(CGRect(origin: .zero, size: before.size)), seen = now.intersection(CGRect(origin: .zero, size: after.size))
         guard visible ? !seen.isEmpty : moved && !wasSeen.isEmpty else { return false }
         return (!visible || contrast(after, seen) >= 4.5) && (wasSeen.isEmpty || contrast(before, wasSeen) >= 4.5)

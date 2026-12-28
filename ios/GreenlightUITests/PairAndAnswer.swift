@@ -320,6 +320,7 @@ import XCTest
     /// `readsWell`, which `underBars` asks about words that changed place: only a picture that shows them clear excuses them.
     func testWordsThatChangedPlaceAreExcusedOnlyWhenAPictureProvesThem() {
         let below = CGRect(x: 20, y: 950, width: 200, height: 24), open = CGRect(x: 20, y: 240, width: 200, height: 24)
+        let between = CGRect(x: 0, y: 100, width: 390, height: 660), edge = CGRect(x: 20, y: 745, width: 200, height: 24)  // edge: its lower part is under the tab bar
         func screen(_ ink: UIColor, at frame: CGRect) -> UIImage {
             UIGraphicsImageRenderer(size: CGSize(width: 390, height: 844)).image { c in
                 UIColor.white.setFill()
@@ -331,16 +332,22 @@ import XCTest
         let clear = screen(.black, at: open), faint = screen(UIColor.black.withAlphaComponent(0.15), at: open), empty = screen(.white, at: open)
         // Below the screen before the audit, in the open now: with a still or missing anchor (`moved` false) too, the picture decides
         for moved in [false, true] {
-            XCTAssertFalse(readsWell(was: below, in: empty, now: open, in: faint, visible: true, moved: moved), "faint words in view are the audit's to report, moved: \(moved)")
-            XCTAssertTrue(readsWell(was: below, in: empty, now: open, in: clear, visible: true, moved: moved), "clear words in view read well, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: below, in: empty, now: below, in: empty, visible: false, moved: moved), "words in neither picture prove nothing, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: open, in: faint, now: below, in: empty, visible: false, moved: moved), "faint before, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: open, in: faint, now: open, in: clear, visible: true, moved: moved), "faint before and clear now, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: open, in: clear, now: open, in: faint, visible: true, moved: moved), "clear before and faint now, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: below, in: empty, now: open, in: faint, hittable: true, open: between, moved: moved), "faint words in view are the audit's to report, moved: \(moved)")
+            XCTAssertTrue(readsWell(was: below, in: empty, now: open, in: clear, hittable: true, open: between, moved: moved), "clear words in view read well, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: below, in: empty, now: below, in: empty, hittable: false, open: between, moved: moved), "words in neither picture prove nothing, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: open, in: faint, now: below, in: empty, hittable: false, open: between, moved: moved), "faint before, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: open, in: faint, now: open, in: clear, hittable: true, open: between, moved: moved), "faint before and clear now, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: open, in: clear, now: open, in: faint, hittable: true, open: between, moved: moved), "clear before and faint now, moved: \(moved)")
         }
         // Scrolled out of view by the audit: the picture from before stands in, if the page is known to have moved
-        XCTAssertTrue(readsWell(was: open, in: clear, now: below, in: empty, visible: false, moved: true))
-        XCTAssertFalse(readsWell(was: open, in: clear, now: below, in: empty, visible: false, moved: false), "another element's frame can't stand in")
+        XCTAssertTrue(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, open: between, moved: true))
+        // In plain sight, wholly or mostly, but something stops a tap: still measured
+        for now in [open, edge] {
+            let nowFaint = screen(UIColor.black.withAlphaComponent(0.15), at: now)
+            XCTAssertFalse(readsWell(was: open, in: clear, now: now, in: nowFaint, hittable: false, open: between, moved: true), "faint words in sight at \(now.minY)")
+            XCTAssertTrue(readsWell(was: open, in: clear, now: now, in: screen(.black, at: now), hittable: false, open: between, moved: true))
+        }
+        XCTAssertFalse(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, open: between, moved: false), "another element's frame can't stand in")
     }
 
     /// Every screen in dark and light, at the default and an accessibility text size, with Apple's accessibility audit.
