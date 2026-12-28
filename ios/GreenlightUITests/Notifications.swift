@@ -26,7 +26,7 @@ import XCTest
     /// tests do. Restarting SpringBoard clears that. Not in the class's `setUp`: a failure there skips every test and the run still passes.
     override func setUp() {
         super.setUp()
-        let test = self
+        nonisolated(unsafe) let test = self  // XCTest calls this on the main thread
         let ready = MainActor.assumeIsolated {
             if !Self.ready { Self.ready = test.restartSpringBoard() }
             return Self.ready
@@ -38,7 +38,7 @@ import XCTest
     override func tearDown() {
         continueAfterFailure = true
         let failures = testRun?.totalFailureCount
-        let test = self
+        nonisolated(unsafe) let test = self
         let back = MainActor.assumeIsolated {
             Self.ready = false  // stays so if the restart ends early
             return test.restartSpringBoard()  // leaves Notification Center and the Lock Screen
