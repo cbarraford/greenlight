@@ -1847,7 +1847,8 @@ test("Runway: a change opens in place, Esc closes it, and handing a goal over te
   try {
     await p.evaluate(s => mc.update(s), runwaySnap());
     await p.click("li.rwytrack .rwyname:has-text('Part 1')");
-    assert.match(await p.textContent("li.rwytrack.open .rwypart"), /1 of 2 parts merged/);
+    assert.deepEqual(await p.$$eval("li.rwytrack.open .rwypart", es => es.map(e => e.textContent)), ["Part of Part 1: 1 of 2 parts merged"]);
+    assert.deepEqual(await p.$$eval("li.rwytrack.open", es => es.map(e => [e.querySelector(".rwysay").textContent, e.querySelector(".rwyline .d").className])), [["An agent is on it", "d"]], "its status, and a plain dot: on track");
     assert.equal(await p.locator(".rwyhead h1").count(), 1, "the list stays where it was");
     await p.keyboard.press("Escape");
     assert.equal(await p.locator(".rwytrail").count(), 0);
@@ -1888,7 +1889,7 @@ test("Runway: a question on one part shows on the goal, in its line and on that 
     assert.equal(await row.locator(".rwysay").textContent(), "Waiting on your answer, 10m", "from when it was asked, not from the last step");
     await row.locator(".rwyname").click();
     const shown = async t => await p.locator(".rwytrail .rwycard", {hasText: t}).count() + (await p.locator("#rwy-up").count() && await p.locator(".rwycard", {hasText: t}).count());
-    assert.deepEqual([await row.locator(".rwyfor").textContent(), await row.locator(".rwypart").textContent()], ["2h", "Part of Part 1: 1 of 2 parts merged"]);
+    assert.deepEqual([await row.locator(".rwysay").first().textContent(), await row.locator(".rwyfor").textContent(), await row.locator(".rwypart").textContent(), await row.locator(".d.k-needs").count()], ["Waiting on your answer, 10m", "2h", "Part of Part 1: 1 of 2 parts merged", 1]);
     assert.equal(await shown("Which store?"), 1, "its question is in its row, or the row leads up to it: never both");
     await p.keyboard.press("Escape");
     await p.evaluate(() => mc.decisions({pings: [{id: "chat:1", ping: false, text: "Which store?", options: ["Redis", "SQLite"], ws: ["base"], ts: 1}]}));  // Chief's own, asked in its chat: nothing on the board says it waits
@@ -1947,7 +1948,7 @@ test("Runway: one MR open in two workspaces is one part, and search works while 
     assert.equal(await row.count(), 1);
     assert.doesNotMatch(await p.$$eval(".rwyt .rwyname", es => es.map(e => e.textContent).join()), /Part 1|Base/, "the copy isn't offered to Chief a second time");
     await row.locator(".rwyname").click();
-    assert.match(await p.textContent(".rwytrail .rwypart"), /1 of 2 parts/, "the copy isn't a third part");
+    assert.deepEqual(await p.$$eval(".rwytrail .rwypart", es => es.map(e => e.textContent)), ["Part of Part 1: 1 of 2 parts merged"], "the copy isn't a third part");
     const head = () => p.textContent(".rwyhead h1");
     await p.evaluate(() => openGoal(null));
     const before = await head();
@@ -2921,7 +2922,7 @@ test("Runway: a question that names several goals' workspaces is on each of them
     await p.evaluate(([s, q]) => { mc.update(s); mc.decisions({pings: [q]}) }, [s, q]);
     for (const [g, n] of [["Goal one", 1], ["Goal two", 1], ["Goal three", 0]]) {
       await p.click(`.rwyt .rwyname:has-text('${g}')`);
-      assert.equal(await p.locator("#rwy-up").count(), n, g);  // the card on top has it: the row leads up to it
+      assert.deepEqual([await p.locator("#rwy-up").count(), await p.locator(".rwycard").count(), await p.locator(".rwytrail .rwycard").count()], [n, 1, 0], g);  // the card on top has it, once: the row leads up to it
       if (n) { await p.click("#rwy-up"); assert.equal(await p.evaluate(() => document.activeElement.closest(".rwycard")?.querySelector("h2").textContent), q.text, g) }
       await p.keyboard.press("Escape");
     }
