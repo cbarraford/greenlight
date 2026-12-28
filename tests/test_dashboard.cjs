@@ -13585,7 +13585,7 @@ test("Runway's decision card redraws for Show more, Show less and new goal, stag
     assert.ok((await card()).includes("stage 3 of 3"), "a card with no goal shows its new stage");
 
     // Another surface's Show more leaves Runway as it is.
-    assert.equal(await p.evaluate(() => { const was = document.querySelector("#main > .rwy"); ui.fullAsk["dq:other"] = true; renderMain(); return was === document.querySelector("#main > .rwy") }), true, "the queue's Show more doesn't redraw Runway");
+    assert.equal(await p.evaluate(() => { renderMain(); const was = document.querySelector("#main > .rwy"); ui.fullAsk["dq:other"] = true; renderMain(); return was === document.querySelector("#main > .rwy") }), true, "the queue's Show more doesn't redraw Runway");
 
     // The agent's words are the same, but which of them is the question changed: the card's headline, then an open row's tip.
     const last = "Keep format A?\n\nOr switch to format B?";
