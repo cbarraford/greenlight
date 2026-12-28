@@ -514,27 +514,55 @@ def test_deploy_replaces_destination_symlinks_before_cleanup(env):
     src = _source_repo(env["tmp"] / "src")
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
     (src / "scripts" / "old_target.py").write_text("# relocated body\n")
+    (src / "reference").mkdir()
+    (src / "reference" / "a.md").write_text("# ref doc\n")
+    (src / "docs").symlink_to("reference")
     _git_at(src, "add", "-A")
-    _git_at(src, "commit", "-qm", "add old_target")
+    _git_at(src, "commit", "-qm", "add old_target and docs symlink")
     env["skill"].mkdir(parents=True)
     assert update.deploy(wait=1)["did"] == "deployed"
     skill = env["skill"]
-    # Case 1: copy has dangling symlink new_target.py -> old_target.py while old_target.py is absent
+    # File-level dangling symlink new_target.py -> old_target.py while old_target.py is absent
     (skill / "scripts" / "old_target.py").unlink()
     (skill / "scripts" / "new_target.py").symlink_to("old_target.py")
-    # Repo moves old_target.py -> new_target.py unchanged, AND converts GEMINI.md symlink -> regular file while dropping AGENTS.md
+    # Dangling directory symlink and external directory symlink where repo will ship real dirs + nested symlink
+    (skill / "dangling_dir").symlink_to("nonexistent_dir")
+    outside = env["tmp"] / "outside_target"
+    outside.mkdir()
+    (outside / "guide.md").write_text("# keep outside untouched\n")
+    (skill / "ext_dir").symlink_to(outside)
+    # Repo: move old_target -> new_target, replace GEMINI.md symlink with file & drop AGENTS.md,
+    # replace docs -> reference symlink with real docs/ & drop reference/, and add dangling_dir/ + ext_dir/ with nested symlink
     (src / "scripts" / "new_target.py").write_text("# relocated body\n")
-    _git_at(src, "rm", "-q", "scripts/old_target.py", "AGENTS.md")
+    _git_at(src, "rm", "-q", "scripts/old_target.py", "AGENTS.md", "reference/a.md", "docs")
     (src / "GEMINI.md").unlink()
     (src / "GEMINI.md").write_text("# agents\n")
+    (src / "docs").mkdir()
+    (src / "docs" / "a.md").write_text("# ref doc\n")
+    (src / "dangling_dir").mkdir()
+    (src / "dangling_dir" / "x.md").write_text("# fresh\n")
+    (src / "ext_dir").mkdir()
+    (src / "ext_dir" / "guide.md").write_text("# repo guide\n")
+    (src / "ext_dir" / "LINK.md").symlink_to("guide.md")
     _git_at(src, "add", "-A")
-    _git_at(src, "commit", "-qm", "move target and replace symlink with regular file")
+    _git_at(src, "commit", "-qm", "replace file and directory symlinks")
     assert update.deploy(wait=1)["did"] == "deployed"
     assert not (skill / "scripts" / "new_target.py").is_symlink()
     assert (skill / "scripts" / "new_target.py").read_text() == "# relocated body\n"
     assert not os.path.lexists(skill / "scripts" / "old_target.py")
     assert not (skill / "GEMINI.md").is_symlink() and (skill / "GEMINI.md").read_text() == "# agents\n"
     assert not os.path.lexists(skill / "AGENTS.md")
+    assert not (skill / "docs").is_symlink() and (skill / "docs" / "a.md").read_text() == "# ref doc\n"
+    assert not os.path.lexists(skill / "reference" / "a.md")
+    assert not (skill / "dangling_dir").is_symlink() and (skill / "dangling_dir" / "x.md").read_text() == "# fresh\n"
+    assert not (skill / "ext_dir").is_symlink() and (skill / "ext_dir" / "LINK.md").is_symlink()
+    assert (outside / "guide.md").read_text() == "# keep outside untouched\n"
+    assert not (outside / "LINK.md").exists()
+    # Second deploy with nested symlink already present must not fail with EEXIST
+    (src / "SKILL.md").write_text("# skill v3\n")
+    _git_at(src, "commit", "-qam", "follow-up deploy")
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert (skill / "ext_dir" / "LINK.md").is_symlink() and (skill / "SKILL.md").read_text() == "# skill v3\n"
 
 
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):

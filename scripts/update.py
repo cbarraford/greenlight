@@ -37,7 +37,7 @@ import zlib
 import tarfile
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
@@ -584,18 +584,22 @@ def _deleted_blobs(src: Path, sha: str, root: Path) -> dict[Path, set[_Blob]]:
     return {rel: blobs[rel] for rel in was_deleted if rel in blobs}
 
 
-def _unlink_replaced_symlinks(root: Path, base: Path) -> None:
-    """Remove symlinks in base at paths root will write: copytree fails with EEXIST on links and writes files through them."""
-    for p in root.rglob("*"):
-        if p.is_dir() and not p.is_symlink():
-            continue
-        rel = p.relative_to(root)
-        if SKIP & set(rel.parts) or rel.name == ".gitignore" or rel == Path("VERSION"):
-            continue
-        if any((base / par).is_symlink() for par in rel.parents if par != Path(".")):
-            continue
-        if (old := base / rel).is_symlink():
-            old.unlink(missing_ok=True)
+def _copy_ignore(root: Path) -> Callable[[str, list[str]], set[str]]:
+    def ignore(d: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in SKIP or n == ".gitignore" or (n == "VERSION" and Path(d) == root)}
+    return ignore
+
+
+def _unlink_replaced_symlinks(root: Path, base: Path, ignore: Callable[[str, list[str]], set[str]]) -> None:
+    """Remove symlinks in base at paths root will write (dirs first, never targets): copytree fails with EEXIST on links
+    and writes files through them."""
+    for d, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        skip = ignore(d, dirs + files)
+        dirs[:] = [n for n in dirs if n not in skip]
+        rel_dir = Path(d).relative_to(root)
+        for name in dirs + [n for n in files if n not in skip]:
+            if (old := base / rel_dir / name).is_symlink():
+                old.unlink(missing_ok=True)
 
 
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
@@ -624,15 +628,14 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
         deleted = _deleted_blobs(src, sha, root)  # full-history walk stays outside drained(wait)
+        ignore = _copy_ignore(root)
         with drained(wait):
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
             _mark_copy(PARTIAL + sha)
             base = skill_path()
-            _unlink_replaced_symlinks(root, base)
-            shutil.copytree(root, base, symlinks=True, dirs_exist_ok=True,
-                            ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
-                                                     or n == "VERSION" and Path(d) == root])
+            _unlink_replaced_symlinks(root, base, ignore)
+            shutil.copytree(root, base, symlinks=True, dirs_exist_ok=True, ignore=ignore)
             for rel, blobs in deleted.items():
                 if _copy_entry_blob(base, rel) in blobs:  # checked right before unlink so concurrent edits survive
                     (base / rel).unlink(missing_ok=True)
