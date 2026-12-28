@@ -6173,7 +6173,7 @@ const LIST_LINE_RE = /(?:^|\n)[ \t]*\d+\.$/;
 const LIST_INLINE_RE = /[ \t(\[](\d+)\.$/;
 const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
 const maskCode = x => String(x || "").replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
-const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])/g, m => "X".repeat(m.length));
+const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"|“[^“”\n]*”|‘[^‘’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])/g, m => "X".repeat(m.length));
 function isListMarkerAt(masked, idx, tailSlice){
   if (LIST_LINE_RE.test(tailSlice)) return true;
   const m = LIST_INLINE_RE.exec(tailSlice);

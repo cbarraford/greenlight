@@ -2635,6 +2635,11 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
     assert asks.contains_said("[" * 80_000 + " " * 80_000 + "ok", "ok")
     assert time.monotonic() - t0 < 0.5
 
+    # 8. So does _closing_question on opening quotes that are never closed, now that a message has no cap (it took 10 s at 100k chars)
+    t0 = time.monotonic()
+    assert greenlight._closing_question("‘a “b " * 17_000 + "x. Should we ship?", 120)
+    assert time.monotonic() - t0 < 2
+
 
 def test_plain_fallback_and_verbatim_preserve_long_goal_and_all_long_verifier_findings(member, gl_home, monkeypatch):
     """_plain and _text never cut a >300-char goal or truncate/drop >6 verifier findings over 200 chars each

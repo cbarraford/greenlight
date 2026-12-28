@@ -2119,7 +2119,7 @@ _ASK_LIST_LINE_RE = re.compile(r"(?:^|\n)[ \t]*\d+\.\Z")
 _ASK_LIST_INLINE_RE = re.compile(r"[ \t(\[](\d+)\.\Z")
 _ASK_LIST_NEXT_RE = re.compile(r"\d+[.)]\s")
 _MASK_ASK_RE = re.compile(
-    r"```[\s\S]*?```|`[^`\n]*`|https?://\S+|\"[^\"\n]*\"|“[^”\n]*”|‘[^’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])",
+    r"```[\s\S]*?```|`[^`\n]*`|https?://\S+|\"[^\"\n]*\"|“[^“”\n]*”|‘[^‘’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])",
     re.I,
 )
 

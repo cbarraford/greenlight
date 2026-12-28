@@ -194,7 +194,8 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
     /// On Xcode 27.2, `performAccessibilityAudit` can scroll a scrolled `ScrollView` back to the top
     /// mid-audit (or report pre-scroll frames against scrolled pixels); when an element's frame shifts
-    /// from its pre-audit snapshot, `readsWell` measures it in the pictures. Nothing is excused unmeasured there.
+    /// from its pre-audit snapshot, `readsWell` measures it in the pictures.
+    /// Words that stayed under a bar aren't measured here: the caller scrolls them clear and measures them there.
     func underBars(top: CGFloat) throws -> (XCUIAccessibilityAuditIssue) -> Bool {
         let preShot = app.screenshot().image
         let screen = CGRect(origin: .zero, size: preShot.size)
@@ -232,17 +233,18 @@ struct Refused: Error, CustomStringConvertible { let description: String }
                 abs(c.minX - liveFrame.minX) <= 2 && abs(c.width - liveFrame.width) <= 2 && abs(c.height - liveFrame.height) <= 2
                     && (!moved || abs((c.minY + delta) - liveFrame.minY) <= 2)
             }) else { return false }
-            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: live(), hittable: e.isHittable, moved: moved)
+            let open = CGRect(x: 0, y: top, width: screen.width, height: max(0, bar.minY - top))  // clear of both bars: in plain sight, whatever else stops a tap
+            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: live(), visible: e.isHittable || open.contains(liveFrame), moved: moved)
         }
     }
 
     /// Whether the pictures prove that words which changed place read well: 4.5 or more wherever they can be seen, now and before.
-    /// Words that can't be touched now (off the screen or under a bar) count by where they were, and only if the page is known to have
+    /// Words that aren't `visible` now (off the screen or under a bar) count by where they were, and only if the page is known to have
     /// `moved`: without that, the frame before may be another element's with the same label. No measurement is no proof.
-    func readsWell(was: CGRect, in before: UIImage, now: CGRect, in after: UIImage, hittable: Bool, moved: Bool) -> Bool {
+    func readsWell(was: CGRect, in before: UIImage, now: CGRect, in after: UIImage, visible: Bool, moved: Bool) -> Bool {
         let wasSeen = was.intersection(CGRect(origin: .zero, size: before.size)), seen = now.intersection(CGRect(origin: .zero, size: after.size))
-        guard hittable ? !seen.isEmpty : moved && !wasSeen.isEmpty else { return false }
-        return (!hittable || contrast(after, seen) >= 4.5) && (wasSeen.isEmpty || contrast(before, wasSeen) >= 4.5)
+        guard visible ? !seen.isEmpty : moved && !wasSeen.isEmpty else { return false }
+        return (!visible || contrast(after, seen) >= 4.5) && (wasSeen.isEmpty || contrast(before, wasSeen) >= 4.5)
     }
 
     /// This part of the picture, four bytes a pixel: red, green, blue and nothing.
