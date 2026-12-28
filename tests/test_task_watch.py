@@ -274,6 +274,55 @@ def test_gone_workspaces_ask_once_and_only_on_a_full_tick(gl_home):
     assert tasks.show(t["id"])["watch"]["gone_at"] == T0 + 2 * HOUR
 
 
+def test_a_manual_task_whose_prs_all_merged_is_closed_and_not_asked_about(gl_home):
+    t = tasks.add("ship both halves", done_when="manual", workspaces=["one", "two"], now=T0)
+    ping, looked, state = Pings(), [], {7: ("merged", T0 + 50), 8: "opened"}
+
+    def forge(kind, project, number, name):
+        looked.append((kind, project, number, name))
+        return state[number]
+    tasks.check([row("one"), row("two", ref="#8")], ping=ping, forge=forge, judge=lambda *a, **k: None, now=T0 + 30)
+    assert tasks.show(t["id"])["watch"]["mrs"] == {"one": "octo/app#7", "two": "octo/app#8"} and not looked
+    tasks.check([row("other")], full=False, ping=ping, forge=forge, judge=lambda *a, **k: None, now=T0 + HOUR)
+    assert not looked  # a micro-tick's one-row scan never says a workspace is gone
+    state[8] = "merged"
+    tasks.check([row("other")], ping=ping, forge=forge, judge=never, now=T0 + 3 * HOUR)
+    done = tasks.show(t["id"])
+    assert (done["status"], done["evidence"]) == ("done", "octo/app#7, octo/app#8 merged") and ping.calls == []
+    assert looked == [("mr", "octo/app", 7, "github"), ("mr", "octo/app", 8, "github")]
+
+
+@pytest.mark.parametrize("last", ["closed", "opened", None])
+def test_a_manual_task_with_a_pr_that_did_not_merge_is_still_asked_about(gl_home, last):
+    t = tasks.add("ship it", done_when="manual", workspaces=["one", "two"], now=T0)
+    ping = Pings()
+    tasks.check([row("one"), row("two", ref="#8")], ping=ping, forge=never, judge=lambda *a, **k: None, now=T0 + 30)
+    tasks.check([row("other")], ping=ping, forge=lambda k, p, n, f: "merged" if n == 7 else last, judge=lambda *a, **k: None, now=T0 + 3 * HOUR)
+    assert tasks.show(t["id"])["status"] != "done" and len(ping.calls) == 1
+
+
+@pytest.mark.parametrize(("links", "done"), [({"mr": "octo/app#9"}, False), ({"mr": "#9"}, False), ({"mr": "https://github.com/octo/app/pull/9"}, False),
+                                             ({"issue": "octo/app#50"}, False), ({"mr": "octo/app#7"}, True), ({"mr": "#7"}, True)])
+def test_a_manual_task_that_names_more_than_its_merged_pr_stays_open(gl_home, links, done):
+    t = tasks.add("ship it", done_when="manual", workspaces=["one"], now=T0, **links)
+    ping, state = Pings(), {"7": "merged"}
+    hooks = {"ping": ping, "forge": lambda k, p, n, f: state.get(str(n), "opened"), "judge": lambda *a, **k: None}
+    tasks.check([row("one")], now=T0 + 30, **hooks)
+    tasks.check([row("other", ref="#70")], now=T0 + 3 * HOUR, **hooks)
+    assert (tasks.show(t["id"])["status"] == "done") is done
+
+
+def test_a_reopened_manual_task_is_not_closed_again_by_the_same_merge(gl_home):
+    t = tasks.add("ship it", done_when="manual", workspaces=["one"], now=T0)
+    hooks = {"ping": Pings(), "forge": lambda *a: "merged", "judge": lambda *a, **k: None}
+    tasks.check([row("one")], now=T0 + 30, **hooks)
+    tasks.check([row("other", ref="#70")], now=T0 + 3 * HOUR, **hooks)
+    assert tasks.show(t["id"])["status"] == "done"
+    tasks.reopen(t["id"], note="the release still has to go out", now=T0 + 4 * HOUR)
+    tasks.check([row("other", ref="#70")], now=T0 + 5 * HOUR, **hooks)
+    assert tasks.show(t["id"])["status"] == "open"
+
+
 def test_row_conditions(gl_home):
     ci = tasks.add("ci", done_when="ci_green", workspaces=["a"], now=T0)
     step = tasks.add("step", done_when="step_reached:verified", workspaces=["b"], now=T0)

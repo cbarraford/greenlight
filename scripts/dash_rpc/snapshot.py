@@ -880,14 +880,18 @@ def _dashboard_puck(
     import lifestage  # noqa: PLC0415
     import placement  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
+    import yolo  # noqa: PLC0415
 
     blk = frame.blocks
     state, why = state_of(r, blk)
     stages = _display_stages(r, frame.checklists)
     prog, steps, idx = resolve("progress", progress, source=source)(r, stages)
     membership = _full_send_fields(r, members, card)
+    deciding = bool(membership["full_send"]) and yolo.deciding(r, parked=parked_by_hand(w, r))
+    if deciding:
+        state, why = "queued", "Chief is deciding"  # not yours: the watch, the menu bar and the board all go by the state
     if membership["full_send"]:
-        membership["full_send_status"] = _full_send_status(r, card, r["agent"])
+        membership["full_send_status"] = "Chief is deciding" if deciding else _full_send_status(r, card, r["agent"])
     step_meta = {
         s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
         for s in stages
@@ -927,6 +931,7 @@ def _dashboard_puck(
         "away": hosts.misplaced(r, w),
         "steward": bool(card.get("steward")),
         **membership,
+        **({"deciding": True} if deciding else {}),
         **({"stack": r["stack"]} if r.get("stack") else {}),
         **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])} if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
         **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
