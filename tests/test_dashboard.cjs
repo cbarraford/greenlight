@@ -4181,6 +4181,45 @@ test("landing strip: Undo right after a send reaches both hosts of one, beside a
   const at = (r, h) => ({...puck("same", r, "working"), project: "acme/" + r, repo: r, path: `/${h}/same`, _runHost: h});
   await upTo(page, 2, [at("a", "hosta"), at("a", "hostc"), at("b", "hostb")]); await tell(page, "send everything"); await page.click("#toast-act");
   const m = await posts(page, "fullsend"), on = op => m.filter(x => x.op === op).map(x => x.host).sort(); assert.deepEqual(on("off"), on("on"));
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null }); await upTo(page, 3, [at("a", "hosta"), at("a", "hostc"), at("b", "hostb")]); await tell(page, "send everything");
+  await page.evaluate(() => mc.fullsend({ok: true, op: "on", name: "same", host: "hosta", full_send: true})); await page.click("#toast-act");  // one host has answered, the others not yet
+  const n = await posts(page, "fullsend"), by = op => n.filter(x => x.op === op).map(x => x.host).sort(); assert.deepEqual(by("off"), by("on"));
+});
+test("landing strip: the copy you sent leaves the board while its other copy's question is up: the sheet makes way", async page => {
+  const two = [{...puck("ws-a", "A", "working"), _runHost: "one"}, {...puck("ws-a", "A", "waiting"), path: "/b/ws-a", _runHost: "two"}], c = {...puck("ws-c", "C", "waiting"), _runHost: "one"};
+  await upTo(page, 2, [...two, c]); await page.evaluate(() => { runwaySend(ui.snap.pucks.filter(p => p._runHost === "one")) }); await page.waitForSelector(".sheet .abox"); await upTo(page, 3, [two[1], c]);
+  await page.waitForFunction(() => ui.answering === "ws-c"); await agentSaid(page, "ws-c", "one"); assert.deepEqual(await fsOps(page), ["on ws-c"]);
+});
+test("landing strip: one that got to the Runway meanwhile is neither asked about nor sent again, and hides no trust prompt", async page => {
+  const b = {...threeWs[1], full_send: true};
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox"); await upTo(page, 3, [puck("ws-a", "A", "waiting"), {...puck("ws-b", "B", "waiting"), full_send: true}]);
+  await agentSaid(page, "ws-a"); assert.deepEqual(await fsOps(page), ["on ws-a"]); assert.equal(await page.locator("#asend-next").count(), 0);
+  await page.evaluate(() => { __posts.length = 0; ui.fsing = {}; ui.fsTwinOf = {}; ui.toast.done = null; ui.ask = {}; if (ui.answering) closeAnswer() });
+  await upTo(page, 4, [puck("ws-c", "C", "waiting"), threeWs[1]]); await tell(page, "send ws-c ws-b"); await page.waitForSelector(".sheet .abox"); await upTo(page, 5, [trustOn(puck("ws-c", "C", "waiting")), b]); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), []); assert.match(await page.locator(".sheet").getAttribute("aria-label"), /^Trust prompt/);
+  await upTo(page, 6, [puck("ws-c", "C", "working"), b]); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), [], "answered in the terminal, it's to be sent again");
+});
+test("landing strip: answered just as Chief takes that one over, the rest are still asked and go", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, [threeWs[0], puck("ws-c", "C", "waiting")]); await bells(page, q); await tell(page, "send ws-a ws-c"); await page.waitForSelector(".sheet .pchips button:enabled"); await page.waitForTimeout(450);
+  await upTo(page, 3, [{...threeWs[0], full_send: true}, puck("ws-c", "C", "waiting")]); await page.click(".sheet .pchips button >> text=Redis"); await page.waitForFunction(() => ui.answering === "ws-c"); await agentSaid(page, "ws-c");
+  assert.deepEqual(await fsOps(page), ["on ws-c"]);
+});
+test("landing strip: the asking copy goes from the board, its other copy stays: the rest are still asked and go", async page => {
+  const [one, two] = [{...puck("ws-a", "A", "waiting"), _runHost: "one"}, {...puck("ws-a", "A", "working"), path: "/b/ws-a", _runHost: "two"}], c = {...puck("ws-c", "C", "waiting"), _runHost: "one"};
+  await upTo(page, 2, [one, two, c]); await tell(page, "send ws-a ws-c"); await page.waitForSelector(".sheet .abox"); await upTo(page, 3, [two, c]); await page.waitForFunction(() => ui.answering === "ws-c"); await agentSaid(page, "ws-c", "one");
+  assert.deepEqual(await fsOps(page), ["on ws-c"]);
+});
+test("landing strip: with its agent's answer on the way, or a parked copy's agent waiting, the sheet shows Greenlight's question", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await bells(page, q); await page.evaluate(() => openPage("ws-a")); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => { sendAnswer(puckOf("ws-a"), "Go"); closePage() });
+  await tell(page, "send ws-a ws-b"); await redis(page, q); await pingSaid(page, q, "sent"); await page.evaluate(() => mc.answered({name: "ws-a", ok: true})); await page.waitForTimeout(50); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]);
+  const r = ping("r1", ["ws-d"], {host: "two"}); await upTo(page, 4, [{...puck("ws-d", "D", "working"), _runHost: "one"}, {...puck("ws-d", "D", "waiting"), path: "/b/ws-d", _runHost: "two", hidden: true}]); await bells(page, r);
+  await tell(page, "send ws-d"); await redis(page, r); await pingSaid(page, r, "sent"); await page.waitForTimeout(50); assert.ok((await fsOps(page)).includes("on ws-d"));
+});
+test("landing strip: a sheet a send opened has no way to skip to another agent, which would drop the rest", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1], puck("ws-c", "C", "waiting")]); await tell(page, "send ws-a ws-b ws-c"); await page.waitForSelector(".sheet .abox");
+  assert.equal(await page.locator("#anext").count(), 0); await page.locator("#ahead").focus(); await page.keyboard.press("j"); await page.waitForTimeout(50); assert.equal(await page.evaluate(() => ui.answering), "ws-a"); assert.deepEqual(await fsOps(page), []);
 });
 test("landing strip: Undo right after a send names each one's own host, two workspaces of one name too", async page => {
   await upTo(page, 2, [{...puck("same", "A", "working"), project: "acme/a", repo: "a", path: "/a/same", _runHost: "hosta"}, {...puck("same", "B", "working"), project: "acme/b", repo: "b", path: "/b/same", _runHost: "hostb"}]);
