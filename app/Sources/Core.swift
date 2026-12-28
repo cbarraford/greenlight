@@ -2462,10 +2462,10 @@ final class Core: ObservableObject {
             let notifyWs = chatQ?.targetWorkspaces ?? st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             if r.delivery != "board" && inOwnScope(workspaces: notifyWs, pingHost: r.runHost) { missed += 1 }
             let approve = m.approvals.contains(where: \.runnable)
-            let title = r.watch ? "\(name) asks" : approve ? "Needs your approval: \(r.question.prefix(60))" : ok ? "Done: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
+            let title = approve ? "Needs your approval: \(r.question.prefix(60))" : r.watch ? "\(name) asks" : ok ? "\(name) asks: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
             let allowReply = !st.questionExpired && !suppressedRepeat
             // A finished reply or an idle suggestion is news: Center has it. Only what can't go on without you interrupts.
-            if !r.checkIn && (r.watch || chatQ != nil || approve || !ok) {
+            if approve || (!r.checkIn && ((r.watch && allowReply) || chatQ != nil || !ok)) {
                 notify(title: title, body: String(said.prefix(240)), subtitle: r.watch ? nil : fmt(m.duration),
                        reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
                        pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: r.watch && chatQ?.inQueue == true,
@@ -3310,7 +3310,7 @@ final class Core: ObservableObject {
                 }
                 self.briefCaughtUp = true
                 self.lastBriefSlot = due.slotKey
-                self.deliverBrief(payload, slot: due.slotKey, now: doneAt, calendar: calendar)
+                self.deliverBrief(payload, now: doneAt, calendar: calendar)
             }
             if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
         }
@@ -3353,18 +3353,17 @@ final class Core: ObservableObject {
     }
 
     /// Delivers a brief/handoff to Center's chat, with no notification, and optionally speaks it on the voice stage.
-    func deliverBrief(_ payload: BriefPayload, slot: String, now: Date = Date(), calendar: Calendar = .current) {
+    func deliverBrief(_ payload: BriefPayload, now: Date = Date(), calendar: Calendar = .current) {
         let md = payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !md.isEmpty else { return }
         msgs.append(Msg(.greenlight, md))
         if !popoverShown() { missed += 1 }
-        let isMorning = payload.kind == "morning"
-        let body = payload.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? String(md.prefix(160))
-            : payload.headline
-        let pk = isMorning ? "morning-brief" : "eod-handoff"
+        let pk = payload.kind == "morning" ? "morning-brief" : "eod-handoff"
         let quietOrAway = ud.bool(forKey: "quiet") || awayHoursConfig.shouldHold(pingKind: pk, at: now, calendar: calendar)
         if speakBriefs && !quietOrAway && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let body = payload.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? String(md.prefix(160))
+                : payload.headline
             voice.presentBrief(title: body, markdown: md, spoken: payload.spoken)
         }
     }
@@ -3596,7 +3595,7 @@ final class Core: ObservableObject {
         let effectiveSubtitle = subtitle ?? breakWhy?.banner
         if let id { activeBannerIDs.insert(id) }
         trackBannerID(bid, questionID: questionID, freeform: freeform, openChat: openChat, pane: pane)
-        var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
+        var info: [String: Any] = ["title": title, "text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let effectiveSubtitle { info["subtitle"] = effectiveSubtitle }
         if let r = breakWhy?.banner { info["bannerReason"] = r }
         if let sr = breakWhy?.short { info["bannerShortReason"] = sr }
