@@ -1832,13 +1832,14 @@ def select_remote_host(
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
-    if needs_window and (no_desktop := cfg.get("windowless_hosts")):
-        hosts = [h for h in hosts if h not in no_desktop]
-        if not hosts:
-            return ""  # not "local": a failover would run the app here
     candidates = _normalize_candidates(hosts, exclude=exclude)
     if not candidates:
         return "local"
+    if needs_window and (listed := cfg.get("windowless_hosts")):
+        no_desktop = _normalize_candidates(listed)
+        candidates = [h for h in candidates if h not in no_desktop]
+        if not candidates:
+            return ""  # not "local": a failover would run the app here
     if len(candidates) == 1 and not tryout_worker.is_worker_host(candidates[0]):
         return candidates[0]
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
@@ -1999,10 +2000,14 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
     hosts = configured_hosts(cfg)
     has_workers = any(tryout_worker.is_worker_host(h) for h in hosts)
-    if gates_need_mac and (len(hosts) > 1 or has_workers):
+    if gates_need_mac and (len(hosts) > 1 or has_workers or cfg.get("windowless_hosts")):
         pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
-        win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
-        return select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed) or "local"
+        if has_workers or cfg.get("windowless_hosts"):
+            win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
+            picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
+        else:
+            picked = select_remote_host(hosts, cfg, pool=pool)
+        return picked or "local"
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
     if gates_need_mac and plan["host"] == "local":

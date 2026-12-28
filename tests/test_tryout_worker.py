@@ -223,6 +223,33 @@ def test_windowless_hosts_take_no_jobs_that_open_the_app(env):
         # A failover with only such hosts left finds none, rather than running the app on this machine.
         assert tryout.select_remote_host(["spare"], cfg, pool="gui", needs_window=True) == ""
         assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": []}, pool="gui", needs_window=True) == "spare"
+        # Listed as the only host, it still gets no app UI tests.
+        cfg.update(host="spare", hosts=[])
+        assert (pick(["test-ios"]), pick(["test-ui"])) == ("spare", "local")
+    # On that Mac itself its name becomes "local": a failover there finds no host either.
+    with mock.patch.object(tryout, "_is_this_machine", side_effect=lambda h: h == "spare"):
+        assert tryout.select_remote_host(["local"], cfg, pool="gui", needs_window=True) == ""
+
+
+def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_path):
+    _, tryout, _ = env
+    cfg = {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"], "allow_workers": False}
+    ran = []
+
+    def unreachable(target, *_a, **_k):
+        ran.append(target)
+        return {"ok": False, "gates": [], "telemetry": {"ssh_rc": 255}}
+
+    def run(gates):
+        ran.clear()
+        tryout._run_remote_with_failover("mini", ["mini", "spare"], tmp_path, tmp_path / "out", gates, "macos", "~/x", cfg, False, False)
+        return list(ran)
+
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=unreachable), \
+         mock.patch.object(tryout, "exec_local", side_effect=AssertionError("ran the app here")), \
+         mock.patch.object(tryout, "_is_this_machine", return_value=False):
+        assert run(["test-ui"]) == ["mini"]
+        assert run(["test-ios"]) == ["mini", "spare"]
 
 
 # ---- 4. 08:30 mid-job cutoff: windowed stops & reroutes, windowless finishes ----
