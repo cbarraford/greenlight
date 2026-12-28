@@ -2526,6 +2526,7 @@ with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.obj
     meta.write_text(json.dumps({"title": "Fix the bug", "body": "Closes #1"}))
     code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
 assert code == 4 and "no audited push receipt" in out and not created.called, out
+_real_cached = audit.cached
 audit.cached = lambda *args, **kwargs: receipt
 audit.remote_branch_sha = lambda path, destination, branch: receipt["new_sha"] if branch == "feat" else receipt["target_oid"]
 meta.write_text(json.dumps({"title": "Fix the bug", "body": "Closes #1\n" + tok}))
@@ -2583,6 +2584,7 @@ with mock.patch.object(audit, "row_for", return_value=draft_row), mock.patch.obj
      mock.patch.object(audit, "create_draft_pr") as created:
     code, out = cli("gate", "pr", str(meta), "--path", wt, "--execute")
 assert code == 4 and "no model answer" in out and not created.called, out
+audit.cached = _real_cached
 seen = []
 def fake_create(cmd, **kw):
     seen.append((cmd, Path(cmd[cmd.index("--body-file") + 1]).read_text()))
@@ -3208,3 +3210,65 @@ with mock.patch.object(audit, "_review_mr_closed", return_value=None), \
     assert audit._cmd_review(str(_rev_root), "main", False) == 4
 assert "AUDIT ERROR RuntimeError: bad git" in _rev_diff_err.getvalue()
 print("parallel review ok")
+
+# Issue #1187: malformed cached audit records are treated as stale and never crash helpers or summary()
+_mal_ts = int(time.time())
+for _bad_root in (None, [], [1, 2], "bad", 42, True, {}):
+    assert not audit.fresh(_bad_root), _bad_root
+    assert not audit._retryable_rejudge(_bad_root), _bad_root
+    assert not audit._missed_second_read(_bad_root), _bad_root
+    assert audit._failed_by_contract(_bad_root) == {}, _bad_root
+    assert audit._merge_rejudge_candidate(_bad_root) is None, _bad_root
+    assert isinstance(audit.summary(_bad_root), str) and audit.summary(_bad_root), _bad_root
+
+_mal_records = [
+    {"ok": "yes", "failed": [], "ts": _mal_ts},
+    {"ok": False, "ts": _mal_ts},  # missing failed on a settled block
+    {"ok": False, "failed": None, "ts": _mal_ts},
+    {"ok": False, "failed": "bad", "ts": _mal_ts},
+    {"ok": False, "failed": 123, "ts": _mal_ts},
+    {"ok": True, "failed": {}, "ts": _mal_ts},
+    {"ok": False, "failed": ["not-a-dict"], "ts": _mal_ts},
+    {"ok": False, "failed": [None], "ts": _mal_ts},
+    {"ok": False, "failed": [42], "ts": _mal_ts},
+    {"ok": False, "failed": [{"check": "diff_matches_goal"}], "ts": _mal_ts},
+    {"ok": False, "failed": [{"contract": "NoScopeCreep", "p_broken": 0.9}], "ts": _mal_ts},
+    {"ok": False, "failed": [{"contract": "NoScopeCreep", "check": "diff_matches_goal", "p_broken": "bad"}], "ts": _mal_ts},
+    {"ok": False, "failed": [{"contract": "NoScopeCreep", "check": "diff_matches_goal", "p_broken": float("nan")}], "ts": _mal_ts},
+    {"ok": False, "failed": [], "rejudged_each": ["bad"], "ts": _mal_ts},
+    {"ok": False, "failed": [], "rejudged_each": "bad", "ts": _mal_ts},
+    {"ok": False, "failed": [], "rejudged_each": {"diff_matches_goal": "bad"}, "ts": _mal_ts},
+    {"ok": False, "failed": [], "rejudged_each": {"diff_matches_goal": {"passed": False, "second": "bad"}}, "ts": _mal_ts},
+    {"ok": False, "failed": [], "rejudged": "bad", "ts": _mal_ts},
+    {"ok": False, "failed": [], "scope_rejudge": ["bad"], "ts": _mal_ts},
+    {"ok": False, "failed": [], "checks": "bad", "ts": _mal_ts},
+    {"ok": False, "failed": [], "checks": {"diff_matches_goal": 123}, "ts": _mal_ts},
+]
+for _rec in _mal_records:
+    assert not audit.fresh(_rec), _rec
+    assert isinstance(audit._retryable_rejudge(_rec), bool), _rec
+    assert isinstance(audit._missed_second_read(_rec), bool), _rec
+    assert isinstance(audit._failed_by_contract(_rec), dict), _rec
+    assert audit._merge_rejudge_candidate(_rec) is None or isinstance(audit._merge_rejudge_candidate(_rec), str)
+    assert isinstance(audit.summary(_rec), str) and audit.summary(_rec), _rec
+
+assert audit.summary({"ok": True}) == "passed"
+assert audit.summary({"ok": False}) == "blocked"
+assert "inconclusive" in audit.summary({"inconclusive": True, "failed": ["bad", None, 7, {"check": "diff_matches_goal"}]}).lower()
+assert audit._failure("bad") == "" and audit._failure({"contract": "NoScopeCreep"}) == "NoScopeCreep"
+assert audit._failures("bad") == ""
+
+# cached() ignores non-dict JSON roots, and merge_audit re-runs instead of crashing on malformed cache files
+_mal_sha = "d" * 40
+_mal_tag = "malformed-cache"
+_mal_file = audit.state_dir() / f"{audit.key(wt, _mal_sha, _mal_tag)}.json"
+for _raw_json in ("[]", '"hello"', "123", "null"):
+    _mal_file.write_text(_raw_json)
+    assert audit.cached(wt, _mal_sha, _mal_tag) is None, _raw_json
+
+_mal_file.write_text(json.dumps({"ok": False, "failed": ["corrupt", None], "rejudged_each": "bad", "ts": _mal_ts}))
+with mock.patch.object(audit, "forge_diff", return_value=DIFF), \
+     mock.patch.object(audit, "contracts", return_value={"ok": True, "failed": [], "checks": {}}) as _m_mal_ct:
+    _mal_rerun = audit.merge_audit(wt, sha=_mal_sha, goal="Fix #1187", project="o/x", iid=87, forge="github", tag=_mal_tag)
+assert _mal_rerun["ok"] is True and _m_mal_ct.call_count == 1
+print("malformed cache ok")

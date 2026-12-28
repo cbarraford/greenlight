@@ -1647,3 +1647,127 @@ def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
         with pytest.raises(TimeoutError):
             waiter.result(timeout=3)
     assert not tryout.gui_waiters(folder) and "stopped" not in order
+
+
+def test_stop_shot_app_timeout_exceeds_uitest_ps_budget(isolated_env, tmp_path):
+    """_stop_shot_app gives `uitest.py stop` more than uitest._stop_cli's worst-case ps budget."""
+    _, _, tryout, *_ = isolated_env
+    # uitest._stop_cli worst-case ps budget is 5s (_try_session_pids) + 10s (_tree) + 4*5s (reap) = 35s.
+    assert tryout.UITEST_STOP_TIMEOUT_SECS >= 45
+
+    sock_dir = tmp_path / "gl-uitest-12345678-x"
+    sock_dir.mkdir()
+    sock = str(sock_dir / "ui.sock")
+    started = tmp_path / "started.json"
+    seen_timeouts: list[object] = []
+
+    def fake_run(cmd, **kw):
+        seen_timeouts.append(kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 0, '{"ok": true}', "")
+
+    with mock.patch.object(tryout.subprocess, "run", side_effect=fake_run):
+        errs = tryout._stop_shot_app(["python3", "scripts/uitest.py"], sock, tmp_path, started)
+    assert errs == []
+    assert seen_timeouts == [tryout.UITEST_STOP_TIMEOUT_SECS]
+
+
+def test_local_gc_prunes_stale_uitest_tempdirs(isolated_env, tmp_path):
+    """local_gc prunes stale verified-dead gl-uitest-* tempdirs under uitest_tmp_root."""
+    _, _, tryout, *_ = isolated_env
+    import uitest
+
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    stale = fake_tmp / "gl-uitest-deadbeef-1"
+    fresh = fake_tmp / "gl-uitest-cafebabe-2"
+    stale.mkdir()
+    fresh.mkdir()
+    (stale / "meta.json").write_text(json.dumps({"pid": 999999}))
+    (fresh / "meta.json").write_text(json.dumps({"pid": 999999}))
+    old_ts = time.time() - 7200
+    os.utime(stale, (old_ts, old_ts))
+
+    with mock.patch.object(uitest, "_try_session_pids", return_value=set()):
+        res = tryout.local_gc(tmp_path / "tryout-root", max_age_hours=24, uitest_tmp_root=fake_tmp)
+    assert f"tmp/{stale.name}" in res["removed"]
+    assert not stale.exists() and fresh.exists()
+
+
+def test_hybrid_and_failover_slot_timeout_combines_waits(isolated_env, tmp_path):
+    """Hybrid parallel SlotTimeout combines waits with max(...); failover SlotTimeout adds prior wait_secs."""
+    _, _, tryout, *_ = isolated_env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = {"host": "mini", "hosts": ["mini", "mini2"], "max_slots": 1, "local_max_slots": 1}
+
+    # 1. Hybrid: remote raises SlotTimeout(12.0), local succeeds with wait_secs=28.5 -> max == 28.5.
+    with (
+        mock.patch.object(tryout, "exec_local", return_value={"ok": True, "gates": [], "telemetry": {"wait_secs": 28.5}}),
+        mock.patch.object(tryout, "_execute_remote_mac", side_effect=tryout.SlotTimeout("rem busy", 12.0)),
+        pytest.raises(tryout.SlotTimeout) as exc1,
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out1", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+    assert exc1.value.wait_secs == 28.5 and "rem busy" in str(exc1.value)
+
+    # 2. Hybrid: local raises SlotTimeout(9.0), remote succeeds with wait_secs=31.0 -> max == 31.0.
+    with (
+        mock.patch.object(tryout, "exec_local", side_effect=tryout.SlotTimeout("loc busy", 9.0)),
+        mock.patch.object(tryout, "_execute_remote_mac", return_value={"ok": True, "runner": "mini", "gates": [], "telemetry": {"wait_secs": 31.0}}),
+        pytest.raises(tryout.SlotTimeout) as exc2,
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out2", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+    assert exc2.value.wait_secs == 31.0 and "loc busy" in str(exc2.value)
+
+    # 3. Hybrid: both raise SlotTimeout(14.0 and 22.5) -> max == 22.5.
+    with (
+        mock.patch.object(tryout, "exec_local", side_effect=tryout.SlotTimeout("loc busy", 22.5)),
+        mock.patch.object(tryout, "_execute_remote_mac", side_effect=tryout.SlotTimeout("rem busy", 14.0)),
+        pytest.raises(tryout.SlotTimeout) as exc3,
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out3", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+    assert exc3.value.wait_secs == 22.5
+
+    # 4. Hybrid: non-SlotTimeout error propagates even if sibling raised SlotTimeout.
+    with (
+        mock.patch.object(tryout, "exec_local", side_effect=RuntimeError("local boom")),
+        mock.patch.object(tryout, "_execute_remote_mac", side_effect=tryout.SlotTimeout("rem busy", 14.0)),
+        pytest.raises(RuntimeError, match="local boom"),
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out4", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+
+    # 5. Failover: primary returns reroutable bundle with wait_secs=8.5, fallback raises SlotTimeout(14.2) -> 22.7.
+    primary_res = {
+        "ok": False, "tier": "swift", "runner": "mini",
+        "gates": [{"name": "typecheck", "ok": True}], "screenshots": [], "defects": [], "unproven": [],
+        "telemetry": {"wait_secs": 8.5},
+        "reroute_reason": "worker_error", "reroute_gates": ["test-ui"],
+        "reroute_screenshots": False, "reroute_fuzz": False,
+    }
+
+    def fake_remote(target, *_a, **_kw):
+        if target == "mini":
+            return primary_res
+        raise tryout.SlotTimeout("fallback busy", 14.2)
+
+    with (
+        mock.patch.object(tryout, "_run_remote_tryout", side_effect=fake_remote),
+        mock.patch.object(tryout, "select_remote_host", return_value="mini2"),
+        pytest.raises(tryout.SlotTimeout) as exc5,
+    ):
+        tryout._run_remote_with_failover(
+            "mini", ["mini", "mini2"], repo, tmp_path / "out5", ["typecheck", "test-ui"],
+            "swift", "~/.gl", cfg, False, False, allow_failover=True,
+        )
+    assert exc5.value.wait_secs == 22.7 and "fallback busy" in str(exc5.value)

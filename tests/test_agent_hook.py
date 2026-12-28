@@ -291,7 +291,7 @@ def test_registered_quality_hooks(tmp_path):
     scripts = repo / "scripts"
     scripts.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    for name in ("agent_hook.py", "hook_relay.py", "diag.py"):
+    for name in ("agent_hook.py", "rm_guard.py", "hook_relay.py", "diag.py"):
         shutil.copy(agent_hook.ROOT / "scripts" / name, scripts)
     (scripts / "check_safety.py").write_text("raise SystemExit('synthetic safety failure')\n")
     (scripts / "edited file.py").write_text("pass\n")
@@ -1122,3 +1122,27 @@ def test_all_verifier_reviewer_and_dispatch_prompts_enforce_test_rig_safety(tmp_
 
     repair = orchestrate._repair_brief({**row, "_repair": {"summary": "fix", "push_only": False, "may_push": False}}, card, "")
     assert "mktemp -d" in repair and "set -u" in repair and "${VAR:?}" in repair and "subagent" in repair.lower()
+
+
+def test_rm_guard_direct_import_and_tee_passthrough(tmp_path):
+    """Issue #1173: rm_guard can be imported directly and `tee` passes stdin through without dead code in PASS_THROUGH_CMDS."""
+    import rm_guard
+
+    assert "tee" not in rm_guard.PASS_THROUGH_CMDS
+    assert agent_hook.PASS_THROUGH_CMDS is rm_guard.PASS_THROUGH_CMDS
+    assert agent_hook.detect_home_delete is rm_guard.detect_home_delete
+
+    bad = tmp_path / "bad.sh"
+    bad.write_text("rm -rf $E/srv\n")
+    out = tmp_path / "copied.sh"
+
+    assert rm_guard.detect_unsafe_rm("rm -rf $E/srv")
+    assert rm_guard.detect_unsafe_rm('set -u; rm -rf "${E:?}/srv"') is None
+    assert rm_guard.detect_home_delete('rm -rf "$GREENLIGHT_HOME"', {"HOME": str(tmp_path)})
+
+    # `tee` is not in PASS_THROUGH_CMDS; it falls through to return stdin and still records file writes.
+    assert rm_guard.detect_unsafe_rm("echo 'rm -rf $E/srv' | tee /dev/null | bash")
+    assert agent_hook.detect_unsafe_rm("echo 'rm -rf $E/srv' | tee /dev/null | bash")
+    assert rm_guard.detect_unsafe_rm(f"echo 'rm -rf $E/srv' | tee {out}; bash {out}")
+    assert rm_guard.detect_unsafe_rm(f"cat {bad} | tee -a {out} | bash")
+    assert rm_guard.detect_unsafe_rm(f"echo 'set -u; rm -rf \"${{E:?}}/srv\"' | tee {out} | bash") is None

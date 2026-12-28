@@ -1496,21 +1496,27 @@ def _session_markers(root_dir: Path, sockets: Iterable[str | None] = ()) -> list
     return patterns
 
 
+def _ps_snapshot() -> list[str]:
+    # ww: an inherited COLUMNS (`import readline` exports 80 on Linux) cut the argv, and the root in it, at 80 columns
+    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", timeout=5)
+    p.check_returncode()
+    return p.stdout.splitlines()
+
+
 def _find_session_pids(
     root_dir: Path, spare: frozenset[int] = frozenset(), sockets: Iterable[str | None] = (),
+    ps_lines: Iterable[str] | None = None,
 ) -> set[int]:
     """Find PIDs (and their descendants) whose argv references this isolated `gl-uitest-*` root or sockets, never `spare` or
     under it. Raises when `ps` can't say: an empty set means none are left."""
     markers = _session_markers(root_dir, sockets)
     if not markers:
         return set()
-    # ww: an inherited COLUMNS (`import readline` exports 80 on Linux) cut the argv, and the root in it, at 80 columns
-    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", timeout=5)
-    p.check_returncode()
+    lines = _ps_snapshot() if ps_lines is None else ps_lines
     children: dict[int, list[int]] = {}
     ppid_of: dict[int, int] = {}
     seeds: list[int] = []
-    for line in p.stdout.splitlines():
+    for line in lines:
         parts = line.strip().split(None, 2)
         if len(parts) < 3:
             continue
@@ -1558,10 +1564,11 @@ def _tmux_server_pid(socket: str) -> int | None:
 
 def _try_session_pids(
     root_dir: Path, spare: frozenset[int] = frozenset(), sockets: Iterable[str | None] = (),
+    ps_lines: Iterable[str] | None = None,
 ) -> set[int] | None:
     """The session's PIDs, or None when `ps` failed or timed out: unknown isn't "none left"."""
     try:
-        return _find_session_pids(root_dir, spare, sockets=sockets)
+        return _find_session_pids(root_dir, spare, sockets=sockets, ps_lines=ps_lines)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -1621,6 +1628,116 @@ def _reap_session_processes(
     time.sleep(0.05)
     left = _try_session_pids(root_dir, spare, sockets) or set()  # what one of them started since the last look
     _signal_pids(left - pids, signal.SIGKILL, my_pgrp, kill_groups=kill_groups)
+
+
+STALE_UITEST_GRACE_SECS = 60.0
+STALE_UITEST_MAX_AGE_SECS = 3600.0
+
+
+def _socket_reachable(sock_path: Path) -> bool:
+    """Return True if `sock_path` is a live, accepting AF_UNIX socket."""
+    if not sock_path.exists() or sock_path.is_symlink():
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.2)
+        s.connect(str(sock_path))
+        return True
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            s.close()
+
+
+def _uitest_root_sockets(root_dir: Path) -> tuple[str | None, ...]:
+    meta_path = root_dir / "meta.json"
+    if meta_path.is_file() and not meta_path.is_symlink():
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(meta_path.read_text())
+            if isinstance(parsed, dict):
+                raw = (parsed.get("tmux_socket"), parsed.get("remote_tmux_socket"))
+                if any(raw):
+                    return tuple(s if isinstance(s, str) else None for s in raw)
+    return _fallback_tmux_sockets(root_dir)
+
+
+def _is_stale_uitest_candidate(
+    entry: Path, *, now: float, eff_grace: float, eff_max: float, protected: set[Path],
+) -> bool:
+    if not entry.name.startswith("gl-uitest-") or entry.is_symlink() or not entry.is_dir():
+        return False
+    try:
+        if entry.resolve() in protected:
+            return False
+        age = now - entry.stat().st_mtime
+    except OSError:
+        return False
+    if age < eff_grace:
+        return False
+    has_marker = (entry / "meta.json").exists() or (entry / "ui.sock").exists()
+    return age >= eff_max or has_marker
+
+
+def _is_stale_uitest_root(
+    entry: Path, *, now: float, eff_grace: float, eff_max: float, protected: set[Path],
+    ps_lines: Iterable[str] | None = None,
+) -> bool:
+    if not _is_stale_uitest_candidate(entry, now=now, eff_grace=eff_grace, eff_max=eff_max, protected=protected):
+        return False
+    pids = _try_session_pids(entry, sockets=_uitest_root_sockets(entry), ps_lines=ps_lines)
+    if pids is None or pids:
+        return False
+    return not _socket_reachable(entry / "ui.sock")
+
+
+def prune_stale_uitest_roots(
+    tmp_root: Path | None = None,
+    *,
+    max_age_secs: float = STALE_UITEST_MAX_AGE_SECS,
+    grace_secs: float = STALE_UITEST_GRACE_SECS,
+    exclude: Path | None = None,
+) -> list[str]:
+    """Remove stale, verified-dead `gl-uitest-*` tempdirs left behind after a watchdog or crash exit.
+
+    Skips symlinks, active sessions (live PIDs or reachable `ui.sock`), live in-process sessions, and dirs
+    newer than `grace_secs` (so a fresh `mkdtemp` before app launch is never deleted). Verified-dead dirs
+    with `meta.json` or `ui.sock` are pruned once older than `grace_secs`; empty dirs wait for `max_age_secs`.
+    """
+    base = Path(tmp_root) if tmp_root is not None else Path(tempfile.gettempdir())
+    if not base.is_dir():
+        return []
+    with _LIVE_LOCK:
+        protected = {s.root.resolve() for s in _LIVE}
+    if exclude is not None:
+        with contextlib.suppress(OSError):
+            protected.add(exclude.resolve())
+    now = time.time()
+    eff_grace = max(0.0, grace_secs)
+    eff_max = max(eff_grace, max_age_secs)
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+    candidates = [
+        e for e in entries
+        if _is_stale_uitest_candidate(e, now=now, eff_grace=eff_grace, eff_max=eff_max, protected=protected)
+    ]
+    if not candidates:
+        return []
+    try:
+        ps_lines: list[str] | None = _ps_snapshot()
+    except (OSError, subprocess.SubprocessError):
+        ps_lines = None
+    removed: list[str] = []
+    for entry in candidates:
+        pids = _try_session_pids(entry, sockets=_uitest_root_sockets(entry), ps_lines=ps_lines) if ps_lines is not None else None
+        if pids is None or pids or _socket_reachable(entry / "ui.sock"):
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        if not entry.exists():
+            removed.append(entry.name)
+    return removed
 
 
 class UITestSession:
@@ -1686,6 +1803,8 @@ class UITestSession:
                 raise RuntimeError("uitest run was killed")
             _LIVE.add(self)
         _catch_kills()
+        with contextlib.suppress(OSError):
+            prune_stale_uitest_roots(tmp_root=self.root.parent, exclude=self.root)
         try:
             env_bin = os.environ.get("UITEST_BINARY", "").strip()
             env_path = Path(env_bin) if env_bin and Path(env_bin).is_file() and os.access(env_bin, os.X_OK) else None
@@ -1977,6 +2096,8 @@ class UITestSession:
             shutil.rmtree(self.root, ignore_errors=True)
             with _LIVE_LOCK:
                 _LIVE.discard(self)  # last: until then a first signal here still cuts this session, not the default death
+            with contextlib.suppress(OSError):
+                prune_stale_uitest_roots(tmp_root=self.root.parent)
 
     def _quit(self, spare: frozenset[int] = frozenset(), crash: bool = False):
         pgid = self.proc.pid if self.proc is not None else None
@@ -2282,6 +2403,8 @@ def _stop_cli(socket_path: str | Path) -> None:
         _drop_suite(suite)
     if root_dir is not None:
         shutil.rmtree(root_dir, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        prune_stale_uitest_roots(tmp_root=root_dir.parent if root_dir is not None else None)
 
 
 if __name__ == "__main__":

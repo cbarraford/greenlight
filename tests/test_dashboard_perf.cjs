@@ -999,6 +999,58 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
   assert.deepEqual(await page.evaluate(() => [ui.page?.name, pagePuck()?.mr?.title]), ["row-needs", "Needs PR fresh"]);
 });
 
+test("renderRunway skips full .rwy DOM rebuild on unchanged scan refreshes and updates when inputs change (1176.2)", async page => {
+  await page.clock.setFixedTime(new Date());
+  const now = Math.floor(Date.now() / 1000);
+  const base = {
+    ts: now, scanned: now, rev: "rwy:1",
+    pucks: [
+      mkPuck("rwy-1", "working", {full_send: true, full_send_since: now - 600, mr: {iid: 11, ref: "#11", forge: "github", title: "Ship feature", state: "opened", pipeline: "running"}}),
+      mkPuck("rwy-2", "working", {full_send: false, mr: {iid: 12, ref: "#12", forge: "github", title: "Manual goal", state: "opened", pipeline: "running"}}),
+    ],
+    merged: [
+      mkPuck("rwy-m1", "done", {mr: {iid: 10, ref: "#10", forge: "github", title: "Merged one", state: "merged", merged_at: new Date((now - 120) * 1000).toISOString()}}),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "runway"; mc.update(s) }, base);
+  const res = await page.evaluate(baseSnap => {
+    const main = document.getElementById("main");
+    const rwy0 = main.querySelector(":scope > .rwy");
+    const track0 = rwy0.querySelector("li.rwytrack");
+    const merged0 = rwy0.querySelector("li.rwym");
+    let created = 0;
+    const origCreate = document.createElement.bind(document);
+    document.createElement = (...a) => { created++; return origCreate(...a) };
+    try {
+      // Unchanged scan refresh (new rev, same Runway data): skips .rwy DOM rebuild completely.
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "rwy:2";
+      s2.scanned = baseSnap.scanned + 5;
+      mc.update(s2);
+      const unchanged = {
+        created,
+        sameRwy: main.querySelector(":scope > .rwy") === rwy0,
+        sameTrack: main.querySelector("li.rwytrack") === track0,
+        sameMerged: main.querySelector("li.rwym") === merged0,
+      };
+      // Mutate a Runway-visible field (MR title): rebuilds .rwy with updated text.
+      const s3 = structuredClone(s2);
+      s3.rev = "rwy:3";
+      s3.pucks[0].mr.title = "Ship feature v2";
+      mc.update(s3);
+      const changed = {
+        rebuilt: main.querySelector(":scope > .rwy") !== rwy0,
+        title: main.querySelector("li.rwytrack .rwyname")?.textContent,
+      };
+      return {unchanged, changed};
+    } finally {
+      document.createElement = origCreate;
+    }
+  }, base);
+  assert.deepEqual(res.unchanged, {created: 0, sameRwy: true, sameTrack: true, sameMerged: true});
+  assert.deepEqual(res.changed, {rebuilt: true, title: "Ship feature v2"});
+});
+
 (async () => {
   const browser = await launchBrowser();
   let passed = 0;

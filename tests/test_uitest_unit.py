@@ -1841,3 +1841,112 @@ console.log("ok");
     ui_sock = FakeUI(stops, socket_err_at=1)
     with pytest.raises(TimeoutError, match="^timed out$"):
         tu.tab_to_id(ui_sock, "dashboard", "fs-logtog", limit=10, what="the log's toggle")
+
+
+def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -> None:
+    """prune_stale_uitest_roots prunes only stale verified-dead gl-uitest-* dirs and preserves live/fresh/symlinks."""
+    now = time.time()
+
+    def _mk(name: str, age_secs: float, *, meta: bool = False) -> Path:
+        d = tmp_path / name
+        d.mkdir()
+        if meta:
+            (d / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(d)}))
+        ts = now - age_secs
+        os.utime(d, (ts, ts))
+        return d
+
+    stale_dead_meta = _mk("gl-uitest-dead0001-a", 120.0, meta=True)
+    stale_dead_old = _mk("gl-uitest-dead0002-b", 7200.0, meta=False)
+    building_empty = _mk("gl-uitest-bldg0003-c", 120.0, meta=False)  # < max_age_secs and no meta/ui.sock
+    fresh_meta = _mk("gl-uitest-frsh0004-d", 5.0, meta=True)  # within 60s grace window
+    live_pid_dir = _mk("gl-uitest-live0005-e", 7200.0, meta=True)
+    ps_failed_dir = _mk("gl-uitest-psfl0006-f", 7200.0, meta=True)
+    excluded_dir = _mk("gl-uitest-excl0007-g", 7200.0, meta=True)
+    unrelated_dir = _mk("other-tempdir-999", 7200.0, meta=True)
+
+    symlink_target = tmp_path / "real-target"
+    symlink_target.mkdir()
+    symlink_dir = tmp_path / "gl-uitest-link0008-h"
+    symlink_dir.symlink_to(symlink_target)
+
+    def fake_try_pids(root_dir: Path, spare=frozenset(), sockets=(), ps_lines=None):  # noqa: ARG001
+        if root_dir.name == live_pid_dir.name:
+            return {4242}
+        if root_dir.name == ps_failed_dir.name:
+            return None
+        return set()
+
+    with mock.patch.object(uitest, "_ps_snapshot", return_value=[]), mock.patch.object(
+        uitest, "_try_session_pids", side_effect=fake_try_pids
+    ):
+        removed = uitest.prune_stale_uitest_roots(
+            tmp_root=tmp_path, max_age_secs=3600.0, grace_secs=60.0, exclude=excluded_dir,
+        )
+
+    assert set(removed) == {stale_dead_meta.name, stale_dead_old.name}
+    assert not stale_dead_meta.exists() and not stale_dead_old.exists()
+    for kept in (building_empty, fresh_meta, live_pid_dir, ps_failed_dir, excluded_dir, unrelated_dir, symlink_dir, symlink_target):
+        assert kept.exists(), f"{kept.name} should have been preserved"
+
+    # Batches a single `ps` snapshot across many stale dirs instead of shelling out per dir.
+    batch_root = tmp_path / "batch"
+    batch_root.mkdir()
+    for i in range(10):
+        d = batch_root / f"gl-uitest-batch{i:03d}-x"
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(d)}))
+        old_ts = now - 7200.0
+        os.utime(d, (old_ts, old_ts))
+    ps_calls = 0
+
+    def counting_ps() -> list[str]:
+        nonlocal ps_calls
+        ps_calls += 1
+        return []
+
+    with mock.patch.object(uitest, "_ps_snapshot", side_effect=counting_ps):
+        assert len(uitest.prune_stale_uitest_roots(tmp_root=batch_root, max_age_secs=3600.0, grace_secs=60.0)) == 10
+    assert ps_calls == 1, f"expected single batched ps call, got {ps_calls}"
+
+    # Active reachable AF_UNIX ui.sock is preserved; once closed/unreachable, the same stale dir is pruned.
+    with tempfile.TemporaryDirectory(prefix="gl-sp-", dir="/tmp") as sdir:
+        sock_root = Path(sdir) / "gl-uitest-sock0009-i"
+        sock_root.mkdir()
+        sock_path = sock_root / "ui.sock"
+        srv = _start_unix_echo_server(sock_path, lambda req: {"ok": True, "echo": req})
+        old_ts = now - 7200.0
+        os.utime(sock_root, (old_ts, old_ts))
+        try:
+            with mock.patch.object(uitest, "_ps_snapshot", return_value=[]), mock.patch.object(
+                uitest, "_try_session_pids", return_value=set()
+            ):
+                assert uitest.prune_stale_uitest_roots(tmp_root=Path(sdir), max_age_secs=3600.0, grace_secs=60.0) == []
+                assert sock_root.exists()
+        finally:
+            srv.close()
+        with mock.patch.object(uitest, "_ps_snapshot", return_value=[]), mock.patch.object(
+            uitest, "_try_session_pids", return_value=set()
+        ):
+            assert uitest.prune_stale_uitest_roots(tmp_root=Path(sdir), max_age_secs=3600.0, grace_secs=60.0) == [sock_root.name]
+            assert not sock_root.exists()
+
+
+def test_run_py_tests_alive_delegates_to_state_io_pid_alive() -> None:
+    """run_py_tests._alive delegates to state_io.pid_alive(pid, allow_eperm=False) with exact semantics."""
+    import run_py_tests
+    from _gl import state_io
+
+    assert state_io.pid_alive(os.getpid()) is True
+    assert run_py_tests._alive(os.getpid()) is True
+    assert state_io.pid_alive(0) is False and state_io.pid_alive(-1) is False
+    assert run_py_tests._alive(0) is False and run_py_tests._alive(-1) is False
+
+    with mock.patch.object(state_io.os, "kill", side_effect=PermissionError("not ours")):
+        assert state_io.pid_alive(12345, allow_eperm=True) is True
+        assert state_io.pid_alive(12345, allow_eperm=False) is False
+        assert run_py_tests._alive(12345) is False
+
+    with mock.patch.object(state_io.os, "kill", side_effect=ProcessLookupError("gone")):
+        assert state_io.pid_alive(12345) is False
+        assert run_py_tests._alive(12345) is False

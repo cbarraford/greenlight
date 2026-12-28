@@ -324,8 +324,9 @@ def _verify_killed_driver(binary: Path, env: dict, hung: bool) -> None:
 
 def _verify_idle_start(binary: Path, env: dict) -> None:
     # Detached `uitest.py start` left idle: app exits after GREENLIGHT_UITEST_IDLE_SECS without `uitest.py stop`.
-    # 10 s: the idle clock runs from `start`'s last ping, and a slow runner took over 2 s to reach the alive check below.
-    idle_env = {**env, "GREENLIGHT_UITEST_IDLE_SECS": "10"}
+    # 12 s: the idle clock runs from `start`'s last ping, leaving headroom for a slow runner to observe both the app
+    # and its outbox tail helper before the idle watchdog fires.
+    idle_env = {**env, "GREENLIGHT_UITEST_IDLE_SECS": "12"}
     started = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "uitest.py"), "start", "--fixture", "adversarial", "--binary", str(binary)],
         capture_output=True, text=True, timeout=45, env=idle_env,
@@ -334,6 +335,8 @@ def _verify_idle_start(binary: Path, env: dict) -> None:
     det = json.loads(started.stdout)
     try:
         assert _pid_alive(det["pid"]) and uitest._tmux_server_pid(det["tmux_socket"]), det
+        wait(lambda: any(p != det["pid"] for p in uitest._find_session_pids(Path(det["root"]))),
+             timeout=10.0, what="outbox tail helper started")
         try:
             wait(lambda: not _pid_alive(det["pid"]) and uitest._tmux_server_pid(det["tmux_socket"]) is None
                  and not uitest._find_session_pids(Path(det["root"]), sockets=(det["tmux_socket"],)),
