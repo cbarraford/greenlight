@@ -6061,7 +6061,7 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
-  const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; if (first) ui.rwyAsk = null };  // answered in an open row: the one you picked for the top stays there
+  const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; if (first || ui.rwyAsk === it.id) ui.rwyAsk = null };  // another one answered in an open row: the one you picked for the top stays there
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.id); if (!it.key.startsWith("a:")) { sent(a.label); dqTold(it, a.label) } dqResolve(it) };
   const keepAsk = () => { if (first) { ui.rwyAsk = it.id; return } ui.rwyIn = {id: it.id, goal: ui.goal}; if (/^g:/.test(ui.goal || "")) ui.rwyPicked = fsTwin(shownPart(goal)) };  // the one you're answering stays where it is: on top, or in its open row, whose part a scan can't change then
   const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)

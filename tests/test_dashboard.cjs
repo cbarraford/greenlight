@@ -2539,6 +2539,26 @@ test("Runway: a scan never takes away the part you're answering in, though anoth
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: the question you picked for the top, answered in its row during a search, isn't picked any more", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const ping = (id, text, ws, ts) => ({id, text, options: ["Yes", "No"], ws: [ws], ts}), ask = pings => p.evaluate(pings => mc.decisions({pings}), pings), top = () => p.textContent("#main .rwy > .rwycard");
+    await p.evaluate(s => mc.update(s), {ts: 1, scanned: 1, pucks: ["one", "two"].map(n => ({...puck(n, "Goal " + n, "working"), full_send: true}))});
+    const one = ping("q1", "Which store?", "one", 1), two = ping("q2", "Drop the table?", "two", 2);
+    await ask([one, two]);
+    const usual = /Which store/.test(await top()) ? [one, two] : [two, one], picked = usual[1], name = picked.ws[0];  // [the one on top by itself, the other]
+    await p.click(`.rwynext button:has-text('${picked.text}')`);
+    assert.ok((await top()).includes(picked.text));
+    await p.click(`li.rwytrack .rwyname:has-text('Goal ${name}')`);
+    await p.fill("#q", "goal " + name); await p.waitForTimeout(450);
+    await p.click(".rwytrail .rwyopt:has-text('Yes')");
+    await p.waitForFunction(() => window.__posts.some(m => m.cmd === "answerPing"));
+    await ask([usual[0]]); await p.fill("#q", "");
+    assert.equal(await p.evaluate(() => ui.rwyAsk), null, "answered: a later question with its id must wait its turn");
+    assert.ok((await top()).includes(usual[0].text));
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a number answers only the card that shows numbers, never one in an open row a search found", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
