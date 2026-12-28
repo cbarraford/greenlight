@@ -215,6 +215,7 @@ class Control:
         self.stop()
         self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
+        sys.modules["phone_loft"]._last = (0, {})  # the last test's board
         self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail_tell = None
         self.somebody_here = True

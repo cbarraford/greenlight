@@ -1,7 +1,9 @@
 import Darwin
 import Foundation
 import Security
+import struct SwiftUI.AppStorage
 import Testing
+import UserNotifications
 @testable import Greenlight
 
 /// Minimal real HTTP/1.1 listener on 127.0.0.1 for testing API and Store against real sockets.
@@ -93,6 +95,7 @@ final class LocalHTTP: @unchecked Sendable {
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
         let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
+        if resp.status == 0 { return }  // the connection ends with no answer
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -263,6 +266,13 @@ private func partJSON(_ id: String, _ kind: String, workspace: String, driven: B
 
 private func loftJSON(_ goals: [String], shipped: String = "", decided: String = "") -> LocalHTTP.Resp {
     .json(200, #"{"goals":[\#(goals.joined(separator: ","))],"shipped":[\#(shipped)],"decided":[\#(decided)],"confidence":"bold"}"#)
+}
+
+/// How long since it was first asked.
+private final class First: @unchecked Sendable {
+    private let lock = NSLock()
+    private var at: Date?
+    func age() -> TimeInterval { lock.withLock { let was = at ?? .now; at = was; return Date.now.timeIntervalSince(was) } }
 }
 
 func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
@@ -593,7 +603,8 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(try page("javascript:alert(1)").link == nil && page("tel:1").link == nil, "a host can only link to a web page")
     }
 
-    /// The host types an id once: the same words sent again must keep it, other words must not.
+    /// The host types an id once: the same words sent again must keep it, whatever its agent shows by then (they may be what changed it),
+    /// and other words must not.
     @Test func aMessageIsTheSameOnlyWhenItSaysTheSame() {
         let m = Message(seen: "f", key: nil, text: "go")
         #expect(m.same(Message(seen: "f", key: nil, text: "go")))
@@ -601,6 +612,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         for other in [Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
         let pick = Message(seen: "f", key: "1", text: nil)
         #expect(pick.same(Message(seen: "f", key: "1", text: nil)) && !pick.same(Message(seen: "g", key: "1", text: nil)), "1 is another choice on another question")
+        #expect(!pick.same(Message(seen: "f", key: "2", text: nil)) && !pick.same(m))
     }
 
     private func lostLine(_ text: String, about: String = "") -> ChatLine {
@@ -858,6 +870,123 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(!settled)
         #expect(store.hosts.first?.trouble == .unpaired)
         #expect(store.asked.isEmpty)
+    }
+
+    /// A connection from before the phone moved networks is found dead on its next use. An answer is never sent twice for it.
+    @Test func aReadWhoseConnectionWasLostIsTriedAgain() async throws {
+        let first = First()
+        let srv = try LocalHTTP { req in
+            if req.method == "POST" || first.age() < 0.3 { return .init(status: 0, headers: [], body: Data()) }
+            return .json(200, #"{"questions":[\#(questionJSON())]}"#)
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+        let got = try await API.questions(host, etag: nil)
+        #expect(got?.questions.map(\.id) == ["q-1"])
+        await #expect(throws: Trouble.unreachable) { try await API.answer(host, try #require(got?.questions.first), "Retry it") }
+        #expect(srv.requests.filter { $0.method == "GET" }.count > 1 && srv.requests.filter { $0.method == "POST" }.count == 1)
+    }
+
+    /// A notification waits for the host that sent it, and only briefly for the others.
+    @Test func theHostThatMattersGetsLongerThanTheRest() async throws {
+        let slow: @Sendable (LocalHTTP.Req) -> LocalHTTP.Resp = { _ in Thread.sleep(forTimeInterval: 4.5); return .json(200, #"{"questions":[]}"#) }
+        let one = try LocalHTTP(slow), two = try LocalHTTP(slow)
+        defer { one.stop(); two.stop() }
+        let lists = await API.questions([Host(url: one.url, name: "a", token: "t", device: "a"), Host(url: two.url, name: "b", token: "t", device: "b")], first: "a")
+        #expect(lists.first { $0.host.device == "a" }?.questions != nil)
+        #expect(lists.contains { $0.host.device == "b" && $0.questions == nil })
+    }
+
+    @Test @MainActor func aHostThatTakesLongHoldsUpNoOther() async throws {
+        let gate = AsyncGate(), quick = Counter()
+        let slow = try LocalHTTP { _ in gate.blockRequest(); return .json(200, #"{"questions":[]}"#) }
+        let fast = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON(id: "q-\(quick.next())"))]}"#) }
+        defer { slow.stop(); fast.stop() }
+        let store = testStore(StubVault(.success([Host(url: slow.url, name: "slow", token: "t", device: "s"), Host(url: fast.url, name: "fast", token: "t", device: "f")])), every: .milliseconds(50))
+        let following = Task { await store.follow() }
+        try await gate.waitEntered()
+        for _ in 0..<100 where fast.requests.filter({ $0.path == "/v1/questions" }).count < 4 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(fast.requests.filter { $0.path == "/v1/questions" }.count >= 4, "the fast host is asked again and again")
+        #expect(slow.requests.filter { $0.path == "/v1/questions" }.count == 1, "the slow one once, until it answers")
+        #expect(store.hosts.map(\.fresh) == [false, true])
+        gate.open()
+        following.cancel()
+        await following.value
+        #expect(store.hosts.allSatisfy { !$0.fresh }, "in the background nothing counts as current")
+    }
+
+    /// The one that went to the background ends while the next waits for the same host, which must not be asked a second time for it.
+    @Test @MainActor func followingAgainAsksASlowHostOnce() async throws {
+        let gate = AsyncGate()
+        let slow = try LocalHTTP { if $0.path == "/v1/questions" { gate.blockRequest() }; return .json(200, #"{"questions":[]}"#) }
+        defer { slow.stop() }
+        let store = testStore(StubVault(.success([Host(url: slow.url, name: "slow", token: "t", device: "s")])), every: .milliseconds(50))
+        let asked = { slow.requests.filter { $0.path == "/v1/questions" }.count }
+        let before = Task { await store.follow() }
+        try await gate.waitEntered()
+        before.cancel()
+        let after = Task { await store.follow() }
+        try await gate.waitEntered()
+        await before.value
+        let now = asked()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(now == 2 && asked() == 2)
+        after.cancel()
+        for _ in 0..<asked() { gate.open() }
+        await after.value
+    }
+
+    @Test @MainActor func comingBackReachesTheSameHostsAgain() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[]}"#) }
+        defer { srv.stop() }
+        let store = testStore(StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])))
+        #expect(store.reachable(active: true) == [])
+        await store.refresh()
+        #expect(store.reachable(active: true) == ["d"] && store.reachable(active: false) == [])
+    }
+
+    /// A push can name a question before its host's list does.
+    @Test @MainActor func aQuestionOnItsWayIsNotSettled() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[\#(questionJSON())]}"#) }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d"), store = testStore(StubVault(.success([host])))
+        await store.refresh()
+        store.doubt(host.id, unlessKnown: "q-1")
+        #expect(store.hosts.first?.fresh == true)
+        store.doubt(host.id, unlessKnown: "q-2")
+        #expect(store.hosts.first?.fresh == false && store.loading)
+    }
+
+    @Test @MainActor func theChiefTabShowsThePickedHostElseTheFirst() {
+        let a = Host(url: URL(string: "https://a.ts.net")!, name: "a", token: "t", device: "a"), b = Host(url: URL(string: "https://b.ts.net")!, name: "b", token: "t", device: "b")
+        let store = testStore(StubVault(.success([a, b])))
+        #expect(store.chiefHost("https://b.ts.net")?.host == b && store.chiefHost(nil)?.host == a && store.chiefHost("https://gone.ts.net")?.host == a)
+        @AppStorage(Chief.chosenKey) var picked = ""
+        defer { picked = "" }
+        (picked, store.floor) = ("https://b.ts.net", .loft)
+        #expect(Push().shown(store) == nil)
+        store.floor = .chief
+        #expect(Push().shown(store) == "b")
+        picked = "https://a.ts.net"
+        #expect(Push().shown(store) == "a")
+        store.lookAtChief(b.url)  // its alert was tapped, and the tab hasn't been drawn yet
+        #expect(store.chiefHost("https://a.ts.net")?.host == b && Push().shown(store) == "b")
+    }
+
+    /// The badge counts what's open. With the sender out of reach, what it said last time was before this question.
+    @Test @MainActor func aPushFromAHostOutOfReachLeavesTheBadge() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"questions":[]}"#) }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "badge-" + UUID().uuidString)
+        let push = { let c = UNMutableNotificationContent(); c.userInfo = ["host": host.device, "question": "q-1"]; return c }
+        let reached = push(), not = push()
+        await Alerts.fill(reached, hosts: [host])
+        #expect(reached.badge == 0)
+        let other = push(), gone = Host(url: URL(string: "http://127.0.0.1:1")!, name: "gone", token: "t", device: "gone")
+        await Alerts.fill(other, hosts: [host, gone])
+        #expect(other.badge == nil && other.title == "Already settled", "a count that leaves a host out is no count")
+        srv.stop()
+        await Alerts.fill(not, hosts: [host])
+        #expect(not.badge == nil)
     }
 
     @Test @MainActor func storeChangedRecoversOnNewVersionConfirmedVersionAndDisappearance() async throws {

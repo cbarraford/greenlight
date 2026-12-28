@@ -26,6 +26,8 @@ import XCTest
         app.buttons["Send"].tap()
     }
 
+    private static let moved = "Its agent asks something else than when you started typing"
+
     func testTheBoardAndTheList() throws {
         try center()
         XCTAssertTrue(hex("sign-in").label.contains("Needs you"))
@@ -71,12 +73,9 @@ import XCTest
         type("Keep it in memory")
         try host("agent", ["asks": "changed"])
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
-        see(text("Its question changed since you saw it"))
+        see(text(Self.moved))
         see(text("Where should carts be kept?"))
-        app.buttons["Send"].tap()  // words begun for the first question, though a choice was what told us
-        let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: app.buttons["Send"])  // it isn't while a message is on its way
-        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 15), .completed)
-        see(text("Its question changed since you saw it"))
+        XCTAssertFalse(app.buttons["Send"].isEnabled, "the words were begun for the first question, though a choice was what told us")
         XCTAssertEqual(try host.typed, [])
     }
 
@@ -91,8 +90,10 @@ import XCTest
         let send = app.buttons["Send"]
         let off = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: send)
         XCTAssertEqual(XCTWaiter.wait(for: [off], timeout: 5), .completed)
-        let on = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: send)
-        XCTAssertEqual(XCTWaiter.wait(for: [on], timeout: 20), .completed, "the words are still there to send")
+        let fits = app.buttons["My words still fit"]  // the choice answered what they were begun for
+        XCTAssertTrue(fits.waitForExistence(timeout: 20), "the words are still there")
+        fits.tap()
+        XCTAssertTrue(send.isEnabled)
     }
 
     func testAChoiceTheHostFailedOnDoesntSayItArrived() throws {
@@ -140,6 +141,23 @@ import XCTest
         see(text("Next: answer one question"))
         app.buttons["Answer…"].tap()
         see(text("The nightly job failed twice"))
+    }
+
+    func testWordsForAnAgentThatAsksSomethingElseWaitForYou() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        field.tap()
+        field.typeText("In the database")
+        try host("agent", ["asks": "changed"])
+        see(text(Self.moved))
+        XCTAssertFalse(app.buttons["Send"].isEnabled)
+        shot("workspace-moved")
+        app.buttons["My words still fit"].tap()
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed, ["\u{1B}", "In the database"])  // Escape closes the choices first, as on the Mac
     }
 
     func testAMessageWhoseReplyIsLostIsTypedOnce() throws {
@@ -201,7 +219,7 @@ import XCTest
         app.buttons["Send"].tap()
         try host("agent", ["asks": "changed"])
         loftAndBack()
-        wait(note: "Its question changed since you saw it")
+        wait(note: Self.moved)
         XCTAssertEqual(try host.typed, [])
     }
 
@@ -216,9 +234,8 @@ import XCTest
         loftAndBack()
         see(text("Where should sessions be kept?"))
         try host("agent", ["asks": "changed"])
-        wait(note: "Its question changed since you saw it")
-        app.buttons["Send"].tap()
-        Thread.sleep(forTimeInterval: 3)  // the same words again: only waiting shows that nothing was typed
+        wait(note: Self.moved)
+        XCTAssertFalse(app.buttons["Send"].isEnabled)
         XCTAssertEqual(try host.typed, [])
     }
 
@@ -256,8 +273,8 @@ import XCTest
         try host("agent", ["asks": "changed"])
         loftAndBack()
         see(text("Where should carts be kept?"))
-        app.buttons["Send"].tap()
-        see(text("Its question changed since you saw it"))
+        see(text(Self.moved))
+        XCTAssertFalse(app.buttons["Send"].isEnabled)
         XCTAssertEqual(try host.typed, [])
     }
 
@@ -282,10 +299,11 @@ import XCTest
         type("Keep it in memory")
         try host("agent", ["asks": "changed"])
         see(text("Where should carts be kept?"))
-        app.buttons["Send"].tap()
-        see(text("Its question changed since you saw it"))
+        see(text(Self.moved))
+        XCTAssertFalse(app.buttons["Send"].isEnabled)
         XCTAssertEqual(try host.typed, [])
-        app.buttons["Send"].tap()  // now they've been read against it
+        app.buttons["My words still fit"].tap()  // now they've been read against it
+        app.buttons["Send"].tap()
         see(text("Sent to its agent"))
         XCTAssertEqual(try host.typed.last, "Keep it in memory")
     }
@@ -353,6 +371,16 @@ import XCTest
         try host("board", ["name": "broken"])
         see(text("The board on studio didn't load"))
         shot("center-broken")
+    }
+
+    func testABoardThatNeverLoadedSaysNothingAboutAgents() throws {
+        try host("board", ["name": "broken"])
+        launch()
+        try pair()
+        app.tabBars.buttons["Center"].tap()
+        see(text("The board on studio didn't load"))
+        XCTAssertFalse(text("No agent is working").exists)
+        shot("center-never")
     }
 
     func testTheCenterReadsWell() throws {

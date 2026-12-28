@@ -68,6 +68,7 @@ struct Loft: View {
         if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
         if !store.asked.isEmpty { return Question.count(store.asked.count) }
         if store.unheard { return "Checking your hosts" }
+        if !store.hosts.isEmpty, store.hosts.allSatisfy({ $0.trouble == .unpaired }) { return store.hosts.count == 1 ? "Pair your host again" : "Pair your hosts again" }
         let goals = store.goals, move = goals.count { $0.kind == .move }, off = goals.count { $0.kind == .off }, needs = goals.count { $0.kind == .needs }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
         if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
@@ -199,7 +200,10 @@ struct NotSent: View {
             .foregroundStyle(Color.muted)
             Text(held.q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink)
             Text("Your answer: \(held.answer). It sends when you're back, if the question is still open.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            Button("Take it back") { store.takeBack(held) }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).disabled(going)
+            Button("Take it back") {
+                store.takeBack(held)
+                store.done = .init(words: "Taken back. If it had reached your host after all, it still counts.")
+            }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).disabled(going)
                 .accessibilityLabel("Take back your answer to \(held.q.question)")
         }
         .card()

@@ -264,6 +264,16 @@ struct Draft {
     }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (ChiefDraft(host: host, text: text), .chief) }
+    func lookAtChief(_ host: URL) { askChief(host, "") }
+
+    /// The host whose Chief the Chief tab shows: the one just asked for, else the one picked there, else the first.
+    func chiefHost(_ chosen: String?) -> HostState? {
+        let at = draft?.host.absoluteString ?? chosen
+        return hosts.first { $0.id.absoluteString == at } ?? hosts.first
+    }
+
+    /// The hosts to register with and send away hours to, by this phone's id there. None in the background, so coming back is a change.
+    func reachable(active: Bool) -> [String] { active ? reached : [] }
 
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
@@ -354,20 +364,48 @@ struct Draft {
 
     /// Keeps the lists current while the app is open. Each at its own pace: a slow board never holds up a new question.
     func follow() async {
-        defer { for i in hosts.indices { hosts[i].fresh = false } }  // it's in the background now, and time passes
-        async let pages: Void = poll { await self.refreshPages() }
-        await poll {
-            await self.refreshQuestions()
-            if self.awayUnsaved, !self.reached.isEmpty { await self.syncAway() }
-        }
+        defer { rest() }  // it's in the background now, and time passes
+        async let pages: Void = poll { await self.refreshPages($0) }
+        async let hours: Void = saveAway()
+        await poll { await self.refreshHost($0) }
         await pages
+        await hours
     }
 
-    private func poll(_ refresh: () async -> Void) async {
+    /// Tries an edit of the away hours again until a host takes it.
+    private func saveAway() async {
         while !Task.isCancelled {
-            await refresh()
+            if awayUnsaved, !reached.isEmpty { await syncAway() }
             try? await Task.sleep(for: every)
         }
+    }
+
+    private func poll(_ refresh: @escaping @MainActor (Host) async -> Void) async {
+        let asking = Asking()
+        await withDiscardingTaskGroup { group in
+            while !Task.isCancelled {
+                if vaultError == .unavailable { reloadVault() }
+                for host in hosts.map(\.host) where asking.hosts.insert(host).inserted {  // one that takes long to say nothing holds up no other
+                    group.addTask { await refresh(host); await asking.over(host) }
+                }
+                try? await Task.sleep(for: every)
+            }
+        }
+    }
+
+    /// The hosts one `poll` waits for. Its own: one that ends late says nothing about the next one's.
+    @MainActor private final class Asking {
+        var hosts: Set<Host> = []
+        func over(_ host: Host) { hosts.remove(host) }
+    }
+
+    /// Nothing here counts as current until its host has been asked again.
+    func rest() { for i in hosts.indices { hosts[i].fresh = false } }
+
+    /// A push names a question this phone hasn't got from its host yet: it's on its way, not settled.
+    func doubt(_ host: URL, unlessKnown id: String) {
+        guard let i = hosts.firstIndex(where: { $0.id == host }), !hosts[i].questions.contains(where: { $0.id == id }) else { return }
+        hosts[i].fresh = false
     }
 
     /// Every host's questions, goals and workspaces.

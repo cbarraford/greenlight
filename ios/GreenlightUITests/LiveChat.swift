@@ -327,6 +327,18 @@ import XCTest
         XCTAssertTrue(kept.contains("And receipts") && kept.contains("Look at search"), "what waited and what failed are both back: \(kept)")
     }
 
+    func testLiveChatIsOfferedOnceItsHostIsBack() throws {
+        launch()
+        try pair()
+        title("Nothing needs you")
+        try host("stop")
+        app.tabBars.buttons["Chief"].tap()
+        title("Chief")
+        XCTAssertFalse(app.buttons["Live Chat"].waitForExistence(timeout: 3))
+        try host("start")
+        see(app.buttons["Live Chat"])
+    }
+
     func testACallThatDropsSaysWhy() throws {
         try call()
         try state("Listening")

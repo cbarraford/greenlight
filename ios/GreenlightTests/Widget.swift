@@ -1,5 +1,6 @@
 import SwiftUI
 import Testing
+import UserNotifications
 import WidgetKit
 @testable import Greenlight
 
@@ -70,5 +71,34 @@ import WidgetKit
         let about = Alerts.About(["host": "a", "question": "Sign-in", "ask": String(decoding: try JSONEncoder().encode(q), as: UTF8.self)])
         #expect((about.device, about.id, about.question) == ("a", "Sign-in", q))
         #expect(Alerts.About(["aps": 1, "ask": "{"]).question == nil)
+        #expect(!about.chief)
+        let chief = Alerts.About(["host": "a", "chief": "chief:d:1"])
+        #expect((chief.device, chief.id, chief.chief) == ("a", "chief:d:1", true))
+    }
+
+    /// Looking at one host's Chief takes down what that one waits for, and no other's.
+    @Test func chiefsNotificationGoesOnlyWhenItsOwnChiefIsOnScreen() throws {
+        let a = Alerts.About(["host": "a", "chief": "chief:1"]), q = Alerts.About(["host": "a", "question": "q"])
+        func gone(_ n: Alerts.About, closed: Set<String> = [], paired: Set<String> = ["a", "b"], at: String? = nil) throws -> Bool {
+            try Alerts.left(n, open: ["a": closed.contains("q") ? [] : [question("q", asked: 5)], "b": []], closed: ["a": closed], paired: paired, chief: at).isEmpty
+        }
+        #expect(try gone(a, at: "a") && gone(a, closed: ["chief:1"]) && gone(a, paired: ["b"]))
+        #expect(try !gone(a) && !gone(a, at: "b"))
+        #expect(try !gone(q, at: "a") && gone(q, closed: ["q"]))
+    }
+
+    /// Before the first unlock the Keychain can't be read. That isn't having no hosts: what was known stands, with its date.
+    @Test func aLockedKeychainForgetsNothing() async throws {
+        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
+        let locked = await Glance.ask(nil, file: file)
+        #expect((locked.words, locked.about, locked.asOf) == ("1 answer needed", "Export", t0))
+        #expect(locked.detail?.hasPrefix("As of ") == true)
+        let c = UNMutableNotificationContent()
+        c.userInfo = ["host": "a", "question": "Export"]
+        await Alerts.fill(c, hosts: nil)
+        #expect(c.badge == nil, "no badge from a count nobody gave")
     }
 }

@@ -20,6 +20,7 @@ import decisions
 import diag
 import greenlight
 import phone_answers
+import phone_chief
 import phone_live
 from _gl import config_store
 
@@ -31,7 +32,8 @@ MAX_IDS = 50  # in one push: Apple takes 4 KB
 FRESH_SECS = 15  # a question newer than this may have come after the phone last asked for the list
 GONE = {"Unregistered", "BadDeviceToken", "DeviceTokenNotForTopic", "ExpiredToken"}  # this phone's push token is no good: it sends a new one when it opens
 _jwt: tuple[str, float, str] = ("", 0.0, "")  # (settings it was made from, when, token)
-_quiet_until = 0.0
+_quiet: dict[str, float] = {}  # by phone: not tried again until then
+CHIEF = "chief:"  # what a phone was told: a question's id, or this and the message Chief waits under
 
 
 class NotSent(Exception):
@@ -122,6 +124,9 @@ def blocking(rec: dict[str, Any]) -> bool:
 
 def payload(device: str, ids: list[str]) -> dict[str, Any]:
     """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question."""
+    if ids[0].startswith(CHIEF):
+        return {"aps": {"alert": {"title": "Greenlight", "body": "Chief needs your OK to go on."}, "sound": "default", "mutable-content": 1, "thread-id": "chief"},
+                "host": device, "chief": ids[0]}
     body = "Something needs your answer." if len(ids) == 1 else f"{len(ids)} things need your answer."
     return {"aps": {"alert": {"title": "Greenlight", "body": body}, "sound": "default", "mutable-content": 1, "category": "question", "thread-id": "questions"},
             "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids})}
@@ -130,18 +135,23 @@ def payload(device: str, ids: list[str]) -> dict[str, Any]:
 def tick(devices: Any, now: float | None = None) -> None:
     """Tell each phone what's new since the last tick, and what closed. `devices`: phone_api's, which keeps each phone's
     `push` {"token", "topic", "sandbox", "told": [question ids]}."""
-    global _quiet_until
     now = time.time() if now is None else now
     with devices() as doc:
         phones = [d for d in doc["devices"] if d.get("push")]
-    if not phones or now < _quiet_until or (cfg := settings()) is None:
+    if not phones or (cfg := settings()) is None:
         return
     hours = away.load()
     recs = {r["id"]: r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)}
     due = [i for i, r in recs.items() if blocking(r) and not away.holds(decisions.slug(r.get("kind") or ""), now, hours)]
+    still = set(recs)
+    if chief := phone_chief.waiting():  # its approval is no question of the journal's, but it blocks Chief the same way
+        still.add(CHIEF + chief)
+        due += [CHIEF + chief] if not away.holds("chief", now, hours) else []
     for d in phones:
+        if now < _quiet.get(d["id"], 0):
+            continue
         told = d["push"].get("told") or []
-        new, closed = [i for i in due if i not in told][:MAX_IDS], [i for i in told if i not in recs][:MAX_IDS]  # the rest at the next tick
+        new, closed = [i for i in due if i not in told][:MAX_IDS], [i for i in told if i not in still][:MAX_IDS]  # the rest at the next tick
         if not new and not closed:
             continue
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
@@ -149,15 +159,17 @@ def tick(devices: Any, now: float | None = None) -> None:
                 if closed:
                     send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed}, f"closed {closed[0]}", now)
                     _note(devices, d, told := [i for i in told if i not in closed])
-                if new:
-                    send(cfg, d["push"], payload(d["id"], new), new[0] if len(new) == 1 else f"several {new[0]}", now)
-                    _note(devices, d, told + new)
+                # Chief's is a push of its own: the phone finds the others' words among the questions, and would drop it
+                for ids in ([i for i in new if not i.startswith(CHIEF)], [i for i in new if i.startswith(CHIEF)]):
+                    if ids:
+                        send(cfg, d["push"], payload(d["id"], ids), ids[0] if len(ids) == 1 else f"several {ids[0]}", now)
+                        _note(devices, d, told := told + ids)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"
                 if e.gone:
                     _note(devices, d, None)
                 else:
-                    _quiet_until = now + RETRY_SECS
+                    _quiet[d["id"]] = now + RETRY_SECS
 
 
 def _note(devices: Any, phone: dict[str, Any], told: list[str] | None) -> None:
@@ -184,7 +196,8 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
                 continue
             was = d.pop("push", None) or {}
             if tok:
-                told = was["told"] if was.get("token") == tok else [q["id"] for q in phone_answers.questions() if q["asked"] < time.time() - FRESH_SECS]
+                asked = [q["id"] for q in phone_answers.questions() if q["asked"] < time.time() - FRESH_SECS] + [CHIEF + c for c in [phone_chief.waiting()] if c]
+                told = was["told"] if was.get("token") == tok else asked
                 d["push"] = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told}
     return True
 

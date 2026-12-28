@@ -71,9 +71,11 @@ struct Root: View {
     @State private var loft: [Screen] = []
     @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
+    @AppStorage(Chief.chosenKey) private var chiefHost = ""
 
     var body: some View {
         @Bindable var store = store
+        let reachable = store.reachable(active: phase == .active)
         TabView(selection: $store.floor) {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
@@ -83,12 +85,13 @@ struct Root: View {
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: "\(phase) \(store.reached) \(Lock.shared.isShut)") {  // again for a host just paired, or back after it couldn't be told
-            guard phase == .active, !Lock.shared.isShut else { return }  // iOS's question about notifications would come up over the lock
+        .task(id: Lock.shared.isShut ? [] : reachable) {  // a host just paired, or back after it was away, hears it too
+            guard !Lock.shared.isShut, !reachable.isEmpty else { return }  // iOS's question about notifications would come up over the lock
             await push.register()
             await store.syncAway()
         }
         .onChange(of: store.shown) { Task { await push.tidy() } }
+        .onChange(of: "\(store.floor) \(chiefHost)") { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
             (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)
@@ -106,7 +109,7 @@ struct Root: View {
             .navigationDestination(for: Screen.self) { screen in
                 Group {
                     switch screen {
-                    case .answer(let id): Answer(id: id)
+                    case .answer(let id): Answer(id: id, path: path).id(id)  // each question starts with no words of its own
                     case .goal(let id): GoalPage(id: id, path: path)
                     case .hosts: Hosts { pairing = PairRequest() }
                     case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }

@@ -10,7 +10,6 @@ struct Workspace: View {
     @State private var etag: String?
     @State private var updated: Date?          // when the page was last known to be right
     @State private var trouble: Trouble?
-    @State private var screen = Screened()
     @State private var fetch = 0               // goes up on each refresh, so an older one ending last is dropped
 
     private var words: String { get { store.drafts[place]?.words ?? "" } nonmutating set { store.drafts[place, default: Draft()].words = newValue } }
@@ -40,9 +39,7 @@ struct Workspace: View {
             if old.isEmpty { about = page?.ask?.seen }
             if new.isEmpty, unsure?.text != nil { unsure = nil }  // typed afresh, it's another message
         }
-        .onAppear { screen.on = true }
         .onDisappear {
-            screen.on = false
             if words.isEmpty, unsure == nil, note != nil { note = nil }  // nothing left here that it explains
         }
         .navigationTitle(page?.name ?? "")
@@ -107,7 +104,7 @@ struct Workspace: View {
             }
             .card()
             .accessibilityElement(children: .contain)
-        } else if let q = store.asked.first(where: { $0.host.id == place.host && p.asks?.contains($0.q.id) == true }) {
+        } else if let q = store.asked.first(where: { $0.host.id == place.host && (p.asks?.contains($0.q.id) ?? ($0.q.workspace == p.name)) }) {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Next: answer one question").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
                 Text(q.q.question).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
@@ -178,9 +175,19 @@ struct Workspace: View {
     private func line(_ p: SpacePage) -> some View {
         let held = p.ask?.typed_held != nil
         let prompt = held ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
-        return Composer(prompt: prompt, words: Binding { words } set: { words = $0 }, note: note, going: going?.text != nil, held: held, busy: going != nil) {
-            Task { await send(Message(seen: about, key: nil, text: words), said: nil) }
+        let asks = p.ask?.seen
+        // what was kept from last time says nothing of what's asked now, and words with no word back are the same message whatever is
+        let moved = etag != nil && !words.isEmpty && about != asks && unsure?.text != words && going == nil
+        return VStack(alignment: .leading, spacing: 0) {
+            if moved && !held {
+                Moved(words: asks == nil ? "Its agent no longer asks what it did when you started typing." : "Its agent asks something else than when you started typing.") { about = asks }
+                    .padding([.horizontal, .top], DS.Space.s16)
+            }
+            Composer(prompt: prompt, words: Binding { words } set: { words = $0 }, note: moved ? nil : note, going: going?.text != nil, held: held, busy: going != nil, wait: moved) {
+                Task { await send(Message(seen: about, key: nil, text: words), said: nil) }
+            }
         }
+        .background(Color.canvas)
     }
 
     private func send(_ new: Message, said: String?) async {
@@ -195,8 +202,6 @@ struct Workspace: View {
             note = no?.why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
-            guard going?.id == m.id else { return }
-            if m.text != nil, no?.changed == true, screen.on { about = page?.ask?.seen }  // you've been told, and this is what's asked now: sending the words again answers that
         } catch {
             guard going?.id == m.id else { return }
             unsure = m
@@ -212,9 +217,6 @@ struct Workspace: View {
         }
     }
 }
-
-/// Whether a workspace's page is on screen. A message still on its way outlives the page, so it holds on to this.
-@MainActor private final class Screened { var on = true }
 
 private extension SpacePage.Agent {
     var mark: (icon: String, name: String) {

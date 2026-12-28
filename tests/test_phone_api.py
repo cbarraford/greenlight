@@ -506,9 +506,9 @@ def act(aid, label, say="Go."):
     ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("demotion", act("o0", "Yes")),
     ("trust", act("o0", "Yes")), ("trust-prompt", act("o0", "Yes")), ("brand-new-kind", act("tell", "Retry it")), (None, act("tell", "Retry it")),
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
-    ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
+    ("agent-stuck", act("tell", "Land it")), ("asked", act("o0", "Push it to main")), ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
-    ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
+    ("agent-stuck", act("tell", "Finish", "Push with --no-verify")), ("agent-stuck", act("tell", "Finish", "Push it to main")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
     ("agent-stuck", act("tell", "Finish", 'Run gh pr review 1 --body "Looks good, thanks" --approve')),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 -a")),
@@ -673,6 +673,49 @@ def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkey
         else:
             stamp["v"] = ("a", 2)
         assert out.result(timeout=5) == code
+
+
+def test_the_service_reads_whether_it_is_on_once(home, monkeypatch):
+    """A second read could meet a file half written since the first."""
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": free_port()}}))
+    monkeypatch.setattr(phone_api, "get_section", lambda _: {})  # what a broken file reads as
+    monkeypatch.setattr(phone_api, "Server", lambda port: (_ for _ in ()).throw(InterruptedError(port)))
+    with pytest.raises(InterruptedError):
+        phone_api.serve(True)
+
+
+@pytest.mark.parametrize("broken", ["", "[]", '{"phone": {"ena', None])
+def test_a_config_caught_half_written_is_not_turning_it_off(home, monkeypatch, broken):
+    f = home / "config.json"
+    on = json.dumps({"phone": {"enabled": True, "port": free_port()}})
+
+    def damage():
+        f.unlink(missing_ok=True) if broken is None else f.write_text(broken)
+    monkeypatch.setattr(phone_api, "WATCH_SECS", 0.05)
+    monkeypatch.setattr(phone_api, "_code_stamp", lambda: ("a", 1))
+    damage()
+    with ThreadPoolExecutor(1) as pool:
+        out = pool.submit(phone_api.serve, True)  # it starts while the file is broken, and waits
+        time.sleep(0.2)
+        assert not out.done()
+        f.write_text(on)
+        time.sleep(0.3)
+        damage()
+        time.sleep(0.3)
+        assert not out.done()
+        f.write_text('{"phone": {"enabled": false}}')
+        assert out.result(timeout=5) == 0
+
+
+def test_installing_warns_about_what_would_break_later(tmp_path, monkeypatch):
+    script = tmp_path / "scripts" / "phone_api.py"
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(phone_api.shutil, "which", lambda name: "/bin/claude" if name == "claude" else None)
+    assert phone_api._install_warnings(script) == []
+    (tmp_path / ".git").rmdir()
+    (tmp_path / ".git").write_text("gitdir: x")
+    monkeypatch.setattr(phone_api.shutil, "which", lambda name: None)
+    assert len(phone_api._install_warnings(script)) == 2
 
 
 def test_foreground_serve_ignores_code_updates_and_code_stamp_tracks_nested_scripts(home, tmp_path, monkeypatch):

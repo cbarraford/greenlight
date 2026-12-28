@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -201,6 +202,23 @@ def test_the_board_never_waits_for_an_agents_usage(monkeypatch):
     monkeypatch.setattr(phone_loft, "snapshot", lambda: waits.append(not usage._NONBLOCKING.get()) or {"pucks": []})
     phone_loft.board()
     assert waits == [False]
+
+
+def test_a_slow_read_of_the_board_holds_up_only_the_first(monkeypatch):
+    old, go, began = {"pucks": [], "scanned": 1}, threading.Event(), threading.Event()
+    monkeypatch.setattr(phone_loft, "_last", (0, old))
+
+    def slow():
+        began.set()
+        assert go.wait(10)
+        return {"pucks": [], "scanned": 2}
+    monkeypatch.setattr(phone_loft, "snapshot", slow)
+    t = threading.Thread(target=phone_loft.board)
+    t.start()
+    assert began.wait(10) and phone_loft.board() == old
+    go.set()
+    t.join()
+    assert phone_loft.board()["scanned"] == 2
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

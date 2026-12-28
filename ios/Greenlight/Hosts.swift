@@ -101,7 +101,7 @@ private struct AwayHours: View {
             (hours, base) = (now, now)
         }
         .task(id: hours) {  // once a picker has stopped moving
-            guard hours != base, (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
+            guard hours != base, (try? await Task.sleep(for: .milliseconds(GreenlightApp.argument("settle").flatMap(Int.init) ?? 600))) != nil else { return }
             let new = hours
             (base, saving) = (new, true)
             await Task { await store.setAway(new) }.value  // its own task: the next edit cancels this one, not the save

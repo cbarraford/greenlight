@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 @preconcurrency import UserNotifications
 import WidgetKit
@@ -5,7 +6,10 @@ import WidgetKit
 /// The app's side of notifications: asks to send them, tells each host where to, and answers from their buttons.
 @MainActor final class Push: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     static var on = true  // off in UI tests that aren't about notifications
+    @AppStorage(Chief.chosenKey) private var chief = ""  // read as it is now: the tab's own copy updates only once it's drawn
     private var store: Store { GreenlightApp.store }
+    /// The host whose Chief is on the screen, by this phone's id there.
+    func shown(_ store: Store) -> String? { store.floor == .chief ? store.chiefHost(chief)?.host.device : nil }
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
@@ -51,7 +55,8 @@ import WidgetKit
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
         let known = store.hosts.filter { $0.trouble == nil && $0.fresh }
         await Alerts.clear(open: Dictionary(known.map { ($0.host.device, $0.questions) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)),
-                           held: Set(store.held.compactMap { h in store.hosts.first { $0.id == h.host }.map { Alerts.waitingID($0.host.device, h.q.id) } }))
+                           held: Set(store.held.compactMap { h in store.hosts.first { $0.id == h.host }.map { Alerts.waitingID($0.host.device, h.q.id) } }),
+                           chief: UIApplication.shared.applicationState == .active ? shown(store) : nil)
         if let n = store.count { try? await UNUserNotificationCenter.current().setBadgeCount(n) }
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -63,8 +68,12 @@ import WidgetKit
         let closed = [info["host"] as? String ?? "": Set(info["closed"] as? [String] ?? [])]
         await store.refreshQuestions()
         await tidy(closed: closed)
+        rest()
         return .newData
     }
+
+    /// What was asked in the background is soon old: until the app has asked again, nothing on it counts as settled.
+    private func rest() { if UIApplication.shared.applicationState != .active { store.rest() } }
 
     #if DEBUG && targetEnvironment(simulator)
     /// Pushes in UI tests: `simctl push` starts no extension and wakes the app only sometimes, so the app collects them from
@@ -117,11 +126,14 @@ import WidgetKit
         if action == Alerts.remind { return await Alerts.remindLater(about, after: GreenlightApp.argument("remind").flatMap(TimeInterval.init) ?? 3600) }
         let words = action == Alerts.reply ? (typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : action.hasPrefix(Alerts.answer) ? String(action.dropFirst(Alerts.answer.count)) : ""
         guard !words.isEmpty, let q = about.question else {
-            await store.refreshQuestions(host)
-            store.opened = about.id.map { Store.Asked.id(host, $0) }
-            return
+            if about.chief { store.lookAtChief(host.id) } else if let id = about.id {
+                store.doubt(host.id, unlessKnown: id)
+                store.opened = Store.Asked.id(host, id)
+            }
+            return await store.refreshQuestions(host)
         }
         if let why = Lock.refusal { return await Alerts.notSent(about, why: why) }
+        defer { rest() }
         let a = Store.Asked(host: host, q: q)
         if !store.asked.contains(where: { $0.id == a.id }) { await store.refreshQuestions(host) }  // it came while the app was closed or asleep
         let settled = await store.answer(a, words)

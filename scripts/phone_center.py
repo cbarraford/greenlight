@@ -29,13 +29,15 @@ MAC_ACT, LASTING = phone_answers.MAC_ACT, phone_answers.LASTING
 # The same said in your own words. "Merge" and "pay" are ordinary words in code too, so here it's the order to do it that counts. It catches the usual
 # ways to say it, not every one: an agent still has its own rules about what it may do.
 MAC_TELL = re.compile(phone_answers.MAC_SAY.pattern + r"|(?<!\bthe )(?<!\ba )\bmerge(?:\s+(?:now|please|this|that|them|these|everything|all))*\s*(?:$|[.!?;,])|"
-                      r"\bmerge\b(?!\s+(?:conflict|main\b|master\b|origin\b))(?:[^.!?\n]|\.(?=\w)){0,40}(?:\b(?:PR|MR|pull request|merge request)s?\b|[#!]\d|\binto\s+(?:main|master|trunk|develop)\b)|"
+                      r"\bmerge\b(?!\s+(?:conflict|main\b|master\b|origin\b|queue\b|train\b))(?:[^.!?\n]|\.(?=\w)){0,40}(?:\b(?:PR|MR|pull request|merge request)s?\b|[#!]\d|\binto\s+(?:main|master|trunk|develop)\b)|"
                       r"\bmerge\s+(?:this|the|my|our|your)\s+branch\b|\b[pm]r\s+merge\b|\btree\s+(?:(?:auto-)?merge|signoff)\b|(?:pulls|merge_requests)/\d+/merge\b|\bmergePullRequest\b|"
                       r"\bsigning[\s-]*off\b|\bpromot(?:e|es|ing)\b|\b(?:buy|purchase)\b|\bpay\s+(?:for|the|this|that|it|\d+)\b|\b(?:pay|spend|charge)\b(?:[^.!?\n]|\.(?=\d)){0,30}(?:[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b)|"
                       r"\bcharge\s+(?:\w+\s+)?card\b|\bsubscribe\s+(?:(?:me|us)\s+)?to\s+(?:\w+\s+){0,3}plan\b|"
                       r"\b(?:add|use|enable|turn on)\s+(?:\w+\s+)?(?:funds|credits|extra usage)\b|\bupgrade\s+(?:\w+\s+)?(?:plan|subscription)\b", re.I)
 # The commands that do it, looked for in the prompt's whole block with the spaces out: a terminal wraps a command anywhere
-MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff", re.I)
+MAC_RUN = re.compile(r"[pm]rmerge(?!d)|checked-merge|mergepullrequest|(?:merge_requests|pulls)/\d+/merge|tree(?:auto-)?merge|treesignoff|"
+                     r"prreview(?:.{0,200}?--approve|.{0,40}?-a(?!c))|mrapprove|greenlight\.py(?:signoff|verify)|(?<!_)autonomy\.py(?:set|promote|demote)|"
+                     r"fullsend\.py(?:on|config)|ws_state\.pysteward|git(?:-C.{1,200}?)?push.{0,80}?(?:origin|upstream|[:+/])(?:main|master)(?!ten|tain)", re.I)
 TICKING = re.compile(r"^\s*[✻✽✶✳✢·*•\u2800-\u28ff]\s(.*(?:…\s*|\bWorking\s)\()(?:\d+[hms]\s?)+")  # "✻ Waiting for 2 background agents… (3m 12s)"
 CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")  # its question's own "esc to interrupt", however it wraps
 # What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
@@ -275,7 +277,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
             return {"did": "held", "why": pick["held"]} if pick else {"did": "changed", "why": gone}
     elif text[:1] in "!/":  # or nothing: only Enter
         return {"did": "held", "why": COMMANDS}
-    elif asks.risky_say(text, pattern=MAC_TELL) or ask and ask["typed_held"]:
+    elif asks.risky_say(text, pattern=MAC_TELL) or phone_answers.told(doc.get("text") or "") or phone_answers.told(text) or ask and ask["typed_held"]:
         return {"did": "held", "why": ON_MAC}
     elif not ask and _agrees(text) and phone_answers.words_held(_message(t[1]) or last_said(p["path"]), waiting=False):
         return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": a no, or something else to do, can still be said

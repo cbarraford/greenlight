@@ -28,6 +28,8 @@ owner. A host with Tailscale tags has no owner, so name one in `~/.greenlight/co
    python3 scripts/phone_api.py install
    ```
 
+   The service runs from the checkout you run this in, so use one that stays where it is.
+
 3. **Give it an address on your tailnet.** Port 8443 leaves anything you already serve on 443 alone:
 
    ```bash
@@ -42,8 +44,8 @@ owner. A host with Tailscale tags has no owner, so name one in `~/.greenlight/co
 You need a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an iPhone on iOS 27 or later with Tailscale
 turned on.
 
-1. In Xcode, sign in under Settings › Accounts with your Apple developer account. It has to be a paid one: Apple doesn't let a free one
-   build an app that takes pushes.
+1. In Xcode, sign in under Settings › Accounts with your Apple developer account. Pushes and TestFlight need a paid one; see
+   [below](#with-a-free-apple-account) for a free one.
 2. Copy your team ID from developer.apple.com › Account › Membership details into `ios/Config/Local.xcconfig`. Git ignores that file:
 
    ```
@@ -58,6 +60,51 @@ turned on.
    ```bash
    (cd ios && xcodegen generate) && python3 scripts/ios.py device deploy --cwd ios
    ```
+
+### With a free Apple account
+
+A free account builds everything except pushes, so Greenlight can't tell you that a question is waiting. The build stops opening after 7 days;
+install it again then.
+
+A free account has no Membership details page, so step 2 is different. In Xcode › Settings › Accounts › Manage Certificates, add an Apple
+Development certificate. Your team ID is that certificate's Organizational Unit in Keychain Access. In `ios/Config/Local.xcconfig`, use a bundle
+ID you won't want later, because Apple keeps it with the free account:
+
+```
+DEVELOPMENT_TEAM = ABCDE12345
+GL_BUNDLE_ID = com.example.greenlight.free
+```
+
+Do step 3. Then, in place of step 4, build with the entitlements that leave pushes out:
+
+```bash
+echo 'CODE_SIGN_ENTITLEMENTS = Notify/Notify.entitlements' > /tmp/no-push.xcconfig
+(cd ios && xcodegen generate) && XCODE_XCCONFIG_FILE=/tmp/no-push.xcconfig python3 scripts/ios.py device deploy --cwd ios
+```
+
+The first time, the app installs but can't open, and the command reports that as a failure. On the iPhone, trust your account under
+Settings › General › VPN & Device Management, then open the app.
+
+### TestFlight
+
+TestFlight installs and updates the app over the air, with no cable. Builds go to your own team only and last 90 days. Do steps 1 and 2
+above, then, once:
+
+1. Connect the iPhone with a cable and run the app on it once, as above. That registers the phone with your team, which Xcode needs to sign
+   the build.
+2. At [App Store Connect](https://appstoreconnect.apple.com) › Apps, make a new iOS app. Its bundle ID is the `GL_BUNDLE_ID` in
+   `ios/Config/App.xcconfig`, or the one you set in `Local.xcconfig`. The name must be unused on the App Store, so add something of your own to it.
+3. In that app, open TestFlight and make an internal testing group with yourself in it. Turn on automatic distribution.
+4. Install TestFlight on the iPhone and sign in with the same Apple Account.
+
+For each build, run this. It builds the app, checks it and uploads it:
+
+```bash
+scripts/ios_testflight.sh          # add --check to build and check it without uploading
+```
+
+Apple takes a few minutes to process a build, then TestFlight offers it. A TestFlight build replaces one you installed by cable and keeps its
+pairings.
 
 ## Pair it
 
@@ -78,7 +125,7 @@ forgotten. Do this again for each host.
 ## Notifications
 
 A phone gets a push when a question starts to hold you up: one whose kind raises a banner on the Mac (Settings › Notifications), outside
-your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
+your away hours. It also gets one when Chief, in the phone's own conversation, can't go on until you allow something. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
 phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
 
 Touch and hold a notification to answer it. The phone asks you to unlock it first, and Greenlight doesn't ask for Face ID again: anyone holding your
@@ -181,6 +228,7 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **See** the board (parked workspaces stay on the Mac), each workspace's next step, its agent's last message and its terminal, which is only to read.
 - **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
   showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, orders to buy or pay for something, and a yes that covers more than this one time, stay on the Mac.
+  So do words that tell an agent to merge, land or ship something, and a yes to an agent that is waiting to do that.
 - **Talk to Chief.** Your phones share a conversation of their own on each host, apart from the Mac's. An answer in your own words goes there too, for
   Chief to carry out.
 
@@ -195,7 +243,7 @@ reply ends. There is no "always allow" on the phone.
 
 What stays on the Mac stays there when Chief is asked too: Greenlight's own commands refuse a merge, a sign-off, a promotion or a verdict from a
 phone's conversation, and Chief runs without your Claude settings, so nothing you allowed on the Mac is allowed here. An agent Chief starts or messages
-for you works with that agent's usual permissions.
+for you works with that agent's usual permissions, but Chief can't tell it to merge or land something.
 
 Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a permission from the phone.
 

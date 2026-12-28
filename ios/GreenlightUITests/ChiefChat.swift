@@ -170,7 +170,7 @@ import XCTest
         field.typeText("Only the lint job")
         see(app.buttons["Send your answer"])
         try host("change", ["id": id])
-        let keep = app.buttons["The question changed. Keep my answer"]
+        let keep = app.buttons["My words still fit"]
         see(keep)
         shot("answer-changed")
         keep.tap()

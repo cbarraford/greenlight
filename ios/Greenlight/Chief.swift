@@ -5,13 +5,14 @@ import SwiftUI
 struct Chief: View {
     @Environment(Store.self) private var store
     let pair: () -> Void
-    @AppStorage("chief-host") private var chosen = ""
+    static let chosenKey = "chief-host"
+    @AppStorage(chosenKey) private var chosen = ""
     @State private var words: [URL: String] = [:]   // what you're writing, to each host's Chief
     @State private var unsure: [URL: Saying] = [:]  // sent, with no word back: the same again keeps its id
     @State private var undecided: [URL: Decision] = [:]
 
     var body: some View {
-        let host = store.hosts.first { $0.id.absoluteString == chosen } ?? store.hosts.first
+        let host = store.chiefHost(chosen)
         Group {
             if let host { Talk(host: host, words: Binding { words[host.id] ?? "" } set: { words[host.id] = $0 }, unsure: $unsure[host.id], undecided: $undecided[host.id], chosen: $chosen, pair: pair).id(host.host) } else { none }
         }
@@ -19,8 +20,7 @@ struct Chief: View {
         .toolbarTitleDisplayMode(.inline)
         .onChange(of: store.draft, initial: true) {
             guard let d = store.draft else { return }
-            let mine = words[d.host] ?? ""
-            (chosen, words[d.host], store.draft) = (d.host.absoluteString, mine.isEmpty ? d.text : mine + "\n\n" + d.text, nil)
+            (chosen, words[d.host], store.draft) = (d.host.absoluteString, [words[d.host] ?? "", d.text].filter { !$0.isEmpty }.joined(separator: "\n\n"), nil)
         }
     }
 
@@ -91,12 +91,12 @@ private struct Talk: View {
         .task(id: Beat(phase: phase, beat: beat)) {
             guard phase == .active else { return }
             if lines == nil, let was = store.known.last([ChatLine].self, "chief", host.host) { (lines, updated) = was }
-            if voice == nil { voice = try? await API.voice(host.host) }
             while !Task.isCancelled {
                 await refresh()
                 if running != nil { await follow() } else { try? await Task.sleep(for: store.every) }
             }
         }
+        .task(id: "\(phase) \(host.trouble == nil)") { if phase == .active, voice == nil { voice = try? await API.voice(host.host) } }
         .onChange(of: running == nil) { was, over in
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
@@ -584,11 +584,12 @@ struct Composer: View {
     @Binding var words: String
     let note: String?, going: Bool
     var held = false, busy = false  // busy: something else is on its way
+    var wait = false  // the words stay and can be changed, but can't be sent yet
     var stop: (() -> Void)?
     let send: () -> Void
 
     var body: some View {
-        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !busy && !held
+        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !going && !busy && !held && !wait
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             if let note { Note(words: note) }
             HStack(alignment: .bottom, spacing: 0) {

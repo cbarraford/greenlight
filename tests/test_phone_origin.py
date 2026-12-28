@@ -21,6 +21,10 @@ def phone(gl_home, monkeypatch):
     f"echo 'fix it' | python3 {S}/dash.py run foo", f"python3 {S}/tasks.py add 'a thing'", "gh pr comment 5 --body 'about the merge'",
     f"python3 {S}/dash.py park foo on", "git -C /w log --oneline -3", "gh pr comment 5 --body \"it's #5; done & dusted\"", "gh pr list --search 'a|b'",
     "gh pr create --title x --body y", "gh pr create --title=x --body '- one thing' --draft", "glab mr create -t x -d y --yes", "gh run rerun 5 | head -3", "glab issue note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
+    "gh pr list --search merge", f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", f"python3 {S}/dash.py run fix-merge-conflicts",
+    f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'", f"python3 {S}/dash.py run merge-fix 'carry on'",
+    "grep 'foo$' /tmp/x", f"python3 {S}/dash.py run merge-held 'carry on'", f"python3 {S}/dash.py run foo 'Merge the main branch in and fix the conflicts'", r"echo '${x:=1} $[1]'",
+    r'gh pr comment 5 --body "a \\ b"', "gh pr view 5 --jq '{a: .b}'", "gh pr comment 5 --body 'costs 5$'",
 ])
 def test_the_phone_may_approve(cmd):
     assert phone_origin.held_command(cmd) is None
@@ -56,9 +60,35 @@ def test_the_phone_may_approve(cmd):
     "glab issue note 5 --message=", "gh pr comment 5",
     "gh pr comment", "glab issue note", "gh pr comment 5 --body=hi --body=", "gh pr comment 5 -b hi -b ''", "gh pr comment 5 -b",
     f"python3 {S}/dash.py park foo off", f"python3 {S}/dash.py park foo", f"python3 {S}/dash.py park foo off on", f"python3 {S}/dash.py steward on x",
+    # a # in the middle of a word starts no comment; an order to the forge in a comment; an agent told to do it
+    "echo PR#12 && gh pr merge 12 --squash", "glab mr note 5 -m /merge", "glab mr note 5 -m/approve", "gh pr comment 5 --body='/merge squash'",
+    "echo /merge | gh pr comment 5 -F -", f"python3 {S}/dash.py run foo 'merge PR 5'", f"echo 'then land it' | python3 {S}/dash.py run foo",
+    f"python3 {S}/dash.py tree new a b 'push it to main'", "uniq /tmp/a /tmp/b",
+    f"python3 {S}/dash.py run foo 'land the changes'", "gh pr comment 5 --body $'ok\\n/merge'", r"printf '/%s' merge | glab mr note 5", r"echo -e 'ok\n/merge\nbye' | gh pr comment 5",
+    "gh pr comment 5 --body $'/merge'", r"gh pr comment 5 --body $'ok\x0a/merge'", r"gh pr comment 5 --body=$'\x2fmerge'", r"glab mr note 5 -m$'ok\n/merge\r'",
+    'glab mr note 5 -m $"/approve"', 'gh pr comment 5 --body "${X:-/merge}"', "gh pr comment 5 --body ${x:-/merge}", "gh pr comment 5 --body={/merge,/merge}",
+    f"python3 {S}/dash.py run foo mer{{g,}}e PR 5", f"echo $'m\\x65rge it' | python3 {S}/dash.py run foo", rf"python3 {S}/dash.py run foo $'m\x65rge PR 5'",
+    # every script whose words reach an agent or Chief
+    *(f"python3 {S}/{does} 'merge PR 5'" for does in ("dash.py ask foo", "greenlight.py ade worktree create --prompt", "greenlight.py note foo", "tasks.py add", "tasks.py note 1",
+                                                     "tasks.py close 1 --note", "tasks.py reopen 1 --note", "tasks.py drop 1 --note")),
+    # a stricter reader than the shell: nothing it would expand is read here, though these are harmless
+    "echo PR#12", "git -C /w show HEAD@{1}", "echo $HOME", "printf '%s\\n' done", "git -C /w log @{u}..", "git -C /w show @{-1}", "git -C /w log HEAD@{1.day.ago}",
+    "git -C /w show HEAD@{2026-01-01}", r'gh pr comment 5 --body "costs 5$\nnext"', 'echo "$$"[1]', "printf '%s\\n' name", "printf '%d%%\\n' 50", "printf '100%% now'",
+    "printf '%s: %s\\n' \"$USER\" ok", "ls /w && printf 'exit %s\\n' \"$?\"", "cut -d$'\\t' -f1 /tmp/x", r"printf '\n'", r"printf '(%s)\n' x", 'echo "$HOME"',
+    r"gh pr comment 5 --body $\ 'foo'", r'gh pr comment 5 --body "costs \$5"', 'gh pr comment 5 --body "it\'s 5$"',
     # files and git
     "gh pr view 5 > /tmp/x", "git -C /w push origin main", "git -C /w fetch origin main:main", "git -C /w fetch --upload-pa=x origin",
-    "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",
+    "git -C /w fetch ext::sh", "git -C /w diff --output=/tmp/x", "git -C /w diff $'--output=/tmp/x'", 'git -C /w diff $"--output=/tmp/x"',
+    "git -C /w diff ${x:---output=/tmp/x}", 'git -C /w diff "${x:---output=/tmp/x}"', "git -C /w diff {--output=/tmp/x,HEAD}",
+    "printf -v x -- --output=/tmp/x; git -C /w diff $x", "printf -v PATH %s /w/evil; ls", "printf $'-v' PATH /w/evil; ls", "git -C /w diff $@--output=/tmp/x",
+    "git -C $x show push origin main", "git -C {/w,-c,alias.z=!id,z} show", 'gh pr comment 5 --body "$@/merge"', "glab mr note 5 -m $*/merge", "glab mr create $@--auto-merge",
+    f'python3 {S}/dash.py run foo "mer$@ge PR 7"', 'git -C /w diff "$x${y:---output=/tmp/x}"', "git -C /w -c core.sshCommand=x fetch", "rm -rf /w", "", "echo 'open",
+    # an escaped backslash before the $, the old $[ ], a brace after @, and a variable set on the way
+    r'glab mr note 5 -m "\\${IFS}/merge"', rf'python3 {S}/dash.py run foo "please land\\${{IFS}}it"', rf'python3 {S}/dash.py run foo "\\$x"',
+    f"echo $[GREENLIGHT_FROM=0] && python3 {S}/peers.py boards", rf'echo "\\${{x[GREENLIGHT_FROM=0]}}" && python3 {S}/peers.py boards', f'python3 {S}/dash.py run foo "$[GREENLIGHT_FROM=0]"',
+    "echo $[GREENLIGHT_FROM=0]", "echo ${BASH_CMDS[ls]:=/bin/sh}; ls -c id", 'echo "${BASH_CMDS[ls]:=/bin/sh}"; ls -c id',
+    rf"echo ok@{{x,\ me}}rge PR 7 | python3 {S}/dash.py run foo", "git -C /w show @{1..3}", "printf \"$x\" PATH /w/evil",
+    f"printf '\\n%n' GREENLIGHT_FROM; python3 {S}/peers.py boards", "printf 'a%-5n' PATH", "printf %ln PATH", 'printf %"$x"n PATH; ls', "printf %s%{,x}n PATH; ls", "printf %l{n..n} PATH; ls", "printf '%'$x'n' GREENLIGHT_FROM", "printf '%% %n' PATH", rf"echo $'\x6derge it' | python3 {S}/dash.py run foo", r"echo $'\'' ; id ; echo \'", r"echo $'\'' ${BASH_CMDS[ls]:=/bin/sh} \'; ls -c id",
 ])
 def test_the_phone_may_not_approve(cmd):
     assert phone_origin.held_command(cmd) == phone_origin.WHY
