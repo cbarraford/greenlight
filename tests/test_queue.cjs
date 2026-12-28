@@ -2072,7 +2072,14 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   }, [guardPuck, stalePing, t0 + 76]);
   assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-stale", "w:guard-verifier-rm"], "stale older ping does not hide newer agent wait");
 
-  for (const [kind, agentType] of [["command", "codex"], ["question", "claude"], ["plan", "claude"]]) {
+  const kindlessPing = {...longPing, id: "q-kindless", kind: undefined, ws: ["guard-verifier-rm"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [guardPuck, kindlessPing, t0 + 78]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-kindless", "w:guard-verifier-rm"], "kindless multi-paragraph ping does not hide waiting agent");
+
+  for (const [kind, agentType] of [["command", "codex"], ["question", "claude"], ["plan", "claude"], ["edit", "claude"], ["permission", "codex"]]) {
     const interPuck = {...boardPuck, full_send: kind === "question", agent: {...boardPuck.agent, type: agentType, asking: {agent: agentType, kind, text: "Approve?"}}};
     const agPing = {...longPing, id: `q-ag-${kind}`, kind: "agent-waiting", ws: ["board-ws"]};
     await page.evaluate(([p, q, t]) => {

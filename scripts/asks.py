@@ -76,8 +76,9 @@ def _label(v):
 # ---- the situation
 
 def _stage_label(step, mr):
-    if step == "ci_green" and isinstance(mr, dict) and mr.get("pipeline") == "failed":
-        return "CI failed"
+    if step == "ci_green":
+        pl = mr.get("pipeline") if isinstance(mr, dict) else None
+        return "CI failed" if pl == "failed" else "CI pending" if pl != "success" else "CI passed"
     return str(step or "").replace("_", " ")
 
 
@@ -94,21 +95,6 @@ def _stages(row):
             return f"{label} (stage {keys.index(step) + 1} of {len(keys)})", keys
         return label, keys
     return label, []
-
-
-def stage_line(row, *, steps=None, idx=None):
-    """Single backend source for a workspace's human-readable stage line (e.g. 'reviewed (stage 2 of 4)')."""
-    clean = decisions.clean_row(row) if isinstance(row, dict) else {}
-    step = (clean.get("next") or {}).get("step") or ""
-    if not step or step == "freeform":
-        return ""
-    mr = clean.get("mr") if isinstance(clean.get("mr"), dict) else {}
-    label = _stage_label(step, mr)
-    if isinstance(steps, list) and steps:
-        pos = idx if isinstance(idx, int) and 0 <= idx < len(steps) else (steps.index(step) if step in steps else -1)
-        if pos >= 0:
-            return f"{label} (stage {pos + 1} of {len(steps)})"
-    return _stages(row)[0]
 
 
 def pr_state(row):
@@ -153,9 +139,6 @@ def pr_state(row):
     summary = " · ".join(bits)
     target = mr.get("target_branch")
     return f"{summary} → {target}" if summary and target else summary
-
-
-_pr_state = pr_state
 
 
 def _read_whole_said(path):
@@ -340,19 +323,22 @@ def _text(row, f, q):
     ) if x)
     agent_summary = str(q.get("agent") or "").strip()
     whole_agent = str((f.get("agent") or {}).get("last_message") or "").strip()
+    combined_raw = "\n\n".join(x for x in (head, now) if x)
+    agent_in_raw = bool(whole_agent) and (whole_agent in combined_raw or whole_agent in (f.get("greenlight_says") or ""))
     agent_parts = []
     if agent_summary:
         agent_parts.append(f"Its agent says: {agent_summary}")
-        if whole_agent and whole_agent not in agent_summary and whole_agent not in now and whole_agent not in head:
+        if whole_agent and whole_agent not in agent_summary and not agent_in_raw:
             agent_parts.append(f"Its agent's last message:\n{whole_agent}")
-    elif whole_agent and whole_agent not in now and whole_agent not in head:
+    elif whole_agent and not agent_in_raw:
         agent_parts.append(f"Its agent says: {whole_agent}")
     parts = [head,
              meta_lines,
              now, f"Why you: {q['why_you']}" if q.get("why_you") else "",
              "Tried:\n" + "\n".join(f"- {x}" for x in q["tried"]) if q.get("tried") else "", f"Checks: {q['checked']}" if q.get("checked") else "",
-             *agent_parts, f"Recommended: {q['because']}" if q.get("because") else "",
+             *agent_parts,
              "If you pick:\n" + "\n".join(f"- {a['label']}: {a['does']}" for a in q["answers"] if a.get("does")) if any(a.get("does") for a in q["answers"]) else "",
+             f"Recommended: {q['because']}" if q.get("because") else "",
              url if url and url not in head and url not in now else ""]
     return "\n\n".join(p for p in parts if p)
 
@@ -1045,6 +1031,8 @@ def fire_deadlines(rows, now=None, *, full=True):
         if not autonomy.deadline_eligible(slug) or slug not in opted:
             continue
         choice_text, first_act = _deadline_first(rec)
+        if rec.get("full_send") is False and first_act is not None and (not rec.get("options") or first_act.get("id") != "o0"):
+            continue
         native0 = (rec.get("options") or [None])[0]
         if not choice_text or not autonomy.deadline_option_allowed(
                 choice_text, rec.get("question") or "", first_act=first_act, raw=rec.get("raw") or "", native_option=native0):
@@ -1215,7 +1203,7 @@ def run_answers(rows, now=None, *, full=True):
             continue
         if act and act["id"] in OWN and row and not row.get("_stale_forge") and (
                 (via != "auto" or rec.get("loop_breaker") or fullsend.is_member(row))
-                and not (via == "deadline" and act["id"] in ACTING and rec.get("full_send") is False)):
+                and not (via == "deadline" and rec.get("full_send") is False and (not rec.get("options") or act["id"] != "o0"))):
             if _awaits_push_yes(rec, row, act):
                 continue
             if msg := _run_one_answer(rec, row, act, now_ts):

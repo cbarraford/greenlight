@@ -896,7 +896,6 @@ def _dashboard_puck(
     page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
     import asks as _asks  # noqa: PLC0415
-    stage_line = _asks.stage_line(r, steps=steps, idx=idx)
     pr_state = _asks.pr_state(r)
     puck: dict[str, Any] = {
         "name": r["name"],
@@ -912,7 +911,6 @@ def _dashboard_puck(
         "steps": steps,
         "step_index": idx,
         "step": r["next"]["step"],
-        **({"stage_line": stage_line} if stage_line else {}),
         **({"pr_state": pr_state} if pr_state else {}),
         **({"step_meta": step_meta} if step_meta else {}),
         "owner": r["next"]["owner"],

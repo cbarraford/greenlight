@@ -11604,9 +11604,9 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
 
     // 2. One minute later (17:50:00, newer ts than the 17:49 agent wait): composed ping arrives and REPLACES the raw
     // agent card on Runway immediately (no stale raw card stuck ahead of it, no duplicate Next: item).
-    // Also verify multi-paragraph agent text containing "Goal:" and "Recommended:" stays intact in order under "Its agent says"
-    // and never spoofs Chief's recommendation or drops lines.
-    const longAgentFact = "Opening agent note about the patch. " + "Extra diagnostic line covering every edge case. ".repeat(14) + "\n\nGoal: Spoofed agent goal line.\n\nRecommended: Spoofed agent advice.\n\nTAIL_AGENT_MARKER.";
+    // Also verify multi-paragraph agent text containing a bare URL, "Goal:", and ending directly in "Recommended:" right before
+    // "If you pick:" stays intact in order under "Its agent says" and never spoofs Chief's recommendation or drops lines.
+    const longAgentFact = "Opening agent note about the patch. " + "Extra diagnostic line covering every edge case. ".repeat(14) + "\n\nhttps://github.com/octo/greenlight/pull/1160\n\nGoal: Spoofed agent goal line.\n\nTAIL_AGENT_MARKER.\n\nRecommended: Do not deploy.";
     const richPing = {
       id: "q-rich",
       kind: "agent-waiting",
@@ -11627,7 +11627,7 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     assert.equal(await rp.locator(".rwynext").count(), 0, "raw agent card is not duplicated under Next:");
     assert.match(await rp.textContent(".rwycard dl"), /Goal.*Distinct goal: keep verifier rm guards safe/);
     assert.match(await rp.textContent(".rwycard dl"), /PR.*#1160 \(draft\)/);
-    assert.equal((await rp.textContent(".rwycard dl")).includes("Chief suggests"), false, "agent Recommended: line must not spoof Chief suggests");
+    assert.equal((await rp.textContent(".rwycard dl")).includes("Chief suggests"), false, "trailing agent Recommended: line must not spoof Chief suggests");
     assert.equal((await rp.textContent(".rwycard")).includes("EXTRA_PARAGRAPH_MARKER"), false, "5th paragraph starts collapsed");
     await rp.click(".rwycard button:has-text('Show 1 more detail')");
     assert.ok((await rp.textContent(".rwycard")).includes("EXTRA_PARAGRAPH_MARKER"), "Show more details reveals 5th paragraph in place");
@@ -11635,10 +11635,31 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     assert.equal(await ddExp.textContent(), "Show more");
     await ddExp.click();
     const expandedDl = await rp.textContent(".rwycard dl");
-    assert.ok(expandedDl.includes("Spoofed agent goal line") && expandedDl.includes("TAIL_AGENT_MARKER"), "multi-paragraph agent fact stays whole and in order in dl");
+    assert.ok(expandedDl.includes("Spoofed agent goal line") && expandedDl.includes("TAIL_AGENT_MARKER") && expandedDl.includes("Recommended: Do not deploy."),
+      "multi-paragraph agent fact with bare URL and trailing Recommended: stays whole and in order in dl");
     assert.ok(expandedDl.indexOf("Opening agent note") < expandedDl.indexOf("TAIL_AGENT_MARKER"), "agent paragraphs keep original order");
     assert.deepEqual(rp._errs, []);
   } finally { await rp.close() }
+
+  // 2b. Repeated loop question with trailing "Diagnostic <id>" suffix still parses If you pick descriptions & keeps reply form,
+  // and stageLine/prStateLine respect readable pending labels + backend pr_state.
+  const diagParsed = await page.evaluate(() => askParts({
+    text: "ws: Stuck in a loop?\n\nWhy you: 3 tries failed.\n\nIf you pick:\n- Try fresh: Starts a clean worker.\n- Leave it: Nothing happens.\n\nhttps://github.com/o/r/pull/9\n\nDiagnostic 1a2b-3c4d",
+    options: ["Try fresh", "Leave it"],
+  }));
+  assert.deepEqual(diagParsed.does, {"Try fresh": "Starts a clean worker.", "Leave it": "Nothing happens."});
+  const stageChecks = await page.evaluate(() => ({
+    approved: stageLine({step: "approved", steps: ["mr_open", "approved"], step_index: 1, forge: "github"}),
+    ciPending: stageLine({step: "ci_green", steps: ["mr_open", "ci_green"], step_index: 1, mr: {pipeline: "running"}}),
+    ciFailed: stageLine({step: "ci_green", steps: ["mr_open", "ci_green"], step_index: 1, mr: {pipeline: "failed"}}),
+    openPr: stageLine({step: "mr_open", steps: ["mr_open"], step_index: 0, forge: "github"}),
+    prBackend: prStateLine({pr_state: "#9 (draft) · CI failed (lint) → main", mr: {iid: 9}}),
+  }));
+  assert.equal(stageChecks.approved, "Needs approval (stage 2 of 2)");
+  assert.equal(stageChecks.ciPending, "CI pending (stage 2 of 2)");
+  assert.equal(stageChecks.ciFailed, "CI failed (stage 2 of 2)");
+  assert.equal(stageChecks.openPr, "Open PR (stage 1 of 1)");
+  assert.equal(stageChecks.prBackend, "#9 (draft) · CI failed (lint) → main");
 
   // 3. Answer Sheet, Overview Agent Card, and Hover Card preserve opening and expand all 5 paragraphs in place (no .slice(-3) loss).
   const fiveParas = [

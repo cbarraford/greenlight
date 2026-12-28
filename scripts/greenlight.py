@@ -2079,15 +2079,15 @@ def _clip_words(text, limit):
 
 
 def _closing_question(text, limit):
-    """One-line summary for waiting actions: keep the closing question sentence when a long paragraph exceeds limit."""
+    """One-line summary for waiting actions: keep the closing request/question sentence when a long paragraph exceeds limit."""
     s = " ".join(str(text or "").split())
     if len(s) <= limit:
         return s
     sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", s) if x.strip()]
+    if sents and REPLY_ASKS_RE.search(sents[-1]):
+        return _clip_words(sents[-1], limit)
     last_q = next((x for x in reversed(sents) if x.endswith("?")), "")
-    if last_q:
-        return _clip_words(last_q, limit)
-    return _clip_words(s, limit)
+    return _clip_words(last_q or s, limit)
 
 
 def waiting_action(ag, where=""):
@@ -4292,8 +4292,8 @@ def _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reus
         if not acts or not shown:
             return None
         first_label, first_act = shown[0], acts[0]
-        if q.get("full_send") is False and (not q.get("options") or first_act.get("id") in _mod("asks").ACTING):
-            return None  # non-Full-send workspaces never gain a deadline from model-synthesized options/actions
+        if q.get("full_send") is False and (not q.get("options") or first_act.get("id") != "o0"):
+            return None  # non-Full-send workspaces never gain a deadline from model-synthesized options/actions (incl. leave)
         native0 = (q.get("options") or [None])[0]
         question = decisions_mod.split_options(q["text"])[0]
         if not autonomy_mod.deadline_option_allowed(first_label, question, first_act=first_act, raw=q.get("raw") or text, native_option=native0):

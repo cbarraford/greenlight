@@ -2357,12 +2357,15 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     r["next"] = {"owner": "me", "step": "ci_green", "action": "Fix CI"}
     (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
 
-    # 1. Single backend stage/PR source: ci_green + failed pipeline says "CI failed", never "CI pending"
-    assert asks.stage_line(r, steps=["mr_open", "ci_green", "merge"], idx=1) == "CI failed (stage 2 of 3)"
+    # 1. Stage/PR formatting: ci_green + failed -> "CI failed", ci_green + running -> "CI pending" (never raw "ci green")
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "ci_green", "merge")]})
+    assert asks._stages(r)[0] == "CI failed (stage 2 of 3)"
     assert "CI failed (lint)" in asks.pr_state(r)
+    r_run = {**r, "mr": {**r["mr"], "pipeline": "running"}}
+    assert asks._stages(r_run)[0] == "CI pending (stage 2 of 3)"
 
-    # 2. Opted-in deadline on agent-waiting outside Full send must NOT attach a deadline or execute a model-synthesized tell action
-    monkeypatch.setattr(autonomy, "settings", lambda *a, **kw: {"deadline": ["agent-waiting"], "rounds": ["09:00"]})
+    # 2. Opted-in deadline outside Full send must NOT attach a deadline or settle a model-synthesized tell OR leave action
+    monkeypatch.setattr(autonomy, "settings", lambda *a, **kw: {"deadline": ["agent-waiting", "task-stalled"], "rounds": ["09:00"]})
     monkeypatch.setattr(autonomy, "next_round_at", lambda *a, **kw: (int(time.time()) + 60, "09:00"))
     say["out"] = _reply(
         question="Tell agent to continue?",
@@ -2376,18 +2379,29 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     assert res_dl and res_dl.get("asked") and "auto" not in res_dl
     dl_rec = decisions.load()[-1]
     assert not dl_rec.get("deadline"), "synthesized tell action outside Full send must never receive a deadline"
-    # Even if a deadline record somehow existed on a non-Full-send ACTING action, run_answers must refuse to execute it
+    # Even if a deadline somehow exists on a non-Full-send record with a synthesized first act, fire_deadlines must not settle it
     with decisions.book() as recs:
         recs[-1]["deadline"] = {"at": int(time.time()) - 10, "label": "09:00", "choice": "Continue"}
-        recs[-1]["answer"] = "Continue"
-        recs[-1]["answer_via"] = "deadline"
-        recs[-1]["answered"] = int(time.time()) - 5
     did_calls: list = []
     monkeypatch.setattr(asks, "_do", lambda *a, **kw: did_calls.append(a))
     asks.run_answers([r])
-    assert not did_calls, "run_answers must never execute a deadline ACTING action outside Full send"
+    assert not did_calls and decisions.is_open(decisions.load()[-1]), "fire_deadlines must not settle or run synthesized deadline outside Full send"
 
-    # 3. Tier-2 suggest and proposal learning survive composition outside Full send
+    # Model putting synthesized `leave` first on a non-Full-send ping whose native options are Retry | Split it must also get no deadline
+    say["out"] = _reply(
+        question="Leave or retry?",
+        answers=[
+            {"id": "leave", "label": "Leave it", "does": "Does nothing."},
+            {"id": "o0", "label": "Retry", "does": "Retries once."},
+        ],
+        confidence=0.9,
+    )
+    res_leave = greenlight.ping("footer: stalled?\nOptions: Retry | Split it", key="@dl-leave-non-fs", ws=[r["id"]], kind="task-stalled", dedupe=False)
+    assert res_leave and res_leave.get("asked")
+    assert not decisions.load()[-1].get("deadline"), "synthesized leave first outside Full send must not attach a deadline"
+
+    # 3. Tier-2 suggest and proposal learning survive composition outside Full send (and missing choice returns None)
+    assert greenlight._suggest_for_composed({"tier": 2, "choice": "Other", "index": 0}, ["Mark ready", "Leave it"]) is None
     prop = {"tier": 2, "choice": "Mark ready", "index": 0, "prob": 0.85, "count": 6, "agree": 5}
     monkeypatch.setattr(autonomy, "quiet_propose", lambda *a, **kw: dict(prop))
     say["out"] = ""  # plain fallback keeps native options ["Mark ready", "Leave it"]
@@ -2406,6 +2420,7 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     assert ade_common.said_hash(kept) == ade_common.said_hash(huge)
     assert greenlight.ask_para(kept) == "Should we ship A or B?"
     assert greenlight._closing_question("Long preamble. " + ("detail. " * 80) + "Should we merge now?", 120) == "Should we merge now?"
+    assert greenlight._closing_question("Should I use A? " + ("detail. " * 40) + "Tell me which database to delete.", 120) == "Tell me which database to delete."
 
 
 def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(tmp_path, monkeypatch):
