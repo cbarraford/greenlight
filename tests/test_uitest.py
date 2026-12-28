@@ -3665,16 +3665,21 @@ def verify_coming_back(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     on = "document.body.classList.contains('hascback')"
     arrive = "(() => { dispatchEvent(new Event('blur')); ui.back.left = Date.now() - 7200e3; dispatchEvent(new Event('focus')); return true })()"
     try:
-        o = json.loads(orig)
-        row = next(r for r in o["rows"] if r["name"] == name)
-        row["mr"] |= {"state": "merged", "merged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))}
-        scan.write_text(json.dumps(o))
         ui1.wait_for("dashboard", "ui.back.begun && !ui.back.reqs.size", timeout=20)
         ui1.eval("dashboard", "ui.back.told = Date.now()")  # leaving saves a last visit of its own: not over the one written here
         time.sleep(1)
-        visit.write_text(json.dumps({"seen": int(time.time()) - 7200}))
-        assert ui1.eval("dashboard", arrive)["ok"]
-        ui1.wait_for("dashboard", f"{on} && document.getElementById('cback').innerText.includes('{name} merged')", timeout=20)
+        shown = f"{on} && document.getElementById('cback').innerText.includes('{name} merged')"
+        for _ in range(5):  # the scan just after launch may write last.json over the merge: put it back and arrive again
+            o = json.loads(orig)
+            row = next(r for r in o["rows"] if r["name"] == name)
+            row["mr"] = {**(row["mr"] or {}), "state": "merged", "merged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))}
+            scan.write_text(json.dumps(o))
+            visit.write_text(json.dumps({"seen": int(time.time()) - 7200}))
+            assert ui1.eval("dashboard", arrive)["ok"]
+            with contextlib.suppress(TimeoutError):
+                ui1.wait_for("dashboard", shown, timeout=5)
+                break
+        ui1.wait_for("dashboard", shown, timeout=5)
         assert ui1.eval("dashboard", "!document.getElementById('bar-dq')")["result"] is True, "the bell is back"
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
