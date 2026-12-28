@@ -137,7 +137,7 @@ private struct Talk: View {
         }
         .defaultScrollAnchor(lines?.isEmpty == false ? .bottom : .top)
         .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
-        .id(lines == nil)  // the anchor counts when a scroll view first appears, so the conversation gets one of its own
+        .id(lines?.isEmpty != false)  // the anchor counts when a scroll view first appears, so a conversation gets one of its own, also after an empty one
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {

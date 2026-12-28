@@ -284,6 +284,16 @@ class Control:
         with phone_chief._thread() as doc:
             doc["messages"].append({"id": "x:unsure-1", "kind": "you", "text": text, "at": time.time(), "starting": True})
 
+    def talked(self, **_):
+        """A long conversation, had from another phone."""
+        import phone_chief  # noqa: PLC0415
+        with phone_chief._thread() as doc:
+            for i in range(1, 13):
+                turn = f"{i:032x}"
+                reply = {"turn": turn, "rev": 1, "state": "done", "text": f"Reply {i} of 12.", "status": "", "steps": [], "options": [], "approvals": [],
+                         "model": "", "accepted": False, "took": True}
+                doc["messages"].append({"id": f"x:talked-{i}", "kind": "you", "text": f"Question {i} of 12", "at": time.time(), "turn": turn, "reply": reply})
+
     def limit(self, **_):
         """Chief turns down what's approved next: its approvals are gone."""
         import phone_chief  # noqa: PLC0415

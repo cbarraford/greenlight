@@ -39,6 +39,19 @@ import XCTest
         see(text("Ask about your goals"))
     }
 
+    /// The phone remembers the conversation as empty; meanwhile another one had a long talk.
+    func testAConversationThatWasEmptyOpensAtItsEnd() throws {
+        try chief()
+        see(text("Ask about your goals"))
+        app.terminate()
+        try host("talked")
+        relaunch([])
+        app.tabBars.buttons["Chief"].tap()
+        see(text("Reply 1 of 12."))
+        try until("the conversation opens at its end", 10) { text("Reply 12 of 12.").isHittable }
+        XCTAssertFalse(text("Reply 1 of 12.").isHittable, "all of it fits, so this shows nothing")
+    }
+
     func testAllowAndDeny() throws {
         try chief()
         write("Please add a task")
