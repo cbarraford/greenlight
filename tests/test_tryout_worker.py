@@ -223,9 +223,6 @@ def test_windowless_hosts_take_no_jobs_that_open_the_app(env):
         # A failover with only such hosts left finds none, rather than running the app on this machine.
         assert tryout.select_remote_host(["spare"], cfg, pool="gui", needs_window=True) == ""
         assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": []}, pool="gui", needs_window=True) == "spare"
-        # Listed as the only host, it still gets no app UI tests.
-        cfg.update(host="spare", hosts=[])
-        assert (pick(["test-ios"]), pick(["test-ui"])) == ("spare", "local")
     # On that Mac itself its name becomes "local": a failover there finds no host either.
     with mock.patch.object(tryout, "_is_this_machine", side_effect=lambda h: h == "spare"):
         assert tryout.select_remote_host(["local"], cfg, pool="gui", needs_window=True) == ""
@@ -250,6 +247,30 @@ def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_pa
          mock.patch.object(tryout, "_is_this_machine", return_value=False):
         assert run(["test-ui"]) == ["mini"]
         assert run(["test-ios"]) == ["mini", "spare"]
+
+
+@pytest.mark.parametrize("here", [False, True])
+def test_with_no_desktop_on_any_host_the_app_opens_nowhere(env, tmp_path, monkeypatch, here):
+    home, tryout, _ = env
+    (home / "config.json").write_text(json.dumps({"tryout": {"host": "spare", "windowless_hosts": ["spare"], "allow_workers": False}}))
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    ran = []
+
+    def fake(where, gates, shots):
+        ran.append((where, gates, shots))
+        return {"ok": True, "gates": [{"name": g, "ok": True} for g in gates], "unproven": []}
+
+    def run(**kw):
+        ran.clear()
+        return tryout.run_tryout(cwd=tmp_path, use_cache=False, reuse_ci=False, want_screenshots=True, out_dir=str(tmp_path / "out"), **kw)
+
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=lambda h, _r, _o, g, _t, _rr, _c, _f, shots, **_k: fake(h, g, shots)), \
+         mock.patch.object(tryout, "exec_local", side_effect=lambda **k: fake("local", k["gates"], k["want_screenshots"])), \
+         mock.patch.object(tryout, "_is_this_machine", return_value=here):
+        b = run(gates_override=["typecheck", "test-ui"])
+        assert ran == [("local" if here else "spare", ["typecheck"], False)]
+        assert [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`", "screenshots"]
+        assert run(gates_override=["test-ui"], require=True)["ok"] is False and not ran
 
 
 # ---- 4. 08:30 mid-job cutoff: windowed stops & reroutes, windowless finishes ----

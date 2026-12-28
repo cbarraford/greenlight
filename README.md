@@ -285,6 +285,8 @@ List it in `tryout.hosts` in `config.json`, beside the main one in `tryout.host`
 "tryout": {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"]}
 ```
 
+If no host has a desktop, the other jobs don't run and are reported as unproven. Naming a host with `--host` skips this rule.
+
 ### Use your Mac as a second test host
 
 When Greenlight runs on a remote host (with a primary test Mac in `tryout.host`), your own Mac can join `tryout.py` as a second test host with no inbound SSH (Remote Login stays off):

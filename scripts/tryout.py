@@ -2000,7 +2000,7 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
     hosts = configured_hosts(cfg)
     has_workers = any(tryout_worker.is_worker_host(h) for h in hosts)
-    if gates_need_mac and (len(hosts) > 1 or has_workers or cfg.get("windowless_hosts")):
+    if gates_need_mac and (len(hosts) > 1 or has_workers):
         pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
         if has_workers or cfg.get("windowless_hosts"):
             win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
@@ -2013,6 +2013,19 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     if gates_need_mac and plan["host"] == "local":
         return _resolve_host("", cfg, True)
     return validate_host(plan["host"])
+
+
+def _drop_windowed(host: str, cfg: dict[str, Any], gates: list[str], want_screenshots: bool) -> tuple[list[str], bool, list[str]]:
+    """What can still run, and what can't be proven, when no configured host has a desktop: the app never opens here instead."""
+    if host or not cfg.get("windowless_hosts"):
+        return gates, want_screenshots, []
+    hosts = _normalize_candidates(configured_hosts(cfg))
+    if not hosts or not set(hosts) <= set(_normalize_candidates(cfg["windowless_hosts"])):
+        return gates, want_screenshots, []
+    dropped = [g for g in gates if tryout_worker.needs_window([g])]
+    names = [f"gate `{g}`" for g in dropped] + (["screenshots"] if want_screenshots else [])
+    why = "not run: no test host with a desktop (tryout.windowless_hosts lists them all)"
+    return [g for g in gates if g not in dropped], False, [f"{n} {why}" for n in names]
 
 
 def _select_windowless_split_host(
@@ -2297,14 +2310,15 @@ def run_tryout(
     committed = lifestage.committed_tree(root, sha)
     cached_map, pending = _resolve_cached_gates(root, sha, built_in, tree_hash, base_sha, use_cache,
                                                eff_reuse_ci and bool(committed and tree_hash == committed), cfg)
-    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
+    pending, shots, no_desktop = _drop_windowed(host, cfg, pending, want_screenshots)
+    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
     with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:
         try:
             bundle = _execute_pending_gates(
                 chosen_host, root, local_out, pending, tier, remote_root, cfg,
-                gates_override, False, want_screenshots, eff_fail_fast,
+                gates_override, False, shots, eff_fail_fast,
                 had_mac_gates=had_mac_gates, budget_secs=budget_secs,
                 explicit_host=bool(host),
             )
@@ -2320,6 +2334,8 @@ def run_tryout(
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
     bundle = _merge_cached_into_bundle(bundle, built_in, cached_map)
+    if no_desktop:
+        bundle["unproven"] = [*(bundle.get("unproven") or ()), *no_desktop]
     if local_checks:
         remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
         _append_local_checks(bundle, root, local_checks, sha, base, remaining)
