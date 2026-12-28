@@ -13577,6 +13577,34 @@ test("Runway's decision card redraws for Show more, Show less and new goal, stag
       await p.evaluate(s => mc.update(s), snap(Object.assign(same, extra)));
       assert.ok((await card()).includes(want), `the card shows its new fact: ${want}`);
     }
+
+    // With no goal, no row under the card moves with it: only the card's own part of the signature can redraw it.
+    await p.evaluate(s => mc.update(s), snap({goal: ""}));
+    assert.equal(await p.evaluate(() => runwayGoals().goals.length), 0, "the workspace has no goal's row");
+    await p.evaluate(s => mc.update(s), snap({goal: "", step: "merge", step_index: 2}));
+    assert.ok((await card()).includes("stage 3 of 3"), "a card with no goal shows its new stage");
+
+    // Another surface's Show more leaves Runway as it is.
+    assert.equal(await p.evaluate(() => { const was = document.querySelector("#main > .rwy"); ui.fullAsk["dq:other"] = true; renderMain(); return was === document.querySelector("#main > .rwy") }), true, "the queue's Show more doesn't redraw Runway");
+
+    // The agent's words are the same, but which of them is the question changed: the card's headline, then an open row's tip.
+    const last = "Keep format A?\n\nOr switch to format B?";
+    const agent = text => ({why: "agent is waiting on your answer", agent: {state: "waiting", type: "codex", last, since: (now - 60) * 1000, asking: {agent: "codex", kind: "reply", text, cmd: ""}}});
+    await p.evaluate(([s, d]) => { mc.decisions(d); mc.update(s) }, [snap(agent("Keep format A?")), {pings: []}]);
+    assert.equal(await p.textContent(".rwycard h2"), "Keep format A?");
+    await p.evaluate(s => mc.update(s), snap(agent("Or switch to format B?")));
+    assert.equal(await p.textContent(".rwycard h2"), "Or switch to format B?", "the headline follows the question");
+    const driven = text => snap({...agent(text), full_send: true, full_send_since: now - 600, activity: [{ts: now - 300, kind: "stage", step: "ci_green", summary: "? -> ci_green/agent"}]});
+    const drive = text => p.evaluate(s => mc.update(s), driven(text));
+    await p.evaluate(d => mc.decisions(d), ask(["Chief's own question stands in for the agent's in the queue."]));
+    await drive("Keep format A?");
+    await p.click("li.rwytrack .rwyname");
+    await drive("Keep format A?");
+    const tip = () => p.evaluate(() => [...document.querySelectorAll(".rwytrail [aria-label]")].map(e => e.getAttribute("aria-label")).join("\n"));
+    const before = await tip();
+    await drive("Or switch to format B?");
+    const after = await tip();
+    assert.ok(before.includes("Keep format A?") && after.includes("Or switch to format B?"), `the open row's lanes name the question: ${after}`);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });

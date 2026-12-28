@@ -6686,7 +6686,8 @@ function rwyAskSig(it, goal, now){
     it.deadline ? dqDeadlineNote(it.deadline, now) : "", !!it.sending, !!it.reply, dqDraft(it),
     ui.dq.told[it.id] || null, askSame(it),
     it.actions.map(a => [a.label, a.detail || "", !!a.suggested, !!a.danger, !!a.disabled, !!a.keep]),
-    p ? wsContextFacts(p, {title: goalTitle(p)}) : arr(it.context), Object.keys(ui.fullAsk).filter(k => ui.fullAsk[k]),  // its goal, stage and PR lines, and what Show more opened
+    p ? wsContextFacts(p, {title: goalTitle(p)}) : arr(it.context),  // its goal, stage and PR lines
+    Object.keys(ui.fullAsk).filter(k => ui.fullAsk[k] && k.startsWith("rwy-")),  // what Show more opened on Runway
     goal?.id || "", p ? [goalTitle(p), p._runHost || "", p.path || "", p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "", p.agent?.session_id || p.agent?.sid || ""] : null];
 }
 function runwaySig(s){
@@ -6708,7 +6709,7 @@ function runwaySig(s){
       open.ps.map(q => [rwyHostKey(q), goalTitle(q), q.mr?.iid || 0, q.mr?.ref || "", open.part.get(q)?.say || "", open.chief.includes(q)]),
       openP ? [openP.name, openP._runHost || "", openP.path || "", openP.resume || null, basementTip(openP)] : null,
       openOf ? [openOf._runHost || "", openOf.full_send_status || "", openOf.asked || null, openOf.why || "",
-        asksYou(openOf), asking(openOf) ? agentFullAsk(openOf) : "", fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
+        asksYou(openOf), asking(openOf) ? [agentAsk(openOf), agentFullAsk(openOf)] : "", fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
       openP ? trailAsks(openP, open).map(x => [x.own, x.it === (find ? null : ask), rwyAskSig(x.it, open, now)]) : null,
       fsPucks().map(x => [x.name, arr(x.activity).length])] : null,
     backEl ? [ui.rwyBack?.title, ui.rwyBack?.ks] : null,
