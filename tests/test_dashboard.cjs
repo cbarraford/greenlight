@@ -722,6 +722,8 @@ test("verify: the hover card's Verify move runs its prompt; the page's facts and
 });
 
 test("hover card: the smart button on top replaces the next step; Also runs the rest; Merge asks twice", async page => {
+  // These cards are put in the corner by hand: a refresh moves one beside its hex, away from the pointer, and the page would close it before the next click
+  await page.evaluate(() => { for (const k in HC) HC[k] = 1e7 });
   await page.evaluate(() => { const p = puckOf("plan-a"); p.agent.state = "idle";
     p.mr = {iid: 12, ref: "!12", state: "opened", title: "x", target_branch: "main", web_url: "https://gl/12"};
     p.moves = [{kind: "threads", n: 2, prompt: "fix threads", own: false, repo: "widgets"}, {kind: "review", prompt: "rv", own: true, repo: "widgets"}];
@@ -1560,6 +1562,97 @@ test("Runway: a question Chief is about to answer is Chief's, in the queue and i
     await show(deciding);
     await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Which one?", options: ["A", "B"], ws: ["base"], ts: 1}]}));
     assert.equal(await p.textContent(".rwyhead h1"), "One answer needed", "a question that did reach you is yours");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a parked change Chief drives says so, counts as yours and unparks from its row", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const base = {...puck("base", "Base", "idle"), full_send: true, host: "devbox", step: "ci_green", state: "queued", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const parked = {...base, hidden: true, owner: "parked", step: "parked", action: "parked until you unpark it", sig: "k"};
+    const show = (...qs) => p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), qs), say = () => p.textContent("li.rwytrack .rwysay"), head = () => p.textContent(".rwyhead h1");
+    await show(parked);
+    assert.match(await say(), /^Parked\. Nothing happens until you unpark it/);
+    assert.notEqual(await head(), "Nothing needs you");
+    assert.match(await head(), /goal needs you/i);
+    await p.fill("#q", "unpark it");
+    assert.equal(await p.locator("li.rwytrack").count(), 1, "a search finds it by its words");
+    await p.fill("#q", "");
+    await p.dblclick("li.rwytrack button:has-text('Unpark')");
+    assert.deepEqual((await posts(p, "park")).map(m => [m.name, m.on]), [["base", false]]);
+    assert.equal(await p.locator("li.rwytrack.open").count(), 0, "the button doesn't open the row, nor does a double-click's second");
+    assert.doesNotMatch(await say(), /Parked/, "at once, before the next snapshot");
+    assert.equal(await p.locator("li.rwytrack button:has-text('Unpark')").count(), 0);
+    assert.equal(await head(), "Nothing needs you");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: parked gives way to a question, a crash and a merge, and a copy parked on the other host doesn't count", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const parked = {...puck("base", "Base", "idle"), full_send: true, hidden: true, state: "queued", step: "parked", action: "parked until you unpark it", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const show = (...qs) => p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), qs), main = () => p.textContent("#main");
+    await show({...parked, state: "crashed", sig: "c"});
+    assert.doesNotMatch(await main(), /Parked\./);
+    await show({...parked, state: "done", mr: {...parked.mr, state: "merged"}, sig: "m"});
+    assert.doesNotMatch(await main(), /Parked\./);
+    await show({...parked, hidden: false, step: "ci_green", sig: "l"}, {...parked, full_send: false, path: "/mac/base", sig: "r"});
+    assert.doesNotMatch(await main(), /Parked\./, "only the copy Chief drives says how it stands");
+    await show(parked);
+    assert.match(await main(), /Parked\./);
+    await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Which one?", options: ["A", "B"], ws: ["base"], ts: 1}]}));
+    assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on your answer/);
+    assert.equal(await p.textContent(".rwyhead h1"), "One answer needed");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a change waiting on another PR names it, and stays calm", async page => {
+  const now = Math.floor(Date.now() / 1000), p = await boot(page.context().browser(), {view: "runway", runway: JSON.stringify({seen: now - 7200, at: 1})});
+  try {
+    const base = {...puck("base", "Base", "idle"), full_send: true, state: "queued", step: "verified", owner: "dependency", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    for (const [over, said] of [
+      [{action: "waiting on #12, #13 to merge first"}, "Waiting on #12, #13 to merge"],
+      [{action: "waiting on #12 to merge first (the goal says after #12)"}, "Waiting on #12 to merge"],
+      [{owner: "agent", action: "Verify", full_send_status: "Waiting on sibling · stacked on b-two (#12), which an agent is still changing; rebasing or re-verifying now would only be redone after it"}, "Waiting on #12, which an agent is still changing"],
+      [{owner: "agent", action: "Verify", full_send_status: "Waiting on sibling · stacked on b-two, which an agent is still changing; rebasing or re-verifying now would only be redone after it"}, "Waiting on b-two, which an agent is still changing"],
+      [{action: "targets b-two: waiting on !12 to merge first"}, "Waiting on !12 to merge"],
+      [{owner: "parked", step: "parked", hidden: true, auto_parked: true, action: "parked until #12 merges"}, "Waiting on #12 to merge"],
+    ]) {
+      await p.evaluate(q => mc.update({ts: 1, scanned: 1, pucks: [q]}), {...base, ...over, sig: said + over.action});
+      assert.ok((await p.textContent("li.rwytrack .rwysay")).startsWith(said), await p.textContent("li.rwytrack .rwysay"));
+      assert.equal(await p.textContent(".rwyhead h1"), "Nothing needs you");
+      assert.equal(await p.locator("li.rwytrack button:has-text('Unpark')").count(), 0, "nothing to unpark: it comes back by itself");
+    }
+    assert.equal(await p.textContent("li.rwytrack .rwysay"), "Waiting on #12 to merge");
+    const steps = ["mr_open", "reviewed", "ci_green", "verified", "merge"], move = (ago, a, b) => ({ts: now - ago, kind: "stage", ok: true, summary: `1.0 ${a}/agent → 2.0 ${b}/agent`});
+    const back = {...base, steps, step: "reviewed", step_index: 1, activity: [move(600, "verified", "reviewed"), move(9000, "mr_open", "verified")]};
+    await p.evaluate(q => mc.update({ts: 1, scanned: 1, pucks: [q]}), {...back, owner: "agent", action: "Review", sig: "back"});
+    assert.match(await p.textContent("li.rwytrack .rwysay"), /^Sent back to Review/, "the fixture did go back");
+    await p.evaluate(q => mc.update({ts: 1, scanned: 1, pucks: [q]}), {...back, action: "waiting on #12 to merge first", sig: "back2"});
+    assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on #12 to merge/, "what it waits on says more than that it went back");
+    assert.equal(await p.locator("li.rwytrack .d.k-back").count(), 0);
+    for (const [q, n] of [["waiting on #12", 1], ["sent back", 0]]) { await p.fill("#q", q); assert.equal(await p.locator("li.rwytrack").count(), n, q) }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: of one PR in two workspaces, a parked copy never speaks for the one still moving", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const live = {...puck("base", "Base", "idle"), full_send: true, step: "ci_green", state: "queued", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const parked = {...live, name: "base-copy", path: "/x/base-copy", hidden: true, owner: "parked", step: "parked", state: "quiet", action: "parked until you unpark it"};
+    for (const pucks of [[live, parked], [parked, live]]) {
+      await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), pucks.map(q => ({...q, sig: q.name + pucks[0].name})));
+      assert.deepEqual([await p.locator("li.rwytrack").count(), await p.textContent(".rwyhead h1"), await p.locator("li.rwytrack button:has-text('Unpark')").count()], [1, "Nothing needs you", 0]);
+      assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on checks/);
+    }
+    const waiting = {...live, hidden: true, owner: "dependency", auto_parked: true, action: "waiting on #12 to merge first"};  // it comes back by itself, so it isn't stopped either
+    for (const pucks of [[waiting, parked], [parked, waiting]]) {
+      await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), pucks.map(q => ({...q, sig: "w" + q.name + pucks[0].name})));
+      assert.deepEqual([await p.textContent("li.rwytrack .rwysay"), await p.textContent(".rwyhead h1"), await p.locator("li.rwytrack button:has-text('Unpark')").count()], ["Waiting on #12 to merge", "Nothing needs you", 0]);
+    }
+    await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), [{...parked, name: "base", path: live.path, sig: "p1"}, {...parked, sig: "p2"}]);
+    await p.click("li.rwytrack button:has-text('Unpark')");
+    assert.deepEqual((await posts(p, "park")).map(m => [m.name, m.on]), [["base", false]], "both parked: the row's own");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
@@ -8604,9 +8697,9 @@ test("usage pop-up Reset is capability-gated, confirms with disclosures, cancels
 });
 
 // ---------- the agent log view, phases 2-3 (issue 191) ----------
-const LOGNOW = Date.now();
 function paneLog(){  // a Claude Code pane: two prompts, tool calls with output, two failing lines
-  let i = 0; const L = (min, text) => ({id: `mc-s1.g0:${i++}`, role: "line", text, ts: LOGNOW - min * 60e3, kind: "pane"});
+  const now = Date.now();  // per test: a run slower than a few minutes would age a file-wide one past what the tests expect
+  let i = 0; const L = (min, text) => ({id: `mc-s1.g0:${i++}`, role: "line", text, ts: now - min * 60e3, kind: "pane"});
   return [
     L(22, "> Fix the flaky retry test"),
     L(21, "⏺ Bash(pytest -q -k retry)"), ...Array.from({length: 34}, (_, k) => L(20.9, `  case_${k} PASSED`)),
@@ -8625,7 +8718,8 @@ async function openLog(page, entries = paneLog(), extra = {}){
 const visibleTexts = page => page.$$eval("#aout-list > [data-id]:not([hidden]) .aotx", es => es.map(e => e.textContent));
 
 test("log view: tool calls and prompts fold, a long finished call starts folded, Fold all folds every section", async page => {
-  await openLog(page);
+  const base = paneLog();
+  await openLog(page, base);
   assert.equal(await page.locator("#aout-list > .sec").count(), 4, "each tool call is a section header");
   assert.equal(await page.locator("#aout-list > .turn").count(), 2, "each prompt starts a turn");
   assert.match(await page.textContent("#aout-list > .sec >> nth=0"), /34 lines/, "a header says how much it holds");
@@ -8654,7 +8748,7 @@ test("log view: tool calls and prompts fold, a long finished call starts folded,
   assert.equal(await page.locator("#aout-list > [data-id][hidden]").count(), 0, "Unfold all shows everything");
   // a refresh appends without undoing any of it
   await page.click("#aout-list > .sec >> nth=1 >> .aofold");
-  const e = paneLog(); e.push({id: "mc-s1.g0:99", role: "line", text: "  ⎿  pushed", ts: Date.now(), kind: "pane"});
+  const e = [...base, {id: "mc-s1.g0:99", role: "line", text: "  ⎿  pushed", ts: Date.now(), kind: "pane"}];
   await nextPoll(page, 2);
   await page.evaluate(r => mc.transcript(r), {name: "plan-b", before: null, more: null, source: "pane", last_output_ts: Date.now(), entries: e});
   assert.equal(await page.locator("#aout-list > .sec >> nth=1 >> .aofold").getAttribute("aria-expanded"), "false", "a fold survives a refresh");
@@ -8662,7 +8756,8 @@ test("log view: tool calls and prompts fold, a long finished call starts folded,
 });
 
 test("log view: search marks every match, steps through them, finds them inside folds; Esc clears, then closes", async page => {
-  await openLog(page);
+  const base = paneLog();
+  await openLog(page, base);
   await page.click("#aout-foldall");
   await page.click("#aout-q"); await page.keyboard.type("PASSED");
   await page.waitForFunction(() => /of 36/.test(document.getElementById("aout-qn").textContent));
@@ -8678,7 +8773,7 @@ test("log view: search marks every match, steps through them, finds them inside 
   assert.equal(await page.textContent("#aout-qn"), "35 of 36");
   assert.equal(await page.$eval("#aout-list mark.cur", m => m.textContent), "passed");
   // new output that matches joins the count; the current match stays the current one
-  const more = paneLog(); more.push({id: "mc-s1.g0:99", role: "line", text: "  ⎿  2 passed", ts: Date.now(), kind: "pane"});
+  const more = [...base, {id: "mc-s1.g0:99", role: "line", text: "  ⎿  2 passed", ts: Date.now(), kind: "pane"}];
   await nextPoll(page, 2);
   await page.evaluate(r => mc.transcript(r), {name: "plan-b", before: null, more: null, source: "pane", last_output_ts: Date.now(), entries: more});
   assert.equal(await page.textContent("#aout-qn"), "35 of 37", "a refresh's matches are counted, the current one kept");

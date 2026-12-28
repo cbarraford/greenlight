@@ -992,6 +992,9 @@ def _merge_phase_bundles(first: dict[str, Any] | None, second: dict[str, Any] | 
     unproven = [*(first.get("unproven") or ()), *(second.get("unproven") or ())]
     shots = [*(first.get("screenshots") or ()), *(second.get("screenshots") or ())]
     tel = {**(first.get("telemetry") or {}), **(second.get("telemetry") or {})}
+    import tryout  # noqa: PLC0415 - as run_job's: tryout imports this module
+
+    tel["wait_secs"] = round(tryout._wait_secs(first) + tryout._wait_secs(second), 1)
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     return {
@@ -1133,11 +1136,14 @@ def execute_worker_job(
         unp = [*(out.get("unproven") or ()), "tryout budget exhausted before windowed phase"]
         return {**out, "ok": False, "unproven": unp, "telemetry": tel}
 
-    win_bundle, win_why = _run_phase_with_guard(
-        runner_fn, is_windowed=True, sensors_fn=read_sensors, cancel_check=cancel_check,
-        poll_secs=poll_secs, unplug_grace_secs=unplug_grace_secs,
-        exec_kwargs={**common, "gates": win_gates, "want_fuzz": False, "want_screenshots": want_shots, "budget_secs": rem_b},
-    )
+    try:
+        win_bundle, win_why = _run_phase_with_guard(
+            runner_fn, is_windowed=True, sensors_fn=read_sensors, cancel_check=cancel_check,
+            poll_secs=poll_secs, unplug_grace_secs=unplug_grace_secs,
+            exec_kwargs={**common, "gates": win_gates, "want_fuzz": False, "want_screenshots": want_shots, "budget_secs": rem_b},
+        )
+    except tryout.SlotTimeout as e:  # the first phase queued too
+        raise tryout.SlotTimeout(str(e), tryout._wait_secs(wl_bundle or {}) + e.wait_secs) from e
     merged = _merge_phase_bundles(wl_bundle, win_bundle, tier, runner_label)
     if win_why:
         rem_win = _unfinished_gates(win_gates, win_bundle)
@@ -1355,6 +1361,7 @@ class WorkerClient:
             diag.event("tryout", op="worker_job", **diag.failure(e))
             if claimed_job is not None:
                 err_res = _recoverable_job_error(claimed_job, self.worker_id, "worker_error", f"worker execution error: {type(e).__name__}")
+                err_res["telemetry"]["wait_secs"] = getattr(e, "wait_secs", 0.0)  # tryout.SlotTimeout: no slot came free
                 with contextlib.suppress(Exception):
                     self._send_finish_with_retry(job_id, err_res)
         finally:

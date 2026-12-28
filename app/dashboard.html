@@ -783,6 +783,7 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwyrow:not(.open):hover td{background:var(--ds-element-rest)}
 .rwyname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .rwyname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .rwysay{color:var(--ds-fg-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rwysay.pk{display:flex;align-items:center;gap:var(--ds-space-8);overflow:visible;white-space:normal;padding-block:var(--ds-space-4)} .rwysay.pk .btn{flex-shrink:0;margin-left:auto}
 .rwydone{display:flex;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .rwybar{display:flex;flex:0 0 64px;gap:2px} .rwybar i{flex:1;height:3px;border-radius:var(--ds-radius-full);background:var(--ds-border-default)} .rwybar i.d{background:var(--ds-fg-muted)} .rwybar i.c{background:var(--ds-status-needs-solid)}
 .rwydrive{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-4)}
@@ -795,7 +796,7 @@ main.rwymode{background:var(--ds-bg-canvas)}
 @container (max-width:860px){.rwyt .rwyc-done{display:none}}
 @container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
   .rwymrow{grid-template-columns:minmax(0,1fr) auto 28px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
-@container (max-width:640px){.rwyt .rwyc-at{display:none} .rwytrack.open .rwyt0{grid-column:1/3} .rwytrack.open .rwysay{grid-column:1/-1;grid-row:3}}  /* an open row says its whole name: its status goes under the line */
+@container (max-width:640px){.rwyt .rwyc-at{display:none} .rwysay.pk{flex-wrap:wrap} .rwysay.pk .btn{margin-left:0} .rwytrack.open .rwyt0{grid-column:1/3} .rwytrack.open .rwysay{grid-column:1/-1;grid-row:3}}  /* an open row says its whole name: its status goes under the line */
 @media (prefers-reduced-motion:reduce){.rwyline .c{transition:none}}
 @container (max-width:520px){.rwyt .rwyc-by{display:none} .rwyhand{display:block}}
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
@@ -6104,14 +6105,20 @@ const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conf
 const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
 const askHits = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
 const askOn = (it, p) => it.on.has(fsTwin(p));  // on: runwayGoals' own, the workspaces it's about, whichever host's copy asks
+const SIBLING = /^Waiting on sibling · stacked on (.+?)(?: \(([#!]\d+)\))?, which an agent /;  // planner.wait_state's words for a deferral (conflict_radar.deferrals)
+const waitSay = p => (m => m && `Waiting on ${m[2] || short(m[1], 120)}, which an agent is still changing`)(SIBLING.exec(p.full_send_status || "")) || (p.owner === "dependency" || p.auto_parked ? cap(short(String(p.action || "").replace(/^targets \S+: /, "").replace(/ to merge first(?: \(the goal says after [!#]\d+\))?$/, " to merge").replace(/^parked until ([!#]\d+) merges$/, "waiting on $1 to merge"), 160)) : "");  // what it waits on, in the scan's words
 function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
-  if (own.some(it => it.tier !== "land") || asked.has(fsTwin(p)) || !gone(p) && waits.has(fsTwin(p))) return {kind: "needs", say: "Waiting on your answer"};
+  const answer = {kind: "needs", say: "Waiting on your answer"}, wait = isFS(p) && !busy && waitSay(p);
+  if (own.some(it => it.tier !== "land") || asked.has(fsTwin(p))) return answer;
   if (gone(p)) return {kind: "done", say: "Done"};
+  if (isFS(p) && isParked(p) && !p.auto_parked && p.step !== "plan" && p.state !== "crashed") return {kind: "needs", say: "Parked. Nothing happens until you unpark it", parked: true};  // before waits: the queue leaves out what a parked one asks, so there'd be nothing to answer
+  if (waits.has(fsTwin(p))) return answer;
   if (deciding(p)) return {kind: "track", say: "Chief is deciding"};
   if (off) return {kind: "off", say: off};
   if (p.state === "raised") return {kind: "move", say: /same situation/.test(sayOf(p)) ? "An agent already tried this once. Try again?" : cap(short(sayOf(p) || "Ready for you", 160))};
   if (own.length) return {kind: "move", say: "Ready for you"};
+  if (wait) return {kind: "track", say: wait, wait: true};
   return {kind: isFS(p) || busy ? "track" : "quiet", say: isFS(p) || busy || WAITS.has(p.step) ? GOAL_SAY[p.step] || (busy ? "An agent is on it" : "Chief has the next step") : "Nobody is on it"};
 }
 const movedAt = p => num(newest(arr(p.activity))[0]?.ts) || Date.parse(p.mr?.updated_at || "") / 1000 || 0;
@@ -6128,8 +6135,8 @@ function runwayGoals(){  // {goals, reviews}: every goal of yours in this window
     const copies = new Map(), part = new Map();
     for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
     const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
-      const p = cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
-      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits, asked)})).filter(({c, kind}) => c === p || !driven(p) || kind === "needs" || asks.some(it => askOn(it, c)))));  // needs: one you snoozed isn't in asks
+      const p = cs.find(c => driven(c) && !isParked(c)) || cs.find(c => driven(c) && c.auto_parked) || cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
+      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits, asked)})).filter(({c, kind, parked}) => c === p || !parked && (!driven(p) || kind === "needs" || asks.some(it => askOn(it, c))))));  // needs: one you snoozed isn't in asks. parked: another copy's park stops only that copy
       return p;
     });
     const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));
@@ -6547,15 +6554,16 @@ const rwyFor = p => num(p.full_send_since) ? ago(Math.max(0, Date.now() / 1000 -
 const RWY_URGENT = ["needs", "off", "move"];
 const rwyPart = (g, p) => RWY_URGENT.includes(g.kind) && !g.live.some(q => RWY_URGENT.includes(g.part.get(q)?.kind)) ? g : g.part.get(p);  // what waits can be about a part that merged, with no track: the goal's own say it
 const chiefCopy = p => isFS(p) ? p : arr(ui.snap?.pucks).find(q => isFS(q) && fsTwin(q) === fsTwin(p)) || p;  // the host's copy Chief drives has his moves, even while the other copy, waiting on you, stands for the part
+const sentBack = ({kind, wait}, t) => t.back && kind === "track" && !wait;
 function rwyTrackEl({p, g, t}, since, top){
-  const {kind, say} = rwyPart(g, p), title = goalTitle(p), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
-  const back = t.back && kind === "track", dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
+  const part = rwyPart(g, p), {kind, say, parked} = part, title = goalTitle(p), now = Date.now() / 1000, own = g.items.filter(it => it.tier !== "land"), asks = (own.some(it => askOn(it, p)) ? own.filter(it => askOn(it, p)) : own).map(it => num(it.ts)).filter(Boolean), from = kind === "track" ? t.at : kind === "needs" && !parked && asks.length ? Math.min(...asks) : 0, held = from ? dur(now - from) : "", had = rwyFor(p);  // a question counts from when it was asked
+  const back = sentBack(part, t), dot = RWY_URGENT.includes(kind) ? kind : back ? "back" : "", pc = x => `${(x * 100).toFixed(1)}%`, moved = t.now - t.was > .001;
   const text = back ? `Sent back to ${RWY_STAGES[t.stage]}` : say;
   const id = fsTwin(p), on = ui.goal === id, flip = () => openGoal(on ? null : id);
   return h("li", {class: "rwytrack" + (on ? " open" : ""), onclick: e => { if (!e.target.closest("a, button, .rwytrail")) flip() }},
     h("div", {class: "rwyt0"}, prSlot(p.mr), h("button", {type: "button", id: "tr-" + cssId(id), class: "rwyname", "aria-expanded": String(on), title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: flip}, title), icon(on ? "chevron-down" : "chevron-right", 12)),
     h("div", {class: "rwyline", role: "img", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a"}), h("i", {class: "b", style: `width:${pc(t.was)}`}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`}) : null, h("i", {class: "d" + (dot && " k-" + dot), style: `left:${pc(t.now)}`})),
-    h("div", {class: "rwysay", title: text}, held ? `${text}, ${held}` : text), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
+    h("div", {class: "rwysay" + (parked ? " pk" : ""), title: text}, held ? `${text}, ${held}` : text, parked ? h("button", {type: "button", id: "tu-" + cssId(id), class: "btn sm", "aria-label": `Unpark ${title}`, onclick: () => { ui.runwayAt = Date.now(); park([p], false); document.getElementById("tr-" + cssId(id))?.focus({preventScroll: true}) }}, "Unpark") : null), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
     h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)),  // a double-click's second would send back the row that slid up
     on ? h("div", {class: "rwytrail"}, rwyTrail(p, g, top)) : null);
 }
@@ -6618,7 +6626,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   const away = ui.goalAway;
   ui.goalAway = !open && ui.goal ? away || {top: keep} : null;
   const find = searching(), now = Date.now() / 1000, since = rwyLooked(now), finds = (p, ...says) => searchHit(p, ...says) || searchHit(chiefCopy(p), ...says);  // an open row shows what's on the copy Chief drives
-  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({p, g, t}) => { if (!find) return true; const {kind, say} = rwyPart(g, p), back = t.back && kind === "track"; return finds(p, goalTitle(p), g.title, RWY_STAGES[t.stage], back ? `Sent back to ${RWY_STAGES[t.stage]}` : say, GOAL_KINDS[kind]?.[1]) }).sort((a, b) => a.t.now - b.t.now || num(b.p.mr?.iid) - num(a.p.mr?.iid) || b.t.at - a.t.at || num(b.p.full_send_since) - num(a.p.full_send_since) || (fsTwin(a.p) < fsTwin(b.p) ? -1 : fsTwin(a.p) > fsTwin(b.p) ? 1 : 0));  // earliest stage first, then the highest PR number: a change moves down the page as it goes, into Merged under it
+  const driven = goals.flatMap(g => g.chief.map(p => ({p, g, t: rwyTrack(p, since)}))), tracks = driven.filter(({p, g, t}) => { if (!find) return true; const part = rwyPart(g, p), {kind, say} = part, back = sentBack(part, t); return finds(p, goalTitle(p), g.title, RWY_STAGES[t.stage], back ? `Sent back to ${RWY_STAGES[t.stage]}` : say, GOAL_KINDS[kind]?.[1]) }).sort((a, b) => a.t.now - b.t.now || num(b.p.mr?.iid) - num(a.p.mr?.iid) || b.t.at - a.t.at || num(b.p.full_send_since) - num(a.p.full_send_since) || (fsTwin(a.p) < fsTwin(b.p) ? -1 : fsTwin(a.p) > fsTwin(b.p) ? 1 : 0));  // earliest stage first, then the highest PR number: a change moves down the page as it goes, into Merged under it
   const rows = goals.filter(g => g.chief.length < g.live.length && (!find || g.ps.some(p => finds(p, goalTitle(p), g.title, g.say, GOAL_KINDS[g.kind]?.[1], g.part.get(p)?.say)))), folds = tracks.length > 0 && !find, shut = folds && !ui.rwyGoals;  // the goals Chief hasn't got (all of): a count while he has others, the list when he has none
   const n = asks.length, T = tracks.length, calls = runwayCalls(all).filter(({g, e}) => !find || searchHit(null, e.summary, e.detail, g.title)), merged = runwayMerged().filter(r => !find || mergedFinds(r)), drives = driven.length > 0, judged = drives ? goals.filter(g => g.chief.length) : goals;  // a search narrows the lists, never the heading
   const count = (k, one, many) => { const c = judged.filter(g => g.kind === k).length; return c ? `${COUNT[c] || c} ${c === 1 ? one : many}` : "" };

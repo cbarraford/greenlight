@@ -1588,7 +1588,8 @@ def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch
     (gl_home / "provider-limits.json").unlink()
     assert fork() == sent
     assert decisions.deliver(_msg(original, "Park it"))["did"] == "tick"
-    assert len(greenlight.outbox_events()) == len(decisions.load()) == 1
+    evs = greenlight.outbox_events()  # original ping + resolve_record emitted when deliver() settles it
+    assert len(evs) == 2 and len([e for e in evs if "text" in e]) == len(decisions.load()) == 1 and evs[1].get("resolve_record") == original["id"]
     assert decisions.load()[0]["loop_breaker"]
     assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
 
@@ -1835,7 +1836,8 @@ def test_diagnostic_uses_live_loop_evidence(member, gl_home, monkeypatch, action
         asks.run_answers([r])
         assert writes == ([action] if change == "persisted" else [])
         if change == "persisted":
-            assert len(decisions.load()) == len(greenlight.outbox_events()) == 1
+            evs = greenlight.outbox_events()  # original ping + resolve_record emitted when deliver() settles it
+            assert len(evs) == 2 and len(decisions.load()) == len([e for e in evs if "text" in e]) == 1 and evs[1].get("resolve_record") == decisions.load()[0]["id"]
     elif change == "persisted":
         assert len(decisions.load()) == 1 and decisions.deliver(msg)["did"] == "chief"
     else:

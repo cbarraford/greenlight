@@ -297,6 +297,8 @@ def hide(chat_dir, e, needles):
     for k, lines in (("out", False), ("detail", False), ("call", False), ("title", False), ("full", True), ("input", True)):
         if isinstance(e.get(k), str) and e[k]:
             e[k] = clean(e[k], lines)
+    for s in e.get("screens") or ():  # an agent's screen that shows it (chat_norm.py's screens_read)
+        s["text"], s["ask"] = clean(s["text"], True), clean(s["ask"], False)
     return took
 
 

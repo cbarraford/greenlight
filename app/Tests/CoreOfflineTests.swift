@@ -139,6 +139,40 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("run look: quick steps stack; one past 20 s is a strip, and stays one after it ends", RunLook.of([], now: t0) == .stack
               && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 25) == .stack && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 26) == .strip
               && RunLook.of([st(0, 5), st(5, 26), st(26, nil)], now: t0 + 27) == .strip)
+        let read = { (from: Double, screens: [AgentScreen]) in var s = st(from, from + 1); s.screens = screens; return s }
+        let a = AgentScreen(id: "mc-a", text: "one"), b = AgentScreen(id: "mc-b", text: "two", ask: "Go on?"), a2 = AgentScreen(id: "mc-a", text: "three")
+        check("run look: two steps at once make a line map, a brief overlap doesn't, and it stays one after they end", RunLook.of([st(0, 5), st(4.5, nil)], now: t0 + 8) == .stack
+              && RunLook.of([st(0, nil), st(5, nil)], now: t0 + 5.5) == .stack && RunLook.of([st(0, nil), st(5, nil)], now: t0 + 7) == .line
+              && RunLook.of([st(0, 9), st(1, 2), st(4, 6), st(9, nil)], now: t0 + 90) == .line)
+        check("run look: agents' screens come over every other look, an empty read doesn't, and Phosphor keeps its list and strip", RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50) == .screens
+              && RunLook.of([read(0, [])], now: t0 + 2) == .stack && RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50, mono: true) == .strip)
+        check("agents' screens: each session once, its newest reading in its first place", screensSeen([read(0, [a, b]), st(1, 2), read(2, [a2])]) == [a2, b])
+        check("agents' screens: read off chat.py's event, and kept with the reply", AgentScreen(["id": "mc-b", "text": "two", "ask": "Go on?"]) == b && AgentScreen(["id": "mc-b"]) == nil && {
+            let m = Msg(.greenlight, "done"); m.steps = [read(0, [b])]; m.count = "3 left"
+            let back = (try? JSONEncoder().encode(m.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+            return back?.steps.first?.screens == [b] && back?.count == "3 left"
+        }())
+        check("Chief's [count: N words] is the number to draw and isn't shown; one that isn't a number draws nothing", staged("Three do.\n[count: 3 spaces need you]").count == "3 spaces need you"
+              && staged("Three do.\n[count: 3 spaces need you]").text == "Three do." && staged("Three do.\n[count: 3 sp").text == "Three do." && staged("[count: many]").count == nil
+              && dotCount("12 open PRs").map { [$0.n, $0.words] } == ["12", "open PRs"] && dotCount("7").map { [$0.n, $0.words] } == ["7", ""]
+              && dotCount("12345 lines") == nil && dotCount("3.5 hours") == nil && dotCount("") == nil)
+        check("a [count: …] that isn't alone on its line, or is in code, stays as it was written", ["let d = [count: total]", "```\n[count: 3 left]\n```", "[chat: [count: 3]reset]", "It is `[count: 99 failures]`."].allSatisfy {
+            let st = staged($0); return st.text == $0 && st.count == nil && !st.reset })
+        check("a count that can't be drawn is still said when it's the whole reply, and only then", staged("[count: 1,204 tests]").text == "1,204 tests" && staged("[count: 1,204 tests]").count == nil
+              && staged("[count: 12 open PRs]").text == "" && staged("Many.\n[count: 1,204 tests]").text == "Many." && staged("[count: 1,20").text == ""
+              && staged("[count: 1,204 tests]\nOptions: Run | Skip").parts.shown == "1,204 tests" && staged("[count: 1,204 tests]\nOptions: Run | Skip").parts.options == ["Run", "Skip"]
+              && staged("[count: 1,204 tests]\n[screen]\nFour skipped.").parts.gist == "1,204 tests"
+              && staged("[screen]\n[count: 12 secret items]\nMore.").count == nil && staged("[screen]\n[count: 12 secret items]\nMore.").parts.gist == ""
+              && staged("[screen]\n[count: 12 secret items]\nMore.").parts.detail == "12 secret items\nMore.")
+        check("a reply that is only its count keeps it as its text, with Options too, and says it once beside the dots", staged("[count: 12 open PRs]").body(count: "12 open PRs") == "12 open PRs"
+              && staged("[count: 3 spaces]\nOptions: A | B").body(count: "3 spaces") == "3 spaces" && staged("").body(count: nil) == "(no reply)" && staged("Hi.").body(count: "3") == "Hi."
+              && dotAnswer("12 open PRs", count: "12 open PRs").prose == "" && dotAnswer("Twelve.", count: "12 open PRs").prose == "Twelve."
+              && dotAnswer("12 open PRs", count: nil).dots == nil && dotAnswer("12 open PRs", count: nil).prose == "12 open PRs")
+        let board: [[String: Any]] = [["name": "fix-b", "agentSessions": ["mc-b"]], ["name": "fix-c", "agentSessions": ["mc-c"]]], c = AgentScreen(id: "mc-c", text: "x", ask: "Sure?")
+        check("a reply's question shows the asking agent it is about, never another's, and none when two could be meant", screenAsked([read(0, [a, b, c])], about: ["fix-b"], board) == b
+              && screenAsked([read(0, [b])], about: ["fix-c"], board) == nil && screenAsked([read(0, [b])], about: [], board) == nil && screenAsked([read(0, [b, c])], about: ["fix-b", "fix-c"], board) == nil)
+        check("a bare tmux pane's screen opens nothing", b.opens && !AgentScreen(id: "%7", text: "x").opens)
+        check("dot digits: ten of them, seven rows of five", DotDigits.rows.count == 10 && DotDigits.rows.allSatisfy { $0.count == 7 && $0.allSatisfy { (1..<32).contains($0) } })
         let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
         check("time strip: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
               bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))

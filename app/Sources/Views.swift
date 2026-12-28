@@ -199,7 +199,7 @@ struct FeedTail: View {
 }
 
 /// The run in progress: a status line with the clock and Stop, the steps, and the reply as it streams.
-/// Default (§10.17): the steps as a card stack, or a time strip once one runs long (RunLooks.swift); Phosphor: a dashed box,
+/// Default (§10.17): dots before the first step, then the look the steps call for (RunLooks.swift); Phosphor: a dashed box,
 /// brackets, a hash bar and the steps as a list, with the same strip.
 struct RunCard: View, Looked {
     @ObservedObject var r: Run
@@ -207,12 +207,12 @@ struct RunCard: View, Looked {
     @ObservedObject var clock: Core.RunClock
     init(r: Run, c: Core) { self.r = r; self.c = c; _clock = ObservedObject(wrappedValue: c.runClock) }
     var body: some View {
-        let look = RunLook.of(r.steps, now: c.now)
+        let look = RunLook.of(r.steps, now: c.now, mono: mono)
         VStack(alignment: .leading, spacing: mono ? DS.Space.s8 : DS.Space.s12) {
             if mono { label; framed(VStack(alignment: .leading, spacing: DS.Space.s12) { head(look); bar; steps(look) }) }
             else {
                 head(look)
-                if r.steps.isEmpty { bar } else { steps(look) }
+                if r.thinks { DotField() } else if r.steps.isEmpty { bar } else { steps(look) }
             }
             if !r.live.isEmpty { liveText }
             if c.liveLine { activity }
@@ -221,6 +221,8 @@ struct RunCard: View, Looked {
     /// The steps in the run's look, then the slim record and the step picked on either strip.
     @ViewBuilder func steps(_ look: RunLook) -> some View {
         if look == .strip { strip(slim: false) }
+        else if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked) }
+        else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
                 ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
@@ -230,7 +232,7 @@ struct RunCard: View, Looked {
                 .padding(.top, DS.Space.s8)
                 .overlay(alignment: .top) { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) }
         } else if !mono { CardStack(steps: r.steps, now: c.now) }
-        if look == .stack && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
+        if look != .strip && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
         if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
     }
     func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked) }
@@ -348,10 +350,19 @@ struct MsgView: View, Looked {
     /// What was said and how the run went. Phosphor leads with the name's prompt.
     @ViewBuilder func turn(_ said: String) -> some View {
         let col = VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if !said.isEmpty { MDText(text: unmood(said)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
+            let answer = dotAnswer(said, count: mono ? nil : m.count)
+            if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
+            if !answer.prose.isEmpty { MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
             work
         }
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
+    }
+
+    static func closedAnswerPresentation(_ answer: String) -> (icon: String, label: String, value: String?) {
+        if answer == "(dismissed)" { return ("close", "Dismissed without an answer", nil) }
+        if answer == "(superseded)" { return ("close", "Asked again", nil) }
+        if answer.hasPrefix("(resolved:") { return ("close", "No longer open", nil) }
+        return ("done", "You answered", answer)
     }
 
     /// The choices a reply ends on. Open: a needs banner (§10.21: tint, glyph, the question) with the choices as buttons, the
@@ -362,14 +373,16 @@ struct MsgView: View, Looked {
         }
         return VStack(alignment: .leading, spacing: DS.Space.s12) {
             if open {
+                if !mono, let s = screenAsked(m.steps, about: ask?.rows ?? [], c.pucks) { ScreenWindows(screens: [s], c: c, nested: true) }
                 needsTag
                 if let q { question(q) }  // the question sits with its answers
             }
-            if !open, let a = ask?.answer {  // answered: the choice made, the others folded away
+            if !open, let a = ask?.answer {  // answered, dismissed, superseded, or resolved: the choices fold away
+                let view = Self.closedAnswerPresentation(a)
                 HStack(spacing: DS.Space.s8) {
-                    Image(ds: a == "(dismissed)" ? "close" : "done", size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
-                    Text(a == "(dismissed)" ? "Dismissed without an answer" : "You answered")
-                    if a != "(dismissed)" { Text(a).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
+                    Image(ds: view.icon, size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
+                    Text(view.label)
+                    if let val = view.value { Text(val).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
                 }.font(ui(DS.TypeRole.label)).foregroundColor(dim)
             } else {
                 ViewThatFits(in: .horizontal) {
