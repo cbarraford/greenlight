@@ -5856,7 +5856,7 @@ function fsPanel(all, old){  // the selected workspace's log, or every workspace
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask" + (tone && tone !== "needs" ? " " + tone : "")}, icon(glyph, 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
-    (asking(p) || p.asked) && !ui.answering ? h("section", {class: "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
+    (asking(p) || p.asked) && !ui.answering ? h("section", {class: deciding(p) ? "fsans" : "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) && !deciding(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     ...fsTrail(p, all)], old);
 }

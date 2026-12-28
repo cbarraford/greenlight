@@ -1545,6 +1545,15 @@ test("Runway: a question Chief is about to answer is Chief's, in the queue and i
     assert.doesNotMatch(await p.textContent("#main"), /Waiting on your answer/);
     assert.equal(await queued(), 0);
     assert.deepEqual(await p.evaluate(() => { const q = ui.snap.pucks[0]; return [fsNeeds(q), fsGlyph(q)[2], fsNow(q)] }), [false, "Queued", "Chief is deciding"]);
+    await p.evaluate(() => { ui.view = "fullsend"; render() });
+    await p.click("#fs-base");
+    await p.waitForSelector(".fsans");
+    assert.match(await p.textContent(".fsans"), /Answer in its terminal/, "the question can still be read, and answered in its terminal");
+    assert.equal(await p.locator(".fsans textarea, .fsans input, .needs.fsans").count(), 0, "no answer box while Chief is deciding");
+    await show(wait);
+    await p.waitForSelector(".needs.fsans textarea");
+    await show(deciding);
+    await p.evaluate(() => { ui.view = "runway"; render() });
     await show(wait);  // half an hour on, parked, or with YOLO off: the snapshot stops saying so
     assert.equal(await p.textContent(".rwyhead h1"), "One answer needed");
     assert.equal(await queued(), 1);

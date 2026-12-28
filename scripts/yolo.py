@@ -42,11 +42,12 @@ YOURS = frozenset(("signoff", "goal", "keep-draft", "ready", "promotion", "demot
 AUDIT_RE = re.compile(r"semantic audit|blocked publication", re.I)
 PASSABLE = ("NoScopeCreep", "NoBrushOff")  # objections that may be taken as good. GenuineFix (a weakened test) parks: that one is yours
 PUSH_RE = re.compile(r"\bpush|\bgate\b|\baudit|\bpublication\b|" + "|".join((*PASSABLE, "GenuineFix")), re.I)
-# a verifier's defect that is never accepted for you, unless it marked it minor
+# a verifier's defect that is never accepted for you, unless it marked it minor: its own tag says so, or (untagged) its words
+GRAVE_RE = re.compile(r"\W*(?:major|blocker|blocking|critical|severe|serious|high|hard gate)\b", re.I)
 SERIOUS_RE = re.compile(rf"{SECURITY_RE.pattern}|consent|permission|approv|\byes\b|without asking|data[- ]loss|\bcorrupt|\boverwr|\bdelet"
                         r"|\b(?:los(?:es?|ing|t)|wip(?:es?|ed|ing)|discard\w*|destroy\w*)\b", re.I)
-SKIP_REVIEW_RE = re.compile(r"\bmark\w*\b[^.;\n]{0,40}\breviewed\b|\b(?:add|set|apply)\b[^.;\n]{0,40}\breviewed\b"
-                            r"|\b(?:skip\w*|without|no|not|don't|never)\b[^.;\n]{0,40}\b(?:re-?)?reviews?\b", re.I)
+SKIP_REVIEW_RE = re.compile(r"\b(?:mark\w*|add|set|apply|put|stick|label\w*)\b[^.;\n]{0,40}\breviewed\b|\breviewed\b[^.;\n]{0,20}\blabel"
+                            r"|\b(?:skip\w*|bypass\w*|waiv\w*|forgo\w*|without|no|not|don't|never)\b[^.;\n]{0,40}\b(?:re-?)?reviews?\b", re.I)
 RULE = ("Nobody will answer this: the workspace is in YOLO mode, and your first answer is carried out at once. Put first the one that gets this PR "
         "merged soonest. Side work (it was there before this PR, a nit, an improvement) goes under Follow-ups, never into this PR. "
         "Recommend another round only for a fault this PR caused, something the goal fails without, or a security or data-loss risk. ")
@@ -171,6 +172,9 @@ def deciding(row, parked=False, now=None):
     since = agent.get("since")  # milliseconds
     if not isinstance(since, int | float) or (now or time.time()) - since / 1000 > DECIDE:
         return False
+    if "_intents" not in row:  # a live or stale row the scan didn't judge: its words alone, since the board never waits on a model or a forge
+        import greenlight  # noqa: PLC0415
+        row = row | {"_intents": {"is_held": bool(greenlight.HOLD_RE.search(greenlight.said(row, row.get("mr") or {})))}}
     step = decisions.slug((row.get("next") or {}).get("step") or "")
     return step != "signoff" and not _yours(row, "agent-waiting", "")
 
@@ -178,6 +182,7 @@ def deciding(row, parked=False, now=None):
 def _escalated(row, recs):
     """The answer to a verifier's last word: count it as a pass and keep what it found for later; None when it isn't one."""
     import greenlight  # noqa: PLC0415
+    import verify_grade  # noqa: PLC0415
     v = (row.get("mr") or {}).get("verify") or {}
     if (row.get("next") or {}).get("step") != "verified" or v.get("phase") != "escalated":
         return None
@@ -186,7 +191,7 @@ def _escalated(row, recs):
     left = [str(x) for x in (*(v.get("defects") or ()), *(v.get("unproven") or ()))]
     if any(FOUND_SECRET_RE.search(x) for x in left) or any(greenlight.SIGNOFF_GAP_RE.search(str(u)) for u in v.get("unproven") or ()):
         return PARK
-    if any(SERIOUS_RE.search(str(d)) and not re.match(r"\s*(?:minor|nit)\b", str(d), re.I) for d in v.get("defects") or ()):
+    if any(GRAVE_RE.match(d) or SERIOUS_RE.search(d) for d in verify_grade.blocking_defects(v.get("defects"))):
         fixes = [r for r in _mine(row, recs) if (decisions.chosen(r) or {}).get("id") == "fix"]
         return PARK if len(fixes) >= TRIES else {"id": "fix", "label": "Fix them and verify again",
                                                  "does": "Sends a builder the verifier's list, then a fresh verifier checks it."}
@@ -222,6 +227,7 @@ def _refusal(row, recs, text):
     """The answer to a waiting agent whose push the gate refused, whatever words it asks in: the gate's own record of this commit
     says why. Each answer is a try. None when the gate has nothing against the commit."""
     import audit  # noqa: PLC0415
+    import fullsend  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     if not PUSH_RE.search(text):
         return None
@@ -233,13 +239,16 @@ def _refusal(row, recs, text):
     names = block["blocked"]
     if "SafeToPublish" in names:
         return PARK
-    acts = [decisions.chosen(r) or {} for r in _mine(row, recs)]
+    pr_head = (row.get("mr") or {}).get("sha")
+    acts = [decisions.chosen(r) or {} for r in _mine(row, recs) if r.get("sha") == pr_head]  # a push that went out starts the count over
     if sum(bool(a.get("refused")) for a in acts) < TRIES:
-        return {"id": "tell", "label": "Fix what the push gate refused", "refused": names,
+        return {"id": "tell", "label": "Fix what the gate refused", "refused": names,
                 "does": "Tells its agent to fix what the gate named and run it again.",
                 "say": f"The push gate refused {head[:12]}: {', '.join(names)}. Fix exactly what it named, inside the goal, commit, and run the gate "
                        "again. Never delete, skip or loosen a test to get past it: put back what was removed. If a check only couldn't run, "
                        f"wait ten minutes and run it again. {SAY}"}
+    if fullsend.relation(row) == "diverged" and not fullsend.rebase_matches(row, head, target.strip()):
+        return PARK  # rewritten history nobody proved or approved: the gate refuses it whatever the audit says
     if set(names) <= set(PASSABLE) and not any(a.get("past_head") == head for a in acts):
         return _push_past(names) | {"past_head": head}
     return PARK

@@ -1025,7 +1025,7 @@ def reopen(
         # a new run: the old stall, due and gone marks don't carry over; its idle and judge clocks start now ("asked"
         # stays: those questions are still to settle when it closes)
         watch = task["watch"] if isinstance(task.get("watch"), dict) else {}
-        for k in ("stalled_at", "due_pinged", "gone_at"):
+        for k in ("stalled_at", "due_pinged", "gone_at", "mrs"):  # mrs: the merges that closed it don't close it again
             watch.pop(k, None)
         task["watch"] = watch | {"moved_at": ts, "judged_at": ts, "since_ns": ts_ns}  # since_ns: _since, even with no note
         if next_check is not None:
@@ -1898,10 +1898,16 @@ def _remember_mrs(task: dict[str, Any], rows: list[dict[str, Any]], w: dict[str,
 
 
 def _all_merged(task: dict[str, Any], found: list[dict[str, Any]], missing: list[str], w: dict[str, Any], forge: Any) -> str | None:
-    """Evidence that a manual task's work landed: its workspaces are gone because every PR they carried merged."""
+    """Evidence that a manual task's work landed: its workspaces are gone because every PR they carried merged.
+    None when it also links an issue or another PR: those may still be open."""
     refs = [(w.get("mrs") or {}).get(ws) for ws in missing]
-    if task.get("done_when") != "manual" or found or not _all_gone(task, missing) or not all(refs):
+    links = _links(task)
+    if task.get("done_when") != "manual" or found or links.get("issue") or not _all_gone(task, missing) or not all(refs):
         return None
+    if links.get("mr"):  # a PR it names itself has to be one of them
+        parts = _ref_parts(str(links["mr"]), [], [], w.get("project"), "mr", w.get("project_forge"))
+        if not parts or f"{parts[0]}{'!' if parts[2] == 'gitlab' else '#'}{parts[1]}".lower() not in {str(r).lower() for r in refs}:
+            return None
     for ref in dict.fromkeys(map(str, refs)):
         project, sep, number = re.split(r"([#!])", ref)
         state = forge("mr", project, int(number), "gitlab" if sep == "!" else "github")
