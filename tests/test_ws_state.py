@@ -57,6 +57,22 @@ def test_local_work_strips_git_outputs_and_handles_errors(tmp_path):
     with mock.patch.object(ws_state, "git", return_value=None):
         assert ws_state.local_work(str(tmp_path)) == {}
 
+def test_resolve_card_key_by_worktree_path(gl_home, tmp_path, monkeypatch):
+    """`fullsend.py on <worktree path>` takes the path as given: absolute, through a link, with a trailing slash, or `.`."""
+    wt = tmp_path / "spaces" / "feat-a"
+    wt.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(wt)
+    rows = [{"id": str(wt), "path": str(wt), "name": "feat-a"}, {"id": "id-2", "name": "no-path"},
+            {"id": "id-3", "path": str(tmp_path / "spaces" / "other"), "name": "feat-a"}]
+    (gl_home / "last.json").write_text(json.dumps({"rows": rows}))
+    monkeypatch.chdir(wt)
+    for arg in (str(wt), f"{wt}/", str(tmp_path / "link"), "."):
+        assert ws_state.resolve_card_key(arg)[1]["id"] == str(wt), arg
+    for arg in ("", str(tmp_path / "spaces"), str(wt / "src")):
+        with pytest.raises(LookupError, match="no scanned workspace"):
+            ws_state.resolve_card_key(arg)
+
+
 def test_resolve_card_key_and_current_key(gl_home):
     rows = [
         {"id": "id-1", "name": "feat-a", "forge": "github", "project": "octo/app", "mr": {"iid": 11}},

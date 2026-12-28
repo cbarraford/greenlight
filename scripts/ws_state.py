@@ -766,7 +766,7 @@ def is_stale_confirmed(card, sha="", target=""):
 
 
 def resolve_card_key(arg, project=None, rows=None):
-    """Resolve a workspace name, exact card key, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
+    """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
     m = MR_REF_RE.match((arg or "").strip())
     if m:
@@ -787,6 +787,10 @@ def resolve_card_key(arg, project=None, rows=None):
         raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
     if len(by_name) == 1:
         return by_name[0]["card"], by_name[0]
+    real = os.path.realpath(os.path.expanduser(arg)) if arg else ""
+    by_path = next((r for r in rows if real and r.get("path") and os.path.realpath(r["path"]) == real), None)
+    if by_path:
+        return by_path["card"], by_path
     if arg and path(arg).exists():
         return arg, None
     raise LookupError(f"no scanned workspace or card found for {arg!r}")
