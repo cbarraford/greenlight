@@ -29,7 +29,7 @@ struct SharedAway: Codable, Equatable {
 }
 
 extension Core {
-    private var awayHosts: [String] { macSide && !sameHost(host, "local") ? [host, "local"] : [host] }
+    private var awayHosts: [String] { Core.outboxHosts }
 
     /// The hours changed here (or a host's were just applied, which changes nothing): tell the hosts about an edit.
     func shareAway() {

@@ -367,11 +367,12 @@ enum GreenlightMark {
         return img
     }
 
-    /// Menu bar template mark (#650): lit means agents are working; needs-you adds a monochrome diamond only when a banner-level item waits.
-    static func menuBarImage(working: Bool, needs: Bool, size: CGFloat = 16) -> NSImage {
+    /// Menu bar template mark (#650): lit means agents are working; needs-you adds a monochrome diamond only when a banner-level item waits;
+    /// a lost machine crosses out the resting mark.
+    static func menuBarImage(working: Bool, needs: Bool, lost: Bool = false, size: CGFloat = 16) -> NSImage {
         let basePart: Part = working ? .lit : .idle
-        guard needs else { return image(basePart, size: size) }
-        let key = "\(basePart.rawValue)+needs@\(size)"
+        guard needs || lost else { return image(basePart, size: size) }
+        let key = "\(basePart.rawValue)+\(lost ? "lost" : "needs")@\(size)"
         lock.lock()
         if let hit = cache[key] { lock.unlock(); return hit }
         lock.unlock()
@@ -397,12 +398,20 @@ enum GreenlightMark {
                 diamond(haloR).fill()
                 cg.restoreGState()
             }
+            guard !lost else {
+                let r = 2.1 * scale, x = NSBezierPath()
+                x.move(to: NSPoint(x: cx - r, y: cy - r)); x.line(to: NSPoint(x: cx + r, y: cy + r))
+                x.move(to: NSPoint(x: cx - r, y: cy + r)); x.line(to: NSPoint(x: cx + r, y: cy - r))
+                x.lineWidth = 1.5 * scale; x.lineCapStyle = .round
+                NSColor.black.setStroke(); x.stroke()
+                return true
+            }
             NSColor.black.setFill()
             diamond(dotR).fill()
             return true
         }
         composed.isTemplate = true
-        composed.accessibilityDescription = "Greenlight — needs you"
+        composed.accessibilityDescription = lost ? "Greenlight — a machine isn’t answering" : "Greenlight — needs you"
         lock.lock()
         if let existing = cache[key] { lock.unlock(); return existing }
         if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }

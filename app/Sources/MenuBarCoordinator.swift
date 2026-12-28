@@ -40,14 +40,15 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         if NSApp.dockTile.badgeLabel != dock { NSApp.dockTile.badgeLabel = dock }
         guard let b = item?.button else { return }
         let title = menuBarTitle(devName: devName, chiefElapsed: runStart.map { fmt(Date().timeIntervalSince($0)) }, bannerWaiting: badgeCount)
-        let key = "\(markState.isWorking)|\(markState.needsYou)|\(chiefRunning)"
+        let key = "\(markState)|\(chiefRunning)"
         if key != starKey {
             starKey = key
-            b.image = GreenlightMark.menuBarImage(working: markState.isWorking, needs: markState.needsYou)  // monochrome template always (§8.4, #650)
+            b.image = GreenlightMark.menuBarImage(working: markState.isWorking, needs: markState.needsYou, lost: markState == .lost)  // monochrome template always (§8.4, #650)
             item?.length = chiefRunning && devName == nil && badgeCount == 0 ? 64 : NSStatusItem.variableLength  // fixed while the timer ticks alone, or menubar icons jitter each second
         }
         if b.title != title { b.title = title }
-        let tip = devName.map { "Dev copy of the \($0) workspace · \(glance.desk.line)" } ?? glance.desk.line
+        let line = glance.lost.isEmpty ? glance.desk.line : "I lost \(glanceNames(glance.lost.map(\.name)))"
+        let tip = devName.map { "Dev copy of the \($0) workspace · \(line)" } ?? line
         if b.toolTip != tip { b.toolTip = tip }
     }
 
@@ -62,6 +63,10 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         glance.update(pucks: scoped, usage: usage, asked: asked)
         let desk = app.greenlight.currentDeskStatus(workingCount: glance.counts.working)
         if desk != glance.desk { glance.desk = desk }
+        let lost = app.greenlight.lostHosts()
+        if lost != glance.lost { glance.lost = lost }
+        let frames = Core.outboxHosts.map { sameHost($0, host) ? app.dashStream.serverFrameAt : app.dashStream.localFrameAt }
+        glance.heard = frames.min().flatMap { $0 == .distantPast ? nil : $0 }  // the quietest machine's last word
     }
 
     /// Re-syncs Glance if the set of open-window project scopes or desk status changed since the last sync.
@@ -69,7 +74,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         guard let app else { return }
         let scopes = app.openWindowScopes().map(\.scope)
         let openApprovals = app.greenlight.pendingApprovalCount()
-        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working)"
+        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working):\(app.greenlight.lostHosts().map { "\($0.key)\($0.working)" })"
         if lastGlanceScopes != scopes || lastDeskSig != deskSig {
             lastDeskSig = deskSig
             syncGlance(refreshPucks: lastGlanceScopes != scopes)
@@ -112,10 +117,23 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
 
     /// The glance (MenuBarPopover.swift): a transient popover under the icon; a click outside, Esc or the icon again closes it.
     func toggleGlance() {
-        guard let app else { return }
         if let p = glancePop, p.isShown { p.performClose(nil); return }
         if shouldSuppressGlanceReopen(closedOnIconAt: glanceClosedOnIconAt) { glanceClosedOnIconAt = .distantPast; return }
-        guard let b = item?.button else { return }
+        showGlance()
+    }
+
+    /// Opens the glance on one question (its notification was clicked). False without a menu bar icon to hang it from.
+    func openGlance(on qid: UUID) -> Bool {
+        glance.picked = qid
+        if let p = glancePop, p.isShown { NSApp.activate(ignoringOtherApps: true); return true }
+        if let app, UITestServer.clickOpensGlance { UITestServer.openGlance(app); return true }  // --uitest has no icon
+        guard item?.button?.window?.screen != nil else { glance.picked = nil; return false }
+        showGlance()
+        return true
+    }
+
+    private func showGlance() {
+        guard let app, let b = item?.button else { return }
         syncGlance()
         app.emitCheckIn(app.checkIn.begin(via: "glance", state: glance.desk.state))
         let p = NSPopover()
@@ -148,30 +166,36 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ n: Notification) {
         if (n.object as? NSPopover) === glancePop {
             glancePop = nil
+            glance.picked = nil
             app?.emitCheckIn(app?.checkIn.end(via: "glance"))
         }
     }
 
-    /// One tap in the glance: it closes, then this happens (Quiet and inline answers keep it open).
+    /// Sends an answer picked in the glance or on the question's notification, through the Chief of the window its workspace is open in.
+    func answer(_ qid: UUID, _ option: String) {
+        guard let app, let q = app.greenlight.waiting.first(where: { $0.id == qid }) else { return }
+        let targetCore: Core? = {
+            guard q.ping else { return nil }
+            if case let .l1(id) = selectBannerTarget(ws: q.targetWorkspaces, pingHost: app.greenlight.askedOn(q), openWindows: app.openWindowScopes(),
+                                                     keyTarget: app.keyBannerTarget(), pucks: app.greenlight.pucks, trees: app.currentTrees) {
+                return app.centers[id]?.core
+            }
+            return nil
+        }()
+        app.greenlight.answer(q, option, replyTo: targetCore)
+        syncGlance()
+    }
+
+    /// One tap in the glance: it closes, then this happens (Quiet, inline answers and Try again keep it open).
     func glanceDid(_ a: GlanceAction) {
         guard let app else { return }
         app.noteCheckInAction()
         switch a {
         case .quiet: app.greenlight.quiet.toggle(); syncGlance(refreshPucks: false); return
         case .answer(let qid, let option):
-            if let q = app.greenlight.waiting.first(where: { $0.id == qid }) {
-                app.greenlight.recordPingOpen(q, via: "glance")
-                let targetCore: Core? = {
-                    guard q.ping else { return nil }
-                    if case let .l1(id) = selectBannerTarget(ws: q.targetWorkspaces, pingHost: app.greenlight.askedOn(q), openWindows: app.openWindowScopes(),
-                                                             keyTarget: app.keyBannerTarget(), pucks: app.greenlight.pucks, trees: app.currentTrees) {
-                        return app.centers[id]?.core
-                    }
-                    return nil
-                }()
-                app.greenlight.answer(q, option, replyTo: targetCore)
-            }
-            syncGlance(); return
+            if let q = app.greenlight.waiting.first(where: { $0.id == qid }) { app.greenlight.recordPingOpen(q, via: "glance") }
+            answer(qid, option); return
+        case .retry: app.greenlight.retryLostHosts(); syncGlance(refreshPucks: false); return
         default: break
         }
         closeGlance()
@@ -209,7 +233,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
                 app.greenlight.openPage(name)
             }
         case .quit: NSApp.terminate(nil)
-        case .quiet, .answer: break
+        case .quiet, .answer, .later, .retry: break
         }
     }
 }

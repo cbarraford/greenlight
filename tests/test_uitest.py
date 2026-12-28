@@ -3435,6 +3435,87 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
             ui1.action("toggleChat")
 
 
+def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
+    """Silence as the promise: an answer picked on the notification settles its question and clears the icon; a click opens the
+    glance on that question with every answer; a machine that stops answering changes the icon and nothing else; the glance's
+    question, quiet and can't-see states, light and dark."""
+    run = uuid.uuid4().hex[:6]
+    keys = [f"@silence-{n}-{run}" for n in ("two", "many")]
+    box = ui1.home / "outbox.jsonl"
+
+    def cli(*args: str) -> None:
+        out = subprocess.run([sys.executable, str(ROOT / "scripts" / "greenlight.py"), *args],
+                             env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+
+    def ask(key: str, text: str, options: str) -> dict:
+        """A question whose host says it can't wait: its notification."""
+        ui1.action("lastBanner", clear=True)
+        cli("ping", "--key", key, "--kind", "goal", f"{text}\nOptions: {options}")
+        rec = [e for e in map(json.loads, box.read_text().splitlines()) if e.get("key") == key and e.get("record")][-1]["record"]
+        with open(box, "a") as f:
+            f.write(json.dumps({"ts": time.time(), "interrupt": rec, "why": "blocking", "stuck": 2}) + "\n")
+        got: dict = {}
+
+        def shown(_s: dict) -> bool:
+            got.update(ui1.action("lastBanner")["info"] or {})
+            return text in got.get("text", "")
+        wait_state(ui1, shown, f"the notification of {text!r}", timeout=20)
+        return got
+
+    def shoot(tag: str) -> list:
+        ctl: list = []
+        for theme in ("light", "dark"):
+            assert ui1.action("setAppearance", to=theme)["ok"]
+            r = ui1.action("glanceControls")
+            assert r["ok"], r
+            ctl = r["controls"]
+            shot = shot_dir / f"glance-{tag}-{theme}.png"
+            assert ui1.screenshot(shot, window="glance")["ok"]
+            assert_png(shot)
+        assert ui1.action("setAppearance", to="system")["ok"]
+        return ctl
+
+    try:
+        before = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] in ("idle", "lit"), "nothing waiting to start", timeout=20)
+        quiet = len(shoot("quiet"))
+
+        b = ask(keys[0], "Drop the old orders table?", "Keep it | Drop it")
+        assert b["answers"] == ["Keep it", "Drop it"], b
+        assert ui1.state()["menuBarMark"] == "needs"
+        assert ui1.action("bannerClick", info=b, action="answer.1")["answered"] is True
+        st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"], "answered: the mark clears", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[0]][-1] == "Drop it", st["inbox"]
+        r = ui1.action("bannerClick", info=b, action="answer.0", glance=True)  # its other button, pressed after: nothing left to answer
+        assert r["answered"] is False and r["glance"] == "", r
+        ui1.action("closeInbox")
+
+        b = ask(keys[1], "Which export format should it use?", "CSV | JSON | Parquet | Excel")
+        assert "answers" not in b, "three or more answers don't fit a notification"
+        r = ui1.action("bannerClick", info=b, glance=True)
+        assert r["answered"] is False and r["glance"] == b["questionID"], r
+        # CSV, JSON, Parquet, Excel, Answer/Open, Later
+        assert len(shoot("question")) == quiet + 6, "the glance shows every answer, Open and Later"
+        cli("resolve", keys[1], "uitest done")
+        wait_state(ui1, lambda s: s["waitingCount"] == 0, "resolved", timeout=20)
+
+        ui1.action("lastBanner", clear=True)
+        assert ui1.action("loseHost", secs=10)["lost"] == [], "a dropped connection gets time to come back"
+        assert len(ui1.action("loseHost", secs=360)["lost"]) == 1
+        st = ui1.state()
+        assert st["menuBarMark"] == "lost" and st["menuBarCount"] == 0 and ui1.action("lastBanner")["info"] is None, st["menuBarMark"]
+        assert len(shoot("cant-see")) == quiet + 1, "Try again"
+        ui1.action("loseHost", secs=0)
+        wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "answering again: the mark is back", timeout=10)
+        print("ok  silence: answered on the notification, a click opens the glance on it, a lost machine only changes the icon; glance shot in 3 states")
+    finally:
+        ui1.action("setAppearance", to="system")
+        ui1.action("loseHost", secs=0)
+        for k in keys:
+            with contextlib.suppress(Exception):
+                cli("resolve", k, "uitest done")
+
+
 def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """#650: 'All clear until …' in Glance and Center's top bar, menu bar mark semantics, promise-breaker banner reason,
     and light/dark Glance screenshots across clear, round pending, and banner waiting states."""
@@ -4401,6 +4482,7 @@ def floors(binary: Path, shot_dir: Path) -> None:
         verify_away_hours(ui1)
         verify_morning_brief(ui1)
         verify_all_clear_until(ui1, shot_dir)
+        verify_silence_promise(ui1, shot_dir)
         verify_window_floor_bars(ui1)
         verify_trees_and_ride_queues(ui1)
         verify_native_stats(ui1, shot_dir)

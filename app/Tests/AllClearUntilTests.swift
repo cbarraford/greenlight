@@ -141,6 +141,14 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
           && menuBarTitle(devName: nil, chiefElapsed: nil, bannerWaiting: 2) == " 2"
           && menuBarTitle(devName: nil, chiefElapsed: "0:12", bannerWaiting: 0) == " 0:12"
           && menuBarTitle(devName: nil, chiefElapsed: "0:12", bannerWaiting: 2) == " 0:12 · 2")
+    check("menu bar mark: a lost machine wins over lit and needs",
+          menuBarMarkState(agentsWorking: true, bannerWaiting: 0, lost: true) == .lost
+          && menuBarMarkState(agentsWorking: false, bannerWaiting: 2, lost: true) == .lost && MenuBarMarkState.lost.token == "lost")
+    let lostImg = GreenlightMark.menuBarImage(working: false, needs: false, lost: true)
+    check("menu bar image: the lost mark is a template of its own",
+          lostImg.isTemplate && lostImg.size == NSSize(width: 16, height: 16)
+          && lostImg.tiffRepresentation != GreenlightMark.menuBarImage(working: false, needs: false).tiffRepresentation
+          && lostImg.tiffRepresentation != GreenlightMark.menuBarImage(working: false, needs: true).tiffRepresentation)
     let needsImg = GreenlightMark.menuBarImage(working: true, needs: true)
     check("#650 menu bar image: template monochrome mark composes cleanly for needs state",
           needsImg.isTemplate && needsImg.size == NSSize(width: 16, height: 16))

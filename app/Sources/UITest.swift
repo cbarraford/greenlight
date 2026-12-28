@@ -1075,10 +1075,17 @@ final class UITestServer {
                 app.greenlight.questions[i].awayHeldAt = app.greenlight.awayClock().addingTimeInterval(-86_400)
                 _ = app.greenlight.flushAwayHeld()
                 done(["ok": true])
-            case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
+            case "bannerClick":  // --info <a lastBanner's info> [--action answer.0] [--glance true]: the notification delegate's click on that banner, or on one of its answers
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
-                app.bannerClicked(info)
-                done(["ok": true])
+                UITestServer.clickOpensGlance = req["glance"] as? Bool == true
+                let answered = app.bannerAnswered(info, action: req["action"] as? String ?? "")
+                if !answered { app.bannerClicked(info) }
+                UITestServer.clickOpensGlance = false
+                done(["ok": true, "answered": answered, "glance": app.glance.picked?.uuidString ?? ""])
+            case "loseHost":  // [--secs N]: greenlight's host stopped answering N seconds ago; --secs 0 brings it back
+                if let n = (req["secs"] as? NSNumber)?.doubleValue, n > 0 { app.greenlight.loseHost(secs: n) } else { app.greenlight.ping("#start 0") }
+                app.tick()
+                done(["ok": true, "lost": app.greenlight.lostHosts().map(\.name)])
             case "deskRound":  // [--times ["04:00"]] [--settled N] [--budget N] [--resetBudget true] [--reset true]: configure scheduled round state for --uitest
                 if req["reset"] as? Bool == true {
                     app.greenlight.roundTimes = []
@@ -1243,7 +1250,7 @@ final class UITestServer {
                 NSApp.sendEvent(down); NSApp.sendEvent(up)
                 done(["ok": true])
             case "glanceControls":  // the glance, opened afresh: its controls in the order SwiftUI made them (GlanceView#n), as window frames
-                openGlance(app)
+                UITestServer.openGlance(app)
                 guard let win = UITestServer.glanceWin, let keys = UITestServer.firstView(in: win, named: "GlanceView").map(UITestServer.keyViews) else {
                     return done(["ok": false, "error": "no glance"])
                 }
@@ -1687,7 +1694,7 @@ extension UITestServer {
         case "palette:center": app.executePaletteAction(.appAction(id: "goCenter"))
         case "queue": key("U", 32)  // ⌘⇧U: Window › Decision Queue
         case "reload": key("r", 15, .command)  // ⌘R: Window › Reload Dashboard
-        case "glance": openGlance(app)
+        case "glance": UITestServer.openGlance(app)
         case "keys": app.window.makeFirstResponder(app.fluid)  // Center's page takes the keys back natively, as show() hands them over
         default: return pressMore(step, app: app)
         }
@@ -1877,12 +1884,14 @@ extension UITestServer {
 
     /// The glance as its popover shows it (GlanceView, the app's glanceDid), in a panel ordered back: --uitest has no status item.
     static var glanceWin: NSPanel?
-    private func openGlance(_ app: App) {
+    /// Set by `bannerClick --glance true`: a question's click opens the glance, as it does with a menu bar icon.
+    static var clickOpensGlance = false
+    static func openGlance(_ app: App) {
         UITestServer.glanceWin?.orderOut(nil)
         app.syncGlance()
         let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
             let keepOpen: Bool
-            switch a { case .quiet, .answer: keepOpen = true; default: keepOpen = false }
+            switch a { case .quiet, .answer, .retry: keepOpen = true; default: keepOpen = false }
             if !keepOpen { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
             app?.glanceDid(a)
         })

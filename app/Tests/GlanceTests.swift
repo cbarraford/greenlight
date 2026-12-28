@@ -111,11 +111,21 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     let qFree = Question(text: "What next?", options: [], ping: true, key: "ws-1")
     let qGeneral = Question(text: "General ping", options: ["OK"], ping: true)
     let rShort = glanceQuestionOpen(qShort), rMany = glanceQuestionOpen(qMany), rFree = glanceQuestionOpen(qFree), rGen = glanceQuestionOpen(qGeneral)
-    check("glance question button: 1-3 options opens workspace (or inbox if none); >3 or 0 options opens inbox to answer",
+    check("glance question button: with answers it opens the workspace (or the inbox if none); with none, the inbox to type one",
           rShort.title == "Open" && rShort.action == .open("ws-1")
-          && rMany.title == "Answer…" && rMany.action == .inbox
+          && rMany.title == "Open" && rMany.action == .open("ws-1")
           && rFree.title == "Answer…" && rFree.action == .inbox
           && rGen.title == "Open" && rGen.action == .inbox)
+
+    let t1 = Date(timeIntervalSince1970: 1_000_000)
+    func gone(_ name: String, _ n: Int) -> LostHost { LostHost(key: name, name: name, since: t1, working: n) }
+    check("glance lost: names the machines, and says what may be waiting there",
+          glanceLostSays([gone("mini", 0)]) == "mini stopped answering, so I won’t hear from it. I can’t tell whether anything there needs you."
+          && glanceLostSays([gone("mini", 1)]).hasSuffix("An agent was working there, and it may need you.")
+          && glanceLostSays([gone("mini", 1), gone("attic", 2)]) == "mini and attic stopped answering, so I won’t hear from them. 3 agents were working there, and one of them may need you."
+          && glanceNames(["a", "b", "c"]) == "a, b and c")
+    check("glance lost: how long it's been gone",
+          [30.0, 360, 7300, 200_000].map { glanceGone(t1, now: t1.addingTimeInterval($0)) } == ["under a minute", "6m", "2h", "2d"])
 
     let waitPucks: [[String: Any]] = [
         ["name": "hidden-w", "state": "needs", "hidden": true, "agent": ["state": "waiting", "last": "Hidden?", "idle_h": 9.0]],

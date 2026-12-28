@@ -115,11 +115,33 @@ func glancePrompt(_ pucks: [[String: Any]]) -> (top: GlancePrompt?, more: Int) {
     return (items[0].0, items.count - 1)
 }
 
-/// Label and target for the waiting question's trailing button: when options overflow (>3) or there are none, open the inbox
-/// where every choice and the Reply box live; otherwise Open goes straight to the workspace page (or the inbox if none).
+/// Label and target for the waiting question's trailing button: with no answers to pick, the inbox, where its Reply box lives;
+/// otherwise Open goes straight to the workspace page (or the inbox if none).
 func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) {
-    let needRoom = q.options.count > 3 || q.options.isEmpty
-    return (needRoom ? "Answer…" : "Open", needRoom ? .inbox : (q.about.map { .open($0) } ?? .inbox))
+    let type = q.options.isEmpty
+    return (type ? "Answer…" : "Open", type ? .inbox : (q.about.map { .open($0) } ?? .inbox))
+}
+
+/// Machines in a sentence: "one", "one and two", "one, two and three".
+func glanceNames(_ names: [String]) -> String {
+    names.count < 2 ? names.first ?? "" : names.dropLast().joined(separator: ", ") + " and " + names.last!
+}
+
+/// What losing these machines means for you.
+func glanceLostSays(_ lost: [LostHost]) -> String {
+    let n = lost.reduce(0) { $0 + $1.working }, it = lost.count == 1 ? "it" : "them"
+    let tail = switch n {
+    case 0: "I can’t tell whether anything there needs you."
+    case 1: "An agent was working there, and it may need you."
+    default: "\(n) agents were working there, and one of them may need you."
+    }
+    return "\(glanceNames(lost.map(\.name))) stopped answering, so I won’t hear from \(it). \(tail)"
+}
+
+/// How long a machine has been gone: "under a minute", "6m", "2h".
+func glanceGone(_ since: Date, now: Date = Date()) -> String {
+    let s = Int(now.timeIntervalSince(since))
+    return s < 60 ? "under a minute" : s < 3600 ? "\(s / 60)m" : s < 86400 ? "\(s / 3600)h" : "\(s / 86400)d"
 }
 
 /// The glance's live data, refreshed from each snapshot (App.publishDashSnap) and whenever a question changes (App.tick).
@@ -129,6 +151,9 @@ final class Glance: ObservableObject {
     @Published var prompt: GlancePrompt?
     @Published var promptMore = 0
     @Published var desk = DeskStatus.empty
+    @Published var lost: [LostHost] = []
+    @Published var heard: Date?  // when the quietest machine last sent anything
+    @Published var picked: UUID?  // the question whose notification opened the glance: it comes first
     private var pucks: [[String: Any]] = []
     private var lastAsked = Set<String>()
     func update(pucks p: [[String: Any]]? = nil, usage: [[String: Any]]?? = nil, asked: Set<String>, desk d: DeskStatus? = nil) {
@@ -148,8 +173,8 @@ final class Glance: ObservableObject {
     }
 }
 
-/// A tap in the glance. The App closes the popover first, then acts (except toggles and inline answers).
-enum GlanceAction: Equatable { case filter(String), round, center, basement, voice, quiet, inbox, open(String), answer(UUID, String), quit }
+/// A tap in the glance. The App closes the popover first, then acts (except toggles, inline answers and Try again).
+enum GlanceAction: Equatable { case filter(String), round, center, basement, voice, quiet, inbox, open(String), answer(UUID, String), later, retry, quit }
 
 struct GlanceView: View {
     @ObservedObject var c: Core
@@ -160,15 +185,18 @@ struct GlanceView: View {
     var body: some View {
         let _ = c.look  // re-render when appearance, accent or text size flips while open
         let visibleWaiting = c.appScopedWaiting
-        let topQuestion = visibleWaiting.first(where: \.isBannerWaiting) ?? visibleWaiting.first
+        let topQuestion = g.picked.flatMap { id in c.waiting.first { $0.id == id } } ?? visibleWaiting.first(where: \.isBannerWaiting) ?? visibleWaiting.first
         VStack(alignment: .leading, spacing: DS.Space.s16) {  // sections parted by space, not lines (§4)
-            VStack(alignment: .leading, spacing: DS.Space.s8) {
-                deskLine
-                strip
+            if let q = topQuestion { question(q, more: visibleWaiting.filter { $0.id != q.id }.count) }
+            if !g.lost.isEmpty { cantSee }
+            else if topQuestion == nil {
+                if g.desk.state != .clear || g.prompt != nil { deskLine } else { allQuiet }
             }
-            if let q = topQuestion { question(q, more: visibleWaiting.count - 1) }
-            else if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
-            else if g.desk.state == .roundPending { roundAction }
+            strip
+            if topQuestion == nil {
+                if let p = g.prompt { agentPrompt(p, more: g.promptMore) }
+                else if g.desk.state == .roundPending { roundAction }
+            }
             if !g.meters.isEmpty { meters.id(c.look) }  // rows and bars keep their ink across a light/dark flip unless rebuilt (their data didn't change)
             triggers
         }
@@ -176,6 +204,54 @@ struct GlanceView: View {
         .background(Color(DS.Palette.bgRaised, dark: isDark))
         .preferredColorScheme(isDark ? .dark : .light)
         .accessibilityElement(children: .contain).accessibilityLabel("Greenlight glance")
+    }
+
+    // MARK: the promise: nothing needs you, or why greenlight can't say so
+
+    var allQuiet: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            headline("Nothing needs you", "You’ll hear from me if that changes.")
+            VStack(alignment: .leading, spacing: 0) {
+                let n = Core.outboxHosts.count
+                proof("host", n == 1 ? "\(shown(Core.outboxHosts[0])) is answering" : "All \(n) machines are answering", g.heard.map(ago) ?? "")
+                proof("done", "Handled without you today", "\(c.handledToday)")
+            }
+        }.accessibilityElement(children: .contain).accessibilityLabel("Nothing needs you")
+    }
+
+    var cantSee: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            headline("I can’t promise quiet", glanceLostSays(g.lost))
+            TimelineView(.periodic(from: .now, by: 30)) { t in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Core.outboxHosts, id: \.self) { h in
+                        if let l = g.lost.first(where: { $0.key == hostNorm(h) }) {
+                            proof("crashed-fill", l.name, "No answer for \(glanceGone(l.since, now: t.date))", ink: StatusInk.crashed)
+                                .help("Since \(l.since.formatted(date: .omitted, time: .shortened))")
+                        } else { proof("host", shown(h), "Answering") }
+                    }
+                }
+            }
+            GlanceButton(title: "Try again", glyph: "refresh") { act(.retry) }
+        }.accessibilityElement(children: .contain).accessibilityLabel("I can’t promise quiet")
+    }
+
+    private func shown(_ h: String) -> String { isLocalHost(h) ? c.localShown : h }
+
+    private func headline(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            Text(title).font(ds(DS.TypeRole.title)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
+            Text(text).font(ds(DS.TypeRole.bodyCopy)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func proof(_ glyph: String, _ label: String, _ value: String, ink: Color? = nil) -> some View {
+        HStack(spacing: DS.Space.s8) {
+            Image(ds: glyph, size: 12).foregroundColor(ink ?? dim).accessibilityHidden(true)
+            Text(label).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1)
+            Spacer(minLength: DS.Space.s8)
+            Text(value).font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(ink ?? sub).lineLimit(1)
+        }.frame(minHeight: DS.Layout.controlHeightMd).accessibilityElement(children: .combine)
     }
 
     // MARK: "All clear until …" Desk status line (#650)
@@ -248,7 +324,7 @@ struct GlanceView: View {
     // MARK: the top waiting question
 
     func question(_ q: Question, more: Int) -> some View {
-        let (mr, said) = q.label, opts = Array(q.options.prefix(3))
+        let (mr, said) = q.label, opts = q.options
         let isBanner = q.isBannerWaiting
         let whyLine: String? = {
             if isBanner, let r = q.bannerReason, !r.isEmpty { return r }
@@ -267,7 +343,11 @@ struct GlanceView: View {
             if let whyLine {
                 Text(whyLine).font(ds(DS.TypeRole.caption)).foregroundColor(isBanner ? StatusInk.needsInk : sub).lineLimit(1).truncationMode(.tail)
             }
-            Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(14).fixedSize(horizontal: false, vertical: true)
+            if let s = q.suggest {
+                Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
+                    .font(ds(DS.TypeRole.label)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: DS.Space.s8) { answers(q, opts) }
                 VStack(alignment: .leading, spacing: DS.Space.s8) { answers(q, opts) }
@@ -307,6 +387,7 @@ struct GlanceView: View {
         }
         let open = glanceQuestionOpen(q)
         GlanceButton(title: open.title, glyph: "external") { c.recordPingOpen(q, via: "glance"); act(open.action) }
+        GlanceButton(title: "Later", glyph: "waiting") { act(.later) }
     }
 
     // MARK: plan meters
