@@ -145,7 +145,8 @@ private func _stagedUncached(_ s: String) -> Staged {
         screen = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         text = String(text[..<r.lowerBound])
     }
-    if count == nil, let said = counted.said, stage == nil, screen?.isEmpty != false, text.allSatisfy(\.isWhitespace) { text = said }  // no number to draw (1,204 tests), and all it said: as text
+    let rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if count == nil, let said = counted.said, stage == nil, splitOptions(rest).0.isEmpty { text = said + "\n" + rest }  // no number to draw (1,204 tests), and all it said: as text
     return Staged(text: text.trimmingCharacters(in: .whitespacesAndNewlines), stage: stage, end: end, hexes: hexes, reset: reset,
                   console: console?.isEmpty == false ? console : nil, open: link, screen: screen?.isEmpty == false ? screen : nil,
                   stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil, count: count)

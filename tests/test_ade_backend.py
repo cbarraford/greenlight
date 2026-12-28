@@ -1148,10 +1148,11 @@ def test_agy_pane_child_fallback_prevents_none_flicker(home, monkeypatch):
 def test_ade_terminal_read_names_its_session(monkeypatch, capsys):
     """Chief's `ade terminal read` says which session the pane is in, and still prints its rows once the pane is gone."""
     monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"terminal": {"handle": "%7", "tail": ["hi"], "draft": ""}})
-    asked = mock.Mock(side_effect=["mc-1a2b3c4d\n", ade_basement.TargetGone("gone")])
+    asked = mock.Mock(side_effect=["mc-1a2b3c4d\n", ade_basement.TargetGone("gone"), subprocess.TimeoutExpired("tmux", 20)])
     monkeypatch.setattr(ade_basement, "tmux", asked)
     greenlight._run_ade_cli(["terminal", "read", "--terminal", "%7", "--limit", "60"])
     assert json.loads(capsys.readouterr().out)["terminal"] == {"handle": "%7", "tail": ["hi"], "draft": "", "session": "mc-1a2b3c4d"}
     assert asked.call_args.args == ("display-message", "-p", "-t", "%7", "#{session_name}")
-    greenlight._run_ade_cli(["terminal", "read", "--terminal", "%7"])
-    assert json.loads(capsys.readouterr().out)["terminal"]["tail"] == ["hi"]
+    for _ in range(2):
+        greenlight._run_ade_cli(["terminal", "read", "--terminal", "%7"])
+        assert json.loads(capsys.readouterr().out)["terminal"]["tail"] == ["hi"]

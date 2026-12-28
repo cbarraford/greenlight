@@ -2272,7 +2272,7 @@ final class Core: ObservableObject {
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
         let parts = st.parts, options = parts.options, count = ok && !r.stopping ? st.count : nil
         let body = st.body(count: count)  // the transcript: the gist, then any [screen] detail
-        let gist = parts.detail == nil ? body : parts.gist
+        let gist = parts.detail == nil ? body : parts.gist.isEmpty ? count ?? "" : parts.gist
         let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
         if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
         else if !r.watch && !r.checkIn {  // a failure says the gist, never the detail

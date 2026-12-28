@@ -5301,7 +5301,7 @@ def _name_session(out):
     import ade_basement  # noqa: PLC0415 - only this call needs it
     t = out.get("terminal") if isinstance(out, dict) else None
     if isinstance(t, dict) and t.get("handle"):
-        with contextlib.suppress(RuntimeError):  # gone since: its rows still stand
+        with contextlib.suppress(RuntimeError, subprocess.SubprocessError):  # gone since, or slow: its rows still stand
             t["session"] = ade_basement.tmux("display-message", "-p", "-t", t["handle"], "#{session_name}").strip()
 
 

@@ -159,7 +159,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("a [count: …] that isn't alone on its line, or is in code, stays as it was written", ["let d = [count: total]", "```\n[count: 3 left]\n```", "[chat: [count: 3]reset]", "It is `[count: 99 failures]`."].allSatisfy {
             let st = staged($0); return st.text == $0 && st.count == nil && !st.reset })
         check("a count that can't be drawn is still said when it's the whole reply, and only then", staged("[count: 1,204 tests]").text == "1,204 tests" && staged("[count: 1,204 tests]").count == nil
-              && staged("[count: 12 open PRs]").text == "" && staged("Many.\n[count: 1,204 tests]").text == "Many." && staged("[count: 1,20").text == "")
+              && staged("[count: 12 open PRs]").text == "" && staged("Many.\n[count: 1,204 tests]").text == "Many." && staged("[count: 1,20").text == ""
+              && staged("[count: 1,204 tests]\nOptions: Run | Skip").parts.shown == "1,204 tests" && staged("[count: 1,204 tests]\nOptions: Run | Skip").parts.options == ["Run", "Skip"]
+              && staged("[count: 1,204 tests]\n[screen]\nFour skipped.").parts.gist == "1,204 tests")
         check("a reply that is only its count keeps it as its text, with Options too, and says it once beside the dots", staged("[count: 12 open PRs]").body(count: "12 open PRs") == "12 open PRs"
               && staged("[count: 3 spaces]\nOptions: A | B").body(count: "3 spaces") == "3 spaces" && staged("").body(count: nil) == "(no reply)" && staged("Hi.").body(count: "3") == "Hi."
               && dotAnswer("12 open PRs", count: "12 open PRs").prose == "" && dotAnswer("Twelve.", count: "12 open PRs").prose == "Twelve."

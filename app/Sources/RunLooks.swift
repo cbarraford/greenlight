@@ -331,7 +331,7 @@ struct ScreenWindows: View, Looked {
     }
     private func window(_ s: AgentScreen, at i: Int, of all: Int) -> some View {
         let asks = !s.ask.isEmpty, shown = i < Int(up.at) || still, r = RoundedRectangle(cornerRadius: DS.Radius.md)
-        let puck = consolePuck(s.id, c.pucks), name = puck?["name"] as? String ?? (s.id.hasPrefix("%") ? "Terminal \(s.id)" : s.id)
+        let puck = consolePuck(s.id, c.pucks), name = puck?["name"] as? String ?? (s.opens ? s.id : "Terminal \(s.id)")
         let rows = s.text.components(separatedBy: "\n").suffix(asks ? 8 : 4).joined(separator: "\n")
         let card = VStack(alignment: .leading, spacing: DS.Space.s8) {
             HStack(spacing: DS.Space.s4) {

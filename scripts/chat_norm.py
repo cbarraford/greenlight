@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import shlex
 import sys
 import time
 from typing import Any
@@ -164,17 +165,38 @@ def clip(s, n=4000, tail=False):
     return "…" + s[-(n - 1):] if tail else s[: n - 1] + "…"
 
 
-SCREEN_READ = re.compile(r"\btmux\b.*\bcapture-pane\b|\bade terminal read\b|\bpane\.py\b.*\bcapture\b")
-SCREEN_TALK = {"grep", "rg", "git", "gh", "glab", "sed", "awk", "echo", "printf", "cat", "head", "tail", "ls", "find"}  # these only mention one
+SCREEN_TALK = {"grep", "rg", "git", "gh", "glab", "sed", "awk", "echo", "printf", "cat", "head", "tail", "ls", "find"}  # these only name a call
+HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n.*?^[ \t]*\3[ \t]*$", re.S | re.M)
+JSON_ROW = re.compile(r"^\s*(?:\"(?:terminal|handle|session|tail|draft|text|error)\": |[\]}],?$)", re.M)  # a row of a read's JSON
+JSON_START = re.compile(r"^[ \t]*(?=\{)", re.M)
 SCREEN_ID = re.compile(r"(?<![\w/])mc-\w+(?:-\w+)*(?!\w|\.[a-z])|(?<![\w%])%\d+\b")
 SCREEN_RULE = re.compile(r"[\s─━═╭╮╰╯│┃|]*(?:[❯›>][\s─━═╭╮╰╯│┃|]*)?")  # a box's edge, or an empty input row
 SCREENS_MAX, SCREEN_ROWS, SCREEN_COLS, SCREEN_TAIL = 6, 12, 200, 200
 
 
 def _screen_calls(cmd):
-    """The parts of a shell command that read an agent's screen; a grep or a commit message that only names such a call isn't one."""
-    parts = (p.strip(" \t(\"'") for p in re.split(r"[\n;|&]+|\b(?:do|then|else)\b", cmd))
-    return [p for p in parts if SCREEN_READ.search(p) and os.path.basename(p.split()[0]) not in SCREEN_TALK]
+    """The calls in a shell command that read an agent's screen, each as its words. Quoted text and a heredoc only name one, except
+    what ssh or `bash -c` runs."""
+    lex = shlex.shlex(HEREDOC.sub(r"\1", cmd).replace("\\\n", " "), posix=True, punctuation_chars=";|&()\n")
+    lex.whitespace, lex.commenters, lex.whitespace_split = " \t\r", "", True
+    calls: list[list[str]] = [[]]
+    try:
+        for word in lex:
+            if word.strip(";|&()\n") and word not in ("do", "then", "else"):
+                calls[-1].append(word)
+            else:
+                calls.append([])
+    except ValueError:  # an open quote: not a command to read anything into
+        return []
+    found = []
+    for words in filter(None, calls):
+        names = [os.path.basename(w) for w in words]
+        if names[0] in SHELLS | {"ssh"}:
+            found += _screen_calls(words[-1] if " " in words[-1] else " ".join(words[1:]))  # ssh joins its words too
+        elif names[0] not in SCREEN_TALK and ("capture-pane" in names and "tmux" in names or "capture" in names and {"pane.py", "pane"} & set(names)
+                                              or " ade terminal read " in f" {' '.join(words)} "):
+            found.append(words)
+    return found
 
 
 def _screen_id(row):
@@ -185,7 +207,7 @@ def _screen_id(row):
 def _json_screens(out):
     """The screens in what `ade terminal read` and `pane.py capture --json` print, one JSON object each, whatever is printed around them."""
     found, at, dec = [], 0, json.JSONDecoder()
-    while m := re.compile(r"^[ \t]*(?=\{)", re.M).search(out, at):
+    while m := JSON_START.search(out, at):
         try:
             d, at = dec.raw_decode(out, m.end())
         except ValueError:
@@ -202,9 +224,13 @@ def _json_screens(out):
 def _split_screens(cmd, out):
     """What a call printed, as (session, rows) per screen: one screen when the command names one session, else a loop's
     screens, each under the header it echoes (`== mc-1a2b3c4d`). A screen nothing names is left out."""
-    if any("capture-pane" not in c for c in _screen_calls(cmd)) and (found := _json_screens(out)):
-        return found  # never a tmux capture's own rows: a pane may show such JSON itself
-    ids = set(SCREEN_ID.findall(cmd))
+    calls = _screen_calls(cmd)
+    as_json = {"capture-pane" not in c and ("read" in c or "--json" in c) for c in calls}
+    if as_json == {True, False}:
+        return []  # a plain screen may show such JSON itself: nothing says which is which
+    if as_json == {True} and ((found := _json_screens(out)) or JSON_ROW.search(out)):
+        return found  # none in what head or tail cut; jq may print its rows alone, though
+    ids = set(SCREEN_ID.findall(" ".join(w for c in calls for w in c))) or set(SCREEN_ID.findall(cmd))  # those it reads, else a loop's list
     rows = out.split("\n")
     if len(ids) == 1:
         return [(ids.pop(), rows)]
@@ -547,7 +573,7 @@ class Norm:
             if not it.get("command") or it.get("id") is None:
                 return []
             cmd = str(it["command"]).split(" -lc ", 1)[-1].strip("'")
-            return [self.more({"e": "step", "id": it["id"], "title": cmd_title(cmd), "detail": short(cmd), "call": f"Bash({short(cmd, 100)})"}, shell=cmd, input=clip(cmd))]
+            return [self.more({"e": "step", "id": it["id"], "title": cmd_title(cmd), "detail": short(cmd), "call": f"Bash({short(cmd, 100)})"}, shell=str(it["command"]), input=clip(cmd))]
         if t == "item.completed" and itype == "command_execution":
             return [self.more({"e": "step_done", "id": it.get("id"), "ok": it.get("exit_code") == 0, "out": short(it.get("aggregated_output") or "", 120)},
                               full=it.get("aggregated_output"))]

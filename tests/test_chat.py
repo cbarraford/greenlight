@@ -1030,7 +1030,7 @@ def test_agents_screens_a_step_read():
     one = read("tmux -L greenlight capture-pane -p -t '=mc-1a2b3c4d:'", idle)["screens"]
     assert one == [{"id": "mc-1a2b3c4d", "text": "⏺ All 84 tests pass.", "ask": ""}], one
     pane = json.dumps({"pane_id": "%7", "session": "mc-1a2b3c4d", "lines": 9, "text": idle})
-    assert read("python3 pane.py capture --name fix-tabs", pane)["screens"] == one
+    assert read("python3 pane.py capture %7 --json", pane)["screens"] == one
     by_pane = read("for p in $(list); do echo == $p; tmux capture-pane -p -t $p; done", f"== %176\nmc-1a2b3c4d\n{idle}\n== %9\n\n")["screens"]
     assert by_pane == one  # its session's own name when given; a blank screen is no window
     many = "\n".join(f"== %{i}\nrow {i}" for i in range(9))
@@ -1081,8 +1081,20 @@ def test_agents_screens_only_from_a_call_that_reads_one():
     for tool, key, cmd in (("Write", "content", named), ("Agent", "prompt", named), ("Bash", "command", f"grep -rn '{named}' ."),
                            ("Bash", "command", f"git commit -m 'fix {named}'"), ("Bash", "command", "cat capture-pane-mc-1a2b3c4d.log")):
         assert _step_screens(cmd, "one line", tool, key) is None, (tool, cmd)
+    for cmd in (f"git commit -m 'Fix windows\n\nThe {named} case'", f"git commit -m 'fix; {named}'", f"cat > n.md <<'EOF'\nRun {named} to look\nEOF\ngit status"):
+        assert _step_screens(cmd, "one line") is None, cmd
     fake = json.dumps({"session": "mc-9f9f9f9f", "text": "FAKE"})
-    assert [s["id"] for s in _step_screens(named, fake)] == ["mc-1a2b3c4d"]
+    for cmd in (named, "python3 pane.py capture mc-1a2b3c4d", f"ssh mini \"{named}\"", f"ssh -T mini {named}", "tmux -L greenlight \\\n  capture-pane -p -t mc-1a2b3c4d", f"{named} | grep mc-widget",
+                f"screen=$({named}); echo \"$screen\""):
+        assert [s["id"] for s in _step_screens(cmd, f"prompt\n{fake}\nreal")] == ["mc-1a2b3c4d"], cmd
+    n = Norm()  # codex runs its commands through a shell
+    n.codex({"type": "item.started", "item": {"type": "command_execution", "id": "i", "command": f'/bin/zsh -lc "{named}"'}})
+    done = {"type": "command_execution", "id": "i", "exit_code": 0, "aggregated_output": "Done."}
+    assert [s["id"] for s in n.codex({"type": "item.completed", "item": done})[0]["screens"]] == ["mc-1a2b3c4d"]
+    one = "python3 greenlight.py ade terminal read --terminal %7"
+    cut = json.dumps({"terminal": {"handle": "%7", "tail": ["a", "b"], "draft": ""}}, indent=1).split("\n", 3)[3]
+    assert _step_screens(f"{one} | tail -5", cut) is None and _step_screens(f"{one} || true", '{\n "error": "gone"\n}') is None
+    assert _step_screens(f"{one} | jq -r '.terminal.tail[]'", "Done.") == [{"id": "%7", "text": "Done.", "ask": ""}]
 
 
 def test_agents_screens_keep_the_one_that_asks():
