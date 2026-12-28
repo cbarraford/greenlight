@@ -7,6 +7,25 @@ import UserNotifications
 
 // MARK: test runners (--unittest, --selftest)
 
+extension Core {
+    /// A ping its host then says can't wait (scripts/attention.py): the only kind that notifies. `ping` alone waits in silence.
+    func asks(_ line: String, from h: String = host, why: String = "blocking", stuck: Int = 2) {
+        guard var j = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], let text = j["text"] as? String else { return ping(line, from: h) }
+        let rec = j["record"] as? String ?? "rec:\(text)"
+        j["record"] = rec
+        for o in [j, ["interrupt": rec, "why": why, "stuck": stuck]] {
+            if let d = try? JSONSerialization.data(withJSONObject: o) { ping(String(decoding: d, as: UTF8.self), from: h) }
+        }
+    }
+    /// A ping, then `notify` spending the daily budget on it. No ping spends it any more; `notify` keeps the budget until its settings go.
+    func budgeted(_ line: String) {
+        ping(line)
+        guard let q = waiting.last else { return }
+        notify(title: name, body: q.text, subtitle: nil, id: q.key ?? "question:\(q.text)", questionID: q.id, delivery: q.deliveryPolicy,
+               pingKind: q.kind ?? "other", ts: q.ts, budget: q.budgetExempt != true, workspaces: q.targetWorkspaces, pingHost: askedOn(q))
+    }
+}
+
 /// Selects which test suites to run for `--unittest [--filter <substr>]`.
 /// When `filter` matches one or more suite names (case-insensitive substring), only those suites run (skipping all others)
 /// and every check inside them executes. When `filter` matches no suite name, all suites run with check-level substring filtering.
@@ -126,6 +145,7 @@ func unitTest() {
         ("away-budget", { runAwayBudgetTests(check: check) }),
         ("project-notifications", { runProjectNotificationTests(check: check) }),
         ("all-clear-until", { runAllClearUntilUnitTests(check: check) }),
+        ("interrupt", { runInterruptUnitTests(check: check) }),
         ("audio-device", { runAudioDeviceUnitTests(check: check) }),
         ("core", { runCoreUnitTests(check: check) }),
         ("desktop-answer", { runDesktopAnswerTests(check: check) }),

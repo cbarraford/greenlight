@@ -23,7 +23,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
 - Backend: `$GREENLIGHT_HOME/diag/events.jsonl` (default `~/.greenlight`), rotated at 5 MB to `.1`–`.3`.
 - The Mac app: `~/Library/Logs/Greenlight/app.jsonl`. `diag.py` merges it in when the app runs on the same machine.
 - The app writes `ssh_exit`, `action`, `floor`, `voice`, `stage`, `app_start`, `js_error`, `prev_crash` (a launch after a crash or a kill),
-  `notify {ping_kind, shown, why, reply}` (every banner shown or suppressed: `shown`, `quiet`, `policy_desk`, `policy_board`, `replaced`, `away`, `budget`),
+  `notify {ping_kind, shown, why, reply}` (every banner shown or suppressed: `shown`, `quiet`, `policy_desk`, `policy_board`, `replaced`, `away`, `budget`, `silent`),
   `ping_open {ping_kind, via, age_s}` (first open of a ping from a `banner`, `glance`, `queue`, `inbox` or `board`),
   `round {n, settled, answered, secs}` (a Desk decision round finished or closed),
   `canvas_reset {page, reason, scale}` (a terminal pane repaired its canvas: `restored` after WebKit's GPU process restarted, `scale` when only its transform was lost),

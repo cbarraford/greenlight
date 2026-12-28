@@ -138,17 +138,17 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           && budgetEvs[6]["shown"] as? Bool == true && budgetEvs[6]["why"] as? String == "shown"
           && budgetEvs[7]["ping_kind"] as? String == "agent-finished" && budgetEvs[7]["shown"] as? Bool == true)
 
-    // Also test through real Core.ping(): 4th banner ping stays in waiting/decisions for the next round
+    // Also test with questions Core.ping() queued: the 4th stays in waiting/decisions for the next round
     c.resetBannerBudget(); c.questions = []; c.lastBanner = nil
     for i in 1...4 {
         c.lastBanner = nil
-        c.ping(#"{"text": "ws-\#(i): watch?\nOptions: Yes | No", "key": "ws-\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
+        c.budgeted(#"{"text": "ws-\#(i): watch?\nOptions: Yes | No", "key": "ws-\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
     }
-    check("desk budget: 4th banner ping via Core.ping() suppresses banner but stays queued for the next round",
+    check("desk budget: 4th budgeted ping suppresses banner but stays queued for the next round",
           c.lastBanner == nil && c.waiting.count == 4 && c.waiting.last?.text == "ws-4: watch?")
     // A custom kind in Always interrupt matches the outbox's raw `kind` (its ping_kind is only "custom")
     c.alwaysInterrupt = ["release-window"]; c.lastBanner = nil
-    c.ping(#"{"text": "ws-5: release window?\nOptions: Open | Wait", "key": "ws-5", "ping_kind": "custom", "kind": "release-window", "delivery": "banner"}"#)
+    c.budgeted(#"{"text": "ws-5: release window?\nOptions: Open | Wait", "key": "ws-5", "ping_kind": "custom", "kind": "release-window", "delivery": "banner"}"#)
     let customExempt = (c.lastBanner?["text"] as? String)?.hasPrefix("ws-5") == true
     c.alwaysInterrupt = Core.defaultAlwaysInterrupt
     check("desk budget: a custom always-interrupt kind banners past the budget", customExempt)

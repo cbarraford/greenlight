@@ -38,11 +38,11 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     // Quiet banner logs shown: false, why: quiet, with no text or workspace name
     let base = readDiagEvents().count
     ud.set(true, forKey: "quiet")
-    mainC.ping(#"{"ts": 1796000000, "text": "secret-ws: approve merge?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.asks(#"{"ts": 1796000000, "text": "secret-ws: approve merge?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
     let quietEvs = Array(readDiagEvents().dropFirst(base)).filter { $0["kind"] as? String == "notify" }
     let quietJSON = (try? JSONSerialization.data(withJSONObject: quietEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     check("notify diag: Quiet banner logs shown=false, why=quiet, ping_kind=agent-stuck, reply=true with no text/ws leak",
-          quietEvs.count == 1
+          quietEvs.count == 2 && quietEvs.allSatisfy { $0["why"] as? String == "quiet" && $0["shown"] as? Bool == false }  // the ping's, then its interrupt's
           && quietEvs[0]["ping_kind"] as? String == "agent-stuck"
           && quietEvs[0]["shown"] as? Bool == false
           && quietEvs[0]["why"] as? String == "quiet"
@@ -53,15 +53,13 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     // updated ping on active banner logs shown=true/why=replaced
     ud.set(false, forKey: "quiet")
     let afterQuiet = readDiagEvents().count
-    mainC.ping(#"{"ts": 1796000010, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
-    mainC.ping(#"{"ts": 1796000015, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
-    mainC.ping(#"{"ts": 1796000020, "text": "secret-ws: updated prompt?\nOptions: go | stop", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.asks(#"{"ts": 1796000010, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-flow", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000015, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-flow", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000020, "text": "secret-ws: updated prompt?\nOptions: go | stop", "key": "secret-flow", "ping_kind": "agent-stuck"}"#)
     let flow = Array(readDiagEvents().dropFirst(afterQuiet)).filter { $0["kind"] as? String == "notify" }
-    check("notify diag: shown -> duplicate suppressed (replaced) -> active banner replaced",
-          flow.count == 3
-          && flow[0]["shown"] as? Bool == true && flow[0]["why"] as? String == "shown"
-          && flow[1]["shown"] as? Bool == false && flow[1]["why"] as? String == "replaced"
-          && flow[2]["shown"] as? Bool == true && flow[2]["why"] as? String == "replaced")
+    check("notify diag: silent until its interrupt shows it -> duplicate silent -> a newer ask takes the shown banner's place",
+          flow.map { $0["why"] as? String ?? "" } == ["silent", "shown", "silent", "replaced"]
+          && flow.map { $0["shown"] as? Bool ?? false } == [false, true, false, true])
 
     // Explicit suppression reasons (policy_desk, policy_board, away, budget)
     let afterFlow = readDiagEvents().count
@@ -83,8 +81,8 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     let polEvs = Array(readDiagEvents().dropFirst(afterSup)).filter { $0["kind"] as? String == "notify" }
     let polJSON = (try? JSONSerialization.data(withJSONObject: polEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     check("notify diag: desk/board delivery log policy_desk/policy_board; ping_kind from the outbox's sanitized field only",
-          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "policy_board", "shown"]
-          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, false, true]
+          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "policy_board", "silent"]
+          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, false, false]
           && polEvs.map { $0["ping_kind"] as? String ?? "" } == ["custom", "review-verdict", "review-verdict", "other"]
           && !polJSON.contains("deploy_secret_corp"))
 
@@ -246,27 +244,27 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
 
     c.ping("#start 0")
     var m = diagCount(); c.lastBanner = nil
-    c.ping(#"{"text": "fix-login: ship it?\nOptions: Yes | No", "key": "fix-login", "ws": ["fix-login"], "ping_kind": "agent-stuck"}"#)
-    check("two windows: Auth ping banners, increments unread & main missed, and spends 1 budget",
+    c.asks(#"{"text": "fix-login: ship it?\nOptions: Yes | No", "key": "fix-login", "ws": ["fix-login"], "ping_kind": "agent-stuck"}"#)
+    check("two windows: Auth ping banners, increments unread & main missed, and spends no budget",
           c.lastBanner?["text"] as? String == "fix-login: ship it?" && (c.lastBanner?["ws"] as? [String]) == ["fix-login"]
-          && c.unread == 1 && c.missed == 1 && c.bannerBudgetUsed(on: Date(), calendar: .current) == 1 && diagWhys(since: m) == ["shown"])
+          && c.unread == 1 && c.missed == 1 && c.bannerBudgetUsed(on: Date(), calendar: .current) == 0 && diagWhys(since: m) == ["silent", "shown"])
 
     m = diagCount(); c.lastBanner = nil
-    c.ping(#"{"text": "add-metrics: deploy?\nOptions: Yes | No", "key": "add-metrics", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "add-metrics: deploy?\nOptions: Yes | No", "key": "add-metrics", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
     check("two windows: Metrics ping banners (L1 includes it), increments app unread but NOT main missed",
           c.lastBanner?["text"] as? String == "add-metrics: deploy?" && (c.lastBanner?["ws"] as? [String]) == ["add-metrics"]
-          && c.unread == 2 && c.missed == 1 && diagWhys(since: m) == ["shown"])
+          && c.unread == 2 && c.missed == 1 && diagWhys(since: m) == ["silent", "shown"])
 
     m = diagCount(); c.lastBanner = nil
-    c.ping(#"{"text": "fix-billing: refund?\nOptions: Yes | No", "key": "fix-billing", "ws": ["fix-billing"], "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "fix-billing: refund?\nOptions: Yes | No", "key": "fix-billing", "ws": ["fix-billing"], "ping_kind": "agent-stuck"}"#)
     check("two windows: Billing ping (no open window) posts NO banner, logs why=project, spends NO budget, does NOT bump unread/missed, and stays in inbox",
-          c.lastBanner == nil && diagWhys(since: m) == ["project"] && c.unread == 2 && c.missed == 1
-          && c.bannerBudgetUsed(on: Date(), calendar: .current) == 2 && c.waiting.contains { $0.key == "fix-billing" })
+          c.lastBanner == nil && diagWhys(since: m) == ["project", "project"] && c.unread == 2 && c.missed == 1
+          && c.bannerBudgetUsed(on: Date(), calendar: .current) == 0 && c.waiting.contains { $0.key == "fix-billing" })
 
     m = diagCount(); c.lastBanner = nil
-    c.ping(#"{"text": "GitHub is down\nOptions: Wait | Retry", "key": "@outage:gh", "ping_kind": "forge-outage"}"#)
+    c.asks(#"{"text": "GitHub is down\nOptions: Wait | Retry", "key": "@outage:gh", "ping_kind": "forge-outage"}"#)
     check("two windows: project-less ping banners everywhere and increments both unread and missed",
-          c.lastBanner?["text"] as? String == "GitHub is down" && c.unread == 3 && c.missed == 2 && diagWhys(since: m) == ["shown"])
+          c.lastBanner?["text"] as? String == "GitHub is down" && c.unread == 3 && c.missed == 2 && diagWhys(since: m) == ["silent", "shown"])
 
     // 4. Scoped inbox, app-scoped menu bar / Glance counts, clearInbox safety, and per-window decisions
     check("two windows: main scopedWaiting has Auth + project-less (2); appScopedWaiting has Auth + Metrics + project-less (3); total waiting has all 4",
@@ -292,12 +290,12 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     // 5. Away hours + project scope interaction (preserves daily budget & exemptions)
     c.questions = []; c.bannerBudget = 0; c.resetBannerBudget(); c.awayHoursEnabled = true
     clock = at(4, 0); m = diagCount(); c.lastBanner = nil
-    c.ping(#"{"text": "fix-billing: 4am?\nOptions: ok | no", "key": "fix-billing-4am", "ws": ["fix-billing"], "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "fix-billing: 4am?\nOptions: ok | no", "key": "fix-billing-4am", "ws": ["fix-billing"], "ping_kind": "agent-stuck"}"#)
     check("away + project scope: out-of-scope 04:00 ping logs why=project immediately and is NOT held for morning",
-          c.lastBanner == nil && diagWhys(since: m) == ["project"] && c.waiting.first { $0.key == "fix-billing-4am" }?.awayHeldAt == nil)
+          c.lastBanner == nil && diagWhys(since: m) == ["project", "project"] && c.waiting.first { $0.key == "fix-billing-4am" }?.awayHeldAt == nil)
 
     // Hold a Metrics ping at 04:00 while Metrics window is open; close Metrics window before 08:00; morning flush logs why=project (not budget or shown)
-    c.ping(#"{"text": "add-metrics: 4am?\nOptions: ok | no", "key": "add-metrics-4am", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "add-metrics: 4am?\nOptions: ok | no", "key": "add-metrics-4am", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
     check("away + project scope: in-scope 04:00 Metrics ping IS held for morning",
           c.waiting.first { $0.key == "add-metrics-4am" }?.awayHeldAt == at(4, 0))
     openScopes = [authScope]  // user closed the Metrics window before morning
@@ -368,9 +366,9 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
     var isReady = false
     c.scopeReady = { isReady }
     clock = at(4, 0)
-    c.ping(#"{"text": "fix-login: q1?\nOptions: a | b", "key": "auth-q1", "ws": ["fix-login"], "ping_kind": "agent-stuck"}"#)
-    c.ping(#"{"text": "fix-login: q2?\nOptions: a | b", "key": "auth-q2", "ws": ["fix-login"], "ping_kind": "keep-draft"}"#)
-    c.ping(#"{"text": "add-metrics: m1?\nOptions: a | b", "key": "met-m1", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "fix-login: q1?\nOptions: a | b", "key": "auth-q1", "ws": ["fix-login"], "ping_kind": "agent-stuck"}"#)
+    c.asks(#"{"text": "fix-login: q2?\nOptions: a | b", "key": "auth-q2", "ws": ["fix-login"], "ping_kind": "keep-draft"}"#)
+    c.asks(#"{"text": "add-metrics: m1?\nOptions: a | b", "key": "met-m1", "ws": ["add-metrics"], "ping_kind": "agent-stuck"}"#)
     c.notify(title: "Auth term", body: "auth pane done", subtitle: nil, reply: false, id: "term-auth", pane: ["wid": 1], pingKind: "agent-finished", workspaces: ["/wt/auth/fix-login"])
     c.notify(title: "Metrics term", body: "metrics pane done", subtitle: nil, reply: false, id: "term-met", pane: ["wid": 2], pingKind: "agent-finished", workspaces: ["/wt/metrics/add-metrics"])
     openScopes = [authScope]  // Metrics window closed before 08:30
@@ -494,8 +492,8 @@ func runProjectNotificationTests(check: (String, Bool) -> Void) {
 
     // Cleanup pings forward kind in Core.asked and do not lift workspaces in App.askedWorkspaces.
     let cClean = Core()
-    cClean.ping(#"{"text": "Finished workspaces cleanup.py won't delete", "key": "@cleanup", "ws": ["oss-phase-1"], "ping_kind": "cleanup"}"#)
-    cClean.ping(#"{"text": "Need answer", "key": "ws-real", "ws": ["active-ws"], "ping_kind": "goal"}"#)
+    cClean.asks(#"{"text": "Finished workspaces cleanup.py won't delete", "key": "@cleanup", "ws": ["oss-phase-1"], "ping_kind": "cleanup"}"#)
+    cClean.asks(#"{"text": "Need answer", "key": "ws-real", "ws": ["active-ws"], "ping_kind": "goal"}"#)
     let askedKinds = Dictionary(uniqueKeysWithValues: cClean.asked.compactMap { row -> (String, String)? in
         guard let ws = (row["ws"] as? [String])?.first, let k = row["kind"] as? String else { return nil }
         return (ws, k)

@@ -133,7 +133,9 @@ struct Question: Codable, Identifiable {
     var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
     var rows: [String]? = nil  // a chat question's: the workspaces Chief tagged ([hexes: …]), whose dashboard rows show its answer going out
     var delivery: String? = nil  // "banner" (default), "desk" (Decision Queue + glance, no banner), "board" (workspace card/hex only)
-    var deliveryPolicy: String { normalizeDelivery(delivery) }
+    var deliveryPolicy: String { interrupt != nil ? "banner" : normalizeDelivery(delivery) }
+    /// Why its host said to interrupt you for it (scripts/attention.py). Nil: it waits in silence. Optional so old questions.json decodes
+    var interrupt: Interrupt? = nil
     var inQueue: Bool { deliveryPolicy != "board" }
     var kind: String? = nil  // ping kind token (outbox "ping_kind", or "check-in"/"watch"/"chat" for chat questions); optional so old questions.json decodes
     var openedAt: Date? = nil  // first time the user opened this ping (banner, glance, queue, inbox, board); optional so old questions.json decodes
@@ -158,6 +160,22 @@ struct Question: Codable, Identifiable {
         if let ws, !ws.isEmpty { return ws }
         if let rows, !rows.isEmpty { return rows }
         return about.map { [$0] } ?? []
+    }
+}
+/// The outbox's {"interrupt": record, "why", "stuck"}: the only thing that makes a waiting question a notification.
+struct Interrupt: Codable, Equatable {
+    let why: String
+    let stuck: Int
+    init?(why: String?, stuck: Int) {
+        guard let why, ["blocking", "stopped", "reminder"].contains(why) else { return nil }  // a reason this app doesn't know: silent
+        self.why = why; self.stuck = max(0, stuck)
+    }
+    /// The notification's second line, and its short form for the glance.
+    var reason: (banner: String, short: String) {
+        if why == "stopped" { return ("All full-send work has stopped", "all work stopped") }
+        let behind = stuck == 0 ? "Work is stuck behind this" : "\(stuck) \(stuck == 1 ? "workspace is" : "workspaces are") stuck behind this"
+        return (why == "reminder" ? "Still waiting: \(behind.prefix(1).lowercased() + behind.dropFirst())" : behind,
+                stuck == 0 ? "work is stuck" : "\(stuck) stuck behind it")
     }
 }
 struct PendingAnswer: Codable, Equatable {
@@ -1063,7 +1081,7 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
     if banners > 0 {
         let short = topBannerShortReason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasShort = short.map { !$0.isEmpty } ?? false
-        let head = banners == 1 ? "Needs you" : "\(banners) banners waiting"
+        let head = banners == 1 ? "Needs you" : "\(banners) need you"
         let line = hasShort ? "\(head) · \(short!)" : "\(head)\(workingSuffix)"
         let full = topBannerReason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = (full.map { !$0.isEmpty } == true ? full! : budgetDetail)

@@ -83,7 +83,7 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let prevQuiet = ud.bool(forKey: "quiet"); defer { ud.set(prevQuiet, forKey: "quiet") }
     ud.set(false, forKey: "quiet")
     // 1. banner (and omitted delivery -> banner): raises banner, in waiting/decisions/asked, bumps unread
-    c.ping(#"{"text": "ws-b: watch check?\nOptions: Yes | No", "key": "ws-b", "ws": ["ws-b"], "delivery": "banner"}"#)
+    c.asks(#"{"text": "ws-b: watch check?\nOptions: Yes | No", "key": "ws-b", "ws": ["ws-b"], "delivery": "banner"}"#)
     check("delivery: banner raises notification, waits in queue, bumps unread",
           c.lastBanner?["text"] as? String == "ws-b: watch check?" && c.waiting.count == 1 && c.unread == 1
           && ((c.decisions["pings"] as? [[String: Any]])?.count == 1)
@@ -113,7 +113,7 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     check("delivery: resolve closes board-only ping", c.openQuestions.isEmpty && c.asked.isEmpty)
     // 4. unknown delivery value defaults to banner; quiet silences banner on top
     c.lastBanner = nil
-    c.ping(#"{"text": "ws-u: unknown policy?", "key": "ws-u", "delivery": "future-mode"}"#)
+    c.asks(#"{"text": "ws-u: unknown policy?", "key": "ws-u", "delivery": "future-mode"}"#)
     check("delivery: unknown policy defaults to banner",
           c.lastBanner?["text"] as? String == "ws-u: unknown policy?" && c.waiting.last?.deliveryPolicy == "banner")
     c.lastBanner = nil; ud.set(true, forKey: "quiet")

@@ -86,7 +86,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     // 4. Banner waiting + promise-breaker reasons (budget interrupt vs always-interrupt vs budget-deferred 4th)
     c.questions = []; c.resetBannerBudget(); c.bannerBudget = 2; c.lastBanner = nil
     clock = at(14, 15)
-    c.ping(#"{"ts": 1797516900, "text": "ws-b1: stuck on test?\nOptions: Retry | Skip", "key": "b1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516900, "text": "ws-b1: stuck on test?\nOptions: Retry | Skip", "key": "b1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
     let b1Sub = c.lastBanner?["subtitle"] as? String ?? ""
     let b1St = c.currentDeskStatus(workingCount: 5, now: clock, calendar: cal)
     check("#650 banner waiting: within-budget banner explains why it couldn't wait and shows in DeskStatus",
@@ -98,10 +98,10 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
 
     // Spend 2nd slot, then 3rd is deferred to next round (NOT bannerWaiting!)
     c.lastBanner = nil
-    c.ping(#"{"ts": 1797516910, "text": "ws-b2: watch check?\nOptions: Go | Stop", "key": "b2", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516910, "text": "ws-b2: watch check?\nOptions: Go | Stop", "key": "b2", "ping_kind": "watch", "delivery": "banner"}"#)
     c.questions = []  // answer both so only the 3rd (over-budget) remains
     c.lastBanner = nil
-    c.ping(#"{"ts": 1797516920, "text": "ws-b3: third check?\nOptions: Yes | No", "key": "b3", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516920, "text": "ws-b3: third check?\nOptions: Yes | No", "key": "b3", "ping_kind": "watch", "delivery": "banner"}"#)
     let b3St = c.currentDeskStatus(workingCount: 5, now: clock, calendar: cal)
     check("#650 budget exhaustion: 3rd banner is deferred to 16:30 round and does not trigger bannerWaiting",
           c.lastBanner == nil
@@ -113,7 +113,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
 
     // Always-interrupt breaks through exhausted budget and states why
     c.lastBanner = nil
-    c.ping(#"{"ts": 1797516930, "text": "CI outage on main?\nOptions: Pause | Retry", "key": "ci1", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516930, "text": "CI outage on main?\nOptions: Pause | Retry", "key": "ci1", "ping_kind": "ci-outage", "delivery": "banner"}"#)
     let ciSub = c.lastBanner?["subtitle"] as? String ?? ""
     let ciSt = c.currentDeskStatus(workingCount: 5, now: clock, calendar: cal)
     check("#650 always-interrupt: breaks through exhausted budget with explicit reason",
@@ -195,11 +195,11 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     // Quiet mode: defers during away hours and under Rounds-only; keeps always-interrupt with reason outside away
     ud.set(true, forKey: "quiet")
     clock = at(4, 0); c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []
-    c.ping(#"{"ts": 1797500000, "text": "q-away: stuck?\nOptions: Yes | No", "key": "q-away", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797500000, "text": "q-away: stuck?\nOptions: Yes | No", "key": "q-away", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
     let quietAwayDeferred = c.waiting.first?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty
     clock = at(14, 0); c.bannerBudget = 0; c.questions = []
-    c.ping(#"{"ts": 1797516000, "text": "q-ro: watch?\nOptions: Yes | No", "key": "q-ro", "ping_kind": "watch", "delivery": "banner"}"#)
-    c.ping(#"{"ts": 1797516010, "text": "q-ci: CI outage?\nOptions: Pause | Retry", "key": "q-ci", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516000, "text": "q-ro: watch?\nOptions: Yes | No", "key": "q-ro", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516010, "text": "q-ci: CI outage?\nOptions: Pause | Retry", "key": "q-ci", "ping_kind": "ci-outage", "delivery": "banner"}"#)
     let quietRoDeferred = c.waiting.first(where: { $0.key == "q-ro" })?.deferredToRound == true
     let quietCiBanner = c.waiting.first(where: { $0.key == "q-ci" }).map { $0.isBannerWaiting && ($0.bannerReason?.contains("CI outage") == true) } == true
     ud.set(false, forKey: "quiet")
@@ -208,7 +208,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
 
     // Silent reopen clears stale bannerReason and defers (no new banner posted)
     c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []; clock = at(14, 0)
-    c.ping(#"{"ts": 1797516100, "text": "q-reopen: CI down?\nOptions: Pause | Retry", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797516100, "text": "q-reopen: CI down?\nOptions: Pause | Retry", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
     c.ping(#"{"resolve": "q-reopen", "why": "green"}"#)
     c.ping(#"{"reopen": "q-reopen", "key": "q-reopen", "ping_kind": "ci-outage", "delivery": "banner"}"#)
     let reopened = c.waiting.first(where: { $0.key == "q-reopen" })
@@ -221,19 +221,19 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     Core.outboxGrace = 0
     c.bannerBudget = 0; c.resetBannerBudget(); c.questions = []; c.ping("#start 0")
     clock = at(4, 0)
-    c.ping(#"{"ts": 1797501000, "text": "aw-1: stuck?\nOptions: ok | no", "key": "aw-1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
-    c.ping(#"{"ts": 1797501010, "text": "aw-2: watch?\nOptions: ok | no", "key": "aw-2", "ping_kind": "watch", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797501000, "text": "aw-1: stuck?\nOptions: ok | no", "key": "aw-1", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797501010, "text": "aw-2: watch?\nOptions: ok | no", "key": "aw-2", "ping_kind": "watch", "delivery": "banner"}"#)
     clock = at(8, 30)
     let flushedMulti = c.flushAwayHeld()
     check("#650 multi-item flushAwayHeld under Rounds-only: defers non-exempt woken items to next round",
           flushedMulti == 2 && c.appScopedBannerWaiting.isEmpty && c.waiting.allSatisfy { $0.deferredToRound == true })
 
-    // Auto-answered and deadline receipts do not get a "Couldn't wait" subtitle
+    // Auto-answered and deadline receipts are news: silent
     c.bannerBudget = 3; c.resetBannerBudget(); c.questions = []; c.lastBanner = nil; clock = at(14, 0)
     c.ping(#"{"ts": 1797516200, "text": "auto-1: approve?\nOptions: Yes | No", "key": "auto-1", "ping_kind": "agent-stuck", "delivery": "banner", "auto": {"id": "a1", "choice": "Yes"}}"#)
-    let autoSub = c.lastBanner?["subtitle"] as? String ?? ""
-    check("#650 auto-answer receipt: carries receipt subtitle rather than promise-breaker",
-          autoSub == "Answered for you" && c.lastBanner?["bannerReason"] == nil)
+    c.ping(#"{"ts": 1797516210, "text": "auto-2: merge?\nOptions: Merge | Hold", "key": "auto-2", "ping_kind": "merge-held", "auto": {"id": "a2", "choice": "Merge", "via": "deadline"}}"#)
+    check("receipts: what was answered for you, or carried out at its deadline, sits in Answered with its Undo and no banner",
+          c.lastBanner == nil && c.waiting.isEmpty && c.questions.map(\.answer) == ["Auto: Yes", "Deadline: Merge"] && c.questions.map(\.auto) == ["a1", "a2"])
 
     // Core.active() triggers onActive -> CheckInTracker.noteAction()
     var activeTracked = CheckInTracker()
@@ -277,12 +277,12 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     // why == "project": defers during away hours even when budget remains; defers over-budget; preserves always-interrupt with reason
     c.questions = []; c.bannerBudget = 3; c.resetBannerBudget(); c.awayHoursEnabled = true; ud.set(false, forKey: "quiet")
     clock = at(4, 0)
-    c.ping(#"{"ts": 1797502000, "text": "bill-away: stuck?\nOptions: ok | no", "key": "bill-away", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797502000, "text": "bill-away: stuck?\nOptions: ok | no", "key": "bill-away", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
     let projAwayDeferred = c.waiting.first { $0.key == "bill-away" }?.deferredToRound == true
 
     clock = at(14, 0); c.bannerBudget = 0; c.questions = []
-    c.ping(#"{"ts": 1797517000, "text": "bill-ro: stuck?\nOptions: ok | no", "key": "bill-ro", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
-    c.ping(#"{"ts": 1797517010, "text": "bill-ci: CI down?\nOptions: Pause | Retry", "key": "bill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797517000, "text": "bill-ro: stuck?\nOptions: ok | no", "key": "bill-ro", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797517010, "text": "bill-ci: CI down?\nOptions: Pause | Retry", "key": "bill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
     let projRoDeferred = c.waiting.first { $0.key == "bill-ro" }?.deferredToRound == true
     let projCiHiddenWhileOut = c.appScopedBannerWaiting.isEmpty
     activeScopes = [authSc, billSc]
@@ -291,7 +291,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
 
     // why == "quiet" out-of-scope behaves identically to why == "project" (preserves always-interrupt for when project opens)
     ud.set(true, forKey: "quiet"); c.questions = []
-    c.ping(#"{"ts": 1797517100, "text": "qbill-ci: CI down?\nOptions: Pause | Retry", "key": "qbill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797517100, "text": "qbill-ci: CI down?\nOptions: Pause | Retry", "key": "qbill-ci", "ws": ["fix-bill"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
     let quietOutHidden = c.appScopedBannerWaiting.isEmpty
     activeScopes = [authSc, billSc]
     let quietOutCiPreserved = c.appScopedBannerWaiting.contains { $0.key == "qbill-ci" && $0.bannerReason == "Couldn’t wait: CI outage (always interrupts)" }
@@ -302,7 +302,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     // flushAwayHeld !allowsBanner under spent budget: defers budgeted ping, does NOT wrongly defer non-budgeted chat reply
     c.questions = []; c.bannerBudget = 0; c.resetBannerBudget(); activeScopes = [authSc, billSc]
     clock = at(4, 0)
-    c.ping(#"{"ts": 1797503000, "text": "bill-aw-ping: stuck?\nOptions: ok | no", "key": "bill-aw-ping", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.budgeted(#"{"ts": 1797503000, "text": "bill-aw-ping: stuck?\nOptions: ok | no", "key": "bill-aw-ping", "ws": ["fix-bill"], "ping_kind": "agent-stuck", "delivery": "banner"}"#)
     var chatHeld = Question(text: "bill chat reply?", options: ["ok"], ping: false, key: "bill-aw-chat")
     chatHeld.kind = "chat"; chatHeld.rows = ["fix-bill"]; chatHeld.host = c.chatHost; chatHeld.awayHeldAt = clock
     c.questions.append(chatHeld)
@@ -415,7 +415,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     // 3) Core.answer snapshots away-held banner BEFORE retractBanners removes it, so answerBack restores it for morning flush
     c.questions = []; c.retractedBannerIDs = []; c.awayHoursEnabled = true
     clock = at(4, 0)
-    c.ping(#"{"ts": 1797521000, "text": "Away q?\nOptions: Yes | No", "key": "ws-away-rb", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
+    c.asks(#"{"ts": 1797521000, "text": "Away q?\nOptions: Yes | No", "key": "ws-away-rb", "ping_kind": "agent-stuck", "delivery": "banner"}"#)
     if let awayQ = c.questions.first(where: { $0.key == "ws-away-rb" }) {
         // its own subtitle: without the snapshot the morning rebuilds a banner from the question, which counts as 1 too but lacks it
         c.notify(title: "Greenlight", body: "Away q?", subtitle: "OwnSub", reply: true, id: "ws-away-rb",

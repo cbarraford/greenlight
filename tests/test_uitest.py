@@ -3246,10 +3246,10 @@ def verify_queue_mid_ride(ui1: uitest.UITestSession) -> None:
 
 
 def verify_away_hours(ui1: uitest.UITestSession) -> None:
-    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery) and the banner router: a Banner
-    kind at 04:00 makes no banner but waits in the Decision Queue; a CI outage is held too (not an always-interrupt default: no
-    release-branch notion), while a crashed automation still banners; after 08:00 the held one is shown; several held become one
-    round-up whose click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
+    """Issue 643, through real `greenlight.py ping` calls (the outbox with each kind's delivery), the interrupt attention.py adds and
+    the banner router: one that can't wait makes no banner at 04:00 but waits in the Decision Queue, and so does a CI outage; a
+    crashed automation that stops nothing never banners; after 08:00 the held one is shown; several held become one round-up whose
+    click opens the Decision Queue with them in it; a Desk control waits in the queue and is never replayed.
     The pinned clock is reset however it ends."""
     assert ui1.home
     run = uuid.uuid4().hex[:6]  # greenlight.py ping skips a key asked in the last day: a rerun in this session gets its own
@@ -3264,7 +3264,7 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
 
-    def put(text: str, key: str, kind: str, delivery: str = "banner") -> None:  # each kind with its own delivery, as the backend sends it
+    def put(text: str, key: str, kind: str, delivery: str = "banner", interrupt: bool = True) -> None:  # each kind with its own delivery, as the backend sends it
         box = ui1.home / "outbox.jsonl"
         before = box.stat().st_size if box.exists() else 0
         cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: ok | later")
@@ -3273,6 +3273,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
             new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
         sent = [e for e in new if e.get("key") == key]
         assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+        if interrupt and delivery == "banner":
+            line({"interrupt": sent[-1]["record"], "why": "blocking", "stuck": 2})
 
     def queued(texts: list[str]) -> None:  # rows in the Decision Queue itself (dqItems), not just asked
         js = f"(() => {{ const all = JSON.stringify(dqItems()); return {json.dumps(texts)}.every(t => all.includes(t)) }})()"
@@ -3288,11 +3290,12 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         time.sleep(0.5)
         assert ui1.action("lastBanner")["info"] is None, "a ping (or a CI outage) at 04:00 made a banner"
         cli("resolve", keys[3], "uitest: CI back")
-        put("uitest nightly crashed?", keys[4], "automation-failed")
-        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("text") == "uitest nightly crashed?",
-                   "the crashed automation banner at 04:00", timeout=20.0)
+        put("uitest nightly crashed?", keys[4], "automation-failed", interrupt=False)
+        queued(["uitest nightly crashed?"])
+        time.sleep(0.5)
+        assert ui1.action("lastBanner")["info"] is None, "a crashed automation that stops nothing made a banner"
         cli("resolve", keys[4], "uitest done")
-        print("ok  away hours: a 04:00 Banner ping and a CI outage wait in the Decision Queue with no banner; a crashed automation still banners")
+        print("ok  away hours: a 04:00 interrupt, a CI outage and a crashed automation wait in the Decision Queue with no banner")
 
         st = ui1.action("awayClock", hour=8, minute=30, clearBanner=True)
         one = st["lastBanner"]
@@ -3409,7 +3412,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
 
-    def put(text: str, key: str, kind: str, delivery: str) -> None:
+    def put(text: str, key: str, kind: str, delivery: str) -> str:
         box = ui1.home / "outbox.jsonl"
         before = box.stat().st_size if box.exists() else 0
         cli("ping", "--key", key, "--kind", kind, f"{text}\nOptions: Proceed | Hold")
@@ -3418,6 +3421,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
             new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
         sent = [e for e in new if e.get("key") == key]
         assert sent and sent[-1].get("delivery") == delivery and sent[-1].get("ping_kind") == kind, (key, new)
+        return sent[-1]["record"]
 
     def wait_deskline(sel: str, check: str) -> None:
         ui1.wait_for(
@@ -3477,21 +3481,25 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         shoot_glance("round")
         assert ui1.action("setAppearance", to="system")["ok"]
 
-        # 3. Banner waiting state: always-interrupt CI outage explains why it couldn't wait, lights needs-you mark
+        # 3. Banner waiting state: a question in silence, then its host says two workspaces are stuck behind it
         ui1.action("lastBanner", clear=True)
-        put("clear-ci: CI outage on main?", keys[2], "ci-outage", "banner")
+        rec = put("clear-ci: CI outage on main?", keys[2], "ci-outage", "banner")
+        wait_state(ui1, lambda s: s["menuBarCount"] == 1 and s["menuBarMark"] == "needs", "the silent question's needs-you mark", timeout=20)
+        time.sleep(0.5)
+        assert ui1.action("lastBanner")["info"] is None, "a question notified before its host said it can't wait"
+        line({"interrupt": rec, "why": "blocking", "stuck": 2})
         wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("pingKind") == "ci-outage",
-                   "ci-outage banner with promise-breaker subtitle", timeout=20)
+                   "the interrupt's banner", timeout=20)
         b = ui1.action("lastBanner")["info"]
-        assert b.get("subtitle") == "Couldn’t wait: CI outage (always interrupts)", b
+        assert b.get("subtitle") == "2 workspaces are stuck behind this", b
         wait_state(ui1, lambda s: s.get("deskStatus", {}).get("state") == "banner" and s.get("menuBarMark") == "needs",
                    "banner waiting desk status and needs-you menu bar mark", timeout=10)
         st = ui1.state()
-        assert st["menuBarCount"] == 1 and st["deskStatus"]["line"] == "Needs you · CI outage", st
-        wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · CI outage'")
-        # Real user click on Center's top bar banner button opens Decision Queue with the promise-breaker reason visible
+        assert st["menuBarCount"] == 1 and st["deskStatus"]["line"] == "Needs you · 2 stuck behind it", st
+        wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · 2 stuck behind it'")
+        # Real user click on Center's top bar banner button opens Decision Queue with its reason visible
         assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
-        ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === 'Couldn’t wait: CI outage (always interrupts)'",
+        ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === '2 workspaces are stuck behind this'",
                      timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
         shoot_glance("banner")

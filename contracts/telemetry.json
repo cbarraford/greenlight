@@ -180,7 +180,8 @@
     "replaced",
     "away",
     "budget",
-    "project"
+    "project",
+    "silent"
   ],
   "ping_open_via_tokens": [
     "banner",
