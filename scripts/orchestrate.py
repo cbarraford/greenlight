@@ -4493,6 +4493,12 @@ def tick_and_auth(workspace=None, generation=None):
         import peers  # noqa: PLC0415
         with contextlib.suppress(Exception):  # also after a scan that failed, or with no PR open: another host's timer may be dead
             peers.boards()
+    try:  # last: over what this tick asked, and a peer's timer found dead just now
+        import attention  # noqa: PLC0415
+        out["phases"]["attention"] = {"ok": True, "done": attention.check(worked=not workspace and "act" in out["phases"])}
+    except Exception as e:  # noqa: BLE001 - an interruption that can't be sent is tried again at the next tick
+        out["phases"]["attention"] = {"ok": False, "error": str(e)[:200]}
+    diag.event("phase", phase="attention", ok=out["phases"]["attention"]["ok"])
     return out
 
 
