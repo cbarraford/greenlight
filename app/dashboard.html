@@ -6065,14 +6065,43 @@ addEventListener("keydown", e => {
 }, true);
 addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
+const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
+const ABBREV_END_RE = /(?:^|[\s(,])(?:(?:[a-z]\.){2,}|[a-z]\.|(?:jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|inc|ltd|corp|co|st|ave|dr|mr|mrs|ms|jr|sr|prof|rev|no|fig|eq|vol|ref|sec|ch|pt|est|approx|incl|etc|vs|cf|al)\.)$/i;
+const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
+const maskCode = x => String(x || "").replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
+const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])/g, m => "X".repeat(m.length));
+function splitAskSentences(b){
+  const s = String(b || "").trim();
+  if (!s) return [];
+  const masked = maskForSplit(s), sents = [];
+  let start = 0;
+  for (const m of masked.matchAll(/([.!?？])(\s+)/g)) {
+    const idx = m.index, punct = m[1], nextCh = masked[idx + m[0].length] || "";
+    const lo = Math.max(start, idx - 24);
+    const tailSlice = (lo > start ? "X" : "") + masked.slice(lo, idx + 1);
+    if (punct === "." && (masked[idx - 1] === "." || ABBREV_END_RE.test(tailSlice) || !/[A-Z"'“‘(\[]/.test(nextCh))) continue;
+    const part = s.slice(start, idx + 1).trim();
+    if (part) sents.push({text: part, start});
+    start = idx + m[0].length;
+  }
+  const tail = s.slice(start).trim();
+  if (tail) sents.push({text: tail, start});
+  return sents;
+}
 function clipProse(text, limit){
   const s = String(text || "").trim();
   if (s.length <= limit) return {text: s, cut: false};
   const head = s.slice(0, limit - 1);
   const para = head.lastIndexOf("\n\n");
   if (para >= limit * 0.45) return {text: head.slice(0, para).trimEnd(), cut: true};
-  const sent = Math.max(head.lastIndexOf(". "), head.lastIndexOf("? "), head.lastIndexOf("! "));
-  if (sent >= limit * 0.45) return {text: head.slice(0, sent + 1).trimEnd(), cut: true};
+  // Use safe sentence boundaries on a bounded window so abbreviations like "5 p.m." never end a preview without "…" and long text stays O(limit).
+  const sents = splitAskSentences(s.slice(0, Math.min(s.length, limit + 400)));
+  let sentEnd = -1;
+  for (const seg of sents) {
+    const end = seg.start + seg.text.length;
+    if (end <= limit - 1 && end >= limit * 0.45 && /[.!?？]$/.test(seg.text)) sentEnd = end;
+  }
+  if (sentEnd >= limit * 0.45) return {text: s.slice(0, sentEnd).trimEnd(), cut: true};
   const ws = head.search(/\s+\S*$/);
   const cut = ws >= limit * 0.5 ? head.slice(0, ws) : head;
   return {text: cut.replace(/[,;:\s]+$/, "") + "…", cut: true};
@@ -6154,55 +6183,45 @@ function parseAskSections(parts, skipTitle = ""){
   }
   return {facts, rest};
 }
-const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
-const ABBREV_END_RE = /(?:^|[\s(,])(?:(?:[a-z]\.){2,}|(?:etc|vs|cf|dr|mr|mrs|ms|jr|sr|st|no|fig|approx|incl)\.)$/i;
-const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
 function closingAskOf(text, p){
   const s = String(text || "").trim();
   if (!s) return "";
-  const maskCode = x => x.replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
-  const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"/g, m => "X".repeat(m.length));
   const isAsk = x => {
     const clean = maskCode(x).replace(/\?\./g, "").trim();
     return !!clean && (/[?？]/.test(clean) || ASK_DIRECTIVE_RE.test(clean));
   };
-  const pickSent = (block, wholeShort = false) => {
+  const normWs = x => plainAsk(x).replace(/\s+/g, " ").trim();
+  // Show the whole asking paragraph when <= 420 chars; only split/shorten when a single paragraph exceeds 420 chars.
+  const pickFromBlock = block => {
     const b = String(block || "").trim();
     if (!b || !isAsk(b)) return "";
     const plainB = plainAsk(b);
-    // Mask fenced/inline code, URLs, and quoted strings before finding sentence boundaries so `. ? !` inside them never splits a question.
-    const masked = maskForSplit(b);
-    const sents = [];
-    let start = 0;
-    for (const m of masked.matchAll(/([.!?？])(\s+)/g)) {
-      const idx = m.index, punct = m[1], nextCh = masked[idx + m[0].length] || "";
-      if (punct === ".") {
-        if (masked[idx - 1] === "." || ABBREV_END_RE.test(masked.slice(start, idx + 1)) || /[a-z]/.test(nextCh)) continue;
-      }
-      const part = b.slice(start, idx + 1).trim();
-      if (part) sents.push(part);
-      start = idx + m[0].length;
-    }
-    const tail = b.slice(start).trim();
-    if (tail) sents.push(tail);
-    if (sents.length <= 1) return plainB;
-    // Question followed by a numbered/bulleted list in the same short paragraph stays whole.
-    if (plainB.length <= 420 && isAsk(sents[0]) && /\n\s*(?:\d+[.)]|[-*•])\s/.test(b)) return plainB;
+    if (plainB.length <= 420) return plainB;
+    const sents = splitAskSentences(b);
     for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
-      if (isAsk(sents[i])) return plainAsk(sents[i]);
+      if (isAsk(sents[i].text)) {
+        const raw = sents[i].text, picked = plainAsk(raw);
+        return picked.length <= 420 ? picked : plainAsk(clipProse(raw, 360).text);
+      }
     }
-    // Question followed by 2+ reasons in the same short paragraph stays whole instead of disappearing.
-    return (wholeShort || isAsk(sents[0])) && plainB.length <= 420 ? plainB : "";
+    const lastAsk = [...sents].reverse().find(seg => isAsk(seg.text));
+    if (lastAsk) return plainAsk(clipProse(b.slice(lastAsk.start), 360).text);
+    return "";
   };
-  const kt = String(p?.agent?.asking?.text || "").trim();
-  if (kt && (s.includes(kt) || plainAsk(s).includes(plainAsk(kt)))) {
-    const fromKt = pickSent(kt, true);
-    if (fromKt && fromKt.length <= 500) return fromKt;
-  }
   const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+  const kt = String(p?.agent?.asking?.text || "").trim();
+  if (kt && isAsk(kt)) {
+    const nkt = normWs(kt);
+    if (nkt && normWs(s).includes(nkt)) {
+      // Backend folds newlines in asking.text; recover the matching paragraph's original line breaks when present.
+      const matchedPara = [...paras].reverse().find(par => normWs(par) === nkt);
+      const fromKt = pickFromBlock(matchedPara || kt);
+      if (fromKt) return fromKt;
+    }
+  }
   for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
-    const found = pickSent(paras[i]);
-    if (found && found.length <= 500) return found;
+    const found = pickFromBlock(paras[i]);
+    if (found) return found;
   }
   return "";
 }

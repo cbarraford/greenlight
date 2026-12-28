@@ -12581,25 +12581,53 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     assert.equal(await rp.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when Runway draft is cleared");
     assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card on draft clear");
 
-    // 2a. Real rendered Runway cards preserve whole closing asks containing inline code (`go test ./... -race`, `git add . && git commit`, `ok ? a : b`), "e.g.", bold, and full-width ？ without mid-sentence cuts, and never promote a fenced code block
+    // 2a. Real rendered Runway cards built with real greenlight.reply_asking() (folded newlines) preserve whole closing asks across
+    // inline code, unquoted commands, dates ("Jan. 5"), initials ("J. Smith"), "Inc.", curly/single/double quotes, sentence before a
+    // numbered list, multiple questions in one paragraph, >500-char single questions, bold, and full-width ？ without mid-sentence cuts.
+    const { execFileSync } = require("child_process");
+    const realAsking = raw => execFileSync("python3", [
+      "-c",
+      "import sys; sys.path.insert(0, 'scripts'); import greenlight; ag = {'type': 'codex', 'said': sys.argv[1]}; greenlight.reply_asking(ag, greenlight.ask_para(sys.argv[1])); print(ag['asking']['text'], end='')",
+      raw,
+    ], {encoding: "utf8"});
     const rwyCases = [
       ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
       ["Should I run `git add . && git commit` before opening the PR?", "Should I run git add . && git commit before opening the PR?"],
+      ["Should I run git add . && git commit before pushing?", "Should I run git add . && git commit before pushing?"],
       ["Should I keep `ok ? a : b` or switch to an explicit branch?", "Should I keep ok ? a : b or switch to an explicit branch?"],
       ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
-      ["Checks passed. `deploy` or rollback?", "deploy or rollback?"],
-      ["Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", "Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+      ["Should I schedule the cutover for Jan. 5 or wait for the freeze to end?", "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?"],
+      ["Ask J. Smith at Acme Inc. Legal before merging?", "Ask J. Smith at Acme Inc. Legal before merging?"],
       ["Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?"],
       ["Move to U.S. East region?", "Move to U.S. East region?"],
       ['Should I rename "Are you sure? Yes" to "OK"?', 'Should I rename "Are you sure? Yes" to "OK"?'],
+      ["Should I rename “Are you sure? Yes” to “OK”?", "Should I rename “Are you sure? Yes” to “OK”?"],
+      ["Should I rename 'Are you sure? Yes' to 'OK'?", "Should I rename 'Are you sure? Yes' to 'OK'?"],
+      ["Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.",
+       "Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+      ["Should we keep append? Should we drop the old index? Or wait for benchmarks?",
+       "Should we keep append? Should we drop the old index? Or wait for benchmarks?"],
       ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
     ];
     for (const [askMd, expectedHead] of rwyCases) {
       const msg = "RUNWAY_CASE_OPEN: " + "Detailed audit findings before asking the final question. ".repeat(10) + "\n\n" + askMd;
-      const pCase = {...guardPuck, agent: {...guardPuck.agent, last: msg, asking: {agent: "codex", kind: "reply", text: askMd, cmd: ""}}};
+      const kt = realAsking(msg);
+      const pCase = {...guardPuck, agent: {...guardPuck.agent, last: msg, asking: {agent: "codex", kind: "reply", text: kt, cmd: ""}}};
       await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pCase, t0 + 100]);
       assert.equal(await rp.textContent(".rwycard h2"), expectedHead, `Runway rendered headline must keep whole ask for: ${askMd}`);
     }
+    // Single question over 500 chars still gets a clean clipped heading (never falls back to PR title),
+    // and inline code like `ok ? a : b` inside chars 162-359 stays masked during clipping (never stops at "ok ?" without "…").
+    const over500Q = "Should we " + "keep the full compatibility layer across all multi-host snapshots and verify every edge case, ".repeat(2)
+      + "including the inline expression `ok ? a : b` in the migration guard, "
+      + "while preserving every legacy snapshot key across every remote host and worker, ".repeat(4)
+      + "or cut over immediately?";
+    assert.ok(over500Q.length > 500);
+    const pOver500 = {...guardPuck, agent: {...guardPuck.agent, last: "Intro.\n\n" + over500Q, asking: {agent: "codex", kind: "reply", text: over500Q, cmd: ""}}};
+    await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pOver500, t0 + 105]);
+    const hOver500 = await rp.textContent(".rwycard h2");
+    assert.ok(hOver500.startsWith("Should we keep") && !hOver500.endsWith("ok ?") && hOver500.endsWith("…") && hOver500.length <= 360,
+      `>500-char question with inline ? must get clean clipped heading, got: ${hOver500}`);
     const fencedOnly = "FENCED_OPEN: " + "Detailed audit summary with no question. ".repeat(12) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
     const pFence = {...guardPuck, agent: {...guardPuck.agent, last: fencedOnly, asking: undefined}};
     await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pFence, t0 + 110]);
@@ -12729,16 +12757,34 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, codeOptChain);
   assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Code containing ? must not become heading");
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), codeOptChain), "Fallback title");
-  assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? I logged `foo? bar`.", "Fallback title", null)), "Should I switch?");
+  // Overview card preview containing "5 p.m. UTC" near char 110 must not stop at "5 p.m." without an ellipsis
+  const pmClip = await page.evaluate(() => clipProse("Maintenance window for the primary cluster starts at 5 p.m. UTC on Monday and includes full failover testing across all regions.", 110));
+  assert.ok(pmClip.cut && !pmClip.text.endsWith("5 p.m.") && pmClip.text.endsWith("…"), `clipProse must not stop mid-sentence at 5 p.m., got: ${pmClip.text}`);
+  // Bounded lookback & preview window: repeated lowercase dots stay linear (no O(N^2) UI stall)
+  const fastMs = await page.evaluate(() => {
+    const big = "word. ".repeat(5000) + "Should we deploy?";
+    const t0 = performance.now();
+    const c = clipProse(big, 110);
+    const s = splitAskSentences(big);
+    return {ms: performance.now() - t0, cut: c.cut, last: s.at(-1)?.text};
+  });
+  assert.ok(fastMs.ms < 500 && fastMs.cut && fastMs.last.endsWith("Should we deploy?"), `linear splitter/preview expected, got: ${JSON.stringify(fastMs)}`);
+  // Long single paragraph (>420 chars) ending in inline code question splits cleanly without consuming leading inline code
+  const longCodeTail = "LONG_CODE_INTRO: " + "Checked all multi-host snapshots and branch states carefully. ".repeat(8) + "Checks passed. `deploy` or rollback?";
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longCodeTail), "deploy or rollback?");
   assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nTests passed. Build succeeded. Ready.", "Fallback title", null)), "Fallback title");
 
-  // Rendered Answer Sheet preserves asks with inline code, "e.g.", initialisms, quotes, numbered lists, bold, and full-width ？ without mid-sentence cuts, and ignores fenced code blocks
+  // Rendered Answer Sheet preserves asks with inline code, "e.g.", dates, initials, quotes, sentence-before-list, multi-questions, bold, and full-width ？ without mid-sentence cuts, and ignores fenced code blocks
   for (const [askMd, expected] of [
     ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
     ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
-    ["Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", "Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+    ["Should I schedule the cutover for Jan. 5 or wait for the freeze to end?", "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?"],
+    ["Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.",
+     "Checks passed. Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+    ["Should we keep append? Should we drop the old index? Or wait for benchmarks?",
+     "Should we keep append? Should we drop the old index? Or wait for benchmarks?"],
     ["Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?"],
-    ['Should I rename "Are you sure? Yes" to "OK"?', 'Should I rename "Are you sure? Yes" to "OK"?'],
+    ["Should I rename “Are you sure? Yes” to “OK”?", "Should I rename “Are you sure? Yes” to “OK”?"],
     ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
   ]) {
     const body = "SHEET_EDGE_OPEN: " + "Detailed audit coverage before the final question. ".repeat(34) + "\n\n" + askMd;

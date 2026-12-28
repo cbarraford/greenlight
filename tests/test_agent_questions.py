@@ -1148,3 +1148,26 @@ def test_remember_ask_keeps_long_closing_paragraph_without_600_char_cut(gl_home)
     greenlight.remember_ask("ws-huge", huge, 1_700_000_000_000)
     saved_huge = greenlight.asked()["ws-huge"]["q"]
     assert saved_huge.startswith("HUGE_OPENING:") and saved_huge.endswith("Should I use the append layout?")
+
+
+def test_waiting_action_closing_question_never_splits_abbrevs_dates_quotes_or_code():
+    """_closing_question / waiting_action keeps whole closing questions even past the 300-char one-line limit."""
+    pad = "Audited every migration path and verified all snapshots across hosts. " * 6
+    cases = [
+        "Deploy at 5 p.m. UTC or wait until Monday?",
+        "Should I schedule the cutover for Jan. 5 or wait for the freeze to end?",
+        "Ask J. Smith at Acme Inc. Legal before merging?",
+        'Should I rename “Are you sure? Yes” to “OK”?',
+        "Should I rename 'Are you sure? Yes' to 'OK'?",
+        "Should I run git add . && git commit before pushing?",
+    ]
+    for ask in cases:
+        ag = {"state": "waiting", "asking": {"kind": "reply", "text": f"{pad}{ask}"}}
+        action = greenlight.waiting_action(ag)
+        assert action == f"agent is waiting on you: {ask}", (ask, action)
+    # Bounded abbreviation lookback keeps repeated lowercase dots strictly linear (no quadratic blowup)
+    import time
+    t0 = time.monotonic()
+    big = "word. " * 5000 + "Ship now?"
+    assert greenlight._closing_question(big, 300) == "Ship now?"
+    assert time.monotonic() - t0 < 0.5

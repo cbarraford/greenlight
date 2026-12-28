@@ -2098,15 +2098,51 @@ def _clip_words(text, limit):
     return (cut if len(cut) >= limit // 2 else s[:limit - 1]).rstrip(" ,;:") + "…"
 
 
+_ASK_ABBREV_RE = re.compile(
+    r"(?:^|[\s(,])(?:(?:[A-Za-z]\.){2,}|[A-Za-z]\.|(?:Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|"
+    r"Inc|Ltd|Corp|Co|St|Ave|Dr|Mr|Mrs|Ms|Jr|Sr|Prof|Rev|No|Fig|Eq|Vol|Ref|Sec|Ch|Pt|Est|Approx|Incl|Etc|Vs|Cf|Al)\.)\Z",
+    re.I,
+)
+_MASK_ASK_RE = re.compile(
+    r"```[\s\S]*?```|`[^`\n]*`|https?://\S+|\"[^\"\n]*\"|“[^”\n]*”|‘[^’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])",
+    re.I,
+)
+
+
+def _split_ask_sentences(s):
+    """Split a long paragraph into sentences without breaking inside code, URLs, quotes, initialisms, dates, or abbreviations."""
+    masked = _MASK_ASK_RE.sub(lambda m: "X" * len(m.group(0)), s)
+    sents, start = [], 0
+    for m in re.finditer(r"([.!?？])(\s+)", masked):
+        idx, punct = m.start(), m.group(1)
+        nxt = masked[m.end():m.end() + 1]
+        lo = max(start, idx - 24)
+        tail_slice = ("X" if lo > start else "") + masked[lo:idx + 1]
+        if punct == "." and (
+            (idx > 0 and masked[idx - 1] == ".")
+            or _ASK_ABBREV_RE.search(tail_slice)
+            or not (nxt and ("A" <= nxt <= "Z" or nxt in "\"'“‘(["))
+        ):
+            continue
+        part = s[start:idx + 1].strip()
+        if part:
+            sents.append(part)
+        start = m.end()
+    tail = s[start:].strip()
+    if tail:
+        sents.append(tail)
+    return sents
+
+
 def _closing_question(text, limit):
-    """One-line summary for waiting actions: keep the closing request/question sentence when a long paragraph exceeds limit."""
+    """One-line summary for waiting actions: keep the whole paragraph within limit, else the closing request/question without mid-sentence cuts."""
     s = " ".join(str(text or "").split())
     if len(s) <= limit:
         return s
-    sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", s) if x.strip()]
+    sents = _split_ask_sentences(s)
     if sents and (LEAD_ASKS_RE.search(sents[-1]) or DIRECTIVE_RE.search(sents[-1])):
         return _clip_words(sents[-1], limit)
-    last_q = next((x for x in reversed(sents) if x.endswith("?")), "")
+    last_q = next((x for x in reversed(sents) if x.endswith(("?", "？"))), "")
     return _clip_words(last_q or s, limit)
 
 
