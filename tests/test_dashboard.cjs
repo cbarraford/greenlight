@@ -8684,7 +8684,8 @@ async function openLog(page, entries = paneLog(), extra = {}){
 const visibleTexts = page => page.$$eval("#aout-list > [data-id]:not([hidden]) .aotx", es => es.map(e => e.textContent));
 
 test("log view: tool calls and prompts fold, a long finished call starts folded, Fold all folds every section", async page => {
-  await openLog(page);
+  const base = paneLog();
+  await openLog(page, base);
   assert.equal(await page.locator("#aout-list > .sec").count(), 4, "each tool call is a section header");
   assert.equal(await page.locator("#aout-list > .turn").count(), 2, "each prompt starts a turn");
   assert.match(await page.textContent("#aout-list > .sec >> nth=0"), /34 lines/, "a header says how much it holds");
@@ -8713,7 +8714,7 @@ test("log view: tool calls and prompts fold, a long finished call starts folded,
   assert.equal(await page.locator("#aout-list > [data-id][hidden]").count(), 0, "Unfold all shows everything");
   // a refresh appends without undoing any of it
   await page.click("#aout-list > .sec >> nth=1 >> .aofold");
-  const e = paneLog(); e.push({id: "mc-s1.g0:99", role: "line", text: "  ⎿  pushed", ts: Date.now(), kind: "pane"});
+  const e = [...base, {id: "mc-s1.g0:99", role: "line", text: "  ⎿  pushed", ts: Date.now(), kind: "pane"}];
   await nextPoll(page, 2);
   await page.evaluate(r => mc.transcript(r), {name: "plan-b", before: null, more: null, source: "pane", last_output_ts: Date.now(), entries: e});
   assert.equal(await page.locator("#aout-list > .sec >> nth=1 >> .aofold").getAttribute("aria-expanded"), "false", "a fold survives a refresh");
@@ -8721,7 +8722,8 @@ test("log view: tool calls and prompts fold, a long finished call starts folded,
 });
 
 test("log view: search marks every match, steps through them, finds them inside folds; Esc clears, then closes", async page => {
-  await openLog(page);
+  const base = paneLog();
+  await openLog(page, base);
   await page.click("#aout-foldall");
   await page.click("#aout-q"); await page.keyboard.type("PASSED");
   await page.waitForFunction(() => /of 36/.test(document.getElementById("aout-qn").textContent));
@@ -8737,7 +8739,7 @@ test("log view: search marks every match, steps through them, finds them inside 
   assert.equal(await page.textContent("#aout-qn"), "35 of 36");
   assert.equal(await page.$eval("#aout-list mark.cur", m => m.textContent), "passed");
   // new output that matches joins the count; the current match stays the current one
-  const more = paneLog(); more.push({id: "mc-s1.g0:99", role: "line", text: "  ⎿  2 passed", ts: Date.now(), kind: "pane"});
+  const more = [...base, {id: "mc-s1.g0:99", role: "line", text: "  ⎿  2 passed", ts: Date.now(), kind: "pane"}];
   await nextPoll(page, 2);
   await page.evaluate(r => mc.transcript(r), {name: "plan-b", before: null, more: null, source: "pane", last_output_ts: Date.now(), entries: more});
   assert.equal(await page.textContent("#aout-qn"), "35 of 37", "a refresh's matches are counted, the current one kept");
