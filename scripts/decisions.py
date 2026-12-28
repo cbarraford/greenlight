@@ -814,11 +814,6 @@ def _has_specific_option(opts: tuple[str, ...]) -> bool:
     return any(any(t not in _GENERIC_CHAT_OPTION_TOKENS for t in _chat_content_tokens(opt)) for opt in opts)
 
 
-def _symmetric_subject_swap(tok_a: set[str] | frozenset[str], tok_b: set[str] | frozenset[str]) -> bool:
-    """True when both sides introduce distinct non-empty content words (e.g. auth vs billing, Safari vs Android)."""
-    return bool(tok_a - tok_b) and bool(tok_b - tok_a)
-
-
 def _compatible_options(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
     """Identical options, or unambiguous relabeled choices using only prompt/option/confirm-decline words."""
     if qa.options == qb.options:
@@ -831,18 +826,24 @@ def _compatible_options(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
 
 
 def _context_targets_conflict(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
-    return bool(qa.context_targets and qb.context_targets and qa.context_targets.isdisjoint(qb.context_targets))
+    """True when both replies name context targets with differing PR/MR refs (ignoring a one-sided workspace name)."""
+    a, b = qa.context_targets, qb.context_targets
+    if not a or not b:
+        return False
+    refs_a = {t for t in a if not t.startswith("ws:")}
+    refs_b = {t for t in b if not t.startswith("ws:")}
+    return refs_a != refs_b if (refs_a or refs_b) else a != b
 
 
 def _context_agrees(qa: _ChatQuestion, qb: _ChatQuestion, *, require_overlap: bool) -> bool:
-    """Verify surrounding context targets/tokens do not conflict when the prompt needs context."""
+    """Verify surrounding context targets/tokens do not conflict or widen scope."""
+    if (require_overlap or not qa.prompt_targets) and _context_targets_conflict(qa, qb):
+        return False
     if not require_overlap:
         return True
-    if _context_targets_conflict(qa, qb):
-        return False
     ctx_a = qa.para_tokens if len(qa.para_tokens) > len(qa.prompt_tokens) else qa.full_tokens
     ctx_b = qb.para_tokens if len(qb.para_tokens) > len(qb.prompt_tokens) else qb.full_tokens
-    return bool(ctx_a & ctx_b) and not _symmetric_subject_swap(ctx_a, ctx_b)
+    return bool(ctx_a & ctx_b) and not (ctx_b - ctx_a)
 
 
 def _anaphoric_reminder_match(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
@@ -866,19 +867,21 @@ def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
     """
     qa, qb = _parse_chat_question(old), _parse_chat_question(new)
     if (qa.prompt_targets or qb.prompt_targets) and qa.prompt_targets != qb.prompt_targets:
-        if not (qa.anaphoric and not qb.anaphoric and not qa.prompt_targets and qa.context_targets == qb.prompt_targets):
+        if not (qa.anaphoric and not qb.anaphoric and not qa.prompt_targets
+                and qa.context_targets == qb.prompt_targets
+                and qb.core_prompt_tokens <= (qa.prompt_tokens | qa.context_targets)):
             return False
     if qa.numbers != qb.numbers or qa.negated != qb.negated:
         return False
     if qa.norm_full and qa.norm_full == qb.norm_full and qa.options == qb.options:
         return True
-    exact_prompt = bool(qa.norm_prompt and qa.norm_prompt == qb.norm_prompt and len(qa.norm_prompt.split()) >= 1)
+    exact_prompt = bool(qa.norm_prompt and qa.norm_prompt == qb.norm_prompt and len(qa.norm_prompt.split()) >= 2)
     same_seq = bool(len(qa.prompt_seq) >= 2 and qa.prompt_seq == qb.prompt_seq)
     same_core_reminder = bool(qb.has_cue and len(qa.core_prompt_seq) >= 2 and qa.core_prompt_seq == qb.core_prompt_seq)
     if exact_prompt or same_seq or same_core_reminder:
         if not _compatible_options(qa, qb):
             return False
-        needs_ctx = qa.anaphoric or qb.anaphoric or (not qa.prompt_targets and len(qa.core_prompt_tokens) <= 1)
+        needs_ctx = qa.anaphoric or qb.anaphoric or (not qa.prompt_targets and len(qa.core_prompt_tokens) <= 2)
         if (qa.anaphoric or qb.anaphoric) and qa.options != qb.options:
             return False
         return _context_agrees(qa, qb, require_overlap=needs_ctx)

@@ -265,6 +265,23 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "Still open: should I delete the runner logs on host-a, not only there but on every host?\nOptions: Yes | No"),
         ("Should I delete the old runner logs?\nOptions: Yes | No",
          "Still open: should I delete the old runner logs, not only on host-a but also on host-b?\nOptions: Yes | No"),
+        # Short prompts without explicit prompt targets must not cross PR/branch/environment context or widen PR sets/plans.
+        ("PR #10 is green. Should I merge the branch?\nOptions: Yes | No",
+         "PR #11 is green. Should I merge the branch?\nOptions: Yes | No"),
+        ("The auth branch is stale. Should I delete the branch?\nOptions: Yes | No",
+         "The billing branch is stale. Should I delete the branch?\nOptions: Yes | No"),
+        ("Staging is full. Should I delete the logs?\nOptions: Yes | No",
+         "Production is full. Should I delete the logs?\nOptions: Yes | No"),
+        ("PRs #10 and #11 are ready. Should I merge them?\nOptions: Yes | No",
+         "PRs #10, #11 and #12 are ready. Should I merge them?\nOptions: Yes | No"),
+        ("PR #10 is ready. Should I proceed?\nOptions: Yes | No",
+         "PR #10 and PR #11 are ready. Should I proceed?\nOptions: Yes | No"),
+        ("PR #10 is ready to deploy to production. Should I merge it?\nOptions: Yes | No",
+         "Still open: should I merge PR #10 and deploy to production?\nOptions: Yes | No"),
+        ("The staging deploy is ready. Proceed?\nOptions: Yes | No",
+         "The staging deploy and production migration are ready. Proceed?\nOptions: Yes | No"),
+        ("Ready for staging. Should I deploy it?\nOptions: Yes | No",
+         "Ready for staging and production. Should I deploy it?\nOptions: Yes | No"),
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -288,8 +305,6 @@ def test_short_reminder_with_matching_target_supersedes(env):
         ("PR #10 is ready. Should I merge it?\nOptions: Yes | No", "Still open: should I merge PR #10?\nOptions: Yes | No"),
         ("Rebased #42. Should I restart the runner on host-a?\nOptions: Yes | No",
          "Still open: should I restart the runner on host-a?\nOptions: Yes | No"),
-        ("Merged #42.\n\nShould I restart the runner on host-a?\nOptions: Yes | No",
-         "Started #43.\n\nStill open: should I restart the runner on host-a?\nOptions: Yes | No"),
         ("Rebased #42. Should I merge #10?\nOptions: Yes | No",
          "Still open: should I merge #10?\nOptions: Yes | No"),
         ("Tests pass. Deploy the website?\nOptions: Yes | No",
@@ -358,6 +373,14 @@ def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env)
     settled2 = decisions.heard(f'(Replying to your chat question #1@{q3}: "{q3_text}")\nYes')
     assert settled2 is not None and settled2["id"] == q3
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q4]
+    decisions.forget_chat()
+    q5 = decisions.said("PR #10 is ready to deploy to production. Should I merge it?\nOptions: Yes | No")
+    q5_text = next(r["question"] for r in decisions.load() if r["id"] == q5)
+    q6 = decisions.said("Still open: should I merge PR #10 and deploy to production?\nOptions: Yes | No")
+    assert {r["id"] for r in decisions.load() if decisions.is_open(r)} == {q5, q6}
+    settled3 = decisions.heard(f'(Replying to your chat question #1@{q5}: "{q5_text}")\nYes')
+    assert settled3 is not None and settled3["id"] == q5
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q6]
 
 
 def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
