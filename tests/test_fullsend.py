@@ -6534,6 +6534,33 @@ def test_ping_records_asked_why_when_compose_returns_none(gl_home, tmp_path, mon
     assert rec.get("asked_why") == {"reason": "uncomposed", "bar": None, "tree": ""}
 
 
+def test_a_verdict_logs_what_it_checked_and_nothing_it_did_not() -> None:
+    """The lanes' short check bars read this: an area nobody recorded must stay out, never read as checked."""
+    rec = {"verdict": "pass", "quality": {"bugs": {"state": "part"}, "speed": {"state": "none"}, "design": {"state": "odd"}},
+           "scores": {"goal_fit": {"score": 5}, "ux_craft": {"score": 3}}}
+    assert ws_state.verify_checks(rec) == "bugs=p,speed=n,goal=f,ux=p"
+    assert ws_state.verify_checks({**rec, "verdict": "fail"}) == "bugs=p,speed=n,goal=x,ux=p"
+    assert ws_state.verify_checks({"verdict": "pass"}) == ""
+    assert ws_state.verify_checks({"verdict": "pass", "quality": {"bugs": None}, "scores": {"goal_fit": {"score": True}}}) == ""
+    every = {k: {"state": "full"} for k in ("bugs", "reliability", "security", "speed", "design", "clean_code", "ux")}
+    assert len(ws_state.verify_checks({"verdict": "fail", "quality": every})) <= 80  # append_activity cuts there
+
+
+def test_busy_string_counts_an_agents_transcript_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+    from dash_rpc import transcripts
+
+    t0 = 1_700_000_000
+    stamp = lambda s: time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(t0 + s))  # noqa: E731
+    log = tmp_path / "s.jsonl"
+    log.write_text("".join(json.dumps({"timestamp": stamp(s)}) + "\n" for s in [*range(0, 100, 5), 550, 555, -30, 5000]))
+    monkeypatch.setattr(transcripts, "transcript_files", lambda path: [(log, "claude")])
+    assert transcripts.busy_string(str(tmp_path), t0, t0 + 1000) == "9000010000"
+    assert transcripts.busy_string(str(tmp_path), t0, math.nextafter(float(t0 + 95), math.inf)) == "9" * 10  # float boundary near t1 stays in last bin
+    assert transcripts.busy_string(str(tmp_path), t0 + 200, t0 + 1000) == ""  # two lines say too little
+    assert transcripts.busy_string(str(tmp_path / "gone"), t0, t0 + 1000) == ""
+
+
 def test_a_verdict_is_logged_on_every_workspace_of_its_mr(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The Full send timeline's tips read the verdict and score from the activity log: verify.json keeps only the latest (issue 767)."""
     rows = [_row("/w/7"), _row("/w/7b", name="ws-7b"), {**_row("/w/8", name="ws-8"), "project": "octo/other"}]
