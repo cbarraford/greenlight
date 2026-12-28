@@ -24,6 +24,7 @@ extension Core {
         if offer != items { offer = items }
         if !items.isEmpty { board?()?.offerPick(offerPicked) }
     }
+    var offerShows: Bool { !offer.isEmpty && run == nil && queue.isEmpty }  // never under a live run: it would push its steps out of sight
     var offerPicked: [String] { offer.map(\.id).filter { !offerOff.contains($0) } }
     func offerTick(_ id: String, _ on: Bool) {
         if on { offerOff.remove(id) } else { offerOff.insert(id) }

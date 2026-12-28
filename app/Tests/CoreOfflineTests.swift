@@ -380,6 +380,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
         calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
         check("runway: nothing ticked sends nothing", calls.isEmpty)
+        let showed = core.offerShows; core.queue = [Core.Queued(text: "next")]
+        check("runway: the offer waits while Chief has a message to get to", showed && !core.offerShows); core.queue = []
         core.offerOff = []; core.offerSend(); core.offerSend()
         check("runway: a double-click on the offer's Send sends once", calls.filter { $0.contains("offerSend") }.count == 1)
         core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
