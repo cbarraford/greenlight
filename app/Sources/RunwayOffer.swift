@@ -92,7 +92,7 @@ struct OfferCard: View, Looked {
             if c.offer.count > 6 { ScrollView { rows }.frame(height: 6.5 * DS.Space.s32) } else { rows }  // half a row shows there's more
             HStack(spacing: DS.Space.s8) {
                 Button { c.offerSend() } label: { face(n == 0 ? "Send" : "Send \(n)", primary: true, off: n == 0) }
-                    .buttonStyle(.plain).disabled(n == 0).accessibilityLabel("Send \(n) to the Runway").background(UITestTag(id: "offer:send"))
+                    .buttonStyle(.plain).disabled(n == 0).accessibilityLabel(n == 0 ? "Send" : "Send \(n) to the Runway").background(UITestTag(id: "offer:send"))
                 Button { c.board?()?.offerNo() } label: { face("Not now", primary: false, off: false) }.buttonStyle(.plain).background(UITestTag(id: "offer:no"))
             }
         }
