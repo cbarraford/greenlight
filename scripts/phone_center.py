@@ -43,7 +43,7 @@ CODEX_FOOT = re.compile(r"\btab to add notes\b.*\bto submit\b.*\bto interrupt$")
 # What answers "Shall I merge it?": one or two words, whichever they are, or more that say go ahead. Not when it opens with a no.
 NO = re.compile(r"^\W*(?:(?:please|just)\s+)?(?:no(?!\s+problem)|nope|not|don['’]t|do not|never|stop|wait|hold|cancel|i\s+(?:don['’]t|do not)\s+(?:approve|agree|want))\b", re.I)
 YES = re.compile(r"^\W*(?:i\s+(?:do\s+)?)?(?:y|yes|yep|yeah|yup|ok|okay|sure|absolutely|definitely|correct|confirm|approve|agree)\b|[,;.!]\s*yes\b|"
-                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|permission|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
+                 r"(?<!n't )(?<!n’t )(?<!not )(?<!never )\b(?:go ahead|go for it|do (?:it|so|that)|proceed|approved|have my (?:permission|approval|consent|blessing|okay|ok)|permission granted|sounds good|looks good|lgtm|sgtm|(?:ship|land) it)\b", re.I)
 ON_MAC = phone_answers.ON_MAC
 COMMANDS = "Commands are typed on your Mac. Say what you want in words."
 
@@ -259,13 +259,6 @@ def tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return res
 
 
-def _would_land(said: str, text: str) -> bool:
-    """Whether these words could be the yes to what a finished agent said last. A few words that aren't a no could be one however they're put."""
-    if phone_answers.waits_to_land(said) and len(text.split()) < 5 and not NO.search(text):
-        return True
-    return _agrees(text) and bool(phone_answers.words_held(said, waiting=False))
-
-
 def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
     p = _find(ws)
     t = _term(p) if p else None
@@ -286,7 +279,7 @@ def _tell(ws: str, doc: dict[str, Any]) -> dict[str, Any]:
         return {"did": "held", "why": COMMANDS}
     elif asks.risky_say(text, pattern=MAC_TELL) or phone_answers.told(doc.get("text") or "") or phone_answers.told(text) or ask and ask["typed_held"]:
         return {"did": "held", "why": ON_MAC}
-    elif not ask and _would_land(_message(t[1]) or last_said(p["path"]), text):
+    elif not ask and _agrees(text) and phone_answers.words_held(_message(t[1]) or last_said(p["path"]), waiting=False):
         return {"did": "held", "why": ON_MAC}  # it ended its turn on "Shall I merge it?": a no, or something else to do, can still be said
     if (t[3].get("draft") or "").strip():
         return {"did": "busy", "why": "There's unsent text in that agent's input box. Send or clear it on your Mac."}

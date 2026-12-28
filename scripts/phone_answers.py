@@ -64,7 +64,7 @@ LANDS = re.compile(MAC_ACT.pattern + r"|\b(?:don['’]t|do not|never) ask|\ballo
                    r"\balways\s+(?:\w+\s+)?(?:allow|accept|approve|let|permit|run|use|skip|say|do|apply|push)\b|\b(?:land|ship|squash|approve)\b|"
                    r"\bpush\b[^.\n]*\b(?:main|master)\b|\b(?:your|for) approval\b", re.I)
 NOT_LANDING = re.compile(r"\bmerg(?:e|ing)\s+" + _WORK, re.I)
-ASKED_BACK = re.compile(r"\bdid\s+(?:you|we|they|i)\s+merge\s+[\w#]+(?:\s+[#!]?\d+)?\?", re.I)  # only about what was done, not what to do
+ASKED_BACK = re.compile(r"\bdid[ \t]+(?:you|we|they|i)[ \t]+merge[ \t]+[\w#]+(?:[ \t]+[#!]?\d+)?\?", re.I)  # only about what was done, not what to do
 # A question that only means something with what was said before it: "Proceed?", "Should I go ahead with it now?", "Can you confirm this?".
 # It is short, or ends with nothing but these words. Not "Should I start on the docs?"
 _BARE = (r"i|we|you|me|us|it|that|this|these|those|them|everything|all|so|now|then|please|just|to|for|with|by|on|your|want|like|have|get|give|be|is|are|"
@@ -113,12 +113,11 @@ def words_held(question: str, waiting: bool = True) -> str | None:
     said = [x for x in re.split(r"(?<=[.!?])\s+|\n+", question) if x.strip()]
     ends = [i for i, x in enumerate(said) if ASKS.search(x) or waiting and i == len(said) - 1][-3:]
     asked = " ".join(x for i in ends for x in said[max(0, i - 1):i + 1])
-    return ON_MAC if MAC_ACT.search(asked) or LASTING.search(asked) or waits_to_land(question) else None
+    return ON_MAC if MAC_ACT.search(asked) or LASTING.search(asked) or _waits_to_land(question) else None
 
 
-def waits_to_land(question: str) -> bool:
+def _waits_to_land(question: str) -> bool:
     """Whether a "go on" would land something, by the last questions, or by what the last paragraph waits to hear without asking."""
-    question = NOT_LANDING.sub("work", question.strip())
     asked = " ".join(re.findall(r"[^.!?\n]*\?", question)[-3:])
     paras = re.split(r"\n\s*\n", question)
 

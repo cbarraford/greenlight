@@ -144,9 +144,10 @@ import Testing
 
     private final class Shown: @unchecked Sendable {
         private let lock = NSLock()
-        private var kept: [String] = []
-        func add(_ c: UNNotificationContent) { lock.withLock { kept.append(c.body) } }
-        var bodies: [String] { lock.withLock { kept } }
+        private var kept: [(body: String, badge: NSNumber?)] = []
+        func add(_ c: UNNotificationContent) { lock.withLock { kept.append((c.body, c.badge)) } }
+        var bodies: [String] { lock.withLock { kept.map(\.body) } }
+        var badges: [NSNumber?] { lock.withLock { kept.map(\.badge) } }
         func first() async { while bodies.isEmpty, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) } }
     }
     /// `expire`: iOS runs out of patience while the host has the request in hand.
@@ -170,7 +171,9 @@ import Testing
         defer { gate.openAll(); srv.stop(); slow.stop() }
         #expect(try await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
         #expect(try await push(.success([host(slow, "a")]), expire: gate).bodies == ["Something needs your answer."])
-        #expect(try await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
+        let locked = try await push(.failure(.unavailable))
+        #expect(locked.bodies == ["Something needs your answer."])
+        #expect(locked.badges == [nil], "no badge from a count nobody gave")
     }
 
     // ---- away hours

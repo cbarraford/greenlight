@@ -207,7 +207,9 @@ def test_words_that_do_the_macs_part_arent_typed(agent, text):
     *((f"Next step: merge main and PR 7{more}", "yes", "held") for more in ("\n\nTests passed. Proceed?", "\nChecks are green.\n\nShall I proceed?")),
     ("Next step: merge PR 7. So what I proposed sounds good to you?", "yes", "held"), ("Should I merge main and PR 7's changes into release?", "yes", "held"),
     ("Should I merge from main into production?", "yes", "held"), ("Should I merge the main branch into this one?", "yes", "sent"),
-    ("Say go and I'll turn on extra usage.", "go", "held"), ("Shall I merge PR 7?", "You have my permission", "held"), ("Shall I merge PR 7?", "I looked at it and you have my permission", "held"),
+    ("Say go and I'll turn on extra usage.", "go", "held"), ("Shall I merge PR 7?", "You have my permission", "held"), ("Shall I merge PR 7?", "I looked at it and you have my permission", "held"), ("Shall I merge PR 7?", "Permission granted", "held"),
+    *(("Shall I merge PR 7?", t, "sent") for t in ("update the docs first", "run the tests again", "No, you do not have my permission", "you don't have my permission", "Fix the file permission bug in the uploader first")),
+    ("Did you merge PR 7?", "yes", "sent"), ("I can merge it later.\n\nI updated the header.\n\nWhat title do you want?", "Faster menu", "sent"),
     ("Next step: merge PR 7. Should I execute that plan?", "yes", "held"), ("Did you merge PR 7 or should I do it now?", "yes", "held"), ("Reply yes and I won't stop. I'll allow all of them.", "yes", "held"),
     ("Fixed the menu. Let me know if you hit more merge conflicts.", "now update the docs", "sent"), ("I can add an approval step to the form later.", "now update the docs", "sent"),
     ("I'll always show the title now.", "make it bold", "sent")])
@@ -317,7 +319,7 @@ def test_a_hooks_prompt_takes_no_words(agent, since):
 
 
 @pytest.mark.parametrize("said", ["I am ready to merge PR #7 into main. Proceed?", "I am ready to merge PR #7 into main\nProceed?", "Pay $10.00 to continue?", "Merge PR #7 into release/1.4?", "Should I merge the PR in v1.2 now?", "Should I merge\nthe PR?",
-                                  "Please confirm you want me to merge PR #7.", "I can merge PR #7. Please confirm.", "Merge PR #7? Or wait? Or close it?", "Always allow edits here?", "Never ask again about npm?", "Turn on auto mode?", "Allow edits for this session?", "Never prompt for npm?"])
+                                  "Please confirm you want me to merge PR #7.", "I can merge PR #7. Please confirm.", "Merge PR #7? Or wait? Or close it?", "Always allow edits here?", "Never ask again about npm?", "Turn on auto mode?", "Allow edits for this session?", "Never prompt for npm?", "Want me to land it?", "Should I ship it?", "Reply yes to push to main.", "Did you merge\n\nShip?"])
 def test_a_question_asked_in_prose_is_held_too(agent, said):
     agent |= {"tail": ["❯ "], "said": f"I ran the tests.\n\n{said}"}
     ask = phone_center.workspace(WS)["ask"]
