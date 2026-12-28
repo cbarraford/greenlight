@@ -3863,25 +3863,48 @@ test("Runway: a closed row's dot tip follows facts only the tip shows, under a s
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a row's wait follows its own question, with several others ahead of it in the queue", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000), needs = {state: "needs", agent: {state: "idle", type: "claude"}};
+    const store = dotPuck("store", "Store part", 41, "threads", needs), deploy = dotPuck("deploy", "Deploy part", 42, "threads", needs);
+    deploy.mr.target_branch = "b-store";  // two parts of one goal
+    const others = Array.from({length: 4}, (_, i) => dotPuck("o" + i, "Other " + i, 50 + i, "threads", needs));
+    const ask = (id, ws, ts) => ({id, text: `Pick for ${id}?`, options: ["Yes", "No"], ws: [ws], ts});
+    const show = (ws, n) => p.evaluate(([pucks, pings, n]) => { mc.update({ts: n, scanned: n, pucks}); mc.decisions({pings}) }, [[store, deploy, ...others], [...others.map((o, i) => ask("q-" + o.name, o.name, now - 9000 + i)), ask("q-" + ws, ws, now - 3000)], n]);
+    const say = name => p.textContent(`li.rwytrack:has(.rwyname:text-is("${name}")) .rwysay`);
+    await p.evaluate(t => { Date.now = () => t }, now * 1000);  // Runway redraws as each minute turns: not in this test
+    await show("store", 1);
+    assert.deepEqual([await say("Store part"), await say("Deploy part")], ["Waiting on your answer, 50m", "Waiting on your answer"]);
+    await show("deploy", 2);  // the same time, the same place in the queue, about the other part
+    assert.deepEqual([await say("Store part"), await say("Deploy part")], ["Waiting on your answer", "Waiting on your answer, 50m"]);
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: an open row's timeline follows its agent stopping, and when the host Chief drives took it, though the row says the same", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
     const now = Math.floor(Date.now() / 1000), agent = state => ({state, type: "claude"});
-    const mine = {...dotPuck("one", "First work", 1, "threads", {agent: agent("working"), activity: [{ts: now - 600, kind: "stage", summary: "2.1 reviewed/agent → 2.2 threads/agent", ok: true}]}), _runHost: "box1"};
+    const mine = {...dotPuck("one", "First work", 1, "threads", {agent: agent("working"), full_send_since: now - 36000, activity: [{ts: now - 600, kind: "stage", summary: "2.1 reviewed/agent → 2.2 threads/agent", ok: true}],
+      full_send_flow: {state: "working", at: now - 1200, start: now - 3600, windows: [[now - 3600, "working"]]}}), _runHost: "box1"};
     const show = (pucks, n) => p.evaluate(([pucks, n]) => mc.update({ts: n, scanned: n, pucks}), [pucks, n]);
     const seen = () => p.evaluate(() => { const r = document.querySelector("#main > .rwy"), was = window.__rwy; window.__rwy = r; return [r !== was, r.querySelector("li.rwytrack .rwysay").textContent] });
     await p.evaluate(t => { Date.now = () => t }, now * 1000);  // Runway redraws as each minute turns: not in this test
     await show([mine], 1);
     await p.click('li.rwytrack .rwyname:text-is("First work")');
-    const [, say] = await seen();
+    const [, say] = await seen(), timeline = () => p.evaluate(() => [document.querySelector(".rwytrail").innerText.match(/^.* observed/m)?.[0], document.querySelector(".rwytrail .fsstripc span").textContent]);
+    const start = secs => p.evaluate(t => fsDayClock(t), now - secs);
+    assert.deepEqual(await timeline(), ["1h observed", await start(36000)]);
     await show([mine], 2); assert.deepEqual(await seen(), [false, say], "nothing changed: not redrawn");
     await show([{...mine, agent: agent("idle")}], 3); assert.deepEqual(await seen(), [true, say], "its timeline still counts an agent that stopped");
+    assert.deepEqual(await timeline(), ["40m observed", await start(36000)]);
     // the copy on another host stands for the row; the timeline is the driven copy's
     const other = {...mine, _runHost: "box2", state: "needs", full_send: false, full_send_since: 0};
     await show([mine, other], 4);
     assert.equal(await p.evaluate(() => { const g = runwayGoals().goals[0], q = g.chief[0]; return q._runHost + " " + chiefCopy(q)._runHost }), "box2 box1", "the fixture: the other host's copy stands for it");
     const [, both] = await seen();
     await show([{...mine, full_send_since: now - 7200}, other], 5); assert.deepEqual(await seen(), [true, both], "its timeline still starts when Chief had it before");
+    assert.deepEqual(await timeline(), ["1h observed", await start(7200)]);
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
