@@ -94,7 +94,7 @@ struct StepRow: View, Looked {
                         .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(card))
                 }
                 if !s.out.isEmpty { Text(s.out).font(ui(DS.TypeRole.caption)).foregroundColor(dim).lineLimit(2) }
-                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim) }
+                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim).accessibilityHidden(true) }
             }
             Spacer(minLength: DS.Space.s4)
             Text(fmt((s.end ?? now).timeIntervalSince(s.start))).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(current ? fg : dim)

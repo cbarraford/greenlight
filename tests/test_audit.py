@@ -3243,6 +3243,11 @@ _mal_records = [
     {"ok": False, "failed": [], "scope_rejudge": ["bad"], "ts": _mal_ts},
     {"ok": False, "failed": [], "checks": "bad", "ts": _mal_ts},
     {"ok": False, "failed": [], "checks": {"diff_matches_goal": 123}, "ts": _mal_ts},
+    {"ok": True, "failed": [{"contract": "NoScopeCreep", "check": "diff_matches_goal", "p_broken": 0.9}], "ts": _mal_ts},
+    {"ok": True, "error": "timeout", "ts": _mal_ts},
+    {"ok": False, "failed": [], "ts": _mal_ts},
+    {"action": "push_status", "ts": _mal_ts},
+    {"action": "push", "ts": _mal_ts},
 ]
 for _rec in _mal_records:
     assert not audit.fresh(_rec), _rec
@@ -3254,6 +3259,10 @@ for _rec in _mal_records:
 
 assert audit.summary({"ok": True}) == "passed"
 assert audit.summary({"ok": False}) == "blocked"
+assert "malformed" in audit.summary({}).lower()
+assert "malformed" in audit.summary({"ok": "yes", "failed": []}).lower()
+assert audit.fresh({"stamp": "abc", "blocked": ["NoScopeCreep"], "action": "push_status", "ts": _mal_ts})
+assert audit.fresh({"new_sha": "a" * 40, "project": "org/repo", "action": "push", "ts": _mal_ts})
 assert "inconclusive" in audit.summary({"inconclusive": True, "failed": ["bad", None, 7, {"check": "diff_matches_goal"}]}).lower()
 assert audit._failure("bad") == "" and audit._failure({"contract": "NoScopeCreep"}) == "NoScopeCreep"
 assert audit._failures("bad") == ""

@@ -6,7 +6,7 @@ Stdlib-only module extracted from `scripts/agent_hook.py`.
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field, replace
 import fnmatch
@@ -184,7 +184,6 @@ class _RmCtx:
     seen: frozenset[str] = frozenset()
     may_skip: bool = False  # this text may never run, so what it writes may not happen
     stdin: tuple[_Body, ...] = ()  # what is piped into the text being checked, as in `cat file | bash -c '...'`
-    temp_roots_fn: Callable[[], tuple[Path, ...]] | None = None
 
     def child(self, **changes: Any) -> _RmCtx:
         return replace(self, **{"outer_expands": False, "stdin": (), "depth": self.depth + 1, **changes})
@@ -957,13 +956,11 @@ def _temp_roots() -> tuple[Path, ...]:
     return tuple(out)
 
 
-def _read_temp_scripts(
-    raw_path: str, possible_dirs: tuple[Path, ...], temp_roots_fn: Callable[[], tuple[Path, ...]] | None = None
-) -> list[tuple[str, str]]:
+def _read_temp_scripts(raw_path: str, possible_dirs: tuple[Path, ...]) -> list[tuple[str, str]]:
     """Return every distinct `(real_path, text)` matching `raw_path` inside a temp root across `possible_dirs`."""
     if not raw_path or "$" in raw_path or "\0" in raw_path or raw_path.startswith("-"):
         return []
-    roots = (temp_roots_fn or _temp_roots)()
+    roots = _temp_roots()
     p = Path(os.path.expanduser(raw_path))
     candidates = [p] if p.is_absolute() else [d / p for d in possible_dirs]
     found: list[tuple[str, str]] = []
@@ -1058,7 +1055,7 @@ def _file_bodies(path: str, ctx: _RmCtx) -> list[_Body]:
     bodies = [b._replace(key=b.text, inline=True) for b in dict.fromkeys(inline)]
     bodies += [
         _Body(t, True, rp)
-        for rp, t in _read_temp_scripts(path, ctx.possible_dirs, ctx.temp_roots_fn)
+        for rp, t in _read_temp_scripts(path, ctx.possible_dirs)
         if rp not in ctx.inline_scripts
     ]
     return bodies
@@ -1532,7 +1529,7 @@ def _record_script_write(target: str, body: _Body | None, ctx: _RmCtx, *, append
                 ctx.inline_scripts[key] = body
         elif body is not None:
             prev = ctx.inline_scripts.get(key)
-            if prev is None and (loaded := _read_temp_scripts(key, ctx.possible_dirs, ctx.temp_roots_fn)):
+            if prev is None and (loaded := _read_temp_scripts(key, ctx.possible_dirs)):
                 prev = _Body(loaded[0][1], True)
             ctx.inline_scripts[key] = _add_text(prev, body, append=append)
     if len(keys) == 1 or body is None:
@@ -1798,13 +1795,7 @@ def _detect_unsafe_rm_ctx(cmd: str, ctx: _RmCtx) -> str | None:
     return None
 
 
-def detect_unsafe_rm(
-    cmd: str,
-    *,
-    cwd: str | Path | None = None,
-    nounset: bool = False,
-    temp_roots_fn: Callable[[], tuple[Path, ...]] | None = None,
-) -> str | None:
+def detect_unsafe_rm(cmd: str, *, cwd: str | Path | None = None, nounset: bool = False) -> str | None:
     """Return a denial reason if `cmd` runs recursive `rm` on an unguarded variable-built path or root/top-level path.
 
     On 2026-12-27 a verifier ran `rm -rf $E/srv ...` with `E` empty, expanding to `rm -rf /srv /main /wt /gl` and
@@ -1817,4 +1808,4 @@ def detect_unsafe_rm(
         Those count however a shell gets them: named, or on stdin through `<`, a pipe from `cat`/`echo`/`printf`, or `<(...)`.
     """
     dirs = (Path(cwd).resolve(),) if cwd else ()
-    return _detect_unsafe_rm_ctx(cmd, _RmCtx(nounset=nounset, possible_dirs=dirs, temp_roots_fn=temp_roots_fn))
+    return _detect_unsafe_rm_ctx(cmd, _RmCtx(nounset=nounset, possible_dirs=dirs))

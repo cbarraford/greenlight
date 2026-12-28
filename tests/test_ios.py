@@ -853,6 +853,26 @@ def test_parse_xcresult_detects_suite_setup_failure_dropping_unexecuted_tests(tm
     assert xc_ok is not None and xc_ok["unexecuted_suites_dropped"] is False
     assert xc_ok["suite_setup_failures"] == [] and xc_ok["failed"] == 0 and len(calls) == 1
 
+    # 5. Non-list scalar children / testFailures in xcresult JSON never raise TypeError.
+    assert ios._node_failure_message({"name": "Suite Set Up", "children": 1}) == ""
+    assert ios._summary_failures({"testFailures": 1}) == ([], [])
+    monkeypatch.setattr(
+        ios,
+        "_run",
+        lambda argv, **_kw: _cp(
+            argv, 0,
+            json.dumps({
+                "result": "Failed", "totalTestCount": 0, "passedTests": 0, "failedTests": 0,
+                "skippedTests": 0, "testFailures": 1,
+            }) if argv[4] == "summary" else json.dumps({
+                "testNodes": [{"nodeType": "Test Suite", "name": "ScalarSuite", "result": "Failed",
+                               "children": [{"nodeType": "Failure Message", "name": "Suite Set Up", "result": "Failed", "children": 1}]}],
+            }),
+        ),
+    )
+    xc_scalar = ios.parse_xcresult(bundle)
+    assert xc_scalar is not None and xc_scalar["unexecuted_suites_dropped"] is True
+
 
 def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path, monkeypatch, capsys):
     """Issue #1186.3: test_app marks ok=False with a clear diagnostic when Suite Set Up drops unexecuted tests."""

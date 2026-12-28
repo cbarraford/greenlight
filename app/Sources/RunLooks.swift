@@ -112,6 +112,21 @@ struct TimeStrip: View, Looked {
     private var barH: CGFloat { slim ? 10 : DS.Layout.controlHeightMd * scale }
     private var height: CGFloat { slim ? DS.Layout.hitTargetMin : barH + DS.Space.s4 + DS.TypeRole.caption.line * scale }
     private var top: CGFloat { slim ? (height - barH) / 2 : 0 }
+    static let failedHatchBand: CGFloat = 16
+
+    /// Hatch region for a failed bar: full bar when untitled, or a trailing band when titled so white text sits on solid `bad`.
+    static func failedHatchRect(box: CGRect, hasTitle: Bool) -> CGRect {
+        guard hasTitle else { return box }
+        let band = min(failedHatchBand, box.width)
+        return CGRect(x: box.maxX - band, y: box.minY, width: band, height: box.height)
+    }
+
+    /// Clip rect for a titled bar's label, leaving a 4pt gutter before a failed bar's trailing hatch band.
+    static func titleClipRect(box: CGRect, failed: Bool) -> CGRect {
+        let leftPad: CGFloat = 6
+        let rightPad: CGFloat = failed ? failedHatchBand + 4 : 6
+        return CGRect(x: box.minX + leftPad, y: box.minY, width: max(0, box.width - leftPad - rightPad), height: box.height)
+    }
 
     /// VoiceOver value for the strip: picked step's title, state and duration, or a summary of step states and total duration.
     static func accessibilitySummary(steps: [Step], picked: Int?, start: Date, end: Date?, now: Date) -> String {
@@ -192,24 +207,28 @@ struct TimeStrip: View, Looked {
                 } else {
                     g.fill(shape, with: .color(s.ok == false ? bad : s.isRunning && running ? live : rest))
                 }
+                let hasTitle = !slim && lanes == 1 && w > 64
                 if s.ok == false {
                     // Non-colour diagonal hatch on failed bars so failure never relies on colour alone.
+                    // Titled bars keep the hatch in a trailing band so the white title sits on solid `bad` (>= 4.5:1).
                     var hatch = g
                     hatch.clip(to: shape)
+                    let hatchRect = Self.failedHatchRect(box: box, hasTitle: hasTitle)
+                    if hasTitle { hatch.clip(to: Path(hatchRect)) }
                     var stripes = Path()
                     let step: CGFloat = slim ? 5 : 7
-                    var x = box.minX - box.height
-                    while x < box.maxX + box.height {
-                        stripes.move(to: CGPoint(x: x, y: box.maxY))
-                        stripes.addLine(to: CGPoint(x: x + box.height, y: box.minY))
+                    var x = hatchRect.minX - hatchRect.height
+                    while x < hatchRect.maxX + hatchRect.height {
+                        stripes.move(to: CGPoint(x: x, y: hatchRect.maxY))
+                        stripes.addLine(to: CGPoint(x: x + hatchRect.height, y: hatchRect.minY))
                         x += step
                     }
                     hatch.stroke(stripes, with: .color(onBad.opacity(slim ? 0.45 : 0.32)), lineWidth: slim ? 1.25 : 1.5)
                 }
                 if b.step == picked { g.stroke(Path(roundedRect: box.insetBy(dx: -1, dy: -1), cornerRadius: corner + 1), with: .color(ink), lineWidth: 1.5) }
-                if !slim && lanes == 1 && w > 64 {
+                if hasTitle {
                     var c = g
-                    c.clip(to: Path(box.insetBy(dx: 6, dy: 0)))
+                    c.clip(to: Path(Self.titleClipRect(box: box, failed: s.ok == false)))
                     let textInk = s.ok == false ? onBad : (s.isRunning && running ? onLive : isNoResult ? ink : onRest)
                     c.draw(Text(s.title).font(label).foregroundColor(textInk), at: CGPoint(x: box.minX + 8, y: box.midY), anchor: .leading)
                 }
@@ -254,7 +273,7 @@ struct CardStack: View, Looked {
             }
         }
         .padding(.top, Self.peek * CGFloat(Self.behind))  // always the full stack's room, so nothing under it moves as it fills
-        .animation(still ? .easeInOut(duration: 0.12) : .timingCurve(e.0, e.1, e.2, e.3, duration: DS.Duration.drawer), value: order)
+        .animation(still ? .easeInOut(duration: DS.Duration.fast) : .timingCurve(e.0, e.1, e.2, e.3, duration: DS.Duration.drawer), value: order)
     }
     private func face(_ s: Step) -> some View {
         let r = RoundedRectangle(cornerRadius: DS.Radius.lg)
@@ -270,7 +289,7 @@ struct CardStack: View, Looked {
                     .accessibilityLabel(s.state.label)
                 Text(s.title).font(ui(DS.TypeRole.strong)).foregroundColor(fg).lineLimit(1)
                 Spacer(minLength: DS.Space.s4)
-                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim) }
+                if s.isNoResult { Text("no result").font(ui(DS.TypeRole.caption)).foregroundColor(dim).accessibilityHidden(true) }
                 Text(fmt(max(0, (s.end ?? now).timeIntervalSince(s.start)))).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim)
             }
             if !s.detail.isEmpty || !s.out.isEmpty {
@@ -295,7 +314,9 @@ struct CardStack: View, Looked {
 struct LineMap: View, Looked {
     let steps: [Step], start: Date, now: Date
     @Binding var picked: Int?
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     private static let shown = 7, lane: CGFloat = 14, stop: CGFloat = 10
     private var scale: CGFloat { fontSize / 13 }
     private var row: CGFloat { (28 * scale).rounded() }
@@ -386,7 +407,9 @@ final class CameIn: ObservableObject {
 struct ScreenWindows: View, Looked {
     let screens: [AgentScreen], c: Core
     @StateObject private var up: CameIn  // how many have come up
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     private static let most = 6
     private var scale: CGFloat { fontSize / 13 }
     private let nested: Bool
@@ -444,7 +467,9 @@ struct ScreenWindows: View, Looked {
 
 /// Dots a slow wave goes through while Chief thinks, before its first step: as tall as the card stack that takes its place.
 struct DotField: View, Looked {
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     var body: some View {
         let rest = state(DS.Palette.borderHover), lit = state(DS.Palette.statusWorkingSolid)
         Group {
@@ -513,7 +538,9 @@ struct DotDigits: Shape {
 struct DotCount: View, Looked {
     let n: String, words: String
     @StateObject private var settled: CameIn
-    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityReduceMotion) private var sysStill
+    @Environment(\.reduceMotionOverride) private var stillOverride
+    private var still: Bool { stillOverride ?? sysStill }
     init(n: String, words: String, fresh: Bool) { self.n = n; self.words = words; _settled = StateObject(wrappedValue: CameIn(fresh ? 0 : 1)) }
     var body: some View {
         let e = DS.Easing.out

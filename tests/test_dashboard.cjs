@@ -12777,13 +12777,22 @@ test("Runway search caps long lists, caches sayField, ellipsizes next question, 
     await p.click("#rwy-all-merged");
     assert.equal(await p.locator("#rwy-merged li.rwym").count(), 62);
     assert.equal(await p.evaluate(() => document.activeElement?.id), "rwy-all-merged");
+    assert.equal(await p.getAttribute("#rwy-all-merged", "aria-label"), "Show fewer matching merged changes");
+    assert.equal(await p.textContent("#rwy-all-merged"), "Show fewer matches");
     await p.click("#rwy-all-calls");
     assert.equal(await p.locator(".rwycalls li").count(), 62);
     assert.equal(await p.evaluate(() => document.activeElement?.id), "rwy-all-calls");
+    assert.equal(await p.getAttribute("#rwy-all-calls", "aria-label"), "Show fewer matching decisions");
+    assert.equal(await p.textContent("#rwy-all-calls"), "Show fewer matches");
     await p.fill("#q", "zebra ");
     await p.fill("#q", "zebra");  // same trimmed query keeps expansion; new query resets it
     await p.fill("#q", "Merged zebra");
     assert.equal(await p.locator("#rwy-merged li.rwym").count(), 50, "new search query resets match-all expansion");
+    assert.equal(await p.getAttribute("#rwy-all-merged", "aria-label"), "Show all 62 matching merged changes");
+    assert.equal(await p.textContent("#rwy-all-merged"), "Show all 62 matches");
+    await p.fill("#q", "zebra");
+    assert.equal(await p.getAttribute("#rwy-all-calls", "aria-label"), "Show all 62 matching decisions");
+    assert.equal(await p.textContent("#rwy-all-calls"), "Show all 62 matches");
     // sayField caches per ui.snap without re-tokenizing on repeated queries.
     const cachedSameRef = await p.evaluate(() => sayField("Alpha zebra", true) === sayField("Alpha zebra", true));
     assert.equal(cachedSameRef, true, "sayField returns cached field for same snapshot");
@@ -12795,6 +12804,30 @@ test("Runway search caps long lists, caches sayField, ellipsizes next question, 
     await p.press("#q", "Enter");  // immediately (<400ms) dispatches synthetic click (detail === 0)
     assert.equal(await p.evaluate(() => ui.q), "", "Enter in #q works immediately after picking a question");
     assert.match(await p.textContent(".rwycard"), /First question/);
+
+    // 400ms keyboard double-press guard: pressing '1' twice (<400ms) answers q1 only and leaves q2 unanswered.
+    await p.evaluate(() => { document.activeElement?.blur(); ui.runwayAt = 0; window.__posts = [] });
+    await p.keyboard.press("1");
+    await p.keyboard.press("1");
+    assert.deepEqual((await posts(p, "answerPing")).map(m => [m.id, m.text]), [["q1", "Yes"]], "rapid double '1' answers q1 only");
+    assert.match(await p.textContent(".rwycard"), /second question/i, "q2 stays open and unanswered after rapid double '1'");
+
+    // 400ms keyboard double-press guard: pressing 'Enter' twice (<400ms) on focused option answers q3 only and does not open the queue.
+    await p.evaluate(s => {
+      ui.runwayAt = 0; ui.dq.open = false; ui.ansd = {}; window.__posts = [];
+      mc.update(s);
+      mc.decisions({pings: [
+        {id: "q3", text: "Third question?", options: ["Confirm", "Cancel"], ws: ["s1"], ts: 3},
+        {id: "q4", text: "Fourth question?", options: ["Approve", "Deny"], ws: ["s1"], ts: 4},
+      ]});
+      ui.rwyHold = 0;
+      document.querySelector(".rwycard .rwyopt")?.focus();
+    }, {ts: now, scanned: now, pucks: live, merged});
+    await p.keyboard.press("Enter");
+    await p.keyboard.press("Enter");
+    assert.deepEqual((await posts(p, "answerPing")).map(m => [m.id, m.text]), [["q3", "Confirm"]], "rapid double Enter answers q3 only");
+    assert.match(await p.textContent(".rwycard"), /Fourth question/, "q4 stays unanswered after rapid double Enter");
+    assert.equal(await p.evaluate(() => ui.dq.open), false, "rapid double Enter does not open the decision queue");
 
     // Off Runway -> aria-label reverts to "Search workspaces".
     await p.evaluate(() => mc.floor("greenlight"));
@@ -12845,6 +12878,15 @@ test("Runway scroll: overflow-anchor, independent per-floor scroll, partial-host
     assert.equal(await p.evaluate(() => dashSnapState().scroll.main), deep, "partial-host non-Runway board holds deep Runway scroll");
     await p.evaluate(s => mc.update(s), {ts: now, scanned: now + 2, merged, pucks: live});
     assert.equal(await p.evaluate(() => Math.round(document.getElementById("main").scrollTop)), deep, "place returns once live goals arrive");
+
+    // Floor switch during partial-host empty Runway preserves held deep Runway scroll into ui.floorTop["runway"].
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now + 2.5, halves: [{host: "local", scanned: now}, {host: "srv", scanned: 0}], merged, pucks: [reviewOnly]});
+    assert.ok(await p.evaluate(d => !!ui.rwyTop && Math.round(ui.rwyTop.top) === d, deep), "partial snapshot holds deep scroll before floor switch");
+    await p.evaluate(() => mc.floor("greenlight"));
+    assert.equal(await p.evaluate(() => Math.round(ui.floorTop.runway)), deep, "switching to Center preserves held Runway scroll");
+    await p.evaluate(s => mc.update(s), {ts: now, scanned: now + 2.8, merged, pucks: live});
+    await p.evaluate(() => mc.floor("runway"));
+    assert.equal(await p.evaluate(() => Math.round(document.getElementById("main").scrollTop)), deep, "returning to Runway after goals recover restores deep scroll");
 
     // 1169.5: closePage returning to an empty Runway board holds saved offset.
     await p.evaluate(() => openPage("s0"));
@@ -12926,6 +12968,63 @@ test("Runway narrow closed row layout, off-card Open its session repo isolation,
     await p.click(".fsoff button:has-text('Open its session')");
     const bpost = (await posts(p, "basement")).at(-1);
     assert.equal(bpost?.path, "/w/b/shared", "off-card Open its session opens Repo B's path, not Repo A's");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+
+test("Runway signature rebuilds when workspace host swaps with identical text and when open row asked/why changes", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const makeSnap = (rev, host, extraTrack = {}) => ({
+      ts: now, scanned: now, rev,
+      pucks: [
+        {...puck("t-park", "Parked goal", "idle"), full_send: true, full_send_since: now - 600, auto_parked: false, hidden: true,
+          mr: {iid: 201, ref: "#201", forge: "github", title: "Parked goal", state: "opened"},
+          ...(host ? {_runHost: host} : {})},
+        {...puck("t-open", "Open goal", "working"), full_send: true, full_send_since: now - 600, step: "ci_green", steps: ["mr_open", "ci_green", "merge"], step_index: 1,
+          mr: {iid: 202, ref: "#202", forge: "github", title: "Open goal", state: "opened", pipeline: "running"},
+          activity: [{ts: now - 300, kind: "stage", step: "ci_green", summary: "? -> ci_green/agent"}],
+          ...(host ? {_runHost: host} : {}), ...extraTrack},
+        {...puck("g-hand", "Manual goal", "working"), full_send: false,
+          mr: {iid: 203, ref: "#203", forge: "github", title: "Manual goal", state: "opened"},
+          ...(host ? {_runHost: host} : {})},
+      ],
+    });
+    // Render local copies first, then swap to identical remote copies (_runHost: "box2").
+    await p.evaluate(s => mc.update(s), makeSnap("h:1", ""));
+    await p.click("#rwy-goals");
+    const rwyBeforeSwap = await p.evaluate(() => { window.__rwy0 = document.querySelector("#main > .rwy"); return !!window.__rwy0 });
+    assert.equal(rwyBeforeSwap, true);
+    await p.evaluate(s => { window.__posts = []; mc.update(s) }, makeSnap("h:2", "box2"));
+    assert.equal(await p.evaluate(() => document.querySelector("#main > .rwy") !== window.__rwy0), true, "host swap must invalidate runwaySig");
+
+    // Clicking Unpark on the swapped track must route the park RPC to box2, not the old local host.
+    await p.click("button[id^='tu-']");
+    const unparkRpc = (await posts(p, "park")).at(-1);
+    assert.equal(unparkRpc?.name, "t-park");
+    assert.equal(unparkRpc?.on, false);
+    assert.equal(unparkRpc?.host, "box2", "Unpark RPC targets swapped remote host box2");
+
+    // Clicking Hand to Chief on the swapped non-Chief goal must route the fullsend RPC to box2.
+    await p.click("button[id^='th-']");
+    const handRpc = (await posts(p, "fullsend")).at(-1);
+    assert.equal(handRpc?.name, "g-hand");
+    assert.equal(handRpc?.op, "on");
+    assert.equal(handRpc?.host, "box2", "Hand to Chief RPC targets swapped remote host box2");
+
+    // Open t-open row and verify asked/why changes refresh the open row immediately.
+    await p.evaluate(s => mc.update(s), makeSnap("h:3", "box2"));
+    await p.click("li.rwytrack .rwyname:has-text('Open goal')");
+    await p.evaluate(() => { window.__rwyOpen0 = document.querySelector("#main > .rwy") });
+    await p.evaluate(s => mc.update(s), makeSnap("h:4", "box2", {asked: {id: "ask-1", ts: now - 5}, why: "Need approval on schema"}));
+    const afterAsked = await p.evaluate(() => {
+      const rwy = document.querySelector("#main > .rwy");
+      const bar = rwy.querySelector(".rwytrail [data-tip]");
+      return {rebuilt: rwy !== window.__rwyOpen0, tipText: bar?._tip?.()?.text || ""};
+    });
+    assert.equal(afterAsked.rebuilt, true, "open row asked/why change must rebuild .rwy immediately");
+    assert.equal(afterAsked.tipText, "Need approval on schema", "open row swimlane tip shows updated why immediately");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });

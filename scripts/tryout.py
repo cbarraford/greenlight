@@ -904,8 +904,8 @@ def _capture_uitest_shots(
     return shots, telemetry, unproven
 
 
-# Exceeds uitest._stop_cli worst-case ps budget (5s + 10s _tree + 4*5s reap = 35s) plus quit/wait/tmux/defaults (~25s).
-UITEST_STOP_TIMEOUT_SECS = 60
+# Exceeds uitest._stop_cli worst-case ps budget (5s + 10s _tree + 4*5s reap + 5s prune ps = 40s) plus quit/wait/tmux/defaults (~35s).
+UITEST_STOP_TIMEOUT_SECS = 75
 
 
 def _stop_shot_app(prefix: list[str], sock: str, cwd: Path, started: Path) -> list[str]:
@@ -2028,6 +2028,33 @@ def _select_windowless_split_host(
     return None
 
 
+def _merge_partial_bundles(bundles: list[dict[str, Any]], wait_secs: float) -> dict[str, Any]:
+    """Merge completed/partial bundles into one failed partial bundle with recomputed gate counts."""
+    gates: list[dict[str, Any]] = []
+    shots: list[Any] = []
+    defects: list[Any] = []
+    unproven: list[Any] = []
+    tel: dict[str, Any] = {}
+    for b in bundles:
+        gates.extend(g for g in (b.get("gates") or ()) if isinstance(g, dict))
+        shots.extend(b.get("screenshots") or ())
+        defects.extend(b.get("defects") or ())
+        unproven.extend(b.get("unproven") or ())
+        if isinstance(b.get("telemetry"), dict):
+            tel.update(b["telemetry"])
+    tel["wait_secs"] = round(wait_secs, 1)
+    tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
+    tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
+    return {
+        "ok": False,
+        "gates": gates,
+        "screenshots": shots,
+        "defects": defects,
+        "unproven": unproven,
+        "telemetry": tel,
+    }
+
+
 def _collect_parallel_bundles(f_first: Any, f_second: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """Wait for two parallel bundle futures; if either raises `SlotTimeout`, combine waits with `max(...)`."""
     res: list[dict[str, Any] | None] = [None, None]
@@ -2046,8 +2073,13 @@ def _collect_parallel_bundles(f_first: Any, f_second: Any) -> tuple[dict[str, An
             err.wait_secs if isinstance(err, SlotTimeout) else _wait_secs(b or {})
             for err, b in zip(errs, res, strict=True)
         ]
+        partials = [b for b in res if isinstance(b, dict)] + [
+            err.partial for err in slot_errs if isinstance(err.partial, dict)
+        ]
+        wait = max(waits)
+        merged = _merge_partial_bundles(partials, wait) if partials else None
         lead = slot_errs[0]
-        raise SlotTimeout(str(lead), max(waits), partial=lead.partial) from lead
+        raise SlotTimeout(str(lead), wait, partial=merged) from lead
     assert res[0] is not None and res[1] is not None
     return res[0], res[1]
 
@@ -2715,7 +2747,15 @@ def _run_remote_with_failover(
     try:
         nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
     except SlotTimeout as e:
-        raise SlotTimeout(str(e), _wait_secs(res) + e.wait_secs, partial=e.partial) from e
+        total_wait = _wait_secs(res) + e.wait_secs
+        merged = (
+            _merge_failover_bundles(res, e.partial, tier, chosen_host, safe_reason)
+            if isinstance(e.partial, dict)
+            else dict(res)
+        )
+        tel = {**(merged.get("telemetry") or {}), "wait_secs": round(total_wait, 1)}
+        merged = {**merged, "ok": False, "telemetry": tel}
+        raise SlotTimeout(str(e), total_wait, partial=merged) from e
     return _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
 
 
@@ -2922,9 +2962,17 @@ def main(argv: list[str] | None = None) -> int:
                 use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
             )
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
-        res = {"ok": False, "error": str(e)}
-        if isinstance(e, SlotTimeout):
-            res["telemetry"] = {"wait_secs": e.wait_secs}  # the caller records it
+        if isinstance(e, SlotTimeout) and isinstance(e.partial, dict):
+            res = {
+                **e.partial,
+                "ok": False,
+                "error": str(e),
+                "telemetry": {**(e.partial.get("telemetry") or {}), "wait_secs": e.wait_secs},
+            }
+        else:
+            res = {"ok": False, "error": str(e)}
+            if isinstance(e, SlotTimeout):
+                res["telemetry"] = {"wait_secs": e.wait_secs}  # the caller records it
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) is not False else 1
 

@@ -869,7 +869,10 @@ def _puck_waiting_on(r: dict[str, Any], full_send_status: str = "") -> dict[str,
 
     if sib := waiting_on_sibling(full_send_status) or waiting_on_sibling(r.get("_deferred")):
         return sib
-    w = (r.get("next") or {}).get("waiting_on")
+    nxt = r.get("next") or {}
+    if nxt.get("owner") not in ("dependency", "parked"):
+        return None
+    w = nxt.get("waiting_on")
     return dict(w) if isinstance(w, dict) and w.get("kind") else None
 
 

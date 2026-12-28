@@ -1846,6 +1846,7 @@ console.log("ok");
 def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -> None:
     """prune_stale_uitest_roots prunes only stale verified-dead gl-uitest-* dirs and preserves live/fresh/symlinks."""
     now = time.time()
+    self_ps = [f"{os.getpid()} 1 python3 test"]
 
     def _mk(name: str, age_secs: float, *, meta: bool = False) -> Path:
         d = tmp_path / name
@@ -1858,16 +1859,26 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
 
     stale_dead_meta = _mk("gl-uitest-dead0001-a", 120.0, meta=True)
     stale_dead_old = _mk("gl-uitest-dead0002-b", 7200.0, meta=False)
-    building_empty = _mk("gl-uitest-bldg0003-c", 120.0, meta=False)  # < max_age_secs and no meta/ui.sock
-    fresh_meta = _mk("gl-uitest-frsh0004-d", 5.0, meta=True)  # within 60s grace window
-    live_pid_dir = _mk("gl-uitest-live0005-e", 7200.0, meta=True)
-    ps_failed_dir = _mk("gl-uitest-psfl0006-f", 7200.0, meta=True)
-    excluded_dir = _mk("gl-uitest-excl0007-g", 7200.0, meta=True)
+    building_empty = _mk("gl-uitest-b0000003-c", 120.0, meta=False)  # < max_age_secs and no meta/ui.sock
+    fresh_meta = _mk("gl-uitest-f0000004-d", 5.0, meta=True)  # within 60s grace window
+    live_pid_dir = _mk("gl-uitest-10000005-e", 7200.0, meta=True)
+    ps_failed_dir = _mk("gl-uitest-a0000006-f", 7200.0, meta=True)
+    excluded_dir = _mk("gl-uitest-e0000007-g", 7200.0, meta=True)
     unrelated_dir = _mk("other-tempdir-999", 7200.0, meta=True)
+    shots_dir = _mk("gl-uitest-shots-1234", 7200.0, meta=False)
+    backup_dir = _mk("gl-uitest-backup", 7200.0, meta=False)
+
+    nonempty_markerless = _mk("gl-uitest-dead0003-c", 7200.0, meta=False)
+    (nonempty_markerless / "notes.txt").write_text("keep me")
+    os.utime(nonempty_markerless, (now - 7200.0, now - 7200.0))
+
+    bogus_meta_dir = _mk("gl-uitest-dead0004-d", 7200.0, meta=False)
+    (bogus_meta_dir / "meta.json").write_text(json.dumps({"hello": "world", "root": "/some/other/dir"}))
+    os.utime(bogus_meta_dir, (now - 7200.0, now - 7200.0))
 
     symlink_target = tmp_path / "real-target"
     symlink_target.mkdir()
-    symlink_dir = tmp_path / "gl-uitest-link0008-h"
+    symlink_dir = tmp_path / "gl-uitest-c0000008-h"
     symlink_dir.symlink_to(symlink_target)
 
     def fake_try_pids(root_dir: Path, spare=frozenset(), sockets=(), ps_lines=None):  # noqa: ARG001
@@ -1877,7 +1888,15 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
             return None
         return set()
 
-    with mock.patch.object(uitest, "_ps_snapshot", return_value=[]), mock.patch.object(
+    # Empty or malformed ps snapshot (missing our own PID) must delete nothing.
+    for bad_ps in ([], ["not a ps line", "999999 1 some-other-proc"]):
+        with mock.patch.object(uitest, "_ps_snapshot", return_value=bad_ps):
+            assert uitest.prune_stale_uitest_roots(
+                tmp_root=tmp_path, max_age_secs=3600.0, grace_secs=60.0, exclude=excluded_dir,
+            ) == []
+    assert stale_dead_meta.exists() and stale_dead_old.exists()
+
+    with mock.patch.object(uitest, "_ps_snapshot", return_value=self_ps), mock.patch.object(
         uitest, "_try_session_pids", side_effect=fake_try_pids
     ):
         removed = uitest.prune_stale_uitest_roots(
@@ -1886,14 +1905,17 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
 
     assert set(removed) == {stale_dead_meta.name, stale_dead_old.name}
     assert not stale_dead_meta.exists() and not stale_dead_old.exists()
-    for kept in (building_empty, fresh_meta, live_pid_dir, ps_failed_dir, excluded_dir, unrelated_dir, symlink_dir, symlink_target):
+    for kept in (
+        building_empty, fresh_meta, live_pid_dir, ps_failed_dir, excluded_dir, unrelated_dir,
+        shots_dir, backup_dir, nonempty_markerless, bogus_meta_dir, symlink_dir, symlink_target,
+    ):
         assert kept.exists(), f"{kept.name} should have been preserved"
 
     # Batches a single `ps` snapshot across many stale dirs instead of shelling out per dir.
     batch_root = tmp_path / "batch"
     batch_root.mkdir()
     for i in range(10):
-        d = batch_root / f"gl-uitest-batch{i:03d}-x"
+        d = batch_root / f"gl-uitest-ba000{i:03x}-x"
         d.mkdir()
         (d / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(d)}))
         old_ts = now - 7200.0
@@ -1903,7 +1925,7 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
     def counting_ps() -> list[str]:
         nonlocal ps_calls
         ps_calls += 1
-        return []
+        return list(self_ps)
 
     with mock.patch.object(uitest, "_ps_snapshot", side_effect=counting_ps):
         assert len(uitest.prune_stale_uitest_roots(tmp_root=batch_root, max_age_secs=3600.0, grace_secs=60.0)) == 10
@@ -1911,21 +1933,21 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
 
     # Active reachable AF_UNIX ui.sock is preserved; once closed/unreachable, the same stale dir is pruned.
     with tempfile.TemporaryDirectory(prefix="gl-sp-", dir="/tmp") as sdir:
-        sock_root = Path(sdir) / "gl-uitest-sock0009-i"
+        sock_root = Path(sdir) / "gl-uitest-50cc0009-i"
         sock_root.mkdir()
         sock_path = sock_root / "ui.sock"
         srv = _start_unix_echo_server(sock_path, lambda req: {"ok": True, "echo": req})
         old_ts = now - 7200.0
         os.utime(sock_root, (old_ts, old_ts))
         try:
-            with mock.patch.object(uitest, "_ps_snapshot", return_value=[]), mock.patch.object(
+            with mock.patch.object(uitest, "_ps_snapshot", return_value=self_ps), mock.patch.object(
                 uitest, "_try_session_pids", return_value=set()
             ):
                 assert uitest.prune_stale_uitest_roots(tmp_root=Path(sdir), max_age_secs=3600.0, grace_secs=60.0) == []
                 assert sock_root.exists()
         finally:
             srv.close()
-        with mock.patch.object(uitest, "_ps_snapshot", return_value=[]), mock.patch.object(
+        with mock.patch.object(uitest, "_ps_snapshot", return_value=self_ps), mock.patch.object(
             uitest, "_try_session_pids", return_value=set()
         ):
             assert uitest.prune_stale_uitest_roots(tmp_root=Path(sdir), max_age_secs=3600.0, grace_secs=60.0) == [sock_root.name]

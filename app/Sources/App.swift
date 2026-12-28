@@ -651,9 +651,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func handleChatEscape(in w: NSWindow) -> Bool {
         guard capture == nil,
-              !(w.firstResponder is NSTextView), !(w.firstResponder is WKWebView),
-              let c = allCenters.first(where: { ($0.chat as NSView).window === w })?.core,
-              !c.settingsOpen, !c.inboxOpen, !c.editingName, c.replyingTo == nil, c.hq == nil else { return false }
+              !(w.firstResponder is WKWebView),
+              let center = allCenters.first(where: { ($0.chat as NSView).window === w }) else { return false }
+        let c = center.core
+        guard !c.settingsOpen, !c.inboxOpen, !c.editingName, c.replyingTo == nil, c.hq == nil else { return false }
+        if let tv = w.firstResponder as? NSTextView {
+            guard tv.isDescendant(of: center.chat), !c.voice.on, !c.vim, c.hp < 0, !tv.hasMarkedText() else { return false }
+        }
         return c.clearPickedStep()
     }
 

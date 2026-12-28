@@ -2165,18 +2165,27 @@ def _valid_cached_rejudges(c):
     return True
 
 
+def _valid_non_verdict_audit(c):
+    is_push_status = isinstance(c.get("stamp"), str) and isinstance(c.get("blocked"), bool | list)
+    is_push_receipt = isinstance(c.get("new_sha"), str) and isinstance(c.get("project"), str)
+    return is_push_status or is_push_receipt or bool(c.get("error") or c.get("unverified"))
+
+
 def _valid_cached_audit(c):
     if not isinstance(c, dict) or not c:
-        return False
-    if "ok" in c:
-        if not isinstance(c["ok"], bool):
-            return False
-    elif not (c.get("action") in ("push_status", "push") or c.get("error") or c.get("unverified") or "stamp" in c or "new_sha" in c):
         return False
     if "failed" in c:
         if not isinstance(c["failed"], list) or not all(_valid_failed_item(f) for f in c["failed"]):
             return False
-    elif c.get("ok") is False and not (c.get("error") or c.get("unverified") or c.get("closed") or c.get("pending") or _retryable_rejudge(c)):
+    if "ok" not in c:
+        return _valid_non_verdict_audit(c) and _valid_cached_rejudges(c)
+    if not isinstance(c["ok"], bool):
+        return False
+    if c["ok"]:
+        if c.get("failed") or c.get("error") or c.get("inconclusive") or c.get("closed") or c.get("pending"):
+            return False
+    elif not (c.get("failed") or c.get("error") or c.get("unverified") or c.get("closed")
+              or c.get("pending") or c.get("inconclusive") or _retryable_rejudge(c)):
         return False
     return _valid_cached_rejudges(c)
 
@@ -2692,7 +2701,13 @@ def summary(res):
         return "auditing"
     if res.get("error"):
         return f"the audit couldn't run ({res['error']})"
-    return _failures(res.get("failed")) or ("passed" if res.get("ok", True) else "blocked")
+    if failed := _failures(res.get("failed")):
+        return failed
+    if res.get("ok") is True and not res.get("failed"):
+        return "passed"
+    if res.get("ok") is False:
+        return "blocked"
+    return "the audit couldn't run (malformed record)"
 
 
 def once(f, stale=None):

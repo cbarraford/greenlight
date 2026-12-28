@@ -28,32 +28,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hook_relay
-import rm_guard
 from rm_guard import (
-    BARE_TEMP_ROOTS as BARE_TEMP_ROOTS,
-    BLOCK_CLOSE_WORDS as BLOCK_CLOSE_WORDS,
-    BLOCK_OPEN_WORDS as BLOCK_OPEN_WORDS,
-    HEREDOC_DELIM_RE as HEREDOC_DELIM_RE,
-    MAX_JOINED_BYTES as MAX_JOINED_BYTES,
-    MAX_POSSIBLE_DIRS as MAX_POSSIBLE_DIRS,
-    MAX_RM_CHECK_DEPTH as MAX_RM_CHECK_DEPTH,
-    MAX_TEMP_SCRIPT_BYTES as MAX_TEMP_SCRIPT_BYTES,
     PASS_THROUGH_CMDS as PASS_THROUGH_CMDS,
-    PROCSUB_DIR as PROCSUB_DIR,
-    QUIET_CMDS as QUIET_CMDS,
-    RM_RE as RM_RE,
-    RM_WRAPPERS as RM_WRAPPERS,
-    SHELL_NAMES as SHELL_NAMES,
-    SHELL_OPT_VAL_FLAGS as SHELL_OPT_VAL_FLAGS,
-    SHELL_PREFIX_WORDS as SHELL_PREFIX_WORDS,
-    SILENT_FLAGS as SILENT_FLAGS,
-    STDOUT_WRITES as STDOUT_WRITES,
-    TOO_DEEP as TOO_DEEP,
-    VAR_RE as VAR_RE,
-    _is_recursive_flag as _is_recursive_flag,
-    _strip_trailing_glob as _strip_trailing_glob,
-    _temp_roots as _temp_roots,
     detect_home_delete as detect_home_delete,
+    detect_unsafe_rm as detect_unsafe_rm,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,12 +40,6 @@ GIT_SUB_VAL_FLAGS = {"-m", "--message", "-F", "--file", "-C", "--reuse-message",
                      "--fixup", "--squash", "--author", "--date", "-t", "--template", "--trailer",
                      "-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 SHORT_VAL_CHARS = set("mFcCtuo")
-
-
-def detect_unsafe_rm(cmd: str, *, cwd: str | Path | None = None, nounset: bool = False) -> str | None:
-    """Delegate to `rm_guard.detect_unsafe_rm`, honoring monkeypatches on `agent_hook._temp_roots`."""
-    roots_fn = None if _temp_roots is rm_guard._temp_roots else _temp_roots
-    return rm_guard.detect_unsafe_rm(cmd, cwd=cwd, nounset=nounset, temp_roots_fn=roots_fn)
 
 
 def _split_shell_segments(cmd):

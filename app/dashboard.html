@@ -2669,7 +2669,11 @@ function searchNote(n, keep = () => true, aside = null){  // while searching: wh
     parked ? quiet("qn-parked", `Show ${parked} parked`, () => { ui.showParked = true; render() }) : null,
     other ? quiet("qn-other", fsv ? `${other} on the board` : `${other} in Full send`, () => toView(fsv ? "overview" : "fullsend")) : null);  // clearing: the field's own × or Esc (§10.4)
 }
-const openHit = b => b && (b.getAttribute("aria-expanded") === "true" || b.id.startsWith("rwy-ch-")) ? (b.focus(), b.scrollIntoView({block: "nearest"})) : b?.click();  // Runway's first match: an open merge or a decision takes focus instead of closing or sending
+let rwySearchClick = false;
+function openHit(b){  // Runway's first match: an open merge or a decision takes focus instead of closing or sending
+  if (b && (b.getAttribute("aria-expanded") === "true" || b.id.startsWith("rwy-ch-"))) { b.focus(); b.scrollIntoView({block: "nearest"}); return }
+  try { rwySearchClick = true; b?.click() } finally { rwySearchClick = false }
+}
 function searchKey(e){  // Esc clears the search, then leaves the field; Enter opens the match the view shows first
   if (e.key === "Escape") {
     e.preventDefault(); e.stopPropagation();  // the field's own: never also backs out of a stack or a page
@@ -4830,11 +4834,12 @@ function modelLabel(id){  // claude-opus-5-5 → Opus 5.5, gpt-6-astra → GPT 6
 const fsSure = e => e.prob != null && isFinite(Number(e.prob)) ? Math.round(Math.min(1, Math.max(0, Number(e.prob))) * 100) : null;
 const FS_STEP_CODES = new Set([...Object.keys(STEP_NAMES), ...Object.keys(STEP_GOALS), "reviewed", "tried", "deploy", "review_bot"]);
 const fsIsStepCode = (tok, e) => !!tok && (FS_STEP_CODES.has(tok) || (e.step && tok === e.step) || (tok.includes("_") && /^[a-z][a-z0-9_]*$/.test(tok)));
+const fsOwnerWord = (o, p) => o === "agent" ? "waiting for an agent" : o === "working" ? "an agent" : forgeSay(p, OWNER_SAY[o]);
 const fsMoved = (e, p) => {  // "1.0 reviewed/agent → 2.0 ci_green/ci" and historical summaries with raw step codes in plain words; "" when untouched
   const s = String(e.summary || "");
   if (e.kind === "stage") {
     const m = FS_ST.exec(s);
-    const now = m && m[2] !== m[5] && OWNER_SAY[m[5]], who = !now ? "" : m[5] === "agent" ? ", waiting for an agent" : `, now with ${m[5] === "working" ? "an agent" : forgeSay(p, now)}`;  // the same step in other hands. "working": an agent is on it; "agent": it's one's to do, and none is
+    const now = m && m[2] !== m[5] && OWNER_SAY[m[5]], who = !now ? "" : (m[5] === "agent" ? ", " : ", now with ") + fsOwnerWord(m[5], p);  // the same step in other hands. "working": an agent is on it; "agent": it's one's to do, and none is
     return !m ? "" : !m[1] || m[1] === "?" ? `Started at ${fsStepName(m[4], p)}` : m[1] === m[4] ? `Still at ${fsStepName(m[4], p)}${who}` : `${fsStepName(m[1], p)} → ${fsStepName(m[4], p)}`;
   }
   if (e.kind === "agent_done") {
@@ -5413,13 +5418,12 @@ function fsStageWhy(s, sp, acts){  // a stage move says no why of its own: its l
   const run = s.next && sp.runs.find(r => r.t0 >= s.next.t0 && r.t0 < s.next.t1);
   return bad ? [[bad.summary, bad.detail].filter(Boolean).join(": "), bad] : [fsNote(run?.e)];
 }
-const fsOwnerWord = (o, p) => o === "agent" ? "waiting for an agent" : o === "working" ? "an agent" : forgeSay(p, OWNER_SAY[o]);
 function fsTipStage(bar, c){
   const s = bar.whole || bar, {p, sp, now} = c, took = s.t1 - s.t0, end = s.open ? now + 1 : s.t1;
   const runs = sp.runs.filter(r => r.t0 >= s.t0 && r.t0 < end), verdict = s.step === "verified" ? fsVerdict(c.acts, fsUnlogged(c), s.t0, end) : null;
   const owners = [...new Set(s.owners)].map(o => fsOwnerWord(o, p)).filter(Boolean);
   const nextOwn = s.next && s.next.own !== "ci" && OWNER_SAY[s.next.own]
-    ? s.next.own === "agent" ? ", waiting for an agent" : `, with ${s.next.own === "working" ? "an agent" : forgeSay(p, OWNER_SAY[s.next.own])}` : "";
+    ? (s.next.own === "agent" ? ", " : ", with ") + fsOwnerWord(s.next.own, p) : "";
   const status = fsStageEnd(s, c, verdict), [why, whyE] = !s.open && !verdict && ["Went back", "CI failed"].includes(status[2]) ? fsStageWhy(s, sp, c.acts) : [];
   const by = [...new Set(runs.map(r => fsBy(r.e, p)))], usual = c.usual[s.step] ? dur(c.usual[s.step]) : "";
   const ci = s.step === "ci_green" ? ["ci_queued", "ci_running"].map(k => c.spans.filter(x => x.state === k).map(fsHost).reduce((n, [a, b]) => n + Math.max(0, Math.min(b, s.t1) - Math.max(a, s.t0)), 0)) : [0, 0];
@@ -6002,7 +6006,7 @@ function fsPanelSig(all){
   const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) {
     return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
-      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0,
+      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0, x.full_send_flow || null,
         x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "", onGithub(x),
         arr(x.steps), arr(x.activity)])]);
@@ -6010,7 +6014,7 @@ function fsPanelSig(all){
   const askSt = askOf(p), pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
   return JSON.stringify(["ws", min, !!ui.fsLogOpen, !!ui.fsLegend, fsId(p), p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
-    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? [agentAsk(p), askerOf(p)] : "",
+    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? [agentAsk(p), askerOf(p)] : "", p.full_send_flow || null,
     !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[fsId(p)] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
     pa ? [!!pa.sending, pa.draft || ""] : null,
@@ -6199,7 +6203,7 @@ function openGoal(id){  // a row opens in place, one at a time (the lanes' ids a
 // An answered card leaves and something else takes its place: a second click on that spot was meant for the answer, as on the answer sheet (justSwapped)
 const RUNWAY_CLICK = {x: 0, y: 0};
 document.addEventListener("click", e => {
-  const same = e.detail > 0 && Math.hypot(e.clientX - RUNWAY_CLICK.x, e.clientY - RUNWAY_CLICK.y) < 8;
+  const same = (!e.detail && !rwySearchClick) || (e.detail > 0 && Math.hypot(e.clientX - RUNWAY_CLICK.x, e.clientY - RUNWAY_CLICK.y) < 8);
   if (same && Date.now() - (ui.runwayAt || 0) < 400 && e.target.closest?.(".rwy")) { e.preventDefault(); e.stopPropagation() }
   else if (e.detail > 0) Object.assign(RUNWAY_CLICK, {x: e.clientX, y: e.clientY});
 }, true);
@@ -6419,14 +6423,48 @@ for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(
 const PROOF_SAY = {full: "checked", part: "partly checked", none: "not checked"};
 const mergedFinds = ({p}) => { const proof = rwyProof(p); return searchHit(p, goalTitle(p), ["Merged", false], [rwySum(proof), false], ...proof.filter(x => x.state !== "none" || x.note && x.note !== "Not checked").map(x => [`${x.name} ${PROOF_SAY[x.state]}\n${x.note}`, false])) };
 const RWY_MATCH_CAP = 50;
+const rwyHostKey = p => [fsTwin(p), p._runHost || "", p.path || ""];
+const rwyToggle = (id, flip) => () => { ui.rwyTop = null; flip(); renderMain(); keysHere(() => document.getElementById(id)?.focus({preventScroll: true})) };
 function rwyAskSig(it, goal, now){
   if (!it) return null;
   const p = goal?.every.find(p => askOn(it, p)) || goal?.live[0];
-  return [it.id, it.key, it.tier, it.title, it.text || "", it.note || "", it.meta || "", it.menu || "",
+  return [it.id, it.key, it.tier, it.title, it.text || "", it.note || "", it.meta || "", it.menu || "", it.runHost || "",
     it.deadline ? dqDeadlineNote(it.deadline, now) : "", !!it.sending, !!it.reply, dqDraft(it),
     ui.dq.told[it.id] || null, askSame(it),
     it.actions.map(a => [a.label, a.detail || "", !!a.suggested, !!a.danger, !!a.disabled, !!a.keep]),
-    goal?.id || "", p ? [goalTitle(p), p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "", p.agent?.session_id || p.agent?.sid || ""] : null];
+    goal?.id || "", p ? [goalTitle(p), p._runHost || "", p.path || "", p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "", p.agent?.session_id || p.agent?.sid || ""] : null];
+}
+function runwaySig(s){
+  const {now, head, sub, noGoals, bad, say, find, hits, more1, reviews, since, ask, askGoal, next, tracks, open, openP, openOf, backEl,
+    clearedAt, hidden, tucked, allMergedMatches, undo, merged, some, folds, shut, rows, calls, allCallMatches, shownCalls} = s;
+  return JSON.stringify([
+    Math.floor(now / 60), head, sub, !!noGoals, !!bad, noGoals ? say : "", find, ui.q, hits, more1, reviews,
+    tracks.length ? fsDayClock(since) : "", ui.paths || null, Object.keys(ui.acting || {}), Object.keys(ui.fsing || {}), Object.keys(ui.parking || {}),
+    !find ? rwyAskSig(ask, askGoal, now) : null,
+    (find ? next : next.slice(0, 3)).map(it => [it.id, short(dqLine(it.title), 120)]), next.length,
+    tracks.map(({p, g, t}) => {
+      const part1 = rwyPart(g, p), own = g.items.filter(it => it.tier !== "land");
+      return [rwyHostKey(p), g.held.map(rwyHostKey), goalTitle(p), g.title, g.ps.length, p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "",
+        t.stage, t.now.toFixed(4), t.was.toFixed(4), t.back, t.at, part1.kind, part1.say, !!part1.parked,
+        rwyFor(p), num(p.full_send_since), own.map(it => num(it.ts)), ui.goal === fsTwin(p)];
+    }),
+    open ? [ui.goal, ui.rwyPicked, ui.fsFilter, ui.fsWin || "", ui.fsCardWin || "", !!ui.fsLegend,
+      openOf ? ui.fsRanges[fsId(openOf)] || null : null, open.cur,
+      open.ps.map(q => [rwyHostKey(q), goalTitle(q), q.mr?.iid || 0, q.mr?.ref || "", open.part.get(q)?.say || "", open.chief.includes(q)]),
+      openP ? [openP.name, openP._runHost || "", openP.path || "", openP.resume || null, basementTip(openP)] : null,
+      openOf ? [openOf._runHost || "", openOf.full_send_status || "", openOf.asked || null, openOf.why || "",
+        asksYou(openOf), asking(openOf) ? agentAsk(openOf) : "", openOf.full_send_flow || null, arr(openOf.activity)] : null,
+      openP ? trailAsks(openP, open).map(x => [x.own, x.it === (find ? null : ask), rwyAskSig(x.it, open, now)]) : null,
+      fsPucks().map(x => [x.name, arr(x.activity).length])] : null,
+    backEl ? [ui.rwyBack?.title, ui.rwyBack?.ks] : null,
+    clearedAt, hidden, tucked, !!ui.rwyAll, allMergedMatches, ui.rwyOpen || null, undo ? undo.ks : null, merged.map(r => r.k),
+    some.map(({k, p, ts}) => [k, goalTitle(p), p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "", ts ? fsDayClock(ts) : "", rwyProof(p)]),
+    folds, shut, !!ui.rwyGoals, rows.length,
+    shut ? [] : rows.map(g => [g.id, g.title, g.kind, g.say, g.cur, g.live.map(rwyHostKey), g.chief.map(rwyHostKey), g.at ? ago(Math.max(0, now - g.at) / 3600) : "",
+      g.ps.length === 1 ? [g.ps[0].mr?.iid || 0, g.ps[0].mr?.ref || "", g.ps[0].mr?.web_url || ""] : null, g.every.some(p => ui.goal === "g:" + fsTwin(p))]),
+    calls.length, !!ui.runwayAll, allCallMatches,
+    ui.runwayAll || find ? shownCalls.map(({g, p, e}) => [num(e.ts), e.summary || "", e.detail || "", g.title, p.name, p._runHost || "", p.path || ""]) : null,
+  ]);
 }
 function renderRunway(main, keep, liveRwy){  // returns where to leave the scroll
   const {all, goals, asks, more, reviews} = runwayGoals(), open = ui.goal && goals.find(g => /^g:/.test(ui.goal) ? g.chief.length < g.live.length && g.every.some(p => "g:" + fsTwin(p) === ui.goal) : g.chief.some(p => fsTwin(p) === ui.goal));  // its row is there to open: a workspace still listed another way (another host's copy, or just handed over) doesn't count
@@ -6458,33 +6496,8 @@ function renderRunway(main, keep, liveRwy){  // returns where to leave the scrol
   const backEl = find ? null : rwyBackEl();
   const openP = open ? (/^g:/.test(ui.goal || "") ? shownPart(open) : open.chief.find(p => fsTwin(p) === ui.goal) || shownPart(open)) : null;
   const openOf = openP ? chiefCopy(openP) : null;
-  const rwySig = JSON.stringify([
-    Math.floor(now / 60), head, sub, !!noGoals, !!bad, noGoals ? say : "", find, ui.q, hits, more1, reviews,
-    T ? fsDayClock(since) : "", ui.paths || null, Object.keys(ui.acting || {}), Object.keys(ui.fsing || {}), Object.keys(ui.parking || {}),
-    !find ? rwyAskSig(ask, goalOf(ask), now) : null,
-    (find ? next : next.slice(0, 3)).map(it => [it.id, short(dqLine(it.title), 120)]), next.length,
-    tracks.map(({p, g, t}) => {
-      const part1 = rwyPart(g, p), own = g.items.filter(it => it.tier !== "land");
-      return [fsTwin(p), goalTitle(p), g.title, g.ps.length, p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "",
-        t.stage, t.now.toFixed(4), t.was.toFixed(4), t.back, t.at, part1.kind, part1.say, !!part1.parked,
-        rwyFor(p), num(p.full_send_since), own.map(it => num(it.ts)), ui.goal === fsTwin(p)];
-    }),
-    open ? [ui.goal, ui.rwyPicked, ui.fsFilter, ui.fsWin || "", ui.fsCardWin || "", !!ui.fsLegend,
-      openOf ? ui.fsRanges[fsId(openOf)] || null : null, open.cur,
-      open.ps.map(q => [fsTwin(q), goalTitle(q), q.mr?.iid || 0, q.mr?.ref || "", open.part.get(q)?.say || "", open.chief.includes(q)]),
-      openP ? [openP.name, openP.path || "", openP.resume || null, basementTip(openP)] : null,
-      openOf ? [openOf.full_send_status || "", arr(openOf.activity)] : null,
-      openP ? trailAsks(openP, open).map(x => [x.own, x.it === (find ? null : ask), rwyAskSig(x.it, open, now)]) : null,
-      fsPucks().map(x => [x.name, arr(x.activity).length])] : null,
-    backEl ? [ui.rwyBack?.title, ui.rwyBack?.ks] : null,
-    clearedAt, hidden, tucked, !!ui.rwyAll, allMergedMatches, ui.rwyOpen || null, undo ? undo.ks : null, merged.map(r => r.k),
-    some.map(({k, p, ts}) => [k, goalTitle(p), p.mr?.iid || 0, p.mr?.ref || "", p.mr?.web_url || "", ts ? fsDayClock(ts) : "", rwyProof(p)]),
-    folds, shut, !!ui.rwyGoals, rows.length,
-    shut ? [] : rows.map(g => [g.id, g.title, g.kind, g.say, g.cur, g.chief.length, g.live.length, g.at ? ago(Math.max(0, now - g.at) / 3600) : "",
-      g.ps.length === 1 ? [g.ps[0].mr?.iid || 0, g.ps[0].mr?.ref || "", g.ps[0].mr?.web_url || ""] : null, g.every.some(p => ui.goal === "g:" + fsTwin(p))]),
-    calls.length, !!ui.runwayAll, allCallMatches,
-    ui.runwayAll || find ? shownCalls.map(({g, p, e}) => [num(e.ts), e.summary || "", e.detail || "", g.title, p.name]) : null,
-  ]);
+  const rwySig = runwaySig({now, head, sub, noGoals, bad, say, find, hits, more1, reviews, since, ask, askGoal: goalOf(ask), next, tracks, open, openP, openOf, backEl,
+    clearedAt, hidden, tucked, allMergedMatches, undo, merged, some, folds, shut, rows, calls, allCallMatches, shownCalls});
   if (liveRwy && liveRwy._rwySig === rwySig) return open && away ? away.top : keep;
   const runwayEmpty = () => {
     const [ic, h2, body, btn] = find
@@ -6503,23 +6516,23 @@ function renderRunway(main, keep, liveRwy){  // returns where to leave the scrol
       h("ul", {}, tracks.map(x => rwyTrackEl(x, since, find ? null : ask)))) : null,
     backEl,
     merged.length || undo && !find ? h("section", {class: "rwysec", id: "rwy-merged"}, h("h2", {}, clearedAt ? `Merged since ${fsDayClock(clearedAt)}` : "Merged", merged.length ? h("span", {class: "muted"}, String(merged.length)) : null,
-        merged.length && !find ? h("button", {type: "button", id: "rwy-hide", class: "btn quiet sm", "aria-label": `${tucked ? "Show" : "Hide"} merged changes`, "aria-expanded": String(!tucked), onclick: () => { ui.rwyTop = null; rwyKeep({...rwyMem(), hidden: !hidden}); renderMain(); keysHere(() => document.getElementById("rwy-hide")?.focus({preventScroll: true})) }}, tucked ? "Show" : "Hide") : null,
+        merged.length && !find ? h("button", {type: "button", id: "rwy-hide", class: "btn quiet sm", "aria-label": `${tucked ? "Show" : "Hide"} merged changes`, "aria-expanded": String(!tucked), onclick: rwyToggle("rwy-hide", () => rwyKeep({...rwyMem(), hidden: !hidden}))}, tucked ? "Show" : "Hide") : null,
         merged.length && !find && !tucked ? h("button", {type: "button", id: "rwy-clear", class: "btn quiet sm", onclick: () => rwyClear(merged, true)}, "Clear all") : null),
       undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
       tucked ? null : h("ul", {}, some.map(r => rwyMergedEl(r, merged))),
-      merged.length > 10 && !find && !tucked ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: () => { ui.rwyTop = null; ui.rwyAll = !ui.rwyAll; renderMain(); keysHere(() => document.getElementById("rwy-all")?.focus({preventScroll: true})) }}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null,
-      find && merged.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-merged", class: "btn quiet sm", "aria-expanded": String(allMergedMatches), onclick: () => { ui.rwyTop = null; ui.rwyMatchAll.merged = !allMergedMatches; renderMain(); keysHere(() => document.getElementById("rwy-all-merged")?.focus({preventScroll: true})) }}, allMergedMatches ? "Show fewer matches" : `Show all ${merged.length} matches`) : null) : null,
-    rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: () => { if (!shut && /^g:/.test(ui.goal || "")) { ui.goal = ui.goalAway = null; scheduleDashSave() } ui.rwyGoals = shut; renderMain(); keysHere(() => document.getElementById("rwy-goals")?.focus({preventScroll: true})) }}, shut ? "Hand some over…" : "Hide"))) : null,
+      merged.length > 10 && !find && !tucked ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: rwyToggle("rwy-all", () => { ui.rwyAll = !ui.rwyAll })}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null,
+      find && merged.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-merged", class: "btn quiet sm", "aria-label": allMergedMatches ? "Show fewer matching merged changes" : `Show all ${merged.length} matching merged changes`, "aria-expanded": String(allMergedMatches), onclick: rwyToggle("rwy-all-merged", () => { ui.rwyMatchAll.merged = !allMergedMatches })}, allMergedMatches ? "Show fewer matches" : `Show all ${merged.length} matches`) : null) : null,
+    rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: rwyToggle("rwy-goals", () => { if (!shut && /^g:/.test(ui.goal || "")) { ui.goal = ui.goalAway = null; scheduleDashSave() } ui.rwyGoals = shut })}, shut ? "Hand some over…" : "Hide"))) : null,
     rows.length && !shut ? h("table", {class: "rwyt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "rwyc-done"}, "Done"), h("th", {scope: "col", class: "rwyc-by"}, "Driven by"), h("th", {scope: "col", class: "rwyc-at"}, "Moved"))),
       h("tbody", {}, rows.flatMap(g => rwyGoalEl(g, now, find ? null : ask)))) : T || rows.length || find && hits ? null : runwayEmpty(),
     reviews && !find ? h("p", {class: "rwyrest"}, `Also in Center: ${reviews} review${reviews > 1 ? "s" : ""}`, h("button", {type: "button", id: "rwy-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,
     calls.length ? h("section", {class: "rwysec"}, h("h2", {}, `Chief decided ${calls.length} thing${calls.length > 1 ? "s" : ""} for you in the last day`,
-        find ? null : h("button", {type: "button", id: "rwy-calls", class: "btn quiet sm", "aria-expanded": String(ui.runwayAll), onclick: () => { ui.rwyTop = null; ui.runwayAll = !ui.runwayAll; renderMain(); keysHere(() => document.getElementById("rwy-calls")?.focus({preventScroll: true})) }}, ui.runwayAll ? "Hide" : "Show")),
+        find ? null : h("button", {type: "button", id: "rwy-calls", class: "btn quiet sm", "aria-expanded": String(ui.runwayAll), onclick: rwyToggle("rwy-calls", () => { ui.runwayAll = !ui.runwayAll })}, ui.runwayAll ? "Hide" : "Show")),
       ui.runwayAll || find ? h("ul", {class: "rwycalls"}, shownCalls.map(({g, p, e}, i) => h("li", {title: e.detail || null}, h("div", {}, h("b", {}, cap(short(String(e.summary || "").replace(/^Chief\s+/, ""), 160))), h("span", {class: "muted"}, g.title)),
         h("button", {type: "button", id: "rwy-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
           `I may want to change something you decided on your own for workspace ${p.name}. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`,
           `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…")))) : null,
-      find && calls.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-calls", class: "btn quiet sm", "aria-expanded": String(allCallMatches), onclick: () => { ui.rwyTop = null; ui.rwyMatchAll.calls = !allCallMatches; renderMain(); keysHere(() => document.getElementById("rwy-all-calls")?.focus({preventScroll: true})) }}, allCallMatches ? "Show fewer matches" : `Show all ${calls.length} matches`) : null) : null);
+      find && calls.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-calls", class: "btn quiet sm", "aria-label": allCallMatches ? "Show fewer matching decisions" : `Show all ${calls.length} matching decisions`, "aria-expanded": String(allCallMatches), onclick: rwyToggle("rwy-all-calls", () => { ui.rwyMatchAll.calls = !allCallMatches })}, allCallMatches ? "Show fewer matches" : `Show all ${calls.length} matches`) : null) : null);
   nextRwy._rwySig = rwySig;
   if (liveRwy) main.replaceChildren(nextRwy); else main.append(nextRwy);
   return open && away ? away.top : keep;
@@ -8537,12 +8550,13 @@ const ringNow = () => navName(document.activeElement) || (document.activeElement
 // Runway with no live change yet (one host's empty board, or a scan that came back empty) can be too short for where you were: that place waits for the next board, unless you scroll
 const scrollEnd = m => Math.max(0, m.scrollHeight - m.clientHeight);
 const clampScroll = (m, end) => Math.max(0, Math.min(m.scrollTop, end));
-function rwyHeld(m){
-  if (ui.view !== "runway" || ui.page || !ui.rwyTop) return false;
+function rwyHeldAt(m){
+  if (!ui.rwyTop) return false;
   const end = scrollEnd(m), y = clampScroll(m, end);
   return Math.abs(y - ui.rwyTop.at) <= 1 || (end < ui.rwyTop.end && y < ui.rwyTop.at && y >= end - 1);
 }
-const rwyPlace = m => rwyHeld(m) ? ui.rwyTop.top : m.scrollTop;
+const rwyHeld = m => ui.view === "runway" && !ui.page && rwyHeldAt(m);
+const rwyPlace = (m, outgoing = false) => (outgoing ? rwyHeldAt(m) : rwyHeld(m)) ? ui.rwyTop.top : m.scrollTop;
 function rwyKeepPlace(m, top){
   if (ui.view !== "runway" || ui.page || ui.goalAway || (arr(ui.snap?.pucks).length && !m._rwyNoGoals)) return;
   const end = scrollEnd(m);
@@ -8554,7 +8568,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const floor = ui.view === "runway" ? "runway" : "greenlight", switchedFloor = !!sc.wasFloor && sc.wasFloor !== floor;
   let top = keep;
   if (switchedFloor) {
-    ui.floorTop[sc.wasFloor] = sc.wasPage ? (sc.wasPage.top || 0) : sc.wasFloor === "runway" ? (ui.goalAway ? ui.goalAway.top : rwyPlace(main)) : keep;
+    ui.floorTop[sc.wasFloor] = sc.wasPage ? (sc.wasPage.top || 0) : sc.wasFloor === "runway" ? (ui.goalAway ? ui.goalAway.top : rwyPlace(main, true)) : keep;
   }
   if (ui.view !== "runway") { if (ui.goalAway) ui.goal = ui.goalAway = null; ui.rwySent = ui.rwyUndo = ui.rwyTop = null; main._rwyNoGoals = false; if (!ui.page && switchedFloor) top = ui.floorTop[floor] || 0 }
   else if (ui.page) { ui.rwyTop = null; main._rwyNoGoals = false }

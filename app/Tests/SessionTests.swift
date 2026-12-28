@@ -353,6 +353,80 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             check("session: clicking a TimeStrip with Reduce Motion enabled uses the ticked time and toggles cleanly: \(rmPicked ?? -1)",
                   rmPicked == 0 && rmCleared)
         }
+
+        // Issue #1178 (Review 3 B1): Escape closes a picked step while the chat composer NSTextView has focus,
+        // without hijacking vim mode, history recall (hp >= 0), history search (hq != nil), or external text views.
+        do {
+            let sEsc = -9106
+            let escCore = Core(session: sEsc)
+            let prevVim = escCore.vim
+            defer {
+                escCore.vim = prevVim
+                ud.removeObject(forKey: Core.draftKey(sEsc))
+                ud.removeObject(forKey: Core.scrollKey(sEsc))
+                try? FileManager.default.removeItem(at: escCore.transcriptFile)
+                try? FileManager.default.removeItem(at: escCore.questionsURL)
+            }
+            escCore.light = { _, _ in }
+            escCore.vim = false
+            let app = App()
+            let escCenter = CenterWindowController(id: 91, core: escCore)
+            app.centers[91] = escCenter
+            let escWin = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: 640),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            escWin.isReleasedWhenClosed = false
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 640))
+            escCenter.chat.frame = root.bounds
+            root.addSubview(escCenter.chat)
+            let outsideField = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+            root.addSubview(outsideField)
+            escWin.contentView = root
+            escWin.orderBack(nil)
+            defer { escWin.orderOut(nil); escWin.contentView = nil }
+            UITestServer.runDemo(escCore, "strip")
+            escCenter.chat.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+
+            let composerResponder: NSView? = all(escCenter.chat).first {
+                ($0 as? NSTextField)?.isEditable == true || ($0 as? NSTextView)?.isEditable == true
+            }
+            let focusedComposer = composerResponder.map { escWin.makeFirstResponder($0) } ?? false
+            let isComposerTV = (escWin.firstResponder as? NSTextView)?.isDescendant(of: escCenter.chat) == true
+
+            // Pick a step on the active run and close it via Escape with composer focused
+            escCore.run?.picked = 2
+            let clearedRun = app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
+
+            // Pick a step on a finished long reply and close it via Escape with composer focused
+            if let r = escCore.run { escCore.finish(r, ok: true, text: "Done.") }
+            escCore.msgs.last?.picked = 1
+            let clearedReply = app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == nil
+
+            // Vim mode: Escape must not hijack vim
+            escCore.msgs.last?.picked = 1
+            escCore.vim = true
+            let keptInVim = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            escCore.vim = false
+
+            // History recall (hp >= 0): Escape must not hijack history recall
+            escCore.hp = 0
+            let keptInHistory = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            escCore.hp = -1
+
+            // History search (hq != nil): Escape must not hijack Ctrl-R search
+            escCore.hq = "test"
+            let keptInSearch = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            escCore.hq = nil
+
+            // NSTextView outside chat: Escape must not clear chat's picked step
+            _ = escWin.makeFirstResponder(outsideField)
+            let isOutsideTV = escWin.firstResponder is NSTextView
+            let keptOutside = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+
+            check("session: Escape closes picked step while composer NSTextView has focus without hijacking vim, history, or external text views",
+                  focusedComposer && isComposerTV && clearedRun && clearedReply
+                  && keptInVim && keptInHistory && keptInSearch && isOutsideTV && keptOutside)
+        }
     }
 
     // 9. ChatScrollObserver: clearing chat cancels a pending savedScroll restore so later tall content stays at bottom

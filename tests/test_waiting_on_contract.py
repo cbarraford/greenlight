@@ -207,3 +207,14 @@ def test_waiting_on_structured_contract_and_fallback_parity(env, tmp_path: Path,
     # Older-host fallback: stripping `waiting_on` still matches every Python-generated `action`/`full_send_status`.
     stripped = [{k: v for k, v in p.items() if k != "waiting_on"} for p in all_pucks]
     assert _run_dashboard_wait_say(stripped) == expected_says
+
+    # 6. Stale `next.waiting_on` carried over onto an active `owner == "working"` row must not leak onto the puck.
+    working_row = {
+        **child_gh,
+        "id": "w8",
+        "name": "working-now",
+        "next": {**child_gh["next"], "owner": "working", "action": "agent running"},
+        "agent": {"state": "working", "type": "claude", "last": ""},
+    }
+    puck_working = _make_puck(snapshot, working_row)
+    assert "waiting_on" not in puck_working

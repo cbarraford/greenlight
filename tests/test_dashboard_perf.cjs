@@ -1038,17 +1038,25 @@ test("renderRunway skips full .rwy DOM rebuild on unchanged scan refreshes and u
       s3.rev = "rwy:3";
       s3.pucks[0].mr.title = "Ship feature v2";
       mc.update(s3);
+      const rwy3 = main.querySelector(":scope > .rwy");
       const changed = {
-        rebuilt: main.querySelector(":scope > .rwy") !== rwy0,
+        rebuilt: rwy3 !== rwy0,
         title: main.querySelector("li.rwytrack .rwyname")?.textContent,
       };
-      return {unchanged, changed};
+      // Host swap with identical visible text also invalidates runwaySig so action closures target the new host.
+      const s4 = structuredClone(s3);
+      s4.rev = "rwy:4";
+      s4.pucks[0]._runHost = "box2";
+      mc.update(s4);
+      const hostSwapped = main.querySelector(":scope > .rwy") !== rwy3;
+      return {unchanged, changed, hostSwapped};
     } finally {
       document.createElement = origCreate;
     }
   }, base);
   assert.deepEqual(res.unchanged, {created: 0, sameRwy: true, sameTrack: true, sameMerged: true});
   assert.deepEqual(res.changed, {rebuilt: true, title: "Ship feature v2"});
+  assert.equal(res.hostSwapped, true, "swapping _runHost with identical text must rebuild .rwy");
 });
 
 (async () => {

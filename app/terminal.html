@@ -6478,8 +6478,20 @@ function snapshotLinksBeforeResize(p){
       }
       if (startIdx < 0) continue;
       const prev = items[items.length - 1];
-      if (prev && prev.uri === uri && prev.endIdx === startIdx + 1) prev.endIdx = endIdx;
-      else items.push({uri, startIdx, endIdx});
+      let contiguous = false;
+      if (prev && prev.uri === uri && prev.endIdx === startIdx + 1) {
+        if (prev.lastY === y && x0 === prev.lastX1 + 1) contiguous = true;
+        else if (prev.lastY + 1 === y && line.isWrapped && x0 === 0) {
+          const prevLine = buf.getLine(prev.lastY);
+          contiguous = !!prevLine;
+          for (let x = prev.lastX1 + 1; contiguous && x < prevLine.cells.length; x++) {
+            const c = prevLine.cells[x];
+            if (c && c.codepoint && c.width !== 0) contiguous = false;
+          }
+        }
+      }
+      if (contiguous) { prev.endIdx = endIdx; prev.lastY = y; prev.lastX1 = x1 }
+      else items.push({uri, startIdx, endIdx, lastY: y, lastX1: x1});
     }
   }
   let linkStart = null;
@@ -6519,7 +6531,7 @@ function remapLinksAfterResize(p, snap){
     };
     for (let i = from; i >= endIdx; i--) {
       const tok = tokens[i];
-      if (tok.y !== curY) { flush(); curY = tok.y; x0 = tok.x0; x1 = tok.x1 }
+      if (tok.y !== curY || tok.x0 > x1 + 1) { flush(); curY = tok.y; x0 = tok.x0; x1 = tok.x1 }
       else { if (tok.x0 < x0) x0 = tok.x0; if (tok.x1 > x1) x1 = tok.x1 }
     }
     flush();

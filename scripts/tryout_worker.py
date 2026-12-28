@@ -1088,19 +1088,14 @@ def _slot_timeout_partial(
         "gates_failed": sum(1 for g in gates_kept if isinstance(g, dict) and not g.get("ok")),
     }
     return {
+        **out,
         "ok": False,
-        "tier": tier,
-        "runner": runner_label,
-        "gates": gates_kept,
-        "screenshots": list(out.get("screenshots") or ()),
-        "defects": list(out.get("defects") or ()),
         "unproven": [*(out.get("unproven") or ()), f"worker execution error: {type(exc).__name__}"],
         "telemetry": tel,
         "reroute_reason": "worker_error",
         "reroute_gates": rem_all,
         "reroute_screenshots": want_shots,
         "reroute_fuzz": want_fuzz and ("bughunt-fuzz" in rem_all),
-        "ts": int(time.time()),
     }
 
 

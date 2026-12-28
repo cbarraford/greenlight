@@ -670,7 +670,9 @@ def test_detect_unsafe_rm_blocks_incident_and_allows_guarded_variants(tmp_path, 
     assert agent_hook.detect_unsafe_rm(rewrite_direct) is None
 
     # Outside temp roots: repo scripts like app/build.sh are not falsely blocked.
-    monkeypatch.setattr(agent_hook, "_temp_roots", lambda: (tmp_path / "other-tmp",))
+    import rm_guard
+
+    monkeypatch.setattr(rm_guard, "_temp_roots", lambda: (tmp_path / "other-tmp",))
     assert agent_hook.detect_unsafe_rm(f"bash {bad_script}") is None
 
 

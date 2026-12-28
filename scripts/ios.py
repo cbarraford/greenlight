@@ -1114,7 +1114,9 @@ _SUITE_SETUP_RE = re.compile(r"\bsuite\s+set\s*up\b", re.I)
 
 def _node_failure_message(node: dict[str, Any]) -> str:
     msgs: list[str] = []
-    for child in node.get("children") or ():
+    raw_children = node.get("children")
+    children: list[Any] = raw_children if isinstance(raw_children, list) else []
+    for child in children:
         if isinstance(child, dict) and str(child.get("nodeType") or "").lower() == "failure message":
             if text := str(child.get("name") or child.get("details") or "").strip():
                 msgs.append(text)
@@ -1172,7 +1174,9 @@ def _xcresult_suite_setup_failures(bp: Path) -> list[dict[str, Any]]:
 def _summary_failures(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     failures: list[dict[str, Any]] = []
     suite_setup: list[dict[str, Any]] = []
-    for f in doc.get("testFailures") or ():
+    raw_failures = doc.get("testFailures")
+    items: list[Any] = raw_failures if isinstance(raw_failures, list) else []
+    for f in items:
         if not isinstance(f, dict):
             continue
         tname = str(f.get("testName") or "")

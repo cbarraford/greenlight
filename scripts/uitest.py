@@ -44,6 +44,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1632,6 +1633,7 @@ def _reap_session_processes(
 
 STALE_UITEST_GRACE_SECS = 60.0
 STALE_UITEST_MAX_AGE_SECS = 3600.0
+_UITEST_ROOT_RE = re.compile(r"^(gl-uitest-[0-9a-f]{8})-")
 
 
 def _socket_reachable(sock_path: Path) -> bool:
@@ -1662,10 +1664,48 @@ def _uitest_root_sockets(root_dir: Path) -> tuple[str | None, ...]:
     return _fallback_tmux_sockets(root_dir)
 
 
+def _has_uitest_marker(entry: Path, sid_prefix: str) -> bool:
+    """True when `entry` carries a verified uitest `meta.json` (matching root/socket) or non-symlink `ui.sock` socket."""
+    meta_path = entry / "meta.json"
+    if meta_path.is_file() and not meta_path.is_symlink():
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(meta_path.read_text())
+            if isinstance(parsed, dict):
+                if parsed.get("tmux_socket") == sid_prefix:
+                    return True
+                raw_root = parsed.get("root")
+                if isinstance(raw_root, str) and raw_root:
+                    with contextlib.suppress(OSError):
+                        if Path(raw_root).resolve() == entry.resolve():
+                            return True
+    sock_path = entry / "ui.sock"
+    with contextlib.suppress(OSError):
+        if stat.S_ISSOCK(os.lstat(sock_path).st_mode):
+            return True
+    return False
+
+
+def _valid_ps_snapshot(lines: Iterable[str]) -> bool:
+    """True only when `ps` output includes at least one valid `(pid, ppid, cmd)` line for this process."""
+    my_pid = os.getpid()
+    for line in lines:
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, _ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if pid == my_pid:
+            return True
+    return False
+
+
 def _is_stale_uitest_candidate(
     entry: Path, *, now: float, eff_grace: float, eff_max: float, protected: set[Path],
 ) -> bool:
-    if not entry.name.startswith("gl-uitest-") or entry.is_symlink() or not entry.is_dir():
+    m = _UITEST_ROOT_RE.match(entry.name)
+    if not m or entry.is_symlink() or not entry.is_dir():
         return False
     try:
         if entry.resolve() in protected:
@@ -1675,20 +1715,14 @@ def _is_stale_uitest_candidate(
         return False
     if age < eff_grace:
         return False
-    has_marker = (entry / "meta.json").exists() or (entry / "ui.sock").exists()
-    return age >= eff_max or has_marker
-
-
-def _is_stale_uitest_root(
-    entry: Path, *, now: float, eff_grace: float, eff_max: float, protected: set[Path],
-    ps_lines: Iterable[str] | None = None,
-) -> bool:
-    if not _is_stale_uitest_candidate(entry, now=now, eff_grace=eff_grace, eff_max=eff_max, protected=protected):
+    if _has_uitest_marker(entry, m.group(1)):
+        return True
+    if age < eff_max:
         return False
-    pids = _try_session_pids(entry, sockets=_uitest_root_sockets(entry), ps_lines=ps_lines)
-    if pids is None or pids:
+    try:
+        return not any(entry.iterdir())
+    except OSError:
         return False
-    return not _socket_reachable(entry / "ui.sock")
 
 
 def prune_stale_uitest_roots(
@@ -1702,7 +1736,8 @@ def prune_stale_uitest_roots(
 
     Skips symlinks, active sessions (live PIDs or reachable `ui.sock`), live in-process sessions, and dirs
     newer than `grace_secs` (so a fresh `mkdtemp` before app launch is never deleted). Verified-dead dirs
-    with `meta.json` or `ui.sock` are pruned once older than `grace_secs`; empty dirs wait for `max_age_secs`.
+    with a valid `meta.json` or `ui.sock` socket are pruned once older than `grace_secs`; empty markerless dirs
+    wait for `max_age_secs` (non-empty markerless dirs are never deleted).
     """
     base = Path(tmp_root) if tmp_root is not None else Path(tempfile.gettempdir())
     if not base.is_dir():
@@ -1729,9 +1764,11 @@ def prune_stale_uitest_roots(
         ps_lines: list[str] | None = _ps_snapshot()
     except (OSError, subprocess.SubprocessError):
         ps_lines = None
+    if ps_lines is None or not _valid_ps_snapshot(ps_lines):
+        return []
     removed: list[str] = []
     for entry in candidates:
-        pids = _try_session_pids(entry, sockets=_uitest_root_sockets(entry), ps_lines=ps_lines) if ps_lines is not None else None
+        pids = _try_session_pids(entry, sockets=_uitest_root_sockets(entry), ps_lines=ps_lines)
         if pids is None or pids or _socket_reachable(entry / "ui.sock"):
             continue
         shutil.rmtree(entry, ignore_errors=True)
@@ -1878,6 +1915,8 @@ class UITestSession:
         assert self.suite, "relaunch needs keep_defaults=True"
         server = _tmux_server_pid(self.tmux_socket) if keep_tmux else None
         assert server or not keep_tmux, "keep_tmux: no tmux server to keep"
+        with contextlib.suppress(OSError):
+            os.utime(self.root, None)
         self._quit(spare=frozenset({server}) if server else frozenset(), crash=crash)
         if self.socket_path.exists():
             self.socket_path.unlink()
@@ -2341,7 +2380,7 @@ def main():
 def _fallback_tmux_sockets(root_dir: Path | None) -> tuple[str | None, ...]:
     if root_dir is None:
         return ()
-    m = re.match(r"^(gl-uitest-[0-9a-f]{8})-", root_dir.name)
+    m = _UITEST_ROOT_RE.match(root_dir.name)
     if not m:
         return ()
     base = m.group(1)

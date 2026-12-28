@@ -6887,6 +6887,50 @@ test("OSC 8 links track auto-wrap, VT/FF, alternate screen scrolling, ESC c rese
   assert.equal(got.afterReconnectCursorY, 5, "reconnect resets the WASM core's scroll region with CSI r");
 });
 
+test("OSC 8 resize does not merge separate same-URI links across unlinked text (1171.4)", async page => {
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, feed = s => term.feed(p.id, btoa(s));
+    const linkAt = (absRow, col) => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength();
+      const vy = absRow - (sb - Math.floor(t.viewportY || 0));
+      if (vy < 0 || vy >= t.rows) return null;
+      return cellLinkAt(p, {clientX: r.left + (col + .5) * t.renderer.charWidth, clientY: r.top + (vy + .5) * t.renderer.charHeight})?.url || null;
+    };
+    const uri = "https://example.org/same";
+    t.resize(40, 10);
+    feed("\x1b[r\x1b[2J\x1b[H");
+    feed(`\x1b]8;;${uri}\x1b\\first\x1b]8;;\x1b\\ plain middle \x1b]8;;${uri}\x1b\\second\x1b]8;;\x1b\\`);
+    // Narrow so the row wraps, then widen back to 40 cols.
+    t.resize(16, 10);
+    const sbNarrow = t.getScrollbackLength();
+    const narrow = [
+      linkAt(sbNarrow + 0, 1),   // "first"
+      linkAt(sbNarrow + 0, 8),   // "plain"
+      linkAt(sbNarrow + 1, 0),   // wrapped middle text
+      linkAt(sbNarrow + 1, 6),   // "second"
+    ];
+    t.resize(40, 10);
+    const sbWide = t.getScrollbackLength();
+    const wide = [
+      linkAt(sbWide + 0, 1),     // "first" (cols 0..4)
+      linkAt(sbWide + 0, 8),     // "plain" (cols 6..10)
+      linkAt(sbWide + 0, 14),    // "middle" (cols 12..17)
+      linkAt(sbWide + 0, 21),    // "second" (cols 19..24)
+    ];
+    // Overwrite/mutate the unlinked middle text in place: both separate links must remain valid and clickable.
+    feed("\x1b[1;7HCHANGED TEXT");
+    const afterMutate = [
+      linkAt(sbWide + 0, 1),     // "first"
+      linkAt(sbWide + 0, 8),     // "CHANGED"
+      linkAt(sbWide + 0, 21),    // "second"
+    ];
+    return {uri, narrow, wide, afterMutate};
+  });
+  assert.deepEqual(got.narrow, [got.uri, null, null, got.uri], "narrowed same-URI links keep unlinked middle unclickable");
+  assert.deepEqual(got.wide, [got.uri, null, null, got.uri], "widened same-URI links keep unlinked middle unclickable");
+  assert.deepEqual(got.afterMutate, [got.uri, null, got.uri], "mutating unlinked middle text leaves both same-URI links valid");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

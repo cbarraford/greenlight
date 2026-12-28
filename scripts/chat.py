@@ -45,36 +45,18 @@ from chat_core import store as _cc_store  # noqa: E402
 from chat_core import warm_pool as _cc_warm  # noqa: E402
 from chat_core.approvals import APPROVAL_TTL, RUN_OUT_MAX, RUN_TIMEOUT  # noqa: E402
 from chat_core.binding import (  # noqa: E402
-    COMMIT_ACTION_RE as COMMIT_ACTION_RE,
-    FREE_ACTION_RE as FREE_ACTION_RE,
-    FULL_SEND_MERGE_RE as FULL_SEND_MERGE_RE,
     _HEX_SHA_RE as _HEX_SHA_RE,
-    _MD_LINK_RE as _MD_LINK_RE,
-    _OFFER_RE as _OFFER_RE,
-    _ask_cites_other_sha as _ask_cites_other_sha,
-    _ask_sentences as _ask_sentences,
-    _clause_free as _clause_free,
+    _OFFER_RE,
     _is_status_clause as _is_status_clause,
     _is_status_statement as _is_status_statement,
-    _mentions_target as _mentions_target,
-    _norm_ask_text as _norm_ask_text,
-    _plain as _plain,
-    _plain_sha_text as _plain_sha_text,
-    _rec_head_bound as _rec_head_bound,
+    _plain,
+    _plain_sha_text,
+    _rec_head_bound,
     _reply_reports_head as _reply_reports_head,
     _reported_new_head as _reported_new_head,
-    _review_object_start as _review_object_start,
-    _segment_current_shas as _segment_current_shas,
-    _sentence_cites_other_sha as _sentence_cites_other_sha,
-    _sentence_free as _sentence_free,
-    _sha_segments as _sha_segments,
-    _split_target_clauses as _split_target_clauses,
-    _strip_status_labels as _strip_status_labels,
-    _strip_status_prefix as _strip_status_prefix,
-    _targets_other_pr as _targets_other_pr,
     head_bound as head_bound,
 )
-from chat_core.runner import IMAGE_REJECTION as IMAGE_REJECTION  # noqa: E402
+from chat_core.runner import IMAGE_REJECTION  # noqa: E402
 from chat_core.scope import (  # noqa: E402
     ACTIVE_TURN,
     APPROVALS,
@@ -85,8 +67,7 @@ from chat_core.scope import (  # noqa: E402
     RESETTING,
     SEEN,
     WINDOW_SCOPE,
-    ChatRuntime as ChatRuntime,
-    ChatScope as ChatScope,
+    ChatScope,
 )
 
 DIR = os.path.expanduser(os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat"))  # CHAT_DIR: tests use a scratch session

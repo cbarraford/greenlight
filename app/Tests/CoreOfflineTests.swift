@@ -235,6 +235,19 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let oobRun = Run("demo", on: "local"); oobRun.steps = [st(0, 5)]; oobRun.picked = 9
         check("run reply: preserves valid picked step index and drops out-of-bounds index",
               pickedRun.reply("Done", ok: true).picked == 1 && oobRun.reply("Done", ok: true).picked == nil)
+        // Issue #1178 (Review 3 B2): failed bar hatch stays off titled bar labels (>= 4.5:1 contrast) and spans full untitled bars
+        let titledBar = CGRect(x: 10, y: 0, width: 120, height: 28)
+        let slimBar = CGRect(x: 10, y: 7, width: 48, height: 10)
+        let titledHatch = TimeStrip.failedHatchRect(box: titledBar, hasTitle: true)
+        let untitledHatch = TimeStrip.failedHatchRect(box: slimBar, hasTitle: false)
+        let failedTitleClip = TimeStrip.titleClipRect(box: titledBar, failed: true)
+        let normalTitleClip = TimeStrip.titleClipRect(box: titledBar, failed: false)
+        check("time strip: failed bar clips hatch to trailing band off titled label and keeps full hatch on untitled bars",
+              untitledHatch == slimBar
+              && titledHatch == CGRect(x: titledBar.maxX - TimeStrip.failedHatchBand, y: titledBar.minY, width: TimeStrip.failedHatchBand, height: titledBar.height)
+              && !failedTitleClip.intersects(titledHatch)
+              && titledHatch.minX - failedTitleClip.maxX == 4
+              && normalTitleClip == titledBar.insetBy(dx: 6, dy: 0))
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         check("time strip: a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
     }
