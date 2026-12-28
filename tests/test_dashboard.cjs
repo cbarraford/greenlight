@@ -722,6 +722,8 @@ test("verify: the hover card's Verify move runs its prompt; the page's facts and
 });
 
 test("hover card: the smart button on top replaces the next step; Also runs the rest; Merge asks twice", async page => {
+  // These cards are put in the corner by hand: a refresh moves one beside its hex, away from the pointer, and the page would close it before the next click
+  await page.evaluate(() => { for (const k in HC) HC[k] = 1e7 });
   await page.evaluate(() => { const p = puckOf("plan-a"); p.agent.state = "idle";
     p.mr = {iid: 12, ref: "!12", state: "opened", title: "x", target_branch: "main", web_url: "https://gl/12"};
     p.moves = [{kind: "threads", n: 2, prompt: "fix threads", own: false, repo: "widgets"}, {kind: "review", prompt: "rv", own: true, repo: "widgets"}];
@@ -8661,9 +8663,9 @@ test("usage pop-up Reset is capability-gated, confirms with disclosures, cancels
 });
 
 // ---------- the agent log view, phases 2-3 (issue 191) ----------
-const LOGNOW = Date.now();
 function paneLog(){  // a Claude Code pane: two prompts, tool calls with output, two failing lines
-  let i = 0; const L = (min, text) => ({id: `mc-s1.g0:${i++}`, role: "line", text, ts: LOGNOW - min * 60e3, kind: "pane"});
+  const now = Date.now();  // per test: a run slower than a few minutes would age a file-wide one past what the tests expect
+  let i = 0; const L = (min, text) => ({id: `mc-s1.g0:${i++}`, role: "line", text, ts: now - min * 60e3, kind: "pane"});
   return [
     L(22, "> Fix the flaky retry test"),
     L(21, "⏺ Bash(pytest -q -k retry)"), ...Array.from({length: 34}, (_, k) => L(20.9, `  case_${k} PASSED`)),
@@ -8682,7 +8684,8 @@ async function openLog(page, entries = paneLog(), extra = {}){
 const visibleTexts = page => page.$$eval("#aout-list > [data-id]:not([hidden]) .aotx", es => es.map(e => e.textContent));
 
 test("log view: tool calls and prompts fold, a long finished call starts folded, Fold all folds every section", async page => {
-  await openLog(page);
+  const base = paneLog();
+  await openLog(page, base);
   assert.equal(await page.locator("#aout-list > .sec").count(), 4, "each tool call is a section header");
   assert.equal(await page.locator("#aout-list > .turn").count(), 2, "each prompt starts a turn");
   assert.match(await page.textContent("#aout-list > .sec >> nth=0"), /34 lines/, "a header says how much it holds");
@@ -8711,7 +8714,7 @@ test("log view: tool calls and prompts fold, a long finished call starts folded,
   assert.equal(await page.locator("#aout-list > [data-id][hidden]").count(), 0, "Unfold all shows everything");
   // a refresh appends without undoing any of it
   await page.click("#aout-list > .sec >> nth=1 >> .aofold");
-  const e = paneLog(); e.push({id: "mc-s1.g0:99", role: "line", text: "  ⎿  pushed", ts: Date.now(), kind: "pane"});
+  const e = [...base, {id: "mc-s1.g0:99", role: "line", text: "  ⎿  pushed", ts: Date.now(), kind: "pane"}];
   await nextPoll(page, 2);
   await page.evaluate(r => mc.transcript(r), {name: "plan-b", before: null, more: null, source: "pane", last_output_ts: Date.now(), entries: e});
   assert.equal(await page.locator("#aout-list > .sec >> nth=1 >> .aofold").getAttribute("aria-expanded"), "false", "a fold survives a refresh");
@@ -8719,7 +8722,8 @@ test("log view: tool calls and prompts fold, a long finished call starts folded,
 });
 
 test("log view: search marks every match, steps through them, finds them inside folds; Esc clears, then closes", async page => {
-  await openLog(page);
+  const base = paneLog();
+  await openLog(page, base);
   await page.click("#aout-foldall");
   await page.click("#aout-q"); await page.keyboard.type("PASSED");
   await page.waitForFunction(() => /of 36/.test(document.getElementById("aout-qn").textContent));
@@ -8735,7 +8739,7 @@ test("log view: search marks every match, steps through them, finds them inside 
   assert.equal(await page.textContent("#aout-qn"), "35 of 36");
   assert.equal(await page.$eval("#aout-list mark.cur", m => m.textContent), "passed");
   // new output that matches joins the count; the current match stays the current one
-  const more = paneLog(); more.push({id: "mc-s1.g0:99", role: "line", text: "  ⎿  2 passed", ts: Date.now(), kind: "pane"});
+  const more = [...base, {id: "mc-s1.g0:99", role: "line", text: "  ⎿  2 passed", ts: Date.now(), kind: "pane"}];
   await nextPoll(page, 2);
   await page.evaluate(r => mc.transcript(r), {name: "plan-b", before: null, more: null, source: "pane", last_output_ts: Date.now(), entries: more});
   assert.equal(await page.textContent("#aout-qn"), "35 of 37", "a refresh's matches are counted, the current one kept");
