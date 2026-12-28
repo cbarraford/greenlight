@@ -375,7 +375,6 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var typeTick = 0  // bumped to put the keys in the composer (Runway's "New goal…")
     @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
@@ -478,7 +477,7 @@ final class Core: ObservableObject {
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []
-    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the first 8000 characters
+    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the newest 8000 characters
     static let doneMore = "- (more buttons before these, not listed)"
     /// Collapses newlines and caps one `--done` line to `limit` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
     static func boundDoneLine(_ line: String, limit: Int = doneLineMaxBytes) -> String {
@@ -617,7 +616,6 @@ final class Core: ObservableObject {
     var settingsOpen: Bool { get { settings.settingsOpen } set { settings.settingsOpen = newValue } }
     var settingsTab: String { get { settings.settingsTab } set { settings.settingsTab = newValue } }
     var settingsRepo: String { get { settings.settingsRepo } set { settings.settingsRepo = newValue } }
-    var orbsHidden: Bool { get { settings.orbsHidden } set { settings.orbsHidden = newValue } }
     var quiet: Bool { get { settings.quiet } set { settings.quiet = newValue } }
     // MARK: away hours (#643, app-only)
     /// --uitest/--unittest pin midday so banner tests never land in the real away window; tests move it to the hour they need.
@@ -2073,7 +2071,7 @@ final class Core: ObservableObject {
             if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2111,7 +2109,7 @@ final class Core: ObservableObject {
                 self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
                 return
             }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2124,7 +2122,7 @@ final class Core: ObservableObject {
     /// The connection ended before the reply. Quitting: the turn goes on, and the next launch follows it. A dropped connection:
     /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
     /// calling it lost; even then its id stays, so the next launch picks the reply up.
-    private func lost(_ r: Run, _ code: Int32) {
+    private func lost(_ r: Run, _ code: Int32, stderrClass: String) {
         if Core.quitting { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
@@ -2137,18 +2135,75 @@ final class Core: ObservableObject {
             return
         }
         if !r.stopping, let id = r.turnId { savePending(r, id, as: lostKey) }  // still running there: the next launch follows it
-        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code))
+        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
-    /// Why a turn ended without its reply: a Mac with no greenlight to run gets the fix, not a dropped-connection notice.
-    static func lostText(_ h: String, _ code: Int32, server: String = host) -> String {
-        if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
+    /// Classifies a turn process's stderr for `lostText`. For exit 255 (SSH), scans newest-line-first with OpenSSH-specific
+    /// phrases rather than `Diag.classify`'s broader HTTP/CLI telemetry regexes so hostnames like `login.example.com` or
+    /// pre-auth banners don't disguise a network, timeout, or mux failure as an authentication error. A trailing proxy-close
+    /// line (`Connection closed by UNKNOWN port 65535`, and any `kex_exchange_identification` close before it) falls back to
+    /// `"network"` only when no other non-blank diagnostic sits above it; any classified cause above it wins, and an
+    /// unclassified error above it returns `"other"` instead of blaming a lost connection.
+    static func exitStderrClass(_ stderrTail: String, code: Int32) -> String {
+        guard code == 255 else { return Diag.classify(stderrTail) }
+        if stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "none" }
+        let opts: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        let sshClasses: [(String, String)] = [
+            ("ssh_mux", "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"),
+            ("timeout", "\\btimed? +out\\b|\\btimeout,|not responding"),
+            ("auth", "permission denied \\([^)]*\\)|permission denied, please try again|host key verification failed|remote host identification has changed|too many authentication failures|no more authentication methods to try|authentication failed"),
+            ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is (?:unreachable|down)|network dropped connection|software caused connection abort|can(?:'t|not) assign requested address|host is unreachable|host is down|unexpected eof|broken pipe"),
+        ]
+        let proxyClose = "Connection closed by UNKNOWN port 65535"
+        let kexClose = "kex_exchange_identification: Connection closed by remote host"
+        var sawProxyClose = false, sawUnmatched = false
+        for line in stderrTail.split(whereSeparator: \.isNewline).reversed() {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            if line.range(of: proxyClose, options: .caseInsensitive) != nil {
+                sawProxyClose = true
+                continue
+            }
+            if sawProxyClose, line.range(of: kexClose, options: .caseInsensitive) != nil {
+                continue
+            }
+            for (cls, pattern) in sshClasses where line.range(of: pattern, options: opts) != nil {
+                return cls
+            }
+            sawUnmatched = true
+        }
+        return (sawProxyClose && !sawUnmatched) ? "network" : "other"
+    }
+
+    /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, a script traceback, or an ssh exit
+    /// (255) classified by its stderr (mux, auth, timeout, network, or unexplained ssh failure) each get their own message.
+    static func lostText(_ h: String, _ code: Int32, stderrClass: String = "none", server: String = host) -> String {
+        let name = hostDisplayName(h)
+        if code == misfit { return "This app and the Greenlight on \(name) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "
                 + "Check that this Mac can ssh to \(server), or set localGreenlightCode to a greenlight checkout here."
         }
-        return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
+        if (1..<128).contains(code) {
+            if stderrClass == "disk_full" {
+                let who = isLocalHost(h) ? "This Mac" : name
+                return "\(who)'s disk is full. Free some space and send again."
+            }
+            if stderrClass == "traceback" {
+                return "Greenlight's script failed on \(name) (exit \(code))."
+            }
+        }
+        if code == 255 {
+            if isLocalHost(h) { return "Greenlight's script failed on \(name) (exit 255)." }
+            switch stderrClass {
+            case "network": return "Lost the connection to \(name) (exit 255)."
+            case "timeout": return "Connection to \(name) timed out (exit 255)."
+            case "ssh_mux": return "The shared SSH connection to \(name) failed (exit 255)."
+            case "auth": return "SSH authentication to \(name) failed (exit 255)."
+            default: return "SSH to \(name) failed (exit 255)."
+            }
+        }
+        return "Lost the connection to \(name) (exit \(code))."
     }
 
     /// Chief asks for something on the user's screen (scripts/app_ui.py) and waits for the answer. The claim is on the host, so a

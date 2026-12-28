@@ -924,7 +924,6 @@ def _dashboard_puck(
         "steward": bool(card.get("steward")),
         **membership,
         **({"stack": r["stack"]} if r.get("stack") else {}),
-        **({"campaign": r["campaign"]} if r.get("campaign") else {}),
         **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])} if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
         **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
         "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if membership["full_send"] else 25),

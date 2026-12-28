@@ -1315,3 +1315,106 @@ def test_dual_host_seed_writes_decisions_every_reader_can_open(tmp_path):
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
     outbox = [json.loads(ln) for ln in (tmp_path / "outbox.jsonl").read_text().splitlines() if ln.strip()]  # original ping + dismissed resolve_record
     assert len(outbox) == 2 and outbox[0]["key"] == "@dual-host-sync" and outbox[1].get("dismissed") is True and outbox[1].get("resolve_record")
+
+
+def test_tab_to_id_waits_for_async_focus_and_reports_trail():
+    """Issue 846: native Tab reaches WebKit asynchronously, so tab_to_id waits for both the Tab keydown and focus
+    move before reading again (ignoring intervening focus resets while a Tab is still pending), reports the visited
+    activeElement trail on stalls/misses, and lets non-wait_for socket timeouts propagate."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_uitest as tu  # noqa: PLC0415
+
+    # Verify the real JS predicate against intervening focus resets, anonymous replacements, and legitimate Tab wrap.
+    if shutil.which("node"):
+        check_js = f"""
+const pred = () => ({tu.TAB_WAIT_PRED});
+const body = {{id: "", tagName: "BODY"}};
+const btn1 = {{id: "fsgt-a", tagName: "BUTTON"}};
+const anon1 = {{id: "", tagName: "BUTTON"}};
+const anon2 = {{id: "", tagName: "BUTTON"}};
+const bug = {{id: "bug-btn", tagName: "BUTTON"}};
+const sameIdNew = {{id: "fsgt-a", tagName: "BUTTON"}};
+globalThis.window = {{__tabSeq: 5, __tabBefore: 5, __prev: btn1}};
+globalThis.document = {{activeElement: body}};
+// 1. Focus reset to body while Tab is still pending (__tabSeq === __tabBefore): must NOT satisfy wait.
+if (pred()) throw new Error("focus reset to body satisfied wait before Tab landed");
+// 2. Focus reset to null while Tab is pending: must NOT satisfy wait.
+document.activeElement = null;
+if (pred()) throw new Error("focus reset to null satisfied wait before Tab landed");
+// 3. Anonymous button replaced by another anonymous button before Tab lands: must NOT satisfy wait.
+window.__prev = anon1; document.activeElement = anon2;
+if (pred()) throw new Error("anonymous replacement satisfied wait before Tab landed");
+// 4. Same-id element rebuilt even after Tab keydown: must NOT satisfy wait.
+window.__prev = btn1; window.__tabSeq = 6; document.activeElement = sameIdNew;
+if (pred()) throw new Error("same-id rebuild satisfied wait");
+// 5. Legitimate Tab wrap from #bug-btn to body (with Tab keydown delivered): MUST satisfy wait.
+window.__prev = bug; window.__tabBefore = 6; window.__tabSeq = 7; document.activeElement = body;
+if (!pred()) throw new Error("legitimate Tab wrap to body did not satisfy wait");
+// 6. Legitimate Tab from anonymous button to next anonymous button (with Tab keydown): MUST satisfy wait.
+window.__prev = anon1; window.__tabBefore = 7; window.__tabSeq = 8; document.activeElement = anon2;
+if (!pred()) throw new Error("legitimate Tab between anonymous buttons did not satisfy wait");
+console.log("ok");
+"""
+        r = subprocess.run(["node", "-e", check_js], capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr or r.stdout
+
+    class FakeUI:
+        def __init__(self, stops, *, stall_at=None, socket_err_at=None):
+            self.stops = stops
+            self.idx = 0
+            self.pending_tabs = 0
+            self.stall_at = stall_at
+            self.socket_err_at = socket_err_at
+            self.waits = 0
+            self.keys = 0
+
+        def eval(self, target, js):
+            assert target == "dashboard"
+            cid, desc = self.stops[self.idx]
+            if "window.__prev" in js:
+                return {"ok": True, "result": [cid, desc]}
+            return {"ok": True, "result": desc}
+
+        def key(self, target, k):
+            assert target == "dashboard" and k == "tab"
+            self.keys += 1
+            # Simulate async WebKit IPC: focus does NOT move yet during key(); it lands during wait_for().
+            self.pending_tabs += 1
+            return {"ok": True}
+
+        def wait_for(self, target, pred, timeout=3):
+            assert target == "dashboard" and pred == tu.TAB_WAIT_PRED
+            self.waits += 1
+            if self.socket_err_at is not None and self.waits == self.socket_err_at:
+                raise TimeoutError("timed out")
+            if self.stall_at is not None and self.idx == self.stall_at:
+                raise TimeoutError(f"wait_for({target}, {pred!r}) timed out")
+            self.idx = (self.idx + self.pending_tabs) % len(self.stops)
+            self.pending_tabs = 0
+            return True
+
+    # 1. Async delivery: reaches fs-logtog without skipping even though key() never moves focus synchronously.
+    stops = [("", "BODY.hasdock"), ("rescan-btn", "rescan-btn"), ("", "BUTTON"), ("fsret-a", "fsret-a"), ("fs-logtog", "fs-logtog")]
+    ui = FakeUI(stops)
+    visited = tu.tab_to_id(ui, "dashboard", "fs-logtog", limit=10, what="the log's toggle")
+    assert visited == ["BODY.hasdock", "rescan-btn", "BUTTON", "fsret-a", "fs-logtog"]
+    assert ui.keys == 4 and ui.waits == 4
+
+    # 2. Exact boundary: lands on target on the final (limit-th) Tab press.
+    ui_edge = FakeUI(stops)
+    assert tu.tab_to_id(ui_edge, "dashboard", "fs-logtog", limit=4, what="the log's toggle")[-1] == "fs-logtog"
+
+    # 3. Stalled focus reports both the stalled element and the full visited activeElement trail.
+    ui_stall = FakeUI(stops, stall_at=2)
+    with pytest.raises(AssertionError, match=r"Tab stalled on 'BUTTON'.*visited: \['BODY\.hasdock', 'rescan-btn', 'BUTTON'\]"):
+        tu.tab_to_id(ui_stall, "dashboard", "fs-logtog", limit=10, what="the log's toggle")
+
+    # 4. Exhausting limit without reaching target reports the visited trail.
+    ui_miss = FakeUI([("", "BODY"), ("q", "q"), ("fs-a", "fs-a")])
+    with pytest.raises(AssertionError, match=r"Tab never reaches the log's toggle after 3 presses.*visited: \['BODY', 'q', 'fs-a', 'BODY'\]"):
+        tu.tab_to_id(ui_miss, "dashboard", "fs-logtog", limit=3, what="the log's toggle")
+
+    # 5. Non-wait_for TimeoutError (e.g. hung app socket) propagates instead of becoming AssertionError.
+    ui_sock = FakeUI(stops, socket_err_at=1)
+    with pytest.raises(TimeoutError, match="^timed out$"):
+        tu.tab_to_id(ui_sock, "dashboard", "fs-logtog", limit=10, what="the log's toggle")

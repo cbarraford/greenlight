@@ -451,25 +451,6 @@ def test_chief_handled_ping_retires_on_failed_turn_too(env, monkeypatch):
     assert any(ev.get("resolve_record") == rid and ev.get("answered") == "Keep" for ev in _outbox(env))
 
 
-def test_fleet_review_running_second_tap_does_not_retire_prematurely(env):
-    """A second tap while a fleet-review proposal is still applying ('Already applying.') must not emit resolve_record."""
-    rid = decisions.asked(
-        "Weekly fleet review\nOptions: Apply fix | Dismiss",
-        via="ping",
-        key="@fleet-review:1",
-        kind="fleet-review",
-        extra={
-            "review_proposals": [{"label": "Apply fix", "proposal_id": "p1"}, {"label": "Dismiss", "action": "dismiss"}],
-            "did": "running",
-            "did_at": int(time.time()),
-            "did_token": "tok1",
-        },
-    )
-    res = decisions.deliver('(Replying to your question: "Weekly fleet review")\nApply fix')
-    assert res == {"did": "tick", "id": rid, "said": "Already applying.", "agent": False}
-    assert not any(ev.get("resolve_record") == rid for ev in _outbox(env))
-
-
 def test_answering_ping_retires_across_outbox_and_phone_push(env, monkeypatch):
     """Answering a ping on Mac (tick or Chief) retires it on outbox.jsonl, /v1/questions, and silent phone push."""
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)

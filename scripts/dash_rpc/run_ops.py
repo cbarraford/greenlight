@@ -197,6 +197,11 @@ def _run_trust_result(w: dict[str, Any], name: str, agent: str, result: dict[str
     return out
 
 
+BUSY_WORKING_ERR = "an agent in this worktree is still working (the view may be stale); wait for it to finish"
+BUSY_SETTLING_ERR = "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+BUSY_PANE_ERRORS = frozenset({BUSY_WORKING_ERR, BUSY_SETTLING_ERR})
+
+
 def _active_pane_error(w: dict[str, Any], ag: dict[str, Any] | None = None, *, now_ms: int | None = None) -> str:
     """Return a user-facing error if ANY pane in worktree ``w`` is working, waiting, or settling."""
     import ade_basement  # noqa: PLC0415
@@ -207,19 +212,19 @@ def _active_pane_error(w: dict[str, Any], ag: dict[str, Any] | None = None, *, n
     if isinstance(ag, dict) and ag and all(a is not ag for a in agents):
         agents.append(ag)
     if any(a.get("state") == "working" or a.get("settling") for a in agents):
-        return "an agent in this worktree is still working (the view may be stale); wait for it to finish"
+        return BUSY_WORKING_ERR
     if any(a.get("state") == "waiting" for a in agents):
         return "an agent in this worktree is waiting on an answer; answer it in its workspace or the chat"
     for a in agents:
         recent = a.get("recentActiveAt")
         if type(recent) is int and 0 <= now_ms - recent < grace_ms:
-            return "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+            return BUSY_SETTLING_ERR
     run_starts = ade_basement._load_run_starts()
     if run_starts:
         for a in agents:
             sess, handle = a.get("session"), a.get("handle")
             if sess and handle and ade_basement._recent_active_at(f"{sess}:{handle}", run_starts, now_ms) is not None:
-                return "an agent in this worktree just finished a turn and is still settling; wait a moment and refresh before launching another"
+                return BUSY_SETTLING_ERR
     return ""
 
 
@@ -230,6 +235,7 @@ def _prepare_run(
     kind: str,
     saved: bool,
     unattended: bool,
+    path: str | None = None,
     *,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
@@ -241,17 +247,20 @@ def _prepare_run(
     scan_row_fn = resolve("_scanned_row_for", _scanned_row_for, source=source)
     saved_fn = resolve("_saved_prompt", _saved_prompt, source=source)
     live = live_fn()
-    w, ag = (
-        next(((w, ag) for w, ag in live.values() if w["worktreeId"] == worktree_id), (None, None))
-        if worktree_id
-        else next(((w, ag) for w, ag in live.values() if w["displayName"] == name), (None, None))
+    w, ag = next(
+        (
+            (w, ag)
+            for w, ag in live.values()
+            if (w["worktreeId"] == worktree_id if worktree_id else w["displayName"] == name and (not path or w.get("path") == path))
+        ),
+        (None, None),
     )
     if not w:
         import peers  # noqa: PLC0415
 
         return {"error": f"no workspace {name}{peers.hint(worktree_id or name)}"}
     if err := pane_err_fn(w, ag):
-        return {"error": err}
+        return {"error": err, **({"busy": True} if err in BUSY_PANE_ERRORS else {})}
     row = scan_row_fn(worktree_id=w["worktreeId"])
     if row.get("rebase") or (not w.get("branch") and fullsend.interrupted(w.get("path"), w["worktreeId"])):
         return {"error": "Resolve the interrupted rebase before launching another agent."}
@@ -340,6 +349,7 @@ def run(
     source: str = "center",
     saved: bool = False,
     unattended: bool = False,
+    path: str | None = None,
     *,
     data_source: DashDataSource | None = None,
 ) -> dict[str, Any]:
@@ -349,7 +359,7 @@ def run(
     import harness  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
-    prep = _prepare_run(name, prompt, worktree_id, kind, saved, unattended, source=data_source)
+    prep = _prepare_run(name, prompt, worktree_id, kind, saved, unattended, path=path, source=data_source)
     if prep.get("error"):
         return prep
     w, row, prompt, push_rule, generation = prep["w"], prep["row"], prep["prompt"], prep["push_rule"], prep["generation"]
