@@ -178,9 +178,9 @@ PROMPT = (
     "Answer concisely: the answer first, only what was asked, no preamble, no restating the question, no closing offers. "
     "Replies render as markdown in a narrow popover: a few short lines at most, no tables or headings, MR links as markdown links. "
     "When you ask a question with a few likely answers, end with one final line: `Options: first | second | third`. "
+    "Never repeat an `Options:` line for a question that is already open in this chat; remind in plain prose without `Options:` unless the choices changed. "
     "When the whole answer is one count (\"how many PRs are open?\"), add a line `[count: 12 open PRs]`, the number then a few words: "
     "the app hides the line and draws the number large. "
-    "Never repeat an `Options:` line for a question that is already open in this chat; remind in plain prose without `Options:` unless the choices changed. "
     "When the user asks you to reset, clear the context or start over, say a short ok and add a line `[chat: reset]`: the app clears "
     "the conversation after your reply. "
     "Your internal TODO: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
@@ -2188,14 +2188,50 @@ def _split_screen(text):
     return text, None
 
 
+def _take_count(text, words=False):
+    """`text` without its `[count: 12 open PRs]` lines outside code, and what the first said, as the app's takeCount does.
+    `words`: leave what each says in its place."""
+    out, said, fence = [], None, ""
+    for line in text.split("\n"):
+        if m := re.match(r"[ \t]*(`{3,}|~{3,})", line):
+            if not fence:
+                fence = m[1]
+            elif m[1].startswith(fence) and not line[m.end():].strip():
+                fence = ""
+        elif not fence and (m := re.fullmatch(r"\[count:([^\]]*)\]", line.strip(), re.I)):
+            inner = m[1].strip()
+            said = inner if said is None else said
+            if words:
+                out.append(inner)
+            continue
+        out.append(line)
+    return "\n".join(out), said
+
+
+def _strip_end_markers(text):
+    return re.sub(r"(?:\s*\[(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", text).strip()
+
+
+def _without_count(reply):
+    """The reply's text as the app keeps it: a count's line is gone, or says its words when nothing else is said. The app quotes
+    a question by that text, so an answer finds its record only when both agree."""
+    gist, detail = _split_screen(reply)
+    gist, said = _take_count(gist)
+    if detail is not None:
+        detail = _take_count(detail, words=True)[0]
+    drawn = re.match(r"[0-9]{1,4}(?: |\Z)", said or "")
+    if said and not decisions.split_options(_strip_end_markers(gist))[0] and not (drawn and detail):
+        gist = f"{said}\n{gist.strip()}"
+    return gist if detail is None else f"{gist}\n[screen]\n{detail}"
+
+
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = re.sub(
-        r"(?:\s*\[(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z",
-        "",
-        _STAGE_RE.sub("", reply or ""),
-    ).strip()
+    text = _STAGE_RE.sub("", reply or "")
+    if "[count:" in text.lower():
+        text = _without_count(text)
+    text = _strip_end_markers(text)
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
