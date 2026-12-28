@@ -202,7 +202,6 @@ This is everything the redesign touches, taken from a full read of the code. Eac
 | Popped-out chat window | `chatWindow` App.swift:1295 | 440×680 | §10.1, §10.17 |
 | Settings | `SettingsView` Views.swift:995 | 52pt header, 228pt sidebar, 12 panes, footer with Done | §10.20 |
 | Floor bar and project chip | `Floors` App.swift:55–128 | uppercase "L1 · GREENLIGHT" segments, a glow, an Auto/Light/Dark track | §10.19 |
-| Orb | `termOrb`, `LevelFace` App.swift:22, 1509 | a 64pt panel with three faces (matte, traffic light, terminal disc) | §10.19 |
 | Ride animation | `rideWin`, `RideView` App.swift:166, 1970 | a full-screen shrink, coin-flip and grow | §7 rare moments |
 | Hover hint | `HintTab` Views.swift:927 | a borderless panel | §10.14 tooltip |
 | Inbox overlay | `InboxOverlay` Views.swift:955 | a 420pt column, no scrim | §10.13 |
@@ -447,14 +446,14 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 | occasional | menus and hover cards (150–200ms, `out`, from scale .96 plus opacity, from their trigger); sheets and dialogs (`slow`, `out`); toasts (`base`, rising 8px); the sidebar (`drawer`/320ms) | standard |
 | rare | the first launch, a hex arriving, leaving, moving or changing state (§10.9), switching floors | can delight, 400ms or less |
 
-- **Properties:** animate `transform` and `opacity` only, plus colour on hover and the outline an arriving hex draws (§10.9). Never `transition: all`. Every animation is interruptible.
+- **Properties:** animate `transform` and `opacity` only, plus colour on hover and the outline an arriving hex draws (§10.9). Never `transition: all`. Every animation is interruptible. The dots of a number answer (§10.17) move into place, once.
 - **Loops:**
-  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
+  - The only infinite loops allowed are the working spinner (spins at the `spinner` period wherever a working ring is shown; static under reduced motion), the needs pulse, the step an agent is working on (§10.9), the chat's dot field before a run's first step (§10.17), and the voice stage's thinking field (§10.18: the chosen thinking visual, and its live previews in Settings), which runs while Chief works and as a subtle voice-reactive floor in open whitespace below short cards (staying completely quiet when a card fills the viewport, when muted, or when turned off).
   - The needs pulse runs 3 cycles of 2.4s when a workspace becomes needs-you, then rests on a static halo. No other breathing segments, no ambient pulses.
 - **Spinners** wait 200ms before appearing and stay at least 400ms. Updates are optimistic with Undo.
 - **The ride between floors** stays, as the rare moment:
   - 400ms or less by default (today it's 600ms);
-  - in it, a 300ms shrink/grow on `in_out` and a 120ms flip;
+  - in it, a 300ms shrink/grow on `in_out`;
   - Settings › Ride animation 0 turns it into a cut;
   - Reduce Motion turns it into a 150ms crossfade.
 - **Reduced motion:** every movement becomes a 150ms opacity fade, every loop stops, nothing stays hidden. This applies in all three HTML files and in Swift (`accessibilityReduceMotion`). The gate checks it.
@@ -464,7 +463,7 @@ Settings › Appearance › Theme picks one of the front matter's `themes`; each
 
 ### 8.1 Name, mark and wordmark
 - **Name:** Greenlight. **Tagline:** "Your agents, cleared to go." It's used in About and the README only, never in the UI.
-- **The mark** is the new icon's foreground on its own: a single geometric form, chosen in §8.3. It appears in About, the README, the menu bar (as a template) and the orb.
+- **The mark** is the new icon's foreground on its own: a single geometric form, chosen in §8.3. It appears in About, the README, the menu bar (as a template) and the floor bar's Center.
 - **Wordmark:** "Greenlight" set in SF Pro Display Semibold, −0.01em, sentence case. Its one custom detail comes from the mark (Stripe's approach), for example the dot of the "i" replaced by the mark's lit element.
 - **Clear space** is the mark's height. Use the full lockup when there's room and the mark alone when space is tight.
 
@@ -509,10 +508,6 @@ Each concept gets a greyscale sketch at 32px. Pick three, render them in Icon Co
 ### 8.4 Where the identity shows up
 - **App icon:** one icon. `MergeLight`, `ThreeFloors` and the Dock-tile chooser go away. Settings › General › Dock icon becomes Default / Debug, where Debug is the same icon with a neutral-grey light and is automatic for dev copies (Raycast's approach).
 - **Menu bar item:** a 16pt template glyph of the mark, replacing `star`. While agents work it fills to its "lit" variant. The needs count shows as a number in `label` tabular figures. It is never coloured, because the menu bar stays monochrome.
-- **The orb** becomes the mark on a 40pt `bg.raised` disc with elevation 2:
-  - The mark's light is Signal on L1 and the terminal glyph on B1/B2.
-  - Hover raises it to elevation 2+ with no animation; pressed is scale .97.
-  - The three faces (matte, traffic light, terminal disc) are retired.
 - **Floor badges:** "Runway", "Greenlight Center", "Basement" and "Pipe" in sentence case, each with a 16px glyph (runway = the bolt, center = the mark, basement = terminal, pipe = a single pane). No colour of their own: the selected floor uses `element.active` with `fg.default`.
 
 ### 8.5 Production pipeline
@@ -784,7 +779,14 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   5. Stat tiles in a 4-up grid of `label` and value.
   6. Footer with quiet links.
 - **Sizing:** it never scrolls inside itself. If content overflows, drop the tiles first.
-- **Timeline tip** (Full send's swimlanes, `#fstip`): the popover recipe on every bar and mark, 320 wide, with no buttons in it.
+- **Swimlane colour** (a workspace's own lanes, in Full send and in an open Runway row): the one place colour also tells history, not only "look here". Only what the log recorded is drawn; what wasn't is left out, never guessed.
+  - **Stage:** hue is whose turn it was: `status.working` agents, `status.ci` tests, `status.needs` you. Waiting has no hue, only a dashed outline. A step entered again gets a stronger shade (32%, 52%, then solid) and its number ("Verify 2"); the step's own number isn't shown here. A step cut by turns has its name on the widest part.
+  - **Check bars:** eight short bars above a step that reported its checks, in Runway's order (does the job, bugs, reliability, security, speed, design, clean code, look and feel): `accent` passed, half `accent`, half `neutral.7` partly checked, `status.crashed` and taller for a problem, `neutral.7` not looked at. The tip names all eight, each with its bar.
+  - **Chief:** a decision's percentage over a bar as solid as he was sure; under 50% it is dashed.
+  - **Agents:** `status.working` only, light where the run was quiet and full where it was busy. A plain arrow at the end of a step's last run says it moved on or was sent back; its tip says why.
+  - **Tests:** a finished run ends in `accent` or `status.crashed` with its icon. A wait for a free test machine is "Busy", dashed.
+  - **Off from usual** is the numbered pin here, never a fill. **You** shows every turn Stage gives you. **Time so far** sums whose time it was, words first and a short bar after, since it isn't on the clock. The legend is closed until "Legend" is pressed, and the choice is kept.
+- **Timeline tip** (the swimlanes, in Full send and in an open Runway row, `#fstip`): the popover recipe on every bar and mark, 320 wide, with no buttons in it.
   - In order: what it is (`strong`) and how it ended (glyph and word); from, to and how long; why, in `body-copy`, at most 4 lines; `label` and value rows, empty ones left out; what happened inside it, at most 4 moves, failures first; anything off about it, on the needs tint. A pin on a bar opens the bar's tip.
   - Beside the pointer and under its bar, over it when there's no room, never past the window's edge. A neighbour's opens at once within 300ms.
   - On the keyboard a lane is one Tab stop: ←/→ along it, ↑/↓ to the next lane, and focus opens the tip.
@@ -853,6 +855,14 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The chat pane uses the system tokens. You: right-aligned bubble in `element.rest`, radius `md`, `body-copy`. Greenlight: no bubble, full width, `body-copy`.
   - Tool and status lines are `caption` `fg.muted` with a glyph.
   - A turn holds together: 12 between your bubble, the reply and its status line, 24 before the next bubble.
+- **A run's steps** (`RunLooks.swift`): the app picks the look from the steps alone, each over the ones listed before it, and a run never goes back to an earlier one.
+  - **Dot field**, before the first step: dots 14 apart in `border.hover`, as tall as the card stack that takes its place, with rings of `status.working.solid` going out from the middle.
+  - **Card stack**, the usual look: the step going now is a card in front (`bg.raised`, `border.default`, radius `lg`; its command and output on `bg.sunken`), and up to three finished ones show behind it, each 8 higher and 4.5% smaller. A new card rises 40px into place at `drawer`; the stack's height never changes. The status line counts steps while the front card names the same step, and stops counting steps when showing another status (such as `Reconnecting…`).
+  - **Line map**, once two steps run at the same time: a row per step, the last seven, 28 tall. The first lane is a trunk in `border.hover`, 2 wide; a step beside it leaves the trunk above its stop and joins it again below. A stop is 10 wide: filled while it goes, a ring once it's over. A click on a stop shows that step's title, command, output and time under the map; the same stop again or Esc puts it away (with vim keys on, only when the composer doesn't have the keys), and it goes when another look takes the map's place.
+  - **Agents' screens**, once a step reads them: each is a small window (`bg.raised`, radius `md`) with the workspace's name and its last four rows on `bg.sunken`, two to a row in the chat, coming up 240ms apart. One that asks the user something opens across the full width under them in `status.needs.*`. A click opens that terminal; a bare tmux pane has none to open, so its window is only a picture. When the reply then asks about that workspace, its window stays in the question's card, with no edge of its own. They're still captures, never live terminals.
+  - **Number answer**: a reply that is one count shows it in dots, 5 by 7 to a digit and 7 apart in `fg.default`, its words beside it in `title`. The dots come together once, as the reply lands.
+  - A finished reply keeps its steps as a list, opened from its "Worked" line.
+  - Phosphor keeps its step list in place of every look. Under reduced motion cards fade without sliding, the dots stand still and the windows are all there at once.
 - **Header:** a bar like the top bar (§10.11): 44 on `bg.chrome` with its hairline, so the band and the line continue across the window.
   - The name is `title-sm`; where it runs follows in `caption` `fg.muted`. A state shows only while working or offline; idle says nothing.
   - Its actions are on the right: the look, voice and pop-out icon buttons.
@@ -889,7 +899,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
 - **Iframes:** each one gets the theme variables, as today.
 - **Status line:** from a turn's start until it speaks or draws, and again while Chief works without speaking (about 20 s of quiet), a strip pinned to the stage's foot says what it's doing in one sentence of `label` in `status.working.fg` (under 12 words, ellipsis on overflow), after the working glyph spinning at the `spinner` period (still under reduced motion). It sits on `--bg` with a `border.subtle` top rule, updates in place, and clears when Chief speaks or the turn ends. It is never spoken. Phosphor drops the glyph for a `$ ` prompt and dashes the rule.
 
-### 10.19 Floor bar and orb
+### 10.19 Floor bar
 - **Floor bar:** the §10.3 segmented control, the same track as the dashboard's Overview/List. No glass behind it.
   - Segments: Runway, Center, Basement and Pipe, top floor first, each with a 16 glyph. Runway and Center are one window, so moving between them doesn't ride. Only the current floor shows its name, in sentence case and `fg.default`; the others are glyphs in `fg.muted` with a "Go to …" tooltip and their name as the accessibility label. No floor colours, no glow.
   - The highlight is always the window's floor, never the last click: a click that doesn't move the window leaves it where it was.
@@ -897,18 +907,19 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - The Auto/Light/Dark track moves to Settings and the View menu. It doesn't belong in the titlebar.
   - The dev-copy tag becomes a `tag` "Dev" with the debug icon.
   - **Project chip:** up to 4 project colour squares are replaced by the project's monogram tag, its name in `label` and a chevron, as a quiet button.
-- **Orb:** see §8.4. Draggable within its area; hover raises its elevation; pressed is .97; the ride animation is §7.
 
 ### 10.19a Runway
 The top floor, for work you've handed to Chief. A visit answers three things in order: **does anything need you, is it moving, is it good?** Then it ends. **The test for anything here:** it helps you answer the open question, or trust that you can leave. Everything else belongs in Center.
 - **Column:** centred on `bg.canvas`, in this order: heading, one decision card, "Next", "On the way", "Merged since …", the count lines. An empty section isn't drawn. Say each thing once: no row repeats the heading.
-- **Heading:** a `title` sentence that counts questions ("Two answers needed"), else what Chief's work needs from you. "Nothing needs you" only when the Decision Queue is empty and no goal needs you either; when only goals without Chief do, "Chief needs nothing from you" and the line under it counts them. A failed scan is never calm: it says so, with the fix under it.
+- **Heading:** a `title` sentence that counts questions ("Two answers needed"), else what Chief's work needs from you. "Nothing needs you" only when the Decision Queue is empty and no goal needs you either (a change of Chief's you parked does: nothing moves it until you unpark it); when only goals without Chief do, "Chief needs nothing from you" and the line under it counts them. A failed scan is never calm: it says so, with the fix under it.
 - **Decision card:** a §10.7 card with one question, written whole: what it's about, its context, and every safe answer with what it does. Answers are numbered (keys 1–9), and the suggested one says so. Picking one sends it from here. A choice with a risky or locked option is one "Answer…" that opens the Decision Queue: never half the options. A deadline is written out. Long answers wrap: never cut, never past the card.
 - **Next:** the questions after it, by name. A click brings one up; the rest are a count that opens the queue.
-- **Track:** one per change Chief drives, over five plain parts: Build, Review, Check, Try it out, Merge. These five are the only lifecycle words here, whatever the repo calls its steps. The stretch covered since you last looked is the stronger neutral, the rest a faint one, so colour stays in the dot. Beside it: the change's name, its PR link, a status in words, how long that has lasted (a question counts from when it was asked), and how long Chief has had it. Only a change that wants you or is off track has colour in its dot; one sent back is a hollow ring, since Chief has it in hand. Gaps in the line mark the five parts. The hexagon button at the end returns the change to Center: Chief stops driving it, the work isn't touched, and a line under the tracks offers Undo.
-- **Merged:** newest first, and it stays until you clear it (a row's ✕, or "Clear all", both with Undo); each host keeps the newest 200. A row has its PR link and what was proved: bugs, reliability, security, speed, design, clean code, UI. What wasn't checked is shown as a gap, never left out.
-- **Goals:** a goal without Chief is a row in a folded table with **Hand to Chief**. Opened, a goal is a page of its own under a breadcrumb; Esc goes back to where the list was. Its parts are MRs: one open in two workspaces is one part.
-- **Narrow:** the track goes under its name; then the goal table's Done (860), Moved (640) and Driven by (520) columns go, so names keep their room.
+- **Track:** one per change Chief drives, over five plain parts: Build, Review, Check, Try it out, Merge. These five are the only lifecycle words here, whatever the repo calls its steps. The stretch covered since you last looked is the stronger neutral, the rest a faint one, so colour stays in the dot. Tracks go by how far along they are, the earliest at the top, so a change moves down the page and into Merged below it; what needs you is the card above them, not a place in this order. On the same step, the highest PR number comes first. A row starts with its PR link, in a column of its own, then the change's name, a status in words, how long that has lasted (a question counts from when it was asked), and how long Chief has had it. A parked change says so and has **Unpark** beside it; one waiting on another PR names that PR and stays calm. Only a change that wants you or is off track has colour in its dot; one sent back is a hollow ring, since Chief has it in hand. Gaps in the line mark the five parts. The hexagon button at the end returns the change to Center: Chief stops driving it, the work isn't touched, and a line under the tracks offers Undo.
+- **Merged:** newest first, and it stays until you clear it (a row's ✕, or "Clear all", both with Undo); each host keeps the newest 200. "Hide" folds it to its heading and count, and it stays folded until "Show"; a search still finds what's in it. A row starts with its PR link and says what was proved: bugs, reliability, security, speed, design, clean code, UI. What wasn't checked is shown as a gap, never left out.
+- **Goals:** a goal without Chief is a row in a folded table with **Hand to Chief**. Its parts are MRs: one open in two workspaces is one part.
+- **An open row:** a click on a track or a goal opens it in place, one at a time, and a second click or Esc closes it. There is no separate page. It answers one thing: **how did it get here?** In this order: its question or go-ahead, as the same decision card (when the card on top already has it, "Show its question" leads up to it); **Jump**, to its agent's session in the Basement, and "Open workspace", for the rest; then Full send's swimlanes, filter and log, drawn by the same code. With no moves yet it says so in words, never an empty chart. A goal of several parts lists them first: a part's name shows that part's lanes, and it is marked with `element.active`. The row and what it opened are one block on `bg.surface`. The row you clicked stays where it was on screen.
+- **Search:** looks through everything Runway shows, whether or not it's folded: changes and goals by name, PR number, branch, stage, status, agent and log; questions with their answers; merged changes with what was and wasn't checked; Chief's decisions. Long merged and decision match lists cap at 50 rows with a "Show all" button. It counts the matches, and "N more in Center" leads to those that live there. Enter opens the first match. The heading doesn't change while you search.
+- **Narrow:** the track goes under its name, and at ≤ 640px every track row's status goes under its track (hiding the "Now" column header); then the goal table's Done (860), Moved (640) and Driven by (520) columns go, so names keep their room.
 
 ### 10.20 Settings
 - The 220pt sidebar is `bg.chrome`, so it wears the theme (§2.6) like the Basement's sidebar. Group panes under “This Mac” and “Greenlight on [host]”. Use a shared icon and a `body` label. Selection uses `element.active`, `fg.default`, the heavier icon and a `strong` label.
@@ -989,7 +1000,7 @@ Every ban comes with the move to make instead. The critique agent (§13) checks 
 | Shape | Radii outside 4/6/8/12/full; a child rounder than its parent | The radius tokens, concentric (inner = outer − padding) |
 | Shape | Hexagons as decoration | The hex only for the workspace cell and the mark |
 | Motion | Animating frequent or keyboard actions (⌘K, tabs, row selection) | Instant |
-| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), and the stage's thinking field while Chief works (§10.18) only |
+| Motion | Infinite breathing, pulsing or glowing | The needs pulse (3 cycles, then rest), the working spinner, the hex's current step while its agent works (§10.9), the chat's dot field before a run's first step (§10.17), and the stage's thinking field while Chief works (§10.18) only |
 | Motion | `transition: all`, animating layout properties, ease-in, starting from `scale(0)` | `transform` and `opacity` with the `out` curve, from scale .96 (a hex's flood starts at .3, over its old fill) |
 | Motion | Ignoring Reduce Motion in any file | A 150ms fade, loops stopped, nothing hidden |
 | Buttons | More than one primary per view; ghost, gradient or shadowed buttons; one-off variants | The five button variants (§10.2), one primary |
@@ -1052,7 +1063,7 @@ Each step is one PR with its own screenshots.
 3. **Dashboard:** bars, cards, the board, list view, workspace page, hover card, sheets, widgets, empty, loading and error states.
 4. **Basement and Pipe:** sidebar, tabs, panes, palette, dialogs, keyboard support for the tree.
 5. **Chat and voice stage:** the Default and Phosphor looks, plus the stage.
-6. **Native:** windows, floor bar, orb, Settings, inbox, popovers, menu bar glyph, follow-the-system appearance.
+6. **Native:** windows, floor bar, Settings, inbox, popovers, menu bar glyph, follow-the-system appearance.
 7. **App icon:** concept sketches, then three in Icon Composer, then one, then the `.icon` and `scripts/build_icons.sh`. Retire `Orb`, `MergeLight` and `ThreeFloors`.
 8. **Docs:** rewrite `brand/README.md` from this file, and point AGENTS.md's "visual design" rule at `brand/DESIGN.md`.
 

@@ -18,12 +18,14 @@ final class LocalHTTP: @unchecked Sendable {
     let port: Int
     private let lock = NSLock()
     private var _requests: [Req] = []
-    private let handler: @Sendable (Req) -> Resp
+    private let board: Bool
+    private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var requests: [Req] { lock.withLock { _requests } }
 
-    init(_ handler: @escaping @Sendable (Req) -> Resp) throws {
-        self.handler = handler
+    /// loft: what it says of its goals. `board`: it has a Center, and `handler` answers for it too. Most of these hosts only have questions.
+    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, board: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
+        (self.board, self.handler, self.loft) = (board, handler, loft)
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(s >= 0)
         var one: Int32 = 1
@@ -90,7 +92,7 @@ final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = handler(req)
+        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
         head += "\r\n"
@@ -245,6 +247,19 @@ final class Counter: @unchecked Sendable {
     func next() -> Int { lock.withLock { n += 1; return n } }
 }
 
+private func goalJSON(_ id: String, _ kind: String, asks: [String] = [], parts: [String]? = nil, progress: (Int, Int, String) = (0, 0, "steps"), driven: Int = 0) -> String {
+    let more = parts.map { #","parts":[\#($0.joined(separator: ","))]"# } ?? ""
+    return #"{"id":"\#(id)","title":"\#(id)","kind":"\#(kind)","say":"S","progress":{"done":\#(progress.0),"of":\#(progress.1),"unit":"\#(progress.2)"},"driven":\#(driven),"moved":0,"asks":[\#(asks.map { "\"\($0)\"" }.joined(separator: ","))]\#(more)}"#
+}
+
+private func partJSON(_ id: String, _ kind: String, workspace: String, driven: Bool = false) -> String {
+    #"{"id":"\#(id)","title":"T","kind":"\#(kind)","say":"S","workspace":"\#(workspace)","driven":\#(driven)}"#
+}
+
+private func loftJSON(_ goals: [String], shipped: String = "", decided: String = "") -> LocalHTTP.Resp {
+    .json(200, #"{"goals":[\#(goals.joined(separator: ","))],"shipped":[\#(shipped)],"decided":[\#(decided)],"confidence":"bold"}"#)
+}
+
 func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run it?") -> String {
     #"{"id":"\#(id)","seen":"\#(seen)","question":"\#(text)","asked":1700000000,"workspace":"fix","goal":"","options":[{"label":"Retry it","does":"Runs again","held":null}]}"#
 }
@@ -287,6 +302,328 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
             """.utf8))
         #expect(q.about == "fix")
         #expect(q.options.map(\.held) == [nil, "On the Mac."])
+    }
+
+    @Test func theLoftReadsWhatTheHostSends() throws {
+        let page = try JSONDecoder().decode(LoftPage.self, from: Data("""
+            {"goals":[{"id":"shop #1","title":"Make it fast","kind":"needs","say":"Waiting on your answer","progress":{"done":2,"of":5,"unit":"parts"},"driven":1,"live":3,"moved":5,"asks":["a-1"]},
+                      {"id":"shop x","title":"X","kind":"a later word","say":"Nobody is on it","progress":{"done":0,"of":0,"unit":"steps"},"driven":0,"live":1,"moved":0,"asks":[]}],
+             "shipped":[{"id":"shop #2","title":"Docs","at":1700000000}],"decided":[{"what":"W","why":"","goal":"X","workspace":"x","at":1700000000}],"confidence":"bold","scanned":null}
+            """.utf8))
+        #expect(page.goals.map(\.kind) == [.needs, .quiet])
+        #expect(page.goals.map(\.detail) == ["Waiting on your answer. 2 of 5 parts done", "Nobody is on it"])
+    }
+
+    @Test func aSuggestionOnlyTheMacMayGiveIsNotOffered() throws {
+        func question(_ held: String) throws -> Question {
+            try JSONDecoder().decode(Question.self, from: Data("""
+                {"id":"a-1","seen":"f","question":"Which?","asked":1,"options":[{"label":"Retry it","does":"","held":null},{"label":"Merge it","does":"","held":\(held)}],
+                 "suggest":{"choice":"Merge it","agree":8,"count":9}}
+                """.utf8))
+        }
+        #expect(try question("null").offered?.choice == "Merge it")
+        #expect(try question(#""On the Mac.""#).offered == nil)
+    }
+
+    @Test @MainActor func theHeadingNeverSaysLessThanTheGoalsUnderIt() async throws {
+        func heading(_ kinds: [String], down: Bool = false, asked: String = "") async throws -> String {
+            let goals = kinds.enumerated().map { goalJSON("g\($0)", $1) }
+            let srv = try LocalHTTP(loft: { _ in loftJSON(goals) }) { _ in down ? .json(503, "{}") : .json(200, #"{"questions":[\#(asked)]}"#) }
+            defer { srv.stop() }
+            let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .seconds(600))
+            await store.refresh()
+            return Loft.title(store)
+        }
+        #expect(try await heading(["needs", "track"]) == "One goal needs you")  // with no question of its own
+        #expect(try await heading(["needs", "needs"]) == "2 goals need you")
+        #expect(try await heading(["needs", "off", "move"]) == "One goal ready for you")
+        #expect(try await heading(["needs"], down: true) == "One goal needs you")
+        #expect(try await heading(["needs"], asked: questionJSON()) == "One answer needed")
+        #expect(try await heading(["track"], down: true) == "No questions that it knows of")
+        #expect(try await heading(["track", "quiet"]) == "Nothing needs you")
+    }
+
+    /// A goal can need you with no question sent, so an empty list of questions alone is no all-clear.
+    @Test @MainActor func theHeadingWaitsForTheGoalsAndSaysWhenTheyDoNotLoad() async throws {
+        let gate = AsyncGate(), loads = Counter()
+        let srv = try LocalHTTP(loft: { _ in
+            if loads.next() == 1 { gate.blockRequest(); return .json(500, "{}") }
+            return loftJSON([])
+        }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { gate.openAll(); srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .seconds(600))
+        let first = Task { await store.refresh() }
+        try await gate.waitEntered()
+        for _ in 0..<500 where store.loading { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!store.loading && Loft.title(store) == "Checking your hosts")
+        gate.open()
+        await first.value
+        #expect(Loft.title(store) == "No questions that it knows of")
+        await store.refresh()
+        #expect(Loft.title(store) == "Nothing needs you")
+    }
+
+    @Test @MainActor func aSlowBoardNeverHoldsUpAQuestion() async throws {
+        let gate = AsyncGate(), polls = Counter()
+        let srv = try LocalHTTP(loft: { _ in gate.blockRequest(); return loftJSON([goalJSON("g", "track")]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-\(polls.next())"))]}"#)
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .milliseconds(20))
+        let follow = Task { await store.follow() }
+        try await gate.waitEntered()
+        for _ in 0..<500 where store.asked.first.map({ $0.q.id == "q-1" }) ?? true { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!store.asked.isEmpty && store.asked.first?.q.id != "q-1", "questions stopped while the board was being read")
+        #expect(store.goals.isEmpty)
+        gate.open()
+        for _ in 0..<500 where store.goals.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.goals.map(\.id) == ["g"])
+        follow.cancel()
+        for _ in 0..<5 { gate.open() }  // the next poll may be waiting
+        await follow.value
+    }
+
+    @Test @MainActor func oneSilentHostKeepsNoGoalsBack() async throws {
+        let gate = AsyncGate()
+        let fast = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "track")]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let slow = try LocalHTTP(loft: { _ in gate.blockRequest(); return loftJSON([]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { fast.stop(); slow.stop() }
+        let store = Store(vault: StubVault(.success([fast, slow].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        #expect(store.loadingGoals)
+        let t = Task { await store.refresh() }
+        try await gate.waitEntered()
+        for _ in 0..<500 where store.goals.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.goals.map(\.id) == ["g"] && !store.loadingGoals)
+        gate.open()
+        await t.value
+    }
+
+    @Test @MainActor func lateGoalsNeverComeBackForARevokedHostNorOverNewerOnes() async throws {
+        let gate = AsyncGate(), loads = Counter()
+        let srv = try LocalHTTP(loft: { _ in
+            let n = loads.next()
+            if n != 2 { gate.blockRequest() }  // the first and the third are slow
+            return loftJSON([goalJSON("g\(n)", "track")])
+        }) { req in req.path.hasSuffix("/answer") ? .json(401, "{}") : .json(200, #"{"questions":[\#(questionJSON())]}"#) }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "studio", token: "t", device: "d")])), every: .seconds(600))
+        let first = Task { await store.refresh() }
+        try await gate.waitEntered()
+        await store.refresh()
+        gate.open()
+        await first.value
+        #expect(store.goals.map(\.id) == ["g2"], "an older reply came last")
+
+        let third = Task { await store.refresh() }
+        try await gate.waitEntered()
+        await store.answer(try #require(store.asked.first), "Retry it")  // the host answers 401: it was revoked
+        #expect(store.hosts[0].trouble == .unpaired && store.goals.isEmpty)
+        gate.open()
+        await third.value
+        #expect(store.goals.isEmpty, "a revoked host's goals came back")
+    }
+
+    @Test @MainActor func aGoalHasTheQuestionsAndWorkspacesOfEveryHost() async throws {
+        @Sendable func part(_ id: String, _ kind: String) -> String { #"{"id":"\#(id)","title":"T","kind":"\#(kind)","say":"S"}"# }
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "track", asks: ["q-1"], parts: [part("a", "track"), part("b", "done")]), goalJSON("other", "track")]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
+        }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-1"))]}"#)  // the same id, about something else
+        }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        #expect(store.parts("g").map(\.id) == ["a", "b"] && store.parts("g").map(\.kind) == [.off, .done])
+        #expect(store.asked(about: "g").map(\.id) == [one.url.absoluteString + "#q-1"])
+        #expect(store.parts("other").isEmpty && store.asked(about: "other").isEmpty)  // an older host sends no parts
+    }
+
+    /// The two hosts' Lofts, as one store has them.
+    @MainActor private func store(_ a: LocalHTTP.Resp, _ b: LocalHTTP.Resp) async throws -> Store {
+        let one = try LocalHTTP(loft: { _ in a }) { _ in .json(200, #"{"questions":[]}"#) }, two = try LocalHTTP(loft: { _ in b }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        return store
+    }
+
+    @Test @MainActor func theCopyThatStandsForAGoalOnTwoHosts() async throws {
+        func stands(_ a: (String, Bool), _ b: (String, Bool)) async throws -> [Goal.Kind] {
+            func page(_ x: (String, Bool)) -> LocalHTTP.Resp { loftJSON([goalJSON("g", x.0, parts: [partJSON("p", x.0, workspace: "w", driven: x.1)], driven: x.1 ? 1 : 0)]) }
+            let s = try await store(page(a), page(b))
+            #expect(s.goals.count == 1 && s.goals[0].driven == (a.1 || b.1 ? 1 : 0))
+            return s.goals.map(\.kind) + s.parts("g").map(\.kind)
+        }
+        let chiefs = ("track", true)
+        for other in ["off", "quiet"] {  // it's Chief's to go on with
+            #expect(try await stands(chiefs, (other, false)) == [.track, .track])
+            #expect(try await stands((other, false), chiefs) == [.track, .track])
+        }
+        #expect(try await stands(chiefs, ("needs", false)) == [.needs, .needs], "a copy that needs you always shows")
+        #expect(try await stands(("quiet", false), ("off", false)) == [.off, .off])
+    }
+
+    @Test @MainActor func progressCountsThePartsOfEveryHost() async throws {
+        func part(_ id: String, _ kind: String = "track") -> String { partJSON(id, kind, workspace: id) }
+        let alone = loftJSON([goalJSON("g", "track", parts: [part("a")], progress: (3, 9, "steps"))])
+        let stacked = loftJSON([goalJSON("g", "track", parts: [part("a"), part("b", "done")], progress: (1, 2, "parts"))])
+        #expect(try await store(alone, stacked).goals.map(\.detail) == ["S. 1 of 2 parts done"])
+        #expect(try await store(stacked, alone).goals.map(\.detail) == ["S. 1 of 2 parts done"])
+        #expect(try await store(alone, alone).goals.map(\.detail) == ["S. 3 of 9 steps done"])
+        #expect(try await store(stacked, loftJSON([goalJSON("g", "track", parts: [part("c")], progress: (0, 9, "steps"))])).goals.map(\.detail) == ["S. 1 of 3 parts done"])
+        let asks = loftJSON([goalJSON("g", "needs", parts: [part("b", "needs"), part("a")], progress: (1, 2, "parts"))])
+        #expect(try await store(asks, loftJSON([])).goals.map(\.detail) == ["S. 1 of 2 parts done"], "b merged, and still has a question open")
+    }
+
+    @Test @MainActor func aGoalWithPartsOnTwoHostsIsOneAndAsUrgentAsItsPage() async throws {
+        func part(_ id: String, _ kind: String, _ driven: Bool = false) -> String { partJSON(id, kind, workspace: id, driven: driven) }
+        // a stack with one PR on each host: Chief's goes on, the other's agent stopped
+        for swap in [false, true] {
+            let a = loftJSON([goalJSON("#9", "track", parts: [part("#1", "track", true)], driven: 1)]), b = loftJSON([goalJSON("#9", "off", parts: [part("#2", "off")])])
+            let s = try await swap ? store(b, a) : store(a, b)
+            #expect(s.goals.map(\.kind) == [.off] && s.parts("#9").map(\.kind) == [.off, .track] && Loft.title(s) == "One goal off track")
+        }
+        // each host saw the part it drove merge, and still has the other's as open
+        func half(_ mine: String, _ other: String) -> LocalHTTP.Resp { loftJSON([goalJSON("#9", "quiet", parts: [part(other, "quiet"), part(mine, "done", true)])]) }
+        #expect(try await store(half("#1", "#2"), half("#2", "#1")).goals.isEmpty, "all of it is done")
+        // one host has the stack, and the other has two of its PRs apart
+        let s = try await store(loftJSON([goalJSON("#9", "track", asks: ["q-1"], parts: [part("#1", "track"), part("#2", "done"), part("#4", "track")], progress: (1, 3, "parts"))]),
+                                loftJSON([goalJSON("#1", "off", parts: [part("#1", "off")]), goalJSON("#3", "quiet", parts: [part("#3", "quiet")]), goalJSON("#2", "quiet", parts: [part("#2", "quiet")])]))
+        #expect(s.goals.map(\.id) == ["#9", "#3"] && s.goals.map(\.title) == ["#9", "#3"])
+        #expect(s.goals[0].kind == .off && s.goals[0].progress == .init(done: 1, of: 3, unit: "parts"))
+        #expect(s.goal("#1", had: [])?.id == "#9" && s.parts("#1") == s.parts("#9"), "a page opened before the first host answered")
+        #expect(s.places("#9").count == 5)
+        // #9, #1 and #2 are one stack, and neither host has all of it
+        let top = loftJSON([goalJSON("#9", "track", parts: [part("#9", "track"), part("#1", "track")])]), end = loftJSON([goalJSON("#1", "track", parts: [part("#1", "track"), part("#2", "track")])])
+        for swap in [false, true] {
+            let s = try await swap ? store(end, top) : store(top, end)
+            #expect(s.goals.map(\.title) == ["#9"] && s.parts("#9").count == 3)
+        }
+    }
+
+    @Test @MainActor func whatShippedShowsOnceAndDecisionsOfBothHostsByTime() async throws {
+        func shipped(_ id: String, _ at: Int) -> String { #"{"id":"\#(id)","title":"\#(id)","at":\#(at)}"# }
+        func decided(_ what: String, _ at: Int) -> String { #"{"what":"\#(what)","why":"","goal":"g","workspace":"w","at":\#(at)}"# }
+        let s = try await store(loftJSON([], shipped: [shipped("a", 30), shipped("b", 10)].joined(separator: ","), decided: [decided("x", 9), decided("z", 1)].joined(separator: ",")),
+                                loftJSON([], shipped: [shipped("c", 20), shipped("a", 5)].joined(separator: ","), decided: [decided("y", 5), decided("x", 9)].joined(separator: ",")))
+        #expect(s.shipped.map(\.id) == ["a", "c", "b"] && s.shipped.first?.at == 30)
+        #expect(s.decided.map(\.what) == ["x", "y", "z"])
+    }
+
+    @Test @MainActor func anOpenGoalIsFoundAgainWhenItsPROpens() async throws {
+        let s = try await store(loftJSON([goalJSON("shop #12", "track", parts: [partJSON("shop #12", "track", workspace: "w")]), goalJSON("other", "track", parts: [partJSON("o", "track", workspace: "v")])]),
+                                loftJSON([goalJSON("theirs", "track", parts: [partJSON("t", "track", workspace: "w")])]))
+        let host = s.hosts[0].id, had: Set = [Place(host: host, id: "w")]
+        #expect(s.places("shop #12") == had)
+        #expect(s.goal("shop sign-in", had: had)?.id == "shop #12", "the other host's w is another workspace")
+        #expect(s.goal("other", had: had)?.id == "other", "its own id comes first")
+        #expect(s.goal("shop sign-in", had: []) == nil && s.goal("shop sign-in", had: [Place(host: host, id: "gone")]) == nil)
+    }
+
+    @Test @MainActor func aQuestionNamesTheGoalItIsShownUnder() async throws {
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("#9", "quiet", parts: [partJSON("#1", "quiet", workspace: "w"), partJSON("#2", "quiet", workspace: "v")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("#2", "needs", asks: ["q-1"], parts: [partJSON("#2", "needs", workspace: "w")])]) }) { _ in
+            .json(200, #"{"questions":[\#(questionJSON(id: "q-1")),\#(questionJSON(id: "q-2"))]}"#)
+        }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        #expect(store.asked.map(store.headline).sorted() == ["Holds up #9", "Holds up fix"], "q-2 is about no goal, so it says its workspace")
+    }
+
+    @Test @MainActor func noGoalsIsSaidOnlyWhenEveryHostSaidSo() async throws {
+        #expect(try await store(loftJSON([]), loftJSON([])).knowsGoals)
+        #expect(try await !store(loftJSON([]), .json(500, "{}")).knowsGoals)
+        #expect(try await !store(loftJSON([]), .json(401, "{}")).knowsGoals)
+    }
+
+    @Test @MainActor func aGoalsWorkspaceOpensOnTheHostItCameFrom() async throws {
+        @Sendable func part(_ id: String, _ kind: String, _ more: String = #","workspace":"w""#) -> String { #"{"id":"\#(id)","title":"T","kind":"\#(kind)","say":"S"\#(more)}"# }
+        let one = try LocalHTTP(loft: { _ in loftJSON([goalJSON("other", "track", parts: [part("b", "track")]), goalJSON("g", "track", parts: [part("a", "track"), part("old", "done", "")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        let two = try LocalHTTP(loft: { _ in loftJSON([goalJSON("g", "off", parts: [part("a", "off")])]) }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { one.stop(); two.stop() }
+        let store = Store(vault: StubVault(.success([one, two].map { Host(url: $0.url, name: "h", token: "t", device: "d") })), every: .seconds(600))
+        await store.refresh()
+        let parts = store.parts("g")
+        #expect(parts.map(\.id) == ["a", "old"])
+        #expect(store.place(parts[0], of: "g") == Place(host: two.url, id: "w"), "both hosts call it w, and so does the other goal")
+        #expect(store.place(parts[1], of: "g") == nil, "an older host says no workspace")
+    }
+
+    @Test func centerReadsWhatTheHostSends() throws {
+        let hex = #"{"id":"x","name":"x","title":"X","project":"shop","ref":"","url":"","state":"%","agent":"idle","next":""}"#
+        let board = try JSONDecoder().decode(BoardPage.self, from: Data(#"{"scanned":1,"workspaces":[\#(["done", "a later word", "needs"].map { hex.replacing("%", with: $0) }.joined(separator: ","))]}"#.utf8))
+        #expect(board.workspaces.map(\.state) == [.done, .quiet, .needs])
+        #expect(board.workspaces.map(\.state.rank).sorted() == [Space.State.needs, .quiet, .done].map(\.rank))
+
+        func page(_ url: String) throws -> SpacePage {
+            try JSONDecoder().decode(SpacePage.self, from: Data("""
+                {"id":"x","name":"x","title":"X","project":"shop","ref":"#1","url":"\(url)","state":"needs","next":"","goal_text":"G","stages":["Define","Build"],"stage":null,"at":"","do":"D","by":"you","said":"",
+                 "ask":{"seen":"f","question":"Q?","typed_held":null,"options":[{"key":"1","label":"Yes","does":"","held":null},{"key":"2","label":"Always","does":"","held":"On the Mac."}]},
+                 "agent":{"state":"waiting","type":"claude","since":null},"terminal":true}
+                """.utf8))
+        }
+        let p = try page("https://example.com/pull/1")
+        #expect(p.ask?.options.map(\.held) == [nil, "On the Mac."])
+        #expect(p.link != nil)
+        #expect(try page("javascript:alert(1)").link == nil && page("tel:1").link == nil, "a host can only link to a web page")
+    }
+
+    /// The host types an id once: the same words sent again must keep it, other words must not.
+    @Test func aMessageIsTheSameOnlyWhenItSaysTheSame() {
+        let m = Message(seen: "f", key: nil, text: "go")
+        #expect(m.same(Message(seen: "f", key: nil, text: "go")))
+        #expect(m.same(Message(seen: nil, key: nil, text: "go")), "the first try may have answered the question")
+        for other in [Message(seen: "f", key: "1", text: nil), Message(seen: "f", key: nil, text: "stop")] { #expect(!m.same(other)) }
+        let pick = Message(seen: "f", key: "1", text: nil)
+        #expect(pick.same(Message(seen: "f", key: "1", text: nil)) && !pick.same(Message(seen: "g", key: "1", text: nil)), "1 is another choice on another question")
+    }
+
+    private nonisolated func board(_ spaces: [(id: String, name: String, ref: String, state: String)]) -> String {
+        #"{"workspaces":[\#(spaces.map { #"{"id":"\#($0.id)","name":"\#($0.name)","title":"T","project":"shop","ref":"\#($0.ref)","url":"","state":"\#($0.state)","agent":"idle","next":""}"# }.joined(separator: ","))]}"#
+    }
+
+    @Test @MainActor func theBoardShowsEveryWorkspaceAndOnePROnTwoHostsOnce() async throws {
+        let a = try LocalHTTP(board: true) { req in
+            .json(200, req.path == "/v1/center" ? self.board([("a1", "search", "#1", "quiet"), ("a2", "one", "#2", "working"), ("a3", "two", "#2", "quiet"), ("a4", "main", "", "quiet")]) : #"{"questions":[]}"#)
+        }
+        let b = try LocalHTTP(board: true) { req in .json(200, req.path == "/v1/center" ? self.board([("b1", "search", "#1", "needs"), ("b2", "three", "#2", "needs"), ("b4", "main", "", "quiet")]) : #"{"questions":[]}"#) }
+        defer { a.stop(); b.stop() }
+        let hosts = [("a", a), ("b", b)].map { Host(url: $0.1.url, name: $0.0, token: "t", device: "d") }
+        let store = Store(vault: StubVault(.success(hosts)), every: .seconds(600))
+        await store.refresh()
+        #expect(store.spots.map(\.space.id) == ["b1", "b2", "a2", "a4", "b4", "a3"], "the more urgent copy of #1; both of one host's on #2, and the other's; two hosts' own main")
+    }
+
+    @Test @MainActor func anOlderBoardArrivingLastIsDropped() async throws {
+        let gate = AsyncGate(), n = Counter()
+        let srv = try LocalHTTP(board: true) { req in
+            guard req.path == "/v1/center" else { return .json(200, #"{"questions":[]}"#) }
+            if n.next() == 1 { gate.blockRequest(); return .json(200, self.board([("old", "old", "", "quiet")])) }
+            return .json(200, self.board([("new", "new", "", "quiet")]))
+        }
+        defer { srv.stop() }
+        let store = Store(vault: StubVault(.success([Host(url: srv.url, name: "s", token: "t", device: "d")])), every: .seconds(600))
+        let slow = Task { await store.refresh() }
+        try await gate.waitEntered()
+        await store.refresh()
+        gate.open()
+        await slow.value
+        #expect(store.spots.map(\.space.id) == ["new"])
+    }
+
+    @Test func aSuggestionSaysHowOftenYouPickedIt() {
+        #expect(Question.Suggestion(choice: "Retry it", agree: 8, count: 9).words == "Chief suggests “Retry it”. You chose this 8 of 9 times.")
+        #expect(Question.Suggestion(choice: "Retry it", agree: nil, count: nil).words == "Chief suggests “Retry it”.")
+    }
+
+    @Test func aDayIsTodayYesterdayOrItsName() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        utc.locale = Locale(identifier: "en_US")
+        let noon = 1_798_027_200.0  // Wednesday 2026-12-23, 12:00 UTC
+        #expect([0, 11, 13, 72, 167].map { day(noon - $0 * 3600, now: Date(timeIntervalSince1970: noon), in: utc) } == ["Today", "Today", "Yesterday", "Sunday", "A week ago"])
     }
 
     @Test func timesReadLikeTheMacAppAndSurviveExtremeTimestamps() {
@@ -691,10 +1028,16 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         saveVault.saveAllowed = false
         await saveStore.unpair(hostSave)
         #expect(saveStore.hosts.count == 1)
+        let there = Place(host: srvOkPair.url, id: "w"), elsewhere = Place(host: srvDown.url, id: "w")
+        saveStore.drafts = [there: Draft(words: "Add a test"), elsewhere: Draft(words: "Kept")]
         #expect(saveStore.hostNotices[hostSave]?.contains("couldn't remove") == true)
         saveVault.saveAllowed = true
         try await saveStore.pair(PairLink(url: srvOkPair.url, code: "ABCDE-FGHJK")!, phone: "iPhone")
         #expect(saveStore.hostNotices[hostSave] == nil)
+        #expect(saveStore.drafts.keys.map(\.host) == [srvDown.url], "to the host this is a new phone, so a message begun as the old one could be typed twice")
+        saveStore.drafts[there] = Draft(words: "Add a test")
+        await saveStore.unpair(saveStore.hosts[0].host)
+        #expect(saveStore.hosts.isEmpty && saveStore.drafts.keys.map(\.host) == [srvDown.url])
     }
 
     @Test @MainActor func storeRepairHandlesOldTokenRevocationOn200And401And500() async throws {

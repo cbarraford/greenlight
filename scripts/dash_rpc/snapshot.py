@@ -863,6 +863,19 @@ def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dic
     return False, auto_parked(r, card) and not parking.needs(r, frame.blocks, card, frame.questions)
 
 
+def _puck_waiting_on(r: dict[str, Any], full_send_status: str = "") -> dict[str, Any] | None:
+    """Structured `waiting_on` metadata for Runway: sibling deferral takes priority over scan `next.waiting_on`."""
+    from orch.planner import waiting_on_sibling  # noqa: PLC0415
+
+    if sib := waiting_on_sibling(full_send_status) or waiting_on_sibling(r.get("_deferred")):
+        return sib
+    nxt = r.get("next") or {}
+    if nxt.get("owner") not in ("dependency", "parked"):
+        return None
+    w = nxt.get("waiting_on")
+    return dict(w) if isinstance(w, dict) and w.get("kind") else None
+
+
 def _dashboard_puck(
     r: dict[str, Any],
     w: dict[str, Any],
@@ -879,14 +892,18 @@ def _dashboard_puck(
     import lifestage  # noqa: PLC0415
     import placement  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
+    import yolo  # noqa: PLC0415
 
     blk = frame.blocks
     state, why = state_of(r, blk)
     stages = _display_stages(r, frame.checklists)
     prog, steps, idx = resolve("progress", progress, source=source)(r, stages)
     membership = _full_send_fields(r, members, card)
+    deciding = bool(membership["full_send"]) and yolo.deciding(r, parked=parked_by_hand(w, r))
+    if deciding:
+        state, why = "queued", "Chief is deciding"  # not yours: the watch, the menu bar and the board all go by the state
     if membership["full_send"]:
-        membership["full_send_status"] = _full_send_status(r, card, r["agent"])
+        membership["full_send_status"] = "Chief is deciding" if deciding else _full_send_status(r, card, r["agent"])
     step_meta = {
         s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
         for s in stages
@@ -895,6 +912,7 @@ def _dashboard_puck(
     page_id = f"{r['name']}@{ws_state.digest(r['path'])}" if r["name"] in frame.shared else r["name"]  # two repos' workspaces of one name: a layout each
     page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
+    waiting_on = _puck_waiting_on(r, str(membership.get("full_send_status") or ""))
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],
@@ -913,6 +931,7 @@ def _dashboard_puck(
         "owner": r["next"]["owner"],
         "hidden": by_hand or auto,
         **({"auto_parked": True} if auto else {}),
+        **({"waiting_on": waiting_on} if waiting_on else {}),
         "action": r["next"].get("action", ""),
         "changed": r.get("changed"),
         "agent": r["agent"],
@@ -923,8 +942,8 @@ def _dashboard_puck(
         "away": hosts.misplaced(r, w),
         "steward": bool(card.get("steward")),
         **membership,
+        **({"deciding": True} if deciding else {}),
         **({"stack": r["stack"]} if r.get("stack") else {}),
-        **({"campaign": r["campaign"]} if r.get("campaign") else {}),
         **({"overlaps": r["overlaps"], "overlap_counts": conflict_radar.counts(r["overlaps"])} if isinstance(r.get("overlaps"), list) and r["overlaps"] else {}),
         **({"steward_drift": card["steward_drift"]} if card.get("steward_drift") else {}),
         "activity": ws_state.activity_of(card, limit=ws_state.CAPS["activity"] if membership["full_send"] else 25),

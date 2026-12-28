@@ -601,6 +601,31 @@ def test_cli_errors_are_json(gl_home: Path, capsys: pytest.CaptureFixture[str]) 
     assert "full_send" not in (json.loads((gl_home / "config.json").read_text()) if (gl_home / "config.json").exists() else {})
 
 
+def test_cli_on_and_off_take_a_worktree_path(gl_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [_row(str(wt))]}))
+    assert fullsend.main(["on", str(wt)]) == 0
+    assert json.loads(capsys.readouterr().out)["name"] == "ws-7" and list(fullsend.members()) == [str(wt)]
+    assert fullsend.main(["off", str(wt)]) == 0 and not fullsend.members()
+
+
+def test_cli_off_works_from_a_deleted_worktree(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    """A shell left in a removed worktree can still take its card out of full send, once the scan has dropped the row."""
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    ws_state.observe(row)
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch=fullsend._branch(row))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}))
+    monkeypatch.chdir(wt)
+    wt.rmdir()
+    assert fullsend.main(["off", "ws-7"]) == 0 and not fullsend.members()
+    assert fullsend.main(["off", "typo"]) == 1
+    assert "no scanned workspace" in capsys.readouterr().out
+
+
 def test_cli_config_and_list(gl_home: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert fullsend.main(["config", "--model", "codex:gpt-6", "--effort", "medium"]) == 0
     out = json.loads(capsys.readouterr().out)
@@ -6532,6 +6557,33 @@ def test_ping_records_asked_why_when_compose_returns_none(gl_home, tmp_path, mon
     with decisions.book() as book:
         rec = next(d for d in book if d.get("id") == res["asked"])
     assert rec.get("asked_why") == {"reason": "uncomposed", "bar": None, "tree": ""}
+
+
+def test_a_verdict_logs_what_it_checked_and_nothing_it_did_not() -> None:
+    """The lanes' short check bars read this: an area nobody recorded must stay out, never read as checked."""
+    rec = {"verdict": "pass", "quality": {"bugs": {"state": "part"}, "speed": {"state": "none"}, "design": {"state": "odd"}},
+           "scores": {"goal_fit": {"score": 5}, "ux_craft": {"score": 3}}}
+    assert ws_state.verify_checks(rec) == "bugs=p,speed=n,goal=f,ux=p"
+    assert ws_state.verify_checks({**rec, "verdict": "fail"}) == "bugs=p,speed=n,goal=x,ux=p"
+    assert ws_state.verify_checks({"verdict": "pass"}) == ""
+    assert ws_state.verify_checks({"verdict": "pass", "quality": {"bugs": None}, "scores": {"goal_fit": {"score": True}}}) == ""
+    every = {k: {"state": "full"} for k in ("bugs", "reliability", "security", "speed", "design", "clean_code", "ux")}
+    assert len(ws_state.verify_checks({"verdict": "fail", "quality": every})) <= 80  # append_activity cuts there
+
+
+def test_busy_string_counts_an_agents_transcript_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+    from dash_rpc import transcripts
+
+    t0 = 1_700_000_000
+    stamp = lambda s: time.strftime("%Y-%m-%dT%H:%M:%S.123Z", time.gmtime(t0 + s))  # noqa: E731
+    log = tmp_path / "s.jsonl"
+    log.write_text("".join(json.dumps({"timestamp": stamp(s)}) + "\n" for s in [*range(0, 100, 5), 550, 555, -30, 5000]))
+    monkeypatch.setattr(transcripts, "transcript_files", lambda path: [(log, "claude")])
+    assert transcripts.busy_string(str(tmp_path), t0, t0 + 1000) == "9000010000"
+    assert transcripts.busy_string(str(tmp_path), t0, math.nextafter(float(t0 + 95), math.inf)) == "9" * 10  # float boundary near t1 stays in last bin
+    assert transcripts.busy_string(str(tmp_path), t0 + 200, t0 + 1000) == ""  # two lines say too little
+    assert transcripts.busy_string(str(tmp_path / "gone"), t0, t0 + 1000) == ""
 
 
 def test_a_verdict_is_logged_on_every_workspace_of_its_mr(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

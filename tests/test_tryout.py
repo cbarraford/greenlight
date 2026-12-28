@@ -1374,6 +1374,60 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     assert 1 <= given["test-ios"] <= 40
 
 
+def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, monkeypatch, capsys):
+    _, _, tryout, _, _, _, diag = isolated_env
+    locks = tmp_path / "locks"
+
+    def run(out, **kw):
+        return tryout.exec_local(tmp_path, tmp_path / out, ["typecheck"], "swift", locks, min_free_gb=0, split_pools=True, **kw)
+
+    with mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)):
+        with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="other PR"):
+            busy = run("busy", budget_secs=1)  # never got it: that wait counts too
+        free = run("free")
+    assert busy["telemetry"]["wait_secs"] >= 0.5 and free["telemetry"]["wait_secs"] < 0.5
+    assert json.loads((tmp_path / "busy" / "bundle.json").read_text())["telemetry"]["wait_secs"] == busy["telemetry"]["wait_secs"]
+
+    with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="other PR"):  # no budget: it gives up with an error
+        monkeypatch.setenv("GREENLIGHT_TRYOUT_SLOT_WAIT", "1")
+        capsys.readouterr()
+        assert tryout.main(["_exec-local", "--cwd", str(tmp_path), "--out", str(tmp_path / "gone"), "--gates", "typecheck", "--tier", "swift",
+                            "--slot-dir", str(locks), "--min-free-gb", "0", "--split-pools"]) == 1
+    gave_up = json.loads(capsys.readouterr().out)
+    assert "busy" in gave_up["error"] and gave_up["telemetry"]["wait_secs"] >= 0.9
+
+    a, b, old = {"telemetry": {"wait_secs": 40.0}}, {"telemetry": {"wait_secs": 2.5}}, {"telemetry": {}}
+    assert tryout._merge_bundles(a, b, "swift", "mini")["telemetry"]["wait_secs"] == 40.0  # side by side
+    assert tryout._merge_bundles(a, old, "swift", "mini")["telemetry"]["wait_secs"] == 40.0
+    assert tryout._merge_failover_bundles(a, b, "swift", "mini", "host_dropped")["telemetry"]["wait_secs"] == 42.5  # one after the other
+
+    import tryout_worker
+    assert tryout_worker._merge_phase_bundles(a, b, "swift", "w")["telemetry"]["wait_secs"] == 42.5
+
+    root, cfg = tmp_path / "ws", tryout.load_config(".")
+    root.mkdir()
+    with mock.patch.object(tryout, "_execute_pending_gates", return_value={"ok": True, "gates": [], **a}):
+        tryout.run_tryout(root, gates_override=["typecheck"], host="local", use_cache=False)
+    runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
+    assert runs[-1]["wait_secs"] == 40.0
+
+    monkeypatch.setattr(tryout, "load_config", lambda *a, **k: {**cfg, "slot_wait_secs": 1, "local_max_slots": 1})
+    with tryout.acquire_slot(tryout.tryout_root() / "locks", wait_secs=1, label="other PR"), pytest.raises(TimeoutError):
+        tryout.run_tryout(root, gates_override=["lint"], host="local", use_cache=False)
+    runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
+    assert "err" in runs[-1] and runs[-1]["wait_secs"] >= 0.9
+
+    # A hybrid run queues here on another thread: its wait is recorded, never one this thread had before.
+    tryout._waited.secs = 500.0
+    plan = {"tier": "swift", "sha": "", "required_gates": ["lint", "test-ui"], "host": "mini", "unproven": []}
+    monkeypatch.setattr(tryout, "make_plan", lambda *a, **k: dict(plan))
+    monkeypatch.setattr(tryout, "_execute_remote_mac", lambda *a, **k: {"ok": True, "gates": [], "runner": "mini", **b})
+    with tryout.acquire_slot(tryout.tryout_root() / "locks", wait_secs=1, label="other PR"), pytest.raises(TimeoutError):
+        tryout.run_tryout(root, host="mini", use_cache=False)
+    runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
+    assert "err" in runs[-1] and 0.9 <= runs[-1]["wait_secs"] < 60
+
+
 @pytest.mark.parametrize("split", [True, False])
 def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):
     _, _, tryout, *_ = isolated_env
@@ -1593,3 +1647,246 @@ def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
         with pytest.raises(TimeoutError):
             waiter.result(timeout=3)
     assert not tryout.gui_waiters(folder) and "stopped" not in order
+
+
+def test_stop_shot_app_timeout_exceeds_uitest_ps_budget(isolated_env, tmp_path):
+    """_stop_shot_app gives `uitest.py stop` more than uitest._stop_cli's worst-case ps budget."""
+    _, _, tryout, *_ = isolated_env
+    # uitest._stop_cli worst-case ps budget is 5s (_try_session_pids) + 10s (_tree) + 4*5s (reap) = 35s.
+    assert tryout.UITEST_STOP_TIMEOUT_SECS >= 45
+
+    sock_dir = tmp_path / "gl-uitest-12345678-x"
+    sock_dir.mkdir()
+    sock = str(sock_dir / "ui.sock")
+    started = tmp_path / "started.json"
+    seen_timeouts: list[object] = []
+
+    def fake_run(cmd, **kw):
+        seen_timeouts.append(kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 0, '{"ok": true}', "")
+
+    import signal as _sig
+
+    prev_sigs = {s: _sig.getsignal(s) for s in (_sig.SIGTERM, _sig.SIGHUP)}
+    try:
+        with mock.patch.object(tryout.subprocess, "run", side_effect=fake_run):
+            errs = tryout._stop_shot_app(["python3", "scripts/uitest.py"], sock, tmp_path, started)
+    finally:
+        for s, handler in prev_sigs.items():
+            _sig.signal(s, handler)
+    assert errs == []
+    assert seen_timeouts == [tryout.UITEST_STOP_TIMEOUT_SECS]
+
+
+def test_local_gc_prunes_stale_uitest_tempdirs(isolated_env, tmp_path):
+    """local_gc prunes stale verified-dead gl-uitest-* tempdirs under uitest_tmp_root."""
+    _, _, tryout, *_ = isolated_env
+    import uitest
+
+    fake_tmp = tmp_path / "tmp"
+    fake_tmp.mkdir()
+    stale = fake_tmp / "gl-uitest-deadbeef-a1b2c3d4"
+    fresh = fake_tmp / "gl-uitest-cafebabe-e5f6a7b8"
+    stale.mkdir()
+    fresh.mkdir()
+    (stale / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(stale)}))
+    (fresh / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(fresh)}))
+    old_ts = time.time() - 7200
+    os.utime(stale, (old_ts, old_ts))
+
+    with (
+        mock.patch.object(uitest, "_ps_snapshot", return_value=[f"{os.getpid()} 1 python3 test"]),
+        mock.patch.object(uitest, "_try_session_pids", return_value=set()),
+    ):
+        res = tryout.local_gc(tmp_path / "tryout-root", max_age_hours=24, uitest_tmp_root=fake_tmp)
+    assert f"tmp/{stale.name}" in res["removed"]
+    assert not stale.exists() and fresh.exists()
+
+
+def test_hybrid_and_failover_slot_timeout_combines_waits(isolated_env, tmp_path):
+    """Hybrid parallel SlotTimeout combines waits with max(...); failover SlotTimeout adds prior wait_secs."""
+    _, _, tryout, *_ = isolated_env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = {"host": "mini", "hosts": ["mini", "mini2"], "max_slots": 1, "local_max_slots": 1}
+
+    # 1. Hybrid: remote raises SlotTimeout(12.0), local succeeds with wait_secs=28.5 -> max == 28.5.
+    with (
+        mock.patch.object(tryout, "exec_local", return_value={"ok": True, "gates": [], "telemetry": {"wait_secs": 28.5}}),
+        mock.patch.object(tryout, "_execute_remote_mac", side_effect=tryout.SlotTimeout("rem busy", 12.0)),
+        pytest.raises(tryout.SlotTimeout) as exc1,
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out1", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+    assert exc1.value.wait_secs == 28.5 and "rem busy" in str(exc1.value)
+
+    # 2. Hybrid: local raises SlotTimeout(9.0), remote succeeds with wait_secs=31.0 -> max == 31.0.
+    with (
+        mock.patch.object(tryout, "exec_local", side_effect=tryout.SlotTimeout("loc busy", 9.0)),
+        mock.patch.object(tryout, "_execute_remote_mac", return_value={"ok": True, "runner": "mini", "gates": [], "telemetry": {"wait_secs": 31.0}}),
+        pytest.raises(tryout.SlotTimeout) as exc2,
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out2", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+    assert exc2.value.wait_secs == 31.0 and "loc busy" in str(exc2.value)
+
+    # 3. Hybrid: both raise SlotTimeout(14.0 and 22.5) -> max == 22.5.
+    with (
+        mock.patch.object(tryout, "exec_local", side_effect=tryout.SlotTimeout("loc busy", 22.5)),
+        mock.patch.object(tryout, "_execute_remote_mac", side_effect=tryout.SlotTimeout("rem busy", 14.0)),
+        pytest.raises(tryout.SlotTimeout) as exc3,
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out3", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+    assert exc3.value.wait_secs == 22.5
+
+    # 4. Hybrid: non-SlotTimeout error propagates even if sibling raised SlotTimeout.
+    with (
+        mock.patch.object(tryout, "exec_local", side_effect=RuntimeError("local boom")),
+        mock.patch.object(tryout, "_execute_remote_mac", side_effect=tryout.SlotTimeout("rem busy", 14.0)),
+        pytest.raises(RuntimeError, match="local boom"),
+    ):
+        tryout._execute_pending_gates(
+            "mini", repo, tmp_path / "out4", ["lint", "typecheck"], "full", "~/.gl", cfg,
+            None, False, False, True, had_mac_gates=True,
+        )
+
+    # 5. Failover: primary returns reroutable bundle with wait_secs=8.5, fallback raises SlotTimeout(14.2) -> 22.7.
+    primary_res = {
+        "ok": False, "tier": "swift", "runner": "mini",
+        "gates": [{"name": "typecheck", "ok": True}], "screenshots": [], "defects": [], "unproven": [],
+        "telemetry": {"wait_secs": 8.5},
+        "reroute_reason": "worker_error", "reroute_gates": ["test-ui"],
+        "reroute_screenshots": False, "reroute_fuzz": False,
+    }
+
+    def fake_remote(target, *_a, **_kw):
+        if target == "mini":
+            return primary_res
+        raise tryout.SlotTimeout("fallback busy", 14.2)
+
+    with (
+        mock.patch.object(tryout, "_run_remote_tryout", side_effect=fake_remote),
+        mock.patch.object(tryout, "select_remote_host", return_value="mini2"),
+        pytest.raises(tryout.SlotTimeout) as exc5,
+    ):
+        tryout._run_remote_with_failover(
+            "mini", ["mini", "mini2"], repo, tmp_path / "out5", ["typecheck", "test-ui"],
+            "swift", "~/.gl", cfg, False, False, allow_failover=True,
+        )
+    assert exc5.value.wait_secs == 22.7 and "fallback busy" in str(exc5.value)
+    assert isinstance(exc5.value.partial, dict)
+    assert exc5.value.partial["ok"] is False
+    assert [g["name"] for g in exc5.value.partial["gates"]] == ["typecheck"]
+    assert exc5.value.partial["telemetry"]["wait_secs"] == 22.7
+
+
+def test_slot_timeout_preserves_partial_gates_through_parallel_failover_and_main(isolated_env, tmp_path, capsys):
+    """Completed sibling/phase-1 gates survive SlotTimeout through _collect_parallel_bundles, failover, and main()."""
+    from concurrent.futures import Future
+
+    _, _, tryout, *_ = isolated_env
+
+    # 1. _collect_parallel_bundles preserves completed sibling gates and partial gates with max wait.
+    f_done: Future = Future()
+    f_done.set_result({
+        "ok": True,
+        "gates": [{"name": "lint", "ok": True}],
+        "screenshots": ["a.png"],
+        "defects": [],
+        "unproven": [],
+        "telemetry": {"wait_secs": 18.5},
+    })
+    f_timeout: Future = Future()
+    f_timeout.set_exception(
+        tryout.SlotTimeout(
+            "gui busy",
+            12.0,
+            partial={
+                "ok": False,
+                "gates": [{"name": "typecheck", "ok": True}],
+                "screenshots": [],
+                "defects": [],
+                "unproven": ["gui timed out"],
+                "telemetry": {"wait_secs": 12.0},
+            },
+        )
+    )
+    with pytest.raises(tryout.SlotTimeout) as exc_par:
+        tryout._collect_parallel_bundles(f_done, f_timeout)
+    assert exc_par.value.wait_secs == 18.5
+    assert isinstance(exc_par.value.partial, dict)
+    assert exc_par.value.partial["ok"] is False
+    assert [g["name"] for g in exc_par.value.partial["gates"]] == ["lint", "typecheck"]
+    assert exc_par.value.partial["screenshots"] == ["a.png"]
+    assert exc_par.value.partial["telemetry"]["wait_secs"] == 18.5
+    assert exc_par.value.partial["telemetry"]["gates_passed"] == 2
+    assert exc_par.value.partial["telemetry"]["gates_failed"] == 0
+
+    # 2. _run_remote_with_failover merges phase-1 res with fallback SlotTimeout.partial and sums waits.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = {"host": "mini", "hosts": ["mini", "mini2"], "max_slots": 1, "local_max_slots": 1}
+    phase1 = {
+        "ok": False, "tier": "swift", "runner": "mini",
+        "gates": [{"name": "typecheck", "ok": True}], "screenshots": [], "defects": [], "unproven": [],
+        "telemetry": {"wait_secs": 6.0},
+        "reroute_reason": "worker_error", "reroute_gates": ["test-swift", "test-ui"],
+        "reroute_screenshots": False, "reroute_fuzz": False,
+    }
+    fb_partial = {
+        "ok": False, "tier": "swift", "runner": "mini2",
+        "gates": [{"name": "test-swift", "ok": True}], "screenshots": [], "defects": [], "unproven": ["gui busy"],
+        "telemetry": {"wait_secs": 9.5},
+    }
+
+    def fake_remote_fo(target, *_a, **_kw):
+        if target == "mini":
+            return phase1
+        raise tryout.SlotTimeout("mini2 gui busy", 9.5, partial=fb_partial)
+
+    with (
+        mock.patch.object(tryout, "_run_remote_tryout", side_effect=fake_remote_fo),
+        mock.patch.object(tryout, "select_remote_host", return_value="mini2"),
+        pytest.raises(tryout.SlotTimeout) as exc_fo,
+    ):
+        tryout._run_remote_with_failover(
+            "mini", ["mini", "mini2"], repo, tmp_path / "out_fo", ["typecheck", "test-swift", "test-ui"],
+            "swift", "~/.gl", cfg, False, False, allow_failover=True,
+        )
+    assert exc_fo.value.wait_secs == 15.5
+    assert isinstance(exc_fo.value.partial, dict)
+    assert exc_fo.value.partial["ok"] is False
+    assert [g["name"] for g in exc_fo.value.partial["gates"]] == ["typecheck", "test-swift"]
+    assert exc_fo.value.partial["telemetry"]["wait_secs"] == 15.5
+
+    # 3. main() preserves e.partial completed gates/screenshots/unproven in its JSON output.
+    partial_exc = tryout.SlotTimeout(
+        "slot busy",
+        19.2,
+        partial={
+            "ok": False,
+            "gates": [{"name": "lint", "ok": True}],
+            "screenshots": ["dash.png"],
+            "defects": [],
+            "unproven": ["gui busy"],
+            "telemetry": {"gates_passed": 1, "gates_failed": 0},
+        },
+    )
+    with mock.patch.object(tryout, "run_tryout", side_effect=partial_exc):
+        rc = tryout.main(["run", "--cwd", str(repo)])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False
+    assert out["error"] == "slot busy"
+    assert [g["name"] for g in out["gates"]] == ["lint"]
+    assert out["screenshots"] == ["dash.png"]
+    assert out["unproven"] == ["gui busy"]
+    assert out["telemetry"]["wait_secs"] == 19.2
+    assert out["telemetry"]["gates_passed"] == 1

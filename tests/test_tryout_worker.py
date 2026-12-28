@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import functools
 import io
 import json
 import os
@@ -276,7 +277,7 @@ def test_app_switch_off_and_unplug_and_lock_stop_running_jobs_for_reroute(env, t
 # ---- 5. Server <-> worker queue, artifact transfer, failover & drop recovery ----
 
 
-def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_path):
+def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_path, monkeypatch):
     _, tryout, tw = env
     root = tryout.tryout_root()
     repo = tmp_path / "repo"
@@ -329,7 +330,8 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
                             gui_secs_remaining=3600.0, gui_end_ts=time.time() + 3600.0, screen_locked=False)
             if hb["claimable"]:
                 jid = hb["claimable"][0]
-                cl = tw.server_claim_job(root, "macbook", jid)
+                sent = tw.state_io.read_json(tw.job_dir(root, "macbook", jid) / "job.json", {})["enqueued_at"]
+                cl = tw.server_claim_job(root, "macbook", jid, now=sent + 12)  # it was busy that long
                 assert cl["ok"]
                 src = tw.server_fetch_source(root, "macbook", jid)
                 work = tmp_path / "mac-work"
@@ -341,7 +343,7 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
                 tw.server_finish_job(root, "macbook", jid, {
                     "ok": True, "tier": "swift", "runner": "worker:macbook",
                     "gates": [{"name": "test-ui", "ok": True, "secs": 1.0}],
-                    "screenshots": [str(shot)], "defects": [], "unproven": [], "telemetry": {},
+                    "screenshots": [str(shot)], "defects": [], "unproven": [], "telemetry": {"wait_secs": 3.0},
                 })
                 return
             time.sleep(0.05)
@@ -354,7 +356,16 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
     )
     t.join(timeout=5)
     assert res["ok"] is True and res["runner"] == "worker:macbook"
+    assert res["telemetry"]["wait_secs"] == 15.0  # until it was claimed, then for its slot
     assert len(res["screenshots"]) == 1 and Path(res["screenshots"][0]).is_file()
+
+    # A job no worker takes: the whole wait counts, and then the run goes elsewhere.
+    monkeypatch.setattr(tryout, "_poll_worker_job", functools.partial(tryout._poll_worker_job, claim_timeout=1.0, poll_secs=0.05))
+    res = tryout._run_worker_tryout(
+        "worker:macbook", repo, tmp_path / "unclaimed", ["test-ui"], "swift",
+        {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24}, False, True,
+    )
+    assert res["reroute_reason"] == "host_dropped" and 0.9 <= res["telemetry"]["wait_secs"] < 30
 
 
 def test_failover_on_0830_cutoff_sleep_drop_and_ssh_drop(env, tmp_path):
@@ -812,6 +823,37 @@ def test_claimed_job_drop_artifact_failures_and_bounded_capacity(env, tmp_path, 
     client._run_job("f1")
     assert len(finished_payloads) == 1 and finished_payloads[0]["reroute_reason"] == "worker_fetch_failed"
 
+    # 3b. A job that gives up because no slot came free says how long it queued.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x")
+
+    def fake_ssh_fetched(subcmd, extra_args, *, input_bytes=None, timeout=30):
+        if subcmd == "claim":
+            job = {"job_id": "s1", "gates": ["lint"], "split_pools": False, "max_slots": 1, "slot_wait_secs": 1, "min_free_gb": 0.01}
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "job": job}).encode())
+        if subcmd == "fetch":
+            return mock.MagicMock(returncode=0, stdout=tw.pack_dir_tar(src))
+        return fake_ssh_fetch_fail(subcmd, extra_args, input_bytes=input_bytes, timeout=timeout)
+
+    monkeypatch.setattr(client, "_ssh", fake_ssh_fetched)
+    monkeypatch.setattr(tw, "local_sensors", lambda *a, **k: {"enabled": True, "ac_power": True})
+    with tryout.acquire_slot(client.local_root / "locks", max_slots=1, wait_secs=1, label="other job"):
+        client._run_job("s1")
+    assert finished_payloads[-1]["reroute_reason"] == "worker_error" and finished_payloads[-1]["telemetry"]["wait_secs"] >= 0.9
+
+    # 3c. It queued for its first phase as well: both waits count.
+    def two_phases(**kw):
+        if kw["gates"] == ["lint"]:
+            return {"ok": True, "gates": [{"name": "lint", "ok": True}], "telemetry": {"wait_secs": 10.0}}
+        raise tryout.SlotTimeout("busy", 30.0)
+
+    job = {"gates": ["lint", "test-ui"], "worker_id": "w"}
+    sensors = {"enabled": True, "ac_power": True, "in_gui_window": True, "gui_secs_remaining": 3600.0, "screen_locked": False}
+    with pytest.raises(tryout.SlotTimeout) as gave_up:
+        tw.execute_worker_job(src, tmp_path / "o", job, sensors_fn=lambda: sensors, exec_fn=two_phases)
+    assert gave_up.value.wait_secs == 40.0
+
     # 4. Bounded worker capacity: server_heartbeat returns at most max_slots claimable jobs & skips when busy.
     tw.server_enqueue_job(root, "capmac", {"job_id": "c1", "gates": ["test-ios"], "needs_window": False}, b"s")
     tw.server_enqueue_job(root, "capmac", {"job_id": "c2", "gates": ["test-ios"], "needs_window": False}, b"s")
@@ -889,5 +931,86 @@ def test_host_selection_local_failover_shared_budget_corrupt_heartbeat_gc_and_di
     assert rm_w1 == [] and tw.job_dir(root, "w1", "active-1").is_dir() and tw.job_dir(root, "w2", "old-done").is_dir()
     rm_w2 = tw.server_gc_workers(root, max_age_hours=24, worker_id="w2")
     assert any("old-done" in r for r in rm_w2) and tw.job_dir(root, "w1", "active-1").is_dir()
+
+
+def test_worker_phase2_slot_timeout_preserves_phase1_gates_end_to_end(env, tmp_path, monkeypatch):
+    """Phase-2 SlotTimeout on a pull worker preserves phase-1 passed gates through WorkerClient and failover."""
+    _, tryout, tw = env
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x")
+
+    # 1. execute_worker_job attaches partial bundle with phase-1 passed gates and combined wait_secs.
+    def two_phases(**kw):
+        if kw["gates"] == ["typecheck"]:
+            return {"ok": True, "gates": [{"name": "typecheck", "ok": True, "secs": 2.1}], "telemetry": {"wait_secs": 10.0}}
+        raise tryout.SlotTimeout("gui busy", 25.0)
+
+    job = {"job_id": "p2t", "gates": ["typecheck", "test-ui"], "want_screenshots": True, "worker_id": "macbook"}
+    sensors = {"enabled": True, "ac_power": True, "in_gui_window": True, "gui_secs_remaining": 3600.0, "screen_locked": False}
+    with pytest.raises(tryout.SlotTimeout) as exc:
+        tw.execute_worker_job(src, tmp_path / "out", job, sensors_fn=lambda: sensors, exec_fn=two_phases)
+    assert exc.value.wait_secs == 35.0
+    partial = exc.value.partial
+    assert isinstance(partial, dict)
+    assert partial["ok"] is False
+    assert [g["name"] for g in partial["gates"]] == ["typecheck"] and partial["gates"][0]["ok"] is True
+    assert partial["reroute_reason"] == "worker_error"
+    assert partial["reroute_gates"] == ["test-ui"] and partial["reroute_screenshots"] is True
+    assert partial["telemetry"]["wait_secs"] == 35.0
+    assert any("SlotTimeout" in u for u in partial["unproven"])
+
+    # 2. WorkerClient._run_job reports that partial bundle (not an empty gates=[]) to `finish`.
+    finished: list[dict] = []
+    client = tw.WorkerClient("srv", worker_id="macbook", local_root=tmp_path / "wlocal")
+
+    def fake_ssh(subcmd, extra_args, *, input_bytes=None, timeout=30):  # noqa: ARG001
+        if subcmd == "claim":
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "job": job}).encode())
+        if subcmd == "fetch":
+            return mock.MagicMock(returncode=0, stdout=tw.pack_dir_tar(src))
+        if subcmd == "finish":
+            finished.append(json.loads((input_bytes or b"{}").decode()))
+            return mock.MagicMock(returncode=0, stdout=b'{"ok":true}')
+        return mock.MagicMock(returncode=0, stdout=b'{"ok":true}')
+
+    monkeypatch.setattr(client, "_ssh", fake_ssh)
+    monkeypatch.setattr(tw, "execute_worker_job", mock.Mock(side_effect=exc.value))
+    client._run_job("p2t")
+    assert len(finished) == 1
+    sent = finished[0]
+    assert sent["ok"] is False
+    assert [g["name"] for g in sent["gates"]] == ["typecheck"]
+    assert sent["reroute_gates"] == ["test-ui"] and sent["reroute_screenshots"] is True
+    assert sent["telemetry"]["wait_secs"] == 35.0
+
+    # 3. Failover dispatches only remaining windowed work and merges phase-1 gates + waits cleanly.
+    fallback_calls: list[tuple[list[str], bool]] = []
+
+    def fake_fallback(_target, _root, _out, cur_gates, *_a, **kw):
+        # _run_remote_tryout positional args: target, root, local_out, cur_gates, tier, remote_root, cfg, cur_fuzz, cur_shots
+        cur_shots = _a[4]
+        fallback_calls.append((list(cur_gates), bool(cur_shots)))
+        return {
+            "ok": True, "tier": "swift", "runner": "mini",
+            "gates": [{"name": "test-ui", "ok": True}], "screenshots": ["dash.png"],
+            "defects": [], "unproven": [], "telemetry": {"wait_secs": 5.0},
+        }
+
+    with (
+        mock.patch.object(tryout, "_run_worker_tryout", return_value=sent),
+        mock.patch.object(tryout, "_run_remote_tryout", side_effect=fake_fallback),
+        mock.patch.object(tryout, "select_remote_host", return_value="mini"),
+    ):
+        merged = tryout._run_remote_with_failover(
+            "worker:macbook", ["worker:macbook", "mini"], src, tmp_path / "fo",
+            ["typecheck", "test-ui"], "swift", "~/.gl", {"max_slots": 1}, False, True, allow_failover=True,
+        )
+    assert fallback_calls == [(["test-ui"], True)]
+    assert merged["ok"] is True
+    assert [g["name"] for g in merged["gates"]] == ["typecheck", "test-ui"]
+    assert merged["screenshots"] == ["dash.png"]
+    assert merged["telemetry"]["wait_secs"] == 40.0
+    assert not any("worker execution error" in u for u in merged["unproven"])
 
 

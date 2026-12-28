@@ -1123,15 +1123,15 @@ final class DashboardStreamCoordinator {
     }
 
     func terminateHungTreeFetches() {
-        if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { p.terminate() }
-        if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { p.terminate() }
+        if let p = treesProc, Date().timeIntervalSince(treesAt) > 60 { terminateProcessGroup(p) }
+        if let p = localTreesProc, Date().timeIntervalSince(localTreesAt) > 60 { terminateProcessGroup(p) }
     }
 
     func stopAll() {
         serverStreamGen &+= 1
         localStreamGen &+= 1
         closeStdin(dashProc); closeStdin(localDashProc)
-        for p in [dashProc, localDashProc, treesProc, localTreesProc] where p?.isRunning == true { p?.terminate() }
+        for p in [dashProc, localDashProc, treesProc, localTreesProc] { terminateProcessGroup(p) }
         dashProc = nil; localDashProc = nil; treesProc = nil; localTreesProc = nil
     }
 }

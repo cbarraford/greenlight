@@ -15,9 +15,12 @@ struct Staged: Equatable {
     /// A ```stage block still being written (its fence not closed yet): what's in it so far, to draw as soon as it can be read (#208).
     var stageOpen: String? = nil
     var questionExpired = false
+    var count: String? = nil
+    var questionAlreadyAnswered = false
     static let expiredQuestionNotice = "This question expired. Ask again to check the current state."
     mutating func applyQuestionStatus(_ status: String?) {
-        questionExpired = status == "expired" || (status == "none" && !parts.options.isEmpty)
+        questionAlreadyAnswered = status == "already_answered"
+        questionExpired = !questionAlreadyAnswered && (status == "expired" || (status == "none" && !parts.options.isEmpty))
     }
     /// What the transcript shows: the gist, then the detail.
     var shown: String { [text, screen ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n") }
@@ -25,30 +28,81 @@ struct Staged: Equatable {
     /// the detail alone, and the options. A gist that asks the options' question goes last in what's shown, over its buttons.
     var parts: (shown: String, gist: String, detail: String?, options: [String]) {
         let (gist, o1) = splitOptions(text), (more, o2) = splitOptions(screen ?? "")
-        let options = questionExpired ? [] : o1 + o2
+        let options = (questionExpired || questionAlreadyAnswered) ? [] : o1 + o2
         let order = !options.isEmpty && gist.contains("?") ? [more, gist] : [gist, more]
         return (order.filter { !$0.isEmpty }.joined(separator: "\n\n"), gist, more.isEmpty ? nil : more, options)
+    }
+    /// The reply as the transcript keeps it. One that only gave its count says that, over any Options.
+    func body(count: String?) -> String {
+        let said = parts.shown
+        return !said.isEmpty ? said : count ?? (shown.isEmpty ? "(no reply)" : "")
     }
 }
 private let taskFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})"#)
 private let closedMarkerRe = try! NSRegularExpression(pattern: #"\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*+\])*+\]"#, options: [.caseInsensitive])
 private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\n]|\[[^\[\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.caseInsensitive])
 
+/// Whether a reply's lines are code, read top to bottom: a ``` or ~~~ fence and all that's in it.
+private struct CodeFence {
+    private var open: (ch: Character, len: Int)?
+    var oneLiners = true  // a line that opens and closes its own backticks opens a fence, as _take_count and tasks.py read it
+    mutating func covers(_ line: String) -> Bool {
+        guard let m = taskFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)), let r = Range(m.range(at: 1), in: line) else { return open != nil }
+        let tok = line[r], ch = tok.first!
+        if open == nil {
+            if !oneLiners, ch == "`", line[r.upperBound...].contains("`") { return false }
+            open = (ch, tok.count)
+        }
+        else if open!.ch == ch, tok.count >= open!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { open = nil }
+        return true
+    }
+}
+
+/// Takes out Chief's `[count: 12 open PRs]`, the answer as one number drawn in dots (DotCount): a line of its own outside code, or
+/// the last one still being written. `said`: what the first closed one says, a number or not. `words`: leave what it says in its place.
+private func takeCount(_ s: String, words: Bool = false) -> (text: String, said: String?) {
+    guard s.range(of: "[count:", options: .caseInsensitive) != nil else { return (s, nil) }
+    let lines = s.components(separatedBy: "\n")
+    var out = [String](), said: String?, fence = CodeFence()
+    for (i, line) in lines.enumerated() {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if fence.covers(line) || t.range(of: #"^\[count:[^\]]*\]?$"#, options: [.regularExpression, .caseInsensitive]) == nil || (!t.hasSuffix("]") && i < lines.count - 1) { out.append(line); continue }
+        guard t.hasSuffix("]") else { continue }
+        let inner = t.dropFirst(7).dropLast().trimmingCharacters(in: .whitespaces)
+        if words { out.append(inner) }
+        said = said ?? inner
+    }
+    return (out.joined(separator: "\n"), said)
+}
+
+/// Takes out the `[question: …]` lines by which Chief marks a question answered or replaced, outside code, closed or the last one still
+/// being written. One between blank lines takes the gap under it along. The same rule as decisions.py hide_marks.
+private func hideQuestionMarks(_ s: String) -> String {
+    guard s.range(of: "[question:", options: .caseInsensitive) != nil else { return s }
+    let lines = s.components(separatedBy: "\n"), blank = { (l: String) in l.allSatisfy(\.isWhitespace) }
+    var out = [String](), hid = false, fence = CodeFence()
+    fence.oneLiners = false
+    for (i, line) in lines.enumerated() {
+        if !fence.covers(line), hid || line.range(of: "[question:", options: .caseInsensitive) != nil {
+            let mark = i == lines.count - 1 ? #"^[ \t]*`?\[question:[^\]]*(\]`?[ \t]*)?$"# : #"^[ \t]*`?\[question:[^\]]*\]`?[ \t]*$"#
+            if line.range(of: mark, options: [.regularExpression, .caseInsensitive]) != nil { hid = true; continue }
+            if hid, blank(line), out.last.map(blank) ?? true { continue }
+        }
+        hid = false
+        out.append(line)
+    }
+    return out.joined(separator: "\n")
+}
+
 /// Strips hidden `[task: …]` ledger markers on marker-only lines (closed or still streaming) outside fenced code blocks,
 /// matching Python's `tasks.parse_markers` grammar so inline prose is never silently mangled.
 func stripTaskMarkers(_ s: String) -> String {
     guard s.range(of: "[task:", options: .caseInsensitive) != nil else { return s }
     let lines = s.components(separatedBy: "\n")
-    var out = [String](), fence: (ch: Character, len: Int)? = nil
+    var out = [String](), fence = CodeFence()
     for line in lines {
         let ns = line as NSString, full = NSRange(location: 0, length: ns.length)
-        if let m = taskFenceRe.firstMatch(in: line, range: full), let r = Range(m.range(at: 1), in: line) {
-            let tok = line[r], ch = tok.first!
-            if fence == nil { fence = (ch, tok.count) }
-            else if fence!.ch == ch, tok.count >= fence!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { fence = nil }
-            out.append(line); continue
-        }
-        if fence != nil || line.range(of: "[task:", options: .caseInsensitive) == nil { out.append(line); continue }
+        if fence.covers(line) || line.range(of: "[task:", options: .caseInsensitive) == nil { out.append(line); continue }
         let noClosed = closedMarkerRe.stringByReplacingMatches(in: line, range: full, withTemplate: "")
         let noOpen = taskMarkerRe.stringByReplacingMatches(in: noClosed, range: NSRange(location: 0, length: (noClosed as NSString).length), withTemplate: "")
         if !noOpen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(line); continue }
@@ -112,14 +166,20 @@ private func _stagedUncached(_ s: String) -> Staged {
         if stage == nil { stage = String(text[open.upperBound..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines) }  // the first is drawn
         text.removeSubrange(open.lowerBound..<close.upperBound)
     }
+    text = hideQuestionMarks(text)  // once the stage blocks are out, as in chat.py asked_question
     var screen: String?
     if let r = screenMark(text) {  // the gist is spoken; what follows is only shown
         screen = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         text = String(text[..<r.lowerBound])
     }
+    if let s = screen { screen = takeCount(s, words: true).text }  // under [screen] it's only shown, so it's prose there: never the spoken count
+    let counted = takeCount(text), count = counted.said.flatMap { dotCount($0) == nil ? nil : $0 }
+    text = counted.text
+    let rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if count == nil, let said = counted.said, stage == nil, splitOptions(rest).0.isEmpty { text = said + "\n" + rest }  // no number to draw (1,204 tests), and all it said: as text
     return Staged(text: text.trimmingCharacters(in: .whitespacesAndNewlines), stage: stage, end: end, hexes: hexes, reset: reset,
                   console: console?.isEmpty == false ? console : nil, open: link, screen: screen?.isEmpty == false ? screen : nil,
-                  stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil)
+                  stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil, count: count)
 }
 
 /// Chief's [console: @center]: back up to the Center view. No session, path or workspace name starts with @.
@@ -1029,6 +1089,8 @@ func applePick(_ reply: String, _ pucks: [[String: Any]], asked: Bool, named: [S
 }
 
 
+/// Above a dashboard button's prompt to Chief, so it never answers an open question (decisions.py BUTTON).
+let buttonNote = "(Greenlight's button, not typed by the user: they clicked it on the dashboard, and it asks you this.)\n"
 let voiceNote = "(Voice mode: the user is talking to you out loud. Your reply has two parts. First the spoken part, read aloud: the gist, "
     + "one or two short sentences, the answer first, no preamble or recap, like a person talking; no markdown, links or lists. Write it for the ear: "
     + "never read out commit hashes, MR or PR numbers, IDs, branch names, file paths, URLs or symbols; say \"the latest commit\" or \"the three reviews on the API\" "

@@ -390,6 +390,11 @@ def norm_options(options):
 PUBLISH_KEY = re.compile(r":publish@[^:]+:[^:]+:")
 
 
+def is_publish_key(key):
+    """Whether `key` is a Full send publication hold key (`@stuck:<card>:publish@...`)."""
+    return ":publish@" in str(key or "")
+
+
 def situation_fingerprint(rec, ws=()):
     """Stable hash of a ping's situation: kind, worktree id(s), lifecycle step, and normalised options.
     Leaves out commit sha, card generation, and ephemeral ping keys except for publication gates."""
@@ -469,13 +474,19 @@ def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
         latest["valid_while"] = dict(valid_while)
 
 
+def _next_attention_gen(rec):
+    gen = rec.get("attention_gen")
+    return (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen > 0 else 0) + 1
+
+
 def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None, infer_ws=True):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
     superseded), update it in place (`asked` count, `last_ts`) and return {"deduped": True, ...}. A record
     auto-closed by `resolve` (not dismissed/cleared by the user) is re-opened in place so it stays answerable
-    without sending a new banner. When `mute_dismissed` is False, dismissed/cleared records are ignored so
+    and its stale `attention` is cleared (with `attention_gen` bumped) so `attention.check()` can re-interrupt
+    if it still blocks work. When `mute_dismissed` is False, dismissed/cleared records are ignored so
     callers waiting on an answer re-ask instead of stalling. Composed records (`acts`) keep their original `sha`
     so `asks.run_answers` catches stale head-specific buttons instead of executing them on a newer head.
     Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
@@ -500,6 +511,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                 latest["closed"] = None
                 latest.pop("closed_ts", None)
                 latest.pop("user_reopened", None)
+                latest["attention"] = None
+                latest["attention_gen"] = _next_attention_gen(latest)
                 if deadline:
                     latest["deadline"] = deadline
                 else:
@@ -527,7 +540,7 @@ def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
            "question": question, "options": options}
     # one workspace: its situation. Several: what they share (the repo, the step), and each one's own under "workspaces"
     rec |= {f: (v.pop() if len(v := {s[f] for s in sits}) == 1 else None) for f in FIELDS}
-    if ":publish@" in (key or "") and rec.get("worktree_id"):
+    if is_publish_key(key) and rec.get("worktree_id"):
         gen_fn = _hook("fullsend_generation", "fullsend", "generation")
         rec["fs_generation"] = gen_fn({"id": rec["worktree_id"], "branch": rec.get("branch")})
     if len(sits) > 1:
@@ -591,9 +604,159 @@ def _pending_loop(r, rec, *, held=None):
             and (chosen(r) or {}).get("id") in ("park", "fresh"))
 
 
+def _emit_outbox(ev: dict[str, Any]) -> bool:
+    """Append an event to outbox.jsonl without importing greenlight.py. Returns True on success."""
+    state = _state()
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(state, 0o700)
+        path = state / "outbox.jsonl"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab+") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell():
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    fh.write(b"\n")
+            fh.write((json.dumps({"ts": int(time.time())} | ev) + "\n").encode())
+        return True
+    except OSError as exc:
+        diag.event("decisions", op="outbox", **diag.failure(exc))
+        return False
+
+
+def _retire_outbox(
+    rec_id: str,
+    reason: str,
+    *,
+    answered: str | None = None,
+    dismissed: bool = False,
+    superseded: bool = False,
+    superseded_by: str | None = None,
+    chat: str | None = None,
+) -> bool:
+    """Broadcast a record's closure/answer on outbox.jsonl so every surface and client retires it."""
+    if not rec_id:
+        return False
+    ev: dict[str, Any] = {"resolve_record": rec_id, "reason": reason}
+    if answered is not None:
+        ev["answered"] = answered
+    if dismissed:
+        ev["dismissed"] = True
+    if superseded:
+        ev["superseded"] = True
+    if superseded_by:
+        ev["superseded_by"] = superseded_by
+    if chat:
+        ev["chat"] = chat
+    return _emit_outbox(ev)
+
+
+def _chat_asking_paragraph(text: str) -> str:
+    """Return the asking paragraph with whitespace collapsed, preserving every symbol."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    paras = [p.strip() for p in re.split(r"\n\s*\n+", raw) if p.strip()]
+    for para in reversed(paras):
+        if "?" in para:
+            return " ".join(para.split())
+    return " ".join((paras[-1] if paras else raw).split())
+
+
+def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """True only when full question text, asking paragraph, and options match verbatim after collapsing whitespace."""
+    text_a = " ".join(str(old.get("question") or "").split())
+    text_b = " ".join(str(new.get("question") or "").split())
+    if not text_a or text_a != text_b:
+        return False
+    para_a = _chat_asking_paragraph(str(old.get("question") or ""))
+    para_b = _chat_asking_paragraph(str(new.get("question") or ""))
+    opts_a = tuple(" ".join(str(o).split()) for o in (old.get("options") or ()) if str(o).strip())
+    opts_b = tuple(" ".join(str(o).split()) for o in (new.get("options") or ()) if str(o).strip())
+    return bool(para_a and para_a == para_b and opts_a == opts_b)
+
+
+def _supersede_chat_duplicates(recs: list[dict[str, Any]], target: dict[str, Any], *, reason: str = "superseded") -> list[str]:
+    """Close any other open chat question in the same chat that asks the exact same question as `target`."""
+    closed_ids: list[str] = []
+    now_ts = int(time.time())
+    chat = target.get("chat")
+    for r in recs:
+        if r is target or r.get("via") != "chat" or r.get("chat") != chat or not is_open(r):
+            continue
+        if same_chat_question(r, target):
+            r["closed"] = reason
+            r["closed_ts"] = now_ts
+            if reason == "superseded":
+                r["superseded_by"] = target["id"]
+            closed_ids.append(r["id"])
+    return closed_ids
+
+
+def _answered_at(r: dict[str, Any]) -> float:
+    ns = _num(r.get("answered_ns"))
+    if ns is not None and ns > 0:
+        return ns / 1_000_000_000.0
+    return _num(r.get("answered")) or 0.0
+
+
+def chat_already_answered(text: str, *, chat: str | None = None, since: float,
+                          exclude_id: str | None = None, ws: tuple[str, ...] | list[str] = ()) -> bool:
+    """True when the exact same chat question (text, asking paragraph, and options) was already answered at or after `since`."""
+    probe = record(text, "chat", ws=ws, infer_ws=False) | ({"chat": chat} if chat else {})
+    for r in load():
+        if (r.get("via") == "chat" and r.get("chat") == chat and r.get("answer") is not None
+                and (not exclude_id or r.get("id") != exclude_id)
+                and _answered_at(r) >= since and same_chat_question(r, probe)):
+            return True
+    return False
+
+
+def _find_recorded_ping_answer(recs: list[dict[str, Any]], question: str, ans_text: str) -> dict[str, Any] | None:
+    return next((r for r in reversed(recs) if r.get("via") == "ping" and r.get("question") == question and r.get("answer") == ans_text), None)
+
+
+def _publish_recorded_ping_retirement(rec_id: str, ans_text: str) -> bool:
+    """Emit resolve_record under the decisions lock, marking `retired` only after outbox append succeeds."""
+    with book() as recs:
+        prior = next((r for r in reversed(recs) if r.get("id") == rec_id), None)
+        if prior is None or prior.get("retired"):
+            return False
+        if not _retire_outbox(rec_id, "answered", answered=ans_text):
+            return False
+        prior["retired"] = True
+    return True
+
+
+def retire_delivered_ping(message: str) -> str | None:
+    """Emit resolve_record once when Chief starts acting on a ping answer that deliver() already recorded."""
+    m = REPLY_RE.fullmatch(reply_of(message))
+    if not m or not m[2].strip():
+        return None
+    ans_text = m[2].strip()
+    prior = _find_recorded_ping_answer(load(), m[1], ans_text)
+    if prior is None or prior.get("retired"):
+        return None
+    rec_id = str(prior["id"])
+    return rec_id if _publish_recorded_ping_retirement(rec_id, ans_text) else None
+
+
+def _ask_chat_record(rec, chat):
+    """Persist a chat question, superseding any open duplicate in the same chat."""
+    with book() as recs:
+        superseded = _supersede_chat_duplicates(recs, rec)
+        recs.append(rec)
+    for old_id in superseded:
+        _retire_outbox(old_id, "superseded", superseded=True, superseded_by=rec["id"], chat=chat)
+    return rec["id"]
+
+
 def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
     """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
-    chat questions remain independently answerable. The same open ping asked again isn't recorded twice.
+    distinct chat questions remain independently answerable while a repeated chat question supersedes its earlier open copy.
+    The same open ping asked again isn't recorded twice.
     chat: which chat asked (chat.py's CHAT_DIR name, a second L1 window's); None: the main one."""
     rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {}) | (extra or {})
     if via == "ping":
@@ -601,6 +764,8 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
         rec.setdefault("asked", 1)
         rec.setdefault("last_ts", rec["ts"])
         rec.setdefault("repeat", 0)
+    if via == "chat" and not rec.get("loop_breaker"):
+        return _ask_chat_record(rec, chat)
     if via != "ping" and not rec.get("loop_breaker"):
         _append_records([rec])
         return rec["id"]
@@ -674,6 +839,18 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     _pick(r, text)
+    if r.get("via") == "ping" and not is_publish_key(r.get("key")) and not r.get("answered_head") and by_tick(r):
+        pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
+        if pred.get("local_head_sha"):
+            r["answered_head"] = pred["local_head_sha"]
+        elif r.get("worktree_id"):
+            row = next((x for x in rows() if x.get("id") == r["worktree_id"]), None)
+            path = (row or {}).get("path")
+            if path and (Path(path) / ".git").exists():
+                with contextlib.suppress(Exception):
+                    import ping_validity  # noqa: PLC0415
+                    if sha := ping_validity.local_head_sha(path):
+                        r["answered_head"] = sha
     if not enqueue:
         return
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
@@ -686,19 +863,62 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
                 microtick.enqueue(row["path"], "auto_answer" if via in ("auto", "deadline") else "answer", blocking=now, immediate=now)
 
 
+def _follow_superseded_chat(recs, rec, chat):
+    """Follow a superseded chat record's `superseded_by` chain to an exact-match open successor in the same chat."""
+    by_id = {r.get("id"): r for r in recs if r.get("via") == "chat" and r.get("chat") == chat}
+    seen: set[str] = set()
+    cur = rec
+    while cur is not None and not is_open(cur) and cur.get("closed") == "superseded":
+        nxt_id = cur.get("superseded_by")
+        if not isinstance(nxt_id, str) or nxt_id in seen:
+            return None
+        seen.add(nxt_id)
+        cur = by_id.get(nxt_id)
+    if cur is None or not is_open(cur) or not same_chat_question(rec, cur):
+        return None
+    return cur
+
+
+def _quotes(quoted, rec):
+    """Whether the app's text of a question is this record's. The app has the whole reply that asked, the record only its last
+    paragraphs or 1000 characters (chat.py asked_question), and the two may space it differently."""
+    words = rec["question"].split()
+    said = quoted.rsplit(None, len(words)) if words else quoted.split()
+    above = said.pop(0) if len(said) > len(words) > 0 else ""
+    if said == words and (not above or re.match(r"\s*\n\s*\n", quoted[len(above):])):
+        return True  # all of it, or whole paragraphs above it: half its sentence is another question
+    # cut short, maybe inside a word; the options count too, and a few characters go as they are split off
+    cut = len(rec["question"]) + sum(len(o) + 3 for o in rec.get("options") or []) >= 950
+    return cut and len(said) == len(words) and said[1:] == words[1:] and said[0].endswith(words[0])
+
+
+def _card_answer(message, start, rec):
+    """What a reply says under this record's question, quoted from `start`, else None. The quote may hold quotes and newlines itself."""
+    far = 4 * len(rec["question"]) + 1000  # its end is enough: a long message with many ends isn't read whole for each
+    for end in re.compile(r'"\)\n').finditer(message, start):
+        if _quotes(message[max(start, end.start() - far):end.start()], rec):
+            return message[end.end():].strip() or None
+    return None
+
+
 def chat_reply_target(message, recs=None, chat=None):
-    """Find the exact open chat card named by a reply, including repeated wording."""
+    """Find the exact open chat card named by a reply, including repeated wording and superseded successors."""
     match = re.search(r'(?m)^\(Replying to your chat question #(\d{1,5})(?:@([0-9a-f]+-[0-9a-f]+))?: "', message)
     if not match:
         return None
     if recs is None:
         recs = load()
+    if match[2]:
+        named = next((r for r in recs if r.get("via") == "chat" and r.get("chat") == chat and r.get("id") == match[2]), None)
+        answer = _card_answer(message, match.end(), named) if named else None
+        if named is None or answer is None:
+            return None
+        target = named if is_open(named) else _follow_superseded_chat(recs, named, chat)
+        return (target, answer) if target is not None else None
     waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]
     candidates = [(r, message[match.start() + len(head):].strip()) for r in waiting
                   if message.startswith(head := f'{match[0]}{r["question"]}")\n', match.start())
                   and message[len(head) + match.start():].strip()]
-    if match[2]:
-        return next(((r, answer) for r, answer in candidates if r["id"] == match[2]), None)
     index = int(match[1]) - 1
     return candidates[index] if 0 <= index < len(candidates) else None
 
@@ -714,13 +934,43 @@ def _quoted(message, prefix, recs):
     return None
 
 
+DRAGGED_HEAD = "The user dragged these workspaces from the dashboard into the chat; this message is about them:\n"
+BUTTON = "(Greenlight's button, not typed by the user"  # DashboardBridge.swift askChief: Diagnose, Ask Chief…, Change…
+
+
 def reply_of(message):
     """A chat message without the app's own notes above a reply ("(Greenlight, not typed by the user: …)" lines: where the user
-    was, voice). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
-    lines = message.strip().split("\n")
-    while len(lines) > 1 and lines[0].startswith("(Greenlight") and not lines[0].startswith(tuple(REPLY.values())):
-        lines.pop(0)
-    return "\n".join(lines)
+    was, voice, dragged workspaces). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
+    text = message.strip()
+    while True:
+        end = "\n\n" if text.startswith(DRAGGED_HEAD) else "\n" if text.startswith(("(Greenlight", "(Voice mode: ")) else None
+        if end is None or end not in text:
+            return text
+        text = text.partition(end)[2].lstrip("\n")
+
+
+def button_prompt(message):
+    """True for a dashboard button's prompt to Chief: the user's click, but never their answer to an open question."""
+    return BUTTON in message.strip().removesuffix(reply_of(message))
+
+
+def open_chat(chat, recs=None):
+    """One chat's open questions, oldest first. Another window's Chief asked its own."""
+    return [r for r in (load() if recs is None else recs) if r.get("via") == "chat" and is_open(r) and r.get("chat") == chat]
+
+
+def chat_pick(message, recs=None, chat=None):
+    """(question, answer) when a message clearly answers one of this chat's open questions: a reply on its card, or, typed or
+    spoken, exactly an option of the newest one (any case or closing punctuation, but "Merge it?" asks back). Anything else is for
+    Chief to mark."""
+    message = reply_of(message)
+    if re.search(r'(?m)^\(Replying to your chat question #', message):
+        return chat_reply_target(message, recs, chat)
+    message = message.partition("\n\nAPPROVED RUN:")[0]
+    plain = lambda t: " ".join(t.lower().split()).rstrip(" .!,;:")
+    waiting = open_chat(chat, recs) if plain(message) else []
+    option = next((o for o in waiting[-1].get("options") or [] if plain(o) == plain(message)), None) if waiting else None
+    return (waiting[-1], option) if option else None
 
 
 def _said(act):
@@ -741,75 +991,6 @@ def _stale_diagnostic(rec):
             return str(exc)
         raise
     return None
-
-
-_REVIEW_RUNNING_TTL = 60  # reclaim a crashed/SIGKILLed fleet-review running claim after 60 s
-
-
-def _match_review_proposal(rec, answer):
-    """Match a one-tap answer against a fleet-review Desk item's review_proposals list."""
-    props = rec.get("review_proposals")
-    if rec.get("kind") != "fleet-review" or not isinstance(props, list):
-        return None
-    norm = " ".join(str(answer or "").lower().split())
-    return next((p for p in props if isinstance(p, dict) and " ".join(str(p.get("label") or "").lower().split()) == norm), None)
-
-
-def _reset_review_claim(r):
-    """Release a fleet-review Desk item's answer and running claim fields."""
-    r["answer"] = r["answered"] = r["answered_ns"] = r["answer_via"] = r["choice"] = None
-    r.pop("did", None)
-    r.pop("did_at", None)
-    r.pop("did_token", None)
-
-
-def _clear_stale_review_claim(r):
-    """Release an abandoned fleet-review 'running' claim left behind by a crash/SIGKILL."""
-    if r.get("kind") != "fleet-review" or r.get("did") != "running":
-        return
-    did_at = r.get("did_at")
-    if isinstance(did_at, (int, float)) and time.time() - did_at < _REVIEW_RUNNING_TTL:
-        return
-    _reset_review_claim(r)
-
-
-def _deliver_fleet_review(rec_id, review_act, token):
-    """Execute one tapped weekly fleet-review proposal synchronously and record the result if still claim owner."""
-    try:
-        import fleet_review  # noqa: PLC0415
-        prop_arg = review_act.get("proposal") if isinstance(review_act.get("proposal"), dict) else str(review_act.get("proposal_id") or "")
-        res = fleet_review.apply_proposal(prop_arg, state=_state())
-    except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
-        res = {"ok": False, "error": str(exc)[:200]}
-    ok = bool(res.get("ok"))
-    said = str(res.get("summary") or "Applied.") if ok else str(res.get("error") or "could not apply proposal")
-    with book() as recs:
-        target = next((x for x in recs if x["id"] == rec_id), None)
-        if target is not None and target.get("did") == "running" and target.get("did_token") == token:
-            if ok:
-                target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
-                target.pop("did_token", None)
-            else:
-                _reset_review_claim(target)
-    return {"did": "tick", "id": rec_id, "said": said, "agent": False} if ok else {"did": "failed", "id": rec_id, "why": said}
-
-
-def _claim_review_act(r, answer, via):
-    """If `r` is a fleet-review Desk item and `answer` matches a proposal button, claim it or return an early response."""
-    review_act = _match_review_proposal(r, answer)
-    if review_act is None:
-        return None, None
-    if r.get("did") == "done":
-        return None, {"did": "tick", "id": r["id"], "said": str(r.get("did_said") or "Done."), "agent": False}
-    if r.get("did") == "running":
-        return None, {"did": "tick", "id": r["id"], "said": "Already applying.", "agent": False}
-    settle(r, answer, via)
-    if review_act.get("action") == "dismiss":
-        r.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
-        return None, {"did": "tick", "id": r["id"], "said": "Dismissed.", "agent": False}
-    token = secrets.token_hex(8)
-    r.update(did="running", did_at=int(time.time()), did_token=token)
-    return (r["id"], review_act, token), None
 
 
 def _apply_promotion_reply(r, answer, via):
@@ -893,35 +1074,29 @@ def land(find, via, device=None, *, tick_only=False, held_why=None):
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
     late, not a retry, or both would have Chief act on them. tick_only: refuse instead of settling when no tick can carry it out."""
-    claimed_review = None
     promo_done = None
     act, tick, drain = None, False, False
+    reason = "answered on your phone" if device else "answered"
     with book() as recs:
         found = find(recs)
         if isinstance(found, dict):
             return found
         r, answer = found
-        if not tick_only:
-            _clear_stale_review_claim(r)
         if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        if not tick_only:
-            claimed_review, early = _claim_review_act(r, answer, via)
-            if early is not None:
-                return early
-            if claimed_review is None and (promo := _apply_promotion_reply(r, answer, via)) is not None:
-                promo_done = (r["id"], promo[0], promo[1])
-        if claimed_review is None and promo_done is None:
+        if not tick_only and (promo := _apply_promotion_reply(r, answer, via)) is not None:
+            promo_done = (r["id"], promo[0], promo[1])
+        if promo_done is None:
             early, act, tick, drain = _settle_or_hold(r, answer, via, device, tick_only, held_why)
             if early is not None:
                 return early
-    if claimed_review is not None:
-        return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
         rid, said = _finish_promotion(promo_done)
+        _retire_outbox(rid, reason, answered=answer)
         return {"did": "tick", "id": rid, "said": said, "agent": False}
     if not tick:
         return {"did": "chief", "id": r["id"]}
+    _retire_outbox(r["id"], reason, answered=answer)
     if drain:
         with contextlib.suppress(Exception):
             import auto  # noqa: PLC0415
@@ -938,37 +1113,47 @@ def tick_answer(message):
     if not via:
         return None
     promo_done = None
+    settled_id = settled_ans = None
     with book() as recs:
         hit = _quoted(message, prefix, recs)
         if not hit or not is_open(hit[0]):
             return None
         if (promo := _apply_promotion_reply(hit[0], hit[1], via)) is not None:
             promo_done = (hit[0]["id"], promo[0], promo[1])
+            settled_ans = hit[1]
         else:
             if not microtick.orchestrator_enabled() or not by_tick(_pick(dict(hit[0]), hit[1])):
                 return None
             settle(hit[0], hit[1], via)
+            settled_id, settled_ans = hit[0]["id"], hit[1]
             act = chosen(hit[0])
     if promo_done is not None:
-        return _finish_promotion(promo_done)[1]
+        rid, said = _finish_promotion(promo_done)
+        _retire_outbox(rid, "answered", answered=settled_ans)
+        return said
+    if settled_id:
+        _retire_outbox(settled_id, "answered", answered=settled_ans)
     return _said(act)
+
+
+def _retire_chat_answer(r: dict[str, Any], dups: list[str], chat: str | None) -> dict[str, Any]:
+    _retire_outbox(r["id"], "answered", answered=r["answer"], chat=chat)
+    for old_id in dups:
+        _retire_outbox(old_id, "superseded", superseded=True, superseded_by=r["id"], chat=chat)
+    return r
 
 
 def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
-    message = reply_of(message)
-    if re.search(r'(?m)^\(Replying to your chat question #', message):
-        with book() as recs:
-            target = chat_reply_target(message, recs, chat)
-            if target:
-                r, answer = target
-                settle(r, answer, "chat")
-                return r
+    if button_prompt(message):
         return None
+    message = reply_of(message)
     for via, prefix in REPLY.items():
         if not message.startswith(prefix):
             continue
+        delivered_hit: tuple[str, str] | None = None
+        settled_ping: dict[str, Any] | None = None
         with book() as recs:
             if hit := _quoted(message, prefix, recs):
                 if _stale_diagnostic(hit[0]):
@@ -977,22 +1162,146 @@ def heard(message, chat=None):
                 settle(hit[0], hit[1], via)
                 if late and (hit[0].get("acts") or hit[0].get("kind") in ("promotion", "demotion")):  # closed before you answered: never carried out
                     hit[0]["did"] = "late"
-                return hit[0]
-            m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
-            if not m or not m[2].strip():
-                return None
-            if any(r["via"] == "ping" and r["question"] == m[1] and r["answer"] == m[2].strip() for r in recs):
-                return None  # the app's deliver() recorded it before this turn
-            r = record(m[1], "ping")
-            settle(r, m[2].strip(), via)
-            recs.append(r)
-            return r
-    with book() as recs:  # typing (or a chip) answers the open chat question, as in the app's submit()
-        waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]  # this chat's: another window's Chief asked its own
-        if not waiting or not message:
+                settled_ping = hit[0]
+            else:
+                m = REPLY_RE.fullmatch(message)  # asked before this record existed: keep the answer anyway
+                if not m or not m[2].strip():
+                    return None
+                ans_text = m[2].strip()
+                prior = _find_recorded_ping_answer(recs, m[1], ans_text)
+                if prior is not None:
+                    if not prior.get("retired") and _retire_outbox(str(prior["id"]), "answered", answered=ans_text):
+                        prior["retired"] = True
+                    delivered_hit = (str(prior["id"]), ans_text)
+                else:
+                    r = record(m[1], "ping")
+                    settle(r, ans_text, via)
+                    recs.append(r)
+                    settled_ping = r
+        if delivered_hit is not None or settled_ping is None:
+            return None  # deliver() recorded it before this turn (retired under lock above)
+        _retire_outbox(settled_ping["id"], "answered", answered=settled_ping["answer"])
+        return settled_ping
+    with book() as recs:
+        hit = chat_pick(message, recs, chat)
+        if not hit:
             return None
-        settle(waiting[-1], message, "chat")
-        return waiting[-1]
+        r, answer = hit
+        settle(r, answer, "chat")
+        dups = _supersede_chat_duplicates(recs, r)
+    return _retire_chat_answer(r, dups, chat)
+
+
+# Any `[question: …]` line, even a malformed or cut-off one: the app hides them all (StageProtocol.swift staged)
+CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:([^\]\n]*)(\]`?[ \t]*(?:\n|\Z)|\Z)", re.I | re.M)
+_CHAT_ID_RE = re.compile(r"[0-9a-f]+-[0-9a-f]+")
+
+
+def hide_marks(text):
+    """`text` without its `[question: …]` lines outside code, nor a last one cut short, nor a second gap where one stood between
+    blank lines, as the app's hideQuestionMarks does. Stage blocks are out already."""
+    out: list[str] = []
+    fence, hid = "", False
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        m = re.match(r"[ \t]*(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        elif (mark := CHAT_MARK_RE.fullmatch(line)) and (mark[2] or i == len(lines) - 1):
+            hid = True
+            continue
+        elif hid and not line.strip() and not (out and out[-1].strip()):
+            continue
+        hid = False
+        out.append(line)
+    return "\n".join(out)
+
+
+_STAGE_OPEN_RE = re.compile(r"(?<!`)```[ \t]*stage[ \t]*(?=$|\{)", re.I)
+
+
+def _outside_code(text):
+    """The text without its fenced code blocks and stage blocks. A stage block may start and end inside a line, as in the app
+    (StageProtocol.swift staged): it ends at the first ``` that isn't in a string. A ```stage that starts no block is only words,
+    and so is one line that opens and closes its own backticks."""
+    out, fence, before, rest = [], "", "", text.split("\n")[::-1]
+    while rest:
+        line = rest.pop()
+        m = re.match(r"[ \t]*(`{3,}|~{3,})(.*)", line)
+        if fence == "stage":
+            end = next((e.end() for e in re.finditer("```", line) if line.count('"', 0, e.start()) % 2 == 0), None)
+            if end is not None:
+                fence = ""
+                rest.append(before + line[end:])
+        elif fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+        elif stage := _STAGE_OPEN_RE.search(line):
+            fence, before = "stage", line[:stage.start()]
+            rest.append(line[stage.end():])
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _mark_ids(mark, what):
+    """The ids after `what` in one mark, say `answered 1a-1, 2b-2 and replaced 3c-3`. None of them if it says anything else, say
+    "not answered 1a-1" or "answered 1a-1, replaced"."""
+    named: dict[str, set[str]] = {}
+    word = ""
+    for part in re.split(r"[\s,;:&#]+", mark.lower()):
+        if part in ("answered", "replaced") and (not word or named[word]):
+            word = part
+            named.setdefault(word, set())
+        elif word and _CHAT_ID_RE.fullmatch(part):
+            named[word].add(part)
+        elif part not in ("", "and"):
+            return set()
+    return named.get(what, set()) if word and named[word] else set()
+
+
+def _marked(reply, what):
+    """The ids a reply's closed marks name as `what`, one or several on a line. One shown in a code block is an example."""
+    marks = [m[1] for m in CHAT_MARK_RE.finditer(_outside_code(reply or "")) if m[2]]
+    return set().union(*(_mark_ids(mark, what) for mark in marks))
+
+
+def chat_marked(reply, message, chat=None):
+    """Settle the open questions Chief's reply says the user's message answered in their own words (`[question: answered ID]`).
+    Returns the last one settled, else None."""
+    ids, answer = _marked(reply, "answered"), reply_of(message).partition("\n\nAPPROVED RUN:")[0].strip()
+    done = []
+    if not ids or not answer or button_prompt(message):
+        return None
+    with book() as recs:
+        for r in open_chat(chat, recs):
+            if r["id"] in ids and is_open(r):  # still: an exact copy above may have closed it
+                settle(r, answer, "chat")
+                done.append((r, _supersede_chat_duplicates(recs, r)))
+    for r, dups in done:
+        _retire_chat_answer(r, dups, chat)
+    return done[-1][0] if done else None
+
+
+def chat_replaced(reply, new_id, chat=None):
+    """Close the open questions Chief's reply says its new one takes the place of (`[question: replaced ID]`). Returns their ids."""
+    ids = _marked(reply, "replaced") - {new_id}
+    gone: list[str] = []
+    if not ids:
+        return gone
+    with book() as recs:
+        for r in open_chat(chat, recs):
+            if r["id"] in ids:
+                r.update(closed="superseded", closed_ts=int(time.time()), superseded_by=new_id)
+                gone.append(r["id"])
+    for old_id in gone:
+        _retire_outbox(old_id, "superseded", superseded=True, superseded_by=new_id, chat=chat)
+    return gone
 
 
 # the app's own turns (Greenlight.swift checkIn and watchTurn): their questions are the proactive kinds autonomy.py gates
@@ -1016,8 +1325,10 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
     """The inbox's ✕ on a question: close its open record as dismissed (autonomy.py's gate counts it against its kind).
     reason "cleared": the inbox's Clear all, which the gate doesn't count."""
     question = split_options(text)[0]
+    dups: list[str] = []
     with book() as recs:
-        matches = [r for r in recs if is_open(r) and r["via"] == ("ping" if ping else "chat") and r["question"] == question
+        matches = [r for r in recs if is_open(r) and r["via"] == ("ping" if ping else "chat")
+                   and (r["question"] == question or not ping and r["id"] == decision_id and _quotes(question, r))
                    and ((ping and r["key"] == key) or (not ping and r.get("chat") == chat))]
         target = (next((r for r in matches if r["id"] == decision_id), None) if decision_id is not None
                   else matches[ordinal - 1] if isinstance(ordinal, int) and 0 < ordinal <= len(matches)
@@ -1025,7 +1336,13 @@ def dismiss(text, key=None, ping=True, chat=None, reason="dismissed", decision_i
         if target:
             target["closed"] = reason
             target["closed_ts"] = int(time.time())
-            return target
+            if not ping and decision_id is None and not ordinal:
+                dups = _supersede_chat_duplicates(recs, target, reason=reason)
+    if target:
+        _retire_outbox(target["id"], reason, dismissed=True, chat=chat if not ping else None)
+        for old_id in dups:
+            _retire_outbox(old_id, reason, dismissed=True, chat=chat)
+        return target
     return None
 
 
@@ -1774,12 +2091,16 @@ def resolve(key, why, withdraw=None):
     return keys
 
 
-def forget_chat(chat=None):
-    """The chat was cleared (`chat.py new`): its open questions went with it."""
+def forget_chat(chat=None, *, reason="chat cleared", ids=None):
+    """Close open chat questions (on `chat.py new` or when a pending question goes stale); ids: only these."""
+    closed_ids: list[str] = []
     with book() as recs:
-        for r in recs:
-            if is_open(r) and r["via"] == "chat" and r.get("chat") == chat:
-                r["closed"] = "resolved: chat cleared"
+        for r in open_chat(chat, recs):
+            if ids is None or r["id"] in ids:
+                r["closed"] = f"resolved: {reason}"
+                closed_ids.append(r["id"])
+    for rid in closed_ids:
+        _retire_outbox(rid, reason, chat=chat)
 
 
 def quiet(fn, *args, **kw):
@@ -1930,6 +2251,8 @@ def reopen_record(record_id=None, *, key=None, text=None):
                 target["closed"] = None
                 target.pop("closed_ts", None)
                 target.pop("valid_while", None)
+                target["attention"] = None
+                target["attention_gen"] = _next_attention_gen(target)
                 target["user_reopened"] = True
                 target["last_ts"] = now_ts
                 return {"ok": True, "id": target["id"], "key": tkey}

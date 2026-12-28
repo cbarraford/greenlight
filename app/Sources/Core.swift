@@ -129,6 +129,14 @@ final class Core: ObservableObject {
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
+    @Published var stepInView: String?  // the step just picked on a line map (PickedStep.place): the transcript scrolls to it
+    /// Puts away the step picked on the active run's line map; true if it was in view (another look may have taken the map's place).
+    @discardableResult
+    func clearPickedStep() -> Bool {
+        guard let r = run, let i = r.picked else { return false }
+        r.picked = nil; stepInView = nil
+        return r.steps.indices.contains(i) && RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
+    }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
@@ -375,7 +383,6 @@ final class Core: ObservableObject {
         if pb.availableType(from: [.fileURL]) == nil && pb.string(forType: .string) != nil { return false }  // text pastes as text
         return dropped(pb)
     }
-    @Published var typeTick = 0  // bumped to put the keys in the composer (Runway's "New goal…")
     @Published var input = "" { didSet { if !recalling { hp = -1; saveDraft() } } }  // typing over a recalled prompt makes it the draft
     // Prompt history (forwarded to shared AppSettings)
     var sent: [Sent] { get { settings.sent } set { settings.sent = newValue } }
@@ -478,7 +485,7 @@ final class Core: ObservableObject {
     }
     /// Buttons pressed since Chief's last turn (acted), oldest first. The next turn takes them (start), and gives them back if it fails.
     var doneSince: [String] = []
-    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the first 8000 characters
+    static let doneCap = 12, doneLineMaxBytes = 1024, doneMaxBytes = 8000  // chat.py done_note keeps the newest 8000 characters
     static let doneMore = "- (more buttons before these, not listed)"
     /// Collapses newlines and caps one `--done` line to `limit` UTF-8 bytes so an approval or button payload can't bloat ssh argv.
     static func boundDoneLine(_ line: String, limit: Int = doneLineMaxBytes) -> String {
@@ -617,7 +624,6 @@ final class Core: ObservableObject {
     var settingsOpen: Bool { get { settings.settingsOpen } set { settings.settingsOpen = newValue } }
     var settingsTab: String { get { settings.settingsTab } set { settings.settingsTab = newValue } }
     var settingsRepo: String { get { settings.settingsRepo } set { settings.settingsRepo = newValue } }
-    var orbsHidden: Bool { get { settings.orbsHidden } set { settings.orbsHidden = newValue } }
     var quiet: Bool { get { settings.quiet } set { settings.quiet = newValue } }
     // MARK: away hours (#643, app-only)
     /// --uitest/--unittest pin midday so banner tests never land in the real away window; tests move it to the hour they need.
@@ -816,6 +822,8 @@ final class Core: ObservableObject {
     var reloadFluid: () -> Void = {}
     var onHostBack: () -> Void = {}  // App: the host answered a new connection, so terminals that gave up on it reconnect
     var onAnswer: (_ q: Question, _ text: String, _ state: String, _ why: String?) -> Void = { _, _, _, _ in }  // App: the dashboard's mc.answerState
+    var onQuestionsChanged: () -> Void = {}  // App: sync bell, decisions, Glance, and menubar immediately on any question retirement
+    var onResolveRecord: (_ rid: String, _ host: String, _ answer: String?, _ reason: String, _ dismissed: Bool, _ superseded: Bool, _ ts: Date) -> Void = { _, _, _, _, _, _, _ in }  // App: forward host outbox retirement to L1 windows too
     var customPage: Bool { get { settings.customPage } set { settings.customPage = newValue } }
     var fluidURL: String { get { settings.fluidURL } set { settings.fluidURL = newValue } }
     var proc: Process?
@@ -1278,19 +1286,98 @@ final class Core: ObservableObject {
         else { send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
     }
 
+    private static func normChatText(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func normChatOptions(_ options: [String]) -> [String] {
+        options.map(normChatText).filter { !$0.isEmpty }
+    }
+
+    private static func chatAskingParagraph(_ text: String) -> String {
+        let normalized = text.replacingOccurrences(of: #"\n[ \t]*\n+"#, with: "\n\n", options: .regularExpression)
+        let paras = normalized.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return normChatText(paras.last(where: { $0.contains("?") }) ?? paras.last ?? text)
+    }
+
+    /// Exact full text, asking paragraph, and options match (whitespace-collapsed only, preserving every symbol).
+    static func sameExactChatQuestion(_ a: Question, _ b: Question) -> Bool {
+        let fullA = normChatText(a.text), fullB = normChatText(b.text)
+        guard !fullA.isEmpty, fullA == fullB else { return false }
+        let paraA = chatAskingParagraph(a.text), paraB = chatAskingParagraph(b.text)
+        return !paraA.isEmpty && paraA == paraB && normChatOptions(a.options) == normChatOptions(b.options)
+    }
+
+    /// Retires open questions matching `predicate`, clearing away holds, replying state, and retracting their banners.
+    @discardableResult
+    private func retireOpenQuestions(where predicate: (Question) -> Bool, as finalAnswer: String,
+                                     answeredAt: Date? = nil, settleDeskAt: Date? = nil,
+                                     extraRetract: [String] = []) -> Bool {
+        var toRetract = extraRetract
+        var changed = false
+        for i in questions.indices where questions[i].answer == nil && predicate(questions[i]) {
+            questions[i].answer = finalAnswer
+            if let answeredAt { questions[i].answeredAt = answeredAt }
+            questions[i].awayHeldAt = nil
+            heldBanners.removeAll { $0.questionID == questions[i].id }
+            toRetract.append(contentsOf: bannerIDs(for: questions[i]))
+            if replyingTo == questions[i].id { replyingTo = nil; replyText = "" }
+            if let settleDeskAt, questions[i].inQueue { noteDeskSettled(at: settleDeskAt) }
+            changed = true
+        }
+        if !toRetract.isEmpty { retractBanners(toRetract) }
+        return changed
+    }
+
+    /// Retires any open chat duplicate listed in `supersededIDs` or matching `target` verbatim on `h`, retracting its banners.
+    @discardableResult
+    private func supersedeChatDuplicates(matching target: Question, on h: String, supersededIDs: Set<String> = []) -> Bool {
+        retireOpenQuestions(where: { q in
+            !q.ping && q.id != target.id && sameHost(askedOn(q), h)
+                && (q.decisionID.map { supersededIDs.contains($0) } == true || Self.sameExactChatQuestion(q, target))
+        }, as: "(superseded)")
+    }
+
+    /// Retires any open ping or chat question matching a backend decision record ID (from outbox `resolve_record`).
+    @discardableResult
+    func retireRecord(_ rid: String, on h: String, answer: String?, reason: String, dismissed: Bool, superseded: Bool, ts: Date = Date()) -> Bool {
+        let finalAnswer: String
+        if superseded { finalAnswer = "(superseded)" }
+        else if dismissed { finalAnswer = "(dismissed)" }
+        else if let answer, !answer.isEmpty { finalAnswer = answer }
+        else { finalAnswer = "(resolved: \(reason))" }
+        let matches: (Question) -> Bool = { q in
+            sameHost(self.askedOn(q), h) && ((q.ping && q.record == rid) || (!q.ping && q.decisionID == rid))
+        }
+        // Never poison an in-flight queued chat answer when its question is superseded: if the queued turn fails, answerBack reopens it so a retry reaches the successor.
+        closeSending(where: { matches($0) && !(superseded && !$0.ping) }, as: finalAnswer)
+        unmarkEarlierSends(where: matches)
+        // Remote outbox resolutions carry no local answeredAt (host `question_status == "already_answered"` is authoritative for remote mid-turn answers, preventing delayed events from suppressing a fresh question).
+        let changed = retireOpenQuestions(where: matches, as: finalAnswer, answeredAt: nil, settleDeskAt: ts)
+        if changed { onQuestionsChanged() }
+        return changed
+    }
+
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     /// `replyTo`: when an L1 window (or a banner routed to one) answers an outbox ping held by `greenlight`, its chat note/turn goes to that window's Chief.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true, replyTo targetCore: Core? = nil) {
         onActive()
         let same = questions.filter { !$0.ping && $0.answer == nil && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = (same.firstIndex { $0.id == q.id } ?? 0) + 1
+        let now = Date()
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == nil {
-            if q.ping && (doSend || text != "(dismissed)") { questions[i].sending = PendingAnswer(since: Date(), heldAt: questions[i].awayHeldAt) }  // a quit mid-send reconciles
+            if q.ping && (doSend || text != "(dismissed)") { questions[i].sending = PendingAnswer(since: now, heldAt: questions[i].awayHeldAt) }  // a quit mid-send reconciles
             questions[i].answer = text
+            if text != "(dismissed)" && text != "(superseded)" { questions[i].answeredAt = now }
             questions[i].awayHeldAt = nil
         }
         let savedHeld = heldBanners.first { $0.questionID == q.id }
         retractBanners(bannerIDs(for: q))
+        if !q.ping && (doSend || text != "(dismissed)") {
+            supersedeChatDuplicates(matching: q, on: askedOn(q))
+        }
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answerSeq += 1
@@ -1300,6 +1387,7 @@ final class Core: ObservableObject {
                 answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
             }
         }
+        onQuestionsChanged()
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         let chatTarget = targetCore.flatMap { ($0 !== self && !$0.closed) ? $0 : nil }
         if doSend {
@@ -1380,6 +1468,7 @@ final class Core: ObservableObject {
         retractBanners(w.flatMap { bannerIDs(for: $0) })
         questions = questions.map { var q = $0; if ids.contains(q.id) { q.answer = "(dismissed)"; q.awayHeldAt = nil }; return q }  // one write, not one per question
         replyingTo = nil; replyText = ""; inboxConfirm = false; inboxPick = nil
+        if !ids.isEmpty { onQuestionsChanged() }
         if !selftest { dismissOn(w, "cleared") }
     }
     /// Tells each asking host's decisions.jsonl which of its questions were dismissed (a ping from this Mac's outbox closes here).
@@ -1642,11 +1731,17 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
-        if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
+        let q = t.isEmpty ? nil : openChatQuestion
+        let option = q.flatMap { pickedOption($0.options, t) }
+        let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
+        let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
+        if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false); settleAnswer(q.id) }; send(t, files: fs) }  // with files: no answerBack
+        // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
+        // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
+        let newest = replies.last { $0.asksPlainly || $0.questionExpired || question(for: $0).map { $0.answer == nil } ?? false }
+        if let q, let option, fs.isEmpty, newest?.options.isEmpty != true { answer(q, option) } else { send(t, files: fs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -1973,7 +2068,7 @@ final class Core: ObservableObject {
             if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
             guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2011,7 +2106,7 @@ final class Core: ObservableObject {
                 self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
                 return
             }
-            self.lost(r, result.exitCode)
+            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2024,7 +2119,7 @@ final class Core: ObservableObject {
     /// The connection ended before the reply. Quitting: the turn goes on, and the next launch follows it. A dropped connection:
     /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
     /// calling it lost; even then its id stays, so the next launch picks the reply up.
-    private func lost(_ r: Run, _ code: Int32) {
+    private func lost(_ r: Run, _ code: Int32, stderrClass: String) {
         if Core.quitting { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
@@ -2037,18 +2132,75 @@ final class Core: ObservableObject {
             return
         }
         if !r.stopping, let id = r.turnId { savePending(r, id, as: lostKey) }  // still running there: the next launch follows it
-        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code))
+        finish(r, ok: false, text: r.stopping ? "Stopped." : Core.lostText(r.runHost, code, stderrClass: stderrClass))
     }
 
-    /// Why a turn ended without its reply: a Mac with no greenlight to run gets the fix, not a dropped-connection notice.
-    static func lostText(_ h: String, _ code: Int32, server: String = host) -> String {
-        if code == misfit { return "This app and the Greenlight on \(hostDisplayName(h)) are different versions. Help › Set Up Greenlight says which one to update." }
+    /// Classifies a turn process's stderr for `lostText`. For exit 255 (SSH), scans newest-line-first with OpenSSH-specific
+    /// phrases rather than `Diag.classify`'s broader HTTP/CLI telemetry regexes so hostnames like `login.example.com` or
+    /// pre-auth banners don't disguise a network, timeout, or mux failure as an authentication error. A trailing proxy-close
+    /// line (`Connection closed by UNKNOWN port 65535`, and any `kex_exchange_identification` close before it) falls back to
+    /// `"network"` only when no other non-blank diagnostic sits above it; any classified cause above it wins, and an
+    /// unclassified error above it returns `"other"` instead of blaming a lost connection.
+    static func exitStderrClass(_ stderrTail: String, code: Int32) -> String {
+        guard code == 255 else { return Diag.classify(stderrTail) }
+        if stderrTail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "none" }
+        let opts: String.CompareOptions = [.regularExpression, .caseInsensitive]
+        let sshClasses: [(String, String)] = [
+            ("ssh_mux", "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"),
+            ("timeout", "\\btimed? +out\\b|\\btimeout,|not responding"),
+            ("auth", "permission denied \\([^)]*\\)|permission denied, please try again|host key verification failed|remote host identification has changed|too many authentication failures|no more authentication methods to try|authentication failed"),
+            ("network", "could not resolve|name or service not known|nodename nor servname|no such host|no route to host|connection (?:reset|refused|closed)|closed by remote|network is (?:unreachable|down)|network dropped connection|software caused connection abort|can(?:'t|not) assign requested address|host is unreachable|host is down|unexpected eof|broken pipe"),
+        ]
+        let proxyClose = "Connection closed by UNKNOWN port 65535"
+        let kexClose = "kex_exchange_identification: Connection closed by remote host"
+        var sawProxyClose = false, sawUnmatched = false
+        for line in stderrTail.split(whereSeparator: \.isNewline).reversed() {
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+            if line.range(of: proxyClose, options: .caseInsensitive) != nil {
+                sawProxyClose = true
+                continue
+            }
+            if sawProxyClose, line.range(of: kexClose, options: .caseInsensitive) != nil {
+                continue
+            }
+            for (cls, pattern) in sshClasses where line.range(of: pattern, options: opts) != nil {
+                return cls
+            }
+            sawUnmatched = true
+        }
+        return (sawProxyClose && !sawUnmatched) ? "network" : "other"
+    }
+
+    /// Why a turn ended without its reply: a Mac with no greenlight to run, a full disk, a script traceback, or an ssh exit
+    /// (255) classified by its stderr (mux, auth, timeout, network, or unexplained ssh failure) each get their own message.
+    static func lostText(_ h: String, _ code: Int32, stderrClass: String = "none", server: String = host) -> String {
+        let name = hostDisplayName(h)
+        if code == misfit { return "This app and the Greenlight on \(name) are different versions. Help › Set Up Greenlight says which one to update." }
         if isLocalHost(h) && !isLocalHost(server) && (code == localBackendMissing || (code == 2 && !FileManager.default.fileExists(
             atPath: (hostPaths(for: h, defaultHost: server).code as NSString).expandingTildeInPath + "/scripts/chat.py"))) {
             return "Greenlight's scripts aren't on this Mac, and copying them from \(server) failed (exit \(code)). "
                 + "Check that this Mac can ssh to \(server), or set localGreenlightCode to a greenlight checkout here."
         }
-        return "Lost the connection to \(hostDisplayName(h)) (exit \(code))."
+        if (1..<128).contains(code) {
+            if stderrClass == "disk_full" {
+                let who = isLocalHost(h) ? "This Mac" : name
+                return "\(who)'s disk is full. Free some space and send again."
+            }
+            if stderrClass == "traceback" {
+                return "Greenlight's script failed on \(name) (exit \(code))."
+            }
+        }
+        if code == 255 {
+            if isLocalHost(h) { return "Greenlight's script failed on \(name) (exit 255)." }
+            switch stderrClass {
+            case "network": return "Lost the connection to \(name) (exit 255)."
+            case "timeout": return "Connection to \(name) timed out (exit 255)."
+            case "ssh_mux": return "The shared SSH connection to \(name) failed (exit 255)."
+            case "auth": return "SSH authentication to \(name) failed (exit 255)."
+            default: return "SSH to \(name) failed (exit 255)."
+            }
+        }
+        return "Lost the connection to \(name) (exit \(code))."
     }
 
     /// Chief asks for something on the user's screen (scripts/app_ui.py) and waits for the answer. The claim is on the host, so a
@@ -2125,6 +2277,7 @@ final class Core: ObservableObject {
                 r.steps[i].ok = j["ok"] as? Bool ?? true
                 r.steps[i].out = j["out"] as? String ?? ""
                 r.steps[i].end = Date()
+                r.steps[i].screens = (j["screens"] as? [[String: Any]])?.compactMap(AgentScreen.init)
                 let out = j["full"] as? String ?? r.steps[i].out, ok = r.steps[i].ok == true
                 log(.chief, name, ok ? .output : .failed, "\(ok ? "" : "failed · ")\(fmt(Date().timeIntervalSince(r.steps[i].start)))" + (out.isEmpty ? " · no output" : "\n" + out))
             }
@@ -2181,12 +2334,14 @@ final class Core: ObservableObject {
                 if text.isEmpty { text = "Compacted. Context is now \(kfmt(context))." }
             }
             finish(r, ok: ok, text: r.stopping ? "Stopped." : text, questionStatus: j["question_status"] as? String,
-                   questionID: j["question_id"] as? String)
+                   questionID: j["question_id"] as? String,
+                   supersededQuestionIDs: j["superseded_question_ids"] as? [String] ?? [])
         default: break
         }
     }
 
-    func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil) {
+    func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil,
+                supersededQuestionIDs: [String] = []) {
         ud.removeObject(forKey: pendingKey)
         if let a = r.answering {  // a failed turn sends the question back, unless its host already recorded the answer (it stands there)
             let owner = a.owner ?? self
@@ -2213,19 +2368,20 @@ final class Core: ObservableObject {
         }
         var st = staged(text)
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
-        let parts = st.parts, body = st.shown.isEmpty ? "(no reply)" : parts.shown, options = parts.options  // the transcript: the gist, then any [screen] detail
-        let gist = parts.detail == nil ? body : parts.gist
+        let parts = st.parts, options = parts.options, count = ok && !r.stopping ? st.count : nil
+        let body = st.body(count: count)  // the transcript: the gist, then any [screen] detail
+        let gist = parts.detail == nil ? body : parts.gist.isEmpty ? count ?? "" : parts.gist
         let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
         if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
         else if !r.watch && !r.checkIn {  // a failure says the gist, never the detail
             voice.failed(parts.detail == nil ? body : parts.gist.isEmpty ? "It stopped. What it wrote is in the transcript." : parts.gist)
         }
         let onChat = sameHost(r.runHost, chatHost)
-        let m = Msg(.greenlight, body)
-        m.steps = r.steps.map { var s = $0; if s.end == nil { s.end = Date() }; return s }
-        m.duration = Date().timeIntervalSince(r.start)
+        let m = r.reply(body, ok: ok)
         m.options = options
+        m.count = count
         m.questionExpired = st.questionExpired
+        m.asksPlainly = questionStatus == "saved" && options.isEmpty
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
@@ -2236,10 +2392,10 @@ final class Core: ObservableObject {
         if r.pendingApproval == nil {
             expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, r.runHost) })
         }
-        m.failed = !ok
         if drawsCanvas(r, ok: ok, voiceOn: voice.on), let call = canvasCall(st) { canvas.draw(call.f, call.arg); m.canvas = true }  // a typed reply's canvas (#208); voice mode has its stage
         msgs.append(m)
         var chatQ: Question?
+        var suppressedRepeat = st.questionAlreadyAnswered
         let chatVisible = popoverShown()
         let turnKind = r.checkIn ? "check-in" : r.watch ? "watch" : "chat"
         if ok && !options.isEmpty {
@@ -2250,9 +2406,27 @@ final class Core: ObservableObject {
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
             if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
-            questions.append(q); chatQ = q
+            let supersededSet = Set(supersededQuestionIDs)
+            let answeredMidTurn = questions.contains {
+                !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
+                    && ($0.answeredAt ?? .distantPast) >= r.start
+                    && sameHost(askedOn($0), r.runHost)
+                    && Self.sameExactChatQuestion($0, q)
+            }
+            if answeredMidTurn {
+                m.options = []
+                suppressedRepeat = true
+            } else {
+                // Replacement question is open (e.g. relabelled options): close any in-flight queued answers to its superseded copies so answerBack never reopens an obsolete card beside it.
+                if !supersededSet.isEmpty {
+                    closeSending(where: { !$0.ping && sameHost(askedOn($0), r.runHost) && $0.decisionID.map { supersededSet.contains($0) } == true }, as: "(superseded)")
+                }
+                _ = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
+                questions.append(q); chatQ = q
+                onQuestionsChanged()
+            }
         }
-        if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
+        if ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
             picks += 1
             let n = picks
             light([], false)
@@ -2290,8 +2464,9 @@ final class Core: ObservableObject {
             let notifyWs = chatQ?.targetWorkspaces ?? st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             if r.delivery != "board" && inOwnScope(workspaces: notifyWs, pingHost: r.runHost) { missed += 1 }
             let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
+            let allowReply = !st.questionExpired && !suppressedRepeat
             notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
-                   reply: !st.questionExpired, questionID: chatQ?.id, freeform: !st.questionExpired, delivery: r.delivery,
+                   reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
                    pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: (r.checkIn || r.watch) && chatQ?.inQueue == true,
                    workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
         }
@@ -2312,6 +2487,14 @@ final class Core: ObservableObject {
     }
 
     var outboxProc: Process?, localOutboxProc: Process?
+    private var outboxGen = 0, localOutboxGen = 0
+    /// Terminates active outbox tail processes (and their process groups) and invalidates pending reconnect timers.
+    func stopOutbox() {
+        outboxGen &+= 1
+        localOutboxGen &+= 1
+        terminateProcessGroup(outboxProc); outboxProc = nil
+        terminateProcessGroup(localOutboxProc); localOutboxProc = nil
+    }
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
     /// Fewer lines there than were seen: another file (the host was rebuilt), read from its start, or from after the last line
@@ -2320,7 +2503,16 @@ final class Core: ObservableObject {
     /// awk, not wc: a last line without its newline (a killed append) counts, as it does here once the connection drops.
     /// The backlog's end in #start is wc's: that line only comes with its newline.
     func tailOutbox(on h: String = host, home: String? = nil) {
+        guard !Core.quitting else { return }
         let n = seen(h), main = sameHost(h, host)
+        if main {
+            outboxGen &+= 1
+            terminateProcessGroup(outboxProc); outboxProc = nil
+        } else {
+            localOutboxGen &+= 1
+            terminateProcessGroup(localOutboxProc); localOutboxProc = nil
+        }
+        let gen = main ? outboxGen : localOutboxGen
         let dir = home ?? hostPaths(for: h).home
         var prev: String?  // the line before, from #start on
         let tail = [
@@ -2334,16 +2526,21 @@ final class Core: ObservableObject {
         let p = executor.stream(tail,
             on: h, stdin: (ud.string(forKey: Self.lastLineKey(h)) ?? "") + "\n", mux: false,
             onLine: { [weak self] l in
-                guard let self, prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
+                guard let self, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                guard prev != nil || l.hasPrefix("#start ") else { return }  // what a startup file printed when the command never ran
                 // counted past the last full line: the first thing in is the newline a killed append lacked
                 let owed = l.isEmpty && prev?.hasPrefix("#start ") == true && self.seen(h) > self.outboxEnd[hostNorm(h)] ?? 0
                 prev = l
                 if !owed { self.ping(l, from: h) }
             },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
-                self?.outboxExited(h)
-                if main { self?.serverConnected = false; self?.syncConnected() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.tailOutbox(on: h, home: home) }
+                guard let self, !Core.quitting, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                self.outboxExited(h)
+                if main { self.serverConnected = false; self.syncConnected() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                    guard let self, !Core.quitting, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                    self.tailOutbox(on: h, home: home)
+                }
             })
         if main { outboxProc = p } else { localOutboxProc = p }
     }
@@ -2372,33 +2569,22 @@ final class Core: ObservableObject {
         if let k = j["resolve"] as? String {  // greenlight noticed the question no longer applies: close it quietly
             let why = j["why"] as? String ?? "no longer needed"
             let resolvedBid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + k
-            var toRetract = [resolvedBid]
+            let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             closeSending(where: { $0.key == k && mine($0) }, as: "(resolved: \(why))")
             unmarkEarlierSends { $0.key == k && mine($0) }
-            for i in questions.indices where questions[i].answer == nil && questions[i].key == k && mine(questions[i]) {
-                questions[i].answer = "(resolved: \(why))"
-                questions[i].awayHeldAt = nil
-                toRetract.append(bannerKey(for: questions[i]))
-                if replyingTo == questions[i].id { replyingTo = nil }
-                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
+            if retireOpenQuestions(where: { $0.key == k && mine($0) }, as: "(resolved: \(why))", settleDeskAt: ts, extraRetract: [resolvedBid]) {
+                onQuestionsChanged()
             }
-            retractBanners(toRetract)
             return
         }
-        if let rid = j["resolve_record"] as? String {  // keyless deadline closed as stale on the host
+        if let rid = j["resolve_record"] as? String {  // answered, dismissed, superseded, or resolved on the host
             let why = (j["reason"] as? String) ?? "stale"
-            var toRetract = [String]()
-            closeSending(where: { $0.record == rid && mine($0) }, as: "(resolved: \(why))")
-            unmarkEarlierSends { $0.record == rid && mine($0) }
-            for i in questions.indices where questions[i].answer == nil && questions[i].record == rid && mine(questions[i]) {
-                questions[i].answer = "(resolved: \(why))"
-                questions[i].awayHeldAt = nil
-                heldBanners.removeAll { $0.questionID == questions[i].id }
-                toRetract.append(bannerKey(for: questions[i]))
-                if replyingTo == questions[i].id { replyingTo = nil }
-                if questions[i].inQueue { noteDeskSettled(at: (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()) }
-            }
-            retractBanners(toRetract)
+            let answered = j["answered"] as? String
+            let dismissed = j["dismissed"] as? Bool ?? false
+            let superseded = j["superseded"] as? Bool ?? false
+            let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            retireRecord(rid, on: h, answer: answered, reason: why, dismissed: dismissed, superseded: superseded, ts: ts)
+            onResolveRecord(rid, h, answered, why, dismissed, superseded, ts)
             return
         }
         if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
@@ -2468,8 +2654,9 @@ final class Core: ObservableObject {
         for i in questions.indices where questions[i].answer == nil && sameOpen(questions[i]) {
             questions[i].answer = "(superseded)"
             questions[i].awayHeldAt = nil
-            supersededBanners.append(bannerKey(for: questions[i]))
-            if replyingTo == questions[i].id { replyingTo = nil }
+            heldBanners.removeAll { $0.questionID == questions[i].id }
+            supersededBanners.append(contentsOf: bannerIDs(for: questions[i]))
+            if replyingTo == questions[i].id { replyingTo = nil; replyText = "" }
             fresh = false
         }
         let nid = (sameHost(h, host) ? "" : hostNorm(h) + ":") + (key ?? "question:\(text)")  // one banner per host's key
@@ -2608,7 +2795,9 @@ final class Core: ObservableObject {
     }
     private func bannerKey(for q: Question) -> String {
         let h = askedOn(q)
-        return (sameHost(h, host) ? "" : hostNorm(h) + ":") + (q.key ?? "question:\(q.text)")
+        let prefix = sameHost(h, host) ? "" : hostNorm(h) + ":"
+        if !q.ping { return prefix + "chat:\(q.id.uuidString)" }
+        return prefix + (q.key ?? "question:\(q.text)")
     }
 
     func logNotify(pingKind: String, shown: Bool, why: String, reply: Bool) {
@@ -3001,9 +3190,10 @@ final class Core: ObservableObject {
             let owner = p["owner"] as? String ?? ""
             let hidden = p["hidden"] as? Bool ?? false
             if hidden || owner == "parked" { continue }
-            if agentState(p) == "waiting" { boardDecisions += 1 }
+            let wasAsked = asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String))
+            if agentState(p) == "waiting", p["deciding"] as? Bool != true || wasAsked { boardDecisions += 1 }  // deciding: Chief answers it (dqAll)
             if p["steward_drift"] != nil && !(p["steward_drift"] is NSNull) { boardDecisions += 1 }
-            if p["state"] as? String == "raised" && !asked.contains(askedKey(p["name"] as? String ?? "", p["_runHost"] as? String)) { boardDecisions += 1 }
+            if p["state"] as? String == "raised" && !wasAsked { boardDecisions += 1 }
         }
         return actionablePings + openApprovals + boardDecisions
     }

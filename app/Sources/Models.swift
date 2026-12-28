@@ -37,13 +37,54 @@ func fallbackAfterPrimaryChange(from old: String, to new: String, fallback: Stri
     new != "local" && new == fallback ? (old == "local" ? "" : old) : fallback
 }
 
+/// An agent's screen as a step of Chief's read it (chat_norm.py's screens_read): its session, its last rows, what it asks the user.
+struct AgentScreen: Codable, Equatable, Identifiable {
+    let id: String, text: String, ask: String
+    var opens: Bool { !id.hasPrefix("%") }  // a bare tmux pane: no page knows it by its number, so there's nothing to open
+    init(id: String, text: String, ask: String = "") { self.id = id; self.text = text; self.ask = ask }
+    init?(_ j: [String: Any]) {
+        guard let id = j["id"] as? String, let text = j["text"] as? String else { return nil }
+        self.init(id: id, text: text, ask: j["ask"] as? String ?? "")
+    }
+}
+
 struct Step: Identifiable, Codable {
+    enum State: Equatable {
+        case running, done, failed, noResult
+        var label: String {
+            switch self {
+            case .running: return "Running"
+            case .done: return "Done"
+            case .failed: return "Failed"
+            case .noResult: return "No result"
+            }
+        }
+    }
+
     let id: String
     var title: String, detail: String
     var out = ""
     var ok: Bool? = nil
     var start = Date()
     var end: Date? = nil
+    var screens: [AgentScreen]? = nil  // the agents' screens it read; optional: transcripts saved before them still load
+    var state: State {
+        if let ok { return ok ? .done : .failed }
+        return end == nil ? .running : .noResult
+    }
+    var isRunning: Bool { ok == nil && end == nil }
+    var isNoResult: Bool { ok == nil && end != nil }
+    /// The step once its run is over: one still going then never got its result. Under a failed or stopped run it ends failed
+    /// ("interrupted"); under a successful reply it keeps `ok == nil` with `end != nil` so it shows as "no result", never "done".
+    func closed(ok run: Bool, at: Date) -> Step {
+        guard ok == nil else { return self }
+        var s = self; s.end = end ?? at
+        if !run {
+            s.ok = false
+            if out.isEmpty { s.out = "interrupted" }
+        }
+        return s
+    }
 }
 
 final class Msg: ObservableObject, Identifiable {
@@ -55,6 +96,7 @@ final class Msg: ObservableObject, Identifiable {
     var duration: TimeInterval = 0
     var options: [String] = []
     var questionExpired = false
+    var asksPlainly = false  // it asked a question without options, so no card shows it
     var failed = false
     var canvas = false  // this reply drew the chat's canvas (#208): "Updated the canvas" under it
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
@@ -62,20 +104,23 @@ final class Msg: ObservableObject, Identifiable {
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
+    var start: Date? = nil  // when its run began: dots that come together only as the reply lands
+    var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil, asksPlainly: Bool? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count,
+                             asksPlainly: asksPlainly ? true : nil) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
-        steps = s.steps; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
+        steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host
+        host = s.host; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false
     }
 }
 
@@ -101,6 +146,7 @@ struct Question: Codable, Identifiable {
     let ping: Bool
     var ts = Date()
     var answer: String? = nil
+    var answeredAt: Date? = nil  // when the user answered this question (for mid-turn repeat checks); optional so old questions.json decodes
     var decisionID: String? = nil  // the backend record for this chat card; optional for older saved questions
     var key: String? = nil  // the workspace a ping is about; greenlight sends {"resolve": key} when it goes stale
     var ws: [String]? = nil  // workspaces it names (`greenlight.py ping --ws`): the dashboard lifts their hexes while it waits. Optional so old questions.json decodes
@@ -347,6 +393,15 @@ func splitOptions(_ text: String) -> (String, [String]) {
     lines.removeLast()
     return (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
             last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+}
+
+/// The option a typed message is, whatever its case, spacing or closing punctuation (decisions.py chat_pick), else nil. "Merge it?" asks back.
+func pickedOption(_ options: [String], _ text: String) -> String? {
+    let plain = { (s: String) in
+        s.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ").replacingOccurrences(of: #"[ .!,;:]+$"#, with: "", options: .regularExpression)
+    }
+    let t = plain(text)
+    return t.isEmpty ? nil : options.first { plain($0) == t }
 }
 
 /// The watch's diff: workspaces (name -> why) needing the user in this snapshot, and those that weren't in the last one.
@@ -682,9 +737,11 @@ func expandBang(_ v: String, _ last: String) -> String {
 }
 
 final class Run: ObservableObject {
+    let id = UUID()
     let question: String
     let runHost: String
-    let start = Date()
+    var start = Date()  // var: the UI tests' runDemo backdates it
+    @Published var picked: Int?  // the step shown under its line map
     @Published var status: String
     @Published var steps: [Step] = []
     @Published var live = ""
@@ -692,6 +749,7 @@ final class Run: ObservableObject {
     @Published var call = ""  // the latest tool call, Claude Code style: Bash(git status)
     @Published var thinking = false  // the status is a thinking phrase (Mulling…), not something the agent did
     @Published var plan: Plan?  // the agent's own task list, when it keeps one (TodoWrite, codex's todo list)
+    var thinks: Bool { steps.isEmpty && live.isEmpty }  // nothing to show for it yet
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
     var pendingApproval: (card: Msg, decision: String)?
     var gotDone = false, checkIn = false, watch = false
@@ -718,6 +776,13 @@ final class Run: ObservableObject {
     var turnMs: Int?, firstTokenMs: Int?, firstTtsMs: Int?
     var voiceVia = "typed"
     init(_ q: String, on h: String = host) { question = q; runHost = h; status = "Connecting to \(hostDisplayName(h))" }
+    /// Its reply's message, with the record of what it did: the steps, all of them over, and when it ran.
+    func reply(_ body: String, ok: Bool) -> Msg {
+        let m = Msg(.greenlight, body), now = Date()
+        m.steps = steps.map { $0.closed(ok: ok && !stopping, at: now) }
+        m.start = start; m.duration = now.timeIntervalSince(start); m.failed = !ok
+        return m
+    }
 }
 
 /// The agent's task list as chat.py's plan event has it: eta is seconds left at `at`, from this turn's own pace (nil without one).
@@ -736,18 +801,19 @@ func timeLeft(_ s: Double) -> String? {
 /// and no time left (the stage only redraws on events).
 /// Only what the agent's events say: no filler, no time left without a plan that's paced itself.
 func byline(_ r: Run, now: Date, lead: Bool) -> String {
-    let fin = r.steps.filter { $0.ok != nil }, failed = fin.filter { $0.ok == false }.count
+    let fin = r.steps.filter { !$0.isRunning }, failed = fin.filter { $0.ok == false }.count
     var parts = [String]()
     if lead {
         let plan = r.plan.flatMap { $0.title.isEmpty || $0.done >= $0.total ? nil : $0.title }
-        parts.append(r.steps.last { $0.ok == nil }?.title ?? (r.thinking ? plan ?? "Thinking" : r.status))  // parallel calls: the newest still going
+        parts.append(r.steps.last { $0.isRunning }?.title ?? (r.thinking ? plan ?? "Thinking" : r.status))  // parallel calls: the newest still going
     }
     if let p = r.plan, p.total > 0 { parts.append("\(p.done) of \(p.total) tasks done") }
     else if lead && !fin.isEmpty { parts.append("\(fin.count) step\(fin.count == 1 ? "" : "s") done" + (failed > 0 ? ", \(failed) failed" : "")) }
     // the time left only where the clock redraws it (the card); the stage changes only on events, where it would go stale
     if !lead, let p = r.plan, let e = p.eta, let left = timeLeft(e - now.timeIntervalSince(p.at)) { parts.append(left) }
     if let l = fin.max(by: { ($0.end ?? $0.start) < ($1.end ?? $1.start) }), !(lead && parts.first == l.title) {
-        parts.append("\(l.ok == true ? "✓" : "✗") \(l.title.count > 40 ? l.title.prefix(39) + "…" : l.title)")
+        let mark = l.ok == true ? "✓" : l.ok == false ? "✗" : "·"
+        parts.append("\(mark) \(l.title.count > 40 ? l.title.prefix(39) + "…" : l.title)")
     }
     return parts.filter { !$0.isEmpty }.joined(separator: " · ")
 }

@@ -30,6 +30,7 @@ Options: `automerge`
 - Verify UI changes through real user interactions (clicks, keyboard shortcuts, file inputs, drag), never by declaring victory from `page.evaluate()` shortcuts alone; list anything that could not be proven in the PR description and `--unproven`.
 - Once the PR has the `reviewed` label, have your own fix's diff (a verifier send-back, a CI fix, a conflict resolution, a thread fix) reviewed before pushing it, the way the `reviewed` step reviews a fix: one correctness review of that diff alone in a fresh context, picked as that step picks reviewers, never only your own self-review (all three when it adds a file or changes more than about 100 lines), blocking findings fixed, nits optional. List it in the PR. The label stays on; nothing else re-reviews that diff.
 - When fixing a bug that slipped past earlier verification, add a matching trigger to `.greenlight/checklist.md` so that class of bug is caught upstream from then on.
+- Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
 
 ## Checklist
 

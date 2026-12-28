@@ -452,6 +452,7 @@ def secrets(text, diff=False):
 
 TEST_FILE_RE = re.compile(r"(^|/)(tests?|spec|__tests__)/|(_test|_spec|\.test|\.spec)\.\w+$|(^|/)test_[^/]*$")
 WEAK_RE = re.compile(r"\b(skip|xfail|skipIf|skipUnless|pytest\.mark\.skip|t\.Skip|it\.skip|describe\.skip|xit|\.only\(|@Disabled|@Ignore)\b")
+AGENT_FLAG_RE = re.compile(r"(?<![\w-])--dangerously-skip-permissions(?![\w-])")  # Claude's own flag: the "skip" in it skips no test
 ASSERT_RE = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal)\w*)\b")
 
 
@@ -480,7 +481,7 @@ def test_signals(diff):
             add += bool(assertion)
             # An expected string is data. Still flag a directive or call elsewhere on the same line.
             signal = re.sub(r"""(?:==|!=)\s*(["'])skip\1|(["'])skip\2\s*(?:==|!=)""", "", line) if assertion else line
-            if WEAK_RE.search(signal):
+            if WEAK_RE.search(AGENT_FLAG_RE.sub("", signal)):
                 skips.append(f"{f}: {line[1:].strip()[:100]}")
     if not (rm or add or skips):
         return ""
@@ -564,11 +565,22 @@ def _sfx(i):
     return f"@{i + 1}" if i else ""
 
 
-def diff_contexts(goal, diff):
-    """The goal and the diff, in the parts the diff questions ask about: one context per part, in order."""
+def _diff_parts(diff):
+    """The diff as the judges read it: its parts, and what each one that starts mid-file continues."""
     model_diff = redact_secrets(scrub_removed_private_keys(diff))
     ps = parts(model_diff)
-    contexts = part_context(model_diff, ps)
+    return ps, part_context(model_diff, ps)
+
+
+def _has_test_file(piece, continues=""):
+    """Whether any of a part's diff is a test file's, by its old or new name: the names test_signals counts."""
+    headers = re.findall(r"(?m)^diff --git ([^\n]+)", f"{continues}\n{piece}")
+    return any(TEST_FILE_RE.search(name) for h in headers for name in re.split(r" (?=b/)", h.replace('"', "")))
+
+
+def diff_contexts(goal, diff):
+    """The goal and the diff, in the parts the diff questions ask about: one context per part, in order."""
+    ps, contexts = _diff_parts(diff)
     return [f"Goal:\n{goal or '(none given)'}\n\nDiff" + (f" (part {i + 1} of {len(ps)}; judge only this part)" if len(ps) > 1 else "")
             + (f"; continuation of {redact_diff_pii(contexts[i])}" if contexts[i] else "") + f":\n{redact_diff_pii(ps[i])}"
             for i in range(len(ps))]
@@ -592,12 +604,16 @@ def _contract_questions(checks, *, goal="", diff="", safe_old_diff=None, replies
     else:
         sig = ""
     ev["tests_not_weakened"] = sig
+    # The count goes only to the parts with test files: a part without them can't show what the removed lines were, and was blocked
+    # on the number alone. It is still asked the question, and still told of any skip added.
+    counted = [_has_test_file(p, c) for p, c in zip(*_diff_parts(diff), strict=True)] if sig else []
     for i, ctx in enumerate(ctxs):
         if "diff_matches_goal" in checks:
             qs["diff_matches_goal" + _sfx(i)] = {"type": "bool", "question": CONTRACTS["diff_matches_goal"][1], "context": ctx, "evidence": True}
         if "tests_not_weakened" in checks:
+            facts = sig if not sig or counted[i] else sig.partition("\n")[2]
             qs["tests_not_weakened" + _sfx(i)] = {"type": "bool", "question": CONTRACTS["tests_not_weakened"][1],
-                                                  "context": ctx + (f"\n\nFacts about the whole diff's test files:\n{redact_diff_pii(sig)}" if sig else "")}
+                                                  "context": ctx + (f"\n\nFacts about the whole diff's test files:\n{redact_diff_pii(facts)}" if facts else "")}
     for i, rp in enumerate(replies if "thread_truly_addressed" in checks else ()):
         qs[f"thread_truly_addressed#{i}"] = {"type": "bool", "question": CONTRACTS["thread_truly_addressed"][1],
                                              "context": f"Reviewer's thread:\n{rp.get('thread') or '(not given)'}\n\nReply:\n{rp.get('body', '')}"
@@ -1055,7 +1071,11 @@ def create_draft_pr(path, project, forge, branch, target, title, body):
         body_file = Path(tmp) / "body.md"
         body_file.write_text(body)
         if forge == "github":
-            cmd = ["gh", "pr", "create", "--repo", project, "--head", branch, "--base", target, "--draft",
+            import ade_common  # noqa: PLC0415
+            head_arg = branch
+            if (fo := ade_common.fork_origin(path)) and fo[3].lower() == project.lower():
+                head_arg = f"{fo[1].partition('/')[0]}:{branch}"
+            cmd = ["gh", "pr", "create", "--repo", project, "--head", head_arg, "--base", target, "--draft",
                    "--title", title, "--body-file", str(body_file)]
         elif forge == "gitlab":
             cmd = ["glab", "mr", "create", "--repo", project, "--source-branch", branch, "--target-branch", target,
@@ -1110,18 +1130,28 @@ def push_scan_stale(path, row, execute=False):
         return False
     if refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]:
         return True
-    if (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]:
+    t_rem = target_remote(path, row.get("project"), row.get("forge"))
+    if (git(path, "rev-parse", f"{t_rem}/{mr['target_branch']}") or "").strip() != refs[2]:
         return True
     return bool(execute and mr.get("source_branch") and
                 (git(path, "rev-parse", f"refs/remotes/origin/{mr['source_branch']}") or "").strip() != refs[0])
 
 
 def fetch_mr_refs(path, row):
-    """Fetch the MR's target and source branches (or origin's default refs without an MR) into their remote-tracking refs."""
+    """Fetch the MR's target and source branches into their remote-tracking refs (base remote for target, origin for source)."""
     mr = row.get("mr") or {}
-    names = [b for b in (mr.get("target_branch"), mr.get("source_branch")) if b and not b.startswith("-") and " " not in b]
-    specs = [f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in dict.fromkeys(names)]
-    return git(path, "fetch", "-q", "origin", *specs, timeout=300) is not None
+    t_rem = target_remote(path, row.get("project"), row.get("forge"))
+    ok_name = lambda b: bool(b and not b.startswith("-") and " " not in b)
+    by_rem: dict[str, list[str]] = {}
+    for rem, branch in ((t_rem, mr.get("target_branch")), ("origin", mr.get("source_branch"))):
+        if ok_name(branch):
+            spec = f"+refs/heads/{branch}:refs/remotes/{rem}/{branch}"
+            specs = by_rem.setdefault(rem, [])
+            if spec not in specs:
+                specs.append(spec)
+    if not by_rem:
+        by_rem = dict.fromkeys((t_rem, "origin"), [])
+    return all(git(path, "fetch", "-q", rem, *specs, timeout=300) is not None for rem, specs in by_rem.items())
 
 
 def rescan(path=None):
@@ -1154,23 +1184,80 @@ def refresh_stale_scan(path, execute=False):
     return row
 
 
-def origin_push_url(path, project, forge):
-    """One effective origin push URL, only if it points to the scanned forge project."""
-    raw = git(path, "remote", "get-url", "--push", "--all", "origin")
+def _validated_remote_url(path, remote, forge, expected_repo=None, *, push=False):
+    """Validate one remote URL (single entry, safe syntax, allowed scheme, matching forge, optional expected repo)."""
+    if not remote or remote.startswith("-"):
+        return None, None, None
+    args = ("remote", "get-url", "--push", "--all", remote) if push else ("remote", "get-url", "--all", remote)
+    raw = git(path, *args)
     urls = (raw or "").splitlines()
     if len(urls) != 1:
-        return None
+        return None, None, None
     url = urls[0]
     if not url or url.startswith("-") or any(c.isspace() or ord(c) < 32 for c in url):
-        return None
+        return None, None, None
     import ade_common  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     if "://" in url and urlparse(url).scheme.lower() not in ("https", "http", "ssh"):
-        return None
+        return None, None, None
     host, repo = ade_common.parse_remote_url(url)
-    if host and repo and greenlight.forge_for_host(host) == forge and repo.lower() == project.lower():
+    if not (host and repo and greenlight.forge_for_host(host) == forge):
+        return None, None, None
+    if expected_repo and repo.lower() != expected_repo.lower():
+        return None, None, None
+    return url, host, repo
+
+
+def origin_push_url(path, project, forge):
+    """One effective origin push URL: matches the scanned forge project directly, or (for a GitHub fork with
+    `gh-resolved = base` on another remote) matches a same-host fork whose base remote points to `project`."""
+    url, host, repo = _validated_remote_url(path, "origin", forge, push=True)
+    if not url:
+        return None
+    # Refuse a push URL pointing at a different repo than origin's fetch URL (e.g. a fork tampered to push upstream).
+    furl, fhost, frepo = _validated_remote_url(path, "origin", forge, push=False)
+    if not (furl and fhost.lower() == host.lower() and frepo.lower() == repo.lower()):
+        return None
+    if repo.lower() == project.lower():
         return url
+    if forge != "github":
+        return None
+    from _gl import repo_config  # noqa: PLC0415
+    for base in (b for b in repo_config.gh_resolved_bases(path) if b != "origin"):
+        burl, bhost, _brepo = _validated_remote_url(path, base, forge, expected_repo=project)
+        if burl and bhost.lower() == host.lower():
+            return url
     return None
+
+
+def target_remote(path, project=None, forge=None):
+    """Remote holding the PR target branch: a same-host gh-resolved=base remote when set, else 'origin'."""
+    if not path:
+        return "origin"
+    from _gl import repo_config  # noqa: PLC0415
+    bases = repo_config.gh_resolved_bases(path)
+    if not any(b != "origin" for b in bases):
+        return "origin"
+    import ade_common  # noqa: PLC0415
+    if not (project and forge):
+        return ade_common.base_remote(path, git_fn=git, fallback_other=False)[0] or "origin"
+    origin_url = git(path, "remote", "get-url", "origin")
+    ohost = ade_common.parse_remote_url(origin_url)[0] if origin_url else None
+    for base in bases:
+        if base == "origin":
+            return "origin"
+        burl, bhost, _ = _validated_remote_url(path, base, forge, expected_repo=project)
+        if burl and (not ohost or bhost.lower() == ohost.lower()):
+            return base
+    return "origin"
+
+
+def target_remote_url(path, project, forge, destination=None):
+    """Validated remote URL holding the PR target branch: `destination` when on origin, else the base remote's URL."""
+    t_rem = target_remote(path, project, forge)
+    if t_rem == "origin":
+        return destination if destination is not None else origin_push_url(path, project, forge)
+    return _validated_remote_url(path, t_rem, forge, expected_repo=project)[0]
 
 
 def advance_source_tracking(path, branch, sha, before):
@@ -1187,8 +1274,8 @@ def advance_source_tracking(path, branch, sha, before):
 def baseline_fixes(path, target, sha):
     """Test files a branch fixes for main's own sake: its commits with a `Baseline-fix:` trailer that change only tests/.
     -> sorted paths. Agents are told to fix a failing baseline where they hit it; the scope check would block that."""
-    log = git(path, "log", "--format=%H%x09%(trailers:key=Baseline-fix,valueonly,separator=%x20)", f"origin/{target}..{sha}") \
-        if path and target and sha and os.path.isdir(path) else None
+    base = base_ref(path, target) if path and target and sha and os.path.isdir(path) else None
+    log = git(path, "log", "--format=%H%x09%(trailers:key=Baseline-fix,valueonly,separator=%x20)", f"{base}..{sha}") if base else None
     out: set[str] = set()
     for ln in (log or "").splitlines():
         h, _, why = ln.partition("\t")
@@ -1293,23 +1380,27 @@ def goal_of(row, mr=None):
 
 
 def base_ref(path, target=None):
-    """The ref the branch is diffed against: the requested target, or origin's default if none was supplied."""
-    for ref in ([f"origin/{target}"] if target else ["origin/HEAD", "origin/main", "origin/master"]):
+    """The ref the branch is diffed against: the requested target, or the base remote's default if none was supplied."""
+    t_rem = target_remote(path)
+    refs = [f"{t_rem}/{target}"] if target else [f"{t_rem}/HEAD", f"{t_rem}/main", f"{t_rem}/master"]
+    for ref in refs:
         if git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") is not None:
             return ref
     return None
 
 
 def default_target(path):
-    """Resolve origin/HEAD to a real branch name before using it in forge or ls-remote calls."""
-    remote = git(path, "ls-remote", "--symref", "origin", "HEAD", timeout=90)
+    """Resolve the base remote's HEAD to a real branch name before using it in forge or ls-remote calls."""
+    t_rem = target_remote(path)
+    remote = git(path, "ls-remote", "--symref", t_rem, "HEAD", timeout=90)
     if remote is not None:
         match = re.search(r"^ref:\s+refs/heads/(\S+)\s+HEAD$", remote, re.M)
         return match[1] if match else None
     base = base_ref(path)
-    if base == "origin/HEAD":
-        base = (git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip()
-        return base.removeprefix("origin/") if base.startswith("origin/") and base != "origin/HEAD" else None
+    if base == f"{t_rem}/HEAD":
+        base = (git(path, "symbolic-ref", "--short", f"refs/remotes/{t_rem}/HEAD") or "").strip()
+        prefix = f"{t_rem}/"
+        return base.removeprefix(prefix) if base.startswith(prefix) and base != f"{t_rem}/HEAD" else None
     return None
 
 
@@ -1417,14 +1508,19 @@ def _gh_rest(project, path):
 def _gh_rest_refs(project, iid):
     """forge_refs() through REST, or None."""
     pr = _gh_rest(project, f"pulls/{iid}")
-    head, target = (pr.get("head") or {}).get("sha"), (pr.get("base") or {}).get("ref")
+    head_obj = pr.get("head") or {}
+    head, target = head_obj.get("sha"), (pr.get("base") or {}).get("ref")
     if not (head and target and pr.get("state")):
         return None
     if pr["state"] != "open":
         return _ForgeRefs(head, target, None, closed=True)
+    head_r, base_r = head_obj.get("repo"), (pr.get("base") or {}).get("repo")
+    hid, bid = (head_r or {}).get("id"), (base_r or {}).get("id")
+    ours = (bool(hid) and hid == bid) if isinstance(base_r, dict) and bid else None
+    head_repo = ((head_r or {}).get("full_name") or "") if "repo" in head_obj else None
     # The PR's own base.sha can be old: read the live branch.
     oid = (_gh_rest(project, f"git/ref/heads/{quote(target)}").get("object") or {}).get("sha")
-    return _ForgeRefs(head, target, oid)
+    return _ForgeRefs(head, target, oid, ours=ours, head_repo=head_repo)
 
 
 def forge_head(project, iid, forge):
@@ -1438,18 +1534,28 @@ def forge_head(project, iid, forge):
     return d.get("headRefOid") if forge == "github" else d.get("sha")
 
 
-def source_is_origin(project, iid, forge):
-    """A push to origin is safe only when the MR's source branch belongs to this repository."""
+def source_is_origin(project, iid, forge, origin_repo=None):
+    """A push to origin is safe only when the MR's source branch belongs to origin (this repo, or this fork)."""
     import greenlight  # noqa: PLC0415
     repo_ref = greenlight.forge_repo(project)
+    want_fork = bool(origin_repo and origin_repo.lower() != project.lower())
     if forge == "github":
-        out = _run(["gh", "pr", "view", str(iid), "-R", repo_ref, "--json", "isCrossRepository"], timeout=60)
+        fields = "isCrossRepository,headRepository,headRepositoryOwner" if want_fork else "isCrossRepository"
+        out = _run(["gh", "pr", "view", str(iid), "-R", repo_ref, "--json", fields], timeout=60)
         try:
-            return json.loads(out or "").get("isCrossRepository") is False
+            pr = json.loads(out or "")
+            if want_fork:
+                return pr.get("isCrossRepository") is True and greenlight._forge.gh_head_repo(pr).lower() == origin_repo.lower()
+            return pr.get("isCrossRepository") is False
         except ValueError:
             pr = _gh_rest(project, f"pulls/{iid}")
-            head, base = (((pr.get(side) or {}).get("repo") or {}).get("id") for side in ("head", "base"))
-            return bool(head) and head == base  # a deleted fork has no repo: not ours
+            head_r, base_r = ((pr.get(side) or {}).get("repo") or {} for side in ("head", "base"))
+            if want_fork:
+                return (bool(head_r.get("id")) and bool(base_r.get("id")) and head_r.get("id") != base_r.get("id")
+                        and str(head_r.get("full_name") or "").lower() == origin_repo.lower())
+            return bool(head_r.get("id")) and head_r.get("id") == base_r.get("id")  # a deleted fork has no repo: not ours
+    if want_fork:
+        return False
     out = _run(["glab", "mr", "view", str(iid), "-R", repo_ref, "-F", "json"], timeout=60)
     try:
         d = json.loads(out or "")
@@ -1463,10 +1569,11 @@ class _ForgeRefs(tuple):
 
     closed: bool
     ours: bool | None  # its source branch is in this repository; None: not asked, see source_is_origin()
+    head_repo: str | None  # head repository 'owner/repo' when asked ("" if deleted fork, None if not asked)
 
-    def __new__(cls, head, target, target_oid, *, closed=False, ours=None):
+    def __new__(cls, head, target, target_oid, *, closed=False, ours=None, head_repo=None):
         self = super().__new__(cls, (head, target, target_oid))
-        self.closed, self.ours = closed, ours
+        self.closed, self.ours, self.head_repo = closed, ours, head_repo
         return self
 
     def __eq__(self, other):
@@ -1493,7 +1600,8 @@ def forge_refs(project, iid, forge):
         owner, _, repo = project.partition("/")
         # baseRefOid can survive a deleted branch. Read the live ref's target instead.
         query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
-                 "pullRequest(number:$number){state isCrossRepository headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
+                 "pullRequest(number:$number){state isCrossRepository headRepository{name nameWithOwner} headRepositoryOwner{login} "
+                 "headRefOid baseRefName mergeCommit{oid} baseRef{target{oid}}}}}")
         out = _run(["gh", "api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}",
                     "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={iid}"], timeout=60)
         try:
@@ -1505,8 +1613,9 @@ def forge_refs(project, iid, forge):
                 state = (pr.get("state") or "").upper()
                 closed = state in ("MERGED", "CLOSED") or bool(merge_oid and target_oid and merge_oid == target_oid)
                 cross = pr.get("isCrossRepository")
+                head_repo = greenlight._forge.gh_head_repo(pr) if ("headRepository" in pr or "headRepositoryOwner" in pr) else None
                 return _ForgeRefs(pr["headRefOid"], pr["baseRefName"], target_oid, closed=closed,
-                                  ours=not cross if isinstance(cross, bool) else None)
+                                  ours=not cross if isinstance(cross, bool) else None, head_repo=head_repo)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
         return _gh_rest_refs(project, iid)
@@ -1988,9 +2097,10 @@ def key(path, sha, tag="", action="merge"):
 def cached(path, sha, tag="", action="merge"):
     f = state_dir() / f"{key(path, sha, tag, action)}.json"
     try:
-        return json.loads(f.read_text())
+        data = json.loads(f.read_text())
     except (FileNotFoundError, ValueError):
         return None
+    return data if isinstance(data, dict) else None
 
 
 def save(path, sha, res, tag="", action="merge"):
@@ -2013,8 +2123,11 @@ RETRY = 600  # an error, or a pass no model looked at, is asked again after this
 
 def _retryable_rejudge(c):
     """A failed second-judge attempt caused by a transient error or unanswered model should expire after RETRY."""
-    for field in ("scope_rejudge", "rejudged"):
-        rec = c.get(field)
+    if not isinstance(c, dict):
+        return False
+    rejudged_each = c.get("rejudged_each")
+    each_vals = rejudged_each.values() if isinstance(rejudged_each, dict) else ()
+    for rec in (c.get("scope_rejudge"), c.get("rejudged"), *each_vals):
         if not isinstance(rec, dict) or rec.get("passed"):
             continue
         if rec.get("error"):
@@ -2025,8 +2138,60 @@ def _retryable_rejudge(c):
     return False
 
 
+def _valid_failed_item(f):
+    return (isinstance(f, dict)
+            and isinstance(f.get("contract"), str) and bool(f["contract"].strip())
+            and isinstance(f.get("check"), str) and bool(f["check"].strip())
+            and _finite_ts(f.get("p_broken")) is not None)
+
+
+def _valid_rejudge_rec(rec):
+    if not isinstance(rec, dict):
+        return False
+    second = rec.get("second")
+    return second is None or (isinstance(second, dict) and all(isinstance(v, dict) for v in second.values()))
+
+
+def _valid_cached_rejudges(c):
+    if "checks" in c and c["checks"] is not None:
+        if not isinstance(c["checks"], dict) or not all(isinstance(v, dict) for v in c["checks"].values()):
+            return False
+    for key_name in ("rejudged", "scope_rejudge", "scope_rejudged"):
+        if key_name in c and c[key_name] is not None and not _valid_rejudge_rec(c[key_name]):
+            return False
+    if "rejudged_each" in c and c["rejudged_each"] is not None:
+        if not isinstance(c["rejudged_each"], dict) or not all(_valid_rejudge_rec(v) for v in c["rejudged_each"].values()):
+            return False
+    return True
+
+
+def _valid_non_verdict_audit(c):
+    is_push_status = isinstance(c.get("stamp"), str) and isinstance(c.get("blocked"), bool | list)
+    is_push_receipt = isinstance(c.get("new_sha"), str) and isinstance(c.get("project"), str)
+    return is_push_status or is_push_receipt or bool(c.get("error") or c.get("unverified"))
+
+
+def _valid_cached_audit(c):
+    if not isinstance(c, dict) or not c:
+        return False
+    if "failed" in c:
+        if not isinstance(c["failed"], list) or not all(_valid_failed_item(f) for f in c["failed"]):
+            return False
+    if "ok" not in c:
+        return _valid_non_verdict_audit(c) and _valid_cached_rejudges(c)
+    if not isinstance(c["ok"], bool):
+        return False
+    if c["ok"]:
+        if c.get("failed") or c.get("error") or c.get("inconclusive") or c.get("closed") or c.get("pending"):
+            return False
+    elif not (c.get("failed") or c.get("error") or c.get("unverified") or c.get("closed")
+              or c.get("pending") or c.get("inconclusive") or _retryable_rejudge(c)):
+        return False
+    return _valid_cached_rejudges(c)
+
+
 def fresh(c):
-    if not c:
+    if not _valid_cached_audit(c) or _missed_second_read(c):
         return False
     if c.get("error") or c.get("unverified") or _retryable_rejudge(c):
         ts = _finite_ts(c.get("ts"))
@@ -2037,14 +2202,20 @@ def fresh(c):
 def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
     def have():
         return git(path, "cat-file", "-e", f"{sha}^{{commit}}") is not None
-    # another checkout pushed it: fetched by its id alone, so no tracking ref moves under the push gate's checks
-    if not os.path.isdir(path) or not have() and (git(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", sha,
-                                                      timeout=180) is None or not have()):
+    if not os.path.isdir(path):
         raise RuntimeError("the MR's exact source commit is unavailable locally")
-    if (git(path, "rev-parse", f"origin/{target}") or "").strip() != refs[2]:
-        if git(path, "fetch", "--quiet", "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}", timeout=180) is None:
+    t_rem = target_remote(path, project, forge)
+    # another checkout pushed it: fetched by its id alone, so no tracking ref moves under the push gate's checks
+    if not have():
+        for rem in dict.fromkeys(("origin", t_rem)):
+            if git(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", rem, sha, timeout=180) is not None and have():
+                break
+        if not have():
+            raise RuntimeError("the MR's exact source commit is unavailable locally")
+    if (git(path, "rev-parse", f"{t_rem}/{target}") or "").strip() != refs[2]:
+        if git(path, "fetch", "--quiet", t_rem, f"+refs/heads/{target}:refs/remotes/{t_rem}/{target}", timeout=180) is None:
             raise RuntimeError("cannot refresh the local target ref for the merge audit")
-        if forge_refs(project, iid, forge) != refs or (git(path, "rev-parse", f"origin/{target}") or "").strip() != refs[2]:
+        if forge_refs(project, iid, forge) != refs or (git(path, "rev-parse", f"{t_rem}/{target}") or "").strip() != refs[2]:
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
@@ -2063,10 +2234,15 @@ def _has_objection_evidence(base, f, checks, push):
 def _merge_rejudge_candidate(res, push=False):
     """Return the single failed base check when a merge audit (or a push) failed only on one model-judged contract with no
     objection evidence."""
-    failed = res.get("failed") or []
-    if res.get("ok") or res.get("error") or not failed:
+    if not isinstance(res, dict):
         return None
-    checks = res.get("checks") or {}
+    failed = res.get("failed")
+    if res.get("ok") or res.get("error") or not isinstance(failed, list | tuple) or not failed:
+        return None
+    if not all(isinstance(f, dict) for f in failed):
+        return None
+    raw_checks = res.get("checks")
+    checks = raw_checks if isinstance(raw_checks, dict) else {}
     bases = {_base_check(f.get("check")) for f in failed}
     if len(bases) != 1:
         return None
@@ -2167,6 +2343,54 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
     return out
 
 
+def _failed_by_contract(res):
+    if not isinstance(res, dict):
+        return {}
+    failed = res.get("failed")
+    if not isinstance(failed, list | tuple):
+        return {}
+    by: dict = {}
+    for f in failed:
+        if isinstance(f, dict):
+            by.setdefault(_base_check(f.get("check")), []).append(f)
+    return by
+
+
+def _missed_second_read(c):
+    """True for a cached block on several contracts from before each got its own second judge, when one of them would now be read."""
+    if not isinstance(c, dict):
+        return False
+    by = _failed_by_contract(c)
+    return len(by) > 1 and "rejudged_each" not in c and any(_merge_rejudge_candidate({**c, "failed": fs}) for fs in by.values())
+
+
+def _merge_rejudge_each(path, state, res, *, goal="", diff="", outbound=""):
+    """_merge_rejudge for each failed contract by itself, so one a model blocked without evidence gets its second read whatever
+    else failed. One that passes leaves `failed`; evidence, a scan hit and a fallback judge's word block as they do alone."""
+    by = _failed_by_contract(res)
+    if len(by) < 2:
+        return _merge_rejudge(path, state, res, goal=goal, diff=diff, outbound=outbound)
+    records = {}
+    for base, fs in by.items():
+        got = _merge_rejudge(path, state, {**res, "failed": fs, "unverified": False}, goal=goal, diff=diff, outbound=outbound)
+        if got.get("rejudged"):
+            records[base] = got["rejudged"]
+    if not records:
+        return res
+    left = {b: fs for b, fs in by.items() if not (records.get(b) or {}).get("passed")}
+    out = {**res, "ok": not left, "failed": [f for fs in left.values() for f in fs], "rejudged_each": records}
+    if "diff_matches_goal" not in left:
+        out.pop("inconclusive", None)  # it's about the scope objection only
+    if not left and out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
+        out["ok"], out["error"] = False, _no_model_error()
+    return out
+
+
+def _scope_reread(res):
+    """True once the merge audit's second judge has read the scope objection, alone or beside other failed contracts."""
+    return "rejudged" in res or "diff_matches_goal" in (res.get("rejudged_each") or {})
+
+
 PUSH_REJUDGE = ("tests_not_weakened", "no_secrets_or_pii")
 
 
@@ -2248,7 +2472,7 @@ def _fs_cache_valid(c, path, project, iid, forge, row=None, *, scoped=False, use
     """Backstop for callers reusing a fixed cache tag (ident() already keys on Full send state): Full send scope verdicts
     expire if membership, generation, pinned model or scope evidence changed, and pre-enrollment blocks re-run once eligible."""
     rejudged = "scope_rejudged" in c or "scope_rejudge" in c
-    pending_rejudge = scoped and not rejudged and bool(c.get("inconclusive")) and "rejudged" not in c and _only_scope(c)
+    pending_rejudge = scoped and not rejudged and bool(c.get("inconclusive")) and not _scope_reread(c) and _only_scope(c)
     if not (rejudged or pending_rejudge):
         return True
     if not scoped:
@@ -2332,8 +2556,8 @@ def merge_audit(path, *, sha, target=None, goal="", project=None, iid=None, forg
         outbound = "\n".join((messages, history)) if scoped else ""
         state = {"cwd": path, "action": "merge", "sha": sha, **({"retry": time.time_ns()} if refresh else {})}
         res = contracts(state, MERGE_CHECKS, goal=merge_goal, diff=diff, outbound=outbound, scope_review=False)
-        res = _merge_rejudge(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
-        if refs and res.get("inconclusive") and "rejudged" not in res:
+        res = _merge_rejudge_each(path, state, res, goal=merge_goal, diff=diff, outbound=outbound)
+        if refs and res.get("inconclusive") and not _scope_reread(res):
             res = _merge_scope_rejudge(path, state, res, merge_goal, diff, target, refs[2],
                                        project=project, iid=iid, forge=forge)
         if refs:
@@ -2437,21 +2661,37 @@ def _base_check(check):
 
 
 def _evidence(f):
-    return str(f.get("evidence") or "").strip().rstrip(".")
+    return str(f.get("evidence") or "").strip().rstrip(".") if isinstance(f, dict) else ""
 
 
 def _failure(f):
+    if not isinstance(f, dict):
+        return ""
+    contract = f.get("contract")
+    check = f.get("check")
+    p_broken = _finite_ts(f.get("p_broken"))
     ev = _evidence(f)
-    return f"{f['contract']} ({f['check']}, p={f['p_broken']:.2f})" + (f" {ev}" if ev else "")
+    if isinstance(contract, str) and contract and isinstance(check, str) and check and p_broken is not None:
+        return f"{contract} ({check}, p={p_broken:.2f})" + (f" {ev}" if ev else "")
+    parts = [x for x in (contract if isinstance(contract, str) and contract else "",
+                         f"({check})" if isinstance(check, str) and check else "") if x]
+    label = " ".join(parts)
+    return (f"{label} {ev}" if label and ev else label or ev).strip()
 
 
 def _failures(failed):
-    return "; ".join(map(_failure, failed))
+    if not isinstance(failed, list | tuple):
+        return ""
+    return "; ".join(text for f in failed if (text := _failure(f)))
 
 
 def summary(res):
+    if not isinstance(res, dict):
+        return "the audit couldn't run (malformed record)"
     if res.get("inconclusive"):  # conclusive non-scope failures first so truncation never hides secrets/tests, then evidenced scope parts
-        kept = [f for f in res.get("failed") or () if _evidence(f) or _base_check(f.get("check")) != "diff_matches_goal"]
+        raw_failed = res.get("failed")
+        items = [f for f in raw_failed if isinstance(f, dict)] if isinstance(raw_failed, list | tuple) else []
+        kept = [f for f in items if _evidence(f) or _base_check(f.get("check")) != "diff_matches_goal"]
         kept.sort(key=lambda f: 0 if _base_check(f.get("check")) == "no_secrets_or_pii" else 1 if _base_check(f.get("check")) != "diff_matches_goal" else 2)
         found = _failures(kept)
         return "Scope audit inconclusive after reassessment: a file or change and reason are missing" + (f". Found: {found}" if found else "")
@@ -2461,7 +2701,15 @@ def summary(res):
         return "auditing"
     if res.get("error"):
         return f"the audit couldn't run ({res['error']})"
-    return _failures(res["failed"]) or "passed"
+    if failed := _failures(res.get("failed")):
+        return failed
+    raw_failed = res.get("failed")
+    no_failed = "failed" not in res or (isinstance(raw_failed, list | tuple) and not raw_failed)
+    if res.get("ok") is True and no_failed:
+        return "passed"
+    if res.get("ok") is False:
+        return "blocked"
+    return "the audit couldn't run (malformed record)"
 
 
 def once(f, stale=None):
@@ -2593,6 +2841,9 @@ def _check_pr_push_receipt(path, row, branch, sha, metadata):
     destination = origin_push_url(path, row["project"], row["forge"])
     if not destination:
         raise RuntimeError("origin push destination does not match the scanned forge project")
+    t_url = target_remote_url(path, row["project"], row["forge"], destination=destination)
+    if not t_url:
+        raise RuntimeError("target remote does not match the scanned forge project")
     receipt = cached(path, sha, action="push")
     if (not receipt or receipt.get("new_sha") != sha or receipt.get("project") != row["project"]
             or receipt.get("forge") != row["forge"] or receipt.get("source") != branch
@@ -2603,7 +2854,7 @@ def _check_pr_push_receipt(path, row, branch, sha, metadata):
         raise RuntimeError("draft PR target differs from the audited push target; rescan and audit with --target")
     if remote_branch_sha(path, destination, branch) != sha:
         raise RuntimeError("remote branch changed since the audited push; rescan and audit before opening a PR")
-    if not receipt.get("target_oid") or remote_branch_sha(path, destination, target) != receipt["target_oid"]:
+    if not receipt.get("target_oid") or remote_branch_sha(path, t_url, target) != receipt["target_oid"]:
         raise RuntimeError("remote target changed since the audited push; rescan and audit before opening a PR")
     return destination, receipt, target
 
@@ -2612,15 +2863,17 @@ def _execute_draft_pr(path, row, branch, sha, destination, receipt, target, titl
     if (git(path, "rev-parse", "HEAD") or "").strip() != sha:
         print("AUDIT ERROR HEAD changed during the PR metadata audit: don't open PR")
         return 4
+    t_url = target_remote_url(path, row["project"], row["forge"], destination=destination)
     if (origin_push_url(path, row["project"], row["forge"]) != destination
+            or not t_url
             or remote_branch_sha(path, destination, branch) != sha
-            or remote_branch_sha(path, destination, target) != receipt["target_oid"]):
+            or remote_branch_sha(path, t_url, target) != receipt["target_oid"]):
         print("AUDIT ERROR remote branch, target, or destination changed during the PR metadata audit: don't open PR")
         return 4
     try:
         code = create_draft_pr(path, row["project"], row["forge"], branch, target, title, body)
         drifted = code == 0 and (remote_branch_sha(path, destination, branch) != sha
-                                 or remote_branch_sha(path, destination, target) != receipt["target_oid"])
+                                 or remote_branch_sha(path, t_url, target) != receipt["target_oid"])
     except (OSError, subprocess.TimeoutExpired, ValueError) as e:
         print(f"AUDIT ERROR PR creation failed: {type(e).__name__}: {redact_diff_pii(redact_secrets(str(e)))}")
         return 4
@@ -2675,28 +2928,46 @@ def _preflight_push_gate(path, row, mr):
                            "its hourly limit is used up; try again later, a rescan won't help")
     if refs and getattr(refs, "closed", False):
         raise RuntimeError("MR/PR is already merged or closed; don't push to it")
+    t_rem = target_remote(path, row.get("project"), row.get("forge"))
     if refs and (refs[0] != mr.get("sha") or refs[1] != mr["target_branch"] or not refs[2]
-                 or (git(path, "rev-parse", f"origin/{mr['target_branch']}") or "").strip() != refs[2]):
+                 or (git(path, "rev-parse", f"{t_rem}/{mr['target_branch']}") or "").strip() != refs[2]):
         raise RuntimeError("scanned MR head or local target ref is stale; rescan and fetch before the push audit")
     return sha, scoped, refs
+
+
+def _mr_source_matches_origin(row, mr, refs, destination):
+    """True when the MR's source branch lives on origin (this repo for direct clones, or this fork for gh-resolved=base)."""
+    origin_repo = None
+    if destination and row.get("forge") == "github":
+        import ade_common  # noqa: PLC0415
+        _, parsed = ade_common.parse_remote_url(destination)
+        if parsed and parsed.lower() != row["project"].lower():
+            origin_repo = parsed
+    ours, head_repo = getattr(refs, "ours", None), getattr(refs, "head_repo", None)
+    if origin_repo:
+        if ours is not None and head_repo is not None:
+            return ours is False and head_repo.lower() == origin_repo.lower()
+        return source_is_origin(row["project"], mr["iid"], row["forge"], origin_repo=origin_repo)
+    return source_is_origin(row["project"], mr["iid"], row["forge"]) if ours is None else ours
 
 
 def _check_push_execute_refs(path, row, mr, scoped, refs, requested_target, execute):
     if execute and scoped and refs and (git(path, "rev-parse", f"refs/remotes/origin/{mr['source_branch']}") or "").strip() != refs[0]:
         raise RuntimeError("local source ref is stale; fetch the MR source before the push audit")
-    ours = getattr(refs, "ours", None)
-    if execute and scoped and not (source_is_origin(row["project"], mr["iid"], row["forge"]) if ours is None else ours):
-        raise RuntimeError("MR source is a fork or cannot be verified as origin; don't push to origin")
     destination = origin_push_url(path, row["project"], row["forge"]) if (execute and row.get("project") and row.get("forge")) else None
     if execute and not destination:
         raise RuntimeError("origin push destination does not match the scanned forge project")
+    if execute and scoped and not _mr_source_matches_origin(row, mr, refs, destination):
+        raise RuntimeError("MR source is a fork or cannot be verified as origin; don't push to origin")
     tracking_before = ((git(path, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{mr.get('source_branch') or row.get('branch')}") or "").strip()
                        if execute else None)
     target = mr.get("target_branch") or requested_target or default_target(path)
     if not target or (requested_target and mr.get("target_branch") and requested_target != target):
         raise RuntimeError("no valid target branch for the push audit")
-    target_oid = (git(path, "rev-parse", f"origin/{target}") or "").strip()
-    if execute and not scoped and (not target_oid or remote_branch_sha(path, destination, target) != target_oid):
+    t_rem = target_remote(path, row.get("project"), row.get("forge"))
+    t_url = target_remote_url(path, row["project"], row["forge"], destination=destination) if (execute and not scoped) else None
+    target_oid = (git(path, "rev-parse", f"{t_rem}/{target}") or "").strip()
+    if execute and not scoped and (not target_oid or not t_url or remote_branch_sha(path, t_url, target) != target_oid):
         raise RuntimeError("local target ref is stale; fetch and rescan before the push audit")
     return destination, tracking_before, target, target_oid
 
@@ -2704,8 +2975,10 @@ def _check_push_execute_refs(path, row, mr, scoped, refs, requested_target, exec
 def _verify_post_audit_push_refs(path, row, mr, scoped, refs, destination, target, target_oid, sha, source_branch, execute):
     if scoped and forge_refs(row["project"], mr["iid"], row["forge"]) != refs:
         raise RuntimeError("the MR target changed while the push was audited")
-    if execute and not scoped and remote_branch_sha(path, destination, target) != target_oid:
-        raise RuntimeError("target changed while the push was audited")
+    if execute and not scoped:
+        t_url = target_remote_url(path, row["project"], row["forge"], destination=destination)
+        if not t_url or remote_branch_sha(path, t_url, target) != target_oid:
+            raise RuntimeError("target changed while the push was audited")
     if (git(path, "rev-parse", "HEAD") or "").strip() != sha:
         raise RuntimeError("HEAD changed while the push was audited")
     local_branch = (git(path, "symbolic-ref", "--short", "HEAD") or "").strip()
@@ -3048,7 +3321,8 @@ def _review_subject(path, target):
     if (not row or unread_row(row) or mr.get("role") != "author" or not mr.get("sha")
             or mr.get("target_branch") != target or not fullsend.is_member(row)):
         return None
-    oid = (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip()
+    t_rem = target_remote(path, row.get("project"), row.get("forge"))
+    oid = (git(path, "rev-parse", "--verify", f"refs/remotes/{t_rem}/{target}") or "").strip()
     if oid and (git(path, "branch", "--show-current") or "").strip() == row.get("branch"):
         return row, (oid, fullsend.rebase_identity(row), row.get("forge"), ident(row, mr))
     return None

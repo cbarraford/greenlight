@@ -18,6 +18,7 @@ Every command streams JSON lines (events, see Norm) for the Greenlight app:
 """
 import contextlib, glob, hashlib, io, json, os, re, shlex, signal, subprocess, sys, threading, time, uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -44,7 +45,19 @@ from chat_core import scope as _cc_scope  # noqa: E402
 from chat_core import store as _cc_store  # noqa: E402
 from chat_core import warm_pool as _cc_warm  # noqa: E402
 from chat_core.approvals import APPROVAL_TTL, RUN_OUT_MAX, RUN_TIMEOUT  # noqa: E402
-from chat_core.runner import IMAGE_REJECTION as IMAGE_REJECTION  # noqa: E402
+from chat_core.binding import (  # noqa: E402
+    _HEX_SHA_RE as _HEX_SHA_RE,
+    _OFFER_RE,
+    _is_status_clause as _is_status_clause,
+    _is_status_statement as _is_status_statement,
+    _plain,
+    _plain_sha_text,
+    _rec_head_bound,
+    _reply_reports_head as _reply_reports_head,
+    _reported_new_head as _reported_new_head,
+    head_bound as head_bound,
+)
+from chat_core.runner import IMAGE_REJECTION  # noqa: E402
 from chat_core.scope import (  # noqa: E402
     ACTIVE_TURN,
     APPROVALS,
@@ -55,8 +68,7 @@ from chat_core.scope import (  # noqa: E402
     RESETTING,
     SEEN,
     WINDOW_SCOPE,
-    ChatRuntime as ChatRuntime,
-    ChatScope as ChatScope,
+    ChatScope,
 )
 
 DIR = os.path.expanduser(os.environ.get("CHAT_DIR") or os.path.join(os.environ.get("GREENLIGHT_HOME") or "~/.greenlight", "chat"))  # CHAT_DIR: tests use a scratch session
@@ -124,7 +136,7 @@ def _load_approvals():
     return _cc_approvals.load_approvals(approvals_path())
 
 
-def take_approvals_unlocked(ids, rules_ok=True, engine="claude"):
+def take_approvals_unlocked(ids, rules_ok=True, engine="claude", commit=True):
     return _cc_approvals.take_approvals_unlocked(
         ids,
         rules_ok=rules_ok,
@@ -134,6 +146,7 @@ def take_approvals_unlocked(ids, rules_ok=True, engine="claude"):
         valid_record_fn=_valid_record,
         scope_fn=_approval_scope,
         ttl=APPROVAL_TTL,
+        commit=commit,
     )
 
 
@@ -177,6 +190,9 @@ PROMPT = (
     "Answer concisely: the answer first, only what was asked, no preamble, no restating the question, no closing offers. "
     "Replies render as markdown in a narrow popover: a few short lines at most, no tables or headings, MR links as markdown links. "
     "When you ask a question with a few likely answers, end with one final line: `Options: first | second | third`. "
+    "Never repeat an `Options:` line for a question that is already open in this chat; remind in plain prose without `Options:` unless the choices changed. "
+    "When the whole answer is one count (\"how many PRs are open?\"), add a line `[count: 12 open PRs]`, the number then a few words: "
+    "the app hides the line and draws the number large. "
     "When the user asks you to reset, clear the context or start over, say a short ok and add a line `[chat: reset]`: the app clears "
     "the conversation after your reply. "
     "Your internal TODO: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
@@ -662,14 +678,45 @@ def done_refresh(lines):
             "conflict, other steps): when the user asks about those or the whole board, run `" + RESCAN + "`.")
 
 
+DONE_MAX_CHARS = 8000
+DONE_MORE = "- (more buttons before these, not listed)"
+
+
+def _bound_done_lines(lines):
+    items = [line for line in (lines or "").splitlines() if line.strip()]
+    text = "\n".join(items)
+    if len(text) <= DONE_MAX_CHARS:
+        return text, False
+    had_more = any(line == DONE_MORE for line in items)
+    non_more = [line for line in items if line != DONE_MORE]
+    if not non_more:
+        return DONE_MORE, True
+    budget = DONE_MAX_CHARS - len(DONE_MORE) - 1
+    kept: list[str] = []
+    used = 0
+    for line in reversed(non_more):
+        add = len(line) + (1 if kept else 0)
+        if used + add > budget:
+            break
+        kept.append(line)
+        used += add
+    if kept:
+        kept.reverse()
+        return "\n".join([DONE_MORE, *kept]), True
+    newest = non_more[-1]
+    if len(non_more) > 1 or had_more:
+        return f"{DONE_MORE}\n…{newest[-(budget - 1):]}", True
+    return f"…{newest[-(DONE_MAX_CHARS - 1):]}", True
+
+
 def done_note(lines):
     """The dashboard buttons the user pressed since Chief's last turn and how each ended (the app's Core.acted, #175).
     Kept out of the message itself, so decisions.heard / turn_kind and GREENLIGHT_REQUEST still see only what was typed."""
-    lines = "\n".join(line for line in (lines or "").splitlines() if line.strip())[:8000]
+    body, truncated = _bound_done_lines(lines)
     return ("(Greenlight, not typed by the user: since your last turn they pressed these dashboard buttons themselves; "
             "each line is how it ended. Don't ask about or redo what's done, and say so if they ask whether you saw it. "
-            + done_refresh(lines.splitlines()) + ")\n"
-            + lines + "\n\n") if lines else ""
+            + done_refresh([] if truncated else body.splitlines()) + ")\n"
+            + body + "\n\n") if body else ""
 
 
 WRAP = "USER MESSAGE (reply to this): "
@@ -859,165 +906,6 @@ def _stage_done(stage):
     return step == "done" or owner == "done"
 
 
-# A chat question binds to the request head only when its action is commit-specific (#477/#482, 2026-12-09: a push between
-# "turn full send on for #477 and #482?" and "Both" closed it twice, though full send is meant to follow new pushes).
-# Safety: an answer may only act on the commit it was asked about when the action consumes that commit, so a merge, approval,
-# push, delete (and their kin below) keeps the head and target-branch check. Fail closed: a question is released from it only
-# when it names a recognised commit-independent action AND no commit-bound word at all ("full send … then merge" stays bound).
-# The MR, branch, goal, open/closed and done checks apply to every question.
-COMMIT_ACTION_RE = re.compile(
-    r"\b(merg\w*|approv\w*|lgtm|sign[- ]?off|accept\w*|land\w*|ship\w*|(force[- ]?)?push\w*|delet\w*|remov\w*|rm|prune\w*|"
-    r"clean[- ]?up\w*|clos\w*|reopen\w*|archiv\w*|discard\w*|drop\w*|reset\w*|revert\w*|rebas\w*|squash\w*|cherry[- ]?pick\w*|"
-    r"commit\w*|undraft\w*|draft\w*|ready|automerge\w*|release\w*|deploy\w*|tag\w*|publish\w*|finish\w*|verif\w*|"
-    r"kill\w*|trash\w*|nuke\w*|wip(e|es|ed|ing)|destroy\w*|tear(s|ing)? ?down|teardown|abandon\w*|"
-    r"roll\w*( (it|them|this|that|those|these))?[- ]?back|amend\w*|retarget\w*|update (the |its |their )?branch\w*)\b")
-FREE_ACTION_RE = re.compile(
-    r"\b(full[- ]?send|steward\w*|watch\w*|keep an eye|look (into|at)|investigat\w*|check on|nudg\w*|remind\w*|hold|pause\w*|"
-    r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?)\b")
-# What full send is ("it will drive them to merge", "auto-merges when green") follows every new push by definition, so a
-# full-send question that explains itself isn't bound by those words. Only said of full send, it or Chief, and never "now":
-# an offer to take something to merge ("or I can take it to merge now") still binds, as does any other commit word.
-FULL_SEND_MERGE_RE = re.compile(
-    r"\b(it|it'll|that|that'll|this|which|full send|chief)( will| would| lets chief| let chief| has chief)? "
-    r"(drive|drives|take|takes|carry|carries)( (it|them|both|each|all))?( all the way| through)? to (a )?merge\b"
-    r"(?! (now|right away|immediately|today|tonight))|"
-    r"\bauto-?merg\w*( (it|them|both|each))?( once| when| as soon as) (it'?s |they'?re |it is |they are )?(green|passing)\b")
-
-
-# Fail closed on phrasing too (verify of #492: "watch #42 and fast-forward main?", "… and request changes?" and "… and post
-# the review?" named no listed word). Every clause of the ask must be filler or a target, a recognised commit-free action
-# with only a target as its object (full send, steward, watch, hold, …), or one that takes a description (a new space,
-# investigate) whose description is a noun phrase or "to <build verb> …"; right after such a description, a short noun
-# phrase carries it on ("start a space to fix the panel and the button"). Anything else (an unlisted verb, "into main", "by
-# fast-forwarding it") binds the question, so an action nobody listed stays head-bound instead of needing a new word above.
-_FREE_TARGET_HEAD_RE = re.compile(
-    r"((turn|switch|put|set|leave|keep)( \S+)?( on| off)? |(enable|disable|start|stop|pause|resume|try|use) )?full[- ]?send|"
-    r"(put|add|move|set) (#\d+|it|them|both|all|each|the \w+) (in|into|to|on) full[- ]?send|steward\w*|(keep )?watch\w*|"
-    r"keep an eye( on)?|check on|nudg\w*|remind\w*|keep (#\d+|it|them|both|all) on hold|hold|pause\w*|"
-    r"let (you|me) know|ping|notify|tell (you|me)")
-_FREE_DESCRIBED_HEAD_RE = re.compile(
-    r"look (into|at)|investigat\w*|"
-    r"(start|spin up|open|create|make|kick off|launch)( (a|an|another|one|the))?( new)? (space|workspace|worktree|task|agent)s?")
-_LEAD_WORDS = frozenset((
-    "i", "we", "you", "me", "us", "it", "they", "them", "can", "could", "would", "will", "shall", "should", "may", "might",
-    "also", "just", "only", "then", "now", "please", "want", "wanna", "like", "to", "does", "ok",
-    "okay", "yes", "no", "sure", "i'd", "i'll", "we'll", "let's", "both", "either", "neither", "all", "each", "this",
-    "these", "those", "so", "here", "there", "it'll", "they'll", "options", "option", "recommend", "suggest", "rather", "instead",
-))
-_BENIGN_WORDS = _LEAD_WORDS | frozenset((
-    "the", "a", "an", "its", "their", "one", "ones", "for", "on", "off", "in", "of", "at", "about", "pr", "prs", "mr",
-    "mrs", "ci", "pipeline", "pipelines", "checks", "tests", "green", "red", "passes", "passing", "fails",
-    "failing", "runs", "running", "pending", "queued", "done", "is", "are", "it's", "they're", "be", "not", "later",
-    "again", "tomorrow", "today", "nothing", "leave", "rest", "other", "others", "same", "too", "as", "well", "why",
-    "what", "how", "lets", "chief", "new", "comments", "updates", "activity", "right",
-))
-_NOUN_LEAD = frozenset((
-    "the", "a", "an", "its", "their", "his", "her", "my", "our", "your",
-))
-_BUILD_VERBS = frozenset((
-    "fix", "add", "build", "implement", "write", "debug", "diagnose", "find", "figure", "work", "design", "prototype",
-    "test", "improve", "refactor", "rework", "tidy", "polish", "document", "explain", "research", "reproduce", "repro",
-    "handle", "cover", "support", "track", "sort", "fixing", "adding", "building", "implementing", "writing", "debugging",
-    "diagnosing", "finding", "designing", "prototyping", "testing", "improving", "refactoring", "reworking", "documenting",
-    "researching", "reproducing", "handling", "make", "making", "speed", "clarify", "rename", "split", "simplify",
-))
-_QUESTION_OPENER_RE = re.compile(r"^((do|would|could|can|shall|should|will) (you|i|we)( (want|like))?( me| us)?( to)?|let (me|us))\b ?")
-# a statement (prose the question stands on) still counts as an ask when it says what will happen: "It goes in when green."
-_STATEMENT_PLAN_RE = re.compile(r"\b(will|'ll|would|'d|going to|goes|gets|can(?!'t|not)|could|should|shall|then)\b")
-_BINDING_PREPS = frozenset(("into", "onto", "through", "toward", "towards", "in-to"))
-_TARGET_RE = re.compile(r"[#!]?\d+('s)?")
-_CLAUSE_SPLIT_RE = re.compile(
-    r"[,;:|()\[\]{}—–&]+|\s[-+]\s|→|=>|\b(?:and|then|or|plus|also|but|after|before|once|when|whenever|if|unless|otherwise|"
-    r"so|until|till|while|afterwards|next|meanwhile|with|without|via|by|which|who|that|where|because|since|although|though)\b")
-# the sentences that ask or offer: any with a `?`, a first-person offer ("I can …", "want me to …"), the last paragraph, and
-# any that doesn't open like a statement (an imperative: "Fast-forward main first.")
-_OFFER_RE = re.compile(r"\b(i|we)( (can|could|would|will|should|might|may|recommend|suggest|propose|plan)|'d|'ll)\b(?!'t|n't| not)|"
-                       r"\b(want|shall|should|can) (me|i|we)\b|\b(would|do) you (like|want) me\b|\blet me\b")
-_STATEMENT_LEAD_RE = re.compile(r"[\"'“]|(the|this|that|these|those|it|its|it's|they|they're|there|i|i'm|we|you|he|she|a|an|"
-                                r"my|your|our|their|nothing|both|neither|[#!]?\d+\S*)\b")
-
-
-def _words(clause):
-    return [w.strip("'\"“”‘") for w in re.findall(r"[^\s,.?!;:()\"“”]+", clause) if w.strip("'\"“”‘")]
-
-
-def _object_ok(words, described):
-    """The rest of a clause after a commit-free action: only targets and filler, or for a description a noun phrase or
-    "to <build verb> …", never an -ing verb outside those or a "into/onto main" that carries a change somewhere."""
-    if not described:
-        return all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in words)
-    for i, w in enumerate(words):
-        verb_place = i == 0 or words[i - 1] in ("to", "for", "about", "on", "at", "by")
-        if w in _BINDING_PREPS or (w == "to" and (i + 1 == len(words) or words[i + 1] not in _BUILD_VERBS)) or \
-                (verb_place and w.endswith("ing") and w not in _BENIGN_WORDS and w not in _BUILD_VERBS):
-            return False
-    return True
-
-
-def _clause_free(clause, after_description):
-    """'filler', 'action', 'described' (an action with a description) or None (binds) for one clause of an ask."""
-    words = _words(_QUESTION_OPENER_RE.sub("", (clause or "").strip()))
-    rest = words[next((i for i, w in enumerate(words) if w not in _LEAD_WORDS), len(words)):]
-    if all(w in _BENIGN_WORDS or _TARGET_RE.fullmatch(w) for w in rest):
-        return "filler"
-    joined = " ".join(rest)
-    for head_re, described in ((_FREE_DESCRIBED_HEAD_RE, True), (_FREE_TARGET_HEAD_RE, False)):
-        m = head_re.match(joined)
-        if m and (m.end() == len(joined) or joined[m.end()] == " "):
-            ok = _object_ok(joined[m.end():].split(), described)
-            return ("described" if described else "action") if ok else None
-    if after_description and ((rest[0] in _NOUN_LEAD and len(rest) <= 3) or rest[0] in _BUILD_VERBS) and \
-            _object_ok(rest[1:], True):  # "… to fix the panel and the button", "… and add a test"
-        return "described"
-    return None
-
-
-def _sentence_free(sentence):
-    after_description = False
-    for clause in _CLAUSE_SPLIT_RE.split(sentence):
-        kind = _clause_free(clause or "", after_description)
-        if kind is None:
-            return False
-        after_description = kind == "described" or (after_description and kind == "filler")
-    return True
-
-
-def _ask_sentences(text):
-    """The question's asks, lowercased: its options, and the sentences with a `?`, a first-person offer or an imperative's
-    opening or a plan ("it'll go in when green"), and every sentence of its last paragraph."""
-    text = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", (text or "").lower().replace("\u2019", "'"))
-    text = re.sub(r"[`*_]", "", text)
-    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
-    asks: list[str] = []
-    for n, para in enumerate(paras):
-        for line in para.split("\n"):
-            line = line.strip().lstrip("-•> ").strip()
-            if line.startswith("options:"):
-                asks += line[8:].split("|")
-                continue
-            asks += [s for s in re.split(r"(?<=[.?!])\s+", line) if s and (
-                n == len(paras) - 1 or "?" in s or _OFFER_RE.search(s) or not _STATEMENT_LEAD_RE.match(s) or
-                _STATEMENT_PLAN_RE.search(s))]
-    return asks
-
-
-def head_bound(text, options=()):
-    """True when a question (or message) may act on a specific commit: anything but a recognised commit-free action, asked
-    in clauses that each read as one (or as its target), with no commit-bound word anywhere in it or its options."""
-    opts = [str(o) for o in options or ()]
-    flat = " ".join(" ".join([text or "", *opts]).lower().split())
-    if not FREE_ACTION_RE.search(flat):
-        return True
-    asks = _ask_sentences(text) + [o.lower() for o in opts]
-    if re.search(r"\bfull[- ]?send\b", flat):
-        flat, asks = FULL_SEND_MERGE_RE.sub(" ", flat), [FULL_SEND_MERGE_RE.sub(" ", a) for a in asks]
-    return bool(COMMIT_ACTION_RE.search(flat)) or not all(_sentence_free(a) for a in asks)
-
-
-def _rec_head_bound(rec):
-    return head_bound(rec.get("question") or "", rec.get("options") or [])
-
-
 _STALE_FIELD_LABEL = {
     "missing": "workspace disappeared",
     "mr": "MR changed",
@@ -1076,8 +964,8 @@ def _target_stale_field(target, identity, backfilled, bound=True):
     return None
 
 
-def _stale_pending_detail(snapshot):
-    """Return (label, field, worktree_id, mr_ref, bound) for the first stale open chat target, else None."""
+def _stale_pending_detail(snapshot, recs=None):
+    """Return (label, field, worktree_id, mr_ref, bound) for the first stale open chat target (of recs, else of all), else None."""
     if snapshot is None:
         return None
     allow = snapshot[1]
@@ -1097,9 +985,7 @@ def _stale_pending_detail(snapshot):
                                                row.get("id"), row.get("branch") or "", stage))
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    for rec in decisions.load():
-        if rec.get("via") != "chat" or rec.get("chat") != chat_identity() or not decisions.is_open(rec):
-            continue
+    for rec in decisions.open_chat(chat_identity()) if recs is None else recs:
         bound = _rec_head_bound(rec)
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("worktree_id"):
@@ -1122,9 +1008,26 @@ def has_request_question():
                for rec in decisions.load())
 
 
-def clear_stale_question_unlocked():
-    """Close a stale or undelivered chat question and drop `asked`, keeping the chat session intact."""
-    decisions.forget_chat(chat=chat_identity())
+def _older_questions(text=""):
+    """(this chat's current question: the one a message replies to, else the newest; the open ones before it)."""
+    recs = decisions.load()
+    waiting = decisions.open_chat(chat_identity(), recs)
+    if not waiting:
+        return None, []
+    pick = decisions.chat_pick(text, recs, chat_identity())
+    current = pick[0] if pick else waiting[-1]
+    return current, [r for r in waiting if r is not current]
+
+
+def _drop_stale_older_unlocked(snapshot, text=""):
+    """Close only the older questions whose own targets moved: they must not take the current question down with them."""
+    if gone := {r["id"] for r in _older_questions(text)[1] if _stale_pending_detail(snapshot, [r])}:
+        decisions.forget_chat(chat=chat_identity(), reason="stale", ids=gone)
+
+
+def clear_stale_question_unlocked(ids=None):
+    """Close a stale or undelivered chat question (every open one without ids) and drop `asked`, keeping the chat session intact."""
+    decisions.forget_chat(chat=chat_identity(), reason="stale", ids=ids)
     with contextlib.suppress(OSError):
         os.remove(asked_path())
     TURN["stale_cleared"] = True
@@ -1188,10 +1091,6 @@ _ACTION_CUE_RE = re.compile(
 )
 
 
-def _plain(text):
-    return re.sub(r"[`*_]", "", re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", text)).strip()
-
-
 def _scan_targets(text, allow):
     hits: dict = {}
     if not text:
@@ -1245,39 +1144,57 @@ def question_targets(question, allow):
     return {}
 
 
-def live_question_status(snapshot):
-    """Check head-bound questions against the forge, including pushes since the last scan."""
+def _once(seen, key, fetch):
+    """fetch() the first time a key is asked for, then what it gave. A failure is None, and isn't tried again either."""
+    if key not in seen:
+        try:
+            seen[key] = fetch()
+        except Exception:
+            seen[key] = None
+    return seen[key]
+
+
+def _workspace_status(live_targets, seen):
+    """"stale" or "unavailable" when a question's workspace moved or can't be checked, else None."""
+    import greenlight
+    live = _once(seen, "worktrees", lambda: {
+        w["worktreeId"]: w for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]})
+    if live is None:
+        return "unavailable"
+    for target in live_targets:
+        w = live.get(target["worktree_id"])
+        if w is None or target.get("branch") is not None and \
+                (w.get("branch") or "").removeprefix("refs/heads/") != target["branch"]:
+            return "stale"
+        comment = (w.get("comment") or "").strip()
+        if target.get("goal") is not None and comment and not greenlight.STATUS_LINE_RE.search(comment) and comment != target["goal"]:
+            return "stale"
+        if target.get("goal") and not comment:
+            try:
+                with open(greenlight.STATE / "last.json") as fh:
+                    scan_rows = json.load(fh)["rows"]
+            except Exception:
+                return "unavailable"
+            if not any(r.get("id") == target["worktree_id"] and r.get("_goal_backfill") for r in scan_rows):
+                return "stale"
+        link_key = "linkedPR" if target.get("forge") == "github" else "linkedGitLabMR"
+        if target.get("mr") and link_key in w and (linked := greenlight.linked_number(w.get(link_key))) is not None:
+            if (f"#{linked}" if link_key == "linkedPR" else f"!{linked}") != target["mr"]:
+                return "stale"
+    return None
+
+
+def live_question_status(snapshot, recs=None, seen=None):
+    """Check head-bound questions (recs, else every open one) against the forge, including pushes since the last scan.
+    seen: what earlier calls already fetched."""
+    seen = {} if seen is None else seen
     allow = snapshot[1]
     current = {identity[6]: identity for identity in _allow_identities(allow).values() if isinstance(identity, tuple) and len(identity) > 6}
-    open_questions = [rec for rec in decisions.load() if rec.get("via") == "chat" and rec.get("chat") == chat_identity() and decisions.is_open(rec)]
+    open_questions = decisions.open_chat(chat_identity()) if recs is None else recs
     live_targets = [target for rec in open_questions for target in [rec] + (rec.get("workspaces") or [])
                     if target.get("worktree_id") and (target.get("branch") is not None or target.get("goal") is not None)]
-    if live_targets:
-        try:
-            import greenlight
-            live = {w["worktreeId"]: w for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]}
-        except Exception:
-            return "unavailable"
-        for target in live_targets:
-            w = live.get(target["worktree_id"])
-            if w is None or target.get("branch") is not None and \
-                    (w.get("branch") or "").removeprefix("refs/heads/") != target["branch"]:
-                return "stale"
-            comment = (w.get("comment") or "").strip()
-            if target.get("goal") is not None and comment and not greenlight.STATUS_LINE_RE.search(comment) and comment != target["goal"]:
-                return "stale"
-            if target.get("goal") and not comment:
-                try:
-                    with open(greenlight.STATE / "last.json") as fh:
-                        scan_rows = json.load(fh)["rows"]
-                except Exception:
-                    return "unavailable"
-                if not any(r.get("id") == target["worktree_id"] and r.get("_goal_backfill") for r in scan_rows):
-                    return "stale"
-            link_key = "linkedPR" if target.get("forge") == "github" else "linkedGitLabMR"
-            if target.get("mr") and link_key in w and (linked := greenlight.linked_number(w.get(link_key))) is not None:
-                if (f"#{linked}" if link_key == "linkedPR" else f"!{linked}") != target["mr"]:
-                    return "stale"
+    if live_targets and (status := _workspace_status(live_targets, seen)):
+        return status
     for rec in open_questions:
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("sha") or not target.get("mr"):
@@ -1288,10 +1205,9 @@ def live_question_status(snapshot):
             ref = target["mr"]
             if forge not in ("github", "gitlab") or not project or not re.fullmatch(r"[#!]\d+", ref):
                 return "unavailable"
-            try:
-                import greenlight
-                live = greenlight.mr_details(project, int(ref[1:]), forge)
-            except Exception:
+            import greenlight
+            live = _once(seen, (project, ref, forge), partial(greenlight.mr_details, project, int(ref[1:]), forge))
+            if live is None:
                 return "unavailable"
             # a question about an already-done MR stays valid while still done; open questions don't survive close/merge,
             # and done cleanup questions don't survive an MR reopening or review approval dismissal
@@ -1856,7 +1772,7 @@ def stop_shell(task_id):
 
 _STAGE_RE = re.compile(r"```[ \t]*stage(?![A-Za-z0-9]).*?(?:```|\Z)", re.I | re.S)
 _SCREEN_MARK = r"[*_]*\[screen\][*_]*:?[*_]*"
-_SCREEN_RE = re.compile(rf"(?im)^[ \t]*{_SCREEN_MARK}[ \t]*|[ \t]+{_SCREEN_MARK}[ \t]*$|^[ \t]*`\[screen\]:?`:?[ \t]*$")
+_SCREEN_RE = re.compile(rf"(?im)^[ \t]*{_SCREEN_MARK}[ \t]*|(?<![ \t])[ \t]+{_SCREEN_MARK}[ \t]*$|^[ \t]*`\[screen\]:?`:?[ \t]*$")
 
 
 def _split_screen(text):
@@ -1867,14 +1783,55 @@ def _split_screen(text):
     return text, None
 
 
+def _take_count(text, words=False):
+    """`text` without its `[count: 12 open PRs]` lines outside code, nor a last one cut short, and what the first whole one
+    said, as the app's takeCount does. `words`: leave what each says in its place."""
+    out, said, fence = [], None, ""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if m := re.match(r"[ \t]*(`{3,}|~{3,})", line):
+            if not fence:
+                fence = m[1]
+            elif m[1].startswith(fence) and not line[m.end():].strip():
+                fence = ""
+        elif not fence and (m := re.fullmatch(r"\[count:([^\]]*)(\]?)", line.strip(), re.I)) and (m[2] or i == len(lines) - 1):
+            if m[2]:
+                inner = m[1].strip()
+                said = inner if said is None else said
+                if words:
+                    out.append(inner)
+            continue
+        out.append(line)
+    return "\n".join(out), said
+
+
+# one way to read a name and one place to start, so a long run of markers or blanks can't backtrack
+_END_MARKER = r"(?:[a-z]+|(?![a-z]+:)(?i:task|hexe?s?|voice|console|open|chat|stage)):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]"
+_END_MARKERS_RE = re.compile(rf"(?<!\s)(?:\s*\[{_END_MARKER})+\s*\Z")
+_END_NOT_COUNT_RE = re.compile(rf"(?<!\s)(?:\s*\[(?!(?i:count):){_END_MARKER})+\s*\Z")
+
+
+def _without_count(reply, staged):
+    """The reply's text as the app keeps it: a count's line is gone, or says its words when nothing else is said. The app quotes
+    a question by that text, so an answer finds its record only when both agree. `staged`: it drew on the stage too, its block closed."""
+    gist, detail = _split_screen(_END_NOT_COUNT_RE.sub("\n", reply))  # the marker's line break stays: a cut count above it isn't the last line
+    gist, said = _take_count(gist if detail is None else gist + "\n")
+    if detail is not None:
+        detail = _take_count(detail, words=True)[0]
+    prose = lambda part: decisions.split_options(_END_MARKERS_RE.sub("", part or ""))[0]
+    drawn = re.match(r"[0-9]{1,4}(?: |\Z)", said or "")
+    if said and not prose(gist) and not (prose(detail) if drawn else staged):
+        gist = f"{said}\n{gist.strip()}"
+    return gist if detail is None else f"{gist}\n[screen]\n{detail}"
+
+
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = re.sub(
-        r"(?:\s*\[(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z",
-        "",
-        _STAGE_RE.sub("", reply or ""),
-    ).strip()
+    text = decisions.hide_marks(_STAGE_RE.sub("", reply or ""))
+    if "[count:" in text.lower():
+        text = _without_count(text, staged=any(m[0].endswith("```") for m in _STAGE_RE.finditer(reply)))
+    text = _END_MARKERS_RE.sub("", text).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
@@ -1894,14 +1851,14 @@ def asked_question(reply):
     return "\n\n".join(paras[-n:])[-1000:]  # the question (and its Options) and the paragraph above, for an offer
 
 
-def _reserve_approvals_unlocked(approve_ids, model, allow):
-    """Consume approve_ids inside turn()'s scope_lock when every id is valid: (allow + their rules, exec records, None),
+def _reserve_approvals_unlocked(approve_ids, model, allow, commit=True):
+    """Validate (and when commit=True, consume) approve_ids inside turn()'s scope_lock: (allow + their rules, exec records, None),
     else (None, None, err). Rule approvals need a Claude turn (claude's --allowedTools); exec ones require the issuing harness."""
     if not approve_ids:
         return tuple(allow), [], None
     engine = harness.route(model)[0]
     claude = engine == "claude"
-    recs = take_approvals_unlocked(approve_ids, rules_ok=claude, engine=engine)
+    recs = take_approvals_unlocked(approve_ids, rules_ok=claude, engine=engine, commit=commit)
     if not recs:
         if not claude and _any_rule_approval(approve_ids):
             return None, None, "Approvals only apply to Claude turns; switch back to Claude or ask again."
@@ -2013,14 +1970,47 @@ def _turn_running_unlocked(path=None):
     return bool(pid_matches(pid_record()))
 
 
-def _check_turn_ready_unlocked(path, model, approve_ids):
+NOTHING_TO_COMPACT = "Nothing to compact yet."
+QUESTION_RECOVERY = "question recovery needed"  # RESETTING's text when a question couldn't be closed; anything else, even nothing, is a Clear
+
+
+def _finish_reset_unlocked(path, compact):
+    """Finish what left RESETTING behind (caller holds scope_lock): a Clear, or closing a question that couldn't be saved,
+    which keeps the conversation. Returns why this turn can't start, else None."""
+    marker = os.path.join(DIR, RESETTING)
+    if not os.path.exists(marker):
+        return None
+    failed, retry = "Clear couldn't be finished", "This chat's Clear was interrupted; clear it again before sending."
+    try:
+        with open(marker) as fh:
+            mark = fh.read()
+        if not mark.startswith(QUESTION_RECOVERY):
+            _clear_chat_unlocked(keep_tid=RUN_TID)
+            return NOTHING_TO_COMPACT if compact else None
+        failed, retry = "last question couldn't be closed", "This chat's last question couldn't be closed; send again, or clear the chat."
+        if _turn_running_unlocked(path):
+            return "Another message is still running in this chat."
+        suffix = mark[len(QUESTION_RECOVERY):]  # the scope that asked: this turn's may differ
+        decisions.forget_chat(chat=(CHAT or "main") + suffix if suffix else CHAT)
+        delivery = os.path.join(DIR, QUESTION_DELIVERY + suffix)
+        if not os.path.exists(delivery):  # so the next turn there hears its question was dropped
+            _write_private(delivery, "stale")
+        os.remove(marker)
+    except OSError as e:
+        if diag.classify(e) == "disk_full":
+            return f"The disk is full where Greenlight runs, so this chat's {failed}. Free some space and send again."
+        return retry
+    return None
+
+
+def _check_turn_ready_unlocked(path, model, approve_ids, compact=False):
     """Verify the chat is free to start a turn (caller holds scope_lock); returns (birth, None) or (None, err_text)."""
-    if os.path.exists(os.path.join(DIR, RESETTING)):
-        return None, "This chat's Clear was interrupted; clear it again before sending."
     if (sent_in := os.environ.pop(TURN_GEN, "")) and sent_in != generation_unlocked():  # a Clear came after send started it
         return None, "Cleared before it started."
     if (stopped := os.environ.pop(_cc_fast.TURN_STOP, None)) is not None and stopped != _cc_fast.last_stop(DIR):
         return None, "Stopped"
+    if reset_err := _finish_reset_unlocked(path, compact):
+        return None, reset_err
     adopt_legacy_scope_unlocked()
     if _turn_running_unlocked(path):
         return None, "Another message is still running in this chat."
@@ -2042,6 +2032,42 @@ def _check_turn_ready_unlocked(path, model, approve_ids):
     return birth, None
 
 
+SAVE_FAILED = "saving the previous question failed"
+
+
+def _prepare_delivery_unlocked(delivery, stale_reason_path):
+    """Read question.delivery and close any open question before reserving turn.active (caller holds scope_lock).
+    Leaves the marker files on disk until turn.active is committed so ENOSPC never loses STALE QUESTION."""
+    with open(delivery) as df:
+        delivery_state = df.read().strip()
+    saved_reason = ""
+    if delivery_state == "stale" and os.path.exists(stale_reason_path):
+        with open(stale_reason_path) as rf:
+            saved_reason = rf.read().strip()
+    # A stale question is closed already and the others still stand. After a save that failed or was cut off, any could be the lost one.
+    clear_stale_question_unlocked(*([set()] if delivery_state == "stale" and not saved_reason.startswith(SAVE_FAILED) else []))
+    return delivery_state, saved_reason
+
+
+def _consume_delivery_unlocked(delivery, stale_reason_path, delivery_state, saved_reason):
+    """Remove question.delivery after turn.active is committed and arm this turn's STALE QUESTION notice."""
+    os.remove(delivery)
+    with contextlib.suppress(OSError):
+        os.remove(stale_reason_path)
+    if delivery_state == "stale":
+        reason = saved_reason or "the previous question could not be verified or its target changed while it was composed"
+        TURN["stale_reason"] = saved_reason or None
+    else:
+        reason = "the previous reply was interrupted before its question reached the user"
+        _log_question_stale("load", "delivery", "interrupted")
+    TURN["stale_note"] = stale_question_notice(reason)
+
+
+def _interrupted_question_err(exc):
+    return emit(e="done", ok=False, text=f"The interrupted question could not be closed ({exc}); clear this chat.",
+                context=0, window=None, ms=None)
+
+
 def turn(text, model, effort, compact=False, name=None, verbose=False, files=None, done="", allow=(), approve_ids=(), fallbacks=None, always=False):
     """Reserve this chat through answer handling, harness work, and pending-question commit."""
     global SCOPE_EXPECTED, SCOPE_DIR, SCOPE_TURN_TOKEN
@@ -2051,47 +2077,46 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
         TURN.pop(k, None)
     TURN.update(t0=time.monotonic(), turn_kind=turn_diag_kind(text, compact, approve_ids))
     with scope_lock():
-        birth, ready_err = _check_turn_ready_unlocked(path, model, approve_ids)
+        birth, ready_err = _check_turn_ready_unlocked(path, model, approve_ids, compact=compact)
         if ready_err:
-            return emit(e="done", ok=False, text=ready_err, context=0, window=None, ms=None)
+            return emit(e="done", ok=ready_err == NOTHING_TO_COMPACT, text=ready_err, context=0, window=None, ms=None)
         delivery = os.path.join(DIR, QUESTION_DELIVERY + scope_suffix())
         stale_reason_path = _stale_reason_path()
         TURN["stale_note"] = ""
         TURN["stale_cleared"] = False
         TURN["stale_reason"] = None
+        pending_delivery = None
         if not compact and os.path.exists(delivery):
             try:
-                with open(delivery) as df:
-                    delivery_state = df.read().strip()
-                saved_reason = ""
-                if delivery_state == "stale" and os.path.exists(stale_reason_path):
-                    with open(stale_reason_path) as rf:
-                        saved_reason = rf.read().strip()
-                clear_stale_question_unlocked()
-                os.remove(delivery)
-                with contextlib.suppress(OSError):
-                    os.remove(stale_reason_path)
+                pending_delivery = _prepare_delivery_unlocked(delivery, stale_reason_path)
             except OSError as e:
-                return emit(e="done", ok=False, text=f"The interrupted question could not be closed ({e}); clear this chat.",
-                            context=0, window=None, ms=None)
-            if delivery_state == "stale":
-                reason = saved_reason or "the previous question could not be verified or its target changed while it was composed"
-                TURN["stale_reason"] = saved_reason or None
-            else:
-                reason = "the previous reply was interrupted before its question reached the user"
-                _log_question_stale("load", "delivery", "interrupted")
-            TURN["stale_note"] = stale_question_notice(reason)
-            TURN["stale_cleared"] = True
+                return _interrupted_question_err(e)
         if approve_ids and always and harness.route(model)[0] != "claude":
             err_msg = "Always allow requires Claude. Approve once on the original provider."
         else:
-            allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+            _, _, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow, commit=False)
         if err_msg:
-            if TURN["stale_cleared"]:
+            if pending_delivery is not None and pending_delivery[0] != "stale":
                 _mark_question_stale_unlocked()
             return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
-        _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth, "turn": RUN_TID}))  # turn: app_ui.py's way to the app
         reserved_gen = generation_unlocked()
+        _write_private(path, json.dumps({"id": token, "pid": os.getpid(), "birth": birth, "turn": RUN_TID}))  # turn: app_ui.py's way to the app
+        prev_approvals = _load_approvals() if approve_ids else None
+        allow, execs, err_msg = _reserve_approvals_unlocked(approve_ids, model, allow)
+        if err_msg:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+            return emit(e="done", ok=False, text=err_msg, context=0, window=None, ms=None)
+        if pending_delivery is not None:
+            try:
+                _consume_delivery_unlocked(delivery, stale_reason_path, *pending_delivery)
+            except OSError as e:
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+                if prev_approvals is not None:
+                    with contextlib.suppress(OSError):
+                        _write_approvals(prev_approvals)
+                return _interrupted_question_err(e)
         SCOPE_EXPECTED, SCOPE_DIR = (reserved_gen, None), DIR
         SCOPE_TURN_TOKEN = token
     terminal = None
@@ -2129,16 +2154,21 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
-            _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason)
+            _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason,
+                                    text=text)
 
 
-def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials=None, stale_reason=None):
+def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials=None, stale_reason=None, text=""):
+    """Close a turn: emit how it ended, and keep a stale question's notice for the next one when this one can't have answered it
+    (it failed, or its text was a button's or the app's own)."""
     if terminal and terminal.get("ok") and not owned:
         terminal = {"e": "done", "ok": False, "text": "Stopped",
                     "context": 0, "window": None, "ms": None}
     stale_rearm = (had_stale and not os.path.exists(os.path.join(DIR, RESETTING))
                    and generation_unlocked() == reserved_gen)
-    if stale_rearm and (not terminal or not terminal.get("ok")) and not os.path.exists(delivery):
+    if (stale_rearm and not os.path.exists(delivery)
+            and (not terminal or not terminal.get("ok")
+                 or (terminal.get("question_status") != "saved" and (decisions.turn_kind(text) or decisions.button_prompt(text))))):
         _mark_question_stale_unlocked(stale_reason)
     if terminal:
         items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"), TURN.get("subscription") or "default")
@@ -2193,7 +2223,7 @@ def _mark_question_stale_unlocked(reason=None):
             os.remove(reason_path)
 
 
-def _identity_change(fresh, identity, bound):
+def _identity_change(fresh, identity, bound, *, reported_head=False):
     """Which field on a named card changed in a way that invalidates the question while composed, else None."""
     if not isinstance(fresh, tuple) or not isinstance(identity, tuple) or len(fresh) != len(identity) or len(identity) < 6:
         if fresh == identity:
@@ -2201,7 +2231,9 @@ def _identity_change(fresh, identity, bound):
         return "missing" if fresh is None else "shape"
     checks: list[tuple[int, str]] = [(0, "forge"), (1, "repo"), (2, "mr"), (4, "goal")]
     if bound:
-        checks.extend(((3, "sha"), (5, "target_branch")))
+        if not reported_head:
+            checks.append((3, "sha"))
+        checks.append((5, "target_branch"))
     checks.extend((i, label) for i, label in ((6, "worktree"), (7, "branch")) if i < len(identity))
     for i, label in checks:
         if fresh[i] != identity[i]:
@@ -2222,13 +2254,36 @@ def _question_step(stage):
     return (stage or "").rsplit(" ", 1)[-1].partition("/")[0]
 
 
-def _merge_question_targets(question, snapshot):
-    """The open PR identities that need a fresh forge check before offering a merge confirmation."""
+def _merge_question_targets(question, snapshot, reply=None):
+    """Open PR identities needing a live forge check before offering a merge confirmation; if the reply cites a new head
+    already visible on the board, checks that reported SHA on the live forge instead of the stale request SHA."""
     if not question or snapshot is None or not head_bound(question):
         return {}
-    return {identity[6]: identity for identity in question_targets(question, _allow_identities(snapshot[1])).values()
-            if isinstance(identity, tuple) and len(identity) > 8 and all(identity[i] for i in (2, 3, 5, 6))
-            and _question_step(identity[8]) in ("ready", "merge")}
+    all_targets = question_targets(question, _allow_identities(snapshot[1]))
+    raw = {name: identity for name, identity in all_targets.items()
+           if isinstance(identity, tuple) and len(identity) > 8 and all(identity[i] for i in (2, 3, 5, 6))
+           and _question_step(identity[8]) in ("ready", "merge")}
+    if not raw:
+        return {}
+    reply_text = reply if reply is not None else question
+    multi_target = len(all_targets) > 1
+    cited = _HEX_SHA_RE.findall(_plain_sha_text(reply_text))
+    known_single = next(iter(raw.values()))[3].lower() if len(raw) == 1 else ""
+    needs_fresh_board = bool(cited) and (
+        len(raw) > 1 or any(not known_single.startswith(tok.lower()) for tok in cited)
+    )
+    if needs_fresh_board:
+        try:
+            import dash
+            fresh_pool = _allow_identities(dash.board(with_ids=True)[1])
+        except Exception as e:
+            diag.event("dash_error", phase="save", **diag.failure(e))
+            fresh_pool = {}
+        for name, identity in list(raw.items()):
+            fresh_id = fresh_pool.get(name)
+            if _reported_new_head(fresh_id, identity, reply_text, question, multi_target=multi_target, name=name):
+                raw[name] = identity[:3] + (fresh_id[3],) + identity[4:]
+    return {identity[6]: identity for identity in raw.values()}
 
 
 def _live_merge_matches(targets):
@@ -2277,8 +2332,65 @@ def _recorded_worktrees(record_id):
     return {target.get("worktree_id") for target in [rec] + (rec.get("workspaces") or []) if target.get("worktree_id")}
 
 
-def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees):
-    """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
+def _stale_after_save_reason(forge_current, pending_is_stale, request_snapshot, bound):
+    """Log and describe why a just-saved question failed post-save freshness checks."""
+    if not forge_current:
+        _log_question_stale("save", "forge", "unverified", bound=bound)
+        return "live forge state changed or could not be verified while the previous question was composed"
+    if pending_is_stale:
+        if detail := _stale_pending_detail(request_snapshot):
+            p_label, p_field, p_wid, p_mr, p_bound = detail
+            _log_question_stale("save", "pending", p_field, bound=p_bound, target=p_wid, mr=p_mr)
+            return f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} while the previous question was composed"
+        _log_question_stale("save", "pending", "unknown", bound=bound)
+        return "a pending target changed while the previous question was composed"
+    _log_question_stale("save", "recorded", "missing", bound=bound)
+    return "a merge target could not be recorded while the previous question was composed"
+
+
+def _snapshot_with_shas(snapshot, accepted_shas):
+    """Copy `snapshot`, updating head SHA only for targets whose new head the reply itself reported."""
+    if not accepted_shas or snapshot is None:
+        return snapshot
+    import dash
+
+    def patch(mapping):
+        return {k: (v[:3] + (accepted_shas[k],) + v[4:] if k in accepted_shas and isinstance(v, tuple) and len(v) > 3 else v)
+                for k, v in mapping.items()}
+
+    out = dash.BoardAllow(patch(snapshot[1]))
+    if isinstance(done := getattr(snapshot[1], "done", None), dict):
+        out.done = patch(done)
+    return (snapshot[0], out) + tuple(snapshot[2:])
+
+
+def _check_save_targets(targets, fresh_pool, bound, reply_text, live_shas, question_text=""):
+    """Validate each target at save time; accept a new head only when the reply unambiguously reports it (and, for
+    ready/merge targets present in `live_shas`, the live forge check confirmed that exact SHA)."""
+    accepted_shas: dict[str, str] = {}
+    multi_target = len(targets) > 1
+    for name, identity in targets.items():
+        fresh_id = fresh_pool.get(name)
+        wid = identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
+        mr = identity[2] if isinstance(identity, tuple) and len(identity) > 2 else ""
+        label = name.split("@id-")[0]
+        reported_head = bool(
+            bound and _reported_new_head(fresh_id, identity, reply_text, question_text,
+                                         multi_target=multi_target, name=name)
+        )
+        if field := _identity_change(fresh_id, identity, bound, reported_head=reported_head):
+            return accepted_shas, (field, wid, mr, label)
+        if live_shas and wid in live_shas and (not isinstance(fresh_id, tuple) or len(fresh_id) <= 3 or fresh_id[3] != live_shas[wid]):
+            return accepted_shas, ("sha", wid, mr, label)
+        if reported_head:
+            accepted_shas[name] = fresh_id[3]
+    return accepted_shas, None
+
+
+def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees,
+                                  *, reply=None, live_shas=None, superseded_out=None, turn_started=None, answered_id=None):
+    """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session.
+    Returns record_id on save, 'already_answered' if a matching question was answered mid-turn, or False on stale/error."""
     asked = asked_path()
     if request_snapshot is None:
         with contextlib.suppress(OSError):
@@ -2291,45 +2403,41 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         fresh = dash.board(with_ids=True)
         pool, fresh_pool = _allow_identities(request_snapshot[1]), _allow_identities(fresh[1])
         targets, bound = question_targets(question, pool), head_bound(question)
-        for name, identity in targets.items():
-            if field := _identity_change(fresh_pool.get(name), identity, bound):
-                with contextlib.suppress(OSError):
-                    os.remove(asked)
-                wid = identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
-                mr = identity[2] if isinstance(identity, tuple) and len(identity) > 2 else ""
-                label = name.split("@id-")[0]
-                _log_question_stale("save", "identity", field, bound=bound, target=wid, mr=mr)
-                _mark_question_stale_unlocked(
-                    f"target {label}'s {_STALE_FIELD_LABEL.get(field, field)} while the previous question was composed"
-                )
-                return False
+        reply_text = reply if reply is not None else question
+        accepted_shas, failure = _check_save_targets(targets, fresh_pool, bound, reply_text, live_shas, question_text=question)
+        if failure is not None:
+            field, wid, mr, label = failure
+            with contextlib.suppress(OSError):
+                os.remove(asked)
+            _log_question_stale("save", "identity", field, bound=bound, target=wid, mr=mr)
+            _mark_question_stale_unlocked(
+                f"target {label}'s {_STALE_FIELD_LABEL.get(field, field)} while the previous question was composed"
+            )
+            return False
         with contextlib.suppress(OSError):
             os.remove(_stale_reason_path())
-        _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
-        _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
+        if turn_started and decisions.chat_already_answered(
+            question, chat=chat_identity(), since=turn_started, exclude_id=answered_id, ws=target_ids
+        ):
+            with contextlib.suppress(OSError):
+                os.remove(asked)
+            return "already_answered"
+        _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
+        _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
-        pending_is_stale = stale_pending_question(request_snapshot)
+        verify_snapshot = _snapshot_with_shas(request_snapshot, accepted_shas)
+        _drop_stale_older_unlocked(verify_snapshot)
+        pending_is_stale = stale_pending_question(verify_snapshot)
         unrecorded = bool(live_worktrees and not live_worktrees <= _recorded_worktrees(record_id))
         if not forge_current or pending_is_stale or unrecorded:
-            if not forge_current:
-                _log_question_stale("save", "forge", "unverified", bound=bound)
-                reason = "live forge state changed or could not be verified while the previous question was composed"
-            elif pending_is_stale:
-                if detail := _stale_pending_detail(request_snapshot):
-                    p_label, p_field, p_wid, p_mr, p_bound = detail
-                    _log_question_stale("save", "pending", p_field, bound=p_bound, target=p_wid, mr=p_mr)
-                    reason = f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} while the previous question was composed"
-                else:
-                    _log_question_stale("save", "pending", "unknown", bound=bound)
-                    reason = "a pending target changed while the previous question was composed"
-            else:
-                _log_question_stale("save", "recorded", "missing", bound=bound)
-                reason = "a merge target could not be recorded while the previous question was composed"
-            clear_stale_question_unlocked()
+            reason = _stale_after_save_reason(forge_current, pending_is_stale, verify_snapshot, bound)
+            clear_stale_question_unlocked(ids={record_id} if record_id else None)
             _mark_question_stale_unlocked(reason)
             return False
+        if record_id and superseded_out is not None:
+            superseded_out.extend(r["id"] for r in decisions.load() if r.get("superseded_by") == record_id)
         return record_id
     except Exception as e:
         with contextlib.suppress(OSError):
@@ -2337,10 +2445,10 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         try:
             decisions.forget_chat(chat=chat_identity())
         except OSError:
-            with open(os.path.join(DIR, RESETTING), "w") as rf:
-                rf.write("question recovery needed")
+            with contextlib.suppress(OSError):  # whole or not at all: an empty marker is a Clear's, and would wipe the chat
+                _write_private(os.path.join(DIR, RESETTING), QUESTION_RECOVERY + scope_suffix())
         _log_question_stale("save", "save_error", exc=e)
-        _mark_question_stale_unlocked(f"saving the previous question failed ({type(e).__name__}) while it was composed")
+        _mark_question_stale_unlocked(f"{SAVE_FAILED} ({type(e).__name__}) while it was composed")
         return False
 
 
@@ -2556,6 +2664,8 @@ class _ChatRequest:
     stale_note: str
     kind: str | None
     reservation: tuple[str, str] | None
+    started_at: float = 0.0
+    open_note: str = ""
 
     def message(self, engine, sid, key, seen, handoff, image_marker):
         if self.compact:
@@ -2563,7 +2673,7 @@ class _ChatRequest:
         history = continuation_note(engine, sid, self.prompt)
         board = board_note(self.text, key, seen, self.snapshot)
         files = "\n\n" + attach.note(self.stored, image_marker) if self.stored else ""
-        return done_note(TURN.get("done")) + self.stale_note + handoff + history + board + WRAP + self.text + files
+        return done_note(TURN.get("done")) + self.stale_note + self.open_note + handoff + history + board + WRAP + self.text + files
 
 
 INPUT_CLOSED_ERR = "model closed its input before reading the prompt"
@@ -2874,17 +2984,21 @@ def _turn_board(engine, compact, reservation):
     return SCOPE_SNAPSHOT if scoped and snapshot is not None else snapshot
 
 
-def _refresh_question_unlocked(snapshot):
+def _refresh_question_unlocked(snapshot, text=""):
     """A cached display can start a turn. An answer requires a new check under the conversation lock."""
     import dash  # noqa: PLC0415
     try:
         fresh = dash.board(with_ids=True)
     except Exception:
         fresh = None
+    ids = None
     if fresh is not None:
+        _drop_stale_older_unlocked(fresh, text)
         if not stale_pending_question(fresh):
             return fresh, fresh, ""
         snapshot = fresh
+        current, older = _older_questions(text)
+        ids = {current["id"]} if older else None
         if detail := _stale_pending_detail(fresh):
             p_label, p_field, p_wid, p_mr, p_bound = detail
             _log_question_stale("load", "board", p_field, bound=p_bound, target=p_wid, mr=p_mr)
@@ -2898,8 +3012,37 @@ def _refresh_question_unlocked(snapshot):
     else:
         # The question disappeared while we were waiting for the lock.
         return snapshot, SCOPE_SNAPSHOT, ""
-    clear_stale_question_unlocked()
-    return snapshot, None, stale_question_notice(reason)
+    clear_stale_question_unlocked(ids)
+    return snapshot, snapshot if ids else None, stale_question_notice(reason)  # the ones left still need the live check
+
+
+def _live_question_status(snapshot, text):
+    """(live_question_status of the current question, its id to close if that failed, the ids of older ones that failed on their own)."""
+    current, older = _older_questions(text)  # before the slow check: one dismissed meanwhile mustn't pass its status to the rest
+    status = live_question_status(snapshot)
+    ids = {current["id"]} if current and current.get("id") else None
+    if status == "valid" or not older:
+        return status, ids, set()
+    seen: dict[Any, Any] = {}
+    return (live_question_status(snapshot, [current], seen), ids,
+            {r["id"] for r in older if live_question_status(snapshot, [r], seen) != "valid"})
+
+
+def open_questions_note(text, kind, stale=False):
+    """What still waits for the user in this chat, and how Chief marks one done: only a clear pick closes a question by itself,
+    and none does on a turn whose question went stale (_settle_question_unlocked)."""
+    recs = decisions.load()
+    pick = None if stale else decisions.chat_pick(text, recs, chat_identity())
+    waiting = [r for r in decisions.open_chat(chat_identity(), recs) if r.get("id") and not (pick and r is pick[0])][-8:]
+    if not waiting:
+        return ""
+    rows = "\n".join(f"- {r['id']}: {' '.join(r['question'].split())[-240:]}" + (f" (Options: {' | '.join(r['options'])})" if r.get("options") else "")
+                     for r in waiting)
+    answered = ("" if kind or decisions.button_prompt(text) else
+                "If the user's message below answers one in their own words, add a line `[question: answered ID]`. "
+                "A new topic or a question back is no answer: leave it open. ")
+    return (f"OPEN QUESTIONS you asked in this chat, still on the user's screen:\n{rows}\n{answered}"
+            "If you now ask one of them again in other words, add a line `[question: replaced ID]`. The app hides these lines.\n\n")
 
 
 def _answer_context_unlocked(text, kind):
@@ -2922,9 +3065,15 @@ def _answer_context_unlocked(text, kind):
     target = decisions.chat_reply_target(text.strip(), records, identity)
     if target:
         context = target[0]["question"]
-    elif kind:
-        context = None  # proactive turns always start a new question
+    elif kind or decisions.button_prompt(text):
+        context = None  # proactive turns and button prompts always start a new question
     return context, notice
+
+
+def _card_reply(text):
+    """True for a reply on the card of a question that is still open."""
+    said = decisions.reply_of(text)
+    return bool(_CHAT_REPLY_RE.match(said) and decisions.chat_reply_target(said, None, chat_identity()))
 
 
 def _prepare_answer(snapshot, text, kind, stale_note):
@@ -2933,24 +3082,29 @@ def _prepare_answer(snapshot, text, kind, stale_note):
     with scope_lock():
         _require_scope_unlocked()
         if needs_check:
-            snapshot, live_snapshot, notice = _refresh_question_unlocked(snapshot)
+            snapshot, live_snapshot, notice = _refresh_question_unlocked(snapshot, text)
             stale_note += notice
 
     # Live forge calls must leave Stop and Clear free to acquire the lock. Recheck before using the answer.
-    live_status = live_question_status(live_snapshot) if live_snapshot is not None else "valid"
+    live_status, ids, older = _live_question_status(live_snapshot, text) if live_snapshot is not None else ("valid", None, set())
     with scope_lock():
         _require_scope_unlocked()
+        if older:
+            decisions.forget_chat(chat=chat_identity(), reason="stale", ids=older)
         if live_status in ("stale", "unavailable"):
             _log_question_stale("load", "live", live_status)
-            clear_stale_question_unlocked()
+            clear_stale_question_unlocked(ids)
             reason = ("the pending question referred to an earlier commit, target branch, goal, or MR state"
                       if live_status == "stale" else "live state for the previous question could not be verified")
             stale_note += stale_question_notice(reason)
         context, notice = _answer_context_unlocked(text, kind)
         stale_note += notice
+    if stale_note and _card_reply(text):
+        stale_note = ""  # it answers another question, one that passed the checks above
     if stale_note and new_instruction(text):
         stale_note = NEW_INSTRUCTION_NOTICE
-    request = context + ANSWER + text if context else text
+    said = decisions.reply_of(text) if decisions.button_prompt(text) else text  # its header would read as a request for a change
+    request = context + ANSWER + said if context else said
     os.environ["GREENLIGHT_REQUEST"] = request[-16384:]
     return snapshot, stale_note
 
@@ -2972,7 +3126,6 @@ def _save_turn_session_unlocked(result, compact):
 
 
 _CHAT_REPLY_RE = re.compile(r"^\(Replying to your chat question #\d{1,5}(?:@[0-9a-f]+-[0-9a-f]+)?: \"")
-_DRAGGED_HEAD = "The user dragged these workspaces from the dashboard into the chat; this message is about them:\n"
 
 
 def turn_source(text):
@@ -2983,7 +3136,7 @@ def turn_source(text):
         if body.startswith("(Greenlight, "):
             _, _, body = body.partition("\n")
             body = body.lstrip("\n")
-        elif body.startswith(_DRAGGED_HEAD):
+        elif body.startswith(decisions.DRAGGED_HEAD):
             _, sep, rest = body.partition("\n\n")
             if not sep:
                 break
@@ -2999,17 +3152,43 @@ def turn_source(text):
     return "voice" if is_voice else "chat"
 
 
-def _record_reply_unlocked(request, result, question, forge_current, live_worktrees):
+def _settle_question_unlocked(request, reply):
+    """The question this message answered, if any: its own clear pick, else what Chief's reply marks."""
     answered = None
+    before = decisions.open_chat(chat_identity())
     if ((not request.kind and not request.stale_note)
             or decisions.reply_of(request.text).startswith(tuple(decisions.REPLY.values()))):
         answered = decisions.quiet("heard", request.text, chat=chat_identity())
+    if before and not request.kind and not decisions.button_prompt(request.text):
+        if decisions.CHAT_MARK_RE.search(reply or ""):
+            answered = decisions.quiet("chat_marked", reply, request.text, chat=chat_identity()) or answered
+        # no card to answer it on later: it goes with the reply after it
+        if not request.stale_note and (plain := {r["id"] for r in before if r.get("id") and not r.get("options")}):
+            decisions.quiet("forget_chat", chat=chat_identity(), reason="moved on", ids=plain)
+    return answered
+
+
+def _record_reply_unlocked(request, result, question, forge_current, live_targets):
+    answered = _settle_question_unlocked(request, result.norm.reply)
     saved = None
     status = "none"
+    superseded_ids: list[str] = []
     if question:
-        saved = _save_reply_question_unlocked(question, request.snapshot, request.reservation, request.kind,
-                                             forge_current, live_worktrees)
-        status = "saved" if saved else "expired"
+        live_shas = {wid: ident[3] for wid, ident in live_targets.items() if isinstance(ident, tuple) and len(ident) > 3}
+        result_id = _save_reply_question_unlocked(
+            question, request.snapshot, request.reservation, request.kind, forge_current, live_targets.keys(),
+            reply=result.norm.reply, live_shas=live_shas, superseded_out=superseded_ids,
+            turn_started=request.started_at or None,
+            answered_id=answered.get("id") if isinstance(answered, dict) else None,
+        )
+        if result_id == "already_answered":
+            status = "already_answered"
+        elif result_id is not False:
+            saved = result_id
+            status = "saved"
+            superseded_ids += decisions.quiet("chat_replaced", result.norm.reply, saved, chat=chat_identity()) or []
+        else:
+            status = "expired"
     elif os.path.exists(asked_path()):
         os.remove(asked_path())
     norm = result.norm
@@ -3017,6 +3196,8 @@ def _record_reply_unlocked(request, result, question, forge_current, live_worktr
         norm.pending_done["question_status"] = status
         if saved:
             norm.pending_done["question_id"] = saved
+        if superseded_ids:
+            norm.pending_done["superseded_question_ids"] = superseded_ids
     try:
         remember_exchange(result.engine, session(result.engine), request.prompt, request.text, norm.reply or "", request.kind, saved, answered)
     except OSError:  # Keep the reply, but never compact from the previous turn's stale cache.
@@ -3039,7 +3220,7 @@ def _commit_turn(request, result):
             TURN["pending_denials"] = list(norm.denials)
         return norm.pending_done
     question = asked_question(norm.reply) if not request.compact and not err else None
-    live_targets = _merge_question_targets(question, request.snapshot)
+    live_targets = _merge_question_targets(question, request.snapshot, reply=norm.reply)
     forge_current = _check_live_merge(live_targets)
     with scope_lock():
         if request.reservation and not reservation_current_unlocked(*request.reservation):
@@ -3047,7 +3228,7 @@ def _commit_turn(request, result):
         _require_scope_unlocked()
         _save_turn_session_unlocked(result, request.compact)
         if not request.compact and not err:
-            _record_reply_unlocked(request, result, question, forge_current, live_targets.keys())
+            _record_reply_unlocked(request, result, question, forge_current, live_targets)
         elif request.kind != "watch" and err != "Stopped":
             TURN["pending_denials"] = list(norm.denials)
     if err:
@@ -3058,8 +3239,11 @@ def _commit_turn(request, result):
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
-    if not compact and not files and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
+    is_reply = not compact and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values()))
+    if is_reply and not files and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
+    if is_reply:
+        decisions.quiet("retire_delivered_ping", text)  # deliver() succeeded before this turn started: retire on other clients even if this turn later fails
     try:
         ordered, proactive = _chat_candidates(model, effort, compact)
     except subscriptions.ConfigError as exc:
@@ -3079,9 +3263,10 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         kind = decisions.turn_kind(text)
         if not compact:
             snapshot, stale_note = _prepare_answer(snapshot, text, kind, stale_note)
+        open_note = "" if compact else open_questions_note(text, kind, bool(stale_note))
         request = _ChatRequest(text=text, prompt=prompt, compact=compact, verbose=verbose, stored=stored,
                                guard=watch_for_attachments(), snapshot=snapshot, stale_note=stale_note,
-                               kind=kind, reservation=reservation)
+                               kind=kind, reservation=reservation, started_at=time.time(), open_note=open_note)
         return _commit_turn(request, _run_chat_candidates(ordered, proactive, request))
     except _TurnRejected as exc:
         return _turn_failure(str(exc))
@@ -3104,6 +3289,14 @@ def turn_paths(tid):
     return base + ".jsonl", base + ".json", base + ".in"
 
 
+def turn_err_path(tid):
+    return _cc_fast._turn_err_path(DIR, tid)
+
+
+def turn_full_path(tid):
+    return _cc_fast._turn_full_path(DIR, tid)
+
+
 def runner_alive(tid):
     """True while the turn's runner (the very process, by its start time) still runs, or it has only just started."""
     log, meta, _ = turn_paths(tid)
@@ -3122,15 +3315,15 @@ def runner_alive(tid):
         return False
 
 
-def prune_turns(everything=False, now=None):
+def prune_turns(everything=False, now=None, keep=""):
     """Delete the files of turns whose runner is gone: all of them (Clear), or those older than TURN_KEEP."""
     now = time.time() if now is None else now
     gone = []
     for log in glob.glob(os.path.join(DIR, TURNS, "*.jsonl")):
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
-            if TURN_ID.fullmatch(tid) and (everything or now - os.path.getmtime(log) > TURN_KEEP) and not runner_alive(tid):
-                for f in turn_paths(tid):
+            if tid != keep and TURN_ID.fullmatch(tid) and (everything or now - os.path.getmtime(log) > TURN_KEEP) and not runner_alive(tid):
+                for f in (*turn_paths(tid), turn_err_path(tid), turn_full_path(tid)):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
                 gone.append(tid)
@@ -3151,15 +3344,20 @@ def start_turn(args, data, *, markers=None):
     prune_turns()
     tid = uuid.uuid4().hex
     log, meta, inp = turn_paths(tid)
+    err_path = turn_err_path(tid)
     with os.fdopen(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
         fh.write(data)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+    err: int | None = None
     try:
+        err = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
         p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "_run", tid, *args], stdin=subprocess.DEVNULL,
-                             stdout=out, stderr=subprocess.DEVNULL, cwd=DIR, start_new_session=True,
+                             stdout=out, stderr=err, cwd=DIR, start_new_session=True,
                              env=os.environ | {TURN_GEN: gen, _cc_fast.TURN_STOP: stop})
     finally:
         os.close(out)
+        if err is not None:
+            os.close(err)
     tmp = f"{meta}.{os.getpid()}.tmp"
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
         fh.write(json.dumps({"pid": p.pid, "birth": auto.process_start(p.pid)}))
@@ -3190,14 +3388,14 @@ def follow(tid, poll=0.1, child=None):
                     if not isinstance(j, dict):
                         continue
                     if j == END:
-                        return 0 if done else _ended()
+                        return 0 if done else _ended(tid, child=child)
                     done = done or j.get("e") == "done"
                     sys.stdout.write(raw.decode("utf-8", "replace") + "\n")
                     sys.stdout.flush()
                 if lines[:-1]:
                     continue
                 if last_look:
-                    return 0 if done else _ended()
+                    return 0 if done else _ended(tid, child=child)
                 if child is not None:
                     child.poll()
                 if not runner_alive(tid):
@@ -3208,8 +3406,8 @@ def follow(tid, poll=0.1, child=None):
             waiter.close()
 
 
-def _ended():
-    emit(e="done", ok=False, text="This reply stopped before it finished.", context=0, window=None, ms=None)
+def _ended(tid, child=None):
+    emit(e="done", ok=False, text=_cc_fast.ended_text(DIR, tid, child=child), context=0, window=None, ms=None)
     return 0
 
 
@@ -3225,8 +3423,19 @@ def run_turn(tid, args):
         os.remove(inp)
         sys.stdin = io.StringIO(data)
         dispatch(args)
+    except BaseException as exc:
+        # Flush error summary (or rename .err -> .full when 0 free blocks prevented writing .err) before finally prints END
+        # so a concurrent standalone `follow` (child=None) waking on END immediately sees disk-full evidence.
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
+        if diag.classify(exc) == "disk_full" and not _cc_fast._has_disk_full_evidence(DIR, tid):
+            with contextlib.suppress(OSError):
+                os.replace(turn_err_path(tid), turn_full_path(tid))
+        raise
     finally:
-        print(json.dumps(END), flush=True)
+        with contextlib.suppress(OSError):
+            print(json.dumps(END), flush=True)
 
 
 def main():
@@ -3236,7 +3445,16 @@ def main():
     if cmd == "_check_merge":
         sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
     if cmd == "_run" and len(args) > 1 and TURN_ID.fullmatch(args[1]):
-        return run_turn(args[1], args[2:])
+        tid = args[1]
+        try:
+            return run_turn(tid, args[2:])
+        except BaseException as exc:
+            if diag.classify(exc) == "disk_full":
+                with contextlib.suppress(OSError):
+                    sys.excepthook(type(exc), exc, exc.__traceback__)
+                # os._exit skips CPython's shutdown stdio flush, which would fail on full stdout/stderr and override rc to 120.
+                os._exit(_cc_fast.DISK_FULL_RC)
+            raise
     if cmd == "follow":
         sys.exit(follow(args[1] if len(args) > 1 else ""))
     if cmd in QUICK:
@@ -3247,31 +3465,41 @@ def main():
     sys.exit(follow(tid, child=child))
 
 
+def _clear_chat_unlocked(keep_tid=""):
+    """Clear this chat window's conversation state (caller holds scope_lock); safe to run again after an interrupted Clear."""
+    with open(os.path.join(DIR, RESETTING), "w"):
+        pass  # empty: creating it needs no free space
+    try:
+        rotate_generation_unlocked()  # first: a message sent before this Clear must not run once a later one finishes it
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(DIR, GENERATION))  # a full disk still allows this; the next reader makes a new one
+        raise
+    scoped = glob.glob(os.path.join(DIR, "members_scope-*")) + glob.glob(os.path.join(DIR, "asked_scope-*")) + \
+        glob.glob(os.path.join(DIR, "session*_scope-*"))
+    for suffix in {m.group() for p in scoped if (m := LEGACY_SCOPE.search(os.path.basename(p)))} | {WINDOW_SCOPE}:
+        decisions.forget_chat(chat=(CHAT or "main") + suffix)
+    decisions.forget_chat(chat=CHAT)
+    cancel_running_unlocked()
+    _cc_warm.reset(DIR)
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(DIR, ACTIVE_TURN))
+    for f in [SEEN, "board", "continuation.json", "continuation_window.json"] + [os.path.basename(p) for p in glob.glob(os.path.join(DIR, "session*")) +
+                                                    glob.glob(os.path.join(DIR, "asked*")) + glob.glob(os.path.join(DIR, "members_scope-*")) +
+                                                    glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "*")) +
+                                                    glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "*")) +
+                                                    glob.glob(os.path.join(DIR, APPROVALS + "*"))]:
+        if os.path.exists(os.path.join(DIR, f)):
+            os.remove(os.path.join(DIR, f))
+    attach.clear(DIR)
+    prune_turns(everything=True, keep=keep_tid)  # the old conversation's replies; a turn still stopping keeps its file until it's done
+    os.remove(os.path.join(DIR, RESETTING))
+
+
 def clear_chat():
     """Clear starts a new conversation for this entire Center window; each Center has its own CHAT_DIR."""
     with scope_lock():
-        with open(os.path.join(DIR, RESETTING), "w") as fh:
-            fh.write("resetting")
-        scoped = glob.glob(os.path.join(DIR, "members_scope-*")) + glob.glob(os.path.join(DIR, "asked_scope-*")) + \
-            glob.glob(os.path.join(DIR, "session*_scope-*"))
-        for suffix in {m.group() for p in scoped if (m := LEGACY_SCOPE.search(os.path.basename(p)))} | {WINDOW_SCOPE}:
-            decisions.forget_chat(chat=(CHAT or "main") + suffix)
-        decisions.forget_chat(chat=CHAT)
-        cancel_running_unlocked()
-        _cc_warm.reset(DIR)
-        rotate_generation_unlocked()
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(DIR, ACTIVE_TURN))
-        for f in [SEEN, "board", "continuation.json", "continuation_window.json"] + [os.path.basename(p) for p in glob.glob(os.path.join(DIR, "session*")) +
-                                                        glob.glob(os.path.join(DIR, "asked*")) + glob.glob(os.path.join(DIR, "members_scope-*")) +
-                                                        glob.glob(os.path.join(DIR, QUESTION_DELIVERY + "*")) +
-                                                        glob.glob(os.path.join(DIR, QUESTION_STALE_REASON + "*")) +
-                                                        glob.glob(os.path.join(DIR, APPROVALS + "*"))]:
-            if os.path.exists(os.path.join(DIR, f)):
-                os.remove(os.path.join(DIR, f))
-        attach.clear(DIR)
-        prune_turns(everything=True)  # the old conversation's replies; a turn still stopping keeps its file until it's done
-        os.remove(os.path.join(DIR, RESETTING))
+        _clear_chat_unlocked()
 
 
 def stop_chat():
@@ -3355,7 +3583,7 @@ def dispatch(args):
         else:  # a native compact needs a session: the owner's, or a listed login's when there is none (or it was unlisted)
             found = any(session(compact_engine, subscription=sub) for sub in ([owner] if owner else listed))
         if not found:
-            emit(e="done", ok=True, text="Nothing to compact yet.", context=0, window=None, ms=None)
+            emit(e="done", ok=True, text=NOTHING_TO_COMPACT, context=0, window=None, ms=None)
         else:
             turn("/compact", opt("--model"), None, compact=True)
     else:

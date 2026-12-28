@@ -222,7 +222,7 @@ dup_rec = next(r for r in reversed(greenlight.decisions.load()) if r.get("key") 
 assert dup_rec["asked"] == 3 and greenlight.decisions.is_open(dup_rec)
 greenlight.decisions.heard('(Replying to your question: "ws-dup: merge?")\nyes')
 greenlight.ping("ws-dup: merge?", "ws-dup")  # answered and came back: re-asks and counts repeat
-assert len((greenlight.STATE / "outbox.jsonl").read_text().splitlines()) == before + 3
+assert len((greenlight.STATE / "outbox.jsonl").read_text().splitlines()) == before + 4  # resolve + silent reopen + answered resolve_record + re-ask
 assert len([e for e in greenlight.outbox_events() if e.get("key") == "ws-dup" and "text" in e]) == 2
 assert [r for r in greenlight.decisions.load() if r.get("key") == "ws-dup"][-1]["repeat"] == 1
 head_row = row("head-dup", "me") | {"project": "octo/app", "mr": {"ref": "#42", "sha": "head-a"}}
@@ -1023,7 +1023,9 @@ assert back["checklist"] == doc["checklist"], back
 rev = greenlight.lifecycle_doc("acme/rev")
 assert [s["key"] for s in rev["stages"]] == ["merge"] and rev["checklist"] == "- `a.py`: test a" and rev["rules"] == "Be careful.", rev
 gl_doc = greenlight.lifecycle_doc("octo/greenlight")  # the bundled one carries both, with no stray template braces
-assert gl_doc["rules"] and gl_doc["checklist"] and "{" not in gl_doc["rules"] + gl_doc["checklist"], gl_doc
+from orch.briefs import TEST_RIG_SAFETY_RULE as _TEST_RIG_SAFETY_RULE
+assert gl_doc["rules"] and gl_doc["checklist"] and _TEST_RIG_SAFETY_RULE in gl_doc["rules"], gl_doc
+assert "{" not in (gl_doc["rules"] + gl_doc["checklist"]).replace(_TEST_RIG_SAFETY_RULE, ""), gl_doc
 assert greenlight.lifecycle_doc("acme/release-train")["checklist"] == ""  # a lifecycle with none
 # your saved copy follows each part of its base you never changed (#417's reorder reached no one with an old full copy)
 _bf = greenlight.STATE / "base-follow.md"

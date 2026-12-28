@@ -3,8 +3,6 @@
 The Greenlight app for iPhone (`ios/`) shows the questions your hosts have for you and sends your answers back. It talks to
 `scripts/phone_api.py` on each host over Tailscale. There is no account and nothing in between.
 
-It is separate from the [web terminal](web-terminal.md), which stays read-only.
-
 Set up a host first, then put the app on your phone, then pair the two.
 
 ## Set up a host
@@ -79,8 +77,8 @@ forgotten. Do this again for each host.
 
 ## Notifications
 
-A phone gets a push when a question starts to hold you up: one whose kind raises a banner on the Mac (Settings › Notifications), outside
-your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
+A phone gets a push when only you can answer a question and work is stuck behind it: another workspace waits on it, or all full-send work
+has stopped. One reminder follows if more gets stuck; your away hours hold both. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
 phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
 
 Touch and hold a notification to answer it. The phone asks you to unlock it first, and Greenlight doesn't ask for Face ID again: anyone holding your
@@ -141,9 +139,13 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 ## What a phone may do
 
 - **See** the open questions on that host, and what each answer does.
+- **See** your goals there and how each stands, the questions and workspaces of each, what shipped lately, and what Chief decided in the last day.
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.
+- **See** the board (parked workspaces stay on the Mac), each workspace's next step, its agent's last message and its terminal, which is only to read.
+- **Tell** an agent something, or answer what it's asking. The words are typed into its terminal once, and only while it is asking what the phone
+  showed. Nothing is typed over a draft of yours. Commands that start with `/` or `!`, orders to buy or pay for something, and a yes that covers more than this one time, stay on the Mac.
 
 These stay on the Mac, and the server refuses them whatever the app asks for: merges, sign-offs, autonomy promotions, accepting a verifier's
 verdict, trusting a folder, and any kind of question that isn't on the list in `scripts/phone_answers.py`. For now that includes every answer

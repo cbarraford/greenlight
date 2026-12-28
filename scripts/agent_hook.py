@@ -2,20 +2,21 @@
 """Deterministic lifecycle hook runner for coding agents (Antigravity, Codex and Claude Code).
 
 Modes:
-  --agy-pre-tool     Antigravity PreToolUse (run_command): blocks `--no-verify` / `core.hooksPath` bypasses, and
-                     deleting the real ~/.greenlight.
+  --agy-pre-tool     Antigravity PreToolUse (run_command): blocks `--no-verify` / `core.hooksPath` bypasses,
+                     deleting the real ~/.greenlight, and unsafe recursive `rm`.
+  --agy-guard-rm     Antigravity PreToolUse (run_command): blocks deleting the real ~/.greenlight and unsafe recursive `rm`.
   --agy-post-edit    Antigravity PostToolUse (write_file|edit_file).
   --codex-post-edit  Codex PostToolUse (apply_patch).
   --agy-stop         Antigravity Stop: if tracked edits exist and fast lint/safety fails,
                      asks the agent to fix them before stopping (never loops when continuationActive).
   --claude-pre-bash  Claude Code and Codex PreToolUse (Bash): the same blocks.
+  --claude-guard-rm  Claude Code and Codex PreToolUse (Bash): blocks deleting the real ~/.greenlight and unsafe recursive `rm`.
   --claude-post-edit Claude Code PostToolUse (Edit|Write): fast lint/safety on the edited file.
   --claude-stop-ask  Claude Code Stop (greenlight's interactive launches, harness.interactive): a turn that ends on a
                      plain-text question is sent back once to ask it with AskUserQuestion, which the app answers. In
                      Full send it's sent back to take its own recommendation and go on.
 """
 import argparse
-import fnmatch
 import json
 import os
 import re
@@ -27,6 +28,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hook_relay
+from rm_guard import (
+    PASS_THROUGH_CMDS as PASS_THROUGH_CMDS,
+    detect_home_delete as detect_home_delete,
+    detect_unsafe_rm as detect_unsafe_rm,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 GIT_GLOBAL_VAL_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
@@ -133,71 +139,6 @@ def detect_hook_bypass(cmd):
     return None
 
 
-RM_RE = re.compile(r"(?<![\w./$-])(?:/\S*/)?rm[ \t]+([^\n;&|]*)")
-VAR_RE = re.compile(r"\$(?:\{(\w+)(?:[^{}]|\{[^{}]*\})*\}|(\w+))")
-
-
-def _expand_tilde(path, home):
-    if path == "~":
-        return home or os.path.expanduser("~")
-    if path.startswith("~/"):
-        return (home or os.path.expanduser("~")).rstrip("/") + path[1:]
-    if path.startswith("~"):
-        return os.path.expanduser(path)
-    return path
-
-
-def _home_paths(path):
-    real = os.path.realpath(path)
-    stripped = path.rstrip("/") or "/"
-    base = os.path.basename(stripped)
-    if base in ("", ".", ".."):
-        return {real}
-    return {real, os.path.join(os.path.realpath(os.path.dirname(stripped)), base)}
-
-
-def _split_rm_args(text):
-    s = text.strip()
-    for _ in range(4):
-        try:
-            return shlex.split(s)
-        except ValueError:
-            if s and s[-1] in "'\"`)":
-                s = s[:-1]
-            else:
-                break
-    return re.sub(r"[\"'\\]", "", text).split()
-
-
-def detect_home_delete(cmd, environ=None):
-    """Return a denial reason if `cmd` recursively removes Greenlight's own folder, all of its contents, or a folder above it.
-
-    Every agent session has GREENLIGHT_HOME set to the real folder, and an `export` doesn't outlive its own tool call: a
-    test's cleanup, `rm -rf "$GREENLIGHT_HOME"`, erased a live install that way (2026-12-23). An assignment earlier in the
-    command is no excuse: it may sit in a subshell or a heredoc, or keep the old value.
-    ponytail: reads the text, so quoting such a command is blocked too, while `cd ~/.greenlight && rm -rf *`,
-    `find -delete` and a script's own rm get past it. Read-only mounts or a sandbox if that's ever not enough."""
-    env = dict(os.environ if environ is None else environ)
-    home_dir = env.get("HOME") or os.path.expanduser("~")
-    default = os.path.join(home_dir, ".greenlight")
-    env["GREENLIGHT_HOME"] = env.get("GREENLIGHT_HOME") or default
-    homes = _home_paths(default) | _home_paths(_expand_tilde(env["GREENLIGHT_HOME"], home_dir))
-    for m in RM_RE.finditer(re.sub(r"\\\r?\n", "", cmd or "")):
-        words = _split_rm_args(m[1])
-        if not any(w == "--recursive" or re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", w) for w in words):
-            continue
-        for word in words:
-            # an unknown variable stays as it is, so its word is no absolute path and is skipped
-            path = _expand_tilde(VAR_RE.sub(lambda v: env.get(v[1] or v[2]) or v[0], word.rstrip(")`")), home_dir)
-            if not os.path.isabs(path) or "$" in path or path == "/":  # rm itself refuses a bare /
-                continue
-            target = os.path.realpath(re.sub(r"/+(?:\.?\*+/*)?$", "", path) or "/")
-            if any(h == target or fnmatch.fnmatch(h, target) or h.startswith(target.rstrip("/") + "/") for h in homes):
-                return ("This would delete the user's real Greenlight folder. GREENLIGHT_HOME points there in every new shell "
-                        "(an export from an earlier call is gone). Delete a temp folder by its own path, not by that variable.")
-    return None
-
-
 def _read_payload():
     raw = sys.stdin.read().strip()
     if not raw:
@@ -248,14 +189,22 @@ def _fast_lint(cwd):
     return errs
 
 
+def _rm_guard_reason(cmd: str, cwd: str | Path | None = None) -> str | None:
+    return detect_home_delete(cmd) or detect_unsafe_rm(cmd, cwd=cwd)
+
+
 def handle_agy_pre_tool(payload):
     args = ((payload.get("toolCall") or {}).get("args")) or {}
     cmd = str(args.get("CommandLine") or "")
-    reason = detect_hook_bypass(cmd) or detect_home_delete(cmd)
-    if reason:
-        return {"decision": "deny", "reason": reason}
-    # Never auto-approve arbitrary commands; defer to permission prompts/cache.
-    return {"decision": "ask"}
+    reason = detect_hook_bypass(cmd) or _rm_guard_reason(cmd, payload.get("cwd"))
+    return {"decision": "deny", "reason": reason} if reason else {"decision": "ask"}
+
+
+def handle_agy_guard_rm(payload):
+    args = ((payload.get("toolCall") or {}).get("args")) or {}
+    reason = _rm_guard_reason(str(args.get("CommandLine") or ""), payload.get("cwd"))
+    # Never return {} (which defaults to auto-approve "allow"); "ask" defers to normal permissions / bypass mode.
+    return {"decision": "deny", "reason": reason} if reason else {"decision": "ask"}
 
 
 def _workspace_is_merged(cwd):
@@ -343,10 +292,14 @@ def handle_claude_stop_ask(payload):
 
 def handle_claude_pre_bash(payload):
     cmd = str(((payload.get("tool_input") or {}).get("command")) or "")
-    reason = detect_hook_bypass(cmd) or detect_home_delete(cmd)
-    if reason:
-        return 2, f"Blocked: {reason}"
-    return 0, ""
+    reason = detect_hook_bypass(cmd) or _rm_guard_reason(cmd, payload.get("cwd"))
+    return (2, f"Blocked: {reason}") if reason else (0, "")
+
+
+def handle_claude_guard_rm(payload):
+    cmd = str(((payload.get("tool_input") or {}).get("command")) or "")
+    reason = _rm_guard_reason(cmd, payload.get("cwd"))
+    return (2, f"Blocked: {reason}") if reason else (0, "")
 
 
 def handle_claude_post_edit(payload, root=ROOT):
@@ -382,14 +335,47 @@ def handle_codex_post_edit(payload, root=ROOT):
     return _check_edits(paths, payload.get("cwd") or root, root)
 
 
+def _run_hook_mode(args: argparse.Namespace, payload: dict) -> int:
+    """Dispatch non-relay hook modes."""
+    json_handlers = (
+        (args.agy_pre_tool, handle_agy_pre_tool),
+        (args.agy_guard_rm, handle_agy_guard_rm),
+        (args.agy_stop, handle_agy_stop),
+        (args.claude_stop_ask, handle_claude_stop_ask),
+    )
+    for enabled, handler in json_handlers:
+        if enabled:
+            print(json.dumps(handler(payload)))
+            return 0
+    if args.agy_post_edit:
+        tool_args = (payload.get("toolCall") or {}).get("args") or {}
+        _, msg = _check_edits([tool_args.get("Path")], payload.get("cwd") or ROOT, ROOT)
+        # Newer CLIs can surface failures immediately. Never mask a failed edit.
+        print(json.dumps({"overwriteResult": "Edit applied. Fix these checks:\n" + msg}
+                         if msg and not payload.get("error") else {}))
+        return 0
+    exit_handlers = (
+        (args.codex_post_edit, handle_codex_post_edit),
+        (args.claude_pre_bash, handle_claude_pre_bash),
+        (args.claude_guard_rm, handle_claude_guard_rm),
+    )
+    handler = next((fn for enabled, fn in exit_handlers if enabled), handle_claude_post_edit)
+    code, msg = handler(payload)
+    if msg:
+        print(msg, file=sys.stderr)
+    return code
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Greenlight coding-agent lifecycle hook runner.")
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--agy-pre-tool", action="store_true")
+    group.add_argument("--agy-guard-rm", action="store_true")
     group.add_argument("--agy-post-edit", action="store_true")
     group.add_argument("--codex-post-edit", action="store_true")
     group.add_argument("--agy-stop", action="store_true")
     group.add_argument("--claude-pre-bash", action="store_true")
+    group.add_argument("--claude-guard-rm", action="store_true")
     group.add_argument("--claude-post-edit", action="store_true")
     group.add_argument("--claude-stop-ask", action="store_true")
     group.add_argument("--relay", choices=sorted(hook_relay.EVENTS))
@@ -399,33 +385,7 @@ def main(argv=None):
         hook_relay.send(args.relay)
         print("{}")  # Codex Stop requires a JSON object even when the hook has no decision.
         return 0
-    payload = _read_payload()
-
-    if args.agy_pre_tool:
-        print(json.dumps(handle_agy_pre_tool(payload)))
-        return 0
-    if args.agy_stop:
-        print(json.dumps(handle_agy_stop(payload)))
-        return 0
-    if args.claude_stop_ask:
-        print(json.dumps(handle_claude_stop_ask(payload)))
-        return 0
-    if args.agy_post_edit:
-        tool_args = (payload.get("toolCall") or {}).get("args") or {}
-        _, msg = _check_edits([tool_args.get("Path")], payload.get("cwd") or ROOT, ROOT)
-        # Newer CLIs can surface failures immediately. Never mask a failed edit.
-        print(json.dumps({"overwriteResult": "Edit applied. Fix these checks:\n" + msg}
-                         if msg and not payload.get("error") else {}))
-        return 0
-    elif args.codex_post_edit:
-        code, msg = handle_codex_post_edit(payload)
-    elif args.claude_pre_bash:
-        code, msg = handle_claude_pre_bash(payload)
-    else:
-        code, msg = handle_claude_post_edit(payload)
-    if msg:
-        print(msg, file=sys.stderr)
-    return code
+    return _run_hook_mode(args, _read_payload())
 
 
 if __name__ == "__main__":

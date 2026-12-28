@@ -27,6 +27,7 @@ struct HostControl {
         return try XCTUnwrap(self("ask", args)["id"] as? String)
     }
     var answers: [String] { get throws { try self("state")["answers"] as? [String] ?? [] } }
+    var typed: [String] { get throws { try self("state")["typed"] as? [String] ?? [] } }
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
 
@@ -59,7 +60,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.launch()
     }
 
-    private var normal: [String: [String: CGFloat]] = [:]  // each screen's words, and how tall they stand at the usual size
+    private var normal: [String: [String: CGSize]] = [:]  // each screen's words, and their size at the usual text size
     /// Dark, light, and an accessibility text size: what every screen is looked at in.
     static let looks = [("dark", ["-look", "dark"]), ("light", ["-look", "light"]), ("large", ["-look", "dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])]
 
@@ -87,6 +88,30 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
     }
 
+    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
+    func fill(_ field: String, _ text: String, line: UInt = #line) {
+        let f = app.textFields[field]
+        see(f, line: line)
+        f.tap()
+        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
+        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
+        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
+        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
+    }
+
+    /// Pairs again without leaving the running app, from the Loft. Opening a link starts it afresh in a test, and what it held in memory is gone.
+    func pairByHand() throws {
+        app.buttons["Hosts"].tap()
+        app.buttons["Pair another host…"].tap()
+        let c = try host("code")
+        fill("Address", try XCTUnwrap(c["url"] as? String))
+        fill("Code", try XCTUnwrap(c["code"] as? String))
+        app.buttons["pair"].tap()
+        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")
+        app.navigationBars.buttons.firstMatch.tap()
+    }
+
     func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
         XCTAssertTrue(e.waitForExistence(timeout: secs), "\(e) never showed\n\(app.debugDescription)", line: line)
     }
@@ -111,28 +136,92 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     }
 
     /// What Apple's accessibility audit finds on this screen, all of it. `known`: what a new screen's own test says is right as it is, and why.
-    func audit(_ screen: String, _ look: String, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
+    /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
+    func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
-        try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
-            let e = issue.element
-            let fine = switch issue.auditType {
-            case .contrast: e?.isEnabled == false || e?.label == "Cancel"  // a control that's off, and the system's own glass button
-            case .textClipped: e?.elementType == .textField  // one line that scrolls
-            case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
-            default: false
+        // Clipped text goes last, on its own: that check changes the text size, which scrolls the page to its top, and contrast is measured where the words were
+        for kinds: XCUIAccessibilityAuditType in [[.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .trait], .textClipped] {
+            try app.performAccessibilityAudit(for: kinds) { issue in
+                let e = issue.element
+                let fine = switch issue.auditType {
+                case .contrast: e?.isEnabled == false || e?.label == "Cancel"  // a control that's off, and the system's own glass button
+                case .textClipped: e?.elementType == .textField  // one line that scrolls
+                case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
+                default: false
+                }
+                if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
+                return true
             }
-            if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
-            return true
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
-        let heights = texts(try app.snapshot())
-        if look == "large" { found += heights.filter { $0.value < (normal[screen]?[$0.key] ?? 0) * 1.3 }.map { "\(screen): doesn't grow with the text size [\($0.key)]" } }
-        if look == "dark" { normal[screen] = heights }
+        let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
+        if look == "large" {
+            found += sizes.filter { let was = normal[screen]?[$0.key] ?? .zero; return $0.value.height < was.height * 1.3 && !(wide && $0.value.width >= was.width * 1.3) }
+                .map { "\(screen): doesn't grow with the text size [\($0.key)]" }
+        }
+        if look == "dark" { normal[screen] = sizes }
         return found
     }
 
-    private func texts(_ e: XCUIElementSnapshot) -> [String: CGFloat] {
-        e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.height] : [:]) { $0.merging($1) { a, _ in a } }
+    private func texts(_ e: XCUIElementSnapshot) -> [String: CGSize] {
+        e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.size] : [:]) { $0.merging($1) { a, _ in a } }
+    }
+
+    /// For the screens that scroll under the tab bar. Apple's audit takes the bar's colours for the words', so what it says about
+    /// contrast is measured again in the picture; words that are wholly under a bar are looked at once they're scrolled into view.
+    func readable() -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let shot = app.screenshot().image
+        return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
+    }
+
+    /// `readable`, and only for what the tab bar lies over. The bar's own words, and everything clear of it, are Apple's to judge.
+    /// `covered` records each exempted element so the caller can scroll it clear of the bar and audit it directly.
+    func underTheBar(_ covered: @escaping (XCUIElement) -> Void = { _ in }) -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        return { i in
+            guard fine(i), let e = i.element, !e.label.isEmpty, e.frame.intersects(bar), !own.contains(e.label) else { return false }
+            covered(e)
+            return true
+        }
+    }
+
+    /// `readable`, and only for what the top chrome or the bottom tab bar clips after scrolling.
+    /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
+    func underBars(top: CGFloat) -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        return { i in
+            guard fine(i), let e = i.element, !own.contains(e.label) else { return false }
+            return e.frame.minY < top || e.frame.intersects(bar)
+        }
+    }
+
+    /// This part of the picture, four bytes a pixel: red, green, blue and nothing.
+    private func pixels(_ shot: UIImage, _ part: CGRect) -> [UInt8] {
+        let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
+        guard let cut = shot.cgImage?.cropping(to: r) else { return [] }
+        var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
+        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        return px
+    }
+
+    /// How many pixels of the tab bar are the amber of "needs you", and how many the system's red.
+    func badge() -> (amber: Int, red: Int) {
+        let px = pixels(app.screenshot().image, app.tabBars.firstMatch.frame)
+        return stride(from: 0, to: px.count, by: 4).reduce(into: (0, 0)) { n, i in
+            guard px[i] > 220, px[i + 2] < 100 else { return }
+            if (130...175).contains(px[i + 1]) { n.0 += 1 } else if px[i + 1] < 100 { n.1 += 1 }
+        }
+    }
+
+    /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
+    func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
+        let px = pixels(shot, part)
+        func linear(_ v: UInt8) -> Double { let s = Double(v) / 255; return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4) }
+        let light = stride(from: 0, to: px.count, by: 4).map { 0.2126 * linear(px[$0]) + 0.7152 * linear(px[$0 + 1]) + 0.0722 * linear(px[$0 + 2]) }
+        guard let back = Dictionary(grouping: light, by: { ($0 * 500).rounded() }).max(by: { $0.value.count < $1.value.count })?.value.first else { return 0 }
+        let ratios = light.map { (max($0, back) + 0.05) / (min($0, back) + 0.05) }.sorted()
+        return ratios[ratios.count * 99 / 100]  // not the last few: one stray pixel isn't a letter
     }
 
     /// Asks the host, or anything else that takes a moment, until it's so.

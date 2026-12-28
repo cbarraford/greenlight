@@ -71,6 +71,24 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: true) == gl
           && windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: false) == nil
           && windowScope(paths: nil, repos: nil, shown: true) == nil && windowScope(paths: [], repos: nil, shown: true) == focusScope(["paths": [], "repos": []]))
+    let mark = "[question: answered 18f0a1-ab12]"
+    check("Chief's [question: …] lines are hidden, closed or still streaming, and never part of the text or the options",
+          staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.options == ["Yes", "No"]
+          && staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.shown == "Sure.\nMend it?"
+          && staged("Mend it?\nOptions: Yes | No\n`\(mark)`\n[hexes: selkie]").text == "Mend it?\nOptions: Yes | No"
+          && staged("Sure.\n[question: answ").text == "Sure." && staged("I'd write \(mark) there.").text == "I'd write \(mark) there.")
+    check("a [question: …] line between blank lines leaves one gap, and one inside a code block is an example that stays",
+          staged("Hi.\n\n\(mark)\n\nMend it?\nOptions: Yes | No").parts.shown == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\n\n\(mark)\n\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("So:\n```\n\(mark)\n```\nMend it?").text == "So:\n```\n\(mark)\n```\nMend it?"
+          && staged("Hi.\n[question: answ\nMend it?").text == "Hi.\n[question: answ\nMend it?"
+          && staged("So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\n\(mark)\nMend it?").text == "So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\nMend it?"
+          && staged("```echo hi``` ran.\n\(mark)\nMend it?").text == "```echo hi``` ran.\nMend it?"
+          && staged("Here: ```stage\n{}\n```\n\(mark)\nMend it?").text == "Here: \nMend it?")
+    check("a typed answer is an option only when it is that option, whatever its case, spacing or closing punctuation",
+          pickedOption(["Blue, two coats", "Leave it"], " blue,  two coats. ") == "Blue, two coats"
+          && ["blue", "Leave it as it is", "", "?", "Leave it?"].allSatisfy { pickedOption(["Blue, two coats", "Leave it"], $0) == nil })
     let hp: [[String: Any]] = [["name": "acme/mr-5339", "mr": ["ref": "!5339", "title": "pending liquidity receipts"]], ["name": "selkie"], ["name": "mr-1802"]]
     check("hexes: Chief's [hexes: …] line, stripped and resolved; the model's picks only when the reply points at them",
           staged("Merge it.\nOptions: yes | no\n[hexes: selkie, !5339, nope]").hexes == ["selkie", "!5339", "nope"]
@@ -134,6 +152,81 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("byline: a long finished title is cut, so the line stays one glance", byline(br, now: t0 + 10, lead: false).hasSuffix("✓ " + String(repeating: "x", count: 39) + "…"))
     check("byline: time left is never seconds", timeLeft(10) == "under a minute left" && timeLeft(70) == "about a minute left" && timeLeft(400) == "about 7 min left"
           && timeLeft(3000) == "over 20 min left" && timeLeft(0) == nil && timeLeft(-5) == nil)
+    do {  // how a run shows its steps (RunLooks.swift)
+        func st(_ from: Double, _ to: Double?) -> Step { Step(id: "\(from)", title: "s", detail: "", ok: to.map { _ in true }, start: t0 + from, end: to.map { t0 + $0 }) }
+        check("run look: steps one after another stack, however long one takes", RunLook.of([], now: t0) == .stack
+              && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 600) == .stack && RunLook.of([st(0, 5), st(5, 90), st(90, nil)], now: t0 + 91) == .stack)
+        let read = { (from: Double, screens: [AgentScreen]) in var s = st(from, from + 1); s.screens = screens; return s }
+        let a = AgentScreen(id: "mc-a", text: "one"), b = AgentScreen(id: "mc-b", text: "two", ask: "Go on?"), a2 = AgentScreen(id: "mc-a", text: "three")
+        check("run look: two steps at once make a line map, a brief overlap doesn't, and it stays one after they end", RunLook.of([st(0, 5), st(4.5, nil)], now: t0 + 8) == .stack
+              && RunLook.of([st(0, nil), st(5, nil)], now: t0 + 5.5) == .stack && RunLook.of([st(0, nil), st(5, nil)], now: t0 + 7) == .line
+              && RunLook.of([st(0, 9), st(1, 2), st(4, 6), st(9, nil)], now: t0 + 90) == .line)
+        check("run look: agents' screens come over every other look, an empty read doesn't, and Phosphor keeps its list", RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50) == .screens
+              && RunLook.of([read(0, [])], now: t0 + 2) == .stack && RunLook.of([st(0, 40), st(1, nil), read(3, [a])], now: t0 + 50, mono: true) == .stack)
+        check("agents' screens: each session once, its newest reading in its first place", screensSeen([read(0, [a, b]), st(1, 2), read(2, [a2])]) == [a2, b])
+        check("agents' screens: read off chat.py's event, and kept with the reply", AgentScreen(["id": "mc-b", "text": "two", "ask": "Go on?"]) == b && AgentScreen(["id": "mc-b"]) == nil && {
+            let m = Msg(.greenlight, "done"); m.steps = [read(0, [b])]; m.count = "3 left"
+            let back = (try? JSONEncoder().encode(m.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+            return back?.steps.first?.screens == [b] && back?.count == "3 left"
+        }())
+        check("Chief's [count: N words] is the number to draw and isn't shown; one that isn't a number draws nothing", staged("Three do.\n[count: 3 spaces need you]").count == "3 spaces need you"
+              && staged("Three do.\n[count: 3 spaces need you]").text == "Three do." && staged("Three do.\n[count: 3 sp").text == "Three do." && staged("[count: many]").count == nil
+              && dotCount("12 open PRs").map { [$0.n, $0.words] } == ["12", "open PRs"] && dotCount("7").map { [$0.n, $0.words] } == ["7", ""]
+              && dotCount("12345 lines") == nil && dotCount("3.5 hours") == nil && dotCount("") == nil)
+        check("a [count: …] that isn't alone on its line, or is in code, stays as it was written", ["let d = [count: total]", "```\n[count: 3 left]\n```", "[chat: [count: 3]reset]", "It is `[count: 99 failures]`."].allSatisfy {
+            let st = staged($0); return st.text == $0 && st.count == nil && !st.reset })
+        check("a count that can't be drawn is still said when it's the whole reply, and only then", staged("[count: 1,204 tests]").text == "1,204 tests" && staged("[count: 1,204 tests]").count == nil
+              && staged("[count: 12 open PRs]").text == "" && staged("Many.\n[count: 1,204 tests]").text == "Many." && staged("[count: 1,20").text == ""
+              && staged("[count: 1,204 tests]\nOptions: Run | Skip").parts.shown == "1,204 tests" && staged("[count: 1,204 tests]\nOptions: Run | Skip").parts.options == ["Run", "Skip"]
+              && staged("[count: 1,204 tests]\n[screen]\nFour skipped.").parts.gist == "1,204 tests"
+              && staged("[screen]\n[count: 12 secret items]\nMore.").count == nil && staged("[screen]\n[count: 12 secret items]\nMore.").parts.gist == ""
+              && staged("[screen]\n[count: 12 secret items]\nMore.").parts.detail == "12 secret items\nMore.")
+        check("a reply that is only its count keeps it as its text, with Options too, and says it once beside the dots", staged("[count: 12 open PRs]").body(count: "12 open PRs") == "12 open PRs"
+              && staged("[count: 3 spaces]\nOptions: A | B").body(count: "3 spaces") == "3 spaces" && staged("").body(count: nil) == "(no reply)" && staged("Hi.").body(count: "3") == "Hi."
+              && dotAnswer("12 open PRs", count: "12 open PRs").prose == "" && dotAnswer("Twelve.", count: "12 open PRs").prose == "Twelve."
+              && dotAnswer("12 open PRs", count: nil).dots == nil && dotAnswer("12 open PRs", count: nil).prose == "12 open PRs")
+        let board: [[String: Any]] = [["name": "fix-b", "agentSessions": ["mc-b"]], ["name": "fix-c", "agentSessions": ["mc-c"]]], c = AgentScreen(id: "mc-c", text: "x", ask: "Sure?")
+        check("a reply's question shows the asking agent it is about, never another's, and none when two could be meant", screenAsked([read(0, [a, b, c])], about: ["fix-b"], board) == b
+              && screenAsked([read(0, [b])], about: ["fix-c"], board) == nil && screenAsked([read(0, [b])], about: [], board) == nil && screenAsked([read(0, [b, c])], about: ["fix-b", "fix-c"], board) == nil)
+        check("a bare tmux pane's screen opens nothing", b.opens && !AgentScreen(id: "%7", text: "x").opens)
+        check("dot digits: ten of them, seven rows of five", DotDigits.rows.count == 10 && DotDigits.rows.allSatisfy { $0.count == 7 && $0.allSatisfy { (1..<32).contains($0) } })
+        let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
+        check("line map: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
+              bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))
+        check("line map: a clock behind a step's start gives no negative time", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
+        let same = stepBars((0..<5).map { _ in st(0, nil) }, start: t0, now: t0 + 40)
+        check("line map: at most four lanes: \(same.map(\.lane))", same.map(\.lane) == [0, 1, 2, 3, 3])
+        var named = [st(0, 1), st(1, nil)]; named[1].title = "Run the tests"
+        check("run card: the status line counts steps only over the card that names the same step, and never hides a lost connection",
+              countsSteps(named, status: "Run the tests", look: .stack) && !countsSteps(named, status: "Reconnecting to mini", look: .stack)
+              && !countsSteps(named, status: "Run the tests", look: .line) && !countsSteps([], status: "", look: .stack))
+        check("card stack: at most four, the newest in front, and one still going ahead of a later one that ended",
+              CardStack.order((0..<6).map { st(Double($0), Double($0) + 1) }) == [2, 3, 4, 5] && CardStack.order([st(0, 1), st(1, nil), st(2, 3)]) == [0, 2, 1]
+              && CardStack.order([st(0, 9), st(1, 3)]) == [1, 0])
+        let kept = Msg(.greenlight, "done"); kept.start = t0
+        let cut = Msg(.greenlight, "Stopped."); cut.failed = true; cut.steps = [st(0, 5), st(5, nil)]; cut.steps[1].end = t0 + 40  // as saved before a reply closed its steps
+        let cutSteps = Msg(cut.saved).steps
+        check("a stopped reply saved with its last step open doesn't load as still running", cutSteps.map(\.ok) == [true, false] && cutSteps[1].end == t0 + 40 && cutSteps[1].out == "interrupted")
+        // Issue #1178.2: an open step under a successful reply ends as "no result" (ok == nil, end != nil), including across JSON save/reload
+        var openUnderOk = st(5, nil); openUnderOk.title = "Check status"
+        let closedOk = openUnderOk.closed(ok: true, at: t0 + 25)
+        let okReply = Msg(.greenlight, "All set."); okReply.steps = [st(0, 5), closedOk]; okReply.start = t0; okReply.duration = 40
+        let reloadedOk = (try? JSONEncoder().encode(okReply.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        let legacyOpen = Msg(.greenlight, "Old ok."); legacyOpen.steps = [st(0, 5), st(5, nil)]
+        let reloadedLegacyOk = Msg(legacyOpen.saved)
+        check("step closed under a successful reply stays no result (not done) across save/reload, while done/failed steps keep their status",
+              closedOk.ok == nil && closedOk.end == t0 + 25 && closedOk.state == .noResult && !closedOk.isRunning && closedOk.isNoResult
+              && reloadedOk?.steps.map(\.state) == [.done, .noResult]
+              && reloadedOk?.steps[1].end == t0 + 25
+              && reloadedLegacyOk.steps.map(\.state) == [.done, .noResult]
+              && CardStack.order([st(0, 1), closedOk, st(6, nil)]) == [0, 1, 2])
+        // Issue #1178.1: a step's state is said in words, wherever its row or stop is drawn
+        var failStep = st(0, 9); failStep.ok = false
+        check("a step's state has its own words: done, failed, no result, running",
+              [st(0, 5), failStep, closedOk, st(25, nil)].map(\.state.label) == ["Done", "Failed", "No result", "Running"])
+        let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        check("a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
+    }
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
           == Staged(text: "Here's the PR.", stage: nil, open: URL(string: "https://github.com/acme/widgets/pull/7"))
@@ -1069,6 +1162,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
           && Diag.classify("Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/Users'") == "traceback"
+          && Diag.classify("Traceback (most recent call last):\n  File \"scripts/chat_core/fast_entry.py\", line 230\nOSError: [Errno 28] No space left on device: '/tmp/turns/1.in'") == "disk_full"
+          && Diag.classify("Traceback (most recent call last):\nOSError: [Errno 122] Disk quota exceeded") == "disk_full"
+          && Diag.classify("Traceback (most recent call last):\nOSError: [Errno 69] Disc quota exceeded") == "disk_full"
+          && Diag.classify("ENOSPC") == "disk_full"
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)
@@ -1104,7 +1201,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         return [name, on ? "on" : "off", h ?? "nil"]
     }
     if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "runway"]), at == "runway",
-       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil, case .newGoal? = DashboardCommand.decode(["cmd": "newGoal"]) {
+       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil {
         check("Runway: the page reports only its own two floors", true)
     } else { check("Runway: the page reports only its own two floors", false) }
     if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
@@ -1145,12 +1242,65 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
         check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
               mock.calls.count == 1 && mock.calls[0].host == "local" && mock.calls[0].remote.hasSuffix("/dash.py tree merge '/w/a b'")
-              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\""))
+              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\"") && replies[0].contains("\"host\":\"local\""))
         mock.reset(); replies = []
         app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "a-host-no-longer-shown", "expected": expected], from: web)
         check("bridge: a merge confirmed on a host the app no longer shows is refused, never run on another",
-              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed"))
+              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed") && replies[0].contains("a-host-no-longer-shown"))
+        // undraft, signoff, answer and run also carry host in requests and echo host in replies (#1126, #1128)
+        mock.reset()
+        var ranReplies = [String](), ansReplies = [String]()
+        callJSObserver = { w, fn, json in
+            guard w === web else { return }
+            if fn.contains("mc.merged") { replies.append(json) }
+            else if fn.contains("mc.ran") { ranReplies.append(json) }
+            else if fn.contains("mc.answered") { ansReplies.append(json) }
+        }
+        let firstArg: (String) -> [String: Any]? = { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]])?.first }
+        replies = []
+        app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "local"], from: web)
+        app.dashMessage(["cmd": "signoff", "path": "/w/a b", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/o'brien/fix-ci", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "local"], from: web)
+        check("bridge: undraft, signoff, run and answer route to the named host, pass --path on run, and echo host/path in replies",
+              mock.calls.count == 5 && mock.calls.allSatisfy { $0.host == "local" }
+              && mock.calls[2].remote.contains("--path '/w/a b'")
+              && mock.calls[3].remote.contains("--path '/w/o'\\''brien/fix-ci'")
+              && replies.count == 2 && replies.allSatisfy { firstArg($0)?["host"] as? String == "local" }
+              && ranReplies.count == 2
+              && firstArg(ranReplies[0])?["host"] as? String == "local" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
+              && firstArg(ranReplies[1])?["host"] as? String == "local" && firstArg(ranReplies[1])?["path"] as? String == "/w/o'brien/fix-ci"
+              && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "local")
+        mock.reset(); replies = []; ranReplies = []; ansReplies = []
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/bad\0path", "prompt": "Fix CI", "host": "local"], from: web)
+        check("bridge: run refuses a NUL-bearing path instead of falling back to name-only launch",
+              mock.calls.isEmpty && ranReplies.count == 1
+              && firstArg(ranReplies[0])?["error"] as? String == "invalid workspace path"
+              && firstArg(ranReplies[0])?["path"] as? String == "/w/bad\0path")
+        mock.reset(); replies = []; ranReplies = []; ansReplies = []
+        app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "gone-host"], from: web)
+        check("bridge: undraft, run and answer on a removed host refuse without falling back to another host",
+              mock.calls.isEmpty && replies.count == 1 && firstArg(replies[0])?["host"] as? String == "gone-host"
+              && ranReplies.count == 1 && firstArg(ranReplies[0])?["host"] as? String == "gone-host" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
+              && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "gone-host")
         check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
+        // A button's prompt says it is one, so chat.py never takes it for an answer (decisions.py BUTTON)
+        let sshSaved = sshOverride
+        var toChief = [String]()
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("chat.py send") { toChief.append(stdin); onLine(#"{"e":"done","ok":true,"text":"ok"}"#) }
+            onExit(0)
+            return Process()
+        }
+        let heardBy = app.center(for: web).core
+        app.dashMessage(["cmd": "askChief", "text": "Why is twin stuck?"], from: web)
+        check("bridge: a dashboard button's prompt reaches Chief under the button note, and shows without it",
+              toChief.count == 1 && toChief[0].hasSuffix(buttonNote + "Why is twin stuck?")
+              && heardBy.msgs.last { $0.role == .you }?.text == "Why is twin stuck?")
+        sshOverride = sshSaved
         mock.reset()
         let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
         app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)

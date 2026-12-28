@@ -131,5 +131,111 @@ func runCenterWindowUnitTests(check: (String, Bool) -> Void) {
 
         check("App.centers: unified registry ordering, lookup, and forwarding accessors",
               primaryRegistered && ordered && lookups && syncForward && invalidated)
+
+        // 6. Cross-window retirement: forwardResolveRecord retires secondary Center open questions and refreshes both bell and decisions sync state.
+        var qPrimary = Question(text: "Ship release?", options: ["Ship", "Hold"], ping: true)
+        qPrimary.record = "rec-ship-1"
+        app.greenlight.questions = [qPrimary]
+        var qSec = Question(text: "Fix verifiers?", options: ["Yes", "No"], ping: false)
+        qSec.decisionID = "dec-ver-1"
+        c2.core.questions = [qSec]
+        app.syncQuestionsUI()
+        let beforeBell = app.primaryCenter.sync.bell
+        let beforeC2Decisions = c2.sync.decisions
+        let hadBefore = beforeBell.hasPrefix("1, ") && beforeC2Decisions.contains("Fix verifiers?") && beforeC2Decisions.contains("Ship release?")
+
+        app.forwardResolveRecord("dec-ver-1", from: "", answer: "Yes", reason: "", dismissed: false, superseded: false)
+        let secRetired = c2.core.waiting.isEmpty && c2.core.questions.first?.answer == "Yes"
+        let secDecisionCleared = !c2.sync.decisions.contains("Fix verifiers?") && c2.sync.decisions.contains("Ship release?")
+
+        _ = app.greenlight.retireRecord("rec-ship-1", on: "", answer: "Ship", reason: "", dismissed: false, superseded: false)
+        app.syncQuestionsUI()
+        let primaryClearedBoth = app.primaryCenter.sync.bell.hasPrefix("0, ")
+            && !app.primaryCenter.sync.decisions.contains("Ship release?")
+            && !c2.sync.decisions.contains("Ship release?")
+
+        check("App: forwardResolveRecord and syncQuestionsUI retire open questions across primary and secondary Centers",
+              hadBefore && secRetired && secDecisionCleared && primaryClearedBoth)
     }
+
+    // 6. CenterWeb / CenterWindow symmetric key handoff: resignFirstResponder emits window.keysLeft (and blocks
+    // re-entry while leaving > 0), and becomeFirstResponder emits window.keysBack even in a non-key window.
+    do {
+        let savedJS = callJSObserver
+        var calls = [String]()
+        let w = App.CenterWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+                                 styleMask: [.titled], backing: .buffered, defer: false)
+        let web = App.CenterWeb(frame: NSRect(x: 0, y: 0, width: 320, height: 400), configuration: WKWebViewConfiguration())
+        let tf = NSTextField(frame: NSRect(x: 320, y: 0, width: 320, height: 400))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 640, height: 400))
+        root.addSubview(web)
+        root.addSubview(tf)
+        w.contentView = root
+        callJSObserver = { target, fn, _ in if target === web { calls.append(fn) } }
+        defer { callJSObserver = savedJS }
+
+        let initialWeb = w.makeFirstResponder(web)
+        let enteredBack = calls == ["window.keysBack"]
+        let movedToComposer = w.makeFirstResponder(tf)
+        let leftQueued = calls == ["window.keysBack", "window.keysLeft"] && web.leaving == 1
+        let blockedWhileLeaving = !w.makeFirstResponder(web) && calls.count == 2
+        web.resetLeaving()
+        let returnedToWeb = w.makeFirstResponder(web)
+        let backAfterReturn = calls == ["window.keysBack", "window.keysLeft", "window.keysBack"] && web.leaving == 0
+
+        // During a mouse-down in CenterWindow, becomeFirstResponder defers keysBack to the next main-queue turn so
+        // mouseDown reaches WebKit before keysBack() can fan open a stack over the click target.
+        w.alphaValue = 0
+        w.orderBack(nil)
+        defer { w.orderOut(nil) }
+        _ = w.makeFirstResponder(tf)
+        web.resetLeaving()
+        calls.removeAll()
+        var duringClickCalls: [String]?
+        let clickTarget = ClickProbeView(frame: NSRect(x: 0, y: 0, width: 320, height: 400)) { [weak w, weak web] in
+            if let w, let web { _ = w.makeFirstResponder(web) }
+            duringClickCalls = calls
+        }
+        defer { clickTarget.onDown = {} }
+        root.addSubview(clickTarget)
+        if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 50, y: 50), modifierFlags: [],
+                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                         context: nil, eventNumber: 1, clickCount: 1, pressure: 1) {
+            w.sendEvent(down)
+        }
+        let deferredDuringClick = duringClickCalls == [] && !w.inMouseDown
+        let deadline = Date(timeIntervalSinceNow: 1.0)
+        while calls.isEmpty && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        let deliveredAfterClick = calls == ["window.keysBack"]
+
+        // If firstResponder leaves web again before the deferred keysBack runs, the stale keysBack is dropped.
+        _ = w.makeFirstResponder(tf)
+        web.resetLeaving()
+        calls.removeAll()
+        clickTarget.onDown = { [weak w, weak web, weak tf] in
+            if let w, let web, let tf {
+                _ = w.makeFirstResponder(web)
+                _ = w.makeFirstResponder(tf)
+            }
+        }
+        if let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 50, y: 50), modifierFlags: [],
+                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber,
+                                         context: nil, eventNumber: 2, clickCount: 1, pressure: 1) {
+            w.sendEvent(down)
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let droppedWhenResigned = calls == ["window.keysLeft"]
+
+        check("CenterWeb: becomeFirstResponder emits window.keysBack symmetrically with resignFirstResponder keysLeft",
+              initialWeb && enteredBack && movedToComposer && leftQueued && blockedWhileLeaving && returnedToWeb && backAfterReturn
+              && deferredDuringClick && deliveredAfterClick && droppedWhenResigned)
+    }
+}
+
+private final class ClickProbeView: NSView {
+    var onDown: () -> Void
+    init(frame: NSRect, onDown: @escaping () -> Void) { self.onDown = onDown; super.init(frame: frame) }
+    required init?(coder: NSCoder) { fatalError() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onDown() }
 }

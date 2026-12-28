@@ -899,7 +899,9 @@ r = {"project": "octo/greenlight", "branch": "b", "path": "/w/b", "next": {"owne
      "mr": {"state": "opened", "role": "review", "ref": "!58", "title": "{sha} in a title", "target_branch": "main", "sha": "abc123", "reviewed_sha": None}}
 mv = dash.moves(r)
 assert [m["kind"] for m in mv] == ["review"] and mv[0]["repo"] == "greenlight" and not mv[0]["own"], mv
-assert "abc123" in mv[0]["prompt"] and "none" in mv[0]["prompt"] and "{" not in mv[0]["prompt"].replace("{sha} in a title", "")
+from orch.briefs import TEST_RIG_SAFETY_RULE as _TEST_RIG_SAFETY_RULE
+assert _TEST_RIG_SAFETY_RULE in mv[0]["prompt"]
+assert "abc123" in mv[0]["prompt"] and "none" in mv[0]["prompt"] and "{" not in mv[0]["prompt"].replace("{sha} in a title", "").replace(_TEST_RIG_SAFETY_RULE, "")
 assert "stdlib-only Python" in mv[0]["prompt"] and "`app/dashboard.html`" in mv[0]["prompt"]  # the bundled lifecycle's rules and checklist, filled in
 assert "scripts/checklist.py" in mv[0]["prompt"] and len(mv[0]["prompt"]) < 30_000  # the checklist is a pointer, not 90 KB of items
 gv = dash.settings("prompt-get", "greenlight/verify", "")
@@ -983,7 +985,8 @@ vrow = {**mine, "goal": "Ship feature", "next": {"owner": "agent", "step": "veri
         "mr": {**mine["mr"], "iid": 58, "conflicts": False, "pipeline": "success", "todo_threads": [], "verify": None}}
 vmv = dash.moves(vrow)
 assert [m["kind"] for m in vmv] == ["verify"] and "greenlight.py verify octo/greenlight 58" in vmv[0]["prompt"] and "Ship feature" in vmv[0]["prompt"], vmv
-assert "--sha abc123" in vmv[0]["prompt"] and "{" not in vmv[0]["prompt"].replace("{sha} in a title", ""), vmv[0]["prompt"]  # one pass: the title stays as is
+assert _TEST_RIG_SAFETY_RULE in vmv[0]["prompt"]
+assert "--sha abc123" in vmv[0]["prompt"] and "{" not in vmv[0]["prompt"].replace("{sha} in a title", "").replace(_TEST_RIG_SAFETY_RULE, ""), vmv[0]["prompt"]  # one pass: the title stays as is
 assert vmv[0]["auto"].startswith(dash.AUTO_HEAD + "Run the verification, save its evidence") and "gate push" not in vmv[0]["auto"]
 assert dash.moves({**vrow, "mr": {**vrow["mr"], "verify": {"verdict": "fail", "phase": "fix", "round": 1, "stale": False}}}) == []
 assert dash.moves({**vrow, "mr": {**vrow["mr"], "role": "review"}}) == []
@@ -1809,10 +1812,12 @@ with tempfile.TemporaryDirectory() as _sd:
     _agy_home.mkdir()
     _adb = sqlite3.connect(_agy_home / "conversation_summaries.db")
     _adb.execute("create table conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)")
+    def _agy_ts(dt):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now - dt))
     _adb.execute("insert into conversation_summaries values (?, ?, ?, ?)",
-                 ("55555555-5555-5555-5555-555555555555", json.dumps([Path(_w_agy).as_uri()]), "2026-11-27T12:00:00Z", ""))
+                 ("55555555-5555-5555-5555-555555555555", json.dumps([Path(_w_agy).as_uri()]), _agy_ts(3600), ""))
     _adb.execute("insert into conversation_summaries values (?, ?, ?, ?)",
-                 ("66666666-6666-6666-6666-666666666666", json.dumps([Path(_w_agy).as_uri()]), "2026-11-27T13:00:00Z", "55555555-5555-5555-5555-555555555555"))
+                 ("66666666-6666-6666-6666-666666666666", json.dumps([Path(_w_agy).as_uri()]), _agy_ts(1800), "55555555-5555-5555-5555-555555555555"))
     _adb.commit()
     _adb.close()
 
@@ -1912,7 +1917,7 @@ with tempfile.TemporaryDirectory() as _sd:
     # Regression 4: active gemini/codex agent must never cross-match a stale Claude session; remote nativeHost=False skips local disk/bin;
     # non-array JSON in agy workspace_uris must not crash
     _adb2 = sqlite3.connect(_agy_home / "conversation_summaries.db")
-    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", "2026-11-27T14:00:00Z", ""))
+    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", _agy_ts(900), ""))
     _adb2.commit()
     _adb2.close()
     _up = [

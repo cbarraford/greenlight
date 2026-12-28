@@ -644,7 +644,9 @@ def merge(*lists):
 
 ACTIVITY_EXTRA = {"state": str, "secs": int, "agent": str, "model": str, "effort": str, "subscription": str, "prob": float,
                   "role": str, "handoff_from": str, "routed": str,  # role: verify/push/build; handoff_from/routed: token handoff
-                  "verdict": str, "score": float}  # a verifier's pass/fail/uncertain and its grade's average, out of 5
+                  "verdict": str, "score": float,  # a verifier's pass/fail/uncertain and its grade's average, out of 5
+                  "checks": str,  # what a step checked: "goal=f,bugs=p" (verify_checks)
+                  "busy": str}  # how busy an agent's run was: ten digits, start to end (transcripts.busy_string)
 BUILD_KINDS = ("conflicts", "ci", "threads")  # the moves that change the MR's code (not verify, review, or the suggested next step):
 # orchestrate.FIX_KIND's values but "verify" (not imported here: orchestrate imports this module)
 
@@ -689,6 +691,21 @@ def record_activity(name, summary, **kw):
 VERDICT_SAY = {"pass": "Verify passed", "fail": "Verify failed", "uncertain": "Verify uncertain"}
 
 
+def verify_checks(rec):
+    """What a try-out checked, as "goal=f,bugs=p": f checked, p partly, n not, x found a problem. Only what it recorded, never a guess."""
+    quality = rec.get("quality") if isinstance(rec.get("quality"), dict) else {}
+    said = {k: v["state"][0] for k, v in quality.items() if isinstance(v, dict) and v.get("state") in ("full", "part", "none")}
+    scores = rec.get("scores") if isinstance(rec.get("scores"), dict) else {}
+    for area, key in (("goal", "goal_fit"), ("reliability", "surface_realism"), ("ux", "ux_craft")):
+        entry = scores.get(key)
+        n = entry.get("score") if isinstance(entry, dict) else None
+        if area not in said and isinstance(n, int | float) and not isinstance(n, bool):
+            said[area] = "f" if n >= 4 else "p" if n >= 3 else "n"
+    if rec.get("verdict") == "fail":
+        said["goal"] = "x"
+    return ",".join(f"{k}={v}" for k, v in said.items())
+
+
 def record_verdict(project, iid, rec):
     """Log a verifier's verdict on every scanned workspace of `project`'s MR `iid`: verify.json keeps only the latest one."""
     sha, score = str(rec.get("sha") or ""), (rec.get("grade") or {}).get("average")
@@ -698,7 +715,7 @@ def record_verdict(project, iid, rec):
     summary = VERDICT_SAY[rec["verdict"]] + (f": {score:g} of 5" if isinstance(score, int | float) else "")
     for key, row in (x for rows in found.values() for x in rows):
         record_activity(key, summary, kind="verify", step="verified", sha=sha, target=(row.get("mr") or {}).get("target_branch"),
-                        detail=rec.get("summary"), ok=rec["verdict"] != "fail", ts=rec.get("ts"), verdict=rec["verdict"], score=score)
+                        detail=rec.get("summary"), ok=rec["verdict"] != "fail", ts=rec.get("ts"), verdict=rec["verdict"], score=score, checks=verify_checks(rec) or None)
 
 
 def activity_of(card, limit=30):
@@ -748,8 +765,16 @@ def is_stale_confirmed(card, sha="", target=""):
     return stale_t or stale_s
 
 
+def _real_path(p):
+    """The folder a path names, or "" when it names none: not a string, unreadable, or relative to a deleted folder."""
+    try:
+        return os.path.realpath(os.path.expanduser(p)) if p and isinstance(p, str) else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def resolve_card_key(arg, project=None, rows=None):
-    """Resolve a workspace name, exact card key, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
+    """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
     m = MR_REF_RE.match((arg or "").strip())
     if m:
@@ -770,6 +795,12 @@ def resolve_card_key(arg, project=None, rows=None):
         raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
     if len(by_name) == 1:
         return by_name[0]["card"], by_name[0]
+    real = _real_path(arg)
+    by_path = [r for r in rows if real and _real_path(r.get("path")) == real]
+    if len(by_path) > 1:
+        raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
+    if by_path:
+        return by_path[0]["card"], by_path[0]
     if arg and path(arg).exists():
         return arg, None
     raise LookupError(f"no scanned workspace or card found for {arg!r}")
@@ -1036,9 +1067,14 @@ def _note_agent_done(c, row, sha, target):
         secs = total - flow.get("work_base", 0)
         flow["work_base"] = total
     agent = d.get("agent") or (row.get("agent") or {}).get("type") or "agent"
+    busy = None
+    if d and row.get("path"):
+        from dash_rpc import transcripts  # noqa: PLC0415
+
+        busy = transcripts.busy_string(row["path"], d["ts"], now) or None
     append_activity(c, f"{agent} finished {d.get('step') or 'its turn'}", kind="agent_done", step=d.get("step") or "",
                     sha=sha, target=target or "", agent=agent, model=d.get("model"), effort=d.get("effort"),
-                    secs=secs)
+                    secs=secs, busy=busy)
 
 
 def _observe_steward(c, row, old_mr, new_mr, sha, target):

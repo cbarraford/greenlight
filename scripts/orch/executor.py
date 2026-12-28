@@ -179,9 +179,59 @@ def stop_merged_agents(
     return stopped
 
 
+def _outdated_verifier(r: dict[str, Any], card: dict[str, Any], *, canonical_fn: Any) -> bool:
+    """True when the row's running agent is the verifier Greenlight sent to a head that now conflicts: fixing the conflict
+    makes a new head, so its verdict can't count. A builder is never one (it may hold unpushed work)."""
+    mr, ag = r.get("mr") or {}, r.get("agent") or {}
+    if r.get("_mr_inconclusive") or r.get("_stale_forge") or mr.get("conflicts") is not True:
+        return False
+    if (r.get("next") or {}).get("step") != "no_conflicts" or ag.get("state") != "working":
+        return False
+    d = next(iter(card.get("dispatches") or []), None) or {}
+    if d.get("pending") or d.get("role") != "verify" or d.get("source") != "orchestrate":
+        return False
+    if not mr.get("sha") or d.get("sha") != mr["sha"] or canonical_fn(ag.get("type")) != canonical_fn(d.get("agent")):
+        return False
+    # the session that dispatch started, not one opened beside it or since: a launch settles within seconds
+    return bool(ag.get("created")) and -60 <= ag["created"] / 1000 - (d.get("ts") or 0) <= 300
+
+
+def stop_outdated_verifiers(
+    rows: list[dict[str, Any]],
+    cards: dict[str, Any],
+    *,
+    is_local_fn: Any,
+    canonical_fn: Any,
+    tmux_fn: Any,
+    launched_session_re: Any,
+    log_fn: Any,
+) -> list[str]:
+    """End verifier sessions a merge conflict made pointless, so the next scan can dispatch the conflict fix.
+
+    Ends the session rather than pressing keys: agy waiting on a background command ignores Escape and C-c."""
+    stopped: list[str] = []
+    for r in rows:
+        handle = str((r.get("agent") or {}).get("pane_key") or "")
+        if not (is_local_fn(r) and handle.startswith("basement:")
+                and _outdated_verifier(r, cards.get(str(r.get("card") or "")) or {}, canonical_fn=canonical_fn)):
+            continue
+        try:
+            info = tmux_fn("display-message", "-p", "-t", handle.removeprefix("basement:"), "#{session_name}\t#{session_attached}").strip()
+            sess, attached = (info.split("\t", 1) + [""])[:2]
+            if not launched_session_re.fullmatch(sess) or attached != "0":
+                continue
+            tmux_fn("kill-session", "-t", f"={sess}")
+        except Exception:  # noqa: BLE001, S112 - best effort: the next tick tries again
+            continue
+        log_fn({"ws": r.get("name"), "mr": (r.get("mr") or {}).get("ref"), "did": "ended outdated verifier", "session": sess})
+        stopped.append(str(r.get("name") or sess))
+    return stopped
+
+
 __all__ = [
     "dispatch_candidates",
     "handoff_after_failure",
     "launch_rejected",
     "stop_merged_agents",
+    "stop_outdated_verifiers",
 ]

@@ -50,9 +50,11 @@ GH_LIST_SCALARS = ("number", "headRefName", "baseRefName", "updatedAt", "headRef
 GH_OPEN_PRS_FIELDS = (
     f"openPrs: pullRequests(states: OPEN, first: {GH_OPEN_PRS}, orderBy: {{field: CREATED_AT, direction: DESC}}) "
     f"{{ pageInfo {{ hasNextPage }} nodes {{ {' '.join(GH_LIST_SCALARS)} author {{ login }} "
+    "headRepository { name nameWithOwner } headRepositoryOwner { login } "
     "closingIssuesReferences(first: 100) { nodes { number } } } }"
 )
 GH_PR_FIELDS = """number title body createdAt mergedAt closedAt author { login avatarUrl } headRefName isCrossRepository
+      headRepository { name nameWithOwner } headRepositoryOwner { login }
       labels(first: 30) { nodes { name } }
       milestone { title }
       assignees(first: 20) { nodes { login avatarUrl } }
@@ -279,7 +281,29 @@ def gl_mr_subfetches(project: str, base: str, mr: dict[str, Any], *, gl: Any) ->
     return res, need_failed, need_checks
 
 
-def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str) -> None:
+def _blocker_project(b_mr: dict[str, Any], mr: dict[str, Any], project: str) -> str:
+    """Project path of a GitLab blocking MR: same project when project_ids match, else references/web_url."""
+    b_pid, m_pid = b_mr.get("project_id"), mr.get("project_id")
+    if b_pid is not None and m_pid is not None and b_pid == m_pid:
+        return project
+    refs = b_mr.get("references")
+    if isinstance(refs, dict) and isinstance(refs.get("full"), str) and "!" in refs["full"]:
+        return refs["full"].rsplit("!", 1)[0]
+    url = b_mr.get("web_url")
+    if isinstance(url, str) and "/-/merge_requests/" in url:
+        head = url.split("/-/merge_requests/", 1)[0]
+        if "://" in head:
+            _, _, rest = head.partition("://")
+            if "/" in rest:
+                return rest.split("/", 1)[1]
+    if b_pid is not None and m_pid is not None and b_pid != m_pid:
+        return ""
+    return project
+
+
+def _apply_gl_subfetches(
+    mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str, project: str = "",
+) -> None:
     mr["_discussions"] = res["discussions"]
     ap = res["approvals"]
     mr["_approved_by"] = [a["user"]["username"] for a in ap.get("approved_by", [])]
@@ -304,9 +328,15 @@ def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: b
             for j in res["failed_jobs"] if not j.get("allow_failure")
         ]
     if "blocks" in res:
-        mr["_blocked_by"] = [
-            b["blocking_merge_request"]["iid"] for b in res["blocks"]
-            if b["blocking_merge_request"]["state"] == "opened"
+        open_blocks = [
+            bmr for b in res["blocks"]
+            if isinstance(b, dict) and isinstance(bmr := b.get("blocking_merge_request"), dict)
+            and bmr.get("state") == "opened" and bmr.get("iid") is not None
+        ]
+        mr["_blocked_by"] = [bmr["iid"] for bmr in open_blocks]
+        mr["_blocked_by_refs"] = [
+            [proj, bmr["iid"]] for bmr in open_blocks
+            if (proj := _blocker_project(bmr, mr, project))
         ]
 
 
@@ -317,7 +347,7 @@ def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dic
     mr = gl.gl(base)
     if mr["state"] == "opened":
         res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
-        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me())
+        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me(), project=project)
     return mr
 
 
@@ -508,8 +538,45 @@ def gh_api(*args: Any, gl: Any) -> Any:
     return json.loads(gl.run(["gh", *args], timeout=45, tries=3))
 
 
+def gh_head_repo(p: dict[str, Any]) -> str:
+    """'owner/repo' of a GitHub PR's head repository, or '' when absent (e.g. deleted fork)."""
+    hr = p.get("headRepository")
+    if isinstance(hr, dict):
+        if nwo := hr.get("nameWithOwner"):
+            return str(nwo)
+        owner = (p.get("headRepositoryOwner") or {}).get("login")
+        if owner and hr.get("name"):
+            return f"{owner}/{hr['name']}"
+    head = p.get("head")
+    if isinstance(head, dict) and isinstance(repo := head.get("repo"), dict) and repo.get("full_name"):
+        return str(repo["full_name"])
+    return str(p.get("head_repo") or "")
+
+
+def gh_matches_head_repo(pr: dict[str, Any], head_repo: str) -> bool:
+    """True when a GitHub PR's head came from `head_repo` ('owner/repo', cross-repository, exact repo match)."""
+    if not head_repo or (pr.get("isCrossRepository") is not True and pr.get("fork") is not True):
+        return False
+    hr = gh_head_repo(pr)
+    return bool(hr) and hr.lower() == head_repo.lower()
+
+
+def gh_deleted_fork_owner_match(pr: dict[str, Any], head_repo: str) -> bool:
+    """True when a cross-repo PR's fork was deleted (headRepository is null) and its owner matches `head_repo`'s owner.
+    Never sufficient on its own: callers must still verify commit ancestry (holds_tip) before trusting the match."""
+    if not head_repo or (pr.get("isCrossRepository") is not True and pr.get("fork") is not True):
+        return False
+    if gh_head_repo(pr):
+        return False
+    deleted = ("headRepository" in pr and pr["headRepository"] is None) or ("head_repo" in pr and pr["head_repo"] == "")
+    if not deleted:
+        return False
+    owner = (pr.get("headRepositoryOwner") or {}).get("login") or pr.get("head_repo_owner") or ""
+    return bool(owner) and str(owner).lower() == head_repo.partition("/")[0].lower()
+
+
 def gh_open_prs(project: str, *, gl: Any) -> Any:
-    fields = ",".join((*GH_LIST_SCALARS, "author"))
+    fields = ",".join((*GH_LIST_SCALARS, "author", "headRepository", "headRepositoryOwner"))
     args = ("pr", "list", "-R", gl.forge_repo(project), "--state", "open", "--limit", "500", "--json")
     try:
         return gl.gh(*args, f"{fields},closingIssuesReferences")
@@ -762,6 +829,7 @@ def gh_pr(project: str, number: Any, *, gl: Any, d: Any = None) -> dict[str, Any
         "blocking_discussions_resolved": all(t["isResolved"] for t in all_threads),
         "source_branch": p["headRefName"], "target_branch": p["baseRefName"], "sha": p["headRefOid"], "updated_at": p["updatedAt"],
         "created_at": p.get("createdAt"), "merged_at": p.get("mergedAt"), "closed_at": p.get("closedAt"), "fork": bool(p.get("isCrossRepository")),
+        "head_repo": gh_head_repo(p), "head_repo_owner": ((p.get("headRepositoryOwner") or {}).get("login") or ""),
         "_discussions": threads,
         "_can_approve": p["author"] is None or p["author"]["login"] != me,
         "_reviewed_sha": next(
@@ -792,16 +860,43 @@ def gh_live(project: str, numbers: Any, *, gl: Any) -> dict[int, dict[str, Any]]
     return out
 
 
-def gh_branch_prs(project: str, branches: Any, *, gl: Any) -> dict[str, Any]:
-    """{branch: its newest PR's number of any state, or None} for many head branches, a point per GH_LIVE_BATCH. A branch it
-    couldn't ask about is missing."""
+_FORK_PR_FIELDS = "number isCrossRepository headRepository { name nameWithOwner } headRepositoryOwner { login }"
+
+
+def gh_fork_candidates(nodes: list[Any], head_repo: str) -> list[dict[str, Any]]:
+    """Filter PR nodes to exact `head_repo` matches or deleted-fork owner-match candidates."""
+    return [p for p in nodes if isinstance(p, dict) and (gh_matches_head_repo(p, head_repo) or gh_deleted_fork_owner_match(p, head_repo))]
+
+
+def _pick_branch_pr(nodes: list[Any], head_repo: str) -> tuple[int | None, bool]:
+    """Return `(pr_number, is_exact)`. When `head_repo` is set, prefers exact repo match over deleted-fork owner match."""
+    if not head_repo:
+        return (int(nodes[0]["number"]), True) if nodes else (None, False)
+    deleted_hit: int | None = None
+    for node in nodes:
+        if gh_matches_head_repo(node, head_repo):
+            return int(node["number"]), True
+        if deleted_hit is None and gh_deleted_fork_owner_match(node, head_repo):
+            deleted_hit = int(node["number"])
+    return deleted_hit, False
+
+
+def gh_branch_prs(project: str, branches: Any, *, head_repo: str = "", gl: Any) -> dict[str, Any]:
+    """{branch: its newest PR's number of any state, or None} for many head branches, a point per batch. A branch it
+    couldn't ask about (including a full fork page with no exact match) is omitted."""
     owner, name = project.split("/", 1)
     todo = sorted(set(branches))
     out: dict[str, Any] = {}
-    for i in range(0, len(todo), GH_LIVE_BATCH):
-        batch = todo[i:i + GH_LIVE_BATCH]
-        heads = "\n".join(f"b{k}: pullRequests(headRefName: {json.dumps(b, ensure_ascii=False)}, first: 1, "
-                          "orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number } }" for k, b in enumerate(batch))
+    batch_size = 5 if head_repo else GH_LIVE_BATCH  # 5 * 20 = 100 nodes = 1 GraphQL point
+    per_branch = 20 if head_repo else 1
+    conn_body = f"pageInfo {{ hasNextPage }} nodes {{ {_FORK_PR_FIELDS} }}" if head_repo else "nodes { number }"
+    for i in range(0, len(todo), batch_size):
+        batch = todo[i:i + batch_size]
+        heads = "\n".join(
+            f"b{k}: pullRequests(headRefName: {json.dumps(b, ensure_ascii=False)}, first: {per_branch}, "
+            f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ {conn_body} }}"
+            for k, b in enumerate(batch)
+        )
         query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {heads} }} }}"
         with contextlib.suppress(RuntimeError, ValueError, KeyError, TypeError):  # the caller asks for those one by one
             repo = json.loads(gl.run(["gh", "api", *gh_host_flags(project, gl=gl), "graphql", "-f", f"owner={owner}", "-f", f"name={name}",
@@ -810,14 +905,59 @@ def gh_branch_prs(project: str, branches: Any, *, gl: Any) -> dict[str, Any]:
                 continue
             for k, b in enumerate(batch):
                 conn = repo.get(f"b{k}")
-                nodes = conn.get("nodes") if isinstance(conn, dict) else None
-                if nodes == []:
-                    out[b] = None
-                elif isinstance(nodes, list) and nodes and isinstance(nodes[0], dict):
-                    num = nodes[0].get("number")
-                    if type(num) is int and num > 0:
-                        out[b] = num
+                if not isinstance(conn, dict):
+                    continue
+                nodes = conn.get("nodes")
+                if not (isinstance(nodes, list) and all(isinstance(n, dict) and type(n.get("number")) is int and n["number"] > 0 for n in nodes)):
+                    continue
+                pick, exact = _pick_branch_pr(nodes, head_repo)
+                has_more = bool((conn.get("pageInfo") or {}).get("hasNextPage"))
+                if exact or not has_more:
+                    out[b] = pick
     return out
+
+
+def gh_find_fork_prs(project: str, branch: str, head_repo: str, *, fields: str = _FORK_PR_FIELDS,
+                     states: tuple[str, ...] = (), first_only: bool = False, max_pages: int = 5,
+                     gl: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Paginate `pullRequests(headRefName: branch)` on `project` filtering to `head_repo` (exact or deleted-fork owner
+    candidate). Returns `(matches, truncated)`. When `first_only` is True, stops at the first exact match and defers any
+    deleted-fork owner-only fallback until pagination completes."""
+    owner, name = project.split("/", 1)
+    states_arg = f"states: [{', '.join(states)}], " if states else ""
+    query = (
+        f"query($owner: String!, $name: String!, $branch: String!, $after: String) {{ "
+        f"repository(owner: $owner, name: $name) {{ pullRequests({states_arg}headRefName: $branch, first: 100, after: $after, "
+        f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ {fields} }} }} }} }}"
+    )
+    matches: list[dict[str, Any]] = []
+    after: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(max_pages):
+        cmd = ["gh", "api", *gh_host_flags(project, gl=gl), "graphql",
+               "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"branch={branch}", "-f", f"query={query}"]
+        if after is not None:
+            cmd += ["-f", f"after={after}"]
+        data = json.loads(gl.run(cmd, timeout=45, tries=3))["data"]
+        conn = (data.get("repository") or {}).get("pullRequests") or {}
+        for node in conn.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            if gh_matches_head_repo(node, head_repo):
+                if first_only:
+                    return [node], False
+                matches.append(node)
+            elif gh_deleted_fork_owner_match(node, head_repo) and not (first_only and matches):
+                matches.append(node)
+        pi = conn.get("pageInfo") or {}
+        if not pi.get("hasNextPage"):
+            return matches, False
+        cursor = pi.get("endCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+        after = cursor
+    return ([] if first_only else matches), True
 
 
 def _gh_renew_one(cache: MrCache, project: str, n: int, fp: Any, mr: dict[str, Any], p: dict[str, Any], *, gl: Any) -> None:

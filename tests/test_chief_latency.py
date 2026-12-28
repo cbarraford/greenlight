@@ -704,17 +704,23 @@ def test_fast_entry_helpers_and_stream_edges(tmp_path, monkeypatch, capsys):
 
     tid_bad = "c" * 32
     log_b, meta_b, _ = fast_entry._turn_paths(chat_dir, tid_bad)
+    err_b = fast_entry._turn_err_path(chat_dir, tid_bad)
+    full_b = fast_entry._turn_full_path(chat_dir, tid_bad)
+    err_live = fast_entry._turn_err_path(chat_dir, tid_live)
     Path(log_b).write_text("")
+    Path(err_b).write_text("")
+    Path(full_b).write_text("")
+    Path(err_live).write_text("")
     fast_entry._write_private(meta_b, "{not-json")
     assert fast_entry._runner_alive(chat_dir, tid_bad)  # fresh log within TURN_GRACE
     old = time.time() - fast_entry.TURN_KEEP - 100
     os.utime(log_b, (old, old))
     assert not fast_entry._runner_alive(chat_dir, tid_bad)
 
-    # _prune_old_turns removes old dead turn, keeps fresh live turn
+    # _prune_old_turns removes old dead turn (including .err/.full), keeps fresh live turn
     fast_entry._prune_old_turns(chat_dir)
-    assert not os.path.exists(log_b)
-    assert os.path.exists(log)
+    assert not os.path.exists(log_b) and not os.path.exists(err_b) and not os.path.exists(full_b)
+    assert os.path.exists(log) and os.path.exists(err_live)
 
     # FileWaiter fallback when kqueue is unavailable or fails
     with open(log, "rb") as fh:

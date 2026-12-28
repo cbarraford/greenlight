@@ -19,8 +19,8 @@ Each phase is the same step SKILL.md describes, done the same way:
   ci         ci_intel.phase(): classify red ci_green rows' failed jobs (bounded log fetches), record verified flakes;
              in the plan, ci_intel.gate() holds rows behind one grouped `@ci-outage:` ping or retries an infra failure /
              verified flake once per (sha, job) instead of dispatching an agent (never on a verified or audit stage)
-  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says hold, or
-             while a campaign member it depends on hasn't merged). A stacked MR whose parent merged is retargeted here
+  next.cmd   a `greenlight` row's `next.cmd`, run exactly (glab/gh only; a merge is skipped when the goal says
+             hold). A stacked MR whose parent merged is retargeted here
              (auto_stack), and its cascade rebase is the next scan's `no_conflicts` agent step (stacks.py)
   backfill   an MR row with no goal gets "Merge !N: <title>" / "Review !N: <title>" (+ --gitlab-mr when Orca has no link),
              carrying "keep draft" / "hold" from the old comment
@@ -31,7 +31,7 @@ Each phase is the same step SKILL.md describes, done the same way:
              next action, MR, the lifecycle's Rules verbatim), and always the workspace's state card. The agent is
              next.agent or config agents[0]; on a usage limit the next one takes it with the card and a handoff note.
   cleanup    `cleanup.py apply`
-`tick --workspace <path>` is a micro-tick (microtick.py queues them on an agent stopping, CI finishing, an answer, a forge webhook): the same
+`tick --workspace <path>` is a micro-tick (microtick.py queues them on an agent stopping, CI finishing, an answer): the same
 scan, then cards, me, plan and act for that one workspace only; adopt is left to the scheduled tick, and cleanup too
 unless that scan found the workspace finished (merged or closed).
 It shares orchestrate.lock with the scheduled tick and exits 75 when that lock is held, so the queue retries it.
@@ -404,6 +404,7 @@ def _repair_brief(r, card, handoff):
             f"Original goal: {r.get('goal') or mr.get('title') or ''}\n"
             f"{repair.get('source', 'Diff re-review')} evidence: {repair['summary']}\n{instruction}{push}\n"
             "Stop after this repair. Do not record a verification verdict or merge. Independent verification follows.\n"
+            f"{_orch_briefs.TEST_RIG_SAFETY_RULE}\n"
             f"Follow {_lifecycle_ref(doc)} and the repository rules.\n{doc.get('rules') or ''}{_repo_brief_note(r)}\n"
             f"{handoff}\n{ws_state.brief(card)}" + _lost_question(r))
 
@@ -489,6 +490,7 @@ def brief(r, card, handoff=""):
                             lifecycle=_lifecycle_ref(doc), custom_hint=_custom_hint(doc),
                             step=nxt["step"], action=nxt["action"], url=mr.get("web_url") or "(none yet)",
                             extra=_pin_push(r, extra), rules=_pin_push(r, _brief_rules(doc, fullsend.is_member(r))), repo_rules=(f"\n\nThe repo's standing rules:\n{doc['rules']}" if doc["rules"] else ""))
+    body = _orch_briefs.with_test_rig_safety(body)
     body += _repo_brief_note(r)
     if fresh_verifier(r) and yolo.on(r):
         body += _orch_briefs.YOLO_VERIFIER_RULE.format(script=yolo.__file__)
@@ -1900,7 +1902,7 @@ def _priority_blocked(r, card, generation, records, at_capacity):
         return True
     if (r.get("_fs_generation", generation) != generation
             or r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error") or r.get("_watchdog")
-            or card.get("steward_drift") or (r.get("campaign") or {}).get("hold") or mr.get("state") in ("merged", "closed")):
+            or card.get("steward_drift") or mr.get("state") in ("merged", "closed")):
         return True
     intents = r.get("_intents") or {}
     if (_agent_waits(r) or intents.get("is_held") or intents.get("is_parked") or greenlight.publish_stop(r)
@@ -1986,8 +1988,6 @@ def _plan_nonagent(r, card, nxt, records):
         return {"do": "skip", "why": f"next.cmd isn't a glab/gh call: {cmd!r:.80}"}, records
     if "merge" in cmd and held(r):
         return {"do": "skip", "why": "the goal says hold: not merging"}, records
-    if "merge" in cmd and (r.get("campaign") or {}).get("hold"):
-        return {"do": "skip", "why": f"campaign {r['campaign'].get('id')}: an upstream member hasn't merged"}, records
     if r.get("_deferred") and r.get("_defer_merge") and conflict_radar.merging_cmd(cmd):
         return {"do": "skip", "why": r["_deferred"]}, records
     return {"do": "cmd", "cmd": cmd, "action": nxt["action"]}, records
@@ -2398,15 +2398,6 @@ def link_changed(r, live):
     return _orch_guards.link_changed(r, live, linked_number_fn=greenlight.linked_number)
 
 
-def _campaign_hold_reason(r, peers):
-    """Live check against campaigns.json before running a merge command."""
-    if not r.get("path"):
-        return None
-    import campaigns  # noqa: PLC0415
-    h = campaigns.active_hold(r["path"], peers or [r])
-    return f"campaign hold: {h['hold']}" if h else None
-
-
 def _guard_steward_merge(r, sha):
     if not r.get("card"):
         return None
@@ -2525,8 +2516,6 @@ def _guard_initial_linked_peers(r, live, snapshot, peers, *, merging, readying):
 def _guard_merge_prechecks(r, sha, peers, *, merging, readying):
     if merging and not sha:
         return "no scanned head commit to pin the merge to"
-    if merging and (camp_why := _campaign_hold_reason(r, peers)):
-        return camp_why
     if merging and "(full send)" in (r.get("next") or {}).get("action", "") and not fullsend.is_member(r):
         return "left full send since the scan: the merge is the user's again"
     if merging and peers and fullsend.is_member(r) and (why := _deferrals(peers, {})[0].get(r.get("id"))):
@@ -3256,9 +3245,6 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
         with contextlib.suppress(Exception):
             _stop_merged_agents([r], force_attached=True)
         if r.get("path"):
-            import campaigns  # noqa: PLC0415
-            with contextlib.suppress(Exception):
-                campaigns.record_merged_path(r["path"])
             with contextlib.suppress(Exception):
                 if cur := fullsend.member(r["path"], wid=r.get("id")):
                     fullsend.remove_if_same(r["path"], cur)
@@ -3430,6 +3416,31 @@ def _blocked_push(r, card, status, head, block, tried, ask):
             "hold": {"status": status, "head": head, "audit": contracts, "unavailable": block["error"], "human": True}}
 
 
+def _carried_ahead_action(r, status, head, token, spent, here, ok, ask):
+    """Honor an answered `ahead` publish question across fast-forward follow-up commits without re-asking."""
+    if status != "ahead":
+        return None
+    carried = fullsend.publish_carried_answer(r, head, status)
+    if not carried:
+        return None
+    c_act = asks.chosen(carried)
+    if not c_act or c_act.get("id") not in asks.OWN:
+        return None
+    did = carried.get("did")
+    if did is None:
+        return {"do": "skip", "why": "your answer is waiting to run"}
+    if did == "done" and time.time() - (carried.get("did_at") or 0) < asks.AGAIN_SECS:
+        return {"do": "skip", "why": "your answer covers these commits"}
+    if (did in ("done", "over") and c_act.get("pushes")
+            and carried.get("answer_via") in greenlight.decisions.REPLY):
+        parsed = fullsend.parse_publish_key(carried.get("key"), r.get("card"))
+        if parsed and parsed[0] != head and time.time() - (carried.get("answered") or 0) <= greenlight.decisions.LATE_SECS:
+            spent_after = [d for d in spent if (d.get("ts") or 0) > (carried.get("answered") or 0)]
+            if ok and not ask and not open_question(r) and not here and len(spent_after) < MAX_AUTO_ATTEMPTS:
+                return {"do": "dispatch", "sig": token, "publish": head, "fast_forward": True}
+    return None
+
+
 def _recover_local(r, card, ask=False):
     """What to do with local work the PR doesn't have: a push dispatch, a hold (its question), a skip, or None.
     ask: its agent waits on you or its row is parked: only your "Push it" launches; a push Full send would make by itself is
@@ -3470,6 +3481,8 @@ def _recover_local(r, card, ask=False):
     block = status in ("ahead", "diverged") and head and audit.push_objection(r, head, target)
     if block and (blocked := _blocked_push(r, card, status, head, block, tried, ask)):
         return blocked
+    if not block and (carried := _carried_ahead_action(r, status, head, token, spent, here, ok, ask)):
+        return carried
     fresh = ok and (not here or bool(block)) and tried < MAX_AUTO_ATTEMPTS
     key = fullsend.hold_key(r, head, status) + (f":{tried}" if tried else "")  # each push that didn't land is asked about afresh
     if ok and fresh and not ask and status == "ahead":
@@ -4329,6 +4342,17 @@ def _stop_merged_agents(rows, *, force_attached=False):
     )
 
 
+def _stop_outdated_verifiers(rows, cards):
+    """End verifiers still judging a head that now conflicts: they'd hold the conflict fix until they finish."""
+    import ade_basement  # noqa: PLC0415
+    import session_reaper  # noqa: PLC0415
+    return _orch_exec.stop_outdated_verifiers(
+        rows, cards, is_local_fn=greenlight.is_local, canonical_fn=harness.canonical,
+        tmux_fn=ade_basement.tmux, launched_session_re=session_reaper.LAUNCHED_SESSION_RE,
+        log_fn=log,
+    )
+
+
 def _phase_promotions():
     """Apply answered promotion desk items, demote slipping promoted kinds, and propose weekly promotion cases."""
     import autonomy  # noqa: PLC0415
@@ -4418,6 +4442,9 @@ def tick(workspace=None, generation=None):
     with contextlib.suppress(Exception):
         if stopped := _stop_merged_agents(rows):
             out["phases"]["stop_merged"] = {"ok": True, "stopped": stopped}
+    with contextlib.suppress(Exception):
+        if stopped := _stop_outdated_verifiers(mine, cards):
+            out["phases"]["stop_outdated"] = {"ok": True, "stopped": stopped}
     merged_now = any(r.get("_merged_now") for r in rows)
     _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards)
     code = 0
@@ -4466,6 +4493,12 @@ def tick_and_auth(workspace=None, generation=None):
         import peers  # noqa: PLC0415
         with contextlib.suppress(Exception):  # also after a scan that failed, or with no PR open: another host's timer may be dead
             peers.boards()
+    try:  # last: over what this tick asked, and a peer's timer found dead just now
+        import attention  # noqa: PLC0415
+        out["phases"]["attention"] = {"ok": True, "done": attention.check(worked=not workspace and "act" in out["phases"])}
+    except Exception as e:  # noqa: BLE001 - an interruption that can't be sent is tried again at the next tick
+        out["phases"]["attention"] = {"ok": False, "error": str(e)[:200]}
+    diag.event("phase", phase="attention", ok=out["phases"]["attention"]["ok"])
     return out
 
 
