@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""The one rule for when Greenlight interrupts you: silence means nothing needs you.
+
+An open question interrupts when only you can answer it and either
+
+  blocking   another workspace is stuck behind its workspace, or
+  stopped    all full-send work has stopped, and this question is why
+
+and once more (`reminder`) if another workspace gets stuck behind it before you answer. Everything else, one stalled agent or a kind
+nobody knows included, is a mark in the menu bar and on the board. check() runs after every tick over all open questions, so a cheap one
+still reaches you once work piles up behind it, and one held by away hours goes out after they end.
+
+What was sent is kept on the question's own record in decisions.jsonl: `attention` {"why", "ts", "stuck": [workspace ids], "reminded"}.
+The outbox gets {"interrupt": record id, "why", "stuck": how many}; the phone's push (phone_push.py) reads the record."""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+import away
+import conflict_radar
+import decisions
+import diag
+import fullsend
+import greenlight
+from _gl.telemetry_gen import KNOWN_PING_KINDS
+
+Row = dict[str, Any]
+OVER = {"done", "parked"}
+WAITING = {"me", "dependency"}  # nothing moves these but you, or a workspace that waits itself
+STOPPED_SECS = 90 * 60  # no tick got as far as its actions for this long: the automation's failures stopped the work, not one step
+
+
+def _owner(row: Row) -> str:
+    return str((row.get("next") or {}).get("owner") or "")
+
+
+def _open(row: Row) -> bool:
+    return _owner(row) not in OVER and (row.get("mr") or {}).get("state") not in ("merged", "closed")
+
+
+def _waits_on(child: Row, base: Row) -> bool:
+    """child's PR is stacked on base's, or marked as depending on it: its goal says "(after #N)", or GitLab lists it as a blocker."""
+    if conflict_radar._stacked_on(child, base):
+        return True
+    iid = (base.get("mr") or {}).get("iid")
+    if iid is None or not child.get("project") or child.get("project") != base.get("project"):
+        return False
+    after = {int(next(g for g in m.groups() if g)) for m in greenlight.AFTER_RE.finditer(child.get("goal") or "")}
+    return iid in after or iid in ((child.get("mr") or {}).get("_blocked_by") or ())
+
+
+def stuck_behind(ids: set[str], rows: list[Row]) -> list[str]:
+    """The workspaces that wait on any of `ids`, directly or through one another. One whose agent is still at work isn't stuck yet.
+    ponytail: this host's workspaces only; peers' listings don't carry target branches or goals."""
+    live = [r for r in rows if r.get("id") and _open(r)]
+    seen, todo, out = set(ids), [r for r in live if r["id"] in ids], []
+    while todo:
+        base = todo.pop()
+        for r in live:
+            if r["id"] not in seen and _waits_on(r, base):
+                seen.add(r["id"])
+                todo.append(r)
+                if _owner(r) != "working":
+                    out.append(r["id"])
+    return sorted(out)
+
+
+def _login_expired(row: Row) -> bool:
+    return bool(row.get("_stale_down")) and row.get("_stale_class") == "auth"
+
+
+def _peer_owners() -> dict[str, list[str]]:
+    """{peer: the owners of its open full-send workspaces}, as last listed."""
+    import peers  # noqa: PLC0415 - as peers does with greenlight: only a check needs it
+    return {p: [str(r.get("owner") or "") for r in got.get("rows") or () if isinstance(r, dict) and r.get("full_send") and r.get("owner") not in OVER]
+            for p, got in peers.read_cache()["peers"].items() if isinstance(got, dict)}
+
+
+def _worked_file() -> Any:
+    return greenlight.STATE / "auto" / "last_work"
+
+
+def _orchestrator_down(key: str, now: float) -> bool:
+    """Whether this failing automation is the one that moves the work, and none of its ticks has got to act for STOPPED_SECS."""
+    try:
+        auto = json.loads((greenlight.STATE / "automations.json").read_text()).get(key.partition(":")[2])
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(auto, dict) or auto.get("kind") != "orchestrator":
+        return False
+    return now - _worked_file().stat().st_mtime >= STOPPED_SECS
+
+
+def _ids(rec: Row) -> set[str]:
+    named = [rec.get("worktree_id"), *(s.get("worktree_id") for s in rec.get("workspaces") or () if isinstance(s, dict))]
+    return {i for i in named if i}
+
+
+def _stops_all(rec: Row, mine: list[Row], elsewhere: dict[str, list[str]], now: float) -> bool:
+    """Whether this question is why full-send work stands still. mine: this host's open full-send workspaces."""
+    kind, key = rec.get("kind"), str(rec.get("key") or "")
+    if key.startswith("@timer:"):
+        return bool(elsewhere.get(key.partition(":")[2]))
+    if kind == "automation-failed":
+        return bool(mine) and _orchestrator_down(key, now)
+    if kind == "auth-outage":  # no judgment calls: every review, verdict and push gate waits for you
+        return bool(mine)
+    if any(o not in WAITING for owners in elsewhere.values() for o in owners):
+        return False
+    if kind == "forge-outage":
+        return bool(mine) and all(_login_expired(r) for r in mine)
+    return (any(_owner(r) == "me" and r["id"] in _ids(rec) for r in mine)
+            and all(_owner(r) in WAITING or _login_expired(r) for r in mine))
+
+
+def _was_sent(rec: Row, recs: list[Row]) -> Row | None:
+    """What was sent about this question: on its record, or on the one it replaced when it was only asked again."""
+    if rec.get("attention") or not rec.get("key"):
+        return rec.get("attention")
+    last: Row = next((r for r in reversed(recs) if r is not rec and r.get("key") == rec["key"] and r["ts"] <= rec["ts"]), {})
+    return last.get("attention") if last.get("closed") == "superseded" else None
+
+
+def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, list[str]], now: float) -> list[Row]:
+    """Mark the questions that interrupt now, and return them."""
+    mine = [r for r in rows if r.get("id") and _open(r) and fullsend.entry(r, snapshot=members)]
+    out: list[Row] = []
+    stopped: list[Row] = []
+    told = False  # you already know of a question that holds everything
+    for rec in recs:
+        if not decisions.is_open(rec) or rec.get("via") != "ping" or rec.get("deadline") or rec.get("kind") not in KNOWN_PING_KINDS:
+            continue
+        stuck, sent = stuck_behind(_ids(rec), rows), _was_sent(rec, recs)
+        if sent:
+            rec["attention"] = sent
+            if not sent.get("reminded") and set(stuck) - set(sent.get("stuck") or ()):
+                rec["attention"] = sent | {"reminded": int(now), "stuck": stuck}
+                out.append(rec)
+            told = told or _stops_all(rec, mine, elsewhere, now)
+        elif stuck:
+            rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck}
+            out.append(rec)
+        elif _stops_all(rec, mine, elsewhere, now):
+            stopped.append(rec)
+    if stopped and not told and not out:  # one says it: answer it and work moves again, or the next one is asked at the next tick
+        stopped[0]["attention"] = {"why": "stopped", "ts": int(now), "stuck": []}
+        out.append(stopped[0])
+    return out
+
+
+def check(now: float | None = None, worked: bool = False) -> list[str]:
+    """Interrupt for what needs it now. worked: a whole tick got as far as its actions. -> the reasons sent."""
+    now = time.time() if now is None else now
+    if worked or not _worked_file().exists():  # the first check starts the clock
+        _worked_file().parent.mkdir(parents=True, exist_ok=True)
+        _worked_file().touch()
+    if away.holds("", now) or not any(decisions.is_open(r) for r in decisions.load()):  # "": no kind is exempt
+        return []
+    rows, members, elsewhere = decisions.rows(), fullsend.members(), _peer_owners()
+    with decisions.book() as recs:
+        due = _due(recs, rows, members, elsewhere, now)
+    whys = []
+    for rec in due:
+        sent = rec["attention"]
+        whys.append("reminder" if sent.get("reminded") else sent["why"])
+        greenlight.outbox({"interrupt": rec["id"], "why": whys[-1], "stuck": len(sent["stuck"])})
+        diag.event("attention", why=whys[-1], ping_kind=rec["kind"], n=len(sent["stuck"]))
+    return whys

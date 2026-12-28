@@ -1,8 +1,7 @@
 """Push for the iPhone app, from this host straight to Apple (phone_api.py runs it).
 
-A phone hears about a question once, when it starts to hold you up: its kind raises a banner (Settings › Notifications, `delivery` in
-config.json) and away hours don't hold it. The push names the question by id and says nothing about it; the phone fetches the words over
-Tailscale. When a question it was told about closes, a silent push lets the phone take the notification down.
+A phone hears about a question when attention.py says it interrupts you, and once more for its one reminder; away hours hold both. The
+push names the question by id and says nothing about it; the phone fetches the words over Tailscale. When a question it was told about closes, a silent push lets the phone take the notification down.
 
 config.json `phone.push`: {"key": "~/.greenlight/apns.p8", "key_id": "…", "team_id": "…"}, from developer.apple.com › Keys. Without it
 nothing is sent. Apple needs HTTP/2 and an ES256 signature, which Python's standard library has neither of: curl and openssl do them."""
@@ -19,8 +18,6 @@ from typing import Any
 import away
 import decisions
 import diag
-import greenlight
-import phone_answers
 from _gl import config_store
 
 APPLE = {False: "https://api.push.apple.com", True: "https://api.sandbox.push.apple.com"}
@@ -120,9 +117,10 @@ def send(cfg: dict[str, str], to: dict[str, Any], payload: dict[str, Any], colla
     raise NotSent(why, gone=why in GONE)
 
 
-def blocking(rec: dict[str, Any]) -> bool:
-    """Whether this open question interrupts you: its kind raises a banner, and it won't answer itself at a deadline."""
-    return not rec.get("deadline") and greenlight.delivery_policy(rec.get("kind") or "") == "banner"
+def news(rec: dict[str, Any]) -> str | None:
+    """What a phone is told of this open question: its id, `id+` for its reminder, None while it doesn't interrupt you."""
+    sent = rec.get("attention")
+    return (rec["id"] + "+" if sent.get("reminded") else rec["id"]) if isinstance(sent, dict) else None
 
 
 def payload(device: str, ids: list[str]) -> dict[str, Any]:
@@ -143,19 +141,19 @@ def tick(devices: Any, now: float | None = None) -> None:
         return
     hours = away.load()
     recs = {r["id"]: r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)}
-    due = [i for i, r in recs.items() if blocking(r) and not away.holds(decisions.slug(r.get("kind") or ""), now, hours)]
+    due = [] if away.holds("", now, hours) else [n for r in recs.values() if (n := news(r))]
     for d in phones:
         told = d["push"].get("told") or []
-        new, closed = [i for i in due if i not in told][:MAX_IDS], [i for i in told if i not in recs][:MAX_IDS]  # the rest at the next tick
+        new, closed = [i for i in due if i not in told][:MAX_IDS], [i for i in told if i.rstrip("+") not in recs][:MAX_IDS]  # the rest at the next tick
         if not new and not closed:
             continue
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
             try:
                 if closed:
-                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed}, f"closed {closed[0]}", now)
+                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": list(dict.fromkeys(i.rstrip("+") for i in closed))}, f"closed {closed[0]}", now)
                     _note(devices, d, told := [i for i in told if i not in closed])
                 if new:
-                    send(cfg, d["push"], payload(d["id"], new), new[0] if len(new) == 1 else f"several {new[0]}", now)
+                    send(cfg, d["push"], payload(d["id"], [i.rstrip("+") for i in new]), new[0] if len(new) == 1 else f"several {new[0]}", now)
                     _note(devices, d, told + new)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"
@@ -189,7 +187,8 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
                 continue
             was = d.pop("push", None) or {}
             if tok:
-                told = was["told"] if was.get("token") == tok else [q["id"] for q in phone_answers.questions() if q["asked"] < time.time() - FRESH_SECS]
+                told = was["told"] if was.get("token") == tok else [n for r in decisions.load() if decisions.is_open(r) and (n := news(r))
+                                                                      and max(r["attention"]["ts"], r["attention"].get("reminded") or 0) < time.time() - FRESH_SECS]
                 d["push"] = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told}
     return True
 

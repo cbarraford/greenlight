@@ -50,7 +50,8 @@ def host(tmp_path, monkeypatch, key):
 
 def ask(n, kind="agent-stuck", **more):
     with decisions.book() as recs:
-        rec = decisions.record(f"SECRET question {n}?", "ping", f"@t:{n}", [], kind) | {"id": f"q{n}"} | more
+        rec = decisions.record(f"SECRET question {n}?", "ping", f"@t:{n}", [], kind) | {
+            "id": f"q{n}", "attention": {"why": "blocking", "ts": more.get("ts", int(time.time())), "stuck": []}} | more
         recs.append(rec)
 
 
@@ -110,10 +111,22 @@ def test_closures_past_what_one_push_holds_go_in_the_next(host):
 
 
 def test_only_what_blocks_you(host):
-    ask(1, kind="cleanup")  # waits in the Decision Queue
-    ask(2, deadline={"at": time.time() + 900, "label": "14:00", "choice": "yes"})  # answers itself
+    ask(1, attention=None)  # attention.py hasn't said it interrupts you
     tick()
     assert host.sent == []
+
+
+def test_a_reminder_is_a_second_push_and_both_come_down_as_one(host):
+    ask(1)
+    tick()
+    with decisions.book() as recs:
+        recs[0]["attention"] |= {"reminded": int(time.time())}
+    tick()
+    tick()
+    assert [b["question"] for _, _, b in host.sent] == ["q1", "q1"]
+    settle(1)
+    tick()
+    assert [b["closed"] for _, _, b in host.sent[2:]] == [["q1"]]
 
 
 def test_away_hours_hold_it_until_they_end_and_only_if_it_is_still_open(host):
@@ -123,10 +136,10 @@ def test_away_hours_hold_it_until_they_end_and_only_if_it_is_still_open(host):
     ask(2)
     ask(3, kind="automation-failed")
     tick(noon)
-    assert [b["question"] for _, _, b in host.sent] == ["q3"]
+    assert host.sent == []  # no kind is exempt
     settle(2)
     tick(noon + 2 * 3600)
-    assert [b.get("question") for _, _, b in host.sent] == ["q3", "q1"]
+    assert [b["questions"] for _, _, b in host.sent] == [["q1", "q3"]]
 
 
 def test_a_dead_token_is_dropped_and_a_blip_is_tried_again_later(host):
