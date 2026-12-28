@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import WebKit
 
 func runSessionUnitTests(check: (String, Bool) -> Void) {
     // 1. SessionSnap round-trip (every field: floors, frames, min/zoom/FS, split, order, key, share, settings, inbox)
@@ -423,9 +424,49 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             let isOutsideTV = escWin.firstResponder is NSTextView
             let keptOutside = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
 
+            // Dashboard WKWebView keeps Escape while focused, and resignDashboardForPickedStep(in:) hands Escape to only that Center's chat
+            let sEscB = -9107
+            let escCoreB = Core(session: sEscB)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(sEscB))
+                ud.removeObject(forKey: Core.scrollKey(sEscB))
+                try? FileManager.default.removeItem(at: escCoreB.transcriptFile)
+                try? FileManager.default.removeItem(at: escCoreB.questionsURL)
+            }
+            escCoreB.light = { _, _ in }
+            let escCenterB = CenterWindowController(id: 92, core: escCoreB)
+            app.centers[92] = escCenterB
+            let escWinB = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: 640),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+            escWinB.isReleasedWhenClosed = false
+            let rootB = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 640))
+            escCenterB.chat.frame = rootB.bounds
+            rootB.addSubview(escCenterB.chat)
+            let dashWebB = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+            rootB.addSubview(dashWebB)
+            escWinB.contentView = rootB
+            escWinB.orderBack(nil)
+            defer { escWinB.orderOut(nil); escWinB.contentView = nil }
+            UITestServer.runDemo(escCoreB, "strip")
+            escCoreB.run?.picked = 1
+
+            let dashWeb = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+            root.addSubview(dashWeb)
+            _ = escWin.makeFirstResponder(dashWeb)
+            _ = escWinB.makeFirstResponder(dashWebB)
+            let webFocused = escWin.firstResponder is WKWebView && escWinB.firstResponder is WKWebView
+            let keptForWeb = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            app.resignDashboardForPickedStep(in: escCoreB)
+            let otherUnchanged = escWin.firstResponder is WKWebView
+            let targetResigned = !(escWinB.firstResponder is WKWebView)
+            app.resignDashboardForPickedStep(in: escCore)
+            let webResigned = !(escWin.firstResponder is WKWebView)
+            let clearedAfterResign = app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == nil
+
             check("session: Escape closes picked step while composer NSTextView has focus without hijacking vim, history, or external text views",
                   focusedComposer && isComposerTV && clearedRun && clearedReply
-                  && keptInVim && keptInHistory && keptInSearch && isOutsideTV && keptOutside)
+                  && keptInVim && keptInHistory && keptInSearch && isOutsideTV && keptOutside
+                  && webFocused && keptForWeb && otherUnchanged && targetResigned && webResigned && clearedAfterResign)
         }
     }
 

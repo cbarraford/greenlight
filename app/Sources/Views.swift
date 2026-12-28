@@ -227,7 +227,7 @@ struct RunCard: View, Looked {
     /// The steps in the run's look, then the slim record and the step picked on either strip.
     @ViewBuilder func steps(_ look: RunLook) -> some View {
         if look == .strip { strip(slim: false) }
-        else if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked) }
+        else if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) }) }
         else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
         else if mono, !r.steps.isEmpty {
             VStack(spacing: 0) {
@@ -241,7 +241,7 @@ struct RunCard: View, Looked {
         if look != .strip && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
         if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
     }
-    func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked) }
+    func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) }) }
     var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size, call: mono) }  // the default look names the step on its card or strip
     var state: String { r.stopping ? "stopping" : "working" }
     /// Phosphor's prompt and [working] over its box.
@@ -503,7 +503,7 @@ struct MsgView: View, Looked {
         if !m.steps.isEmpty || m.duration > 0 {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain)
             if m.duration >= RunLook.record, let t0 = m.start ?? m.steps.map(\.start).min(), !m.steps.isEmpty {
-                TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked)
+                TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked, onPick: { (NSApp.delegate as? App)?.resignDashboardForPickedStep(in: c) })
                     .onChange(of: m.picked) { c.stepInView = m.picked.map { PickedStep.place(m.id, $0) } }
                 if let i = m.picked, m.steps.indices.contains(i) { PickedStep(owner: m.id, s: m.steps[i], now: Date(), n: i) }
             }

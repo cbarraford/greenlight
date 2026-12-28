@@ -649,6 +649,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
     }
 
+    /// Clicking a step in the chat sidebar leaves firstResponder on the dashboard WKWebView because SwiftUI taps
+    /// do not transfer AppKit focus; resign only that Center's WKWebView to its window so Escape closes the picked step.
+    func resignDashboardForPickedStep(in core: Core) {
+        guard let center = allCenters.first(where: { $0.core === core }),
+              let w = (center.chat as NSView).window, w.firstResponder is WKWebView else { return }
+        if core.run?.picked != nil || core.msgs.contains(where: { $0.picked != nil }) {
+            w.makeFirstResponder(nil)
+        }
+    }
+
     func handleChatEscape(in w: NSWindow) -> Bool {
         guard capture == nil,
               !(w.firstResponder is WKWebView),

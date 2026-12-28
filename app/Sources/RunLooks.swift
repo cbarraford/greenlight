@@ -104,6 +104,7 @@ struct TimeStrip: View, Looked {
     var now = Date()  // the run's once-a-second clock: all that moves the strip under Reduce Motion
     var slim = false
     @Binding var picked: Int?
+    var onPick: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var sysStill
     @Environment(\.reduceMotionOverride) private var stillOverride
     private var still: Bool { stillOverride ?? sysStill }
@@ -164,6 +165,7 @@ struct TimeStrip: View, Looked {
                 let lane = min(lanes - 1, max(0, ((p.y - top) / (barH / lanes)).rounded(.down)))
                 let hit = barHit(bars, at: p.x * perPoint, lane: Int(lane), slop: 12 * perPoint)
                 picked = hit == picked ? nil : hit
+                if picked != nil { onPick?() }
             }
         }
         .frame(height: height)
@@ -314,6 +316,7 @@ struct CardStack: View, Looked {
 struct LineMap: View, Looked {
     let steps: [Step], start: Date, now: Date
     @Binding var picked: Int?
+    var onPick: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var sysStill
     @Environment(\.reduceMotionOverride) private var stillOverride
     private var still: Bool { stillOverride ?? sysStill }
@@ -327,7 +330,10 @@ struct LineMap: View, Looked {
         VStack(alignment: .leading, spacing: 0) {
             if bars.count > rows.count { Text("\(bars.count - rows.count) earlier").font(ui(DS.TypeRole.caption)).foregroundColor(dim).padding(.leading, inset).padding(.bottom, DS.Space.s4) }
             ForEach(rows, id: \.step) { b in
-                Button { picked = picked == b.step ? nil : b.step } label: { stopRow(b.step).padding(.leading, inset).frame(height: row).contentShape(Rectangle()) }
+                Button {
+                    picked = picked == b.step ? nil : b.step
+                    if picked != nil { onPick?() }
+                } label: { stopRow(b.step).padding(.leading, inset).frame(height: row).contentShape(Rectangle()) }
                     .buttonStyle(.plain)
                     .transition(still ? .identity : .offset(y: -DS.Space.s8).combined(with: .opacity))
             }
