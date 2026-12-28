@@ -61,7 +61,7 @@ extension Core {
         guard sendWords(t), files.isEmpty, !answersOpen(t), attached.allSatisfy(\.sent), let b = board?() else { return false }
         guard sendAsking == nil else { return true }  // a second Return while the page reads the first
         let id = UUID().uuidString, by = Date().addingTimeInterval(2)
-        sendAsking = id
+        sendAsking = id; sendOpen = openChatQuestion?.id
         b.sendSay(t, id: id, by: by) { [weak self] in self?.sendRead(raw, id, $0) }
         // a page that hangs doesn't hold the message, and won't start on it after `by`. One that started just before gets the half second
         // to answer, timed from here: after a stall of the app's own, both would be due and its answer has to come first, or it goes twice
@@ -71,8 +71,8 @@ extension Core {
     /// The page's answer to it, once: what Chief says, or nil and it's Chief's to read. It goes as it was at Return, whatever the composer has now.
     func sendRead(_ raw: String, _ id: String, _ said: String?) {
         guard sendAsking == id else { return }
-        sendAsking = nil
-        guard let said else { return submitNow(raw, []) }
+        let same = openChatQuestion?.id == sendOpen; sendAsking = nil; sendOpen = nil
+        guard let said else { return submitNow(raw, [], answers: same) }
         took(raw)
         msgs.append(Msg(.you, raw.trimmingCharacters(in: .whitespacesAndNewlines))); msgs.append(Msg(.greenlight, said))
     }

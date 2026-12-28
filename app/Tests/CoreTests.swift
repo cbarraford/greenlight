@@ -570,6 +570,10 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let sentRaw = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("send the report to Bob") == true && mainC.input == "a draft"
     let msgsWas = mainC.msgs.count; mainC.sendRead("send the report to Bob", "s1", "Sent.")
     check("runway: an unread “send …” goes to Chief as it was at Return, and the draft typed since stays", sentRaw && mainC.msgs.count == msgsWas)
+    let late = Question(text: "Ship it to whom?", options: [], ping: false); mainC.questions = [late]; mainC.sendAsking = "s4"; mainC.sendOpen = nil
+    mainC.sendRead("send the notes to Ann", "s4", nil)
+    check("runway: an unread “send …” doesn't answer a question Chief asked after its Return", mainC.questions.first { $0.id == late.id }?.answer == nil)
+    mainC.questions = []
     mainC.input = " send ws-q"; mainC.sendAsking = "s2"; mainC.sendRead(" send ws-q", "s2", "Sent.")
     check("runway: a “send …” with a leading space stays out of the history, as any message does", mainC.input.isEmpty && mainC.sent.first?.t != "send ws-q" && mainC.msgs.last?.text == "Sent.")
     // a board command dwim does alone while the pointing reply still runs: that reply opens its console but arms nothing (#350 review)

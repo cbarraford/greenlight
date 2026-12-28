@@ -146,7 +146,7 @@ final class Core: ObservableObject {
     @Published var attached: [Attached] = []
     @Published var offer: [RunwayOffer] = []  // what Chief offers to take to the Runway (RunwayOffer.swift), and what you unticked
     @Published var offerOff: Set<String> = []
-    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking: String?, offerAsking = false  // sendAsking: the "send …" the page is reading now; offerAsking: the card's Send, until the page answers
+    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking: String?, sendOpen: UUID?, offerAsking = false  // sendAsking: the "send …" the page is reading now, sendOpen: the question open at its Return; offerAsking: the card's Send, until the page answers
     var board: (() -> DashboardJS?)?  // this window's page
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
@@ -1746,12 +1746,12 @@ final class Core: ObservableObject {
         input = ""
         if vim { vimKeys.mode = vimStart }
     }
-    func submitNow(_ raw: String, _ fs: [ChatFile]) {
+    func submitNow(_ raw: String, _ fs: [ChatFile], answers: Bool = true) {  // answers: false when the question open now came after its Return
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
         took(raw)
         if files.count == fs.count { files = []; fileNote = ""; refused = [] }  // the composer showed them; ones added since stay for the next message
-        let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
+        let q = t.isEmpty || !answers ? nil : openChatQuestion  // typing answers this chat's open question
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
