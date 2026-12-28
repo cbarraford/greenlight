@@ -3073,7 +3073,7 @@ function agentCardSig(p){
   const base = JSON.stringify([
     p.name, p._runHost || "", p.path || "", p.project || "", onGithub(p), p.goal || "", p.branch || "",
     p.state, p.step || "", p.step_index ?? "", arr(p.steps), p.step_meta || null,
-    wait, trustAsking(p), wait ? agentAsk(p) : "", !!ui.fullAsk[p.name], askLabel(p),
+    wait, trustAsking(p), wait ? agentFullAsk(p) : "", !!ui.fullAsk[p.name], askLabel(p),
     a.type || "", a.state || "", a.task || "", rawAgentSince(p),
     mr.iid || "", mr.ref || "", mr.title || "", !!mr.draft, mr.source_branch || "", mr.pipeline || "", showFixCI(p),
     !!mr.conflicts, mr.threads || 0, mr.threads_total || 0, mr.approvals || 0, mr.approvals_required || 0,

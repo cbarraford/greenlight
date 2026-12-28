@@ -3948,7 +3948,7 @@ def _proactive_held_early(proactive, kind, text):
         return False
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. Every single-workspace question (Full send or not)
     goes through asks.compose so it carries full context; only Full send workspaces may ever be auto-answered there.
     auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.

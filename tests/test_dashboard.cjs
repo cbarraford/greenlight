@@ -12176,9 +12176,13 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   const fivePuck = {...guardPuck, agent: {...guardPuck.agent, last: fiveParas, asking: {agent: "codex", kind: "reply", text: "PARA_FIVE_CLOSING: Should we add the reviewed label now?", cmd: ""}}};
   await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; window.mc.update(s) }, {ts: 200, scanned: 200, pucks: [fivePuck]});
 
-  // Agent card starts at PARA_ONE_OPENING and Full question reveals all 5 paragraphs
+  // Agent card starts at PARA_ONE_OPENING and Full question reveals all 5 paragraphs; agentCardSig updates if agent.last changes with same closing text
   const acText = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
   assert.ok(acText.startsWith("PARA_ONE_OPENING"), `Agent card must keep opening, got: ${acText.slice(0, 60)}`);
+  const updatedFive = {...fivePuck, agent: {...fivePuck.agent, last: "UPDATED_OPENING: New context.\n\n" + fiveParas}};
+  await page.evaluate(s => window.mc.update(s), {ts: 201, scanned: 201, pucks: [updatedFive]});
+  assert.ok((await page.textContent(".acard[data-name='guard-verifier-rm'] .ask")).startsWith("UPDATED_OPENING"), "agentCardSig redraws when agent.last changes");
+  await page.evaluate(s => window.mc.update(s), {ts: 202, scanned: 202, pucks: [fivePuck]});
   await page.click(".acard[data-name='guard-verifier-rm'] .fullq");
   const acFull = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
   assert.ok(acFull.includes("PARA_ONE_OPENING") && acFull.includes("PARA_FIVE_CLOSING"), "Agent card Full question has all 5 paragraphs");
