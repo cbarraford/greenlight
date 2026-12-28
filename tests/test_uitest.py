@@ -2619,11 +2619,16 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     try:
         rescan(ui1)
         ui1.wait_for("dashboard", f"ui.raw.pucks.some(p => p.name === {name!r} && p.full_send)", timeout=30)  # one feed (#318): the stream's next frame, ~5 s apart, slower under the suite's load
-        ui1.eval("dashboard", f"(setSearch({name!r}), true)")  # the way in: the search note's "1 in Full send"
-        ui1.wait_for("dashboard", "Boolean(document.getElementById('qn-other'))", timeout=5)
+        # The way in, by real clicks and keys: search for it, then the note's "1 in Full send"
+        assert ui1.native_click("dashboard", "#q")["ok"]
+        for c in name:
+            assert ui1.key("dashboard", c)["ok"]
+        ui1.wait_for("dashboard", f"document.getElementById('q').value === {name!r} && Boolean(document.getElementById('qn-other'))", timeout=5)
         assert ui1.native_click("dashboard", "#qn-other")["ok"]
         ui1.wait_for("dashboard", "ui.view === 'fullsend'", timeout=5)
-        ui1.eval("dashboard", "(setSearch(''), true)")
+        assert ui1.native_click("dashboard", "#q")["ok"]
+        assert ui1.key("dashboard", "escape")["ok"]  # clears the field
+        ui1.wait_for("dashboard", "ui.q === '' && document.getElementById('q').value === ''", timeout=5)
         ui1.wait_for("dashboard", "Boolean(document.getElementById('fs-logtog'))", timeout=5)
         for look in ("light", "dark"):
             ui1.action("setAppearance", mode=look)
@@ -2924,29 +2929,34 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         # back at Center's minimum the page can be ~574 wide, an overview (CI run 48039026555)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "document.querySelectorAll('#main .lrow[data-dock]').length >= 2", timeout=10)
-        # Two adjacent rows in the 4-row Queued section: removing `one` keeps the section and its .lsum chip intact, so with the board held
-        # still `below` always slides right under click 2. Then again as it ships: the board slides down for the landing strip meanwhile,
-        # so what click 2 finds there depends on when it comes
+        # Two adjacent rows in the 4-row Queued section: removing `one` keeps the section and its .lsum chip intact, so `below` always slides right under click 2
         one, below = ui.eval("dashboard", f"[...document.querySelectorAll('#main .lrow[data-dock]')].map(e => e.dataset.dock).filter(n => {json.dumps(members)}.includes(n)).slice(0, 2)")["result"]
-        assert ui.eval("dashboard", "(() => { addEventListener('click', e => __det.push([e.detail, e.target.closest && e.target.closest('[data-dock]')?.dataset.dock || null]), true); return true })()")["result"]
-        for still in (True, False):
-            assert ui.eval("dashboard", f"(() => {{ window.__det = []; document.getElementById('main').style.transform = {'none' if still else ''!r}; return true }})()")["result"]
-            assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
-            ui.wait_for("dashboard", toast, timeout=5)
-            if not still:
-                toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
-            fs_wait(home, one, True, "a native double ⌘-click on a List row")
-            time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
-            clicks = ui.eval("dashboard", "__det")["result"]
-            if still:
-                assert clicks == [[1, one], [2, below]], f"click 2 never reached the slid-up row as detail 2: {clicks}"
-            else:
-                assert clicks[0] == [1, one] and [c[0] for c in clicks] == [1, 2], f"not one native double click: {clicks}"
-            assert fs_members(home) == [one], f"a double ⌘-click sent more than the row aimed at ({clicks[1][1]} was under click 2): {fs_members(home)}"
-            give([one])
-            fs_wait(home, one, False, "giving it back")
-            ui.wait_for("dashboard", f"Boolean(document.querySelector('#main .lrow[data-dock={json.dumps(one)}]')) && !document.body.classList.contains('stripon') && !({toast})", timeout=20)
-        print("ok  native double ⌘-click on a List row (Center's narrowest) sends only that row, not the one that slides up, the board held still or sliding for the strip")
+        ui.eval("dashboard", "(document.getElementById('main').style.transform = 'none', true)")  # the board's own slide for the landing strip, held: click 2 is on `below`
+        assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push([e.detail, e.target.closest && e.target.closest('[data-dock]')?.dataset.dock || null]), true); return true })()")["result"]
+        assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
+        ui.wait_for("dashboard", toast, timeout=5)
+        ui.eval("dashboard", "(document.getElementById('main').style.transform = '', true)")
+        toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
+        fs_wait(home, one, True, "a native double ⌘-click on a List row")
+        time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
+        assert ui.eval("dashboard", "__det")["result"] == [[1, one], [2, below]], "click 2 never reached the slid-up row as detail 2"
+        assert fs_members(home) == [one], f"a double ⌘-click sent more than the row aimed at ({below} slid up): {fs_members(home)}"
+        print("ok  native double ⌘-click on a List row (Center's narrowest) sends only that row, not the one that slides up")
+        give([one])
+        fs_wait(home, one, False, "giving it back")
+        # And as it ships, the board sliding down for the strip between the clicks: whatever click 2 finds there, one goes
+        ui.wait_for("dashboard", f"Boolean(document.querySelector('#main .lrow[data-dock={json.dumps(one)}]')) && !document.body.classList.contains('stripon') && !({toast})", timeout=20)
+        ui.eval("dashboard", "(__det.length = 0, true)")
+        assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
+        fs_wait(home, one, True, "a native double ⌘-click with the board sliding")
+        time.sleep(1)
+        clicks = ui.eval("dashboard", "__det")["result"]
+        assert clicks[0] == [1, one] and [c[0] for c in clicks] == [1, 2], f"not one native double click: {clicks}"
+        assert fs_members(home) == [one], f"a double ⌘-click on a sliding board sent more than the row aimed at: {fs_members(home)}, clicks {clicks}"
+        print("ok  and with the board sliding down for the landing strip under it")
+        give([one])
+        fs_wait(home, one, False, "giving it back again")
+        ui.wait_for("dashboard", f"!document.body.classList.contains('stripon') && !({toast})", timeout=20)  # its toast gone, for the checks below
         assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]  # the ? sheet's shots over the overview
         ui.wait_for("dashboard", "ui.view === 'overview'", timeout=5)
 

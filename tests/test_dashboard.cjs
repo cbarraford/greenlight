@@ -3631,8 +3631,10 @@ test("full send: a workspace in it leaves the Overview, the List and the counts,
   assert.equal(await page.isVisible("#strip"), false, "an idle strip over the board");
   await page.click("#bar .seg button:has-text('List')");
   assert.deepEqual(await page.$$eval(".lrow[data-name]", es => es.map(e => e.dataset.name).sort()), ["plan-a", "plan-b"]);
+  assert.equal(await page.isVisible("#strip"), false, "an idle strip over the List");
   await openFullSend(page);
   assert.deepEqual(await page.$$eval(".fsrow", es => es.map(e => e.dataset.fs)), ["plan-c"]);
+  assert.equal(await page.isVisible("#strip"), false, "the strip sits over Full send's own view");
   assert.match(await page.textContent(".fshead"), /Full send\s*1 driving\s*Opus 5\.5 · high/, "an older backend's default model label");
   await page.click(".fshead .fschip");
   assert.deepEqual(await posts(page, "fullsend"), [{cmd: "fullsend", op: "settings"}]);
