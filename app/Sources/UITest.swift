@@ -1603,7 +1603,12 @@ extension UITestServer {
         if to == "asked" || to == "count" {
             guard let r = c.run else { return }
             let m = r.reply(to == "count" ? "Demo: fix-auth asks you something; the other three are working." : "Demo: fix-auth is stopped on this. Let it run the tests?", ok: true)
-            if to == "count" { m.count = "1 space needs you" } else { m.options = ["Yes", "No"]; c.questions.append(Question(text: "Demo: let it run?", options: m.options, ping: false)) }
+            if to == "count" { m.count = "1 space needs you" } else {
+                m.options = ["Yes", "No"]
+                var q = Question(text: "Demo: let it run?", options: m.options, ping: false)
+                q.rows = [consolePuck("fix-auth", c.pucks)?["name"] as? String ?? "fix-auth"]
+                c.questions.append(q)
+            }
             c.msgs.append(m); c.run = nil
             return
         }
@@ -1632,7 +1637,7 @@ extension UITestServer {
         if to == "screens" || to == "ask" {
             r.steps[1].screens = [AgentScreen(id: "mc-1a2b3c4d", text: "● Bash(make test-js)\n  ⎿ Running 212 tests\n✻ Testing… (1m 12s)"),
                                   AgentScreen(id: "mc-2b3c4d5e", text: "● Read(app/terminal.html)\n● The tab bar measures itself before the sidebar has slid."),
-                                  AgentScreen(id: "mc-3c4d5e6f", text: "● CI is green on #1166.\n● Waiting for the review bot."),
+                                  AgentScreen(id: "%7", text: "● CI is green on #1166.\n● Waiting for the review bot."),
                                   AgentScreen(id: "fix-auth", text: "Bash command\n  python3 scripts/tryout.py run --gates test-ui\nDo you want to proceed?\n❯ 1. Yes\n  2. No", ask: to == "ask" ? "Do you want to proceed?" : "")]
         }
         r.status = steps.last { $0.3 == nil }?.0 ?? "Thinking"

@@ -156,6 +156,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && staged("Three do.\n[count: 3 spaces need you]").text == "Three do." && staged("Three do.\n[count: 3 sp").text == "Three do." && staged("[count: many]").count == nil
               && dotCount("12 open PRs").map { [$0.n, $0.words] } == ["12", "open PRs"] && dotCount("7").map { [$0.n, $0.words] } == ["7", ""]
               && dotCount("12345 lines") == nil && dotCount("3.5 hours") == nil && dotCount("") == nil)
+        check("a [count: …] that isn't alone on its line, or is in code, stays as it was written", ["let d = [count: total]", "```\n[count: 3 left]\n```", "[chat: [count: 3]reset]", "It is `[count: 99 failures]`."].allSatisfy {
+            let st = staged($0); return st.text == $0 && st.count == nil && !st.reset })
+        check("a count that can't be drawn is still said when it's the whole reply, and only then", staged("[count: 1,204 tests]").text == "1,204 tests" && staged("[count: 1,204 tests]").count == nil
+              && staged("[count: 12 open PRs]").text == "" && staged("Many.\n[count: 1,204 tests]").text == "Many." && staged("[count: 1,20").text == "")
+        check("a reply that is only its count keeps it as its text, with Options too, and says it once beside the dots", staged("[count: 12 open PRs]").body(count: "12 open PRs") == "12 open PRs"
+              && staged("[count: 3 spaces]\nOptions: A | B").body(count: "3 spaces") == "3 spaces" && staged("").body(count: nil) == "(no reply)" && staged("Hi.").body(count: "3") == "Hi."
+              && dotAnswer("12 open PRs", count: "12 open PRs").prose == "" && dotAnswer("Twelve.", count: "12 open PRs").prose == "Twelve."
+              && dotAnswer("12 open PRs", count: nil).dots == nil && dotAnswer("12 open PRs", count: nil).prose == "12 open PRs")
+        let board: [[String: Any]] = [["name": "fix-b", "agentSessions": ["mc-b"]], ["name": "fix-c", "agentSessions": ["mc-c"]]], c = AgentScreen(id: "mc-c", text: "x", ask: "Sure?")
+        check("a reply's question shows the asking agent it is about, never another's, and none when two could be meant", screenAsked([read(0, [a, b, c])], about: ["fix-b"], board) == b
+              && screenAsked([read(0, [b])], about: ["fix-c"], board) == nil && screenAsked([read(0, [b])], about: [], board) == nil && screenAsked([read(0, [b, c])], about: ["fix-b", "fix-c"], board) == nil)
+        check("a bare tmux pane's screen opens nothing", b.opens && !AgentScreen(id: "%7", text: "x").opens)
         check("dot digits: ten of them, seven rows of five", DotDigits.rows.count == 10 && DotDigits.rows.allSatisfy { $0.count == 7 && $0.allSatisfy { (1..<32).contains($0) } })
         let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
         check("time strip: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",

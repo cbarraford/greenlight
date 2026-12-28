@@ -284,6 +284,13 @@ func screensSeen(_ steps: [Step]) -> [AgentScreen] {
     return seen
 }
 
+/// The agent's screen a reply's own question is about: the one that asks, in a workspace the question names (`about`, its hexes). Two
+/// that fit show neither: another agent's question right over the reply's buttons would read as what they answer.
+func screenAsked(_ steps: [Step], about rows: [String], _ pucks: [[String: Any]]) -> AgentScreen? {
+    let hits = screensSeen(steps).filter { s in !s.ask.isEmpty && (consolePuck(s.id, pucks)?["name"] as? String).map(rows.contains) == true }
+    return hits.count == 1 ? hits[0] : nil
+}
+
 /// How far a look has come in: the windows that are up, or how settled the dots are. (@State would break the CLT build.)
 final class CameIn: ObservableObject {
     @Published var at: CGFloat
@@ -308,10 +315,10 @@ struct ScreenWindows: View, Looked {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             if !rest.isEmpty {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 150 * scale), spacing: DS.Space.s8)], spacing: DS.Space.s8) {
-                    ForEach(rest) { window($0, at: order.firstIndex(of: $0) ?? 0) }
+                    ForEach(rest) { window($0, at: order.firstIndex(of: $0) ?? 0, of: order.count) }
                 }
             }
-            ForEach(asks) { window($0, at: order.firstIndex(of: $0) ?? 0) }
+            ForEach(asks) { window($0, at: order.firstIndex(of: $0) ?? 0, of: order.count) }
         }
         .animation(still ? nil : .timingCurve(e.0, e.1, e.2, e.3, duration: DS.Duration.slow), value: up.at)
         .task(id: order.count) {
@@ -322,30 +329,32 @@ struct ScreenWindows: View, Looked {
             }
         }
     }
-    private func window(_ s: AgentScreen, at i: Int) -> some View {
+    private func window(_ s: AgentScreen, at i: Int, of all: Int) -> some View {
         let asks = !s.ask.isEmpty, shown = i < Int(up.at) || still, r = RoundedRectangle(cornerRadius: DS.Radius.md)
         let puck = consolePuck(s.id, c.pucks), name = puck?["name"] as? String ?? (s.id.hasPrefix("%") ? "Terminal \(s.id)" : s.id)
-        let opens = !s.id.hasPrefix("%")  // a bare tmux pane: no page knows it by its number, so there's nothing to open
         let rows = s.text.components(separatedBy: "\n").suffix(asks ? 8 : 4).joined(separator: "\n")
-        return Button { c.openConsole(s.id) } label: {
-            VStack(alignment: .leading, spacing: DS.Space.s8) {
-                HStack(spacing: DS.Space.s4) {
-                    Image(ds: asks ? "needs" : "terminal", size: iconSize(DS.TypeRole.label.size)).foregroundColor(asks ? needsInk : dim)
-                    Text(name).font(ui(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
-                }
-                if asks { Text(s.ask).font(ui(DS.TypeRole.strong)).foregroundColor(needsInk).lineLimit(3).multilineTextAlignment(.leading) }
-                Text(rows).font(ds(DS.TypeRole.caption, mono: true)).foregroundColor(sub).lineLimit(asks ? 8 : 4).multilineTextAlignment(.leading)
-                    .padding(DS.Space.s8).frame(maxWidth: .infinity, minHeight: (asks ? 0 : 72) * scale, alignment: .topLeading)
-                    .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(state(DS.Palette.bgSunken)))
+        let card = VStack(alignment: .leading, spacing: DS.Space.s8) {
+            HStack(spacing: DS.Space.s4) {
+                Image(ds: asks ? "needs" : "terminal", size: iconSize(DS.TypeRole.label.size)).foregroundColor(asks ? needsInk : dim)
+                Text(name).font(ui(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1).truncationMode(.middle)
             }
-            .padding(nested ? 0 : DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading)
-            .background(r.fill(nested ? .clear : state(asks ? DS.Palette.statusNeedsBg : DS.Palette.bgRaised)))
-            .overlay(r.strokeBorder(nested ? .clear : state(asks ? DS.Palette.statusNeedsBorder : i == Int(up.at) - 1 && Int(up.at) < screens.count ? DS.Palette.statusWorkingSolid : DS.Palette.borderDefault)))
-            .contentShape(r)
+            if asks { Text(s.ask).font(ui(DS.TypeRole.strong)).foregroundColor(needsInk).lineLimit(3).multilineTextAlignment(.leading) }
+            Text(rows).font(ds(DS.TypeRole.caption, mono: true)).foregroundColor(sub).lineLimit(asks ? 8 : 4).multilineTextAlignment(.leading)
+                .padding(DS.Space.s8).frame(maxWidth: .infinity, minHeight: (asks ? 0 : 72) * scale, alignment: .topLeading)
+                .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(state(DS.Palette.bgSunken)))
         }
-        .buttonStyle(.plain).allowsHitTesting(opens).background(UITestTag(id: asks ? "runAsk" : "runWindow"))
+        .padding(nested ? 0 : DS.Space.s8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(r.fill(nested ? .clear : state(asks ? DS.Palette.statusNeedsBg : DS.Palette.bgRaised)))
+        .overlay(r.strokeBorder(nested ? .clear : state(asks ? DS.Palette.statusNeedsBorder : i == Int(up.at) - 1 && Int(up.at) < all ? DS.Palette.statusWorkingSolid : DS.Palette.borderDefault)))
+        .contentShape(r)
+        return Group {
+            if s.opens {
+                Button { c.openConsole(s.id) } label: { card }.buttonStyle(.plain).help("Open \(name)'s terminal").accessibilityHint("Opens its terminal")
+            } else { card.accessibilityElement() }  // only a picture: no button for the keys or VoiceOver either
+        }
+        .background(UITestTag(id: !s.opens ? "runPane" : asks ? "runAsk" : "runWindow"))
         .opacity(shown ? 1 : 0).scaleEffect(shown ? 1 : 0.96)
-        .help(opens ? "Open \(name)'s terminal" : "").accessibilityLabel(asks ? "\(name) asks: \(s.ask)" : "\(name)'s screen").accessibilityHint(opens ? "Opens its terminal" : "")
+        .accessibilityLabel(asks ? "\(name) asks: \(s.ask)" : "\(name)'s screen")
     }
 }
 
@@ -383,6 +392,12 @@ func dotCount(_ s: String) -> (n: String, words: String)? {
     let n = String(s.prefix { "0123456789".contains($0) }), words = s.dropFirst(n.count)
     guard (1...4).contains(n.count), words.first == " " || words.isEmpty else { return nil }
     return (n, words.trimmingCharacters(in: .whitespaces))
+}
+
+/// A reply's count for its dots, and the prose under them: none when the count is all it said, as the dots have its words beside them.
+func dotAnswer(_ said: String, count: String?) -> (dots: (n: String, words: String)?, prose: String) {
+    guard let count, let n = dotCount(count) else { return (nil, said) }
+    return (n, said == count ? "" : said)
 }
 
 /// A number in dots, 5 by 7 to a digit; `settled` 0…1 brings them in from around it.

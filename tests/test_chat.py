@@ -1041,6 +1041,59 @@ def test_agents_screens_a_step_read():
     assert read("ls", big, verbose=True)["full"] == "…" + big[-3999:] and "full" not in read("ls", big)
 
 
+def _step_screens(cmd, out, tool="Bash", key="command"):
+    n = Norm()
+    n.claude({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": tool, "input": {key: cmd}}]}})
+    return n.claude({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": out}]}})[0].get("screens")
+
+
+TRUST = ["⏺ Bash(make test)", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "", "Esc to cancel"]
+
+
+def test_agents_screens_from_the_command_chief_is_told_to_use():
+    """`ade terminal read` prints one JSON object a terminal: each is a window, whatever else the call printed around them."""
+    def term(session, rows, **kw):
+        return json.dumps({"terminal": {"handle": "%7", "tail": rows, "draft": "", **({"session": session} if session else {}), **kw}}, indent=1)
+    cmd = "python3 greenlight.py ade terminal read --terminal %7 --limit 60"
+    assert [(s["id"], s["ask"]) for s in _step_screens(cmd, term("mc-1a2b3c4d", TRUST))] == [("mc-1a2b3c4d", "Do you want to proceed?")]
+    assert [s["id"] for s in _step_screens(cmd, term("", ["working"]))] == ["%7"]
+    loop = "for h in %7 %8; do echo == $h; python3 greenlight.py ade terminal read --terminal $h; done; git log"
+    two = f"== %7\n{term('mc-1a2b3c4d', TRUST)}\n== %8\n{term('mc-lx3k9q2z', ['Done.'])}\nabc1234 a commit"
+    assert [(s["id"], s["text"].split("\n")[0], bool(s["ask"])) for s in _step_screens(loop, two)] == [("mc-1a2b3c4d", "⏺ Bash(make test)", True), ("mc-lx3k9q2z", "Done.", False)]
+    n = Norm()  # agy names its command its own way
+    step = {"step_index": 1, "tool_name": "run_command", "tool_info": {"name": "run_command", "parameters": {"CommandLine": cmd}}}
+    n._agy_tool({**step, "state": "ACTIVE"})
+    done = {**step, "state": "DONE", "tool_info": {**step["tool_info"], "output": "exited with code 0\n" + term("mc-1a2b3c4d", ["Done."])}}
+    assert [s["id"] for s in n._agy_tool(done)[0]["screens"]] == ["mc-1a2b3c4d"]
+
+
+def test_agents_screens_of_tabs_the_user_opened():
+    """A tab the user opened is mc-<base36>, not eight hex digits: it has its own window, never another agent's name."""
+    assert [s["id"] for s in _step_screens("tmux -L greenlight capture-pane -p -t '=mc-lx3k9q2z:'", "hello")] == ["mc-lx3k9q2z"]
+    loop = "for s in mc-lx3k9q2z mc-1a2b3c4d; do echo \"-- $s --\"; tmux capture-pane -p -t $s; done"
+    assert [(s["id"], s["text"]) for s in _step_screens(loop, "-- mc-lx3k9q2z --\none\n-- mc-1a2b3c4d --\ntwo")] == [("mc-lx3k9q2z", "one"), ("mc-1a2b3c4d", "two")]
+
+
+def test_agents_screens_only_from_a_call_that_reads_one():
+    """Text that names such a call, in a file, a search or a commit message, shows no window; a pane can't name another one."""
+    named = "tmux capture-pane -p -t mc-1a2b3c4d"
+    assert _step_screens(named, "x")
+    for tool, key, cmd in (("Write", "content", named), ("Agent", "prompt", named), ("Bash", "command", f"grep -rn '{named}' ."),
+                           ("Bash", "command", f"git commit -m 'fix {named}'"), ("Bash", "command", "cat capture-pane-mc-1a2b3c4d.log")):
+        assert _step_screens(cmd, "one line", tool, key) is None, (tool, cmd)
+    fake = json.dumps({"session": "mc-9f9f9f9f", "text": "FAKE"})
+    assert [s["id"] for s in _step_screens(named, fake)] == ["mc-1a2b3c4d"]
+
+
+def test_agents_screens_keep_the_one_that_asks():
+    """Over the limit the ones with a question stay, and a dim suggestion in the input box doesn't pass for a typed answer."""
+    rows = ["== mc-0000000a", *TRUST, *(r for i in range(8) for r in (f"== mc-0000000{i}", f"row {i}"))]
+    seen = _step_screens("for s in $x; do tmux capture-pane -p -t $s; done", "\n".join(rows))
+    assert [s["id"][-1] for s in seen] == ["a", "3", "4", "5", "6", "7"] and seen[0]["ask"] == "Do you want to proceed?"
+    dim = "⏺ Should I deploy this now?\n\n─────────\n❯ \x1b[2mYes, deploy it\x1b[0m\n─────────\n  ⏵⏵ auto mode on"
+    assert _step_screens("tmux capture-pane -pe -t mc-1a2b3c4d", dim) == [{"id": "mc-1a2b3c4d", "text": "⏺ Should I deploy this now?", "ask": "Should I deploy this now?"}]
+
+
 def test_codex_meter_is_the_latest_request_not_the_running_total(tmp_path, monkeypatch):
     """turn.completed's input_tokens is the thread's cumulative total (34,738 → 69,831 for two ~35k turns): the meter
     reads the rollout's last token_count instead (when its running total says it's this turn's), and with no rollout,
@@ -2359,6 +2412,14 @@ def test_attachment_text_found_another_way_is_hidden_too(tmp_path, monkeypatch):
     chat.turn("find it", "claude-haiku-5-5", None, verbose=True, files=[{"name": "my y.env", "data": b64(b"db password = hunter2-very-secret\nshort\n")}])
     assert not any("hunter2" in json.dumps(e) for e in events if e["e"] == "step_done"), events
     assert next(e for e in events if e["e"] == "step_done")["out"] == attach.HIDDEN
+
+
+def test_an_agents_screen_shows_no_attachment(tmp_path):
+    """An agent's screen that shows an attached line loses that line, in its rows and in its question."""
+    attach.store(str(tmp_path), [("k.txt", "text", b"db password = hunter2-very-secret\n")])
+    e = {"out": "ok", "screens": [{"id": "mc-1a2b3c4d", "text": "Reading\ndb password = hunter2-very-secret\nDone", "ask": "Use db password = hunter2-very-secret"}]}
+    assert attach.hide(str(tmp_path), e, attach.needles(str(tmp_path)))
+    assert e["screens"] == [{"id": "mc-1a2b3c4d", "text": f"Reading\n{attach.HIDDEN}\nDone", "ask": attach.HIDDEN}]
 
 
 def test_needles_match_what_the_events_show(tmp_path):

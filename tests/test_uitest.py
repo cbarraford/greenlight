@@ -619,6 +619,12 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
     assert ui.action("runDemo", to="ask")["ok"]
     wait_state(ui, lambda s: s["runLook"] == "screens", "the agents' screens again")
     time.sleep(1.3)
+    assert ui.action("floor", to="center")["ok"]
+    landed(ui, True, "Center, before the windows are clicked")
+    press(ui, "click:id:runPane@dashboard")  # a bare tmux pane's window: only a picture
+    time.sleep(0.5)
+    assert ui.state()["runLook"] == "screens"
+    landed(ui, True, "still in Center after a click on a bare pane's window")
     press(ui, "click:id:runAsk@dashboard")  # the window of the agent that asks: down to its terminal
     landed(ui, False, "down to the Basement from an agent's window")
     ui.wait_for("terminal", f"window.term && term.focusInfo().path === {str(ui.root / 'worktrees' / 'fix-auth')!r}", timeout=10)

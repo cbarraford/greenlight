@@ -30,26 +30,51 @@ struct Staged: Equatable {
         let order = !options.isEmpty && gist.contains("?") ? [more, gist] : [gist, more]
         return (order.filter { !$0.isEmpty }.joined(separator: "\n\n"), gist, more.isEmpty ? nil : more, options)
     }
+    /// The reply as the transcript keeps it. One that only gave its count says that, over any Options.
+    func body(count: String?) -> String {
+        let said = parts.shown
+        return !said.isEmpty ? said : count ?? (shown.isEmpty ? "(no reply)" : "")
+    }
 }
 private let taskFenceRe = try! NSRegularExpression(pattern: #"^[ \t]*(`{3,}|~{3,})"#)
 private let closedMarkerRe = try! NSRegularExpression(pattern: #"\[[a-z]+:(?:[^\[\]\n]|\[[^\[\]\n]*+\])*+\]"#, options: [.caseInsensitive])
 private let taskMarkerRe = try! NSRegularExpression(pattern: #"\[task:(?:[^\[\]\n]|\[[^\[\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.caseInsensitive])
+
+/// Whether a reply's lines are code, read top to bottom: a ``` or ~~~ fence and all that's in it.
+private struct CodeFence {
+    private var open: (ch: Character, len: Int)?
+    mutating func covers(_ line: String) -> Bool {
+        guard let m = taskFenceRe.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)), let r = Range(m.range(at: 1), in: line) else { return open != nil }
+        let tok = line[r], ch = tok.first!
+        if open == nil { open = (ch, tok.count) }
+        else if open!.ch == ch, tok.count >= open!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { open = nil }
+        return true
+    }
+}
+
+/// Takes out Chief's `[count: 12 open PRs]`, the answer as one number drawn in dots (DotCount): a line of its own outside code, or
+/// the last one still being written. `said`: what the first closed one says, a number or not.
+private func takeCount(_ s: String) -> (text: String, said: String?) {
+    guard s.range(of: "[count:", options: .caseInsensitive) != nil else { return (s, nil) }
+    let lines = s.components(separatedBy: "\n")
+    var out = [String](), said: String?, fence = CodeFence()
+    for (i, line) in lines.enumerated() {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if fence.covers(line) || t.range(of: #"^\[count:[^\]]*\]?$"#, options: [.regularExpression, .caseInsensitive]) == nil || (!t.hasSuffix("]") && i < lines.count - 1) { out.append(line); continue }
+        if t.hasSuffix("]"), said == nil { said = t.dropFirst(7).dropLast().trimmingCharacters(in: .whitespaces) }
+    }
+    return (out.joined(separator: "\n"), said)
+}
 
 /// Strips hidden `[task: …]` ledger markers on marker-only lines (closed or still streaming) outside fenced code blocks,
 /// matching Python's `tasks.parse_markers` grammar so inline prose is never silently mangled.
 func stripTaskMarkers(_ s: String) -> String {
     guard s.range(of: "[task:", options: .caseInsensitive) != nil else { return s }
     let lines = s.components(separatedBy: "\n")
-    var out = [String](), fence: (ch: Character, len: Int)? = nil
+    var out = [String](), fence = CodeFence()
     for line in lines {
         let ns = line as NSString, full = NSRange(location: 0, length: ns.length)
-        if let m = taskFenceRe.firstMatch(in: line, range: full), let r = Range(m.range(at: 1), in: line) {
-            let tok = line[r], ch = tok.first!
-            if fence == nil { fence = (ch, tok.count) }
-            else if fence!.ch == ch, tok.count >= fence!.len, line[r.upperBound...].allSatisfy(\.isWhitespace) { fence = nil }
-            out.append(line); continue
-        }
-        if fence != nil || line.range(of: "[task:", options: .caseInsensitive) == nil { out.append(line); continue }
+        if fence.covers(line) || line.range(of: "[task:", options: .caseInsensitive) == nil { out.append(line); continue }
         let noClosed = closedMarkerRe.stringByReplacingMatches(in: line, range: full, withTemplate: "")
         let noOpen = taskMarkerRe.stringByReplacingMatches(in: noClosed, range: NSRange(location: 0, length: (noClosed as NSString).length), withTemplate: "")
         if !noOpen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { out.append(line); continue }
@@ -96,11 +121,6 @@ private func _stagedUncached(_ s: String) -> Staged {
         console = text[r].dropFirst(9).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
         text.removeSubrange(r)
     }
-    var count: String?
-    if let r = text.range(of: #"\[count:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // the answer is one number, drawn in dots (DotCount)
-        count = text[r].dropFirst(7).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
-        text.removeSubrange(r)
-    }
     var link: URL?
     while let r = text.range(of: #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief opens a PR/MR/issue in the browser: the first allowed one; every one is hidden. One [!3] level inside; possessive, so a stray one can't backtrack
         let closed = text[r].range(of: #"^\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]$"#, options: [.regularExpression, .caseInsensitive]) != nil  // its own ], not a nested one's
@@ -109,6 +129,8 @@ private func _stagedUncached(_ s: String) -> Staged {
     }
     let reset = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]).map { text.removeSubrange($0); return true } ?? false  // asked to start over
     if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }  // the old size line: no full size any more
+    let counted = takeCount(text), count = counted.said.flatMap { dotCount($0) == nil ? nil : $0 }
+    text = counted.text
     var stageOpen: String?
     while let open = text.range(of: #"```[ \t]*stage(?![A-Za-z0-9])"#, options: [.regularExpression, .caseInsensitive]) {  // every one, ```Stage too: never for the transcript
         guard let close = text[open.upperBound...].range(of: "```") else {
@@ -123,9 +145,10 @@ private func _stagedUncached(_ s: String) -> Staged {
         screen = String(text[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         text = String(text[..<r.lowerBound])
     }
+    if count == nil, let said = counted.said, stage == nil, screen?.isEmpty != false, text.allSatisfy(\.isWhitespace) { text = said }  // no number to draw (1,204 tests), and all it said: as text
     return Staged(text: text.trimmingCharacters(in: .whitespacesAndNewlines), stage: stage, end: end, hexes: hexes, reset: reset,
                   console: console?.isEmpty == false ? console : nil, open: link, screen: screen?.isEmpty == false ? screen : nil,
-                  stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil, count: count.flatMap { dotCount($0) == nil ? nil : $0 })
+                  stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil, count: count)
 }
 
 /// Chief's [console: @center]: back up to the Center view. No session, path or workspace name starts with @.

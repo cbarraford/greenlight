@@ -142,6 +142,7 @@ def mask_attachment_events(
         elif hiding and e["e"] == "step_done" and e.get("id") in private:
             e["out"] = hidden_text
             e.pop("full", None)
+            e.pop("screens", None)
         if hiding and e["e"] in ("step", "step_done", "plan"):
             hide_fn(chat_dir, e, needles)
 

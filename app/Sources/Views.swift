@@ -350,8 +350,9 @@ struct MsgView: View, Looked {
     /// What was said and how the run went. Phosphor leads with the name's prompt.
     @ViewBuilder func turn(_ said: String) -> some View {
         let col = VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if !mono, let n = m.count.flatMap(dotCount) { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
-            if !said.isEmpty { MDText(text: unmood(said)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
+            let answer = dotAnswer(said, count: mono ? nil : m.count)
+            if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
+            if !answer.prose.isEmpty { MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
             work
         }
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
@@ -365,8 +366,7 @@ struct MsgView: View, Looked {
         }
         return VStack(alignment: .leading, spacing: DS.Space.s12) {
             if open {
-                let asks = screensSeen(m.steps).filter { !$0.ask.isEmpty }
-                if !mono, !asks.isEmpty { ScreenWindows(screens: asks, c: c, nested: true) }  // the terminal the question is about
+                if !mono, let s = screenAsked(m.steps, about: ask?.rows ?? [], c.pucks) { ScreenWindows(screens: [s], c: c, nested: true) }
                 needsTag
                 if let q { question(q) }  // the question sits with its answers
             }

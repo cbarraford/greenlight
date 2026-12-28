@@ -40,6 +40,7 @@ func fallbackAfterPrimaryChange(from old: String, to new: String, fallback: Stri
 /// An agent's screen as a step of Chief's read it (chat_norm.py's screens_read): its session, its last rows, what it asks the user.
 struct AgentScreen: Codable, Equatable, Identifiable {
     let id: String, text: String, ask: String
+    var opens: Bool { !id.hasPrefix("%") }  // a bare tmux pane: no page knows it by its number, so there's nothing to open
     init(id: String, text: String, ask: String = "") { self.id = id; self.text = text; self.ask = ask }
     init?(_ j: [String: Any]) {
         guard let id = j["id"] as? String, let text = j["text"] as? String else { return nil }

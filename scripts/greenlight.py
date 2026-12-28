@@ -5296,6 +5296,15 @@ def _ade_wants_help(raw_args):
     return False
 
 
+def _name_session(out):
+    """`ade terminal read`'s answer with the session its pane is in: Chief and its app know a terminal by that, not by a pane's number."""
+    import ade_basement  # noqa: PLC0415 - only this call needs it
+    t = out.get("terminal") if isinstance(out, dict) else None
+    if isinstance(t, dict) and t.get("handle"):
+        with contextlib.suppress(RuntimeError):  # gone since: its rows still stand
+            t["session"] = ade_basement.tmux("display-message", "-p", "-t", t["handle"], "#{session_name}").strip()
+
+
 def _run_ade_cli(raw_args):
     if _ade_wants_help(raw_args):
         print(ade.HELP)
@@ -5315,6 +5324,8 @@ def _run_ade_cli(raw_args):
     else:
         try:
             out = orca(*rewritten)
+            if list(rewritten[:2]) == ["terminal", "read"]:
+                _name_session(out)
         except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
             print(f"greenlight.py ade: {e}", file=sys.stderr)
             sys.exit(2)

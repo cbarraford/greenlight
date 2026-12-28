@@ -2270,7 +2270,8 @@ final class Core: ObservableObject {
         }
         var st = staged(text)
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
-        let parts = st.parts, body = st.shown.isEmpty ? (ok && !r.stopping ? st.count : nil) ?? "(no reply)" : parts.shown, options = parts.options  // the transcript: the gist, then any [screen] detail
+        let parts = st.parts, options = parts.options, count = ok && !r.stopping ? st.count : nil
+        let body = st.body(count: count)  // the transcript: the gist, then any [screen] detail
         let gist = parts.detail == nil ? body : parts.gist
         let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
         if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
@@ -2280,7 +2281,7 @@ final class Core: ObservableObject {
         let onChat = sameHost(r.runHost, chatHost)
         let m = r.reply(body, ok: ok)
         m.options = options
-        if ok && !r.stopping { m.count = st.count }
+        m.count = count
         m.questionExpired = st.questionExpired
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
@@ -2307,7 +2308,7 @@ final class Core: ObservableObject {
             if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
             questions.append(q); chatQ = q
         }
-        if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
+        if ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
             picks += 1
             let n = picks
             light([], false)
