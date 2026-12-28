@@ -2145,7 +2145,7 @@ def remember_ask(ws_id, text, created=None, *, kind=None, finished=False):
         # asked no earlier than its session started (clocks: the pane's start can lead this host's by a moment)
         born = created if isinstance(created, (int, float)) else None
         ts = max(int(time.time()), -(-int(born) // 1000) if born else 0)
-        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text[:600], "ts": ts, **({"by": born} if born else {})}})
+        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": ade_common.keep_said(text), "ts": ts, **({"by": born} if born else {})}})
         tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(cur, indent=1))
         os.replace(tmp, STATE / "asked.json")
@@ -2175,7 +2175,7 @@ def _keeps(rec, text, created, kind):
     """The saved question stays: the same question again (from a later session it's that one's now), or a session's own
     prompt (trust, a tool approval, an update) from a session started after it: the question it was handed stays the one
     to answer, and the prompt is on its screen anyway."""
-    if rec.get("q") == text[:600]:
+    if rec.get("q") == ade_common.keep_said(text):
         return not _later(rec, created)
     return bool(kind) and _later(rec, created)
 

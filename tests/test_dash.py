@@ -2336,3 +2336,17 @@ assert dash.NAME_RE.match("fix-auth") and not dash.NAME_RE.match("fix-auth\n")
 assert dash.SESSION_RE.match("mc-1234abcd") and not dash.SESSION_RE.match("mc-1234abcd\n")
 assert dash.TASK_ID_RE.match("t-1234abcd") and not dash.TASK_ID_RE.match("t-1234abcd\n")
 print("dash regex newline rejection ok")
+
+# _remember_board_agents preserves long asking text (never cut at 200 chars)
+from dash_rpc import snapshot as _snap_mod
+_long_board_ask = "BOARD_OPENING: " + "Detailed audit findings before the question. " * 16 + "Should we ship?"
+assert len(_long_board_ask) > 700
+_now_obs = time.time()
+_snap_mod._remember_board_agents(
+    {"w-long": ({"displayName": "ws-long", "path": "/w/ws-long", "agents": [{}]},
+                {"state": "waiting", "asking": {"kind": "reply", "text": _long_board_ask}})},
+    _now_obs,
+)
+_live_back, _ = _snap_mod._recent_board_agents(_now_obs - 1)
+assert _live_back and _live_back["w-long"][1]["asking"]["text"] == _long_board_ask
+print("dash board-agents full prompt ok")

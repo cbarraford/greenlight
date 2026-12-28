@@ -25,6 +25,7 @@ import trust  # noqa: E402
 
 @pytest.fixture()
 def isolated_home(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Single-workspace pings now enter asks.compose(); isolate agent session dirs so the sweep stays offline and fast.
     monkeypatch.setenv("CODEX_HOME", str(gl_home / "codex"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(gl_home / "claude"))
     monkeypatch.setenv("AGY_HOME", str(gl_home / "agy"))
@@ -1230,7 +1231,8 @@ def test_damaged_rows_direct_readers_and_cli_ws(isolated_home: Path, monkeypatch
     names = greenlight.scanned_names()
     assert "widgets-id" in names and not names["widgets-id"]
 
-    # Real CLI: both `--key` and `--ws` succeed when another row or the asked row's name/project is damaged
+    # Real CLI: both `--key` and `--ws` succeed when another row or the asked row's name/project is damaged.
+    # Isolate HOME/PATH so non-Full-send asks.compose() falls back to plain context without invoking a live model CLI.
     cli_script = str(Path(__file__).resolve().parent.parent / "scripts" / "greenlight.py")
     env = os.environ | {"GREENLIGHT_HOME": str(isolated_home), "HOME": str(isolated_home), "PATH": "/usr/bin:/bin"}
     cli_cases = [

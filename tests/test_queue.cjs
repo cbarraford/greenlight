@@ -2038,6 +2038,11 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-long"], "composed ping replaces raw agent item");
   const before = await page.textContent("#dq .dqsel .dqx");
   assert.ok(before.startsWith("Goal: Guard verifiers") && !before.includes("QUEUE_TAIL_MARKER"));
+  const beforeClipped = await page.evaluate(() => {
+    const el = document.querySelector("#dq .dqsel .dqx");
+    return el.scrollHeight > el.clientHeight + 1;
+  });
+  assert.equal(beforeClipped, false, "collapsed Decision Queue prose must not hide lines in an internal scroller above Show more");
   await page.click("#dq .dqsel .rwyexp");
   const after = await page.textContent("#dq .dqsel .dqx");
   assert.ok(after.includes("OPENING_QUEUE_CONTEXT") && after.includes("QUEUE_TAIL_MARKER"), "Show more reveals full ping text past 1600 chars");

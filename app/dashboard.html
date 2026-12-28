@@ -1307,9 +1307,9 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .dqt{flex-grow:1;min-width:0;font:var(--ds-type-body);color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dqh .dqm{flex-shrink:0;max-width:40%}
 .dqb{display:flex;flex-direction:column;gap:var(--sp-2);padding-left:calc(12px + var(--sp-2))}
-.dqx{margin:0;max-height:10lh;overflow:auto;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
-.dqx.full{max-height:none}
-pre.dqx{font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
+.dqx{margin:0;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+pre.dqx{max-height:10lh;overflow:auto;font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
+pre.dqx.full{max-height:none}
 .dqn{margin:0;font:var(--ds-type-caption);color:var(--text3);overflow-wrap:anywhere}
 .dqa{display:flex;flex-wrap:wrap;gap:var(--sp-1)}
 .dqa .btn{max-width:100%;height:auto;min-height:var(--ds-layout-control-height-sm);background:var(--fill-hover)} .dqa .btn:hover:not(:disabled){background:var(--fill-active)}
@@ -7146,16 +7146,9 @@ function chatThread(st, more){  // the chat so far, newest at the bottom (column
   return t.length ? h("div", {class:"athread", role:"log", "aria-label":"Your chat about this question"},
     t.slice().reverse().map(e => h("p", {class: e.who === "you" ? "you" : "ag"}, (x => x.length > 2000 ? x.slice(0, 1999) + "…" : x)(String(e.text || "").trim())))) : null;  // its line breaks kept
 }
-/* a multi-paragraph reply over 1600 chars keeps its closing question paragraph(s) within 800 in view while Full message
-   reveals the entire message from paragraph 1; a single long paragraph keeps its opening cleanly on a word boundary */
+/* a long reply over 1600 chars keeps its opening collapsed cleanly on a paragraph/sentence/word boundary while Full message reveals it all in place */
 function askTail(t){
-  if (t.length <= 1600) return t;
-  const ps = t.split(/\n\s*\n/); let out = ps.pop();
-  if (ps.length && out.length <= 800) {
-    while (ps.length && out.length + ps.at(-1).length + 2 <= 800) out = ps.pop() + "\n\n" + out;
-    return out;
-  }
-  return clipProse(t, 800).text;
+  return t.length > 1600 ? clipProse(t, 800).text : t;
 }
 function answerBox(p, onPage){
   const st = askState(p), a = p.agent, rs = st.resp || {}, open = asking(p), sent = st.sent && open;

@@ -178,6 +178,7 @@ def board(
 
 def _remember_board_agents(live: dict[str, tuple[dict[str, Any], dict[str, Any] | None]], observed: float) -> None:
     """Save the worktree fields and prompt excerpts the board displays."""
+    import ade_common  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
 
     path = greenlight.STATE / "dash" / "board-agents.json"
@@ -187,7 +188,7 @@ def _remember_board_agents(live: dict[str, tuple[dict[str, Any], dict[str, Any] 
         ag = ag or {}
         agent = {k: ag[k] for k in ("state", "shells") if k in ag}
         if isinstance(asking := ag.get("asking"), dict):
-            agent["asking"] = {"kind": asking.get("kind"), "text": greenlight.prompt_text(ag)[:200]}
+            agent["asking"] = {"kind": asking.get("kind"), "text": ade_common.keep_said(greenlight.prompt_text(ag))}
         rows[wid] = {k: w[k] for k in BOARD_WORKTREE_FIELDS if k in w} | {"agents": [agent] if w.get("agents") else []}
     with contextlib.suppress(OSError), state_io.file_lock(path.with_suffix(".lock"), nonblock=True, mode=0o600):
         prev = _read_cached_json_file(path, no_symlink=True) or {}

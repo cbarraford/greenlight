@@ -1118,3 +1118,33 @@ def test_agy_explicit_sid_reads_transcript_when_workspace_uris_empty(gl_home, mo
     tr.write_text(json.dumps(planner) + "\n" + json.dumps({"type": "GENERIC", "content": "A1: Fail fast"}) + "\n")
     assert dash.pending_questions(str(ws), "agy", sid) is None
     assert reads == [tr]
+
+
+def test_remember_ask_keeps_long_closing_paragraph_without_600_char_cut(gl_home):
+    """A closing paragraph over 600 chars keeps its opening and closing question across remember_ask, _keeps, and _lost_question."""
+    import orchestrate
+
+    para = (
+        "OPENING_LAYOUT_SUMMARY: "
+        + "I checked the existing append layout and compared it against the block layout across every consumer. " * 8
+        + "Should I use the append layout?"
+    )
+    assert len(para) > 850
+    greenlight.remember_ask("ws-long", para, 1_700_000_000_000)
+    saved = greenlight.asked()["ws-long"]["q"]
+    assert saved == para and saved.startswith("OPENING_LAYOUT_SUMMARY:") and saved.endswith("Should I use the append layout?")
+    # Repeating the exact same long question in the same session keeps the saved timestamp without rewriting
+    ts_before = greenlight.asked()["ws-long"]["ts"]
+    with mock.patch.object(greenlight.time, "time", return_value=ts_before + 60):
+        greenlight.remember_ask("ws-long", para, 1_700_000_000_000)
+    assert greenlight.asked()["ws-long"]["ts"] == ts_before
+    # orchestrate.open_question and _lost_question both carry the full question (never cut mid-word at 600 chars)
+    row = {"id": "ws-long", "name": "layout-ws", "card": "layout-ws", "agent": {"state": "none"}}
+    assert orchestrate.open_question(row) == para
+    brief_tail = orchestrate._lost_question(row)
+    assert "OPENING_LAYOUT_SUMMARY:" in brief_tail and "Should I use the append layout?" in brief_tail
+    # Over MAX_SAID_CHARS (20k), keep_said still preserves both the opening and closing question
+    huge = "HUGE_OPENING: " + ("context detail sentence. " * 1000) + "Should I use the append layout?"
+    greenlight.remember_ask("ws-huge", huge, 1_700_000_000_000)
+    saved_huge = greenlight.asked()["ws-huge"]["q"]
+    assert saved_huge.startswith("HUGE_OPENING:") and saved_huge.endswith("Should I use the append layout?")

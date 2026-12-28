@@ -5794,21 +5794,25 @@ test("full send: a reply being sent or a chat keeps its own box once its agent s
   assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-c").length, 1, "a question was written over the chat");
   assert.deepEqual(page._errs || [], []);
 });
-test("answer: a long reply keeps its closing question in view (Full send and the workspace page); Full message shows the rest", async page => {
+test("answer: a long reply keeps its opening in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
   const said = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(80) + "\n\n" + ask;  // the real run: one 4000-char paragraph, then the ask
-  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: said.slice(-400), asking: {agent: "claude", kind: "reply", text: ask, cmd: ""}}});  // dash.hold_reply's row
+  const expectedCollapsed = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(14).trimEnd();
+  Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: said, asking: {agent: "claude", kind: "reply", text: ask, cmd: ""}}});  // dash.hold_reply's row
   await page.evaluate(s => { mc.update(s); mc.paletteAction("view", "fullsend") }, s);
   await page.click(".fsrow[data-fs='plan-c'] .fsws");
   await page.evaluate(said => mc.asked({name: "plan-c", kind: "prompt", question: said, options: []}), said);
   for (const where of [".fslog .fsans", "#main .abox"]) {
     if (where === "#main .abox") await page.evaluate(() => openPage("plan-c"));
     const box = page.locator(where).first();
-    assert.equal(await box.locator(".aq").textContent(), ask, `${where}: the question shows, not the paragraph before it`);
+    // Goal requires keeping the opening on every surface without cutting mid-sentence; Full message reveals the closing question too.
+    assert.equal(await box.locator(".aq").textContent(), expectedCollapsed, `${where}: collapsed view keeps opening cleanly on a sentence boundary`);
     await box.locator("button.afull:has-text('Full message')").click();
     const full = await box.locator(".aq").textContent();
-    assert.ok(full.startsWith("Seconds are the Prometheus base unit.") && full.endsWith(ask), `${where}: Full message has all of it`);
+    assert.equal(full, said, `${where}: Full message has all of it`);
+    assert.ok(full.startsWith("Seconds are the Prometheus base unit.") && full.endsWith(ask), `${where}: Full message keeps opening and closing question`);
     await box.locator("button.afull:has-text('Less')").click();
+    assert.equal(await box.locator(".aq").textContent(), expectedCollapsed, `${where}: Less restores collapsed opening`);
   }
 });
 test("full send: the workspace page's toggle hands it to Chief and back from the keyboard", async page => {
@@ -12201,12 +12205,15 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.locator("#hcard").count(), 0, "Read full… dismisses hover card");
   assert.equal(await page.evaluate(() => ui.answering), "guard-verifier-rm", "Read full… opens Answer Sheet instead of scrolling inside hover card");
 
-  // Answer Sheet shows workspace context (.actx) and Full message reveals all 5 paragraphs (including PARA_ONE_OPENING)
+  // Answer Sheet shows workspace context (.actx), keeps opening when collapsed, and Full message reveals all 5 paragraphs
   await page.evaluate(q => mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}), fiveParas);
   assert.match(await page.textContent(".sheet .actx"), /Stage:.*Reviewed.*PR:.*#1160 \(draft\)/);
+  const sheetCollapsed = await page.textContent(".sheet #aq");
+  assert.ok(sheetCollapsed.startsWith("PARA_ONE_OPENING") && !sheetCollapsed.includes("PARA_FIVE_CLOSING"),
+    `Answer Sheet collapsed view must keep opening, got: ${sheetCollapsed.slice(0, 60)}`);
   await page.click(".sheet #afull");
   const sheetFull = await page.textContent(".sheet #aq");
-  assert.ok(sheetFull.includes("PARA_ONE_OPENING") && sheetFull.includes("PARA_FIVE_CLOSING"), "Answer Sheet Full message keeps paragraph 1 through 5");
+  assert.equal(sheetFull, fiveParas, "Answer Sheet Full message keeps paragraph 1 through 5");
 
   // Single giant paragraph (>1600 chars) keeps opening on word boundary (never "…" + tail slice) and Full message shows whole
   const giantPara = "GIANT_OPENING: " + "Every single shell edge case was audited and verified cleanly. ".repeat(35) + "GIANT_ENDING?";

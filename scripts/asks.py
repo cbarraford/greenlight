@@ -142,7 +142,7 @@ def pr_state(row):
 
 
 def _read_whole_said(path):
-    """Fetch the newest assistant message in full, tolerating 1-arg test stubs of dash.last_said."""
+    """Return the newest assistant message in full without truncating the opening."""
     if not isinstance(path, str) or not path:
         return ""
     import dash  # noqa: PLC0415
