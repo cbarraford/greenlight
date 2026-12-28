@@ -22,7 +22,7 @@ Diff-triggered reliability checklist (check every item whose trigger matches the
    - Simplicity & clean code: code that could be deleted, or that redoes something the repo or stdlib already has; names or control flow that mislead.
    - UI/UX, when a user can see the change: the empty, loading, error and long-text states, keyboard and focus, light and dark, wording a newcomer understands.
 
-4. Prove each finding before you keep it: the exact line, and the input or sequence that breaks it. Run a test or a quick repro when you can. Drop what you can't show. No style nits unless the repo's rules ask for them.
+4. Prove each finding before you keep it: the exact line, and the input or sequence that breaks it. Run a test or a quick repro when you can. Drop what you can't show. No style nits unless the repo's rules ask for them. Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
 
 5. Run the tests and linters this repo uses for the touched code. Say what you ran and what failed.
 

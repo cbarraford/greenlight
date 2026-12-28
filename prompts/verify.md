@@ -17,6 +17,7 @@ Diff-triggered reliability checklist (run every item whose trigger matches the d
    - Otherwise run `python3 {scripts_dir}/tryout.py run --base origin/{target} --reuse-ci --json` to execute (or reuse from tree cache / green CI checks) the diff-matched hard gates and repository `## Local Checks`, collecting the raw evidence bundle.
    - Boot the real app, service, or CLI cleanly using the repo's verification scripts or shortcuts.
    - Never install, uninstall, stop or restart the host's own Greenlight services (`auto.py`, `phone_api.py`, `systemctl`, `launchctl`): they run this machine's work, and a temporary `HOME` doesn't isolate them. Use a throwaway machine, or record it under `--unproven`.
+   - Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
    - If a required tool, remote build host (`tryout.host`), browser engine, or integration identity is missing, record the exact gap under `--unproven` rather than silently downgrading to a unit test or claiming pass.
 
 3. Drive (at the real user surface).
