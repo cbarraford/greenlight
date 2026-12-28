@@ -325,6 +325,7 @@ struct ScreenWindows: View, Looked {
     private func window(_ s: AgentScreen, at i: Int) -> some View {
         let asks = !s.ask.isEmpty, shown = i < Int(up.at) || still, r = RoundedRectangle(cornerRadius: DS.Radius.md)
         let puck = consolePuck(s.id, c.pucks), name = puck?["name"] as? String ?? (s.id.hasPrefix("%") ? "Terminal \(s.id)" : s.id)
+        let opens = !s.id.hasPrefix("%")  // a bare tmux pane: no page knows it by its number, so there's nothing to open
         let rows = s.text.components(separatedBy: "\n").suffix(asks ? 8 : 4).joined(separator: "\n")
         return Button { c.openConsole(s.id) } label: {
             VStack(alignment: .leading, spacing: DS.Space.s8) {
@@ -342,9 +343,9 @@ struct ScreenWindows: View, Looked {
             .overlay(r.strokeBorder(nested ? .clear : state(asks ? DS.Palette.statusNeedsBorder : i == Int(up.at) - 1 && Int(up.at) < screens.count ? DS.Palette.statusWorkingSolid : DS.Palette.borderDefault)))
             .contentShape(r)
         }
-        .buttonStyle(.plain).background(UITestTag(id: asks ? "runAsk" : "runWindow"))
+        .buttonStyle(.plain).allowsHitTesting(opens).background(UITestTag(id: asks ? "runAsk" : "runWindow"))
         .opacity(shown ? 1 : 0).scaleEffect(shown ? 1 : 0.96)
-        .help("Open \(name)'s terminal").accessibilityLabel(asks ? "\(name) asks: \(s.ask)" : "\(name)'s screen").accessibilityHint("Opens its terminal")
+        .help(opens ? "Open \(name)'s terminal" : "").accessibilityLabel(asks ? "\(name) asks: \(s.ask)" : "\(name)'s screen").accessibilityHint(opens ? "Opens its terminal" : "")
     }
 }
 
