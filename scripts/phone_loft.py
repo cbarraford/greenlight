@@ -26,12 +26,32 @@ TRUNK = re.compile(r"(main|master|develop|trunk)")
 SHORTHAND = re.compile(r"\s*(draft:|wip:|(merge|review|land)( mr| pr)?( for)? [!#]\d+:|[a-z]+(, ?[a-z]+)*(\([^)]*\))?!?:(?=\s))\s*", re.I)
 TAIL = re.compile(r"\s*\((#\d+|!\d+|parked[^)]*|stay draft[^)]*)\)\s*$", re.I)
 NOT_CHIEF = re.compile(r"You chose|Deadline default|.*\(\S+ via \S+?\)", re.S)
+SIBLING = re.compile(r"^Waiting on sibling · stacked on (.+?)(?: \(([#!]\d+)\))?, which an agent ")
 FRESH_SECS = 5  # several phones and tabs share one reading of the board
 MAX_TEXT = 200
 
 
 def _cap(s: str) -> str:
     return s[:1].upper() + s[1:]
+
+
+def _short(t: str, n: int) -> str:
+    s = " ".join(str(t or "").split())
+    return s[: n - 1] + "…" if len(s) > n else s
+
+
+def _wait_say(p: dict[str, Any]) -> str:
+    """What a driven change waits on (another PR or sibling), matching waitSay in app/dashboard.html."""
+    if m := SIBLING.search(str(p.get("full_send_status") or "")):
+        return f"Waiting on {m[2] or _short(m[1], 120)}, which an agent is still changing"
+    if p.get("owner") == "dependency" or p.get("auto_parked"):
+        raw = str(p.get("action") or "")
+        raw = re.sub(r"^targets \S+: ", "", raw)
+        raw = re.sub(r" to merge first(?: \(the goal says after [!#]\d+\))?$", " to merge", raw)
+        raw = re.sub(r"^parked until ([!#]\d+) merges$", r"waiting on \1 to merge", raw)
+        s = _short(raw, 160)
+        return _cap(s) if s else ""
+    return ""
 
 
 def title(p: dict[str, Any]) -> str:
@@ -81,19 +101,36 @@ def about(p: dict[str, Any], questions: list[dict[str, Any]]) -> list[dict[str, 
     return [q for q in questions if ours(q)]
 
 
+def _part_info(p: dict[str, Any], asked: bool) -> dict[str, Any]:
+    """One workspace's status: {kind, say, parked, wait}. Matches goalPart in app/dashboard.html."""
+    busy, step, driven = (p.get("agent") or {}).get("state") == "working", p.get("step") or "", bool(p.get("full_send"))
+    if asked:
+        return {"kind": "needs", "say": "Waiting on your answer", "parked": False, "wait": False}
+    if _gone(p):
+        return {"kind": "done", "say": "Done", "parked": False, "wait": False}
+    if driven and p.get("hidden") and not p.get("auto_parked") and step != "plan" and p["state"] != "crashed":
+        return {"kind": "needs", "say": "Parked. Nothing happens until you unpark it", "parked": True, "wait": False}
+    if p["state"] == "needs":
+        return {"kind": "needs", "say": "Waiting on your answer", "parked": False, "wait": False}
+    if p.get("deciding"):
+        return {"kind": "track", "say": "Chief is deciding", "parked": False, "wait": False}
+    if p["state"] == "crashed":
+        return {"kind": "off", "say": "Its agent stopped unexpectedly", "parked": False, "wait": False}
+    if p["state"] == "raised":
+        raw = str(p.get("action") or p.get("why") or "")
+        say = "An agent already tried this once. Try again?" if "same situation" in raw else _cap(_short(raw or "Ready for you", 160))
+        return {"kind": "move", "say": say, "parked": False, "wait": False}
+    if driven and not busy and (wait := _wait_say(p)):
+        return {"kind": "track", "say": wait, "parked": False, "wait": True}
+    going = SAY.get(step) or ("An agent is on it" if busy else "Chief has the next step")
+    return {"kind": "track" if driven or busy else "quiet", "say": going if driven or busy or step in WAITS else "Nobody is on it",
+            "parked": False, "wait": False}
+
+
 def _part(p: dict[str, Any], asked: bool) -> tuple[str, str]:
     """(kind, what to say) of one workspace. A goal takes its most urgent part's."""
-    busy, step, driven = (p.get("agent") or {}).get("state") == "working", p.get("step") or "", bool(p.get("full_send"))
-    if asked or not _gone(p) and p["state"] == "needs":
-        return "needs", "Waiting on your answer"
-    if _gone(p):
-        return "done", "Done"
-    if p["state"] == "crashed":
-        return "off", "Its agent stopped unexpectedly"
-    if p["state"] == "raised":
-        return "move", _cap(str(p.get("action") or p.get("why") or "Ready for you"))[:160]
-    going = SAY.get(step) or ("An agent is on it" if busy else "Chief has the next step")
-    return ("track" if driven or busy else "quiet"), going if driven or busy or step in WAITS else "Nobody is on it"
+    info = _part_info(p, asked)
+    return info["kind"], info["say"]
 
 
 def _moved(p: dict[str, Any]) -> float:
@@ -120,13 +157,23 @@ def _progress(ps: list[dict[str, Any]]) -> dict[str, Any]:
     return {"done": steps if ps[0]["state"] == "done" else min(int(ps[0].get("step_index") or 0), max(steps - 1, 0)), "of": steps, "unit": "steps"}
 
 
+def _stand_info(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """One PR open in several workspaces is one part: (the copy that stands for it, the one to open, its _part_info).
+    Chief's live copy stands for it, then auto-parked, then any Chief copy; another copy's hand-park never speaks for a live one."""
+    p = (next((c for c in copies if c.get("full_send") and not c.get("hidden")), None)
+         or next((c for c in copies if c.get("full_send") and c.get("auto_parked")), None)
+         or next((c for c in copies if c.get("full_send")), None)
+         or next((c for c in copies if not _gone(c)), copies[0]))
+    says = [(c, _part_info(c, id(c) in asked)) for c in copies]
+    opens, info = min((x for x in says if x[0] is p or not x[1]["parked"] and (not p.get("full_send") or x[1]["kind"] == "needs")),
+                      key=lambda x: (KINDS.index(x[1]["kind"]), x[0] is not p))
+    return p, opens, info
+
+
 def _stand(copies: list[dict[str, Any]], asked: set[int]) -> tuple[dict[str, Any], dict[str, Any], tuple[str, str]]:
-    """One PR open in several workspaces is one part: (the copy that stands for it, the one to open, its (kind, say)). Chief's
-    copy stands for it, and then another one counts only when it needs you."""
-    p = next((c for c in copies if c.get("full_send")), None) or next((c for c in copies if not _gone(c)), copies[0])
-    says = [(c, _part(c, id(c) in asked)) for c in copies]
-    opens, say = min((x for x in says if x[0] is p or not p.get("full_send") or x[1][0] == "needs"), key=lambda x: (KINDS.index(x[1][0]), x[0] is not p))
-    return p, opens, say
+    """One PR open in several workspaces is one part: (the copy that stands for it, the one to open, its (kind, say))."""
+    p, opens, info = _stand_info(copies, asked)
+    return p, opens, (info["kind"], info["say"])
 
 
 def _decided(p: dict[str, Any], since: float) -> list[dict[str, Any]]:
@@ -167,12 +214,17 @@ def _goal(every: list[dict[str, Any]], questions: list[dict[str, Any]]) -> dict[
                       for p, c, (k, s) in parts]}
 
 
+def _mine(snap: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every workspace of yours on the board: no hidden non-Chief rows, no reviews, automations or closed MRs."""
+    pucks = [p for p in snap.get("pucks") or [] if p.get("full_send") or not p.get("hidden")]
+    return [p for p in pucks if (p.get("goal") or p.get("full_send")) and p.get("step") not in ("review", "automation")
+            and (p.get("mr") or {}).get("role") != "review" and (p.get("mr") or {}).get("state") != "closed"]
+
+
 def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | None = None) -> dict[str, Any]:
     """questions: the open decision records."""
     now = time.time() if now is None else now
-    pucks = [p for p in snap["pucks"] if p.get("full_send") or not p.get("hidden")]
-    mine = [p for p in pucks if (p.get("goal") or p.get("full_send")) and p.get("step") not in ("review", "automation")
-            and (p.get("mr") or {}).get("role") != "review" and (p.get("mr") or {}).get("state") != "closed"]
+    mine = _mine(snap)
     goals = [_goal(ps, questions) for ps in _groups(mine)]
     shipped: dict[str, dict[str, Any]] = {_key(p): {"id": _key(p), "title": title(p), "at": int(at)}
                for p in mine if _gone(p) and (at := _merged(p)) >= now - 7 * 86400}

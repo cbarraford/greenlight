@@ -104,7 +104,26 @@ def test_a_goal_opens_its_workspaces_the_most_urgent_first_and_the_finished_last
 def test_what_isnt_a_goal_of_yours_stays_out():
     out = loft(puck("parked", hidden=True), puck("review", mr={"role": "review"}), puck("closed", mr={"state": "closed"}), puck("none", goal=""),
                puck("kept", hidden=True, full_send=True))
-    assert [g["title"] for g in out["goals"]] == ["Do kept"]
+    assert [(g["title"], g["kind"], g["say"]) for g in out["goals"]] == [
+        ("Do kept", "needs", "Parked. Nothing happens until you unpark it")]
+
+
+def test_parked_and_waiting_wording_matches_mac():
+    same = {"ref": "#19", "iid": 19, "target_branch": "main"}
+    hand_parked = puck("pk", "quiet", hidden=True, full_send=True, mr=same)
+    auto_wait = puck("aw", "queued", hidden=True, auto_parked=True, full_send=True, owner="dependency", action="parked until #12 merges", mr=same)
+    [g] = loft(hand_parked, auto_wait)["goals"]
+    assert (g["kind"], g["say"]) == ("track", "Waiting on #12 to merge")
+
+    sib = puck("sib", full_send=True, full_send_status="Waiting on sibling · stacked on base (#12), which an agent is still changing")
+    dec = puck("dec", "queued", full_send=True, deciding=True)
+    again = puck("again", "raised", full_send=True, action="same situation as last run")
+    by_title = {g["title"]: (g["kind"], g["say"]) for g in loft(sib, dec, again)["goals"]}
+    assert by_title == {
+        "Do sib": ("track", "Waiting on #12, which an agent is still changing"),
+        "Do dec": ("track", "Chief is deciding"),
+        "Do again": ("move", "An agent already tried this once. Try again?"),
+    }
 
 
 def test_shipped_and_decided_hold_only_whats_recent():
