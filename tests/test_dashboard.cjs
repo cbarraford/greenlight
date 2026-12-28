@@ -1563,6 +1563,64 @@ test("Runway: a question Chief is about to answer is Chief's, in the queue and i
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a parked change Chief drives says so, counts as yours and unparks from its row", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const base = {...puck("base", "Base", "idle"), full_send: true, host: "devbox", step: "ci_green", state: "queued", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const parked = {...base, hidden: true, owner: "parked", step: "parked", action: "parked until you unpark it", sig: "k"};
+    const show = (...qs) => p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), qs), say = () => p.textContent("li.rwytrack .rwysay"), head = () => p.textContent(".rwyhead h1");
+    await show(parked);
+    assert.match(await say(), /^Parked\. Nothing happens until you unpark it/);
+    assert.notEqual(await head(), "Nothing needs you");
+    assert.match(await head(), /goal needs you/i);
+    await p.fill("#q", "unpark it");
+    assert.equal(await p.locator("li.rwytrack").count(), 1, "a search finds it by its words");
+    await p.fill("#q", "");
+    await p.click("li.rwytrack button:has-text('Unpark')");
+    assert.deepEqual((await posts(p, "park")).map(m => [m.name, m.on]), [["base", false]]);
+    assert.equal(await p.locator("li.rwytrack.open").count(), 0, "the button doesn't open the row");
+    assert.doesNotMatch(await say(), /Parked/, "at once, before the next snapshot");
+    assert.equal(await p.locator("li.rwytrack button:has-text('Unpark')").count(), 0);
+    assert.equal(await head(), "Nothing needs you");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: parked gives way to a question, a crash and a merge, and a copy parked on the other host doesn't count", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const parked = {...puck("base", "Base", "idle"), full_send: true, hidden: true, state: "queued", step: "parked", action: "parked until you unpark it", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const show = (...qs) => p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), qs), main = () => p.textContent("#main");
+    await show({...parked, state: "crashed", sig: "c"});
+    assert.doesNotMatch(await main(), /Parked\./);
+    await show({...parked, state: "done", mr: {...parked.mr, state: "merged"}, sig: "m"});
+    assert.doesNotMatch(await main(), /Parked\./);
+    await show({...parked, hidden: false, step: "ci_green", sig: "l"}, {...parked, full_send: false, path: "/mac/base", sig: "r"});
+    assert.doesNotMatch(await main(), /Parked\./, "only the copy Chief drives says how it stands");
+    await show(parked);
+    assert.match(await main(), /Parked\./);
+    await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Which one?", options: ["A", "B"], ws: ["base"], ts: 1}]}));
+    assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on your answer/);
+    assert.equal(await p.textContent(".rwyhead h1"), "One answer needed");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: a change waiting on another PR names it, and stays calm", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const base = {...puck("base", "Base", "idle"), full_send: true, state: "queued", step: "verified", owner: "dependency", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    for (const [over, said] of [
+      [{action: "waiting on #12, #13 to merge first"}, "Waiting on #12, #13 to merge"],
+      [{action: "targets b-two: waiting on !12 to merge first"}, "Waiting on !12 to merge"],
+      [{owner: "parked", step: "parked", hidden: true, auto_parked: true, action: "parked until #12 merges"}, "Waiting on #12 to merge"],
+    ]) {
+      await p.evaluate(q => mc.update({ts: 1, scanned: 1, pucks: [q]}), {...base, ...over, sig: said + over.action});
+      assert.ok((await p.textContent("li.rwytrack .rwysay")).startsWith(said), await p.textContent("li.rwytrack .rwysay"));
+      assert.equal(await p.textContent(".rwyhead h1"), "Nothing needs you");
+      assert.equal(await p.locator("li.rwytrack button:has-text('Unpark')").count(), 0, "nothing to unpark: it comes back by itself");
+    }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a question shows its context and what each answer does, and answering it there, by click, key or in words, calms the page", async page => {
   const text = "Where should a refund go?\n\nStage: Review\nTried: The sandbox took 5 days.\nWhy you: It's a promise to buyers.\n\nIf you pick:\n- To the card: Nothing for the buyer to do.\n- Store credit: Instant, but can't be taken out.\n\nRecommended: it's what buyers expect";
   const ping = {id: "q1", text, options: ["To the card", "Store credit"], ws: ["base"], ts: 1, suggest: {choice: "To the card", count: 0, agree: 0}};

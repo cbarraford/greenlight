@@ -992,6 +992,9 @@ def _merge_phase_bundles(first: dict[str, Any] | None, second: dict[str, Any] | 
     unproven = [*(first.get("unproven") or ()), *(second.get("unproven") or ())]
     shots = [*(first.get("screenshots") or ()), *(second.get("screenshots") or ())]
     tel = {**(first.get("telemetry") or {}), **(second.get("telemetry") or {})}
+    import tryout  # noqa: PLC0415 - as run_job's: tryout imports this module
+
+    tel["wait_secs"] = round(tryout._wait_secs(first) + tryout._wait_secs(second), 1)
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     return {

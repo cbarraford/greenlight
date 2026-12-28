@@ -1038,19 +1038,25 @@ def _capture_shots_budgeted(
     return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env, deadline=deadline, cancel_event=cancel_event)
 
 
+_waited = threading.local()  # secs: how long this thread's exec_local has queued for slots (its pools run one after another)
+
+
 @contextlib.contextmanager
 def _try_acquire_slot(
     slot_dir: Path, max_slots: int, wait_secs: int, label: str, deadline: float | None,
     cancel_event: threading.Event | None = None,
 ) -> Iterator[bool]:
     with contextlib.ExitStack() as stack:
+        t0 = time.monotonic()
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
         except TimeoutError:
             if _cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
+                _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
                 yield False
                 return
             raise
+        _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
         yield True
 
 
@@ -1212,6 +1218,7 @@ def exec_local(
 
     telemetry: dict[str, Any] = {"runner_os": platform.system(), "free_gb": free_gb}
     t0 = time.monotonic()
+    _waited.secs = 0.0
     eff_budget = _finite_budget(budget_secs)
     deadline: float | None = (t0 + max(1.0, eff_budget)) if eff_budget is not None else None
 
@@ -1254,6 +1261,7 @@ def exec_local(
                         )
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
+    telemetry["wait_secs"] = round(_waited.secs, 1)
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
     telemetry["gates_failed"] = sum(1 for r in results if not r["ok"])
     if skipped:
@@ -1861,12 +1869,19 @@ def _compute_base_comparisons(local_out: Path, base_dir: Path) -> list[dict[str,
     return comps
 
 
+def _wait_secs(bundle: dict[str, Any]) -> float:
+    """How long a run queued for its slots: 0 from a host whose copy doesn't say."""
+    secs = (bundle.get("telemetry") or {}).get("wait_secs")
+    return float(secs) if isinstance(secs, int | float) else 0.0
+
+
 def _merge_bundles(local_b: dict[str, Any], remote_b: dict[str, Any], tier: str, host: str) -> dict[str, Any]:
     gates = [*(local_b.get("gates") or ()), *(remote_b.get("gates") or ())]
     defects = [*(local_b.get("defects") or ()), *(remote_b.get("defects") or ())]
     unproven = [*(local_b.get("unproven") or ()), *(remote_b.get("unproven") or ())]
     shots = [*(local_b.get("screenshots") or ()), *(remote_b.get("screenshots") or ())]
     tel = {**(local_b.get("telemetry") or {}), **(remote_b.get("telemetry") or {})}
+    tel["wait_secs"] = max(_wait_secs(local_b), _wait_secs(remote_b))  # the two ran side by side
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     return {
@@ -2187,13 +2202,14 @@ def run_tryout(
     chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
-    with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote"):
+    with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:
         bundle = _execute_pending_gates(
             chosen_host, root, local_out, pending, tier, remote_root, cfg,
             gates_override, False, want_screenshots, eff_fail_fast,
             had_mac_gates=had_mac_gates, budget_secs=budget_secs,
             explicit_host=bool(host),
         )
+        sp["wait_secs"] = _wait_secs(bundle)
     after_tree, after_base = _tree_and_base(root, base)
     unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
     sync_complete = (bundle.get("telemetry") or {}).get("sync_complete") is not False
@@ -2552,6 +2568,7 @@ def _merge_failover_bundles(
     prev_unp = [u for u in (prev.get("unproven") or ()) if not any(tok in str(u) for tok in drop_unp)]
     unproven = [*prev_unp, *(nxt.get("unproven") or ())]
     tel = {**(prev.get("telemetry") or {}), **(nxt.get("telemetry") or {})}
+    tel["wait_secs"] = round(_wait_secs(prev) + _wait_secs(nxt), 1)
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     tel["rerouted_from"] = prev_host

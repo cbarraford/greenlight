@@ -1374,6 +1374,36 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     assert 1 <= given["test-ios"] <= 40
 
 
+def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path):
+    _, _, tryout, _, _, _, diag = isolated_env
+    locks = tmp_path / "locks"
+
+    def run(out, **kw):
+        return tryout.exec_local(tmp_path, tmp_path / out, ["typecheck"], "swift", locks, min_free_gb=0, split_pools=True, **kw)
+
+    with mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)):
+        with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="other PR"):
+            busy = run("busy", budget_secs=1)  # never got it: that wait counts too
+        free = run("free")
+    assert busy["telemetry"]["wait_secs"] >= 0.5 and free["telemetry"]["wait_secs"] < 0.5
+    assert json.loads((tmp_path / "busy" / "bundle.json").read_text())["telemetry"]["wait_secs"] == busy["telemetry"]["wait_secs"]
+
+    a, b, old = {"telemetry": {"wait_secs": 40.0}}, {"telemetry": {"wait_secs": 2.5}}, {"telemetry": {}}
+    assert tryout._merge_bundles(a, b, "swift", "mini")["telemetry"]["wait_secs"] == 40.0  # side by side
+    assert tryout._merge_bundles(a, old, "swift", "mini")["telemetry"]["wait_secs"] == 40.0
+    assert tryout._merge_failover_bundles(a, b, "swift", "mini", "host_dropped")["telemetry"]["wait_secs"] == 42.5  # one after the other
+
+    import tryout_worker
+    assert tryout_worker._merge_phase_bundles(a, b, "swift", "w")["telemetry"]["wait_secs"] == 42.5
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    with mock.patch.object(tryout, "_execute_pending_gates", return_value={"ok": True, "gates": [], **a}):
+        tryout.run_tryout(root, gates_override=["typecheck"], host="local", use_cache=False)
+    runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
+    assert runs[-1]["wait_secs"] == 40.0
+
+
 @pytest.mark.parametrize("split", [True, False])
 def test_mixed_pool_default_waits(isolated_env, tmp_path, monkeypatch, split):
     _, _, tryout, *_ = isolated_env
