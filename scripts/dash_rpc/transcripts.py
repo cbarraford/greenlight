@@ -272,7 +272,7 @@ def busy_string(path: str, t0: float, t1: float) -> str:
                 for m in _STAMP.finditer(fh.read()):
                     t = calendar.timegm(time.strptime(m[1].decode(), "%Y-%m-%dT%H:%M:%S"))
                     if t0 <= t < t1:
-                        bins[int((t - t0) / (t1 - t0) * 10)] += 1
+                        bins[min(9, int((t - t0) / (t1 - t0) * 10))] += 1
     except (OSError, ValueError):
         return ""
     return "" if sum(bins) < 10 else "".join(str(math.ceil(9 * n / max(bins))) for n in bins)

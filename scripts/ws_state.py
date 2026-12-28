@@ -693,11 +693,13 @@ VERDICT_SAY = {"pass": "Verify passed", "fail": "Verify failed", "uncertain": "V
 
 def verify_checks(rec):
     """What a try-out checked, as "goal=f,bugs=p": f checked, p partly, n not, x found a problem. Only what it recorded, never a guess."""
-    said = {k: v["state"][0] for k, v in (rec.get("quality") or {}).items() if v.get("state") in ("full", "part", "none")}
-    scores = rec.get("scores") or {}
+    quality = rec.get("quality") if isinstance(rec.get("quality"), dict) else {}
+    said = {k: v["state"][0] for k, v in quality.items() if isinstance(v, dict) and v.get("state") in ("full", "part", "none")}
+    scores = rec.get("scores") if isinstance(rec.get("scores"), dict) else {}
     for area, key in (("goal", "goal_fit"), ("reliability", "surface_realism"), ("ux", "ux_craft")):
-        n = (scores.get(key) or {}).get("score")
-        if area not in said and isinstance(n, int | float):
+        entry = scores.get(key)
+        n = entry.get("score") if isinstance(entry, dict) else None
+        if area not in said and isinstance(n, int | float) and not isinstance(n, bool):
             said[area] = "f" if n >= 4 else "p" if n >= 3 else "n"
     if rec.get("verdict") == "fail":
         said["goal"] = "x"

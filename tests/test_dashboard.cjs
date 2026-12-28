@@ -4738,6 +4738,7 @@ test("full send lanes: colour says whose turn, which try, what was checked, how 
   assert.equal(await page.locator(".fsleg").count(), 0, "the legend is hidden until asked for");
   await page.click("#fs-legend");
   assert.deepEqual([await page.locator(".fsleg").count(), await page.getAttribute("#fs-legend", "aria-expanded"), await page.evaluate(() => document.activeElement.id)], [1, "true", "fs-legend"]);
+  assert.notEqual(await page.$eval(".fsleg i.t-wait", e => getComputedStyle(e).backgroundColor), "rgba(0, 0, 0, 0)", "legend wait swatch must keep its fill");
   await page.evaluate(() => renderMain()); assert.equal(await page.locator(".fsleg").count(), 1, "a refresh hides it again");
   await page.click("#fs-legend"); assert.equal(await page.locator(".fsleg").count(), 0);
 });

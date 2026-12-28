@@ -6541,11 +6541,13 @@ def test_a_verdict_logs_what_it_checked_and_nothing_it_did_not() -> None:
     assert ws_state.verify_checks(rec) == "bugs=p,speed=n,goal=f,ux=p"
     assert ws_state.verify_checks({**rec, "verdict": "fail"}) == "bugs=p,speed=n,goal=x,ux=p"
     assert ws_state.verify_checks({"verdict": "pass"}) == ""
+    assert ws_state.verify_checks({"verdict": "pass", "quality": {"bugs": None}, "scores": {"goal_fit": {"score": True}}}) == ""
     every = {k: {"state": "full"} for k in ("bugs", "reliability", "security", "speed", "design", "clean_code", "ux")}
     assert len(ws_state.verify_checks({"verdict": "fail", "quality": every})) <= 80  # append_activity cuts there
 
 
 def test_busy_string_counts_an_agents_transcript_times(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
     from dash_rpc import transcripts
 
     t0 = 1_700_000_000
@@ -6554,6 +6556,7 @@ def test_busy_string_counts_an_agents_transcript_times(tmp_path: Path, monkeypat
     log.write_text("".join(json.dumps({"timestamp": stamp(s)}) + "\n" for s in [*range(0, 100, 5), 550, 555, -30, 5000]))
     monkeypatch.setattr(transcripts, "transcript_files", lambda path: [(log, "claude")])
     assert transcripts.busy_string(str(tmp_path), t0, t0 + 1000) == "9000010000"
+    assert transcripts.busy_string(str(tmp_path), t0, math.nextafter(float(t0 + 95), math.inf)) == "9" * 10  # float boundary near t1 stays in last bin
     assert transcripts.busy_string(str(tmp_path), t0 + 200, t0 + 1000) == ""  # two lines say too little
     assert transcripts.busy_string(str(tmp_path / "gone"), t0, t0 + 1000) == ""
 

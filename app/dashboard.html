@@ -869,7 +869,7 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fslanes .fsbar[class*="t-"]{background:color-mix(in srgb,var(--turn) var(--try,32%),var(--ds-bg-surface));color:var(--ds-fg-default)} .fslanes .fsbar.n2{--try:52%}
 .fslanes .fsbar.n3{--try:100%;color:var(--on-turn)}
 .fslanes .fsbar.t-wait,.fsleg i.t-wait,.fstot i.t-wait{background:var(--ds-element-rest);color:var(--ds-fg-muted);outline:1px dashed var(--ds-fg-muted);outline-offset:-1px}
-.fsl[data-lane=you] .fsbar{background:color-mix(in srgb,var(--ds-status-needs-solid) 32%,var(--ds-bg-surface));color:var(--ds-fg-default);border:0}
+.fsl[data-lane=you] .fsbar{background:color-mix(in srgb,var(--ds-status-needs-solid) 32%,var(--ds-bg-surface));color:var(--ds-fg-default);border:0;line-height:16px}
 .fsl[data-lane=stage] .fslt{height:44px} .fsl[data-lane=stage] .fsbar{top:16px;height:20px;line-height:20px} .fsl[data-lane=stage] .fslt>.fspin{top:18px}
 .fscks{position:absolute;top:6px;height:8px;min-width:32px;display:grid;grid-template-columns:repeat(8,1fr);gap:1px;align-items:end} .fscks i{height:3px;background:var(--ds-neutral-7)}
 .fscks,.fsleg,.fstd{--half:linear-gradient(90deg,var(--ds-accent-solid) 50%,var(--ds-neutral-7) 50%)} .fscks i.f{background:var(--ds-accent-solid)} .fscks i.p{background:var(--half)} .fscks i.x{height:5px;background:var(--ds-status-crashed-solid)}
@@ -883,7 +883,7 @@ body.fsedge,body.fsedge *,body.fsedge .fsstrip .br,body.fsedge .fsstrip .fsh{cur
 .fssure.low i{background:none;outline:1px dashed var(--ds-neutral-9);outline-offset:-1px}
 .fstot{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1) var(--sp-3);font:var(--ds-type-caption);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums} .fstotb{display:flex;gap:1px;flex:0 1 160px;height:8px}  /* a sum, not on the clock: short, and after its words */
  .fstotb i{min-width:2px}
-.fstot i,.fsleg i[class*="t-"]{background:var(--turn)} .fstotk{white-space:nowrap} .fstotk i{display:inline-block;width:8px;height:8px;margin-right:var(--sp-1);border-radius:var(--ds-radius-xs)}
+.fstot i,.fsleg i[class*="t-"]:not(.t-wait){background:var(--turn)} .fstotk{white-space:nowrap} .fstotk i{display:inline-block;width:8px;height:8px;margin-right:var(--sp-1);border-radius:var(--ds-radius-xs)}
 .fsleg i.tries{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-status-working-solid) 32%,var(--ds-bg-surface)) 33%,color-mix(in srgb,var(--ds-status-working-solid) 52%,var(--ds-bg-surface)) 33% 66%,var(--ds-status-working-solid) 66%)}
 .fsleg i.busy{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-status-working-solid) 15%,var(--ds-bg-surface)),var(--ds-status-working-solid))} .fsleg i.run{outline:1px dashed var(--ds-status-working-solid);outline-offset:-1px;background:color-mix(in srgb,var(--ds-status-working-solid) 25%,var(--ds-bg-surface))} .fsleg i.low{background:none;outline:1px dashed var(--ds-neutral-9);outline-offset:-1px}
 .fsleg i.pin{width:16px;height:16px;border-radius:var(--ds-radius-full);background:var(--off-bg);color:var(--off-fg);font:var(--ds-type-label-sm);line-height:16px;text-align:center} .fsleg i.sure{width:24px;background:linear-gradient(90deg,color-mix(in srgb,var(--ds-neutral-9) 15%,var(--ds-bg-surface)),var(--ds-neutral-9))}
