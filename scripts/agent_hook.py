@@ -709,6 +709,8 @@ class _UnitParser:
                 self.redirs[-1] = self.redirs[-1]._replace(inner=inner)  # `< <(...)`
             else:
                 self.redirs.append(last._replace(op=f"{last.op}(", inner=inner))
+                name = "/dev/stdin" if last.op == "<" else "/dev/stdout"  # it keeps its place among the arguments
+                self.words.append(_Word(name, name))
             return
         self.units.append(("OP", ")"))
         self.closed = held
@@ -1077,7 +1079,7 @@ def _temp_roots() -> tuple[Path, ...]:
 
 def _read_temp_scripts(raw_path: str, possible_dirs: tuple[Path, ...]) -> list[tuple[str, str]]:
     """Return every distinct `(real_path, text)` matching `raw_path` inside a temp root across `possible_dirs`."""
-    if not raw_path or "$" in raw_path or raw_path.startswith("-"):
+    if not raw_path or "$" in raw_path or "\0" in raw_path or raw_path.startswith("-"):
         return []
     p = Path(os.path.expanduser(raw_path))
     candidates = [p] if p.is_absolute() else [d / p for d in possible_dirs]
@@ -1092,7 +1094,7 @@ def _read_temp_scripts(raw_path: str, possible_dirs: tuple[Path, ...]) -> list[t
             if any(rp.is_relative_to(root) for root in _temp_roots()):
                 seen_paths.add(rstr)
                 found.append((rstr, rp.read_text(encoding="utf-8", errors="ignore")))
-        except (OSError, ValueError):  # ValueError: a NUL in the path
+        except OSError:
             continue
     return found
 
@@ -1128,13 +1130,15 @@ def _is_stdin_script(script_file: str, possible_dirs: tuple[Path, ...]) -> bool:
 
 def _script_lookup_keys(script_path: str, possible_dirs: tuple[Path, ...]) -> list[str]:
     keys = [script_path]
+    if "\0" in script_path:
+        return keys
     expanded = os.path.expanduser(script_path)
     if os.path.isabs(expanded):
-        with contextlib.suppress(OSError, ValueError):
+        with contextlib.suppress(OSError):
             keys.append(str(Path(expanded).resolve()))
     else:
         for d in possible_dirs:
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(OSError):
                 keys.append(str((d / script_path).resolve()))
     return list(dict.fromkeys(keys))
 
@@ -1274,15 +1278,15 @@ def _echo_body(head: str, args: list[_Word], ctx: _RmCtx) -> _Body:
         no_newline = not text.endswith("\n")
     else:
         while texts and re.fullmatch(r"-[neE]+", texts[0]):
-            no_newline = no_newline or "n" in texts.pop(0)
+            no_newline = "n" in texts.pop(0) or no_newline
         # sh and zsh decode these without -e; reading bash's literal `\\n` as a newline is harmless
         text = re.sub(r"\\([ntr])", _unescape, " ".join(texts))
     return _Body(text, all(b.quoted for b in known), no_newline=no_newline)
 
 
-def _check_script_ref(script_file: str, child_u: bool, ctx: _RmCtx) -> str | None:
+def _check_script_ref(script_file: str, child_u: bool, ctx: _RmCtx, stdin: Sequence[_Body]) -> str | None:
     """Inspect every matching inline or temp script invoked via `bash file` / `source file`."""
-    return next(filter(None, (_check_bodies([b], child_u, ctx) for b in _file_bodies(script_file, ctx))), None)
+    return next(filter(None, (_check_bodies([b], child_u, ctx, stdin) for b in _file_bodies(script_file, ctx))), None)
 
 
 def _trap_action_word(words: list[_Word]) -> _Word | None:
@@ -1306,7 +1310,7 @@ def _syntax_only(args: list[str]) -> bool:
     noexec, i = False, 0
     while i < len(args) and args[i][:1] in ("-", "+") and args[i] not in ("-", "--"):
         tok = args[i]
-        i += 2 if tok in SHELL_OPT_VAL_FLAGS else 1
+        i += 2 if tok in SHELL_OPT_VAL_FLAGS or (not tok.startswith("--") and tok[-1] in "oO") else 1
         if tok.startswith("--"):
             continue
         if "i" in tok or (tok[0] == "+" and "n" in tok):
@@ -1331,27 +1335,29 @@ def _check_shell_invocation(words: list[_Word], ctx: _RmCtx, stdin: Sequence[_Bo
             w = words[1 + c_idx]
             return _check_bodies([_expand_known(w.text, w.raw, replace(ctx, stdin=tuple(stdin)))], child_u, ctx, stdin)
         if script_file and not _is_stdin_script(script_file, ctx.possible_dirs):
-            return _check_script_ref(script_file, child_u, ctx)
+            return _check_script_ref(script_file, child_u, ctx, stdin)
         return _check_bodies(stdin, child_u, ctx)
     if head in ("source", "."):
-        if len(texts) < 2 or _is_stdin_script(texts[1], ctx.possible_dirs):  # `source <(...)` counts as stdin
+        if len(texts) < 2:
+            return None
+        if _is_stdin_script(texts[1], ctx.possible_dirs):  # `source <(...)` too
             return _check_bodies(stdin, ctx.nounset, ctx)
-        return _check_script_ref(texts[1], ctx.nounset, ctx)
+        return _check_script_ref(texts[1], ctx.nounset, ctx, stdin)
     if head == "eval" and len(words) >= 2:
         known = [_expand_known(w.text, w.raw, ctx) for w in words[1:]]
         return _check_bodies([_Body(" ".join(b.text for b in known), all(b.quoted for b in known))], ctx.nounset, ctx)
     if head == "trap" and (action := _trap_action_word(words[1:])):
         return _detect_unsafe_rm_ctx(action.text, ctx.child(outer_expands=_arg_expands_outer(action.raw), may_skip=True))
     if "/" in texts[0]:
-        return _check_direct_script(texts[0], ctx)
+        return _check_direct_script(texts[0], ctx, stdin)
     return None
 
 
-def _check_direct_script(script_path: str, ctx: _RmCtx) -> str | None:
+def _check_direct_script(script_path: str, ctx: _RmCtx, stdin: Sequence[_Body]) -> str | None:
     for b in _file_bodies(script_path, ctx):
         is_sh, sb_u = _shebang_nounset(b.text)
         if is_sh or b.inline or b.key.endswith(".sh"):
-            if reason := _check_bodies([b], sb_u, ctx):
+            if reason := _check_bodies([b], sb_u, ctx, stdin):
                 return reason
     return None
 
@@ -1640,12 +1646,12 @@ def _check_heredoc_subs(cmd: _Cmd, ctx: _RmCtx) -> str | None:
     return None
 
 
-def _record_writes(cmd: _Cmd, wrapped: list[_Word], output: list[_Body], ctx: _RmCtx, *, certain: bool) -> None:
+def _record_writes(cmd: _Cmd, wrapped: list[_Word], output: list[_Body], ctx: _RmCtx, *, certain: bool, closes: bool) -> None:
     """Record text saved with `>`/`>>`/`tee`."""
     if not cmd.redirs and _head(wrapped) != "tee":
         return
     body: _Body | None = None
-    if output or _head(wrapped) in ("", ":", "true"):  # `: > file` empties it
+    if output or (not closes and _head(wrapped) in ("", ":", "true")):  # `: > file` empties it
         body = _join_bodies(output)
     writes = [(r.saves_to, r.op.endswith(">>")) for r in cmd.redirs if r.saves_to]
     if _head(wrapped) == "tee":
@@ -1743,7 +1749,7 @@ def _runs_stdin(wrapped: list[_Word], st: _WalkState) -> bool:
     if head in SHELL_NAMES and not _syntax_only(args):
         _, c_idx, script_file = _shell_flags(args)
         return c_idx is None and (script_file is None or _is_stdin_script(script_file, st.possible_dirs))
-    return head in ("source", ".") and (not args or _is_stdin_script(args[0], st.possible_dirs))
+    return head in ("source", ".") and bool(args) and _is_stdin_script(args[0], st.possible_dirs)
 
 
 def _cmd_output(wrapped: list[_Word], stdin: list[_Body], st: _WalkState, ctx: _RmCtx) -> list[_Body]:
@@ -1775,7 +1781,7 @@ def _track_output(
     else:  # `(...) > file` saves what the group printed; `$(< file)` prints the file
         output = st.last_out if closes else stdin if cmd.redirs else []
     certain = not st.groups[-1].may_skip and (not st.chain or (st.chain == "&&" and st.heredoc_piped))
-    _record_writes(cmd, wrapped, output, ctx, certain=certain)
+    _record_writes(cmd, wrapped, output, ctx, certain=certain, closes=closes)
     st.last_out = [] if any(r.is_stdout for r in cmd.redirs) else output
     for r in cmd.redirs:
         if r.inner is not None:  # `<(...)` runs beside the command, and `>(...)` reads what it prints

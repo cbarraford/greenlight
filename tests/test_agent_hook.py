@@ -834,7 +834,12 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         f"cat {bad} | bash -c \"$(cat)\"",
         "( (bash) ) <<'EOF'\nrm -rf $E/srv\nEOF", "{ (bash); } <<'EOF'\nrm -rf $E/srv\nEOF",
         f"(case x in x) cat {bad};; esac) | bash",
+        f"bash <(cat {bad}) /tmp/rig", f"source <(cat {bad}) arg", f"{{ python3 gen.py; }} > {bad}; bash {bad}",
+        # A script file reads the same stdin.
+        f"echo 'source /dev/stdin' > {new}; cat {bad} | bash {new}",
+        f"echo 'source /dev/stdin' > {new}; {new} < {bad}",
         # Pieces of one line.
+        "{ echo -n -e 'rm -rf '; echo -e -n /srv; } | bash",
         "{ printf 'rm -rf '; printf '%s\n' /srv; } | bash",
         f"echo -n 'rm -rf ' > {new}; echo /srv >> {new}; bash {new}",
         # A `-c` script that starts like a flag.
@@ -865,9 +870,10 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         f'bash -c "set -u; $(cat {guarded})"',
         "{ echo true | bash; } <<'EOF'\nrm -rf $E/srv\nEOF",
         f"if true; then cat > {new} <<'EOF'\nset -u\nrm -rf \"${{E:?}}/srv\"\nEOF\nfi; bash {new}",
-        "cat '\0' | bash",
+        "cat '\0' | bash", "echo a > ~x\0", "bash < ~x\0",
+        "echo -n -e 'hello'", "echo -n -n -E hello | bash",
         "case x in <(case y in a", "case x in x) cat <(if true; then (case y in", "bash <( ( { while",  # unfinished
-        f"bash -o errexit -n {bad}",
+        f"bash -o errexit -n {bad}", f"bash -euo pipefail -n {bad}",
         f"{{ bash -n < {bad}; echo true; }} | bash",
         f"echo \"DIR=$TMPDIR\" > {new}; cat >> {new} <<'EOF'\necho 'Never `rm -rf $E/srv`'\nEOF\nbash {new}",
         "{ printf 'echo '; echo 'rm -rf /srv'; } | bash",
