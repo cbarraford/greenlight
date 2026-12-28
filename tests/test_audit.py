@@ -1537,7 +1537,8 @@ for _gf_tag, _gf_diff in (("add", _ma_test_add), ("rm", _ma_test_rm)):
 
 # 10. Scope blocks the first judge gave reasons for (a reason it couldn't tie to the diff is inconclusive): the push gate's second judge
 # reads them, for a Full send workspace only, and never past another failed contract.
-def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_iid=677, gen="g1", model="claude-opus-5-5", goal=None, merge_second=0.1):
+def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_iid=677, gen="g1", model="claude-opus-5-5", goal=None, merge_second=0.1,
+                 objection="`elsewhere.py`: an unrelated cache"):
     seen, target_oid = [], g("rev-parse", "main")
     row = {"id": "w1", "path": wt, "goal": goal or f"Bump x ({tag})", "branch": "feat", "project": "octo/x", "forge": "github",
            "mr": {"iid": row_iid, "sha": sha, "target_branch": "main"}}
@@ -1546,8 +1547,8 @@ def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_i
         if state.get("scope_rejudge"):
             return {k: {"value": second >= 0.5, "prob": second, "provider": "haiku"} for k in questions}
         if state.get("merge_rejudge"):
-            return {k: {"value": merge_second >= 0.5, "prob": merge_second, "provider": "haiku"} for k in questions}
-        return {k: ({"value": False, "prob": 0.2, "provider": "haiku", "evidence": "`elsewhere.py`: an unrelated cache"} if k == "diff_matches_goal"
+            return {k: {"value": k in also and merge_second >= 0.5, "prob": merge_second if k in also else 0.1, "provider": "haiku"} for k in questions}
+        return {k: ({"value": False, "prob": 0.2, "provider": "haiku", "evidence": objection} if k == "diff_matches_goal"
                     else {"value": False, "prob": 0.1, "provider": "haiku"} if k in also
                     else {"value": True, "prob": 0.95, "provider": "haiku"}) for k in questions}
     with mock.patch.object(fake, "batch", side_effect=batch), mock.patch.object(audit, "row_for", return_value=row), \
@@ -1556,6 +1557,7 @@ def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_i
          mock.patch.object(fullsend, "is_member", return_value=member), mock.patch.object(fullsend, "generation", return_value=gen if member else ""), \
          mock.patch.object(fullsend, "model", return_value=model):
         verdict = audit.merge_audit(wt, sha=sha, target="main", goal=goal or f"Bump x ({tag})", project="octo/x", iid=audit_iid, forge="github", tag=tag)  # its own goal: the second verdict is reused for an identical case
+    _scope_audit.asked = len(seen)
     return verdict, [(q, kw) for st, q, kw in seen if st.get("scope_rejudge")]
 
 
@@ -1572,6 +1574,24 @@ assert not got["ok"] and not second and {f["contract"] for f in got["failed"]} =
 # the secrets block cleared, scope goes on to the judge it would have met alone
 got, second = _scope_audit("sc-secret-cleared", also=("no_secrets_or_pii",), merge_second=0.95)
 assert got["ok"] and got["scope_rejudged"]["passed"] and got["rejudged_each"]["no_secrets_or_pii"]["passed"] and len(second) == 1, got
+# a scope block its own second judge upheld beside a cleared one is settled: no third judge, and a repeat is read from the cache
+_held = {"also": ("no_secrets_or_pii",), "merge_second": 0.95, "objection": ""}
+got, second = _scope_audit("sc-scope-held", **_held)
+assert not got["ok"] and got["inconclusive"] and [f["check"] for f in got["failed"]] == ["diff_matches_goal"] and not second, got
+assert {k: r["passed"] for k, r in got["rejudged_each"].items()} == {"diff_matches_goal": False, "no_secrets_or_pii": True}, got
+got_again, _ = _scope_audit("sc-scope-held", **_held)
+assert got_again == got and _scope_audit.asked == 0, (got_again, _scope_audit.asked)
+# a block saved before each contract got its own second judge is audited again, once; one whose objections all have evidence isn't
+_old = {k: v for k, v in got.items() if k != "rejudged_each"}
+_old["failed"] = [{**got["failed"][0], "check": k, "evidence": ""} for k in ("diff_matches_goal", "no_secrets_or_pii")]
+audit.save(wt, sha, _old, "sc-scope-held")
+got, _ = _scope_audit("sc-scope-held", **_held)
+assert _scope_audit.asked and got["rejudged_each"]["no_secrets_or_pii"]["passed"], got
+_scope_audit("sc-scope-held", **_held)
+assert _scope_audit.asked == 0
+audit.save(wt, sha, {**_old, "failed": [{**f, "evidence": "app.py:2 says why"} for f in _old["failed"]]}, "sc-scope-held")
+got, _ = _scope_audit("sc-scope-held", **_held)
+assert _scope_audit.asked == 0 and len(got["failed"]) == 2, got
 got, second = _scope_audit("sc-outsider", member=False)
 assert not got["ok"] and got["inconclusive"] and not second, got
 got, second = _scope_audit("sc-wrong-mr", row_iid=999)

@@ -2133,7 +2133,7 @@ def _retryable_rejudge(c):
 
 
 def fresh(c):
-    if not c:
+    if not c or _missed_second_read(c):
         return False
     if c.get("error") or c.get("unverified") or _retryable_rejudge(c):
         ts = _finite_ts(c.get("ts"))
@@ -2280,12 +2280,23 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
     return out
 
 
-def _merge_rejudge_each(path, state, res, *, goal="", diff="", outbound=""):
-    """_merge_rejudge for each failed contract by itself, so one a model blocked without evidence gets its second read whatever
-    else failed. One that passes leaves `failed`; evidence, a scan hit and a fallback judge's word block as they do alone."""
+def _failed_by_contract(res):
     by: dict = {}
     for f in res.get("failed") or []:
         by.setdefault(_base_check(f.get("check")), []).append(f)
+    return by
+
+
+def _missed_second_read(c):
+    """True for a cached block on several contracts from before each got its own second judge, when one of them would now be read."""
+    by = _failed_by_contract(c)
+    return len(by) > 1 and "rejudged_each" not in c and any(_merge_rejudge_candidate({**c, "failed": fs}) for fs in by.values())
+
+
+def _merge_rejudge_each(path, state, res, *, goal="", diff="", outbound=""):
+    """_merge_rejudge for each failed contract by itself, so one a model blocked without evidence gets its second read whatever
+    else failed. One that passes leaves `failed`; evidence, a scan hit and a fallback judge's word block as they do alone."""
+    by = _failed_by_contract(res)
     if len(by) < 2:
         return _merge_rejudge(path, state, res, goal=goal, diff=diff, outbound=outbound)
     records = {}
