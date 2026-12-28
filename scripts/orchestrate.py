@@ -3275,7 +3275,7 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
         with contextlib.suppress(Exception):
             said = asks._read_whole_said(r["path"])
     sent_ping = greenlight.ping(
-        f"{name}: {a['why']}. Next step: {r['next']['action'][:200]} {url}"
+        f"{name}: {a['why']}. Next step: {str(r['next'].get('action') or '').strip()} {url}"
         + (f"\n\nIts agent's last message:\n{said}\n" if said else "")
         + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
@@ -3667,7 +3667,11 @@ def _ask_unasked(r):
         key, text = f"{stuck}rebase@{tip}", fullsend.hold_question(r, "rebase", tip)
     else:
         key = f"{stuck}asked@{greenlight.asked()[r['id']]['ts']}"
-        text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{q}"
+        import asks  # noqa: PLC0415
+        ag = r.get("agent") if isinstance(r.get("agent"), dict) else {}
+        whole = asks._read_whole_said(r.get("path")) or str(ag.get("said") or ag.get("last") or "").strip()
+        shown_q = whole if whole and " ".join(q.split()) in " ".join(whole.split()) else q
+        text = f"{r['name']}: an agent here asked you this, and its session ended before you answered:\n\n{shown_q}"
     recs = greenlight.decisions.load()
     if any(greenlight.decisions.is_open(d) and (d.get("key") == r["id"] or str(d.get("key")).startswith(stuck)) for d in recs):
         return

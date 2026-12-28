@@ -2521,7 +2521,13 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
         assert not any(ln.startswith("…") for ln in q_text.splitlines()), f"{status} must not start any line with ellipsis"
         assert "Goal: Guard verifiers" in q_text and "PR: #1160 (draft)" in q_text
 
-    # 2. Human-only fork question via orchestrate._act_fork_ask_user
+    # 2. Human-only fork question via orchestrate._act_fork_ask_user (including >200-char next.action without mid-sentence cut)
+    long_action = (
+        "Investigate the flaky integration check across all three runners, reconcile the conflict in "
+        "scripts/greenlight.py without dropping the audit guard, and push the verified commit in this same pull request."
+    )
+    assert len(long_action) > 200
+    row["next"]["action"] = long_action
     monkeypatch.setattr(orchestrate, "set_fork", lambda *_a, **_k: True)
     monkeypatch.setattr(orchestrate, "mark_interrupted", lambda *_a, **_k: None)
     before_human = len(decisions.load())
@@ -2532,6 +2538,7 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
     assert len(after_human) == before_human + 1 and after_human[-1].get("key") == "@stuck:human-only"
     q_human = after_human[-1]["question"]
     assert q_human.count(long_para) == 1 and not any(ln.startswith("…") for ln in q_human.splitlines())
+    assert long_action in q_human, "next.action >200 chars must not be cut mid-sentence"
 
     # 3. Loop diagnostic question via asks.diagnostic_ask includes Goal, Stage, PR state, AND whole agent message
     diag_q = asks.diagnostic_ask(row=row, card={}, raw="", loop={"count": 3, "limit": 3, "step": "no_conflicts"})
@@ -2539,5 +2546,34 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
     assert "Stage:" in diag_q["text"] and "PR: #1160 (draft)" in diag_q["text"]
     assert diag_q["text"].count(long_para) == 1
     assert not any(ln.startswith("…") for ln in diag_q["text"].splitlines())
+
+    # 4. Waiting agent on a multi-paragraph reply: hold_question (ahead & rebase) and _ask_unasked include closing paragraph ONCE
+    closing_para = "Should I keep the append layout or switch to block layout?"
+    multi_para = f"OPENING_MULTI_HOLD: Audited every caller and migration path.\n\n{long_para}\n\n{closing_para}"
+    monkeypatch.setattr(dash, "last_said", lambda _p, limit=700, **_k: ("…" + multi_para[-(limit - 1):]) if limit else multi_para)
+    waiting_row = dict(row, agent={"state": "waiting", "type": "claude", "last": multi_para,
+                                   "asking": {"kind": "reply", "text": closing_para}})
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [waiting_row]}))
+    for status, key, verbatim in (("ahead", "@hold:wait-ahead", False), ("rebase", "@hold:wait-rebase", True)):
+        raw_w = fullsend.hold_question(waiting_row, status, "cccc3333")
+        res_w = greenlight.ping(raw_w, key, [waiting_row["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        assert res_w and res_w.get("asked")
+        q_w = decisions.load()[-1]["question"]
+        assert q_w.count(closing_para) == 1 and q_w.count("OPENING_MULTI_HOLD:") == 1, (status, q_w)
+
+    # Session-ended question (_ask_unasked) when remembered ask is the closing paragraph of a multi-paragraph reply
+    greenlight.remember_ask(row["id"], closing_para, 1_700_000_000_000)
+    ended_row = dict(row, agent={"state": "none", "type": "claude", "last": multi_para}, rebase=None)
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [ended_row]}))
+    # Clear open records so _ask_unasked emits its fresh session-ended ping
+    with decisions.book() as recs:
+        for r in recs:
+            r["closed"] = "resolved:test"
+    before_unasked = len(decisions.load())
+    orchestrate._ask_unasked(ended_row)
+    after_unasked = decisions.load()
+    assert len(after_unasked) == before_unasked + 1
+    q_unasked = after_unasked[-1]["question"]
+    assert q_unasked.count(closing_para) == 1 and q_unasked.count("OPENING_MULTI_HOLD:") == 1, q_unasked
 
 

@@ -1311,6 +1311,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .dqh .dqm{flex-shrink:0;max-width:40%}
 .dqb{display:flex;flex-direction:column;gap:var(--sp-2);padding-left:calc(12px + var(--sp-2))}
 .dqx{margin:0;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.dqask{margin:0;font:var(--ds-type-body-strong);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere}
 pre.dqx{max-height:10lh;overflow:auto;font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
 pre.dqx.full{max-height:none}
 .dqn{margin:0;font:var(--ds-type-caption);color:var(--text3);overflow-wrap:anywhere}
@@ -6153,13 +6154,35 @@ function parseAskSections(parts, skipTitle = ""){
   }
   return {facts, rest};
 }
-function agentHeadline(text, fallback){
+const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
+function closingAskOf(text, p){
+  const s = String(text || "").trim();
+  if (!s) return "";
+  const noUrl = x => x.replace(/https?:\/\/\S+/gi, "");
+  const isAsk = x => { const clean = noUrl(x).trim(); return !!clean && (clean.includes("?") || ASK_DIRECTIVE_RE.test(clean)); };
+  const kt = String(p?.agent?.asking?.text || "").trim();
+  if (kt && kt !== s && s.includes(kt) && isAsk(kt)) return kt;
+  const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+  if (paras.length < 2) return "";
+  for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
+    if (isAsk(paras[i])) return paras[i];
+  }
+  return "";
+}
+function agentHeadline(text, fallback, p){
   const s = String(text || "").trim();
   if (!s) return fallback;
   if (s.length <= 200 && !s.includes("\n")) return s;
+  const ask = closingAskOf(s, p);
+  if (ask) {
+    if (ask.length <= 200 && !ask.includes("\n")) return ask;
+    const sentences = ask.split(/(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
+    const picked = [...sentences].reverse().find(x => (x.replace(/https?:\/\/\S+/gi, "").includes("?") || ASK_DIRECTIVE_RE.test(x)) && x.length <= 200);
+    if (picked) return picked;
+  }
   const lastPara = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean).pop() || "";
   const sentences = lastPara.split(/(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
-  const lastQ = [...sentences].reverse().find(x => x.endsWith("?") && x.length <= 200);
+  const lastQ = [...sentences].reverse().find(x => x.replace(/https?:\/\/\S+/gi, "").endsWith("?") && x.length <= 200);
   return lastQ || fallback;
 }
 function collapsibleNodes(text, key, limit, onToggle, cls = "rwybody"){
@@ -6188,7 +6211,7 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   const fallbackCtx = p ? wsContextFacts(p, {title: name}) : arr(it.context);
   for (const [k, v] of fallbackCtx) if (!haveKeys.has(k.toLowerCase())) { facts.push([k, v]); haveKeys.add(k.toLowerCase()) }
   const agentRaw = it.tier === "agent" ? plain(it.text) : "", agentLong = it.tier === "agent" && (agentRaw.length > 200 || agentRaw.includes("\n"));
-  const headText = (land || it.tier === "drift") && p ? name : q ? plain(q.head) : it.tier === "agent" ? agentHeadline(agentRaw, name) : plain(it.title);
+  const headText = (land || it.tier === "drift") && p ? name : q ? plain(q.head) : it.tier === "agent" ? agentHeadline(agentRaw, name, p) : plain(it.title);
   const bodyBlocks = [];
   if (q) {
     const restKey = `rwy-rest:${expScope}`, showAllRest = !!ui.fullAsk[restKey];
@@ -7201,9 +7224,8 @@ function answerBox(p, onPage){
   const lean = opts.length && !st.loading && items.length === opts.length ? full.split("\n").filter(l => !LI.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim() : full;  // only the list the buttons repeat folds away; any other list stays
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const collapsedText = (lean || full).replace(/\n{2,}/g, "\n").trim();
-  const paras = whole.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
-  const lastPara = paras.length > 1 ? paras.at(-1) : "";
-  const askHead = folds && !ui.afull && !menu && lastPara && lastPara.includes("?") && !collapsedText.includes(lastPara) ? lastPara : "";
+  const rawAskHead = folds && !ui.afull && !menu ? closingAskOf(whole, p) : "";
+  const askHead = rawAskHead && !collapsedText.includes(rawAskHead) ? rawAskHead : "";
   const reply = () => sendAnswer(p, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   const askSig = `${st.key || askKey(p)}\0${q}`, asker = JSON.stringify(askerOf(p)), ak = h32(askSig + asker), seenOpt = new Set();
   return Object.assign(h("div", {class:"abox"},
@@ -9954,8 +9976,9 @@ function dqAgentItem(p){
       actions: [{label: "Open workspace", keep: true, run: () => { dqClose(); openPuck(p) }}]} }
   const a = p.agent, on = ui.dq.open && ui.dq.sel === id, kept = askOf(p), st = on ? askState(p) : kept && kept.key === askKey(p) ? kept : {}, rs = st.resp || {}, menu = rs.kind === "menu";
   if (on) kickSuggest(p);  // its suggested replies, now that it's the one shown
+  const agText = String(rs.question || agentFullAsk(p) || "Waiting on you.");
   return {key, id, sig: [a.since, a.last].join("|"), tier: "agent", glyph: "needs-fill", tone: "--orange", title: mrTitle(p),
-    text: String(rs.question || agentFullAsk(p) || "Waiting on you."), context: wsContextFacts(p, {title: mrTitle(p)}),
+    text: agText, askHead: closingAskOf(agText, p), context: wsContextFacts(p, {title: mrTitle(p)}),
     meta: `${agentMeta(a.type).name} is waiting · ${p.name}`, ts: since(a.since) / 1000, ws: p.name, path: p.path, runHost: p._runHost || "",
     loading: !!st.loading, actions: arr(rs.options).map(o => ({label: String(o.label), detail: o.detail, run: () => sendAnswer(p, menu ? o.key : o.label, null, null, null, menu)})),
     now: () => askNow(p), reply: t => sendAnswer(p, t), read: () => askState(p),
@@ -10249,9 +10272,11 @@ function dqRow(it, on, inRound){
   const brLine = it.bannerReason ? h("p", {class: "dqn", "data-banner-reason": "true"}, it.bannerReason) : null;
   const dqExpKey = `dq:${it.id}:${h32(String(it.sig || ""))}`, dqFull = !!ui.fullAsk[dqExpKey];
   const dqClip = it.text ? (it.code ? (it.text.length > 1600 ? {text: it.text.slice(0, 1599) + "…", cut: true} : {text: it.text, cut: false}) : clipProse(it.text, 550)) : {text: "", cut: false};
+  const dqAsk = !dqFull && dqClip.cut && !it.code && it.askHead && !dqClip.text.includes(it.askHead) ? it.askHead : "";
   return h("div", attrs, head,
     h("div", {class: "dqb"},
       it.context?.length ? h("div", {class: "dqctx"}, ...ctxNodes(it.context)) : null,
+      dqAsk ? h("p", {class: "dqask"}, dqAsk) : null,
       it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx" + (dqFull ? " full" : "")}, dqFull || !dqClip.cut ? it.text : dqClip.text) : null,
       it.text && it.text !== it.title && dqClip.cut ? h("button", {type: "button", class: "rwyexp", id: "dq-more-" + h32(it.id), "aria-expanded": String(dqFull),
         onclick: () => { ui.fullAsk[dqExpKey] = !dqFull; syncQueue() }}, dqFull ? "Show less" : "Show more") : null,

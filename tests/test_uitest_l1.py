@@ -23,6 +23,7 @@ Proves, against the real WKWebView dashboards and the app's own window bookkeepi
 """
 import contextlib
 import json
+import re
 import os
 import subprocess
 import sys
@@ -1188,7 +1189,9 @@ def project_notifications(ui):
             f.seek(before)
             new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
         assert any(e.get("key") == key for e in new), (key, new)
-        return str(next(e for e in new if e.get("key") == key).get("text") or "")
+        raw_out = str(next(e for e in new if e.get("key") == key).get("text") or "")
+        # Core.swift strips the trailing "Options: ..." line before setting UNNotification body / lastBanner.text.
+        return re.sub(r"\nOptions:[^\n]*\Z", "", raw_out)
 
     # Close leftover standalone terminal windows from earlier sections so only Main (Auth) and L1 (Metrics) are open,
     # and widen Main back from the narrow relaunch-frame test so hex cells render normally.

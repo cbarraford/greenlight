@@ -2002,7 +2002,8 @@ test("Runway: with same-named cards, an answer never moves the focus onto the ot
 });
 
 test("Decision Queue: shows workspace context, switches to composed ping when it arrives, and expands long text in place", async page => {
-  const longBody = "OPENING_QUEUE_CONTEXT: Reviewed every rm guard path carefully. " + "Detailed finding notes and test coverage. ".repeat(45) + "QUEUE_TAIL_MARKER.";
+  const closingQ = "QUEUE_TAIL_MARKER: Should we add the reviewed label now?";
+  const longBody = "OPENING_QUEUE_CONTEXT: Reviewed every rm guard path carefully. " + "Detailed finding notes and test coverage. ".repeat(45) + "\n\n" + closingQ;
   assert.ok(longBody.length > 1800);
   const t0 = 1798411740;
   const guardPuck = {
@@ -2010,7 +2011,7 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     goal: "Guard verifiers against unsafe recursive rm", state: "needs", step: "reviewed",
     steps: ["mr_open", "reviewed", "ci_green", "merge"], step_index: 1, owner: "me", why: "agent is waiting on your answer",
     mr: {iid: 1160, ref: "#1160", forge: "github", state: "opened", draft: true, pipeline: "success", conflicts: false, target_branch: "main", title: "Guard verifiers"},
-    agent: {state: "waiting", type: "codex", last: longBody, since: t0 * 1000},
+    agent: {state: "waiting", type: "codex", last: longBody, asking: {kind: "reply", text: closingQ}, since: t0 * 1000},
   };
   const longPing = {
     id: "q-long", kind: "agent-waiting",
@@ -2020,7 +2021,7 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     ts: t0 + 60,  // arrives a minute after the agent started waiting
   };
 
-  // 1. Before composed ping arrives: waiting-agent row carries workspace context (.dqctx) and expands long message in place
+  // 1. Before composed ping arrives: waiting-agent row carries workspace context (.dqctx), shows closing question heading (.dqask), and expands long message in place
   await page.evaluate(([p, t]) => {
     window.mc.update({ts: t, scanned: t, pucks: [p]});
     window.mc.decisions({pings: [], approvals: []});
@@ -2028,9 +2029,11 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   }, [guardPuck, t0]);
   assert.deepEqual((await rows(page)).map(r => r.key), ["w:guard-verifier-rm"]);
   assert.match(await page.textContent("#dq .dqsel .dqctx"), /Stage:.*Reviewed \(stage 2 of 4\).*PR:.*#1160 \(draft\).*CI passed/);
+  assert.equal(await page.textContent("#dq .dqsel .dqask"), closingQ, "collapsed waiting-agent row shows closing question before Show more");
   const agBefore = await page.textContent("#dq .dqsel .dqx");
   assert.ok(agBefore.startsWith("OPENING_QUEUE_CONTEXT") && !agBefore.startsWith(","));
   await page.click("#dq .dqsel .rwyexp");
+  assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Show more drops duplicate closing-question heading");
   assert.ok((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), "waiting-agent item expands whole in place");
 
   // 2. Composed ping arrives later: supersedes the raw waiting-agent item (no duplicate) and expands past old 1600-char cutoff

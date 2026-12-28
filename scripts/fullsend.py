@@ -778,9 +778,13 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     else:
         parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref if mr else 'Its PR'} can't move until the rebase in its worktree is finished or aborted."]
         options = f"I'll finish it | {LEAVE_IT}"
-    said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
+    ag = row.get("agent") if isinstance(row.get("agent"), dict) else {}
+    pt = greenlight.prompt_text(ag)
+    whole = ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = said or asks._read_whole_said(row["path"])
+        whole = asks._read_whole_said(row["path"])
+    whole = whole or str(ag.get("said") or ag.get("last") or "").strip()
+    said = (whole if whole and (not pt or " ".join(pt.split()) in " ".join(whole.split())) else pt) or (row.get("rebase") or {}).get("question") or ""
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 

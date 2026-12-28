@@ -12679,6 +12679,25 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withSignoff);
   assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Non-question closing sign-off must not be promoted to heading");
   assert.ok((await page.textContent(".sheet #aq")).startsWith("SIGNOFF_OPENING:"));
+
+  // Question followed by sign-off, "Please confirm…" directive, and URL with "?" query string
+  const askThenSignoff = "ASK_SIGNOFF_OPENING: " + "Investigated every caller across the codebase. ".repeat(35) + "\n\nWhich layout should I keep?\n\nThanks, standing by.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, askThenSignoff);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Which layout should I keep?", "Question followed by sign-off stays visible in Answer Sheet");
+  const directiveMsg = "DIRECTIVE_OPENING: " + "Investigated every caller across the codebase. ".repeat(35) + "\n\nPlease confirm which migration path you want.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, directiveMsg);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Please confirm which migration path you want.", "Please confirm directive promotes to Answer Sheet heading");
+  const urlQueryMsg = "URL_OPENING: " + "Finished checking the trace logs and build outputs. ".repeat(35) + "\n\nDetails: https://example.com/run?id=4";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, urlQueryMsg);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Trailing URL with ? query param must not become heading");
+  // Runway headline also honors ask followed by sign-off and agent.asking.text, while rejecting URL/sign-off strings in asking.text
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Which layout should I keep?"}}}), askThenSignoff),
+    "Which layout should I keep?");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Thanks, standing by."}}}), askThenSignoff),
+    "Which layout should I keep?", "Non-question sign-off in asking.text must fall back to the preceding question");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Details: https://example.com/run?id=4"}}}), urlQueryMsg),
+    "Fallback title", "URL with ? in asking.text must not become heading");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), urlQueryMsg), "Fallback title");
 });
 
 (async () => {
