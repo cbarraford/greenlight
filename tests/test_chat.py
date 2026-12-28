@@ -7059,15 +7059,18 @@ def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
                 assert chat.head_bound(q), q
         for q in (f"Watch {ref}, or do you want to?", f"Watch {ref}, or that?", f"Watch {ref}, or yes?",
                   f"Watch {ref}, or both?", f"That, hold {ref}, or watch {ref}?", f"Do you want to, hold {ref}, or watch {ref}?",
-                  f"Watch {ref}? Or that?", f"I can watch {ref}. Or may I?"):
+                  f"Watch {ref}? Or that?", f"I can watch {ref}. Or may I?",
+                  f"Watch {ref} and should I?", f"Watch {ref}, or I can now?"):
             assert chat.head_bound(lead + q), q
     # a choice that names its own action, declines, or picks among the action's targets stays free
     for q in (
         "Should I watch #42, or not?", "Do you want me to watch #42, or should I leave it?", "Watch #42, or hold it?",
         "Turn full send on for #42, #43, or both?", "Watch #42 or #43?", "Turn full send on for #42 and #43, or just #42?",
         "If you want, I can watch #42?", "Should I also watch #43?",
-        "Which would you like: watch #42 or hold #42?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
+        "Which would you like: watch #42 or hold #42?", "Which should I watch: #42 or #43?",
+        "Which should I watch, #42 or #43?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
         "Watch #42, ok?", "Watch #42 today or tomorrow?",
+        "Turn full send on for #42 and #43? Both, or just one?", "Do you want me to: watch #42, or hold it?",
     ):
         assert not chat.head_bound("Your push landed. " + q), q
 
@@ -7078,7 +7081,9 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "I didn't review it yet", "I did not look at it", "I didn't inspect it", "I didn't verify it", "I didn't check it",
         "I didn't see it", "it's not reviewed yet", "it hasn't been checked", "it wasn't reviewed", "it hasn't been seen yet",
         "I haven't had a chance to review it", "I couldn't review it", "nobody has reviewed it", "it still needs review",
-        "it has yet to be reviewed", "there's no review of it",
+        "it has yet to be reviewed", "there's no review of it", "I skipped reviewing it", "it's awaiting review",
+        "it's pending review", "I still need to review it", "I haven't looked since the push",
+        "it hasn't been checked by anyone", "I haven't looked closely at it", "I didn't look carefully at it",
     ):
         for q in (f"bbbb999 just landed and {claim}. Approve !42?", f"bbbb999 just landed. {claim}. Approve !42?"):
             assert not chat._reply_reports_head(q, sha_b), q
@@ -7097,6 +7102,17 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "bbbb999 was replaced by aaaa111. Approve !42?",
         "bbbb999 (old) => aaaa111. Approve !42?",
         "bbbb999 is the old head. Approve !42?",
+        "bbbb999 is no longer the head. Approve !42?",
+        "The base bbbb999 is behind. Approve !42?",
+        "It sits on top of bbbb999. Approve !42?",
+        "aaaa111 <- bbbb999. Approve !42?",
+        "I reviewed aaaa111 (the previous head). bbbb999 just landed. Approve !42?",
+        "I reviewed aaaa111, and then bbbb999 landed. Approve !42?",
+        "The review covered aaaa111. bbbb999 just landed. Approve !42?",
+        "Reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "I'd reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "The head moved bbbb999 -> new head aaaa111. Approve !42?",
+        "The head moved bbbb999 ->\naaaa111. Approve !42?",
     ):
         assert not chat._reply_reports_head(q, sha_b), q
     for q in (
@@ -7106,6 +7122,15 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "I reviewed aaaa111..bbbb999. Approve !42?",
         "I reviewed the change from aaaa111 to bbbb999. Approve !42?",
         "I reviewed bbbb999 (was aaaa111). Approve !42?",
+        "The old head was aaaa111 and I reviewed bbbb999. Approve !42?",
+        "New head: bbbb999 (old: aaaa111). Approve !42?",
+        "The new head is bbbb999 (previous head aaaa111). Approve !42?",
+        "The new head is bbbb999 (base: main). Approve !42?",
+        "I reviewed bbbb999. No review comments left. Approve !42?",
+        "Your push landed: bbbb999 -> main. Approve !42?",
+        "aaaa111 -> bbbb999 -> main. Approve !42?",
+        "Your push landed at bbbb999. No review threads are open. Approve !42?",
+        "Your push landed at bbbb999. It's not blocked by review. Approve !42?",
         "bbbb999 replaced the old head aaaa111. Approve !42?",
         "I reviewed bbbb999 and didn't see any problems. Approve !42?",
         "I didn't find problems when I reviewed bbbb999. Approve !42?",
