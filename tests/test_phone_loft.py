@@ -115,6 +115,22 @@ def test_parked_and_waiting_wording_matches_mac():
     [g] = loft(hand_parked, auto_wait)["goals"]
     assert (g["kind"], g["say"]) == ("track", "Waiting on #12 to merge")
 
+    # A real open question on another copy beats a hand-parked Chief copy, regardless of puck order
+    asked_copy = puck("asked", "needs", full_send=False, mr=same)
+    qs = [{"id": "q-park", "workspace": "asked", "repo": "acme/shop"}]
+    for ps in ((hand_parked, asked_copy), (asked_copy, hand_parked)):
+        [g2] = loft(*ps, questions=qs)["goals"]
+        assert (g2["kind"], g2["say"], g2["parts"][0]["workspace"]) == ("needs", "Waiting on your answer", phone_loft.ws_id(asked_copy))
+
+    # A non-parked undriven "raised" copy surfaces as "move" beside a driven working copy; a hidden auto-parked one does not
+    driven = puck("driven", "working", full_send=True, mr=same)
+    raised = puck("raised", "raised", full_send=False, action="Merge it", mr=same)
+    [g3] = loft(driven, raised)["goals"]
+    assert (g3["kind"], g3["say"], g3["parts"][0]["workspace"]) == ("move", "Merge it", phone_loft.ws_id(raised))
+    hidden_raised = puck("h_raised", "raised", full_send=True, hidden=True, auto_parked=True, action="Merge it", mr=same)
+    [g4] = loft(driven, hidden_raised)["goals"]
+    assert (g4["kind"], g4["parts"][0]["workspace"]) == ("track", phone_loft.ws_id(driven))
+
     sib = puck("sib", full_send=True, full_send_status="Waiting on sibling · stacked on base (#12), which an agent is still changing")
     dec = puck("dec", "queued", full_send=True, deciding=True)
     again = puck("again", "raised", full_send=True, action="same situation as last run")
