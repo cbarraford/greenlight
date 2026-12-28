@@ -535,3 +535,30 @@ def test_the_real_lookup_finds_a_working_agent_by_its_scan_id_and_never_another_
     assert t and (t[1]["agentType"], t[1]["state"], t[2]) == ("claude", "done", "%9")
     row["agents"] = [codex]  # none of its own is left: what's in that terminal may be a shell
     assert phone_center._term(SHOP) is None
+
+
+@pytest.mark.parametrize("target_len", [4000, 4001, 22_000])
+def test_menu_over_long_last_message_shows_menu_lead_and_holds_only_real_merge_offers(agent, target_len):
+    """When pane_ask falls back to keep_said(lastAssistantMessage) over an on-screen menu at 4000, 4001, or >20000 chars,
+    phone_center._ask still shows the menu lead, lets harmless choices send even if the report mentions someone merging a PR,
+    and still holds when the report offers to merge."""
+    menu_tail = ["Pick the storage for the menu", "❯ 1. SQLite", "  2. JSON file", "  Enter to select"]
+    note = "Alice merged PR #99 yesterday after CI passed. "
+    pad = "Checked every cache key across hosts. "
+    report = (note + pad * ((target_len // len(pad)) + 2))[:target_len]
+    assert len(report) == target_len
+    agent |= {"state": "waiting", "said": report, "tail": menu_tail, "typed": []}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["question"] == "Pick the storage for the menu"
+    assert not ask["typed_held"] and not any(o["held"] for o in ask["options"])
+    assert say(ask["seen"], key="1") == {"did": "sent"} and agent["typed"] == [("1", False)]
+
+    # When the long report actually offers to merge, the menu stays held on the Mac
+    offer_tail = " Everything is green. Shall I merge PR #7?"
+    merge_report = report[:target_len - len(offer_tail)] + offer_tail
+    assert len(merge_report) == target_len
+    agent |= {"state": "waiting", "said": merge_report, "tail": menu_tail, "typed": []}
+    held_ask = phone_center.workspace(WS)["ask"]
+    assert held_ask["question"] == "Pick the storage for the menu"
+    assert held_ask["typed_held"] and all(o["held"] for o in held_ask["options"])
+    assert say(held_ask["seen"], key="1")["did"] == "held" and agent["typed"] == []

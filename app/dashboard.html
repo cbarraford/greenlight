@@ -10477,9 +10477,14 @@ function dqRow(it, on, inRound){
   const dqExpKey = `dq:${it.id}:${h32(String(it.sig || ""))}`, dqFull = !!ui.fullAsk[dqExpKey];
   const dqClip = it.text ? (it.code ? (it.text.length > 1600 ? {text: it.text.slice(0, 1599) + "…", cut: true} : {text: it.text, cut: false}) : clipProse(it.text, 550)) : {text: "", cut: false};
   const dqAsk = !dqFull && dqClip.cut && !it.code && it.askHead && !plainAsk(dqClip.text).includes(it.askHead) ? it.askHead : "";
+  const dqClipLines = !it.context?.length && !dqFull && dqClip.cut && it.asker ? new Set(dqClip.text.split("\n").map(l => l.trim())) : null;
+  const pingCtx = dqClipLines
+    ? parseAskSections(askParts(it.asker).parts).facts.filter(([k, v]) => (k === "Stage" || k === "PR") && !dqClipLines.has(`${k}: ${v}`))
+    : [];
+  const rowCtx = it.context?.length ? it.context : pingCtx;
   return h("div", attrs, head,
     h("div", {class: "dqb"},
-      it.context?.length ? h("div", {class: "dqctx"}, ...ctxNodes(it.context)) : null,
+      rowCtx.length ? h("div", {class: "dqctx"}, ...ctxNodes(rowCtx)) : null,
       dqAsk ? h("p", {class: "dqask"}, dqAsk) : null,
       it.text && it.text !== it.title ? h(it.code ? "pre" : "p", {class: "dqx" + (dqFull ? " full" : "")}, dqFull || !dqClip.cut ? it.text : dqClip.text) : null,
       it.text && it.text !== it.title && dqClip.cut ? h("button", {type: "button", class: "rwyexp", id: "dq-more-" + h32(it.id), "aria-expanded": String(dqFull),

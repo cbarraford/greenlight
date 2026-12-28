@@ -2235,6 +2235,24 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     assert.ok((await page.textContent("#dq .dqsel .dqctx")).includes(noPrGoalQ), `Decision Queue without PR shows whole 180-char Goal at ${width}px`);
   }
   await page.setViewportSize({width: 1280, height: 900});
+
+  // Collapsed Decision Queue ping with a >600-char Goal still shows Stage and PR in .dqctx before Show more, without duplicating them after Show more
+  const hugeGoalQ = "HUGE_GOAL_PING: " + "Ensure every question carries complete context across every host and surface cleanly. ".repeat(8);
+  assert.ok(hugeGoalQ.length > 600);
+  const hugeGoalPing = {
+    id: "q-huge-goal", key: "@ask:huge-goal", kind: "agent-waiting", ws: ["guard-verifier-rm"], ts: t0 + 140,
+    text: `guard-verifier-rm: Choose a layout?\n\nGoal: ${hugeGoalQ}\nStage: Verified (stage 4 of 5)\nPR: #1160 (ready) · CI passed → main\n\nIts agent says: Should I keep append or block?`,
+    options: ["Keep append", "Use block"],
+  };
+  await page.evaluate(([p, q, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [q], approvals: []}); window.mc.queue(true) }, [{...guardPuck, agent: {state: "done", type: "codex", last: ""}}, hugeGoalPing, t0 + 140]);
+  const collapsedCtx = await page.textContent("#dq .dqsel .dqctx");
+  assert.ok(collapsedCtx.includes("Stage: Verified (stage 4 of 5)") && collapsedCtx.includes("PR: #1160 (ready) · CI passed → main"), `Collapsed long-goal ping shows Stage and PR in .dqctx, got: ${collapsedCtx}`);
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal(await page.locator("#dq .dqsel .dqctx").count(), 0, "Expanded ping drops .dqctx to avoid duplicating Stage and PR");
+  const expandedHuge = await page.textContent("#dq .dqsel .dqx");
+  assert.ok(expandedHuge.includes("Stage: Verified (stage 4 of 5)") && expandedHuge.includes("PR: #1160 (ready) · CI passed → main"));
+  await page.click("#dq .dqsel .rwyexp");
+  assert.ok((await page.textContent("#dq .dqsel .dqctx")).includes("Stage: Verified (stage 4 of 5)"), "Collapsing again restores Stage and PR in .dqctx");
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {
