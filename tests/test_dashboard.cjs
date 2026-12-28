@@ -1842,6 +1842,32 @@ test("Runway: a decision's icon keeps its size beside a goal too long for the ca
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+// what's open on Runway: the names of the open rows, how many lanes are drawn, and how many controls of the separate goal page there are (it is gone: never one)
+const rwyOpened = p => p.evaluate(() => [[...document.querySelectorAll("#main .rwy .rwyname[aria-expanded=true]")].map(e => e.textContent), document.querySelectorAll("#main .rwytrail").length, document.querySelectorAll("#rwy-back, #rwy-pause, .rwyt.parts").length]);
+test("Runway: there is no separate goal page: every way to open a change or a goal opens its row in the list", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    await p.evaluate(s => mc.update(s), runwaySnap());
+    await p.click("#rwy-goals");
+    const list = () => p.evaluate(() => [document.querySelector(".rwyhead h1").textContent, ...[...document.querySelectorAll(":is(li.rwytrack, .rwyrow) .rwyname")].map(e => e.textContent)]);
+    const all = await list(), find = async t => { await p.click("#q"); await p.keyboard.type(t); await p.waitForFunction(() => document.querySelector(".rwyundo[role=status]")) };
+    assert.deepEqual([...all.slice(1)].sort(), ["Part 1", "Pick a store", "Quiet one"]);
+    const ways = {
+      "a click on a change": ["Part 1", () => p.click("li.rwytrack .rwyname:has-text('Part 1')")],
+      "a click on a goal": ["Pick a store", () => p.click(".rwyt .rwyname:has-text('Pick a store')")],
+      "a click on a search match": ["Quiet one", async () => { await find("quiet"); await p.click(".rwyt .rwyname:has-text('Quiet one')") }],
+      "Enter in a search": ["Part 1", async () => { await find("part 1"); await p.keyboard.press("Enter") }],
+    };
+    for (const [way, [name, go]] of Object.entries(ways)) {
+      await go();
+      assert.deepEqual(await rwyOpened(p), [[name], 1, 0], way);
+      assert.deepEqual(await list(), all, `${way}: the list and its heading stay`);
+    }
+    await p.keyboard.press("Escape");
+    assert.deepEqual([await rwyOpened(p), await list()], [[[], 0, 0], all], "closed: the list, as it was");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a change opens in place, Esc closes it, and handing a goal over tells the app", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
@@ -1851,7 +1877,7 @@ test("Runway: a change opens in place, Esc closes it, and handing a goal over te
     assert.deepEqual(await p.$$eval("li.rwytrack.open", es => es.map(e => [e.querySelector(".rwysay").textContent, e.querySelector(".rwyline .d").className])), [["An agent is on it", "d"]], "its status, and a plain dot: on track");
     assert.equal(await p.locator(".rwyhead h1").count(), 1, "the list stays where it was");
     await p.keyboard.press("Escape");
-    assert.equal(await p.locator(".rwytrail").count(), 0);
+    assert.deepEqual(await rwyOpened(p), [[], 0, 0], "Esc closes the row");
     assert.equal(await p.evaluate(() => document.activeElement.textContent), "Part 1", "focus goes back to its row");
     await p.click("#rwy-goals");
     await p.click(".rwyt tbody tr:first-child .rwyc-by button");
@@ -1957,6 +1983,7 @@ test("Runway: one MR open in two workspaces is one part, and search works while 
     assert.deepEqual([await head(), await p.locator(".rwyhead p").count()], [before, 0], "a search narrows the lists, it doesn't say Chief drives nothing");
     await p.click(".rwyt .rwyname");
     assert.deepEqual([await p.textContent(".rwyrow.open .rwyname"), await p.evaluate(() => ui.q)], ["Pick a store", ""], "opening a match ends the search");
+    assert.deepEqual(await rwyOpened(p), [["Pick a store"], 1, 0], "the match's row, and only that");
     await p.evaluate(() => { ui.q = "nothing like it"; renderMain() });
     await p.evaluate(s => { ui.q = ""; mc.update(s) }, {...s, scanned: 2, pucks: [base, {...puck("base-copy", "Base", "waiting"), mr: base.mr}]});
     await p.click(".rwycard button:has-text('Answer…')");
@@ -2755,6 +2782,7 @@ test("Runway: search finds a change by what its row says, its question, Chief's 
     await p.evaluate(() => mc.floor("runway"));
     await q("solo"); await p.press("#q", "Enter");
     assert.deepEqual([await p.textContent(".rwytrack.open .rwyname"), await p.evaluate(() => ui.q)], ["Solo goal", ""], "Enter opens the first match");
+    assert.deepEqual(await rwyOpened(p), [["Solo goal"], 1, 0], "the match's row, and only that");
     // Searching a question while inside an open goal clears the goal, shows the question, and leaves #q focused no more
     await q("pelican"); await p.press("#q", "Enter");
     assert.deepEqual([await p.evaluate(() => [ui.q, ui.goal, document.activeElement.id !== "q"]), await p.locator(".rwycard", {hasText: "pelican"}).count()], [["", null, true], 1], "Enter on a question from inside a goal brings it up and moves focus out of #q");
@@ -2844,6 +2872,7 @@ test("Runway: the keys stay in the page when their control goes, and a goal's li
     assert.match(await p.textContent("#bar .back"), /Runway$/);
     await p.keyboard.press("Escape");
     assert.match(await focused(), /^tp-/, "back on the part it was opened from");
+    assert.deepEqual(await rwyOpened(p), [["Goal 30"], 1, 0], "in its row, still open");
     await p.keyboard.press("Escape");
     assert.equal(await p.evaluate(() => document.activeElement.textContent), "Goal 30");
     assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), top);
@@ -2881,6 +2910,7 @@ test("Runway: the floor bar goes up to it and back down to the Center view you l
     await main.close();
     const again = await open("main", st);
     assert.equal(await again.textContent("li.rwytrack.open .rwyname"), "Part 1", "the row that was open");
+    assert.deepEqual(await rwyOpened(again), [["Part 1"], 1, 0], "a relaunch opens that row, and only that");
     await again.evaluate(() => mc.floor("greenlight"));
     assert.equal(await again.getAttribute("#bar .seg button[data-view=list]", "aria-pressed"), "true", "its own Center view, not the other window's");
     const st3 = await third.evaluate(() => dashSnapState());
@@ -3259,7 +3289,7 @@ test("Runway: at 480px a long answer, title or name wraps inside its card and ro
       assert.equal(await p.locator(".rwycard button").filter({hasText: long}).count(), 1, "the whole answer is on it");
       assert.deepEqual(await over(), [], `the list, ${colorScheme}`);
       await p.click("li.rwytrack .rwyname:has-text('LongGoal')");
-      assert.equal(await p.locator(".rwytrail").count(), 1);
+      assert.deepEqual((await rwyOpened(p)).slice(1), [1, 0], "one row's lanes");
       assert.deepEqual(await over(), [], `a goal, ${colorScheme}`);
       assert.ok(await p.evaluate(() => { const w = q => document.querySelector("li.rwytrack.open " + q).getBoundingClientRect(), line = w(".rwyline"), say = w(".rwysay"); return w(".rwyt0").width > line.width / 2 && say.top >= line.bottom - 1 }), `an open row's whole name has the width, its status is under the line, ${colorScheme}`);
       await p.keyboard.press("Escape");
