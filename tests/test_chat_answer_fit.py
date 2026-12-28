@@ -146,8 +146,25 @@ def test_one_message_can_answer_two_questions_and_the_next_card_still_works(chie
 def test_a_mark_names_only_the_ids_after_its_own_word():
     both = "[question: answered 1a-1, replaced 2b-2]"
     assert (decisions._marked(both, "answered"), decisions._marked(both, "replaced")) == ({"1a-1"}, {"2b-2"})
+    for loose in ("not answered 1a-1", "answered 2b-2, still open 1a-1", "2b-2 answered, 1a-1 still open", "not replaced 1a-1", "answered"):
+        assert decisions._marked(f"Sure.\n[question: {loose}]", "answered") == decisions._marked(f"[question: {loose}]", "replaced") == set()
     assert decisions._marked("Sure.\n[question: answered 1a-1", "answered") == set()  # cut off: hidden, but no mark
     assert chat.asked_question("Mend it?\nOptions: Yes | No\n[question: answ") == "Mend it?\nOptions: Yes | No"
+
+
+@pytest.mark.parametrize(("before", "after", "counts"), [
+    ('```stage {"title": "Shed"}```\n', "", True), ("```echo hi``` ran.\n", "", True), ("```\nls\n```\n", "", True), ("~~~\n```\n~~~\n", "", True),
+    ("```\n```text\n", "\n```\n```", False), ("````\n```\n", "\n````", False), ("```\n", "", False)])
+def test_a_mark_counts_after_code_but_not_inside_it(before, after, counts):
+    assert decisions._marked(f"{before}[question: answered 1a-1]{after}", "answered") == ({"1a-1"} if counts else set())
+
+
+@pytest.mark.parametrize("what", ["answered", "replaced"])
+def test_a_mark_counts_after_a_stage_block_that_closes_on_its_last_line(chief, what):
+    chief("hello", PAINT)
+    rid = record("Paint")["id"]
+    chief("the blue one is nice", f'Done.\n```stage\n{{"title": "Shed"}}```\n[question: {what} {rid}]\n{FENCE}')
+    assert len(still_open()) == 1 and record("Paint")["answer"] == ("the blue one is nice" if what == "answered" else None)
 
 
 def card(start, answer):
@@ -177,6 +194,17 @@ def test_a_card_reply_or_a_mark_right_after_another_question_expired_still_count
         sent, _ = chief(message or pinned, reply.format(old["id"]))
         assert ("STALE QUESTION (" in sent) is bool(message)
         assert next(r for r in decisions.load() if r["id"] == old["id"])["answer"] == (message or "Leave it") and still_open() == []
+
+
+def test_an_option_typed_as_another_question_expires_is_left_for_chief_to_mark(chief, monkeypatch):
+    chief("hello", PAINT)
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_check_live_merge", lambda targets: False)
+        chief("what about the fence?", "Mend the fence?\nOptions: Today | Leave it")
+    rid = record("Paint")["id"]
+    sent, _ = chief(VOICE + "Leave it", lambda text: f"On it.\n[question: answered {rid}]")  # which one? Chief hears of both
+    assert "STALE QUESTION (" in sent and f"- {rid}: Paint the shed?" in sent
+    assert record("Paint")["answer"] == "Leave it" and still_open() == []
 
 
 def bind(start, **target):
@@ -228,6 +256,18 @@ def test_a_board_check_closes_only_the_question_that_moved(chief, monkeypatch, m
     sent, _ = chief("how is it going?")
     assert record(moved)["closed"] == "resolved: stale" and still_open() == [left]
     assert ("STALE QUESTION (" in sent) is (moved == "Mend")
+
+
+def test_a_question_left_after_a_board_check_is_still_checked_live(chief, monkeypatch):
+    ask(PAINT), ask(FENCE)
+    for start in ("Paint", "Mend"):
+        bind(start, worktree_id=start, branch="b")
+    board = dash.BoardAllow({w: identity(w, "other" if w == "Mend" else "b") for w in ("Paint", "Mend")})
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", board))
+    live(monkeypatch, "Mend")  # the shed's workspace is gone, and the board hasn't noticed
+    rid = record("Paint")["id"]
+    chief("the blue one is nice", f"On it.\n[question: answered {rid}]")
+    assert record("Paint")["closed"] == "resolved: stale" and record("Paint")["answer"] is None and still_open() == []
 
 
 def test_saving_a_new_question_drops_an_older_one_whose_workspace_moved(chief, monkeypatch):

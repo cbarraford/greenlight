@@ -3654,7 +3654,7 @@ def _refresh_question_unlocked(snapshot, text=""):
         # The question disappeared while we were waiting for the lock.
         return snapshot, SCOPE_SNAPSHOT, ""
     clear_stale_question_unlocked(ids)
-    return snapshot, None, stale_question_notice(reason)
+    return snapshot, snapshot if ids else None, stale_question_notice(reason)  # the ones left still need the live check
 
 
 def _live_question_status(snapshot, text):
@@ -3669,10 +3669,11 @@ def _live_question_status(snapshot, text):
             {r["id"] for r in older if live_question_status(snapshot, [r], seen) != "valid"})
 
 
-def open_questions_note(text, kind):
-    """What still waits for the user in this chat, and how Chief marks one done: only a clear pick closes a question by itself."""
+def open_questions_note(text, kind, stale=False):
+    """What still waits for the user in this chat, and how Chief marks one done: only a clear pick closes a question by itself,
+    and none does on a turn whose question went stale (_settle_question_unlocked)."""
     recs = decisions.load()
-    pick = decisions.chat_pick(text, recs, chat_identity())
+    pick = None if stale else decisions.chat_pick(text, recs, chat_identity())
     waiting = [r for r in decisions.open_chat(chat_identity(), recs) if r.get("id") and not (pick and r is pick[0])][-8:]
     if not waiting:
         return ""
@@ -3795,12 +3796,13 @@ def turn_source(text):
 def _settle_question_unlocked(request, reply):
     """The question this message answered, if any: its own clear pick, else what Chief's reply marks."""
     answered = None
+    reply = _STAGE_RE.sub("", reply or "")  # its closing ``` may share a line, which would read as code still open
     before = decisions.open_chat(chat_identity())
     if ((not request.kind and not request.stale_note)
             or decisions.reply_of(request.text).startswith(tuple(decisions.REPLY.values()))):
         answered = decisions.quiet("heard", request.text, chat=chat_identity())
     if before and not request.kind and not decisions.button_prompt(request.text):
-        if decisions.CHAT_MARK_RE.search(reply or ""):
+        if decisions.CHAT_MARK_RE.search(reply):
             answered = decisions.quiet("chat_marked", reply, request.text, chat=chat_identity()) or answered
         # no card to answer it on later: it goes with the reply after it
         if not request.stale_note and (plain := {r["id"] for r in before if r.get("id") and not r.get("options")}):
@@ -3826,7 +3828,7 @@ def _record_reply_unlocked(request, result, question, forge_current, live_target
         elif result_id is not False:
             saved = result_id
             status = "saved"
-            superseded_ids += decisions.quiet("chat_replaced", result.norm.reply, saved, chat=chat_identity()) or []
+            superseded_ids += decisions.quiet("chat_replaced", _STAGE_RE.sub("", result.norm.reply or ""), saved, chat=chat_identity()) or []
         else:
             status = "expired"
     elif os.path.exists(asked_path()):
@@ -3903,7 +3905,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         kind = decisions.turn_kind(text)
         if not compact:
             snapshot, stale_note = _prepare_answer(snapshot, text, kind, stale_note)
-        open_note = "" if compact else open_questions_note(text, kind)
+        open_note = "" if compact else open_questions_note(text, kind, bool(stale_note))
         request = _ChatRequest(text=text, prompt=prompt, compact=compact, verbose=verbose, stored=stored,
                                guard=watch_for_attachments(), snapshot=snapshot, stale_note=stale_note,
                                kind=kind, reservation=reservation, started_at=time.time(), open_note=open_note)

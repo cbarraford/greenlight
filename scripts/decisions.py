@@ -934,8 +934,8 @@ def open_chat(chat, recs=None):
 
 def chat_pick(message, recs=None, chat=None):
     """(question, answer) when a message clearly answers one of this chat's open questions: a reply on its card, or, typed or
-    spoken, exactly an option of the newest one (any case or closing
-    punctuation, but "Merge it?" asks back). Anything else is for Chief to mark."""
+    spoken, exactly an option of the newest one (any case or closing punctuation, but "Merge it?" asks back). Anything else is for
+    Chief to mark."""
     message = reply_of(message)
     if re.search(r'(?m)^\(Replying to your chat question #', message):
         return chat_reply_target(message, recs, chat)
@@ -1167,14 +1167,31 @@ def heard(message, chat=None):
 
 # Any `[question: …]` line, even a malformed or cut-off one: the app hides them all (StageProtocol.swift staged)
 CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:([^\]\n]*)(\]`?[ \t]*(?:\n|\Z)|\Z)", re.I | re.M)
-_FENCED_RE = re.compile(r"^[ \t]*(`{3,}|~{3,}).*?(?:^[ \t]*\1|\Z)", re.M | re.S)
+_AND = r"(?: ?(?:,|;|&|\band\b))* ?"
+_MARK_SAID = rf"(answered|replaced) ?:?((?:{_AND}#?[0-9a-f]+-[0-9a-f]+\b)+)"
+_MARK_RE = re.compile(rf"{_MARK_SAID}(?:{_AND}{_MARK_SAID})*", re.I)
+
+
+def _outside_code(text):
+    """The text without its fenced code blocks. One line that opens and closes its own backticks is no block."""
+    out, fence = [], ""
+    for line in text.split("\n"):
+        m = re.match(r"[ \t]*(`{3,}|~{3,})(.*)", line)
+        if not fence and m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        elif not fence:
+            out.append(line)
+        elif m and m[1].startswith(fence) and not m[2].strip():
+            fence = ""
+    return "\n".join(out)
 
 
 def _marked(reply, what):
-    """The ids a reply's closed marks name as `what`, one or several on a line. One shown in a code block is an example."""
-    said = [m[1] for m in CHAT_MARK_RE.finditer(_FENCED_RE.sub("", reply or "")) if m[2]]
-    named = [ids for mark in said for ids in re.findall(rf"\b{what}\b(.*?)(?=\b(?:answered|replaced)\b|\Z)", mark, re.I)]
-    return {i.lower() for ids in named for i in re.findall(r"[0-9a-f]+-[0-9a-f]+", ids, re.I)}
+    """The ids a reply's closed marks name as `what`, one or several on a line. A mark saying anything else ("not answered ID")
+    counts for nothing, and one shown in a code block is an example."""
+    said = [" ".join(m[1].split()) for m in CHAT_MARK_RE.finditer(_outside_code(reply or "")) if m[2]]
+    return {i.lower() for mark in said if _MARK_RE.fullmatch(mark) for word, ids in re.findall(_MARK_SAID, mark, re.I) if word.lower() == what
+            for i in re.findall(r"[0-9a-f]+-[0-9a-f]+", ids, re.I)}
 
 
 def chat_marked(reply, message, chat=None):

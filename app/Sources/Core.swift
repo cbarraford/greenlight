@@ -1725,14 +1725,17 @@ final class Core: ObservableObject {
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
         let q = t.isEmpty ? nil : openChatQuestion
-        let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
-        let justAsked = q != nil && replies.last?.options.isEmpty == false  // what comes right after a question may answer it
-        if !justAsked && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
+        // What Chief asked since you last said something: what you type next may answer it, and one without a card (it has no options,
+        // or it expired) is no older card's answer
+        let asked = msgs[(msgs.lastIndex { $0.role == .you } ?? -1).advanced(by: 1)...].last {
+            $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) && ($0.asksPlainly || $0.questionExpired || !$0.options.isEmpty)
+        }
+        let pick = asked?.options.isEmpty == true ? nil : q.flatMap { pickedOption($0.options, t) }
+        if (q == nil || asked == nil && pick == nil) && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
         // Typing one of its options answers it now. Anything else goes as it is: Chief says whether it was the answer (decisions.py chat_marked)
-        let asksElse = replies.last { $0.asksPlainly || !$0.options.isEmpty }?.asksPlainly == true  // a newer question, one without a card
-        if let q, fs.isEmpty, !asksElse, let o = pickedOption(q.options, t) { answer(q, o) } else { send(t, files: fs) }
+        if let q, let pick, fs.isEmpty { answer(q, pick) } else { send(t, files: fs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {

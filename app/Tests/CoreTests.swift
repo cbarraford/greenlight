@@ -1091,6 +1091,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                     onLine(#"{"e":"done","ok":true,"text":"Resetting remote.\n[chat: reset]"}"#)
                 case "plain question":
                     onLine(#"{"e":"done","ok":true,"text":"Want me to look at the gate?\n[screen]\nIt squeaks.","question_status":"saved","question_id":"1a-2b"}"#)
+                case "expired":
+                    onLine(#"{"e":"done","ok":true,"text":"Paint the gate?\nOptions: Today | Never","question_status":"expired"}"#)
                 default:
                     onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
                 }
@@ -1166,6 +1168,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               asked?.text.hasSuffix("It squeaks.") == true && savedAsk?.asksPlainly == true && xhSends.count == 1
               && xhSends[0].stdin.hasSuffix("today") && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
 
+        xh.input = "today"; xh.submit()  // the plain one is done with, so this is the card's again
+        check("core: once the question without a card is over, a typed option answers the older card",
+              xhSends.count == 2 && xhSends[1].stdin.contains("Replying to") && xh.questions[0].answer == "Today")
+
+        xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
+        replyMode = "expired"
+        xh.input = "how is the gate?"; xh.submit()
+        replyMode = "plain"; xhSends.removeAll()
+        xh.input = "today"; xh.submit()
+        check("core: an option typed after a question that expired as it was asked leaves the older card open",
+              xhSends.count == 1 && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
+
         // A board command runs at once while an older question waits, but goes to Chief right after one: it may be the answer
         var dwims = 0
         let sshBefore = sshOverride
@@ -1182,6 +1196,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.input = "park the two auth ones"; xh.submit()
         check("core: an open question holds back a board command only right after it was asked",
               ranAtOnce && dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("park the two auth ones"))
+        replyMode = "plain question"
+        xh.input = "and the gate?"; xh.submit()
+        xhSends.removeAll()
+        replyMode = "plain"
+        xh.input = "hold it"; xh.submit()
+        check("core: what looks like a board command right after a question without a card goes to Chief",
+              dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("hold it"))
+        xh.questions = [Question(text: "Merge #42?", options: ["merge", "hold"], ping: false)]
+        xh.input = "is it green?"; xh.submit()
+        xh.input = "hold"; xh.submit()
+        check("core: a card's option that is also a board command answers the card",
+              dwims == 1 && xh.questions[0].answer == "hold")
         sshOverride = sshBefore
         xh.questions = []
 
