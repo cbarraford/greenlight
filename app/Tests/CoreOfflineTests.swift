@@ -71,6 +71,24 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: true) == gl
           && windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: false) == nil
           && windowScope(paths: nil, repos: nil, shown: true) == nil && windowScope(paths: [], repos: nil, shown: true) == focusScope(["paths": [], "repos": []]))
+    let mark = "[question: answered 18f0a1-ab12]"
+    check("Chief's [question: …] lines are hidden, closed or still streaming, and never part of the text or the options",
+          staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.options == ["Yes", "No"]
+          && staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.shown == "Sure.\nMend it?"
+          && staged("Mend it?\nOptions: Yes | No\n`\(mark)`\n[hexes: selkie]").text == "Mend it?\nOptions: Yes | No"
+          && staged("Sure.\n[question: answ").text == "Sure." && staged("I'd write \(mark) there.").text == "I'd write \(mark) there.")
+    check("a [question: …] line between blank lines leaves one gap, and one inside a code block is an example that stays",
+          staged("Hi.\n\n\(mark)\n\nMend it?\nOptions: Yes | No").parts.shown == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\n\n\(mark)\n\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("So:\n```\n\(mark)\n```\nMend it?").text == "So:\n```\n\(mark)\n```\nMend it?"
+          && staged("Hi.\n[question: answ\nMend it?").text == "Hi.\n[question: answ\nMend it?"
+          && staged("So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\n\(mark)\nMend it?").text == "So:\n~~~~\n```\n~~~\n\(mark)\n~~~~\nMend it?"
+          && staged("```echo hi``` ran.\n\(mark)\nMend it?").text == "```echo hi``` ran.\nMend it?"
+          && staged("Here: ```stage\n{}\n```\n\(mark)\nMend it?").text == "Here: \nMend it?")
+    check("a typed answer is an option only when it is that option, whatever its case, spacing or closing punctuation",
+          pickedOption(["Blue, two coats", "Leave it"], " blue,  two coats. ") == "Blue, two coats"
+          && ["blue", "Leave it as it is", "", "?", "Leave it?"].allSatisfy { pickedOption(["Blue, two coats", "Leave it"], $0) == nil })
     let hp: [[String: Any]] = [["name": "acme/mr-5339", "mr": ["ref": "!5339", "title": "pending liquidity receipts"]], ["name": "selkie"], ["name": "mr-1802"]]
     check("hexes: Chief's [hexes: …] line, stripped and resolved; the model's picks only when the reply points at them",
           staged("Merge it.\nOptions: yes | no\n[hexes: selkie, !5339, nope]").hexes == ["selkie", "!5339", "nope"]
@@ -1259,6 +1277,20 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && ranReplies.count == 1 && firstArg(ranReplies[0])?["host"] as? String == "gone-host" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
               && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "gone-host")
         check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
+        // A button's prompt says it is one, so chat.py never takes it for an answer (decisions.py BUTTON)
+        let sshSaved = sshOverride
+        var toChief = [String]()
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("chat.py send") { toChief.append(stdin); onLine(#"{"e":"done","ok":true,"text":"ok"}"#) }
+            onExit(0)
+            return Process()
+        }
+        let heardBy = app.center(for: web).core
+        app.dashMessage(["cmd": "askChief", "text": "Why is twin stuck?"], from: web)
+        check("bridge: a dashboard button's prompt reaches Chief under the button note, and shows without it",
+              toChief.count == 1 && toChief[0].hasSuffix(buttonNote + "Why is twin stuck?")
+              && heardBy.msgs.last { $0.role == .you }?.text == "Why is twin stuck?")
+        sshOverride = sshSaved
         mock.reset()
         let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
         app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
