@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import WebKit
 
 func runSessionUnitTests(check: (String, Bool) -> Void) {
     // 1. SessionSnap round-trip (every field: floors, frames, min/zoom/FS, split, order, key, share, settings, inbox)
@@ -226,11 +227,12 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         }
         c.light = { _, _ in }
         var w = NSWindow()
-        func host(_ height: CGFloat, voice: Bool = false) {  // off screen, a scroll view's later content gets no key views: each state gets a window of its own
+        func host(_ height: CGFloat, voice: Bool = false, reduceMotion: Bool? = nil) {  // off screen, a scroll view's later content gets no key views: each state gets a window of its own
             w.orderOut(nil); w.contentView = nil
             w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
-            let view = NSHostingView(rootView: voice ? AnyView(StageTranscript(c: c)) : AnyView(ChatView(c: c)))
+            let root = voice ? AnyView(StageTranscript(c: c)) : AnyView(ChatView(c: c))
+            let view = NSHostingView(rootView: root.environment(\.reduceMotionOverride, reduceMotion))
             w.contentView = view
             w.orderBack(nil)  // SwiftUI makes its key views only in a window that's in
             view.layoutSubtreeIfNeeded()
@@ -241,8 +243,8 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         func strip() -> NSView? {  // the newest; it's the only control as wide as the conversation
             w.contentView.map(all)?.filter { String(describing: type(of: $0)) == "KeyViewProxy" && $0.frame.width > 300 }.max { $0.convert($0.bounds, to: nil).minY > $1.convert($1.bounds, to: nil).minY }
         }
-        func clickStrip(again: Bool = false, height: CGFloat = 640, voice: Bool = false) {  // its middle
-            if !again { host(height, voice: voice) }
+        func clickStrip(again: Bool = false, height: CGFloat = 640, voice: Bool = false, reduceMotion: Bool? = nil) {  // its middle
+            if !again { host(height, voice: voice, reduceMotion: reduceMotion) }
             guard let k = strip() else { return }
             let f = k.convert(k.bounds, to: nil)
             for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -260,13 +262,22 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             return (at, seen, at.height > 0 && seen.insetBy(dx: -1, dy: -1).contains(at))
         }
         var arrows: [Int] = []
-        UITestServer.runDemo(c, "record"); clickStrip()
-        let slim = c.run?.picked
+        UITestServer.runDemo(c, "record"); clickStrip(height: 330)
+        let slim = c.run?.picked, liveBelow = inSight()
+        check("session: the step picked under a live run scrolls into view: \(liveBelow)", slim == 1 && liveBelow.ok)
         c.run = nil; UITestServer.runDemo(c, "strip"); clickStrip()
         let full = c.run?.picked
-        if let k = strip() {  // the arrow keys, with the keys on the strip
+        var escCleared = false
+        if let k = strip() {  // the arrow keys and Escape, with the keys on the strip
             w.makeFirstResponder(k)
             RunLoop.main.run(until: Date().addingTimeInterval(0.2))  // SwiftUI's focus follows a turn later
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                             windowNumber: w.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53).map(w.sendEvent)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            escCleared = c.run?.picked == nil
+            clickStrip(again: true)  // re-pick step 3 before arrow test
+            w.makeFirstResponder(k)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             for (code, ch) in [(UInt16(123), NSLeftArrowFunctionKey), (123, NSLeftArrowFunctionKey), (124, NSRightArrowFunctionKey)] {
                 let s = String(UnicodeScalar(ch)!)
                 NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -275,11 +286,18 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
                 arrows.append(c.run?.picked ?? -1)
             }
         }
+        check("session: Escape closes a picked step on the time strip", escCleared)
         check("session: ← ← → on the time strip step along its bars: \(arrows)", arrows == [2, 1, 2])
         let began = c.run?.start
         if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }  // the real end of a run
-        check("session: a finished run's reply keeps when it began and how long it took", c.msgs.last?.start == began && began != nil && (c.msgs.last?.duration ?? 0) >= 85
-              && c.msgs.last?.steps.allSatisfy { $0.ok == true && $0.end != nil } == true && c.msgs.last?.failed == false)
+        let finishedSteps = c.msgs.last?.steps ?? []
+        check("session: a finished run's reply keeps when it began, how long it took, its picked step, and marks an unreturned step no result",
+              c.msgs.last?.start == began && began != nil && (c.msgs.last?.duration ?? 0) >= 85
+              && c.msgs.last?.picked == 2
+              && finishedSteps.count == 4
+              && finishedSteps.prefix(3).allSatisfy { $0.state == .done && $0.end != nil }
+              && finishedSteps.last?.state == .noResult && finishedSteps.last?.end != nil
+              && c.msgs.last?.failed == false)
         clickStrip(height: 330)  // so short that the step opens below the fold
         let reply = c.msgs.last?.picked, below = inSight()
         check("session: the step picked under a reply scrolls into view: \(below)", below.ok)
@@ -312,6 +330,144 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         for to in ["record", "strip"] { c.run = nil; UITestServer.runDemo(c, to); clickStrip(); phosphor.append(c.run?.picked ?? -1) }
         c.run = nil
         check("session: Phosphor's run card has the same strips to click: \(phosphor)", phosphor == [1, 3])
+        c.voice.look = was
+
+        // Issue #1178.4: clicking a TimeStrip with Reduce Motion enabled hits the bar drawn at c.now (not live Date())
+        do {
+            c.msgs = []
+            let rmStart = Date(timeIntervalSinceNow: -120)
+            let rmRun = Run("reduce-motion", on: c.chatHost)
+            rmRun.start = rmStart
+            rmRun.steps = [
+                Step(id: "rm0", title: "Long setup", detail: "", out: "", ok: true, start: rmStart, end: rmStart + 21),
+                Step(id: "rm1", title: "Quick check", detail: "", out: "", ok: true, start: rmStart + 21, end: rmStart + 25),
+                Step(id: "rm2", title: "Still running", detail: "", out: "", ok: nil, start: rmStart + 25, end: nil),
+            ]
+            rmRun.status = "Still running"
+            c.now = rmStart + 35  // at tick=35s, span=39.2s so midX=19.6s hits step 0 (whereas live 120s would hit step 2)
+            c.run = rmRun
+            clickStrip(reduceMotion: true)
+            let rmPicked = c.run?.picked
+            clickStrip(again: true)
+            let rmCleared = c.run?.picked == nil
+            c.run = nil
+            check("session: clicking a TimeStrip with Reduce Motion enabled uses the ticked time and toggles cleanly: \(rmPicked ?? -1)",
+                  rmPicked == 0 && rmCleared)
+        }
+
+        // Issue #1178 (Review 3 B1): Escape closes a picked step while the chat composer NSTextView has focus,
+        // without hijacking vim mode, history recall (hp >= 0), history search (hq != nil), or external text views.
+        do {
+            let sEsc = -9106
+            let escCore = Core(session: sEsc)
+            let prevVim = escCore.vim
+            defer {
+                escCore.vim = prevVim
+                ud.removeObject(forKey: Core.draftKey(sEsc))
+                ud.removeObject(forKey: Core.scrollKey(sEsc))
+                try? FileManager.default.removeItem(at: escCore.transcriptFile)
+                try? FileManager.default.removeItem(at: escCore.questionsURL)
+            }
+            escCore.light = { _, _ in }
+            escCore.vim = false
+            let app = App()
+            let escCenter = CenterWindowController(id: 91, core: escCore)
+            app.centers[91] = escCenter
+            let escWin = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: 640),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+            escWin.isReleasedWhenClosed = false
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 640))
+            escCenter.chat.frame = root.bounds
+            root.addSubview(escCenter.chat)
+            let outsideField = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+            root.addSubview(outsideField)
+            escWin.contentView = root
+            escWin.orderBack(nil)
+            defer { escWin.orderOut(nil); escWin.contentView = nil }
+            UITestServer.runDemo(escCore, "strip")
+            escCenter.chat.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+
+            let composerResponder: NSView? = all(escCenter.chat).first {
+                ($0 as? NSTextField)?.isEditable == true || ($0 as? NSTextView)?.isEditable == true
+            }
+            let focusedComposer = composerResponder.map { escWin.makeFirstResponder($0) } ?? false
+            let isComposerTV = (escWin.firstResponder as? NSTextView)?.isDescendant(of: escCenter.chat) == true
+
+            // Pick a step on the active run and close it via Escape with composer focused
+            escCore.run?.picked = 2
+            let clearedRun = app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
+
+            // Pick a step on a finished long reply and close it via Escape with composer focused
+            if let r = escCore.run { escCore.finish(r, ok: true, text: "Done.") }
+            escCore.msgs.last?.picked = 1
+            let clearedReply = app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == nil
+
+            // Vim mode: Escape must not hijack vim
+            escCore.msgs.last?.picked = 1
+            escCore.vim = true
+            let keptInVim = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            escCore.vim = false
+
+            // History recall (hp >= 0): Escape must not hijack history recall
+            escCore.hp = 0
+            let keptInHistory = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            escCore.hp = -1
+
+            // History search (hq != nil): Escape must not hijack Ctrl-R search
+            escCore.hq = "test"
+            let keptInSearch = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            escCore.hq = nil
+
+            // NSTextView outside chat: Escape must not clear chat's picked step
+            _ = escWin.makeFirstResponder(outsideField)
+            let isOutsideTV = escWin.firstResponder is NSTextView
+            let keptOutside = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+
+            // Dashboard WKWebView keeps Escape while focused, and resignDashboardForPickedStep(in:) hands Escape to only that Center's chat
+            let sEscB = -9107
+            let escCoreB = Core(session: sEscB)
+            defer {
+                ud.removeObject(forKey: Core.draftKey(sEscB))
+                ud.removeObject(forKey: Core.scrollKey(sEscB))
+                try? FileManager.default.removeItem(at: escCoreB.transcriptFile)
+                try? FileManager.default.removeItem(at: escCoreB.questionsURL)
+            }
+            escCoreB.light = { _, _ in }
+            let escCenterB = CenterWindowController(id: 92, core: escCoreB)
+            app.centers[92] = escCenterB
+            let escWinB = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: 640),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+            escWinB.isReleasedWhenClosed = false
+            let rootB = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 640))
+            escCenterB.chat.frame = rootB.bounds
+            rootB.addSubview(escCenterB.chat)
+            let dashWebB = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+            rootB.addSubview(dashWebB)
+            escWinB.contentView = rootB
+            escWinB.orderBack(nil)
+            defer { escWinB.orderOut(nil); escWinB.contentView = nil }
+            UITestServer.runDemo(escCoreB, "strip")
+            escCoreB.run?.picked = 1
+
+            let dashWeb = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+            root.addSubview(dashWeb)
+            _ = escWin.makeFirstResponder(dashWeb)
+            _ = escWinB.makeFirstResponder(dashWebB)
+            let webFocused = escWin.firstResponder is WKWebView && escWinB.firstResponder is WKWebView
+            let keptForWeb = !app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == 1
+            app.resignDashboardForPickedStep(in: escCoreB)
+            let otherUnchanged = escWin.firstResponder is WKWebView
+            let targetResigned = !(escWinB.firstResponder is WKWebView)
+            app.resignDashboardForPickedStep(in: escCore)
+            let webResigned = !(escWin.firstResponder is WKWebView)
+            let clearedAfterResign = app.handleChatEscape(in: escWin) && escCore.msgs.last?.picked == nil
+
+            check("session: Escape closes picked step while composer NSTextView has focus without hijacking vim, history, or external text views",
+                  focusedComposer && isComposerTV && clearedRun && clearedReply
+                  && keptInVim && keptInHistory && keptInSearch && isOutsideTV && keptOutside
+                  && webFocused && keptForWeb && otherUnchanged && targetResigned && webResigned && clearedAfterResign)
+        }
     }
 
     // 9. ChatScrollObserver: clearing chat cancels a pending savedScroll restore so later tall content stays at bottom

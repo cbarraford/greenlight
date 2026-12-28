@@ -130,6 +130,18 @@ final class Core: ObservableObject {
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
     @Published var stepInView: String?  // the step just picked on a time strip (PickedStep.place): the transcript scrolls to it
+    /// Closes any picked step on the active run or a reply's strip; returns true if a visible picked step was cleared.
+    @discardableResult
+    func clearPickedStep() -> Bool {
+        var cleared = false
+        if let r = run, r.picked != nil { r.picked = nil; cleared = true }
+        for m in msgs where m.picked != nil {
+            m.picked = nil
+            if m.duration >= RunLook.record { cleared = true }
+        }
+        if cleared { stepInView = nil }
+        return cleared
+    }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
@@ -2407,9 +2419,9 @@ final class Core: ObservableObject {
                 if !supersededSet.isEmpty {
                     closeSending(where: { !$0.ping && sameHost(askedOn($0), r.runHost) && $0.decisionID.map { supersededSet.contains($0) } == true }, as: "(superseded)")
                 }
-                let retired = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
+                _ = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
                 questions.append(q); chatQ = q
-                if retired { onQuestionsChanged() }
+                onQuestionsChanged()
             }
         }
         if ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)

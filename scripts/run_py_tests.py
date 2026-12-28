@@ -302,12 +302,10 @@ def _tree(pid):
     return tree
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):  # gone, or the pid is someone else's now
-        return False
-    return True
+def _alive(pid: int) -> bool:
+    from _gl.state_io import pid_alive
+
+    return pid_alive(pid, allow_eperm=False)
 
 
 def _stop_trees(procs, grace=2):
