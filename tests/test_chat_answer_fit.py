@@ -356,10 +356,12 @@ def test_a_mark_between_blank_lines_leaves_one_gap_and_one_in_code_stays():
 @pytest.mark.parametrize(("quoted", "question", "same"), [
     ("Done.\n\nShip?", "Ship?", True), ("Ship?", "Ship?", True), ("Now  ship\nit?", "Now ship it?", True), ("Do not ship?", "ship?", False),
     ("Do not\nship?", "ship?", False), ("Ship?", "Done.\n\nShip?", False), ("", "", True), ("Another?", "", False), ("", "Ship?", False),
-    ("Ship?\n\nOr hold?", "Ship?", False), ("abc" + " and on" * 40, "c" + " and on" * 40, True),
-    ("Go" + " and on" * 40, "and on" + " and on" * 39, True), ("Go.\n\nabc" + " and on" * 40, "c" + " and on" * 40, True), ("a b c", "c", False)])
+    ("Ship?\n\nOr hold?", "Ship?", False), ("abc" + " and on" * 142, "c" + " and on" * 142, True),
+    ("Go" + " and on" * 143, "and on" + " and on" * 142, True), ("Go.\n\nabc" + " and on" * 142, "c" + " and on" * 142, True),
+    ("Do not deploy" + " and on" * 60, "deploy" + " and on" * 60, False),  # a record this short was never cut
+    ("a b c", "c", False)])
 def test_a_quote_is_a_records_when_it_ends_with_all_of_it(quoted, question, same):
-    assert decisions._quotes(quoted, question) is same
+    assert decisions._quotes(quoted, {"question": question}) is same
 
 
 def test_the_answer_starts_where_the_quote_ends(home):
@@ -371,6 +373,8 @@ def test_the_answer_starts_where_the_quote_ends(home):
     assert said('All set.\n\nReady?")\nThe log says "ok")\nYes') == 'The log says "ok")\nYes'
     t0 = time.process_time()
     assert said("All " * 50000 + 'Ready!")\nYes') is None and said('x")\n' * 5000 + 'y")\nYes') is None
+    empty = ask("Options: Yes | No")
+    assert decisions.chat_reply_target(f'(Replying to your chat question #1@{empty}: "' + 'x")\n' * 20000 + "Yes", chat=chat.chat_identity()) is None
     assert time.process_time() - t0 < 2
 
 
@@ -387,11 +391,13 @@ def test_dismissing_a_card_closes_its_record_however_long_the_reply(home):
     ("The shed needs a colour.\n\n{mark}\n\nBlue for it?", "The shed needs a colour.\n\n\nBlue for it?"),  # an app from before the gap closed
     ("The fence is done.\n\nThe shed needs a colour.\n\n{mark}\n\nBlue for it?", "The fence is done.\n\nThe shed needs a colour.\n\nBlue for it?"),
     ("{mark}\n" + "The shed is old. " * 80 + "Blue for it?", "The shed is old. " * 80 + "Blue for it?"),  # the record keeps the last 1000
+    ("{mark}\n" + "x" * 1030 + "?\nOptions: " + "a" * 405 + " | " + "b" * 405, "x" * 1030 + "?"),  # its options count
 ])
 def test_a_tapped_option_closes_the_card_however_long_the_reply_above_it(chief, reply, quoted):
     chief("hello", PAINT)
     old = record("Paint")["id"]
-    chief("what's new?", reply.format(mark=f"[question: replaced {old}]") + "\nOptions: Blue | No")
+    asks = reply.format(mark=f"[question: replaced {old}]")
+    chief("what's new?", asks if "Options:" in asks else asks + "\nOptions: Blue | No")
     new = decisions.open_chat(chat.chat_identity())[-1]
     assert decisions.chat_reply_target(f'(Replying to your chat question #1@{new["id"]}: "Another one?")\nBlue') is None
     chief(f'(Replying to your chat question #1@{new["id"]}: "{quoted}")\nBlue')
