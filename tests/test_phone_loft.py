@@ -104,7 +104,42 @@ def test_a_goal_opens_its_workspaces_the_most_urgent_first_and_the_finished_last
 def test_what_isnt_a_goal_of_yours_stays_out():
     out = loft(puck("parked", hidden=True), puck("review", mr={"role": "review"}), puck("closed", mr={"state": "closed"}), puck("none", goal=""),
                puck("kept", hidden=True, full_send=True))
-    assert [g["title"] for g in out["goals"]] == ["Do kept"]
+    assert [(g["title"], g["kind"], g["say"]) for g in out["goals"]] == [
+        ("Do kept", "needs", "Parked. Nothing happens until you unpark it")]
+
+
+def test_parked_and_waiting_wording_matches_mac():
+    same = {"ref": "#19", "iid": 19, "target_branch": "main"}
+    hand_parked = puck("pk", "quiet", hidden=True, full_send=True, mr=same)
+    auto_wait = puck("aw", "queued", hidden=True, auto_parked=True, full_send=True, owner="dependency", action="parked until #12 merges", mr=same)
+    [g] = loft(hand_parked, auto_wait)["goals"]
+    assert (g["kind"], g["say"]) == ("track", "Waiting on #12 to merge")
+
+    # A real open question on another copy beats a hand-parked Chief copy, regardless of puck order
+    asked_copy = puck("asked", "needs", full_send=False, mr=same)
+    qs = [{"id": "q-park", "workspace": "asked", "repo": "acme/shop"}]
+    for ps in ((hand_parked, asked_copy), (asked_copy, hand_parked)):
+        [g2] = loft(*ps, questions=qs)["goals"]
+        assert (g2["kind"], g2["say"], g2["parts"][0]["workspace"]) == ("needs", "Waiting on your answer", phone_loft.ws_id(asked_copy))
+
+    # A non-parked undriven "raised" copy surfaces as "move" beside a driven working copy; a hidden auto-parked one does not
+    driven = puck("driven", "working", full_send=True, mr=same)
+    raised = puck("raised", "raised", full_send=False, action="Merge it", mr=same)
+    [g3] = loft(driven, raised)["goals"]
+    assert (g3["kind"], g3["say"], g3["parts"][0]["workspace"]) == ("move", "Merge it", phone_loft.ws_id(raised))
+    hidden_raised = puck("h_raised", "raised", full_send=True, hidden=True, auto_parked=True, action="Merge it", mr=same)
+    [g4] = loft(driven, hidden_raised)["goals"]
+    assert (g4["kind"], g4["parts"][0]["workspace"]) == ("track", phone_loft.ws_id(driven))
+
+    sib = puck("sib", full_send=True, full_send_status="Waiting on sibling · stacked on base (#12), which an agent is still changing")
+    dec = puck("dec", "queued", full_send=True, deciding=True)
+    again = puck("again", "raised", full_send=True, action="same situation as last run")
+    by_title = {g["title"]: (g["kind"], g["say"]) for g in loft(sib, dec, again)["goals"]}
+    assert by_title == {
+        "Do sib": ("track", "Waiting on #12, which an agent is still changing"),
+        "Do dec": ("track", "Chief is deciding"),
+        "Do again": ("move", "An agent already tried this once. Try again?"),
+    }
 
 
 def test_shipped_and_decided_hold_only_whats_recent():
@@ -135,8 +170,14 @@ def test_a_week_of_merges_and_none_that_failed():
     def iso(at):
         return datetime.datetime.fromtimestamp(at, datetime.UTC).isoformat().replace("+00:00", "Z")
     out = loft(merged("a", mr={"merged_at": iso(NOW - 6 * 86400)}), merged("bb", activity=[{"kind": "merge", "ts": NOW - 8 * 86400}]),
-               merged("ccc", activity=[{"kind": "merge", "ts": NOW - 60, "ok": False}]), merged("dddd", activity=[{"kind": "merge", "ts": NOW - 60}]))
-    assert [(s["title"], s["at"]) for s in out["shipped"]] == [("Do dddd", NOW - 60), ("Do a", NOW - 6 * 86400)]
+               merged("ccc", activity=[{"kind": "merge", "ts": NOW - 60, "ok": False}]), merged("dddd", activity=[{"kind": "merge", "ts": NOW - 60}]),
+               merged("eeeee", mr={"merged_at": iso(NOW - 300), "ref": "", "iid": 55}, activity=[{"kind": "merge", "ts": NOW - 10}]),
+               merged("ffffff", activity=[{"kind": "merge", "ts": "bad"}, {"kind": "merge", "ts": float("inf")}]))
+    assert [(s["id"], s["title"], s["at"]) for s in out["shipped"]] == [
+        ("acme/shop #4", "Do dddd", NOW - 60),
+        ("acme/shop !55", "Do eeeee", NOW - 300),  # mr.merged_at wins over merge activity, matching Mac mergedTs
+        ("acme/shop #1", "Do a", NOW - 6 * 86400),
+    ]
 
 
 def test_reviews_and_automations_are_no_goals_and_a_step_that_runs_itself_needs_nobody():

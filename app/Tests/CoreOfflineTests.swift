@@ -204,6 +204,50 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let cut = Msg(.greenlight, "Stopped."); cut.failed = true; cut.steps = [st(0, 5), st(5, nil)]; cut.steps[1].end = t0 + 40  // as saved before a reply closed its steps
         let cutSteps = Msg(cut.saved).steps
         check("a stopped reply saved with its last step open doesn't load as still running", cutSteps.map(\.ok) == [true, false] && cutSteps[1].end == t0 + 40 && cutSteps[1].out == "interrupted")
+        // Issue #1178.2: an open step under a successful reply ends as "no result" (ok == nil, end != nil), including across JSON save/reload
+        var openUnderOk = st(5, nil); openUnderOk.title = "Check status"
+        let closedOk = openUnderOk.closed(ok: true, at: t0 + 25)
+        let okReply = Msg(.greenlight, "All set."); okReply.steps = [st(0, 5), closedOk]; okReply.start = t0; okReply.duration = 40
+        let reloadedOk = (try? JSONEncoder().encode(okReply.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        let legacyOpen = Msg(.greenlight, "Old ok."); legacyOpen.steps = [st(0, 5), st(5, nil)]
+        let reloadedLegacyOk = Msg(legacyOpen.saved)
+        check("step closed under a successful reply stays no result (not done) across save/reload, while done/failed steps keep their status",
+              closedOk.ok == nil && closedOk.end == t0 + 25 && closedOk.state == .noResult && !closedOk.isRunning && closedOk.isNoResult
+              && reloadedOk?.steps.map(\.state) == [.done, .noResult]
+              && reloadedOk?.steps[1].end == t0 + 25
+              && reloadedLegacyOk.steps.map(\.state) == [.done, .noResult]
+              && CardStack.order([st(0, 1), closedOk, st(6, nil)]) == [0, 1, 2])
+        // Issue #1178.1: TimeStrip VoiceOver value announces step state and duration both when picked and in summary form
+        var failStep = st(0, 9); failStep.title = "Run checks"; failStep.ok = false
+        var runStep = st(25, nil); runStep.title = "Wait on CI"
+        let voSteps = [failStep, closedOk, runStep]
+        let voFail = TimeStrip.accessibilitySummary(steps: voSteps, picked: 0, start: t0, end: nil, now: t0 + 40)
+        let voNoRes = TimeStrip.accessibilitySummary(steps: voSteps, picked: 1, start: t0, end: nil, now: t0 + 40)
+        let voRun = TimeStrip.accessibilitySummary(steps: voSteps, picked: 2, start: t0, end: nil, now: t0 + 40)
+        let voAll = TimeStrip.accessibilitySummary(steps: voSteps, picked: nil, start: t0, end: nil, now: t0 + 40)
+        check("time strip: VoiceOver value announces state and duration for picked steps and summary",
+              voFail.contains("Run checks") && voFail.contains("Failed") && voFail.contains("9s")
+              && voNoRes.contains("Check status") && voNoRes.contains("No result") && voNoRes.contains("20s")
+              && voRun.contains("Wait on CI") && voRun.contains("Running") && voRun.contains("15s")
+              && voAll.contains("3 steps") && voAll.contains("1 failed") && voAll.contains("1 running") && voAll.contains("1 no result") && voAll.contains("40s"))
+        // Issue #1178.3: Run.reply preserves picked step index (when in bounds) onto the finished reply
+        let pickedRun = Run("demo", on: "local"); pickedRun.steps = [st(0, 5), st(5, 10)]; pickedRun.picked = 1
+        let oobRun = Run("demo", on: "local"); oobRun.steps = [st(0, 5)]; oobRun.picked = 9
+        check("run reply: preserves valid picked step index and drops out-of-bounds index",
+              pickedRun.reply("Done", ok: true).picked == 1 && oobRun.reply("Done", ok: true).picked == nil)
+        // Issue #1178 (Review 3 B2): failed bar hatch stays off titled bar labels (>= 4.5:1 contrast) and spans full untitled bars
+        let titledBar = CGRect(x: 10, y: 0, width: 120, height: 28)
+        let slimBar = CGRect(x: 10, y: 7, width: 48, height: 10)
+        let titledHatch = TimeStrip.failedHatchRect(box: titledBar, hasTitle: true)
+        let untitledHatch = TimeStrip.failedHatchRect(box: slimBar, hasTitle: false)
+        let failedTitleClip = TimeStrip.titleClipRect(box: titledBar, failed: true)
+        let normalTitleClip = TimeStrip.titleClipRect(box: titledBar, failed: false)
+        check("time strip: failed bar clips hatch to trailing band off titled label and keeps full hatch on untitled bars",
+              untitledHatch == slimBar
+              && titledHatch == CGRect(x: titledBar.maxX - TimeStrip.failedHatchBand, y: titledBar.minY, width: TimeStrip.failedHatchBand, height: titledBar.height)
+              && !failedTitleClip.intersects(titledHatch)
+              && titledHatch.minX - failedTitleClip.maxX == 4
+              && normalTitleClip == titledBar.insetBy(dx: 6, dy: 0))
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         check("time strip: a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
     }

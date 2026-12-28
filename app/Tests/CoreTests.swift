@@ -956,12 +956,26 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.ping(#"{"resolve_record": "l1-dec-1", "reason": "answered", "answered": "Yes, deploy L1", "chat": "chat-1"}"#)
     let l1ChatRetired = forwardedRIDs.contains("l1-dec-1")
         && l1C.questions.first { $0.decisionID == "l1-dec-1" }?.answer == "Yes, deploy L1" && l1C.waiting.isEmpty
+    // Issue #1177.1: when retireRecord retires the old copy before Core.finish appends its replacement, onQuestionsChanged still fires
+    mainC.questions = []
+    var preRetiredQ = Question(text: "Ship build?", options: ["Ship", "Hold"], ping: false, kind: "chat")
+    preRetiredQ.host = host; preRetiredQ.decisionID = "pre-retire-1"
+    mainC.questions.append(preRetiredQ)
+    var waitingSnapshots = [Int]()
+    mainC.onQuestionsChanged = { waitingSnapshots.append(mainC.waiting.count) }
+    let didRetire = mainC.retireRecord("pre-retire-1", on: host, answer: nil, reason: "superseded", dismissed: false, superseded: true)
+    mainC.finish(Run("pre-retire-2", on: host), ok: true,
+                 text: "Ship build now?\nOptions: Ship | Hold",
+                 questionStatus: "saved", questionID: "pre-retire-2",
+                 supersededQuestionIDs: ["pre-retire-1"])
+    let finishNotifiedAfterPreRetire = didRetire && waitingSnapshots == [0, 1]
+        && mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "pre-retire-2"
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
     check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
           && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledKeptSeparate && delayedDidNotSuppressFresh && queuedFailedReopened
           && distinctKept && exactRepeatDeduped
-          && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
+          && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && finishNotifiedAfterPreRetire && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)
     mainC.choose(msgWithOpts, "a")
@@ -2632,6 +2646,35 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         check("UITestServer: watchdog classifies owner exit, missing socket, and idle timeout and filters only gl-uitest-* tmux sockets",
               wdHealthy && wdOwnerDead && wdSocketGone && wdIdle && wdIdleOff
               && wdSocks == ["gl-uitest-abcd1234", "gl-uitest-abcd1234-remote"] && wdRealSocks.isEmpty)
+
+        // Issue #1184.1: handleClient stamps lastActivity both on arrival and after replying so slow RPCs do not consume idle time
+        do {
+            var fds: [Int32] = [-1, -1]
+            let paired = socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0
+            defer { if fds[0] >= 0 { close(fds[0]) } }
+            let srv = UITestServer(app: App(), socketPath: "/tmp/gl-uitest-activity-\(UUID().uuidString).sock")
+            var arrivalStamp: Date?
+            srv.requestHandlerOverride = { _, done in
+                arrivalStamp = srv.lastActivityDate
+                Thread.sleep(forTimeInterval: 0.15)
+                done(["ok": true])
+            }
+            let payload = Data("{\"op\":\"ping\"}\n".utf8)
+            if paired {
+                payload.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { _ = write(fds[0], base, raw.count) }
+                }
+                _ = shutdown(fds[0], SHUT_WR)
+                srv.handleClient(fds[1])  // handleClient owns and closes fds[1]
+            }
+            var replyBuf = [UInt8](repeating: 0, count: 256)
+            let n = paired ? read(fds[0], &replyBuf, replyBuf.count) : 0
+            let replyStr = n > 0 ? String(decoding: replyBuf.prefix(n), as: UTF8.self) : ""
+            let afterStamp = srv.lastActivityDate
+            let stampedAfterReply = arrivalStamp.map { afterStamp.timeIntervalSince($0) >= 0.10 } ?? false
+            check("UITestServer: handleClient re-stamps lastActivity after replying so slow RPCs do not consume idle timeout",
+                  paired && stampedAfterReply && replyStr.contains("\"ok\":true"))
+        }
 
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()
