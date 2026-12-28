@@ -1035,24 +1035,26 @@ def test_ping_survives_damaged_last_json_field_by_type_sweep(isolated_home: Path
 
 def test_damaged_last_json_ignores_non_text_project_and_keeps_healthy_twins(isolated_home: Path) -> None:
     last_file = isolated_home / "last.json"
+    expected_context = (
+        "\n\nGoal: ship it\nStage: threads (stage 5 of 7)\n"
+        "PR: #1 · 1 unresolved thread · verify fail → main\n\n"
+        "If you pick:\n- Leave it: Nothing happens until you or an agent changes something.\n\n"
+        "https://github.com/acme/widgets/pull/1"
+    )
     for bad_project in (["acme/widgets"], {"repo": "widgets"}, 123):
         _reset_ping_state(isolated_home)
         last_file.write_text(json.dumps({"rows": [{**_damaged_row_fixture("widgets"), "project": bad_project}, _damaged_row_fixture("gadgets")]}))
         res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
         assert res and res.get("asked")
         rec = decisions.load()[-1]
-        # Single-workspace pings now append structured Goal/Stage/PR context after the exact headline line.
-        assert rec["question"].splitlines()[0] == "dark-mode: reply?"
-        assert "Goal: ship it" in rec["question"]
+        assert rec["question"] == "dark-mode: reply?" + expected_context
         assert rec["repo"] is None
 
     _reset_ping_state(isolated_home)
     last_file.write_text(json.dumps({"rows": [_damaged_row_fixture("widgets"), _damaged_row_fixture("gadgets"), None, {"id": ["bad"], "name": 99}]}))
     res = greenlight.ping("dark-mode: reply?\nOptions: Reply | Skip", "widgets-id", ["widgets-id"], "threads", dedupe=False)
     assert res and res.get("asked")
-    rec2 = decisions.load()[-1]
-    assert rec2["question"].splitlines()[0] == "dark-mode (widgets): reply?"
-    assert "Goal: ship it" in rec2["question"]
+    assert decisions.load()[-1]["question"] == "dark-mode (widgets): reply?" + expected_context
 
 
 @pytest.mark.usefixtures("signed_in_agents")

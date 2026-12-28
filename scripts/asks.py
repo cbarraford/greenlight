@@ -920,7 +920,7 @@ def _say_back(rec, row, act, why, fresh=False):
             if fullsend.is_member(row):
                 return None  # _recover_local asks under the current key (never under the stale publish@ key)
             notice_key = f"@stuck:{row.get('card') or row['name']}:stale-answer:{rec['id']}"
-            return greenlight.ping(text, notice_key, [row["id"]], rec.get("kind"), ask=True, dedupe=False)
+            return greenlight.ping(text, notice_key, [row["id"]], "stale-answer", ask=True, verbatim=True, dedupe=False)
         return greenlight.ping(text, rec.get("key"), [row["id"]], rec.get("kind"), ask=True, dedupe=False)
     opts = "" if rec.get("acts") or not rec.get("options") else f"\nOptions: {' | '.join(rec['options'])}"
     base = _strip_say_back(rec["question"])
