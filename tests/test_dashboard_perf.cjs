@@ -1049,7 +1049,34 @@ test("renderRunway skips full .rwy DOM rebuild on unchanged scan refreshes and u
       s4.pucks[0]._runHost = "box2";
       mc.update(s4);
       const hostSwapped = main.querySelector(":scope > .rwy") !== rwy3;
-      return {unchanged, changed, hostSwapped};
+
+      // Open the track row and verify full_send_flow.rounds increments refresh #fs-flow while volatile flow.at alone does not.
+      const s5 = structuredClone(s4);
+      s5.rev = "rwy:5";
+      s5.pucks[0].activity = [{ts: baseSnap.scanned - 100, kind: "stage", summary: "mr_open -> ci_green (ci)"}];
+      s5.pucks[0].full_send_flow = {state: "working", at: baseSnap.scanned, start: baseSnap.scanned - 120, windows: [[baseSnap.scanned - 120, "working"]], rounds: {verify_fail: 1}};
+      ui.goal = fsTwin(s5.pucks[0]);
+      mc.update(s5);
+      const rwy5 = main.querySelector(":scope > .rwy");
+      const flowBefore = main.querySelector("#fs-flow")?.textContent || "";
+
+      const s6 = structuredClone(s5);
+      s6.rev = "rwy:6";
+      s6.pucks[0].full_send_flow.at = baseSnap.scanned + 10;
+      mc.update(s6);
+      const sameOnVolatileAt = main.querySelector(":scope > .rwy") === rwy5;
+
+      const s7 = structuredClone(s6);
+      s7.rev = "rwy:7";
+      s7.pucks[0].full_send_flow.rounds = {verify_fail: 2};
+      mc.update(s7);
+      const roundsUpdated = {
+        rebuilt: main.querySelector(":scope > .rwy") !== rwy5,
+        flowBefore,
+        flowAfter: main.querySelector("#fs-flow")?.textContent || "",
+      };
+      ui.goal = null;
+      return {unchanged, changed, hostSwapped, sameOnVolatileAt, roundsUpdated};
     } finally {
       document.createElement = origCreate;
     }
@@ -1057,6 +1084,10 @@ test("renderRunway skips full .rwy DOM rebuild on unchanged scan refreshes and u
   assert.deepEqual(res.unchanged, {created: 0, sameRwy: true, sameTrack: true, sameMerged: true});
   assert.deepEqual(res.changed, {rebuilt: true, title: "Ship feature v2"});
   assert.equal(res.hostSwapped, true, "swapping _runHost with identical text must rebuild .rwy");
+  assert.equal(res.sameOnVolatileAt, true, "volatile full_send_flow.at tick must not bust runwaySig");
+  assert.equal(res.roundsUpdated.rebuilt, true, "incrementing full_send_flow.rounds must rebuild open Runway row");
+  assert.ok(res.roundsUpdated.flowBefore.includes("1 verification round"), res.roundsUpdated.flowBefore);
+  assert.ok(res.roundsUpdated.flowAfter.includes("2 verification rounds"), res.roundsUpdated.flowAfter);
 });
 
 (async () => {

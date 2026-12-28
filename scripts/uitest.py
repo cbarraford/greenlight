@@ -1633,7 +1633,7 @@ def _reap_session_processes(
 
 STALE_UITEST_GRACE_SECS = 60.0
 STALE_UITEST_MAX_AGE_SECS = 3600.0
-_UITEST_ROOT_RE = re.compile(r"^(gl-uitest-[0-9a-f]{8})-[a-z0-9_]{8}$")
+_UITEST_ROOT_RE = re.compile(r"^(gl-uitest-[0-9a-f]{8})-[a-z0-9_]{8}\Z")
 
 
 def _socket_reachable(sock_path: Path) -> bool:
@@ -1678,7 +1678,7 @@ def _has_uitest_marker(entry: Path, sid_prefix: str) -> bool:
                     try:
                         if Path(raw_root).resolve() != entry.resolve():
                             return False
-                    except OSError:
+                    except (OSError, RuntimeError):
                         return False
                     return True
                 if parsed.get("tmux_socket") == sid_prefix:
@@ -1716,7 +1716,7 @@ def _is_stale_uitest_candidate(
         if entry.resolve() in protected:
             return False
         age = now - entry.stat().st_mtime
-    except OSError:
+    except (OSError, RuntimeError):
         return False
     if age < eff_grace:
         return False

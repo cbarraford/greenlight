@@ -1889,6 +1889,29 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
     )
     os.utime(copied_short_backup, (now - 7200.0, now - 7200.0))
 
+    # Symlink loop inside meta.json root (raises RuntimeError on Python <= 3.12; 3.13+ returns path unresolved) must preserve that dir and not abort cleanup.
+    loop_dir = _mk("gl-uitest-deadbeef-loop0001", 7200.0, meta=False)
+    loop_a = loop_dir / "a"
+    loop_b = loop_dir / "b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    (loop_dir / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(loop_a), "tmux_socket": "gl-uitest-deadbeef"}))
+    os.utime(loop_dir, (now - 7200.0, now - 7200.0))
+
+    # Exercise RuntimeError on Path.resolve() directly so Python 3.13+ also covers the handler.
+    orig_resolve = Path.resolve
+
+    def _resolve_loop_raises(self: Path, strict: bool = False) -> Path:
+        if self == loop_a:
+            raise RuntimeError("Symlink loop from test")
+        return orig_resolve(self, strict=strict)
+
+    with mock.patch.object(Path, "resolve", _resolve_loop_raises):
+        assert uitest._has_uitest_marker(loop_dir, "gl-uitest-deadbeef") is False
+
+    # Trailing newline in dir name must not match _UITEST_ROOT_RE (\Z vs $).
+    newline_dir = _mk("gl-uitest-deadbeef-nl000001\n", 7200.0, meta=True)
+
     symlink_target = tmp_path / "real-target"
     symlink_target.mkdir()
     symlink_dir = tmp_path / "gl-uitest-c0000008-h8i9j0k1"
@@ -1921,7 +1944,7 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
     for kept in (
         building_empty, fresh_meta, live_pid_dir, ps_failed_dir, excluded_dir, unrelated_dir,
         shots_dir, backup_dir, nonempty_markerless, bogus_meta_dir, copied_long_backup, copied_short_backup,
-        symlink_dir, symlink_target,
+        loop_dir, newline_dir, symlink_dir, symlink_target,
     ):
         assert kept.exists(), f"{kept.name} should have been preserved"
 

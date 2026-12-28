@@ -6001,7 +6001,7 @@ function fsPanel(all, old){  // the selected workspace's log, or every workspace
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     ...fsTrail(p, all)], old);
 }
-const fsFlowSig = f => f ? [f.state || "", arr(f.windows), f.published || 0, f.unpublished_since || 0, f.attempts || 0, num(f.repeats)] : null;
+const fsFlowSig = f => f ? [f.state || "", arr(f.windows), f.published || 0, f.unpublished_since || 0, num(f.start), f.attempts || 0, num(f.repeats), f.rounds || null] : null;
 function fsPanelSig(all){
   const min = Math.floor(Date.now() / 60000);
   const p = ui.fsSel && fsFind(ui.fsSel, all);
