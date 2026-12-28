@@ -448,3 +448,59 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     before = len(host.sent)
     tick(now + 120)
     assert len(host.sent) == before + 1 and host.sent[-1][2]["question"] == asked["id"]
+
+
+def test_partial_closure_retry_and_mixed_mapping_batch_boundary(host, monkeypatch):
+    # 1. Partial closure + failed replacement: a+ owns [qa, qb]; qb reopens as qb#1; qa closes, qb alert fails, then retry succeeds
+    now = time.time()
+    ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "q1"})
+    tick(now)
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q2?", "ping", "w1", [], "agent-stuck") | {
+            "id": "q2", "attention": {"why": "blocking", "ts": int(now), "stuck": ["w2", "w3"], "origin": "q1", "reminded": int(now) + 10}})
+    tick(now + 10)  # told=["q1+"], ids={"q1": ["q1", "q2"]}
+    with decisions.book() as recs:
+        recs[1]["attention"] = {"why": "blocking", "ts": int(now + 20), "stuck": ["w2"], "origin": "q2#1"}
+    calls = 0
+
+    def fail_second(url, headers, body):
+        nonlocal calls
+        calls += 1
+        host.sent.append((url, headers, json.loads(body)))
+        return (500, "{}") if calls == 2 else (200, "")
+
+    monkeypatch.setattr(phone_push, "_curl", fail_second)
+    tick(now + 20)
+    assert host.sent[-2][2]["closed"] == ["q1"]  # only dead q1 closed; q2 kept under q1+ after alert failed
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["told"] == ["q1+"]
+        assert doc["devices"][0]["push"]["ids"] == {"q1": ["q2"]}
+    monkeypatch.setattr(phone_push, "_curl", lambda u, h, b: (host.sent.append((u, h, json.loads(b))) or (200, "")))
+    tick(now + 20 + phone_push.RETRY_SECS)
+    assert host.sent[-1][2]["question"] == "q2"
+    with phone_api._devices() as doc:
+        assert doc["devices"][0]["push"]["told"] == ["q2#1"]
+        assert doc["devices"][0]["push"]["ids"] == {"q2#1": ["q2"]}
+    settle(2)
+    tick(now + 100)
+    assert host.sent[-1][2]["closed"] == ["q2"]
+
+    # 2. MAX_IDS closure batch fills before mixed mapping qa+ -> [qa, qb]; qb reopens as qb#1 then is superseded by qc:
+    # next tick closes ONLY dead qa and never retracts still-active qb
+    host.sent.clear()
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0]["push"]["told"] = [f"old{i}" for i in range(phone_push.MAX_IDS)] + ["qa+"]
+        doc["devices"][0]["push"]["ids"] = {"qa": ["qa", "qb"]}
+    ask(10, key="wb", attention={"why": "blocking", "ts": int(now + 200), "stuck": ["w2"], "origin": "qb#1"})
+    with decisions.book() as recs:
+        recs[-1]["id"] = "qb"
+    tick(now + 200)
+    assert len(host.sent[0][2]["closed"]) == phone_push.MAX_IDS and host.sent[1][2]["question"] == "qb"
+    with phone_api._devices() as doc:
+        assert "qa" not in doc["devices"][0]["push"].get("ids", {})  # qb stripped, leaving default qa -> [qa]
+    with decisions.book() as recs:
+        recs[-1]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET qc?", "ping", "wb", [], "agent-stuck") | {"id": "qc"})
+    tick(now + 210)
+    assert host.sent[-1][2]["closed"] == ["qa"]  # never retracts qb while qc inherits qb#1

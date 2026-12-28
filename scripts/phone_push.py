@@ -160,7 +160,7 @@ def _stale_closures(told: list[str], ids: dict[str, list[str]], open_origins: se
 
 
 def _retire_replaced(told: list[str], ids: dict[str, list[str]], new: list[tuple[str, str]]) -> list[str]:
-    """Drop initial tags replaced by a reminder `+` and older generations replaced by a reopened origin."""
+    """Drop initial tags replaced by a reminder `+` and strip record ids taken over by a newer reopened origin."""
     replaced = {tag.rstrip("+") for tag, _ in new if tag.endswith("+")}
     new_origin_by_rid = {rid: tag.rstrip("+") for tag, rid in new}
     out = []
@@ -169,8 +169,11 @@ def _retire_replaced(told: list[str], ids: dict[str, list[str]], new: list[tuple
             continue
         origin = i.rstrip("+")
         mapped = ids.get(origin) or [origin]
-        if mapped and all(new_origin_by_rid.get(rid) not in (None, origin) for rid in mapped):
+        kept = [rid for rid in mapped if new_origin_by_rid.get(rid) in (None, origin)]
+        if not kept:
             continue
+        if len(kept) < len(mapped):
+            ids[origin] = kept
         out.append(i)
     return out
 
