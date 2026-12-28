@@ -447,7 +447,7 @@ def _run_mac_runway_js(snap: dict[str, Any], questions: list[dict[str, Any]], si
         _extract_stmt(PAGE, r"^const GOAL_SAY = .*?^\s*milestone:.*?;$"),
         _extract_stmt(PAGE, r"^const WAITS = .*?$"),
         _extract_stmt(PAGE, r"^const SIBLING = .*?$"),
-        _extract_stmt(PAGE, r"^const waitSay = .*?$"),
+        _extract_block(PAGE, "function waitSay("),
         _extract_stmt(PAGE, r"^const askHits = .*?$"),
         _extract_stmt(PAGE, r"^const askOn = .*?$"),
         _extract_block(PAGE, "function goalPart("),
