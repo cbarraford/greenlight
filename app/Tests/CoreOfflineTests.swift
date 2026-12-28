@@ -380,6 +380,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
         calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
         check("runway: nothing ticked sends nothing", calls.isEmpty)
+        core.offerOff = []; core.offerSend(); core.offerSend()
+        check("runway: a double-click on the offer's Send sends once", calls.filter { $0.contains("offerSend") }.count == 1)
         core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
         check("runway: the page hears “send …” as it's typed, and once that it stopped", calls.filter { $0.contains("sendMatch") }.count == 3 && calls.last?.contains("[\"\"]") == true)
         core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []

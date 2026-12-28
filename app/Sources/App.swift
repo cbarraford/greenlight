@@ -336,7 +336,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                           "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
-        greenlight.board = { [weak self] in self?.primaryCenter.web.dashboardJS }
+        greenlight.board = { [weak self] in self?.primaryCenter.loadedWeb?.dashboardJS }  // never makes one
         greenlight.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
         greenlight.onResolveRecord = { [weak self] rid, fromHost, answer, reason, dismissed, superseded, ts in
             self?.forwardResolveRecord(rid, from: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)

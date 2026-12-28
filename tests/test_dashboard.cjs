@@ -3801,6 +3801,61 @@ test("landing strip: a parked row whose working copy asks opens that copy's ques
   await page.waitForSelector(".sheet .abox"); assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
   assert.equal(await page.evaluate(() => answeringPuck()._runHost), "two");
 });
+test("landing strip: one question about two workspaces sends both once it's answered", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
+  await page.evaluate(() => mc.bell(1, false, [{id: "q1", text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["ws-a", "ws-b"]}]));
+  const {reply} = await page.evaluate(() => mc.sendSay("send ws-a ws-b ws-c", "m1", Date.now() + 2000));
+  assert.match(reply, /^ws-a, ws-b ask you something first\. They go once you answer, and the other one goes then too\.$/);
+  await page.waitForSelector(".sheet .abox"); await page.waitForTimeout(450); await page.click(".sheet .pchips button >> text=Redis");
+  await page.evaluate(() => mc.answerState({id: "q1", state: "sent", ws: ["ws-a", "ws-b"], text: "Redis"}));
+  assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b", "on ws-c"]);
+  assert.equal(await page.evaluate(() => ui.answering), null, "a sheet with nothing in it holds the board's keys");
+});
+test("landing strip: with several sent, closing the question unanswered still sends the ready ones, and only them", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, puck("plan-a", "Alpha", "waiting")]);
+  await page.evaluate(() => mc.sendSay("send ws-a plan-a", "m1", Date.now() + 2000));
+  await page.waitForSelector(".sheet .abox"); assert.deepEqual(await fsOps(page), []);
+  await page.keyboard.press("Escape"); await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
+test("landing strip: one at a trust prompt stays, and the rest still go, with the toast saying so beside its Undo", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, puck("plan-a", "Alpha", "waiting"), {...puck("plan-t", "Trust", "waiting"), agent: {...puck("plan-t", "Trust", "waiting").agent, asking: {kind: "trust", text: "Trust this folder?"}}}]);
+  await page.evaluate(() => mc.sendSay("send ws-a plan-t plan-a", "m1", Date.now() + 2000));
+  await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.answering), "plan-a", "the question behind the trust prompt was dropped");
+  await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "plan-a", ok: true})); await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual((await fsOps(page)).sort(), ["on plan-a", "on ws-a"]);
+  assert.match(await page.textContent(".toast"), /plan-t: answer its trust prompt/); assert.ok(await page.isVisible("#toast-act"));
+});
+test("landing strip: R does nothing on the page of one that's merged, as its button", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [{...puck("done-ws", "Done", "working"), mr: {iid: 7, state: "merged"}}, ...threeWs]);
+  await page.evaluate(() => openPage("done-ws")); await page.waitForSelector("#wp-fullsend"); assert.ok(await page.isDisabled("#wp-fullsend"));
+  await page.keyboard.press("r"); assert.deepEqual(await fsOps(page), []);
+  await page.evaluate(() => openPage("ws-a")); await page.waitForSelector("#wp-fullsend:enabled"); await page.keyboard.press("r"); assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
+test("landing strip: its lanes start beside the parked rail, not a rail's width further in", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, {...puck("ws-p", "P (parked)", "working"), hidden: true}]);
+  assert.ok(await page.evaluate(() => document.body.classList.contains("haspark")));
+  await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]}); await page.waitForSelector("#strip .slane");
+  const [rail, lane] = await page.evaluate(() => ["#park", "#strip .slane"].map(q => document.querySelector(q).getBoundingClientRect())); assert.equal(lane.left, rail.right + 12);
+});
+test("landing strip: a workspace on two hosts gets one lane and one Undo", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["one", "two"].map(h => ({...puck("same", "Same", "working"), _runHost: h, path: "/w/" + h})));
+  await page.evaluate(() => { runwaySend(ui.snap.pucks) });
+  assert.deepEqual(await laneNames(page), ["same"]); await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).filter(m => m.op === "off").map(m => m.host).sort(), ["one", "two"]);
+});
+test("landing strip: more than it has room for share a last lane that counts them; Undo of a second send leaves the first's lanes", async page => {
+  const many = Array.from({length: 30}, (_, i) => ({...puck("w" + i, "w" + i, "working"), step: "s" + i}));
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...many, ...threeWs]);
+  await page.evaluate(() => mc.sendSay("send ws-a", "m1", Date.now() + 2000)); await page.evaluate(() => mc.sendSay("send ws-b", "m2", Date.now() + 2000));
+  assert.deepEqual(await laneNames(page), ["ws-a", "ws-b"]);
+  await page.evaluate(() => ui.toast.done.act.go()); assert.deepEqual(await laneNames(page), ["ws-a"]);
+  await page.waitForSelector("#strip", {state: "hidden"});
+  await page.evaluate(() => mc.sendSay("send " + Array.from({length: 30}, (_, i) => "w" + i).join(" "), "m3", Date.now() + 2000));
+  const lanes = await laneNames(page); assert.ok(lanes.length > 2 && lanes.length < 30, `${lanes.length} lanes`);
+  assert.equal(lanes.at(-1), `${30 - (lanes.length - 1)} more`);
+});
 test("landing strip: R held down sends one workspace, not the next ones too", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
   await page.focus("#main .cell[data-name='ws-a']");
@@ -3845,6 +3900,29 @@ test("Chief offers: one that stopped being ready while its page hid the board do
   await page.evaluate(ps => mc.update({ts: 3, scanned: 3, pucks: ps}), threeWs.map(p => p.name === "ws-b" ? {...p, goal: "ws-b (parked)", hidden: true} : p));
   await page.evaluate(k => mc.offerSend(k, "o1"), keys);
   assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-c"]);
+});
+test("Tell Chief: “everything in …” takes the stage it names, and never a held or parked one, asking or not", async page => {
+  const at = (n, step, goal, st = "working") => ({...puck(n, goal || n, st), steps: ["mr_open", "reviewed", "ci_green", "merge"], step});
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [at("ws-a", "mr_open"), at("ws-b", "reviewed"), at("ws-q", "reviewed", "", "waiting"), at("ws-h", "reviewed", "ws-h (hold)", "waiting")]);
+  const named = t => page.evaluate(t => { mc.sendMatch(t); return [...OFFER.lit || []].map(k => JSON.parse(k)[2]).sort() }, t);
+  assert.deepEqual(await named("send everything in review"), ["ws-b", "ws-q"]);
+  assert.deepEqual(await named("send everything"), ["ws-a", "ws-b", "ws-q"]);
+  assert.deepEqual(await named("send ws-h"), ["ws-h"], "named by itself, it's yours to send");
+});
+test("Chief offers: its buttons work with a workspace's page open, and Undo brings the card back", async page => {
+  const last = async () => (await posts(page, "offer")).pop().items.map(x => x.name);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs); assert.equal((await last()).length, 3);
+  const keys = (await posts(page, "offer")).pop().items.map(x => x.key);
+  await page.evaluate(() => openPage("ws-c"));
+  await page.evaluate(k => mc.offerSend(k.slice(0, 2), "o1"), keys);
+  assert.deepEqual(await last(), [], "the card stayed after Send"); assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
+  await page.evaluate(() => closePage()); await page.click("#toast-act");
+  assert.deepEqual(await last(), ["ws-a", "ws-b", "ws-c"]); assert.deepEqual((await posts(page, "sendBack")).map(m => m.id), ["o1"]);
+  await page.evaluate(() => openPage("ws-c")); await page.evaluate(() => mc.offerNo()); assert.deepEqual(await last(), [], "Not now left the card");
+});
+test("Chief offers: a reloaded page with nothing to offer says so, so an older card goes", async page => {
+  await page.evaluate(p => mc.update({ts: 2, scanned: 2, pucks: [p]}), puck("plan-a", "Alpha", "waiting"));
+  assert.deepEqual((await posts(page, "offer")).pop()?.items, []);
 });
 test("Chief offers: only what needs nothing from you, once; Not now is quiet until something new is ready", async page => {
   const up = (ps, ts) => page.evaluate(s => mc.update(s), {ts, scanned: ts, pucks: ps}), last = async () => (await posts(page, "offer")).pop().items.map(x => [x.name, x.on]), ask = puck("plan-a", "Alpha", "waiting"), count = async () => (await posts(page, "offer")).length;

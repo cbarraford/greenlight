@@ -472,7 +472,7 @@ extension App {
             guard isValidWorkspaceName(name) else { return }
             l?.web.dashboardJS.dock(name)
         }
-        c.board = { [weak l] in l?.web.dashboardJS }
+        c.board = { [weak l] in l?.loadedWeb?.dashboardJS }
         c.unattach = { [weak l] key in
             l?.web.dashboardJS.undock(key)
         }

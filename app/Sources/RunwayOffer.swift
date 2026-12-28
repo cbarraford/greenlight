@@ -31,9 +31,12 @@ extension Core {
     }
     func offerSend() {
         let id = UUID().uuidString, keys = offerPicked
-        guard !keys.isEmpty else { return }
-        board?()?.offerSend(keys, id: id) { [weak self] said in
-            guard let self, let said else { return }
+        guard !keys.isEmpty, !offerAsking, let b = board?() else { return }  // a double-click's second would find them gone already
+        offerAsking = true
+        b.offerSend(keys, id: id) { [weak self] said in
+            guard let self else { return }
+            self.offerAsking = false
+            guard let said else { return }
             let m = Msg(.greenlight, said)
             self.offerSaid[id] = m.id; self.msgs.append(m)
         }
