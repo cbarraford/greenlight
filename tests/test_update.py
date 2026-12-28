@@ -346,12 +346,13 @@ def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
     src = _source_repo(env["tmp"] / "src")
     git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
-    names = ["scripts/gone é.py", "scripts/edited.py", "scripts/back.py", "memory/note.md"]
+    names = ["scripts/gone é.py", "scripts/stale.py", "scripts/edited.py", "scripts/back.py", "memory/note.md"]
     (src / "memory").mkdir(exist_ok=True)
     for n in names:
         (src / n).write_text(f"# {n}\n")
+    (src / "EXTRA_LINK.md").symlink_to("AGENTS.md")
     subprocess.run([*git, "add", "-Af"], check=True)
-    subprocess.run([*git, "commit", "-qm", "four files"], check=True)
+    subprocess.run([*git, "commit", "-qm", "initial tracked files"], check=True)
     env["skill"].mkdir(parents=True)
     assert update.deploy(wait=1)["did"] == "deployed"
     skill = env["skill"]
@@ -359,16 +360,67 @@ def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
     (skill / "memory" / "note.md").write_text("# memory/note.md\n")  # the user's notes are never the deploy's to touch
     (skill / "scripts" / "edited.py").write_text("# mine now\n")
     (skill / "scripts" / "own.py").write_text("# never in the repo\n")
-    subprocess.run([*git, "rm", "-q", *names], check=True)
-    subprocess.run([*git, "commit", "-qm", "drop them"], check=True)
+    (skill / "EXTRA_LINK.md").unlink()
+    (skill / "EXTRA_LINK.md").symlink_to("SKILL.md")  # user retargeted symlink must stay
+    # Commit 1: delete one file and edit stale.py before later deleting it (skipped release)
+    subprocess.run([*git, "rm", "-q", "scripts/gone é.py"], check=True)
+    (src / "scripts" / "stale.py").write_text("# v2 before delete\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "drop one and edit stale"], check=True)
+    # Commit 2: delete remaining files and both tracked symlinks (multi-commit deletions)
+    subprocess.run([*git, "rm", "-q", "scripts/stale.py", "scripts/edited.py", "scripts/back.py",
+                    "memory/note.md", "GEMINI.md", "EXTRA_LINK.md"], check=True)
+    subprocess.run([*git, "commit", "-qm", "drop the rest"], check=True)
     (src / "scripts" / "back.py").write_text("# scripts/back.py\n")  # deleted once, then put back unchanged
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "one returns"], check=True)
     assert update.deploy(wait=1)["did"] == "deployed"
     assert not (skill / "scripts" / "gone é.py").exists(), "a file the repo deleted is still in the copy"
+    assert not (skill / "scripts" / "stale.py").exists(), "an unmodified file edited before deletion stayed"
+    assert not os.path.lexists(skill / "GEMINI.md"), "a deleted repo symlink stayed in the copy"
+    assert (skill / "EXTRA_LINK.md").is_symlink() and os.readlink(skill / "EXTRA_LINK.md") == "SKILL.md"
     assert (skill / "scripts" / "edited.py").read_text() == "# mine now\n"
     assert (skill / "scripts" / "own.py").exists() and (skill / "scripts" / "back.py").exists()
     assert (skill / "memory" / "note.md").exists()
+
+
+def test_deploy_never_deletes_through_symlinks_or_overwrites_concurrent_edit(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    (src / "docs").mkdir(exist_ok=True)
+    (src / "docs" / "outside.md").write_text("# same bytes\n")
+    (src / "scripts" / "reg.py").write_text("target.txt")
+    (src / "scripts" / "race.py").write_text("# original\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "add guard fixtures"], check=True)
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    # Replace skill/docs with a symlink to an outside directory containing byte-identical content
+    outside = env["tmp"] / "outside_docs"
+    outside.mkdir()
+    (outside / "outside.md").write_text("# same bytes\n")
+    shutil.rmtree(skill / "docs")
+    (skill / "docs").symlink_to(outside)
+    # Replace regular file with a user symlink whose target string matches the regular file's bytes
+    (skill / "scripts" / "reg.py").unlink()
+    (skill / "scripts" / "reg.py").symlink_to("target.txt")
+    subprocess.run([*git, "rm", "-q", "docs/outside.md", "scripts/reg.py", "scripts/race.py"], check=True)
+    subprocess.run([*git, "commit", "-qm", "drop guard fixtures"], check=True)
+    # Simulate an editor saving race.py during copytree
+    real_copytree = shutil.copytree
+
+    def copytree_with_edit(*args, **kwargs):
+        out = real_copytree(*args, **kwargs)
+        (skill / "scripts" / "race.py").write_text("# saved mid-deploy\n")
+        return out
+
+    monkeypatch.setattr(shutil, "copytree", copytree_with_edit)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert (outside / "outside.md").read_text() == "# same bytes\n", "deploy deleted through a symlinked directory"
+    assert (skill / "scripts" / "reg.py").is_symlink() and os.readlink(skill / "scripts" / "reg.py") == "target.txt"
+    assert (skill / "scripts" / "race.py").read_text() == "# saved mid-deploy\n"
 
 
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
