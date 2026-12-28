@@ -999,6 +999,97 @@ test("renderList reuses .lsum, .lhead, h2.lsec, and article.lrow across redraws,
   assert.deepEqual(await page.evaluate(() => [ui.page?.name, pagePuck()?.mr?.title]), ["row-needs", "Needs PR fresh"]);
 });
 
+test("renderRunway skips full .rwy DOM rebuild on unchanged scan refreshes and updates when inputs change (1176.2)", async page => {
+  await page.clock.setFixedTime(new Date());
+  const now = Math.floor(Date.now() / 1000);
+  const base = {
+    ts: now, scanned: now, rev: "rwy:1",
+    pucks: [
+      mkPuck("rwy-1", "working", {full_send: true, full_send_since: now - 600, mr: {iid: 11, ref: "#11", forge: "github", title: "Ship feature", state: "opened", pipeline: "running"}}),
+      mkPuck("rwy-2", "working", {full_send: false, mr: {iid: 12, ref: "#12", forge: "github", title: "Manual goal", state: "opened", pipeline: "running"}}),
+    ],
+    merged: [
+      mkPuck("rwy-m1", "done", {mr: {iid: 10, ref: "#10", forge: "github", title: "Merged one", state: "merged", merged_at: new Date((now - 120) * 1000).toISOString()}}),
+    ],
+  };
+  await page.evaluate(s => { ui.view = "runway"; mc.update(s) }, base);
+  const res = await page.evaluate(baseSnap => {
+    const main = document.getElementById("main");
+    const rwy0 = main.querySelector(":scope > .rwy");
+    const track0 = rwy0.querySelector("li.rwytrack");
+    const merged0 = rwy0.querySelector("li.rwym");
+    let created = 0;
+    const origCreate = document.createElement.bind(document);
+    document.createElement = (...a) => { created++; return origCreate(...a) };
+    try {
+      // Unchanged scan refresh (new rev, same Runway data): skips .rwy DOM rebuild completely.
+      const s2 = structuredClone(baseSnap);
+      s2.rev = "rwy:2";
+      s2.scanned = baseSnap.scanned + 5;
+      mc.update(s2);
+      const unchanged = {
+        created,
+        sameRwy: main.querySelector(":scope > .rwy") === rwy0,
+        sameTrack: main.querySelector("li.rwytrack") === track0,
+        sameMerged: main.querySelector("li.rwym") === merged0,
+      };
+      // Mutate a Runway-visible field (MR title): rebuilds .rwy with updated text.
+      const s3 = structuredClone(s2);
+      s3.rev = "rwy:3";
+      s3.pucks[0].mr.title = "Ship feature v2";
+      mc.update(s3);
+      const rwy3 = main.querySelector(":scope > .rwy");
+      const changed = {
+        rebuilt: rwy3 !== rwy0,
+        title: main.querySelector("li.rwytrack .rwyname")?.textContent,
+      };
+      // Host swap with identical visible text also invalidates runwaySig so action closures target the new host.
+      const s4 = structuredClone(s3);
+      s4.rev = "rwy:4";
+      s4.pucks[0]._runHost = "box2";
+      mc.update(s4);
+      const hostSwapped = main.querySelector(":scope > .rwy") !== rwy3;
+
+      // Open the track row and verify full_send_flow.rounds increments refresh #fs-flow while volatile flow.at alone does not.
+      const s5 = structuredClone(s4);
+      s5.rev = "rwy:5";
+      s5.pucks[0].activity = [{ts: baseSnap.scanned - 100, kind: "stage", summary: "mr_open -> ci_green (ci)"}];
+      s5.pucks[0].full_send_flow = {state: "working", at: baseSnap.scanned, start: baseSnap.scanned - 120, windows: [[baseSnap.scanned - 120, "working"]], rounds: {verify_fail: 1}};
+      ui.goal = fsTwin(s5.pucks[0]);
+      mc.update(s5);
+      const rwy5 = main.querySelector(":scope > .rwy");
+      const flowBefore = main.querySelector("#fs-flow")?.textContent || "";
+
+      const s6 = structuredClone(s5);
+      s6.rev = "rwy:6";
+      s6.pucks[0].full_send_flow.at = baseSnap.scanned + 10;
+      mc.update(s6);
+      const sameOnVolatileAt = main.querySelector(":scope > .rwy") === rwy5;
+
+      const s7 = structuredClone(s6);
+      s7.rev = "rwy:7";
+      s7.pucks[0].full_send_flow.rounds = {verify_fail: 2};
+      mc.update(s7);
+      const roundsUpdated = {
+        rebuilt: main.querySelector(":scope > .rwy") !== rwy5,
+        flowBefore,
+        flowAfter: main.querySelector("#fs-flow")?.textContent || "",
+      };
+      ui.goal = null;
+      return {unchanged, changed, hostSwapped, sameOnVolatileAt, roundsUpdated};
+    } finally {
+      document.createElement = origCreate;
+    }
+  }, base);
+  assert.deepEqual(res.unchanged, {created: 0, sameRwy: true, sameTrack: true, sameMerged: true});
+  assert.deepEqual(res.changed, {rebuilt: true, title: "Ship feature v2"});
+  assert.equal(res.hostSwapped, true, "swapping _runHost with identical text must rebuild .rwy");
+  assert.equal(res.sameOnVolatileAt, true, "volatile full_send_flow.at tick must not bust runwaySig");
+  assert.equal(res.roundsUpdated.rebuilt, true, "incrementing full_send_flow.rounds must rebuild open Runway row");
+  assert.ok(res.roundsUpdated.flowBefore.includes("1 verification round"), res.roundsUpdated.flowBefore);
+  assert.ok(res.roundsUpdated.flowAfter.includes("2 verification rounds"), res.roundsUpdated.flowAfter);
+});
+
 (async () => {
   const browser = await launchBrowser();
   let passed = 0;

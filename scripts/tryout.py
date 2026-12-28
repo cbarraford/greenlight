@@ -413,8 +413,13 @@ def local_status(root_dir: Path | None = None, gui: Path | None = None) -> dict[
     }
 
 
-def local_gc(root_dir: Path | None = None, max_age_hours: float = DEFAULT_GC_HOURS) -> dict[str, Any]:
-    """Prune stale mirrors, old run outputs, and dead slot locks under `root_dir`."""
+def local_gc(
+    root_dir: Path | None = None,
+    max_age_hours: float = DEFAULT_GC_HOURS,
+    *,
+    uitest_tmp_root: Path | None = None,
+) -> dict[str, Any]:
+    """Prune stale mirrors, old run outputs, dead slot locks under `root_dir`, and stale `gl-uitest-*` tempdirs."""
     root = root_dir or Path(DEFAULT_REMOTE_ROOT).expanduser()
     cutoff = time.time() - max(0.0, max_age_hours) * 3600.0
     removed: list[str] = []
@@ -433,6 +438,14 @@ def local_gc(root_dir: Path | None = None, max_age_hours: float = DEFAULT_GC_HOU
                     removed.append(f"{sub}/{entry.name}")
             except OSError:
                 continue
+    with contextlib.suppress(OSError):
+        import uitest  # noqa: PLC0415
+
+        pruned_uitest = uitest.prune_stale_uitest_roots(
+            tmp_root=uitest_tmp_root,
+            max_age_secs=max(0.0, max_age_hours) * 3600.0,
+        )
+        removed.extend(f"tmp/{name}" for name in pruned_uitest)
     usage = shutil.disk_usage(str(root if root.exists() else Path.home()))
     return {"ok": True, "removed": removed, "reclaimed_locks": reclaimed_dead, "free_gb": round(usage.free / (1 << 30), 2)}
 
@@ -454,17 +467,25 @@ def _stop_group(p: subprocess.Popen) -> None:
     stop(p)
 
 
-def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, str],
-                          timeout: int, cancel_event: threading.Event, t0: float) -> dict[str, Any]:
-    if cancel_event.is_set():
-        return {"name": name, "ok": False, "rc": 130, "secs": 0.0, "aborted": True, "detail": "aborted (fail-fast)"}
-    # Redirect to temp files instead of PIPE so >64KB output never deadlocks while polling, and post-kill wait stays bounded.
+def _run_proc_with_cancel(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+    cancel_event: threading.Event,
+    t0: float | None = None,
+    tail_bytes: int | None = None,
+) -> tuple[int, str, str, bool, bool]:
+    """Run `cmd` in its own process group with polling cancellation and optional bounded tail reads.
+
+    Redirect to temp files instead of PIPE so >64KB output never deadlocks while polling, and post-kill wait
+    stays bounded. Returns `(rc, stdout, stderr, timed_out, aborted)`.
+    """
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        try:
-            p = subprocess.Popen(argv, cwd=str(cwd), stdout=out_f, stderr=err_f, env=env, start_new_session=True)
-        except OSError as e:
-            return {"name": name, "ok": False, "rc": 127, "secs": round(time.monotonic() - t0, 2), "detail": str(e)[:240]}
-        deadline = t0 + max(1, timeout)
+        p = subprocess.Popen(cmd, cwd=str(cwd), stdout=out_f, stderr=err_f, env=env, start_new_session=True)
+        base_t = time.monotonic() if t0 is None else t0
+        deadline = (base_t + max(1, timeout)) if timeout is not None else None
         aborted = False
         timed_out = False
         while p.poll() is None:
@@ -472,23 +493,46 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
                 aborted = True
                 _stop_group(p)
                 break
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 timed_out = True
                 _stop_group(p)
                 break
             cancel_event.wait(0.05)
         with contextlib.suppress(subprocess.TimeoutExpired):
             p.wait(timeout=5)
-        secs = round(time.monotonic() - t0, 2)
         if aborted:
-            return {"name": name, "ok": False, "rc": 130, "secs": secs, "aborted": True, "detail": "aborted (fail-fast)"}
-        err_txt, out_txt = _read_tail_file(err_f), _read_tail_file(out_f)
-        tail = "\n".join((err_txt or out_txt).strip().splitlines()[-8:])
-        if timed_out:  # the runner's "stopped while running: ..." line is last: which file hung
-            return {"name": name, "ok": False, "rc": 124, "secs": secs, "timed_out": True,
-                    "detail": f"timed out after {timeout}s\n{tail[-200:]}"}
-        return {"name": name, "ok": p.returncode == 0, "rc": p.returncode, "secs": secs,
-                "detail": "ok" if p.returncode == 0 else (tail[-240:] or f"exit {p.returncode}")}
+            return 130, "", "", False, True
+        if tail_bytes is not None:
+            out_s = _read_tail_file(out_f, max_bytes=tail_bytes)
+            err_s = _read_tail_file(err_f, max_bytes=tail_bytes)
+        else:
+            out_f.seek(0)
+            err_f.seek(0)
+            out_s = out_f.read().decode("utf-8", errors="replace")
+            err_s = err_f.read().decode("utf-8", errors="replace")
+        rc = p.returncode if p.returncode is not None else (124 if timed_out else -1)
+        return rc, out_s, err_s, timed_out, False
+
+
+def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, str],
+                          timeout: int, cancel_event: threading.Event, t0: float) -> dict[str, Any]:
+    if cancel_event.is_set():
+        return {"name": name, "ok": False, "rc": 130, "secs": 0.0, "aborted": True, "detail": "aborted (fail-fast)"}
+    try:
+        rc, out_txt, err_txt, timed_out, aborted = _run_proc_with_cancel(
+            argv, cwd=cwd, env=env, timeout=timeout, cancel_event=cancel_event, t0=t0, tail_bytes=65536,
+        )
+    except OSError as e:
+        return {"name": name, "ok": False, "rc": 127, "secs": round(time.monotonic() - t0, 2), "detail": str(e)[:240]}
+    secs = round(time.monotonic() - t0, 2)
+    if aborted:
+        return {"name": name, "ok": False, "rc": 130, "secs": secs, "aborted": True, "detail": "aborted (fail-fast)"}
+    tail = "\n".join((err_txt or out_txt).strip().splitlines()[-8:])
+    if timed_out:  # the runner's "stopped while running: ..." line is last: which file hung
+        return {"name": name, "ok": False, "rc": 124, "secs": secs, "timed_out": True,
+                "detail": f"timed out after {timeout}s\n{tail[-200:]}"}
+    return {"name": name, "ok": rc == 0, "rc": rc, "secs": secs,
+            "detail": "ok" if rc == 0 else (tail[-240:] or f"exit {rc}")}
 
 
 def _run_gate_cmd(
@@ -557,28 +601,7 @@ def _run_group_with_cancel(
 
         rc, out, err, timed_out = run_in_group(cmd, timeout=timeout, cwd=str(cwd), env=env)
         return rc, out, err, timed_out, False
-    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        p = subprocess.Popen(cmd, cwd=str(cwd), stdout=out_f, stderr=err_f, env=env, start_new_session=True)
-        deadline = (time.monotonic() + max(1, timeout)) if timeout is not None else None
-        aborted = False
-        timed_out = False
-        while p.poll() is None:
-            if cancel_event.is_set():
-                aborted = True
-                _stop_group(p)
-                break
-            if deadline is not None and time.monotonic() >= deadline:
-                timed_out = True
-                _stop_group(p)
-                break
-            cancel_event.wait(0.05)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            p.wait(timeout=5)
-        out_f.seek(0)
-        err_f.seek(0)
-        out_s = out_f.read().decode("utf-8", errors="replace")
-        err_s = err_f.read().decode("utf-8", errors="replace")
-        return (130 if aborted else int(p.returncode or 0)), out_s, err_s, timed_out, aborted
+    return _run_proc_with_cancel(cmd, cwd=cwd, env=env, timeout=timeout, cancel_event=cancel_event)
 
 
 def _run_shot_cmd(
@@ -881,6 +904,10 @@ def _capture_uitest_shots(
     return shots, telemetry, unproven
 
 
+# Exceeds uitest._stop_cli worst-case ps budget (5s + 10s _tree + 4*5s reap + 5s prune ps = 40s) plus quit/wait/tmux/defaults (~35s).
+UITEST_STOP_TIMEOUT_SECS = 75
+
+
 def _stop_shot_app(prefix: list[str], sock: str, cwd: Path, started: Path) -> list[str]:
     """`uitest.py stop` the screenshot app, with kills held off (a kill now would cut it short; `_unwind_on_kill`
     restores them). A failed stop may leave the app and its tmux server running: say so. With no `sock` (a kill or
@@ -895,7 +922,8 @@ def _stop_shot_app(prefix: list[str], sock: str, cwd: Path, started: Path) -> li
                 sock = str(json.loads(started.read_text()).get("socket") or "")
             if not sock or not Path(sock).parent.is_dir():
                 return []
-        sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True, timeout=20,
+        sp = subprocess.run([*prefix, "stop", "--socket", sock], cwd=str(cwd), capture_output=True, text=True,
+                            timeout=UITEST_STOP_TIMEOUT_SECS,
                             start_new_session=True)  # a kill sent to our group (make, a cancelled CI step) can't cut it
     except (OSError, subprocess.SubprocessError) as e:
         return [f"uitest stop failed: {type(e).__name__}"]
@@ -1041,9 +1069,10 @@ def _capture_shots_budgeted(
 class SlotTimeout(TimeoutError):
     """No slot came free. It carries how long the run queued, so the wait survives the thread it is raised in."""
 
-    def __init__(self, message: str, wait_secs: float) -> None:
+    def __init__(self, message: str, wait_secs: float, *, partial: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.wait_secs = round(wait_secs, 1)
+        self.partial = partial
 
 
 _waited = threading.local()  # secs: how long this thread's exec_local has queued for slots (its pools run one after another)
@@ -1999,6 +2028,62 @@ def _select_windowless_split_host(
     return None
 
 
+def _merge_partial_bundles(bundles: list[dict[str, Any]], wait_secs: float) -> dict[str, Any]:
+    """Merge completed/partial bundles into one failed partial bundle with recomputed gate counts."""
+    gates: list[dict[str, Any]] = []
+    shots: list[Any] = []
+    defects: list[Any] = []
+    unproven: list[Any] = []
+    tel: dict[str, Any] = {}
+    for b in bundles:
+        gates.extend(g for g in (b.get("gates") or ()) if isinstance(g, dict))
+        shots.extend(b.get("screenshots") or ())
+        defects.extend(b.get("defects") or ())
+        unproven.extend(b.get("unproven") or ())
+        if isinstance(b.get("telemetry"), dict):
+            tel.update(b["telemetry"])
+    tel["wait_secs"] = round(wait_secs, 1)
+    tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
+    tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
+    return {
+        "ok": False,
+        "gates": gates,
+        "screenshots": shots,
+        "defects": defects,
+        "unproven": unproven,
+        "telemetry": tel,
+    }
+
+
+def _collect_parallel_bundles(f_first: Any, f_second: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Wait for two parallel bundle futures; if either raises `SlotTimeout`, combine waits with `max(...)`."""
+    res: list[dict[str, Any] | None] = [None, None]
+    errs: list[BaseException | None] = [None, None]
+    for i, fut in enumerate((f_first, f_second)):
+        try:
+            res[i] = fut.result()
+        except BaseException as exc:  # noqa: BLE001 - inspect both futures before re-raising
+            errs[i] = exc
+    for err in errs:
+        if err is not None and not isinstance(err, SlotTimeout):
+            raise err
+    slot_errs = [err for err in errs if isinstance(err, SlotTimeout)]
+    if slot_errs:
+        waits = [
+            err.wait_secs if isinstance(err, SlotTimeout) else _wait_secs(b or {})
+            for err, b in zip(errs, res, strict=True)
+        ]
+        partials = [b for b in res if isinstance(b, dict)] + [
+            err.partial for err in slot_errs if isinstance(err.partial, dict)
+        ]
+        wait = max(waits)
+        merged = _merge_partial_bundles(partials, wait) if partials else None
+        lead = slot_errs[0]
+        raise SlotTimeout(str(lead), wait, partial=merged) from lead
+    assert res[0] is not None and res[1] is not None
+    return res[0], res[1]
+
+
 def _execute_remote_mac(
     chosen_host: str, hosts: list[str], root: Path, local_out: Path, gates: list[str], tier: str,
     remote_root: str, cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
@@ -2022,7 +2107,8 @@ def _execute_remote_mac(
                 remote_root, cfg, False, False, fail_fast=fail_fast, split_pools=split_pools,
                 ssh_timeout=ssh_to, slot_wait_secs=slot_wait, budget_secs=eff_budget, allow_failover=allow_failover,
             )
-            return _merge_bundles(f_main.result(), f_wl.result(), tier, f"{chosen_host}+{split_host}")
+            main_b, wl_b = _collect_parallel_bundles(f_main, f_wl)
+            return _merge_bundles(main_b, wl_b, tier, f"{chosen_host}+{split_host}")
     return _run_remote_with_failover(
         chosen_host, hosts, root, local_out, gates, tier, remote_root, cfg, want_fuzz, want_screenshots,
         fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_to, slot_wait_secs=slot_wait,
@@ -2088,8 +2174,8 @@ def _execute_pending_gates(
                 remote_root, cfg, want_fuzz, want_screenshots, fail_fast, split_pools,
                 ssh_to, slot_wait, eff_budget, allow_failover,
             )
-            rem_b = f_rem.result()
-            return _merge_bundles(f_loc.result(), rem_b, tier, str(rem_b.get("runner") or chosen_host))
+            rem_b, loc_b = _collect_parallel_bundles(f_rem, f_loc)
+            return _merge_bundles(loc_b, rem_b, tier, str(rem_b.get("runner") or chosen_host))
     if gates_override is None and loc_gates and not rem_gates and not want_screenshots and not want_fuzz:
         return exec_local(
             cwd=root, out_dir=local_out, gates=loc_gates, tier=tier, slot_dir=tryout_root() / "locks",
@@ -2658,7 +2744,18 @@ def _run_remote_with_failover(
         return res
     safe_reason = reason if reason in ALLOWED_REROUTE_REASONS else "unknown"
     diag.event("tryout", op="reroute", reason=safe_reason)
-    nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
+    try:
+        nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
+    except SlotTimeout as e:
+        total_wait = _wait_secs(res) + e.wait_secs
+        merged = (
+            _merge_failover_bundles(res, e.partial, tier, chosen_host, safe_reason)
+            if isinstance(e.partial, dict)
+            else dict(res)
+        )
+        tel = {**(merged.get("telemetry") or {}), "wait_secs": round(total_wait, 1)}
+        merged = {**merged, "ok": False, "telemetry": tel}
+        raise SlotTimeout(str(e), total_wait, partial=merged) from e
     return _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
 
 
@@ -2865,9 +2962,17 @@ def main(argv: list[str] | None = None) -> int:
                 use_cache=not a.no_cache, reuse_ci=a.reuse_ci, fail_fast=a.fail_fast, require=a.require,
             )
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
-        res = {"ok": False, "error": str(e)}
-        if isinstance(e, SlotTimeout):
-            res["telemetry"] = {"wait_secs": e.wait_secs}  # the caller records it
+        if isinstance(e, SlotTimeout) and isinstance(e.partial, dict):
+            res = {
+                **e.partial,
+                "ok": False,
+                "error": str(e),
+                "telemetry": {**(e.partial.get("telemetry") or {}), "wait_secs": e.wait_secs},
+            }
+        else:
+            res = {"ok": False, "error": str(e)}
+            if isinstance(e, SlotTimeout):
+                res["telemetry"] = {"wait_secs": e.wait_secs}  # the caller records it
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) is not False else 1
 

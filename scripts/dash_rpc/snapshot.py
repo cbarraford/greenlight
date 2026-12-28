@@ -863,6 +863,19 @@ def _parked(r: dict[str, Any], w: dict[str, Any], frame: DisplayFrame, card: dic
     return False, auto_parked(r, card) and not parking.needs(r, frame.blocks, card, frame.questions)
 
 
+def _puck_waiting_on(r: dict[str, Any], full_send_status: str = "") -> dict[str, Any] | None:
+    """Structured `waiting_on` metadata for Runway: sibling deferral takes priority over scan `next.waiting_on`."""
+    from orch.planner import waiting_on_sibling  # noqa: PLC0415
+
+    if sib := waiting_on_sibling(full_send_status) or waiting_on_sibling(r.get("_deferred")):
+        return sib
+    nxt = r.get("next") or {}
+    if nxt.get("owner") not in ("dependency", "parked"):
+        return None
+    w = nxt.get("waiting_on")
+    return dict(w) if isinstance(w, dict) and w.get("kind") else None
+
+
 def _dashboard_puck(
     r: dict[str, Any],
     w: dict[str, Any],
@@ -899,6 +912,7 @@ def _dashboard_puck(
     page_id = f"{r['name']}@{ws_state.digest(r['path'])}" if r["name"] in frame.shared else r["name"]  # two repos' workspaces of one name: a layout each
     page_data = resolve("cached_page", cached_page, source=source)(page_id) if frame.has_pages else {}
     by_hand, auto = _parked(r, w, frame, card)
+    waiting_on = _puck_waiting_on(r, str(membership.get("full_send_status") or ""))
     puck: dict[str, Any] = {
         "name": r["name"],
         "path": r["path"],
@@ -917,6 +931,7 @@ def _dashboard_puck(
         "owner": r["next"]["owner"],
         "hidden": by_hand or auto,
         **({"auto_parked": True} if auto else {}),
+        **({"waiting_on": waiting_on} if waiting_on else {}),
         "action": r["next"].get("action", ""),
         "changed": r.get("changed"),
         "agent": r["agent"],
