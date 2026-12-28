@@ -81,8 +81,8 @@ MDIAAAAeqXh5egASVcQrMTIuNTAwMCswMzQuNTAwMC8=
 """]
 
 private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (String, Bool) -> Void) {
-    let ui = BugReportState.shared, was = (defaultExecutor, ui.send, ui.open, ui.reveal)
-    defer { ui.closed(); (defaultExecutor, ui.send, ui.open, ui.reveal) = was }
+    let ui = BugReportState.shared, was = (defaultExecutor, ui.send, ui.open, ui.reveal, ui.recordForm)
+    defer { ui.closed(); (defaultExecutor, ui.send, ui.open, ui.reveal, ui.recordForm) = was }
     let shot = dir.appendingPathComponent("s.gif")
     try? Data(contentsOf: dir.appendingPathComponent("moves.gif")).write(to: shot)
     var can = "attach", filing = RPCResult(exitCode: 0), sends = [String](), sendOK = true, opened = [URL](), shown = [String]()
@@ -135,9 +135,12 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     ui.closed()
     check("bug report: files you still have to drag stay", left.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("screenshot-1.gif").path) } == true)
     if let left { try? FileManager.default.removeItem(at: left) }
+    var recordedForms = [(String, String, String)]()
+    ui.recordForm = { t, r, h in recordedForms.append((t, r, h)) }
     run("form", files: 1)
     check("bug report: with no gh, GitHub's form opens and nothing is filed",
-          mock.calls.count == 1 && ui.stage == .done(.form) && opened.first?.path == "/o/r/issues/new" && shown == ["screenshot-1.gif", "greenlight-diagnostics.json"])
+          mock.calls.count == 1 && ui.stage == .done(.form) && opened.first?.path == "/o/r/issues/new" && shown == ["screenshot-1.gif", "greenlight-diagnostics.json"]
+          && recordedForms.count == 1 && recordedForms[0].0 == "T" && recordedForms[0].1 == "o/r" && recordedForms[0].2 == "local")
     if let f = ui.folder { try? FileManager.default.removeItem(at: f) }
     ui.start(on: "local"); shown = []; ui.title = "T"; ui.words = String(repeating: "w", count: 4001)
     ui.preview(); spin { ui.busy.isEmpty }; ui.file()

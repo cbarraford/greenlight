@@ -1576,8 +1576,31 @@ def report(title, text, app_events=(), execute=False, inline=False, shown=None, 
             out["form"] = form_url(title, text.strip()[:4000])
         return {**out, "preview": True}
     if not gh:
+        _record_manual_bug(title, None, filed=False)
         return {**out, "filed": False, "url": form_url(title, text.strip()[:4000] + "\n\n(Attach the diagnostics bundle from `diag.py bundle`.)")}
-    return {**out, **file_issue(gh, title, out["body"], files)}
+    res = file_issue(gh, title, out["body"], files)
+    if res.get("filed") and res.get("url"):
+        _record_manual_bug(title, res["url"], filed=True)
+    return {**out, **res}
+
+
+def _record_manual_bug(title, url, *, filed):
+    """Best-effort local record linking a manual bug report (or pre-filled form) to its issue (#1159)."""
+    with contextlib.suppress(Exception):
+        import bug_notices  # noqa: PLC0415 - lazy so diag.py runs standalone (update.py smoke test)
+        from _gl import state_io  # noqa: PLC0415
+
+        now = time.time()
+        with state_io.file_lock(bug_notices.lock_path()):
+            store = bug_notices.load_store(now)
+            if filed and url:
+                bug_notices.record_bug(
+                    store, title=title, url=url, repo=REPO,
+                    source="manual_filed", hit_v=version(), now=now, checked_at=now,
+                )
+            else:
+                bug_notices.record_form(store, title=title, repo=REPO, hit_v=version(), now=now)
+            bug_notices.save_store(store)
 
 
 def report_json(raw, execute):

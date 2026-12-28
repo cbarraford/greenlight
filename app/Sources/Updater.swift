@@ -6,10 +6,37 @@ import SwiftUI
 /// checks it, and asks. Only a yes restarts it: the scripts on every host first, then app/update.sh swaps the app.
 /// A build from a checkout carries no backend, so none of this runs there.
 
+/// One bug the user hit or reported whose fix is included in an offered update (issue #1159).
+struct FixedBug: Equatable, Identifiable {
+    let id: String
+    let recordIDs: [String]
+    let title: String
+    let issueNumber: Int?
+    let issueURL: URL?
+    let prNumber: Int?
+    let prURL: URL?
+
+    var label: String { issueNumber.map { "#\($0)" } ?? prNumber.map { "#\($0)" } ?? "Issue" }
+
+    static func parse(_ raw: Any?) -> [FixedBug] {
+        guard let list = raw as? [[String: Any]] else { return [] }
+        return list.compactMap { d in
+            guard let id = d["id"] as? String, !id.isEmpty,
+                  let title = d["title"] as? String, !title.isEmpty else { return nil }
+            let ids = (d["record_ids"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? [id]
+            let issueURL = (d["issue_url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+            let prURL = (d["pr_url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+            return FixedBug(id: id, recordIDs: ids, title: title,
+                            issueNumber: d["issue_number"] as? Int, issueURL: issueURL,
+                            prNumber: d["pr_number"] as? Int, prURL: prURL)
+        }
+    }
+}
+
 /// One build in a channel's feed (scripts/release.py's `feed`).
 struct Release: Equatable {
     struct File: Equatable { let url: URL, sha256: String, size: Int }
-    var channel = "stable", version = "", build = 0, speaks = 1, minMacOS = "0", notes = ""
+    var channel = "stable", version = "", build = 0, commit = "", speaks = 1, minMacOS = "0", notes = ""
     let app: File
     var name: String { Self.name(version) }
     /// What a version is called: main-1234-abcdef0 is "Greenlight main build 1234".
@@ -29,7 +56,8 @@ struct Release: Equatable {
               let version = j["version"] as? String, let build = j["build"] as? Int, let speaks = j["protocol"] as? Int, let min = j["min_macos"] as? String,
               let a = j["app"] as? [String: Any], let url = (a["url"] as? String).flatMap(URL.init(string:)), url.scheme == scheme,
               let sha = a["sha256"] as? String, let size = a["size"] as? Int, size > 0 else { throw Updater.Failure.badFeed }
-        return Release(channel: channel, version: version, build: build, speaks: speaks, minMacOS: min, notes: j["notes"] as? String ?? "",
+        return Release(channel: channel, version: version, build: build, commit: j["commit"] as? String ?? "",
+                       speaks: speaks, minMacOS: min, notes: j["notes"] as? String ?? "",
                        app: File(url: url, sha256: sha, size: size))
     }
 
@@ -76,6 +104,7 @@ final class Updater: ObservableObject {
 
     @Published private(set) var stage = Stage.idle
     @Published private(set) var release: Release?
+    @Published private(set) var fixedBugs: [FixedBug] = []
     @Published private(set) var busy = ""
     @Published private(set) var noteTitle = ""
     @Published private(set) var note = ""  // how the last check went, when it isn't "up to date"
@@ -85,7 +114,7 @@ final class Updater: ObservableObject {
         didSet {
             guard channel != oldValue else { return }
             ud.set(channel, forKey: "updateChannel")
-            turn += 1; busy = ""; release = nil; staged = nil; note = ""; settle(.idle)
+            turn += 1; busy = ""; release = nil; fixedBugs = []; staged = nil; note = ""; settle(.idle)
             check(asked: true)
         }
     }
@@ -111,6 +140,9 @@ final class Updater: ObservableObject {
     var show: (_ key: Bool) -> Void = { _ in }
     var close: () -> Void = {}
     var quit: () -> Void = { NSApp.terminate(nil) }
+    var openURL: (URL) -> Void = { u in if !uitest { NSWorkspace.shared.open(u) } }
+    var fetchFixes: ((_ release: Release, _ currentVersion: String, _ done: @escaping ([FixedBug]) -> Void) -> Void)?
+    var ackFixes: ((_ ids: [String], _ version: String, _ via: String) -> Void)?
     var every: TimeInterval = 1, healthy: TimeInterval = 10
 
     private var staged: URL?, turn = 0, timer: Timer?
@@ -149,6 +181,7 @@ final class Updater: ObservableObject {
         if mine >= tried { DispatchQueue.main.asyncAfter(deadline: .now() + healthy) { [weak self] in self?.cameUp() }; return }
         let crashed = (try? String(contentsOf: dir.appendingPathComponent("failed"), encoding: .utf8))?.trimmed == "\(tried)"
         ud.removeObject(forKey: "updateTried")
+        ud.removeObject(forKey: "updateAnnouncedFixes")
         if crashed { ud.set(tried, forKey: "updateSkip") }
         event(crashed ? "rollback" : "update_apply", crashed ? "crash_loop" : "not_swapped")
         undoHosts()
@@ -161,6 +194,10 @@ final class Updater: ObservableObject {
         guard tried > 0, mine >= tried else { return }
         try? "\(tried)\n".write(to: dir.appendingPathComponent("launched"), atomically: true, encoding: .utf8)
         ud.removeObject(forKey: "updateTried"); ud.removeObject(forKey: "updateUndo")
+        if let ids = ud.stringArray(forKey: "updateAnnouncedFixes"), !ids.isEmpty {
+            ud.removeObject(forKey: "updateAnnouncedFixes")
+            ackAnnouncedFixes(ids, version: version, via: "update_prompt")
+        }
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("dl"))
         event("update_apply", "ok")
     }
@@ -199,12 +236,12 @@ final class Updater: ObservableObject {
     private func found(_ r: Release, asked: Bool) {
         note = ""
         guard r.build > mine, r.build != ud.integer(forKey: "updateSkip") else {
-            staged = nil; release = nil; settle(.idle)
+            staged = nil; release = nil; fixedBugs = []; settle(.idle)
             if r.build > mine { say("\(r.name) didn’t work here", "It stopped twice as it opened, so Greenlight waits for the next version.") }
             return
         }
         if release == r, staged != nil { return fitHosts(asked: asked) }
-        staged = nil; release = r; settle(.idle)
+        staged = nil; release = r; fixedBugs = []; settle(.idle)
         let v = r.minMacOS.split(separator: ".").compactMap { Int($0) } + [0, 0]
         guard ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: v[0], minorVersion: v[1], patchVersion: 0)) else { return say("\(r.name) is out", "It needs macOS \(r.minMacOS) or later.") }
         guard FileManager.default.isWritableFile(atPath: app.deletingLastPathComponent().path), FileManager.default.isWritableFile(atPath: app.path) else {
@@ -257,8 +294,12 @@ final class Updater: ObservableObject {
         busy = "Checking \(hosts.map { hostDisplayName($0) }.joined(separator: " and "))…"
         func next(_ left: ArraySlice<String>) {
             guard let h = left.first else {
-                busy = ""; settle(.ready)
-                if asked || ud.integer(forKey: "updateLater") != r.build || ud.double(forKey: "updateLaterUntil") < Date().timeIntervalSince1970 { show(false) }
+                loadFixes(for: r) { [weak self] fixes in
+                    guard let self, t == self.turn else { return }
+                    self.fixedBugs = fixes
+                    self.busy = ""; self.settle(.ready)
+                    if asked || ud.integer(forKey: "updateLater") != r.build || ud.double(forKey: "updateLaterUntil") < Date().timeIntervalSince1970 { self.show(false) }
+                }
                 return
             }
             probe(h) { [weak self] f in
@@ -268,6 +309,25 @@ final class Updater: ObservableObject {
             }
         }
         next(hosts[...])
+    }
+    private func loadFixes(for r: Release, _ done: @escaping ([FixedBug]) -> Void) {
+        if let custom = fetchFixes { return custom(r, version, done) }
+        guard !unittest, let h = hosts.first else { return done([]) }
+        var ask: [String: Any] = ["op": "fixes_for_update", "target_version": r.version, "target_build": r.build]
+        if !r.commit.isEmpty { ask["target_commit"] = r.commit }
+        if !version.isEmpty { ask["current_version"] = version }
+        guard let data = try? JSONSerialization.data(withJSONObject: ask) else { return done([]) }
+        executor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: data, as: UTF8.self), mux: false) { res in
+            let j = (try? JSONSerialization.jsonObject(with: Data(res.stdout.utf8))) as? [String: Any]
+            done(FixedBug.parse(j?["fixes"]))
+        }
+    }
+    private func ackAnnouncedFixes(_ ids: [String], version: String, via: String) {
+        if let custom = ackFixes { return custom(ids, version, via) }
+        guard !unittest, let h = hosts.first else { return }
+        let ask: [String: Any] = ["op": "ack_fixes", "ids": ids, "version": version, "via": via]
+        guard let data = try? JSONSerialization.data(withJSONObject: ask) else { return }
+        executor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: data, as: UTF8.self), mux: false) { _ in }
     }
     private func probe(_ h: String, _ then: @escaping (SetupFacts?) -> Void) {
         let p = hostPaths(for: h)
@@ -380,6 +440,8 @@ final class Updater: ObservableObject {
         let argv = ["/bin/bash", helper?.path ?? "", "\(getpid())", app.path, new.path, dir.path, "\(r.build)"]
         FileManager.default.createFile(atPath: log.path, contents: nil)
         ud.set(r.build, forKey: "updateTried")
+        let fixIDs = fixedBugs.flatMap(\.recordIDs)
+        if !fixIDs.isEmpty { ud.set(fixIDs, forKey: "updateAnnouncedFixes") } else { ud.removeObject(forKey: "updateAnnouncedFixes") }
         do {
             let job = Updater.job(label, argv, log: log.path, env: ProcessInfo.processInfo.environment)
             try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0).write(to: plist, options: .atomic)
@@ -407,6 +469,7 @@ final class Updater: ObservableObject {
     }
     private func stop(_ why: String, _ outcome: String) {
         ud.removeObject(forKey: "updateTried")
+        ud.removeObject(forKey: "updateAnnouncedFixes")
         event("update_apply", outcome)
         undoHosts(); settle(.failed(why)); show(false)
     }
@@ -417,8 +480,8 @@ final class Updater: ObservableObject {
         Diag.event(kind, ["channel": channel, "outcome": outcome].merging(since.map { ["secs": Date().timeIntervalSince($0).rounded()] } ?? [:]) { a, _ in a })
     }
     /// --uitest: the window's and the pane's states, none of which it can reach.
-    func stub(_ s: Stage, _ r: Release?, busy: String = "", title: String = "", note: String = "") {
-        here = .works; version = "0.1.0"; noteTitle = title; hosts = []; release = r; self.busy = busy; self.note = note; checkedAt = Date(); stage = s
+    func stub(_ s: Stage, _ r: Release?, busy: String = "", title: String = "", note: String = "", fixes: [FixedBug] = []) {
+        here = .works; version = "0.1.0"; noteTitle = title; hosts = []; release = r; fixedBugs = fixes; self.busy = busy; self.note = note; checkedAt = Date(); stage = s
         staged = r == nil ? nil : dir; helper = nil
     }
 
@@ -516,6 +579,7 @@ struct UpdateView: View {
                 Text("\(ui.release?.name ?? "Greenlight") is ready").font(ds(DS.TypeRole.titleSm)).foregroundColor(fg).accessibilityAddTraits(.isHeader)
                 Text(Self.safe(forwards: ui.forwards())).font(ds(DS.TypeRole.body)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
             }
+            if !ui.fixedBugs.isEmpty { fixedSection }
             if let n = ui.release?.news, !n.isEmpty {
                 VStack(alignment: .leading, spacing: DS.Space.s8) {
                     Text("What’s new").font(ds(DS.TypeRole.label)).foregroundColor(fg)
@@ -527,6 +591,44 @@ struct UpdateView: View {
                 }
             } else { Spacer(minLength: 0) }
         }.padding(DS.Space.s16).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+    private var fixedSection: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Text(ui.fixedBugs.count == 1 ? "This update fixes a problem you ran into" : "This update fixes \(ui.fixedBugs.count) problems you ran into")
+                .font(ds(DS.TypeRole.label)).foregroundColor(fg)
+            Group {
+                if ui.fixedBugs.count > 3 {
+                    ScrollView { fixedRows.padding(DS.Space.s12) }.frame(maxHeight: 112)
+                } else {
+                    fixedRows.padding(DS.Space.s12)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(surface))
+            .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(edge))
+            .background(UITestTag(id: "update:fixes"))
+        }
+    }
+    private var fixedRows: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            ForEach(ui.fixedBugs) { fix in
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+                    Image(ds: "done", size: iconSize(DS.TypeRole.body.size))
+                        .foregroundColor(Color(DS.Palette.statusDoneFg, dark: isDark))
+                        .accessibilityHidden(true)
+                    Text(verbatim: fix.title).font(ds(DS.TypeRole.body)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: DS.Space.s8)
+                    if let url = fix.issueURL {
+                        Button { ui.openURL(url) } label: {
+                            HStack(spacing: DS.Space.s2) {
+                                Text(fix.label)
+                                Image(ds: "external", size: iconSize(DS.TypeRole.caption.size))
+                            }.font(ds(DS.TypeRole.caption)).foregroundColor(Color(accentSet.fg, dark: isDark))
+                        }.buttonStyle(.plain).accessibilityLabel("Open \(fix.label) on GitHub")
+                    }
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
     private func message(_ icon: String?, _ title: String, _ text: String) -> some View {
         VStack(spacing: DS.Space.s8) {

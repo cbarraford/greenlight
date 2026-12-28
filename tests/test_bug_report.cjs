@@ -141,6 +141,7 @@ test("already reported, signed out, not checked and failed each say what happene
   await page.evaluate(() => document.querySelector("#bugpop a").addEventListener("click", e => e.preventDefault()));
   await press(page, "Open the form");
   assert.equal((await last(page)).op, "skip");
+  assert.equal((await last(page)).form, true, "opening the form tells the backend to track it");
   await page.waitForSelector("#bugpop", {state: "detached"});
   assert.equal(await label(page), "Report a bug");
   await send(page, STATUS());
@@ -203,6 +204,77 @@ test("the button survives a footer redraw, narrow windows and both themes", asyn
     await shot(page, `width-${width}`);
     await page.keyboard.press("Escape");
   }
+});
+
+test("already-installed fixes announce once in the footer and acknowledge on open", async page => {
+  const fix1 = {id: "gle-fixoneabcdef", record_ids: ["gle-fixoneabcdef"], title: "KeyError in adopt.py:rows", issue_number: 42, issue_url: "https://github.com/cbarraford/greenlight/issues/42"};
+  const fix2 = {id: "issue:cbarraford/greenlight#51", record_ids: ["issue:cbarraford/greenlight#51"], title: "Sidebar goes blank", issue_number: 51, issue_url: "https://github.com/cbarraford/greenlight/issues/51"};
+  await send(page, STATUS({pending: null, fixed_notices: [fix1]}));
+  assert.equal(await label(page), "Bug you hit is fixed");
+  await send(page, STATUS({pending: null, fixed_notices: [fix1, fix2]}));
+  assert.equal(await label(page), "2 bugs you hit are fixed");
+  await shot(page, "fixed-footer");
+  await page.click("#bug-btn");
+  assert.match(await pop(page), /Fixed in this version.*2 problems you ran into are fixed.*KeyError in adopt\.py:rows.*#42.*Sidebar goes blank.*#51/);
+  const ack = await last(page);
+  assert.equal(ack.op, "ack_fixes");
+  assert.deepEqual(ack.ids, ["gle-fixoneabcdef", "issue:cbarraford/greenlight#51"]);
+  await shot(page, "fixed-pop");
+  await press(page, "Got it");
+  assert.equal(await page.$("#bugpop"), null);
+  assert.equal(await label(page), "Report a bug", "cleared once acknowledged");
+
+  // Manual mode polls notices op and displays returned fixed_notices
+  await send(page, {op: "status", ok: true, mode: "manual", host: "devbox"});
+  assert.equal((await last(page)).op, "notices");
+  await send(page, {op: "notices", ok: true, fixed_notices: [fix1], reopen: null});
+  assert.equal(await label(page), "Bug you hit is fixed");
+});
+
+test("reopen prompt shows exact public comment first and posts only on confirmation", async page => {
+  const comment = "This error happened again on a build that includes the fix.\n\n```json\n{\"version\": \"0.3.0\"}\n```\n\nError signature: `gle-abcdefghijkl`\n";
+  const reopen = {id: "gle-abcdefghijkl", upto: Date.now() / 1000 - 60, issue_number: 42, issue_url: "https://github.com/cbarraford/greenlight/issues/42",
+    repo: "cbarraford/greenlight", title: "KeyError in adopt.py:rows", err: "KeyError", where: "adopt.py:42:rows", count: 2, version: "0.3.0", comment};
+  await send(page, STATUS({mode: "auto", pending: null, reopen}));
+  assert.equal(await label(page), "Fixed bug came back");
+  assert.equal((await asks(page)).filter(m => m.op === "reopen").length, 0, "never auto-reopens even in auto mode");
+  await page.click("#bug-btn");
+  assert.match(await pop(page), /Fixed bug came back.*Issue #42 was fixed.*KeyError.*adopt\.py:42:rows.*2 times/);
+  assert.equal(await page.textContent("#bugpop .bugtext"), comment, "exact comment visible before clicking Reopen");
+  await shot(page, "reopen-ask");
+
+  // Confirm reopen -> sends exact shown text
+  await press(page, "Reopen #42 on GitHub");
+  const m = await last(page);
+  assert.equal(m.op, "reopen"); assert.equal(m.id, reopen.id); assert.equal(m.shown, comment);
+  await send(page, {op: "reopen", ok: true, reopened: true, issue_number: 42, url: reopen.issue_url});
+  assert.match(await pop(page), /Reopened #42.*Your comment was posted/);
+  await shot(page, "reopen-done");
+  await page.keyboard.press("Escape");
+  assert.equal(await label(page), "Report a bug");
+
+  // Comment-only fallback (403) and form fallback (no gh)
+  await send(page, STATUS({pending: null, reopen}));
+  await page.click("#bug-btn"); await press(page, "Reopen #42 on GitHub");
+  await send(page, {op: "reopen", ok: true, reopened: false, commented: true, issue_number: 42, url: reopen.issue_url});
+  assert.match(await pop(page), /Commented on #42/);
+  await page.keyboard.press("Escape");
+
+  await send(page, STATUS({pending: null, reopen}));
+  await page.click("#bug-btn"); await press(page, "Reopen #42 on GitHub");
+  await send(page, {op: "reopen", ok: true, reopened: false, form: true, issue_number: 42, url: reopen.issue_url, comment, host: "devbox"});
+  assert.match(await pop(page), /Finish on GitHub.*Copy this comment/);
+  await press(page, "Copy comment");
+  assert.equal(await page.evaluate(() => window.__posts.at(-1).cmd), "copyText");
+  await page.keyboard.press("Escape");
+
+  // Dismiss sends reopen_skip
+  await send(page, STATUS({pending: null, reopen}));
+  await page.click("#bug-btn"); await press(page, "Dismiss");
+  assert.equal((await last(page)).op, "reopen_skip");
+  await send(page, {op: "reopen_skip", ok: true});
+  assert.equal(await page.$("#bugpop"), null);
+  assert.equal(await label(page), "Report a bug");
 });
 
 (async () => {
