@@ -2519,6 +2519,26 @@ test("Runway: a half-typed answer keeps its question off the top only while its 
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a scan never takes away the part you're answering in, though another one becomes more urgent", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const ping = (id, text, ws, ts) => ({id, text, options: ["Yes", "No"], ws: [ws], ts});
+    const mr = runwaySnap().pucks.find(x => x.name === "base").mr, part = (n, iid, on) => ({...puck(n, "Part " + n, "idle"), mr: {...mr, iid, title: "Layer " + n, source_branch: "c-" + n, target_branch: on}});
+    const s = {ts: 1, scanned: 1, pucks: [part("m1", 21, "main"), part("m2", 22, "c-m1"), {...puck("solo", "Solo goal", "working"), full_send: true}]};
+    await p.evaluate(s => mc.update(s), s);
+    await p.evaluate(pings => mc.decisions({pings}), [ping("q1", "Which store?", "solo", 1), ping("q2", "Drop the table?", "m2", 2)]);
+    await pickAsk(p, "Which store?");
+    await p.click("#rwy-goals"); await p.click(".rwyt .rwyname");
+    assert.match(await p.textContent(".rwyparts [aria-current=true]"), /m2$/, "the part that asks is shown unpicked");
+    const box = ".rwytrail .rwyreply input";
+    await p.click(box); await p.keyboard.type("Half a ");
+    await p.evaluate(s => mc.update(s), {...s, scanned: 2, pucks: s.pucks.map(x => x.name === "m1" ? {...x, state: "needs"} : x)});
+    await p.keyboard.type("thought");
+    assert.deepEqual([await p.locator(box).count(), await p.evaluate(sel => document.querySelector(sel) === document.activeElement, box)], [1, true]);
+    assert.equal(await p.inputValue(box), "Half a thought");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a number answers only the card that shows numbers, never one in an open row a search found", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
