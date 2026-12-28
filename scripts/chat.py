@@ -1828,7 +1828,7 @@ def _without_count(reply, staged):
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = decisions.CHAT_MARK_RE.sub("", _STAGE_RE.sub("", reply or ""))
+    text = decisions.hide_marks(_STAGE_RE.sub("", reply or ""))
     if "[count:" in text.lower():
         text = _without_count(text, staged=any(m[0].endswith("```") for m in _STAGE_RE.finditer(reply)))
     text = _END_MARKERS_RE.sub("", text).strip()

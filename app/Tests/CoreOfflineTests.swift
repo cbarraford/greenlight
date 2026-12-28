@@ -77,6 +77,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.shown == "Sure.\nMend it?"
           && staged("Mend it?\nOptions: Yes | No\n`\(mark)`\n[hexes: selkie]").text == "Mend it?\nOptions: Yes | No"
           && staged("Sure.\n[question: answ").text == "Sure." && staged("I'd write \(mark) there.").text == "I'd write \(mark) there.")
+    check("a [question: …] line between blank lines leaves one gap, and one inside a code block is an example that stays",
+          staged("Hi.\n\n\(mark)\n\nMend it?\nOptions: Yes | No").parts.shown == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\n\n\(mark)\n\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("Hi.\n\n\(mark)\nMend it?").text == "Hi.\n\nMend it?"
+          && staged("So:\n```\n\(mark)\n```\nMend it?").text == "So:\n```\n\(mark)\n```\nMend it?"
+          && staged("```echo hi``` ran.\n\(mark)\nMend it?").text == "```echo hi``` ran.\nMend it?"
+          && staged("Here: ```stage\n{}\n```\n\(mark)\nMend it?").text == "Here: \nMend it?")
     check("a typed answer is an option only when it is that option, whatever its case, spacing or closing punctuation",
           pickedOption(["Blue, two coats", "Leave it"], " blue,  two coats. ") == "Blue, two coats"
           && ["blue", "Leave it as it is", "", "?", "Leave it?"].allSatisfy { pickedOption(["Blue, two coats", "Leave it"], $0) == nil })

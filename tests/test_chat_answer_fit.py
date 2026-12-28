@@ -341,6 +341,31 @@ def test_a_mark_never_hides_or_joins_the_question():
         assert chat.asked_question(reply) == "Mend it?\nOptions: Yes | No", reply
 
 
+def test_a_mark_between_blank_lines_leaves_one_gap_and_one_in_code_stays():
+    mark = "[question: answered 18f0-ab12]"  # the replies and results of CoreOfflineTests.swift, for the app's half
+    for reply, shown in ((f"Hi.\n\n{mark}\n\nMend it?", "Hi.\n\nMend it?"), (f"Hi.\n\n{mark}\n\n{mark}\n\nMend it?", "Hi.\n\nMend it?"),
+                         (f"Hi.\n\n{mark}\nMend it?", "Hi.\n\nMend it?"), (f"So:\n```\n{mark}\n```\nMend it?",) * 2,
+                         (f"```echo hi``` ran.\n{mark}\nMend it?", "```echo hi``` ran.\nMend it?"),
+                         (f"Here: ```stage\n{{}}\n```\n{mark}\nMend it?", "Here: \nMend it?")):
+        assert chat.asked_question(reply) == shown, reply
+
+
+@pytest.mark.parametrize(("reply", "quoted"), [
+    ("The shed needs a colour.\n\n{mark}\n\nBlue for it?", "The shed needs a colour.\n\nBlue for it?"),
+    ("The shed needs a colour.\n\n{mark}\n\nBlue for it?", "The shed needs a colour.\n\n\nBlue for it?"),  # an app from before the gap closed
+    ("The fence is done.\n\nThe shed needs a colour.\n\n{mark}\n\nBlue for it?", "The fence is done.\n\nThe shed needs a colour.\n\nBlue for it?"),
+    ("{mark}\n" + "The shed is old. " * 80 + "Blue for it?", "The shed is old. " * 80 + "Blue for it?"),  # the record keeps the last 1000
+])
+def test_a_tapped_option_closes_the_card_however_long_the_reply_above_it(chief, reply, quoted):
+    chief("hello", PAINT)
+    old = record("Paint")["id"]
+    chief("what's new?", reply.format(mark=f"[question: replaced {old}]") + "\nOptions: Blue | No")
+    new = decisions.open_chat(chat.chat_identity())[-1]
+    assert decisions.chat_reply_target(f'(Replying to your chat question #1@{new["id"]}: "Another one?")\nBlue') is None
+    chief(f'(Replying to your chat question #1@{new["id"]}: "{quoted}")\nBlue')
+    assert still_open() == [] and next(r for r in decisions.load() if r["id"] == new["id"])["answer"] == "Blue"
+
+
 def test_a_question_without_options_goes_with_the_next_reply(chief):
     chief("hello", "Which colour do you like?")
     assert len(still_open()) == 1

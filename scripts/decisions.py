@@ -871,6 +871,14 @@ def _follow_superseded_chat(recs, rec, chat):
     return cur
 
 
+def _card_answer(message, match, question):
+    """What a reply says under the question it quotes after `match`, else None. The app quotes the whole reply that asked, the record
+    keeps its end (chat.py asked_question), and the two may space it differently: the quote has to end with the record's words."""
+    words = r"\s+".join(map(re.escape, question.split()))
+    end = re.compile(words + r'\s*"\)\n').search(message, match.end())
+    return message[end.end():].strip() or None if end else None
+
+
 def chat_reply_target(message, recs=None, chat=None):
     """Find the exact open chat card named by a reply, including repeated wording and superseded successors."""
     match = re.search(r'(?m)^\(Replying to your chat question #(\d{1,5})(?:@([0-9a-f]+-[0-9a-f]+))?: "', message)
@@ -878,20 +886,17 @@ def chat_reply_target(message, recs=None, chat=None):
         return None
     if recs is None:
         recs = load()
+    if match[2]:
+        named = next((r for r in recs if r.get("via") == "chat" and r.get("chat") == chat and r.get("id") == match[2]), None)
+        answer = _card_answer(message, match, named["question"]) if named else None
+        if named is None or answer is None:
+            return None
+        target = named if is_open(named) else _follow_superseded_chat(recs, named, chat)
+        return (target, answer) if target is not None else None
     waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]
     candidates = [(r, message[match.start() + len(head):].strip()) for r in waiting
                   if message.startswith(head := f'{match[0]}{r["question"]}")\n', match.start())
                   and message[len(head) + match.start():].strip()]
-    if match[2]:
-        direct = next(((r, answer) for r, answer in candidates if r["id"] == match[2]), None)
-        if direct is not None:
-            return direct
-        orig = next((r for r in recs if r.get("via") == "chat" and r.get("chat") == chat and r.get("id") == match[2]), None)
-        if orig is not None and message.startswith(head := f'{match[0]}{orig["question"]}")\n', match.start()):
-            answer = message[match.start() + len(head):].strip()
-            if answer and (succ := _follow_superseded_chat(recs, orig, chat)) is not None:
-                return succ, answer
-        return None
     index = int(match[1]) - 1
     return candidates[index] if 0 <= index < len(candidates) else None
 
@@ -1168,6 +1173,29 @@ def heard(message, chat=None):
 # Any `[question: …]` line, even a malformed or cut-off one: the app hides them all (StageProtocol.swift staged)
 CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:([^\]\n]*)(\]`?[ \t]*(?:\n|\Z)|\Z)", re.I | re.M)
 _CHAT_ID_RE = re.compile(r"[0-9a-f]+-[0-9a-f]+")
+
+
+def hide_marks(text):
+    """`text` without its `[question: …]` lines outside code, nor a last one cut short, nor a second gap where one stood between
+    blank lines, as the app's hideQuestionMarks does. Stage blocks are out already."""
+    out: list[str] = []
+    fence, hid = "", False
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        m = re.match(r"[ \t]*(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        elif (mark := CHAT_MARK_RE.fullmatch(line)) and (mark[2] or i == len(lines) - 1):
+            hid = True
+            continue
+        elif hid and not line.strip() and not (out and out[-1].strip()):
+            continue
+        hid = False
+        out.append(line)
+    return "\n".join(out)
 
 
 _STAGE_OPEN_RE = re.compile(r"(?<!`)```[ \t]*stage[ \t]*(?=$|\{)", re.I)
