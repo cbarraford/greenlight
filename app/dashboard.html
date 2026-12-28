@@ -6067,22 +6067,46 @@ addEventListener("pointerdown", () => { ui.rwyHold = 0 }, true);
 function goalAsk(p, shown, ask, about){ post({cmd: "askChief", name: p?.name || "", shown: short(shown, 280), text: `${ask}\n\n${short(about, 3000)}`}) }  // what's asked goes first: a long decision is cut, never the "don't act on it"
 const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
 const ABBREV_END_RE = /(?:^|[\s(,])(?:(?:[a-z]\.){2,}|[a-z]\.|(?:jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|inc|ltd|corp|co|st|ave|dr|mr|mrs|ms|jr|sr|prof|rev|no|fig|eq|vol|ref|sec|ch|pt|est|approx|incl|etc|vs|cf|al)\.)$/i;
+const LIST_LINE_RE = /(?:^|\n)[ \t]*\d+\.$/;
+const LIST_INLINE_RE = /[ \t(\[](\d+)\.$/;
 const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
 const maskCode = x => String(x || "").replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
 const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])/g, m => "X".repeat(m.length));
+function isListMarkerAt(masked, idx, tailSlice){
+  if (LIST_LINE_RE.test(tailSlice)) return true;
+  const m = LIST_INLINE_RE.exec(tailSlice);
+  if (!m) return false;
+  const n = Number(m[1]);
+  if (n === 1) return /\s2\.\s/.test(masked.slice(idx + 1, idx + 1001));
+  if (n > 1) return new RegExp(`(?:^|[\\s(\\[])(?:${n - 1})\\.\\s`).test(masked.slice(Math.max(0, idx - 1000), idx));
+  return false;
+}
+function stripDanglingListMarker(cut, full){
+  let out = cut.replace(/(?:\r?\n[ \t]*(?:\d+[.)]?|[-*•]))+$/g, "");
+  const m = /[ \t]+(\d+)([.)])$/.exec(out);
+  if (m) {
+    const n = Number(m[1]), sep = m[2], idx = m.index;
+    const isList = n === 1
+      ? new RegExp(`\\s2\\${sep}\\s`).test(full.slice(idx, idx + 1000))
+      : n > 1 && new RegExp(`(?:^|[\\s(\\[])(?:${n - 1})\\${sep}\\s`).test(out.slice(Math.max(0, idx - 1000), idx));
+    if (isList) out = out.slice(0, idx);
+  }
+  return out;
+}
 function splitAskSentences(b){
   const s = String(b || "").trim();
   if (!s) return [];
   const masked = maskForSplit(s), sents = [];
   let start = 0;
   for (const m of masked.matchAll(/([.!?？])(\s+)/g)) {
-    const idx = m.index, punct = m[1], nextCh = masked[idx + m[0].length] || "";
+    const idx = m.index, punct = m[1], afterIdx = idx + m[0].length, nextCh = masked[afterIdx] || "";
     const lo = Math.max(start, idx - 24);
     const tailSlice = (lo > start ? "X" : "") + masked.slice(lo, idx + 1);
-    if (punct === "." && (masked[idx - 1] === "." || ABBREV_END_RE.test(tailSlice) || !/[A-Z"'“‘(\[]/.test(nextCh))) continue;
+    const startsSent = /[A-Z"'“‘(\[]/.test(nextCh) || /^\d+[.)]\s/.test(masked.slice(afterIdx, afterIdx + 6));
+    if (punct === "." && (masked[idx - 1] === "." || ABBREV_END_RE.test(tailSlice) || isListMarkerAt(masked, idx, tailSlice) || !startsSent)) continue;
     const part = s.slice(start, idx + 1).trim();
     if (part) sents.push({text: part, start});
-    start = idx + m[0].length;
+    start = afterIdx;
   }
   const tail = s.slice(start).trim();
   if (tail) sents.push({text: tail, start});
@@ -6093,8 +6117,13 @@ function clipProse(text, limit){
   if (s.length <= limit) return {text: s, cut: false};
   const head = s.slice(0, limit - 1);
   const para = head.lastIndexOf("\n\n");
-  if (para >= limit * 0.45) return {text: head.slice(0, para).trimEnd(), cut: true};
-  // Use safe sentence boundaries on a bounded window so abbreviations like "5 p.m." never end a preview without "…" and long text stays O(limit).
+  if (para >= limit * 0.45) {
+    const chunk = head.slice(0, para).trimEnd();
+    const stripped = stripDanglingListMarker(chunk, s);
+    if (stripped !== chunk) return {text: (stripped.replace(/[,;:\s]+$/, "") || chunk) + "…", cut: true};
+    return {text: chunk, cut: true};
+  }
+  // Use safe sentence boundaries on a bounded window so abbreviations ("5 p.m.") and list numbers ("4.") never end a preview without "…" and long text stays O(limit).
   const sents = splitAskSentences(s.slice(0, Math.min(s.length, limit + 400)));
   let sentEnd = -1;
   for (const seg of sents) {
@@ -6104,7 +6133,8 @@ function clipProse(text, limit){
   if (sentEnd >= limit * 0.45) return {text: s.slice(0, sentEnd).trimEnd(), cut: true};
   const ws = head.search(/\s+\S*$/);
   const cut = ws >= limit * 0.5 ? head.slice(0, ws) : head;
-  return {text: cut.replace(/[,;:\s]+$/, "") + "…", cut: true};
+  const clean = stripDanglingListMarker(cut.trimEnd(), s).replace(/[,;:\s]+$/, "");
+  return {text: (clean || cut.replace(/[,;:\s]+$/, "")) + "…", cut: true};
 }
 function prStateLine(p){
   if (p?.pr_state) return String(p.pr_state);  // single backend source (asks.pr_state); fallback below supports older hosts & synthetic fixtures
@@ -6205,7 +6235,10 @@ function closingAskOf(text, p){
       }
     }
     const lastAsk = [...sents].reverse().find(seg => isAsk(seg.text));
-    if (lastAsk) return plainAsk(clipProse(b.slice(lastAsk.start), 360).text);
+    if (lastAsk) {
+      const picked = plainAsk(lastAsk.text);
+      return picked.length <= 420 ? picked : plainAsk(clipProse(lastAsk.text, 360).text);
+    }
     return "";
   };
   const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
@@ -6222,6 +6255,17 @@ function closingAskOf(text, p){
   for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
     const found = pickFromBlock(paras[i]);
     if (found) return found;
+  }
+  // When a question is followed by a blank-line-separated list (and optional short sign-off), find the introducing ask.
+  const isListPara = x => /^(?:\d+[.)]|[-*•])\s/.test(x);
+  let li = paras.length - 1;
+  if (li >= 2 && !isListPara(paras[li]) && paras[li].length <= 160 && isListPara(paras[li - 1])) li--;
+  if (li >= 1 && isListPara(paras[li])) {
+    while (li >= 0 && isListPara(paras[li])) li--;
+    if (li >= 0) {
+      const found = pickFromBlock(paras[li]);
+      if (found) return found;
+    }
   }
   return "";
 }

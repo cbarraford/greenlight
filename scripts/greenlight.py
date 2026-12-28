@@ -2090,12 +2090,24 @@ def prompt_text(ag):
 
 
 def _clip_words(text, limit):
-    """Trim prose from the end on a word boundary so short action lines never cut mid-word."""
+    """Trim prose from the end on a word boundary so short action lines never cut mid-word or leave a dangling list number."""
     s = " ".join(str(text or "").split())
     if len(s) <= limit:
         return s
     cut = s[:limit - 1].rsplit(" ", 1)[0]
-    return (cut if len(cut) >= limit // 2 else s[:limit - 1]).rstrip(" ,;:") + "…"
+    base = (cut if len(cut) >= limit // 2 else s[:limit - 1]).rstrip()
+    m = re.search(r"[ \t]+(\d+)([.)])\Z", base)
+    if m:
+        n, sep, idx = int(m.group(1)), m.group(2), m.start()
+        is_list = (
+            bool(re.search(rf"\s2\{sep}\s", s[idx:idx + 1000]))
+            if n == 1
+            else n > 1 and bool(re.search(rf"(?:^|[\s(\[])(?:{n - 1})\{sep}\s", base[max(0, idx - 1000):idx]))
+        )
+        if is_list:
+            base = base[:idx]
+    clean = base.rstrip(" ,;:")
+    return (clean or s[:limit - 1].rstrip(" ,;:")) + "…"
 
 
 _ASK_ABBREV_RE = re.compile(
@@ -2103,14 +2115,32 @@ _ASK_ABBREV_RE = re.compile(
     r"Inc|Ltd|Corp|Co|St|Ave|Dr|Mr|Mrs|Ms|Jr|Sr|Prof|Rev|No|Fig|Eq|Vol|Ref|Sec|Ch|Pt|Est|Approx|Incl|Etc|Vs|Cf|Al)\.)\Z",
     re.I,
 )
+_ASK_LIST_LINE_RE = re.compile(r"(?:^|\n)[ \t]*\d+\.\Z")
+_ASK_LIST_INLINE_RE = re.compile(r"[ \t(\[](\d+)\.\Z")
+_ASK_LIST_NEXT_RE = re.compile(r"\d+[.)]\s")
 _MASK_ASK_RE = re.compile(
     r"```[\s\S]*?```|`[^`\n]*`|https?://\S+|\"[^\"\n]*\"|“[^”\n]*”|‘[^’\n]*’|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])",
     re.I,
 )
 
 
+def _is_list_marker_at(masked, idx, tail_slice):
+    """True when the period at idx ends a numbered list marker (line-start, or inline with a sequential neighbor)."""
+    if _ASK_LIST_LINE_RE.search(tail_slice):
+        return True
+    m = _ASK_LIST_INLINE_RE.search(tail_slice)
+    if not m:
+        return False
+    n = int(m.group(1))
+    if n == 1:
+        return bool(re.search(r"\s2\.\s", masked[idx + 1:idx + 1001]))
+    if n > 1:
+        return bool(re.search(rf"(?:^|[\s(\[])(?:{n - 1})\.\s", masked[max(0, idx - 1000):idx]))
+    return False
+
+
 def _split_ask_sentences(s):
-    """Split a long paragraph into sentences without breaking inside code, URLs, quotes, initialisms, dates, or abbreviations."""
+    """Split a long paragraph into sentences without breaking inside code, URLs, quotes, initialisms, dates, list numbers, or abbreviations."""
     masked = _MASK_ASK_RE.sub(lambda m: "X" * len(m.group(0)), s)
     sents, start = [], 0
     for m in re.finditer(r"([.!?？])(\s+)", masked):
@@ -2118,10 +2148,12 @@ def _split_ask_sentences(s):
         nxt = masked[m.end():m.end() + 1]
         lo = max(start, idx - 24)
         tail_slice = ("X" if lo > start else "") + masked[lo:idx + 1]
+        starts_sent = (bool(nxt) and ("A" <= nxt <= "Z" or nxt in "\"'“‘([")) or bool(_ASK_LIST_NEXT_RE.match(masked[m.end():m.end() + 6]))
         if punct == "." and (
             (idx > 0 and masked[idx - 1] == ".")
             or _ASK_ABBREV_RE.search(tail_slice)
-            or not (nxt and ("A" <= nxt <= "Z" or nxt in "\"'“‘(["))
+            or _is_list_marker_at(masked, idx, tail_slice)
+            or not starts_sent
         ):
             continue
         part = s[start:idx + 1].strip()

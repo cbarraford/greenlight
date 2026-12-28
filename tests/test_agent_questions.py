@@ -1166,8 +1166,30 @@ def test_waiting_action_closing_question_never_splits_abbrevs_dates_quotes_or_co
         action = greenlight.waiting_action(ag)
         assert action == f"agent is waiting on you: {ask}", (ask, action)
     # Bounded abbreviation lookback keeps repeated lowercase dots strictly linear (no quadratic blowup)
+    import re
     import time
     t0 = time.monotonic()
     big = "word. " * 5000 + "Ship now?"
     assert greenlight._closing_question(big, 300) == "Ship now?"
     assert time.monotonic() - t0 < 0.5
+    # Numbered-list questions over 420 chars (plain, inline-code, and bold items) never split at a list number or end on a bare "4."
+    for style, items in [
+        ("plain", [f"{i}. Keep compatibility layer item {i} across every host so we stop paying for it" for i in range(1, 8)]),
+        ("code", [f"{i}. Run `migrate --step={i}` across every host so we stop paying for it" for i in range(1, 8)]),
+        ("bold", [f"{i}. **Keep item {i}** across every host so we stop paying for it" for i in range(1, 8)]),
+    ]:
+        msg = "Which of these should I do first?\n" + "\n".join(items)
+        assert len(msg) > 420
+        assert greenlight._closing_question(msg, 300) == "Which of these should I do first?", style
+        for lim in (110, 200, 260, 300, 360):
+            clipped = greenlight._clip_words(msg, lim)
+            assert clipped.endswith("…") and not re.search(r"\b\d+[.)]…\Z", clipped), (style, lim, clipped)
+    # Ordinary sentence-ending number ("Deploy version 42. Should we proceed?") still splits and is never stripped on clip,
+    # while inline 3-digit sequential markers ("99. ... 100. ...") are recognized as list markers.
+    num_end = f"{pad}Deploy version 42. Should we proceed?"
+    assert greenlight._closing_question(num_end, 300) == "Should we proceed?"
+    keep_42 = "Ready to deploy version 42. Following up with full verification checks across hosts"
+    assert greenlight._clip_words(keep_42, 33).startswith("Ready to deploy version 42.")
+    inline_100 = f"{pad}Which item? 99. Keep legacy state 100. Drop legacy state"
+    assert greenlight._closing_question(inline_100, 300) == "Which item?"
+    assert not greenlight._clip_words("Which item? 99. Keep legacy state 100. Drop legacy state", 41).endswith("100.…")

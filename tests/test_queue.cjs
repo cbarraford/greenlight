@@ -2160,6 +2160,31 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   const pFenceQ = {...guardPuck, name: "dq-fence", path: "/w/dq-fence", agent: {state: "waiting", type: "codex", last: fenceBody, since: t0 * 1000}};
   await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFenceQ, t0]);
   assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Fenced code block containing ? must not become .dqask heading");
+
+  // Numbered-list questions over 420 chars (plain, inline-code, bold): Decision Queue never clips .dqx on a bare number,
+  // and promotes only the introducing question in .dqask when a long intro hides the list below the fold.
+  const longIntro = "DQ_LIST_INTRO: " + "Audited every migration path and verified remote host snapshots carefully. ".repeat(9);
+  for (const [style, mk] of [
+    ["plain", i => `${i}. Keep compatibility layer item ${i} across every remote host so we stop paying for it`],
+    ["code", i => `${i}. Run \`migrate --step=${i}\` across every remote host so we stop paying for it`],
+    ["bold", i => `${i}. **Keep item ${i}** across every remote host so we stop paying for it`],
+  ]) {
+    const listQ = "Which of these should I do first?\n" + Array.from({length: 12}, (_, k) => mk(k + 1)).join("\n");
+    assert.ok(listQ.length > 600);
+    const pListQ = {...guardPuck, name: `dq-list-${style}`, path: `/w/dq-list-${style}`, agent: {state: "waiting", type: "codex", last: listQ, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pListQ, t0]);
+    const dqx = await page.textContent("#dq .dqsel .dqx");
+    assert.ok(dqx.startsWith("Which of these should I do first?") && !/(?:^|\s)\d+[.)]…?\s*$/.test(dqx) && dqx.endsWith("…"), `Queue .dqx must not end on bare number for ${style}, got: ${dqx}`);
+    const pFoldedList = {...guardPuck, name: `dq-flist-${style}`, path: `/w/dq-flist-${style}`, agent: {state: "waiting", type: "codex", last: `${longIntro}\n\n${listQ}`, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFoldedList, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", `Queue .dqask promotes introducing ask for >420-char ${style} list`);
+  }
+  // Blank-line-separated list without asking.text still shows introducing bold question in Decision Queue when hidden below fold
+  const blankListQ = `${longIntro}\n\nWhich of these should I do first?\n\n`
+    + Array.from({length: 6}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host and worker`).join("\n\n");
+  const pBlankQ = {...guardPuck, name: "dq-blank-list", path: "/w/dq-blank-list", agent: {state: "waiting", type: "codex", last: blankListQ, since: t0 * 1000}};
+  await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pBlankQ, t0]);
+  assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", "Blank-line list without asking.text shows introducing .dqask in Queue");
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {

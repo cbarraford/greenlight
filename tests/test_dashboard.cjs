@@ -12628,6 +12628,26 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     const hOver500 = await rp.textContent(".rwycard h2");
     assert.ok(hOver500.startsWith("Should we keep") && !hOver500.endsWith("ok ?") && hOver500.endsWith("…") && hOver500.length <= 360,
       `>500-char question with inline ? must get clean clipped heading, got: ${hOver500}`);
+    // Numbered-list questions over 420 chars (plain, inline-code, and bold items): Runway heading shows the introducing question,
+    // and neither Runway body nor any clipProse preview ends on a bare list number (e.g. "4." with no "…").
+    for (const [style, mkItem] of [
+      ["plain", i => `${i}. Keep compatibility layer item ${i} across every remote host so we stop paying for it`],
+      ["code", i => `${i}. Run \`migrate --step=${i}\` across every remote host so we stop paying for it`],
+      ["bold", i => `${i}. **Keep item ${i}** across every remote host so we stop paying for it`],
+    ]) {
+      const listAsk = "Which of these should I do first?\n" + Array.from({length: 10}, (_, k) => mkItem(k + 1)).join("\n");
+      assert.ok(listAsk.length > 650);
+      const pList = {...guardPuck, agent: {...guardPuck.agent, last: listAsk, asking: {agent: "codex", kind: "reply", text: realAsking(listAsk), cmd: ""}}};
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pList, t0 + 106]);
+      assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", `Runway heading for >420-char ${style} numbered list`);
+      const rwyBody = await rp.textContent(".rwycard .rwybody");
+      assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(rwyBody) && rwyBody.endsWith("…"), `Runway body must not end on bare number for ${style}, got: ${rwyBody}`);
+    }
+    // Blank-line-separated list without asking.text still promotes the introducing question in Runway heading (never PR title)
+    const blankList = "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Third option\n\n4. Fourth option";
+    const pBlankList = {...guardPuck, agent: {...guardPuck.agent, last: blankList, asking: undefined}};
+    await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pBlankList, t0 + 107]);
+    assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", "Blank-line list without asking.text keeps introducing question in Runway heading");
     const fencedOnly = "FENCED_OPEN: " + "Detailed audit summary with no question. ".repeat(12) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
     const pFence = {...guardPuck, agent: {...guardPuck.agent, last: fencedOnly, asking: undefined}};
     await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pFence, t0 + 110]);
@@ -12769,6 +12789,46 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     return {ms: performance.now() - t0, cut: c.cut, last: s.at(-1)?.text};
   });
   assert.ok(fastMs.ms < 500 && fastMs.cut && fastMs.last.endsWith("Should we deploy?"), `linear splitter/preview expected, got: ${JSON.stringify(fastMs)}`);
+  // Overview card and clipProse sweep on 20-item numbered lists (plain, inline-code, bold): no preview ever ends on a bare list number
+  const bareNumBad = await page.evaluate(() => {
+    const bad = [];
+    for (const [style, mk] of [
+      ["plain", i => `${i}. Keep compatibility layer item ${i} across every host so we stop paying for it`],
+      ["code", i => `${i}. Run \`migrate --step=${i}\` across every host so we stop paying for it`],
+      ["bold", i => `${i}. **Keep item ${i}** across every host so we stop paying for it`],
+    ]) {
+      const txt = "Which of these should I do first?\n" + Array.from({length: 20}, (_, k) => mk(k + 1)).join("\n");
+      for (const lim of [110, 200, 260, 320, 360, 420, 480, 600]) {
+        const res = clipProse(txt, lim);
+        if (!res.cut || /(?:^|\s)\d+[.)]…?\s*$/.test(res.text) || !res.text.endsWith("…")) bad.push({style, lim, tail: res.text.slice(-30)});
+      }
+    }
+    return bad;
+  });
+  assert.deepEqual(bareNumBad, [], `clipProse must never end a numbered list on a bare number: ${JSON.stringify(bareNumBad)}`);
+  // Boundary-specific checks: paragraph cut right after "\n4.\n\n", ordinary number "Deploy version 42. Should we proceed?",
+  // and 3-digit inline sequential marker "99. ... 100. ...".
+  const boundaryRes = await page.evaluate(() => {
+    const paraNum = "Checked every migration path and verified all snapshots across hosts\n4.\n\nFourth item details continue here for quite a while.";
+    const pCut = clipProse(paraNum, 80);
+    const ver42 = "Checked all hosts. ".repeat(24) + "Deploy version 42. Should we proceed?";
+    const ver42Clip = clipProse("Ready to deploy version 42. Following up with extra details that exceed the clip limit", 33);
+    const in100 = "Which item? 99. Keep legacy state 100. Drop legacy state right now please";
+    const in100Clip = clipProse(in100, 41);
+    return {pCut, ver42Head: closingAskOf(ver42, null), ver42Clip, in100Clip};
+  });
+  assert.ok(boundaryRes.pCut.cut && !boundaryRes.pCut.text.endsWith("4.") && boundaryRes.pCut.text.endsWith("…"), `paragraph cut must drop bare 4., got: ${JSON.stringify(boundaryRes.pCut)}`);
+  assert.equal(boundaryRes.ver42Head, "Should we proceed?", "ordinary sentence-ending number 42. still splits cleanly");
+  assert.ok(boundaryRes.ver42Clip.text.includes("42."), `clipping after ordinary 42. must preserve 42., got: ${JSON.stringify(boundaryRes.ver42Clip)}`);
+  assert.ok(!boundaryRes.in100Clip.text.endsWith("100.…") && !boundaryRes.in100Clip.text.endsWith("100."), `inline 100. list marker must be dropped on clip, got: ${JSON.stringify(boundaryRes.in100Clip)}`);
+  // Rendered Overview agent card for a 602-char numbered-list reply never ends on "1." or another bare number
+  const list602 = "Which of these should I do first?\n" + Array.from({length: 7}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host so we stop paying for it`).join("\n");
+  await page.evaluate(([p, q]) => {
+    delete ui.fullAsk[p.name];
+    mc.update({ts: 500, scanned: 500, pucks: [{...p, agent: {state: "waiting", type: "codex", last: q, since: 490_000}}]});
+  }, [guardPuck, list602]);
+  const ovListAsk = await page.textContent(".acard .ask");
+  assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(ovListAsk) && ovListAsk.endsWith("…"), `Overview card must not end on bare number, got: ${ovListAsk}`);
   // Long single paragraph (>420 chars) ending in inline code question splits cleanly without consuming leading inline code
   const longCodeTail = "LONG_CODE_INTRO: " + "Checked all multi-host snapshots and branch states carefully. ".repeat(8) + "Checks passed. `deploy` or rollback?";
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longCodeTail), "deploy or rollback?");
