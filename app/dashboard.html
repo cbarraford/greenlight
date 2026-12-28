@@ -5507,12 +5507,12 @@ function fsTrackKey(e){
 }
 // §10.13's timing: 350ms for the pointer to settle, then its neighbours at once; 250ms to reach the tip itself. Escape or a press puts it away until the pointer leaves
 const FST = {open: 350, warm: 40, warmFor: 300, leave: 250};
-let fstT = 0, fstOn = null, fstHush = null, fstGone = -1e9, fstRestoring = false;  // fstOn: {id, x}, x the pointer's when it opened, null on focus; fstHush: the trigger put away; fstRestoring: quiet focus restore across a redraw
+let fstT = 0, fstOn = null, fstHush = null, fstHushPt = false, fstGone = -1e9, fstRestoring = false;  // fstOn: {id, x}, x the pointer's when it opened, null on focus; fstHush: the trigger put away, until the pointer leaves it or the keys reach it (fstHushPt: the pointer had opened it), or until the keys leave it; fstRestoring: quiet focus restore across a redraw
 const fsTipBox = () => document.getElementById("fstip");
 function fsTipHide(hush){ clearTimeout(fstT); fsTipDrop(hush) }
 function fsTipDrop(hush){
   if (!fstOn) return;
-  if (hush) fstHush = fstOn.id;
+  if (hush) { fstHush = fstOn.id; fstHushPt = fstOn.x != null }
   document.getElementById(fstOn.id)?.removeAttribute("aria-describedby");
   fsTipBox()?.remove(); fstOn = null; fstGone = performance.now();
 }
@@ -5557,19 +5557,21 @@ document.addEventListener("focusin", e => {
     for (const x of track.querySelectorAll('[data-tip][tabindex="0"]')) x.tabIndex = -1;
     el.tabIndex = 0;
   }
-  if (!fstRestoring && el.matches(":focus-visible") && el.id !== fstHush && el.id !== fstOn?.id) { clearTimeout(fstT); fsTipShow(el, null) }
+  if (fstRestoring || !el.matches(":focus-visible")) return;
+  if (fstHushPt && el.id === fstHush) fstHush = null;
+  if (el.id !== fstHush && el.id !== fstOn?.id) { clearTimeout(fstT); fsTipShow(el, null) }
 });
 document.addEventListener("focusout", e => {  // a refresh gives the keys straight back to the same bar: look once it has
   if (e.target.closest?.("[data-tip]")) {
-    if (e.relatedTarget && e.relatedTarget.id !== fstHush) fstHush = null;
-    setTimeout(() => { if (fstOn && fstOn.x == null && document.activeElement?.id !== fstOn.id) fsTipHide(); if (document.activeElement?.id !== fstHush) fstHush = null }, 0);
+    if (!fstHushPt && e.relatedTarget && e.relatedTarget.id !== fstHush) fstHush = null;
+    setTimeout(() => { if (fstOn && fstOn.x == null && document.activeElement?.id !== fstOn.id) fsTipHide(); if (!fstHushPt && document.activeElement?.id !== fstHush) fstHush = null }, 0);
   }
 });
 addEventListener("wheel", e => { if (!e.target.closest?.("#fstip")) fsTipHide() }, {passive: true});
 document.addEventListener("pointerdown", e => {
   if (e.target.closest("#fstip")) return;
   const el = e.target.closest("[data-tip]");
-  fsTipHide(); if (el) fstHush = el.id;
+  fsTipHide(); if (el) { fstHush = el.id; fstHushPt = true }
 }, true);
 const fsRunAt = (sp, s) => sp.runs.find(r => r.t0 <= s.at + 1 && r.t1 > s.at);  // the launch a working spell belongs to
 /* The lanes' colours (DESIGN.md §10): whose turn a step was, which time round it is, how busy a run was, and how sure Chief was. Only what the log
@@ -6331,11 +6333,11 @@ function rwyDot(p, g, t, part, now){  // what a track's row, dot and tip all say
   return {dot: RWY_URGENT.includes(kind) ? kind : back ? "back" : "", back, asks, from, held: from ? dur(now - from) : "", moved: t.now - t.was > .001};
 }
 function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and its colour mean, built only from what the dashboard already knows
-  const of = chiefCopy(p), {say, parked, wait} = part, {dot, asks, from, held, moved} = rwyDot(p, g, t, part, now), stage = RWY_STAGES[t.stage];
+  const of = chiefCopy(p), {say, parked, wait} = part, {dot, asks, from, moved} = rwyDot(p, g, t, part, now), at = asks.length ? num(asks[0].ts) : from, stage = RWY_STAGES[t.stage];
   const holder = p.agent?.state === "working" || p.agent?.state === "waiting" || !of.agent?.type ? p : of, a = holder.agent;
   const join = (x, y) => !y ? x : /[.?!…]$/.test(x) ? `${x} ${y}` : `${x}. ${y}`;
   const colour = RWY_DOT_META[dot]?.colour(parked) || (wait ? "Grey dot: waiting calmly. No colour means nothing needs you." : "Grey dot: on track with Chief. No colour means nothing needs you.");
-  const when = !from ? `In ${stage}` : asks.length ? `Asked ${fsDayClock(from, now)}` : `On this step since ${fsDayClock(from, now)}`;  // a stage holds several steps, and only the last step's start is known
+  const when = !at ? `In ${stage}` : asks.length ? `Asked ${fsDayClock(at, now)}` : `Last moved ${fsDayClock(at, now)}`;  // the question it quotes, not the oldest one the row counts from. A stage holds several steps, and only the last one's start is known
   const askLine = it => !it ? "" : ["agent", "drift", "land"].includes(it.tier) ? dqLine(it.text || "") : dqLine(it.title || it.text || "");
   let text = say;
   if (dot === "needs" && !parked) {
@@ -6358,7 +6360,7 @@ function rwyTipDot(p, g, t, since, part, now){  // what a Runway track's dot and
   const agentSay = a?.type ? (aState ? `${fsWho(a.type)}, ${aState}` : fsWho(a.type)) : "";
   const sinceChief = num(of.full_send_since) || num(p.full_send_since), had = sinceChief ? rwyFor(of) || rwyFor(p) : "";
   const withChief = sinceChief ? (had === "now" ? "Since just now" : `${had} (since ${fsDayClock(sinceChief)})`) : "";
-  return {title: short(goalTitle(p), 80), status: rwyDotStatus(dot, wait), when, took: held, text, rows: [
+  return {title: short(goalTitle(p), 80), status: rwyDotStatus(dot, wait), when, took: at ? dur(now - at) : "", text, rows: [
     ["Dot", colour],
     ["Stage", `${stage} (${t.stage + 1} of ${RWY_STAGES.length})`],
     ["Agent", agentSay],

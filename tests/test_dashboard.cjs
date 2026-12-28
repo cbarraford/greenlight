@@ -3756,6 +3756,20 @@ test("Runway: a dot's tip tells its own part's question, never another live part
     t = await hoverTip(p, dotOf("Store part"));
     assert.match(t.text, /^Waiting on your answer: Which store\?$/); assert.match(t.when, /^Asked /); assert.equal(t.took, "50m");
     assert.equal(await heldOf("Store part"), "Waiting on your answer, 50m");
+    // two questions: the time is the one it quotes, the row still counts from the oldest
+    await show([store], [{...qStore, text: "Rename the flag?", ts: now - 7200}, {...qStore, id: "q-merge", kind: "merge-held", text: "Merge it now?", ts: now - 300}], 31);
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.deepEqual([t.text, t.took], ["Waiting on your answer: Merge it now?", "5m"]);
+    assert.equal(await heldOf("Store part"), "Waiting on your answer, 2h");
+    // two go-aheads, one put off: never the other's words
+    const raised = (x, why) => ({...x, state: "raised", why}), upA = raised(store, "Approve the migration"), upB = raised(deploy, "Merge when ready");
+    await show([{...store, state: "working"}, upB], [], 32);
+    await p.evaluate(() => mc.queue(true)); await p.keyboard.press("z"); await p.keyboard.press("Escape");
+    await show([upA, upB], [], 33);
+    t = await hoverTip(p, dotOf("Deploy part"));
+    assert.deepEqual([t.status, t.text], ["Your move", "Merge when ready"]);
+    t = await hoverTip(p, dotOf("Store part"));
+    assert.deepEqual([t.status, t.text], ["Your move", "Approve the migration"]);
     // a question asked from another workspace with the same PR open is this part's
     const copy = {...puck("copy", "Copy", "idle"), mr: {...store.mr}}, qCopy = {id: "q-copy", text: "Copy asks?", options: ["Yes", "No"], ws: ["copy"], ts: now - 600};
     await show([store, copy], [qCopy], 4);
@@ -3785,7 +3799,7 @@ test("Runway: a dot's tip says the agent waits on Chief while Chief decides, and
     assert.deepEqual([t.status, t.text, t.rows.Agent], ["On track", "Chief is deciding", "Claude Code, waiting on Chief"]);
     assert.match(t.rows.Dot, /nothing needs you/i);
     t = await hoverTip(p, dotOf("Long review"));
-    assert.match(t.when, /^On this step since /, "in Review for five hours, on this step for ten minutes"); assert.equal(t.took, "10m"); assert.equal(t.rows.Stage, "Review (2 of 5)");
+    assert.match(t.when, /^Last moved /, "in Review for five hours, on this step for ten minutes"); assert.equal(t.took, "10m"); assert.equal(t.rows.Stage, "Review (2 of 5)");
     t = await hoverTip(p, dotOf("Back a step"));
     assert.equal(t.status, "Sent back"); assert.match(t.rows.Dot, /sent back to an earlier step/, "both steps are in Check"); assert.equal(t.rows.Stage, "Check (3 of 5)");
     assert.deepEqual(p._errs, []);
@@ -3807,10 +3821,15 @@ test("Runway: a dot's tip put away with Escape stays away through a refresh, an 
     assert.equal(await p.evaluate(() => document.activeElement.textContent), "First work", "the refresh gave the keys back");
     await p.waitForTimeout(600);  // longer than the 350ms a tip takes to open
     assert.equal(await tipOf(p), null, "a refresh under a still pointer brought it back");
-    await p.mouse.move(4, 4);
+    // the pointer still on it: the keys reaching it is a new ask, so the tip opens
+    await p.keyboard.press("Tab"); assert.equal((await tipOf(p))?.title, "First work", "Tab onto the dot you'd put away with the pointer explained nothing");
+    // the keys on one dot, another's tip put away under a still pointer: it stays away however many refreshes come
+    await p.hover(dotOf("Filler 39")); await p.waitForFunction(() => document.querySelector("#fstip .fsth b")?.textContent === "Filler 39"); await p.keyboard.press("Escape"); assert.equal(await tipOf(p), null);
+    for (const n of [4, 5, 6]) { await show(pucks, n); await p.waitForTimeout(450); assert.equal(await tipOf(p), null, `refresh ${n - 3} brought it back`) }
+    await p.focus('li.rwytrack .rwyname:text-is("First work")'); await p.mouse.move(4, 4);
     await p.keyboard.press("Tab"); await p.waitForSelector("#fstip");
     if (!await p.evaluate(() => document.activeElement.matches(".rwydot"))) throw new Error("Tab didn't reach the dot");
-    await show([{...pucks[0], step: "ci_green", step_index: 3}, ...pucks.slice(1)], 4);
+    await show([{...pucks[0], step: "ci_green", step_index: 3}, ...pucks.slice(1)], 7);
     const [dotTop, mainEnd] = await p.evaluate(() => [document.activeElement.getBoundingClientRect().top, document.getElementById("main").getBoundingClientRect().bottom]);
     assert.ok(dotTop >= mainEnd, "its row moved below the window");
     assert.equal(await tipOf(p), null, "no tip over other rows for a dot out of view");
