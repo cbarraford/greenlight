@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import io
 import json
 import os
@@ -222,6 +223,15 @@ def test_admin_module_with_source(tmp_path, monkeypatch):
     with mock.patch("usage.reset_subscription", return_value={"ok": True}) as rst:
         assert admin.usage_reset("claude", "default", '{"credit_id":"c1"}') == {"ok": True}
         rst.assert_called_once_with("claude", sub_id="default", credit_id="c1", idempotency_key=None)
+
+
+def test_a_long_agent_message_leaves_room_for_the_other_facts_in_the_design_prompt():
+    from dash_rpc import page_design
+    seen = []
+    f = {"puck": {"name": "ws1", "agent": {"state": "waiting", "last": "All checks passed. " * 5000}}, "git": "GIT_FACT", "verify": "VERIFY_FACT"}
+    with contextlib.suppress(Exception):
+        page_design.design(f, source=DashDataSource(ask=lambda prompt, *_a, **_k: seen.append(prompt) or "{}"))
+    assert "GIT_FACT" in seen[0] and "VERIFY_FACT" in seen[0]
 
 
 def test_page_design_module_with_source(tmp_path):

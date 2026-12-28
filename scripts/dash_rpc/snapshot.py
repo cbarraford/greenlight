@@ -922,7 +922,7 @@ def _dashboard_puck(
         **({"auto_parked": True} if auto else {}),
         "action": r["next"].get("action", ""),
         "changed": r.get("changed"),
-        "agent": r["agent"],
+        "agent": {k: v for k, v in r["agent"].items() if k != "said"},  # `last` has it when it matters; twice is twice the stream
         "mr": _puck_mr(r, frame, include_thumbs=include_thumbs),
         **({"forge": r["forge"]} if r.get("forge") else {}),
         "branch": (w.get("branch") or (r.get("rebase") or {}).get("branch") or "").removeprefix("refs/heads/"),

@@ -208,12 +208,6 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             .sorted { $0.key < $1.key }
             .first
             .map { (String($0.key.dropFirst(staticPrefix.count)), $0.value[0].minY) }
-        var liveShot: UIImage?
-        func live() -> UIImage {
-            let shot = liveShot ?? self.app.screenshot().image
-            liveShot = shot
-            return shot
-        }
         return { i in
             guard i.auditType == .contrast, let e = i.element, !own.contains(e.label) else { return false }
             let liveFrame = e.frame
@@ -221,7 +215,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             let unchanged = candidates.contains { abs($0.minY - liveFrame.minY) <= 1 && abs($0.minX - liveFrame.minX) <= 1 }
             if unchanged || candidates.isEmpty {
                 let visible = liveFrame.intersection(screen)  // words that weren't there before the audit are only in a new picture
-                guard !e.isHittable || (!visible.isEmpty && self.contrast(unchanged ? preShot : live(), visible) >= 4.5) else { return false }
+                guard !e.isHittable || (!visible.isEmpty && self.contrast(unchanged ? preShot : self.app.screenshot().image, visible) >= 4.5) else { return false }
                 return liveFrame.minY < top || liveFrame.intersects(bar)
             }
             let delta = anchor.map { a in
@@ -234,7 +228,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
                     && (!moved || abs((c.minY + delta) - liveFrame.minY) <= 2)
             }) else { return false }
             let open = CGRect(x: 0, y: top, width: screen.width, height: max(0, bar.minY - top))  // clear of both bars: in plain sight, whatever else stops a tap
-            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: live(), visible: e.isHittable || open.contains(liveFrame), moved: moved)
+            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: self.app.screenshot().image, visible: e.isHittable || open.contains(liveFrame), moved: moved)
         }
     }
 

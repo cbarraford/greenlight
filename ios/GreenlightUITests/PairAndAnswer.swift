@@ -317,7 +317,7 @@ import XCTest
 
     // ---- looks
 
-    /// `underBars` may excuse words the audit calls hard to read only when a picture shows they aren't, whatever the page did meanwhile.
+    /// `readsWell`, which `underBars` asks about words that changed place: only a picture that shows them clear excuses them.
     func testWordsThatChangedPlaceAreExcusedOnlyWhenAPictureProvesThem() {
         let below = CGRect(x: 20, y: 950, width: 200, height: 24), open = CGRect(x: 20, y: 240, width: 200, height: 24)
         func screen(_ ink: UIColor, at frame: CGRect) -> UIImage {

@@ -473,11 +473,12 @@ with mock.patch.object(dash.greenlight, "mr_details", return_value=GH_MR) as md,
 (dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
     {"id": "w1", "name": "ws-gh", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Merge MR for #20",
      "mr": {"iid": 23, "ref": "#23", "forge": "github", "web_url": "u", "state": "opened", "role": "author"},
-     "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
+     "next": {"step": "ready", "owner": "greenlight", "action": "mark ready for review"}, "agent": {"state": "none", "type": None, "last": "", "said": "x" * 30_000}}]}))
 with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName": "ws-gh", "worktreeId": "w1", "path": "/nonexistent", "comment": "Merge MR for #20",
                                                                   "branch": "refs/heads/b"}, {})}):
     _sn = dash.snapshot()
     pk = _sn["pucks"][0]
+assert "said" not in pk["agent"]  # the page reads `last`: a long message goes out once, not twice
 assert _sn["scan_started"] is None, "a last.json from before scans kept their start: the page falls back to scanned"
 assert (pk["forge"], pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("github", "#23", "github", "queued", "mr_open")
 # pre-PR GitHub workspace: puck still carries top-level forge before any PR exists

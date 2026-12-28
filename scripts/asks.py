@@ -237,14 +237,15 @@ def allowed(row, native, *, local=None):
 
 
 def _prompt_facts(f):
-    """Bound an oversized agent message inside the LLM prompt so later facts (tried, log, failed_approaches) aren't pushed past 24 KB."""
-    ag = f.get("agent")
-    if not isinstance(ag, dict):
-        return f
-    msg = ag.get("last_message") or ""
-    if len(msg) <= 6000:
-        return f
-    return f | {"agent": ag | {"last_message": msg[:4000] + "\n[…]\n" + msg[-2000:]}}
+    """Bound an oversized agent message inside the LLM prompt, where it stands alone and where the caller's question quotes it,
+    so later facts (goal, tried, log, failed_approaches) aren't pushed past 24 KB."""
+    clip = lambda s: s if len(s) <= 6000 else s[:4000] + "\n[…]\n" + s[-2000:]
+    out = dict(f)
+    if isinstance(says := f.get("greenlight_says"), str):
+        out["greenlight_says"] = clip(says)
+    if isinstance(ag := f.get("agent"), dict):
+        out["agent"] = ag | {"last_message": clip(ag.get("last_message") or "")}
+    return out
 
 
 def _prompt(f, acts):
