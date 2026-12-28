@@ -2181,6 +2181,7 @@ final class Core: ObservableObject {
                 r.steps[i].ok = j["ok"] as? Bool ?? true
                 r.steps[i].out = j["out"] as? String ?? ""
                 r.steps[i].end = Date()
+                r.steps[i].screens = (j["screens"] as? [[String: Any]])?.compactMap(AgentScreen.init)
                 let out = j["full"] as? String ?? r.steps[i].out, ok = r.steps[i].ok == true
                 log(.chief, name, ok ? .output : .failed, "\(ok ? "" : "failed · ")\(fmt(Date().timeIntervalSince(r.steps[i].start)))" + (out.isEmpty ? " · no output" : "\n" + out))
             }
@@ -2279,6 +2280,7 @@ final class Core: ObservableObject {
         let onChat = sameHost(r.runHost, chatHost)
         let m = r.reply(body, ok: ok)
         m.options = options
+        if ok && !r.stopping { m.count = st.count }
         m.questionExpired = st.questionExpired
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals

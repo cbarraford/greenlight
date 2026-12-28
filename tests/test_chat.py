@@ -1011,6 +1011,36 @@ def test_norm():
     assert step_title("mcp__x__do_thing", {"q": "z"}) == ("do thing", "z")
 
 
+def test_agents_screens_a_step_read():
+    """A step that reads agents' screens carries them, one per session, with what each asks; every other step stays as it was."""
+    trust = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n\nEsc to cancel"
+    idle = "⏺ All 84 tests pass.\n\n─────────\n❯ \n─────────\n  ⏵⏵ auto mode on"
+
+    def read(cmd, out, ok=True, verbose=False):
+        n = Norm()
+        n.verbose = verbose
+        n.claude({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": cmd}}]}})
+        return n.claude({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t", "content": out, "is_error": not ok}]}})[0]
+
+    loop = 'for s in mc-1a2b3c4d mc-5e6f7a8b; do echo "== $s"; tmux -L greenlight capture-pane -p -t "=$s:"; done'
+    two = f"== mc-1a2b3c4d\n{idle}\n== mc-5e6f7a8b\n⏺ Bash(make test)\n\n{trust}"
+    seen = read(loop, two)["screens"]
+    assert [(s["id"], s["ask"]) for s in seen] == [("mc-1a2b3c4d", ""), ("mc-5e6f7a8b", "Do you want to proceed?")], seen
+    assert seen[0]["text"] == "⏺ All 84 tests pass."  # not its input box or status line
+    one = read("tmux -L greenlight capture-pane -p -t '=mc-1a2b3c4d:'", idle)["screens"]
+    assert one == [{"id": "mc-1a2b3c4d", "text": "⏺ All 84 tests pass.", "ask": ""}], one
+    pane = json.dumps({"pane_id": "%7", "session": "mc-1a2b3c4d", "lines": 9, "text": idle})
+    assert read("python3 pane.py capture --name fix-tabs", pane)["screens"] == one
+    by_pane = read("for p in $(list); do echo == $p; tmux capture-pane -p -t $p; done", f"== %176\nmc-1a2b3c4d\n{idle}\n== %9\n\n")["screens"]
+    assert by_pane == one  # its session's own name when given; a blank screen is no window
+    many = "\n".join(f"== %{i}\nrow {i}" for i in range(9))
+    assert [s["id"] for s in read("for p in $x; do tmux capture-pane -p -t $p; done", many)["screens"]] == [f"%{i}" for i in range(3, 9)]
+    for cmd, out, ok in ((loop, "can't find session", False), (loop, "nothing named", True), ("git log mc-1a2b3c4d", two, True), (loop, "", True)):
+        assert "screens" not in read(cmd, out, ok), (cmd, out)
+    big = "x" * 5000
+    assert read("ls", big, verbose=True)["full"] == "…" + big[-3999:] and "full" not in read("ls", big)
+
+
 def test_codex_meter_is_the_latest_request_not_the_running_total(tmp_path, monkeypatch):
     """turn.completed's input_tokens is the thread's cumulative total (34,738 → 69,831 for two ~35k turns): the meter
     reads the rollout's last token_count instead (when its running total says it's this turn's), and with no rollout,

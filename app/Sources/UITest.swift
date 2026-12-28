@@ -612,7 +612,7 @@ final class UITestServer {
                     "lastKeyWindow": app.lastKeyWindowId ?? "",
                     "dashPuckCount": app.greenlight.pucks.count,
                     "coreBusy": app.greenlight.run != nil,
-                    "runLook": app.greenlight.run.map { RunLook.of($0.steps, now: Date()).rawValue } ?? "",
+                    "runLook": app.greenlight.run.map { RunLook.of($0.steps, now: Date(), mono: app.greenlight.voice.look.id == "phosphor").rawValue } ?? "",
                     "runPicked": app.greenlight.run?.picked ?? app.greenlight.msgs.last?.picked ?? -1,
                     "clearing": app.greenlight.clearing,
                     "chatMsgCount": app.greenlight.msgs.count,
@@ -981,8 +981,8 @@ final class UITestServer {
                 if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
-            case "runDemo":  // --to stack|record|strip|parallel|reply|off: the chat as such a run shows it (RunLooks.swift), its steps
-                // backdated, nothing sent; "reply" leaves the run's reply in its place. --look default|phosphor: the chat's look
+            case "runDemo":  // --to think|stack|record|strip|parallel|screens|ask|reply|asked|count|off: the chat as such a run shows it (RunLooks.swift), its steps
+                // backdated, nothing sent; "reply", "asked" and "count" leave a reply in its place. --look default|phosphor: the chat's look
                 if let l = req["look"] as? String { app.greenlight.voice.look = lookNamed(l) }
                 Self.runDemo(app.greenlight, req["to"] as? String ?? "stack")
                 done(["ok": true])
@@ -1594,10 +1594,17 @@ extension UITestServer {
     /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents,
     /// a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
     static func runDemo(_ c: Core, _ to: String) {
-        if to == "off" { c.run = nil; c.msgs.removeAll { $0.text.hasPrefix("Demo: ") }; return }
+        if to == "off" { c.run = nil; c.msgs.removeAll { $0.text.hasPrefix("Demo: ") }; c.questions.removeAll { $0.text.hasPrefix("Demo: ") }; return }
         if to == "reply" {
             guard let r = c.run else { return }
             c.msgs.append(r.reply("Demo: they pass, 84 passed and 1 was skipped.", ok: true)); c.run = nil
+            return
+        }
+        if to == "asked" || to == "count" {
+            guard let r = c.run else { return }
+            let m = r.reply(to == "count" ? "Demo: fix-tabs asks you something; the other three are working." : "Demo: fix-tabs is stopped on this. Let it run the tests?", ok: true)
+            if to == "count" { m.count = "1 space needs you" } else { m.options = ["Yes", "No"]; c.questions.append(Question(text: "Demo: let it run?", options: m.options, ping: false)) }
+            c.msgs.append(m); c.run = nil
             return
         }
         if c.run == nil { c.msgs.append(Msg(.you, "Demo: run the UI tests and tell me if they pass")) }
@@ -1606,10 +1613,13 @@ extension UITestServer {
             ("Find the branch", "git branch --list 'tab-*'", "tab-bar", 2, 1), ("Look up the PR", "gh pr view 1166", "open, 12 checks", 3, 2.5),
             ("Read its checks", "gh pr checks 1166", "1 failing", 2, 3.5), ("Check its open questions", "decisions.py list", "", nil, 2.5)]
         let long = quick.prefix(3) + [("Run the UI tests on the test Mac", "tryout.py run --gates test-ui", "", nil, 2.5)]
+        let reads = [("List the spaces", "greenlight.py scan", "4 spaces", 2.0, 1.0), ("Read their agents' screens", "tmux capture-pane -p -t mc-1a2b3c4d", "", 2.0, 2.5)] as [(String, String, String, Double?, Double)]
         let (steps, secs): ([(String, String, String, Double?, Double)], Double) = switch to {
         case "strip": (Array(long), 85)
         case "parallel": (Array(long) + [("Watch CI", "gh run watch", "", nil, 5), ("Read the log", "tail -n 50 test.log", "no such file", 9, 4)], 60)
         case "record": (quick.map { ($0.0, $0.1, $0.2, $0.3.map { $0 * 4 }, $0.4 * 4) }, 42)
+        case "think": ([], 2)
+        case "screens", "ask": (reads, 6)
         default: (quick, 11)
         }
         let r = Run("demo", on: c.chatHost)
@@ -1618,6 +1628,12 @@ extension UITestServer {
         for (i, s) in steps.enumerated() {
             at += s.4
             r.steps.append(Step(id: "demo\(i)", title: s.0, detail: s.1, out: s.2, ok: s.3.map { _ in s.2 != "no such file" }, start: at, end: s.3.map { at + $0 }))
+        }
+        if to == "screens" || to == "ask" {
+            r.steps[1].screens = [AgentScreen(id: "mc-1a2b3c4d", text: "● Bash(make test-js)\n  ⎿ Running 212 tests\n✻ Testing… (1m 12s)"),
+                                  AgentScreen(id: "mc-2b3c4d5e", text: "● Read(app/terminal.html)\n● The tab bar measures itself before the sidebar has slid."),
+                                  AgentScreen(id: "mc-3c4d5e6f", text: "● CI is green on #1166.\n● Waiting for the review bot."),
+                                  AgentScreen(id: "mc-4d5e6f7a", text: "Bash command\n  python3 scripts/tryout.py run --gates test-ui\nDo you want to proceed?\n❯ 1. Yes\n  2. No", ask: to == "ask" ? "Do you want to proceed?" : "")]
         }
         r.status = steps.last { $0.3 == nil }?.0 ?? ""
         c.now = Date(); c.run = r

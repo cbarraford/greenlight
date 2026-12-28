@@ -15,6 +15,7 @@ struct Staged: Equatable {
     /// A ```stage block still being written (its fence not closed yet): what's in it so far, to draw as soon as it can be read (#208).
     var stageOpen: String? = nil
     var questionExpired = false
+    var count: String? = nil
     static let expiredQuestionNotice = "This question expired. Ask again to check the current state."
     mutating func applyQuestionStatus(_ status: String?) {
         questionExpired = status == "expired" || (status == "none" && !parts.options.isEmpty)
@@ -95,6 +96,11 @@ private func _stagedUncached(_ s: String) -> Staged {
         console = text[r].dropFirst(9).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
         text.removeSubrange(r)
     }
+    var count: String?
+    if let r = text.range(of: #"\[count:([^\]\n]*)(\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // the answer is one number, drawn in dots (DotCount)
+        count = text[r].dropFirst(7).replacingOccurrences(of: "]", with: "").trimmingCharacters(in: .whitespaces)
+        text.removeSubrange(r)
+    }
     var link: URL?
     while let r = text.range(of: #"\[open:(?:[^\[\]\n]|\[[^\]\n]*+(?:\]|$))*+(?:\]|$)"#, options: [.regularExpression, .caseInsensitive]) {  // Chief opens a PR/MR/issue in the browser: the first allowed one; every one is hidden. One [!3] level inside; possessive, so a stray one can't backtrack
         let closed = text[r].range(of: #"^\[open:(?:[^\[\]\n]|\[[^\]\n]*+\])*+\]$"#, options: [.regularExpression, .caseInsensitive]) != nil  // its own ], not a nested one's
@@ -119,7 +125,7 @@ private func _stagedUncached(_ s: String) -> Staged {
     }
     return Staged(text: text.trimmingCharacters(in: .whitespacesAndNewlines), stage: stage, end: end, hexes: hexes, reset: reset,
                   console: console?.isEmpty == false ? console : nil, open: link, screen: screen?.isEmpty == false ? screen : nil,
-                  stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil)
+                  stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil, count: count.flatMap { dotCount($0) == nil ? nil : $0 })
 }
 
 /// Chief's [console: @center]: back up to the Center view. No session, path or workspace name starts with @.
