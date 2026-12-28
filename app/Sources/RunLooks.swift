@@ -38,6 +38,19 @@ func barHit(_ bars: [StepBar], at t: TimeInterval, lane: Int, slop: TimeInterval
         .filter { $0.d <= slop }.min { ($0.off, $0.d) < ($1.off, $1.d) }?.step
 }
 
+/// The step picked on a time strip, under it. The chat scrolls just enough to show it: at the bottom it would open out of sight.
+struct PickedStep: View {
+    let c: Core, s: Step, now: Date, n: Int
+    private var place: String { "picked-\(s.id)" }
+    var body: some View {
+        StepRow(s: s, now: now, current: false, n: n).padding(.horizontal, -DS.Space.s12)
+            .background(UITestTag(id: "runStep"))
+            .id(place)
+            .onAppear { c.stepInView = place }
+            .onDisappear { if c.stepInView == place { c.stepInView = nil } }
+    }
+}
+
 /// A run's steps as bars as long as they took. A click, or ← → with the keys on it, picks one; its owner shows that step.
 /// Full while a step runs long: titles in the bars and a time scale. Slim: the record under the stack and a reply.
 struct TimeStrip: View, Looked {

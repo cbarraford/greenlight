@@ -226,9 +226,9 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         }
         c.light = { _, _ in }
         var w = NSWindow()
-        func host() {  // off screen, a scroll view's later content gets no key views: each state gets a window of its own
+        func host(_ height: CGFloat) {  // off screen, a scroll view's later content gets no key views: each state gets a window of its own
             w.orderOut(nil); w.contentView = nil
-            w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: 640), styleMask: [.borderless], backing: .buffered, defer: false)
+            w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
             let view = NSHostingView(rootView: ChatView(c: c))
             w.contentView = view
@@ -237,9 +237,9 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         }
         defer { w.orderOut(nil); w.contentView = nil }
-        func clickStrip(again: Bool = false) {  // its middle; it's the only control as wide as the conversation
-            if !again { host() }
-            func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        func clickStrip(again: Bool = false, height: CGFloat = 640) {  // its middle; it's the only control as wide as the conversation
+            if !again { host(height) }
             guard let k = w.contentView.map(all)?.first(where: { String(describing: type(of: $0)) == "KeyViewProxy" && $0.frame.width > 300 }) else { return }
             let f = k.convert(k.bounds, to: nil)
             for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -252,8 +252,12 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         let slim = c.run?.picked
         c.run = nil; UITestServer.runDemo(c, "strip"); clickStrip()
         let full = c.run?.picked
-        UITestServer.runDemo(c, "reply"); clickStrip()
+        UITestServer.runDemo(c, "reply"); clickStrip(height: 330)  // so short that the step opens below the fold
         let reply = c.msgs.last?.picked
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let row = w.contentView.map(all)?.first { $0.identifier?.rawValue == "runStep" }, clip = row?.enclosingScrollView?.contentView
+        let at = row.map { $0.convert($0.bounds, to: nil) } ?? .zero, seen = clip.map { $0.convert($0.bounds, to: nil) } ?? .zero
+        check("session: the step picked under a reply scrolls into view: \(at) in \(seen)", at.height > 0 && seen.insetBy(dx: -1, dy: -1).contains(at))
         clickStrip(again: true)
         check("session: a click on the time strip picks the step under it, live and on the reply, and a second one lets go: \(slim ?? -1) \(full ?? -1) \(reply ?? -1)",
               slim == 1 && full == 3 && reply == 3 && c.msgs.last?.picked == nil && c.run == nil)

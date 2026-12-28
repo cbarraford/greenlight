@@ -231,7 +231,7 @@ struct RunCard: View, Looked {
                 .overlay(alignment: .top) { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) }
         } else if !mono { CardStack(steps: r.steps, now: c.now) }
         if look == .stack && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
-        if let i = r.picked, r.steps.indices.contains(i) { StepRow(s: r.steps[i], now: c.now, current: false, n: i + 1).padding(.horizontal, -DS.Space.s12) }
+        if let i = r.picked, r.steps.indices.contains(i) { PickedStep(c: c, s: r.steps[i], now: c.now, n: i + 1).id(i) }
     }
     func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked) }
     var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size, call: mono) }  // the default look names the step on its card or strip
@@ -487,7 +487,7 @@ struct MsgView: View, Looked {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain)
             if m.duration >= RunLook.record, let t0 = m.start ?? m.steps.map(\.start).min(), !m.steps.isEmpty {
                 TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked)
-                if let i = m.picked, m.steps.indices.contains(i), !m.expanded { StepRow(s: m.steps[i], now: Date(), current: false, n: i + 1).padding(.horizontal, -DS.Space.s12) }
+                if let i = m.picked, m.steps.indices.contains(i), !m.expanded { PickedStep(c: c, s: m.steps[i], now: Date(), n: i + 1).id(i) }
             }
             if m.expanded && !m.steps.isEmpty {
                 VStack(spacing: 0) { ForEach(Array(m.steps.enumerated()), id: \.element.id) { i, s in StepRow(s: s, now: Date(), current: false, n: i + 1) } }
@@ -681,6 +681,7 @@ struct ChatView: View, Looked {
                 }
                 .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
+                .onChange(of: c.stepInView) { if let s = c.stepInView { DispatchQueue.main.async { sv.scrollTo(s) } } }  // after layout; no anchor: only as far as it takes
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
