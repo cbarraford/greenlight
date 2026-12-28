@@ -177,6 +177,7 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "host": "",
         "hosts": [],
+        "windowless_hosts": [],  # the ones in `hosts` with no desktop to open the app on
         "allow_workers": True,
         "remote_root": DEFAULT_REMOTE_ROOT,
         "max_slots": DEFAULT_MAX_SLOTS,
@@ -1831,6 +1832,10 @@ def select_remote_host(
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
+    if needs_window and (no_desktop := cfg.get("windowless_hosts")):
+        hosts = [h for h in hosts if h not in no_desktop]
+        if not hosts:
+            return ""  # not "local": a failover would run the app here
     candidates = _normalize_candidates(hosts, exclude=exclude)
     if not candidates:
         return "local"
@@ -1996,12 +2001,8 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     has_workers = any(tryout_worker.is_worker_host(h) for h in hosts)
     if gates_need_mac and (len(hosts) > 1 or has_workers):
         pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
-        if has_workers:
-            win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
-            picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
-        else:
-            picked = select_remote_host(hosts, cfg, pool=pool)
-        return picked or "local"
+        win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
+        return select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed) or "local"
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
     if gates_need_mac and plan["host"] == "local":

@@ -277,6 +277,14 @@ Run `greenlight.py workbench inspect store` to preview the folder, host, command
 
 `greenlight.py workbench check store` and `tryout.py profile store` use the same verification checks and cache. Both include uncommitted changes and accept `--base branch` (default `main`). Results distinguish unmatched paths (`out_of_scope`), push-only checks (`not_on_verify`) and checks left after a failure (`unrun`). For an SSH host, install Greenlight at `~/.claude/skills/greenlight` there and provide the same checkout path, profile and trusted checks. The runner compares the plan, Git tree, HEAD and changed files before executing. It does not copy dependencies or files.
 
+### Add another test Mac over SSH
+
+List it in `tryout.hosts` in `config.json`, beside the main one in `tryout.host`; each job goes to a free one. If the account you log in to has no desktop session (a separate account just for tests, say), list it in `tryout.windowless_hosts` too, so it gets only jobs that open no windows (`typecheck`, `test-ios`, `test-webkit`):
+
+```json
+"tryout": {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"]}
+```
+
 ### Use your Mac as a second test host
 
 When Greenlight runs on a remote host (with a primary test Mac in `tryout.host`), your own Mac can join `tryout.py` as a second test host with no inbound SSH (Remote Login stays off):

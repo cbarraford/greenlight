@@ -205,6 +205,26 @@ def test_select_remote_host_respects_day_night_lock_power_and_switch(env):
             assert tryout.select_remote_host(["mini", "worker:macbook"], cfg, pool="ios", needs_window=False) == "mini"
 
 
+def test_windowless_hosts_take_no_jobs_that_open_the_app(env):
+    _, tryout, _ = env
+    hosts = ["mini", "spare"]
+    cfg = {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"], "allow_workers": False, "max_slots": 1}
+    probes = {
+        "mini": {"host": "mini", "reachable": True, "busy": True},
+        "spare": {"host": "spare", "reachable": True, "busy": False},
+    }
+    with mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a: probes[h]), \
+         mock.patch.object(tryout, "_is_this_machine", return_value=False):
+        def pick(gates, shots=False):
+            return tryout._pick_run_host("", {"host": "mini"}, cfg, gates, gates, shots, False)
+
+        assert pick(["test-ios"]) == pick(["typecheck"]) == "spare"
+        assert pick(["test-ui"]) == pick(["typecheck", "test-ui"]) == pick(["typecheck"], shots=True) == "mini"
+        # A failover with only such hosts left finds none, rather than running the app on this machine.
+        assert tryout.select_remote_host(["spare"], cfg, pool="gui", needs_window=True) == ""
+        assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": []}, pool="gui", needs_window=True) == "spare"
+
+
 # ---- 4. 08:30 mid-job cutoff: windowed stops & reroutes, windowless finishes ----
 
 
