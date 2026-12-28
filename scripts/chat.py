@@ -2701,11 +2701,13 @@ def _targets_other_pr(seg, target_ref, target_label):
 
 
 def _review_object_start(seg):
-    """Where a review claim's object starts: after the verb, or 0 when the SHA comes first ("aaaa111 was reviewed"). None when
-    this clause claims no review."""
+    """Where a review claim's object starts: after the verb, or at the last SHA before it ("aaaa111 was reviewed", "on top of
+    aaaa111, which I reviewed"). None when this clause claims no review."""
     if not (m := _REVIEWED_SHA_RE.search(seg)):
         return None
-    return m.end() if not m["passive"] and _HEX_SHA_RE.search(seg, m.end()) else 0
+    if not m["passive"] and _HEX_SHA_RE.search(seg, m.end()):
+        return m.end()
+    return max((h.start() for h in _HEX_SHA_RE.finditer(seg) if h.end() <= m.start()), default=0)
 
 
 def _sentence_cites_other_sha(sent, target, target_ref, target_label, *, skip_quoted=False, review_claim=False):

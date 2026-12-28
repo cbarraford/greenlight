@@ -7131,6 +7131,7 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "The diff bbbb999 .. HEAD passed. Approve !42?",
         "The review covered aaaa111. bbbb999 just landed. Approve !42?",
         "Reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "bbbb999 landed on top of aaaa111, which I reviewed. Approve !42?",
         "I'd reviewed aaaa111. bbbb999 just landed. Approve !42?",
         "The head moved bbbb999 -> new head aaaa111. Approve !42?",
         "The head moved bbbb999 ->\naaaa111. Approve !42?",
