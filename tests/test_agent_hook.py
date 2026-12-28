@@ -910,6 +910,66 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
     assert agent_hook.detect_unsafe_rm(f"bash -x {bad}") and agent_hook.detect_unsafe_rm(f"bash {bad} -n")
 
 
+def test_guard_keeps_unsafe_text_a_skipped_or_misplaced_write_leaves(tmp_path):
+    """A write that may not happen, or that lands in another folder, doesn't hide the script already on disk."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    bad = a / "bad.sh"
+    bad.write_text("rm -rf $E/srv\n")
+    blocked = [
+        f"[ -f {bad} ] || x=$(echo true > {bad}); bash {bad}",
+        f"if false; then x=$(echo true > {bad}); fi; bash {bad}",
+        f"f() {{ x=$(echo true > {bad}); }}; bash {bad}",
+        f"[ -f {bad} ] || cat <<EOF >/dev/null\n$(echo true > {bad})\nEOF\nbash {bad}",
+        f"printf '' | xargs -r sh -c 'echo true > {bad}' _; bash {bad}",
+        f"f() (echo true > {bad}); bash {bad}",
+        f"function f\n{{\necho true > {bad}\n}}\nbash {bad}",
+        f"cd {a} && [ -d {b} ] && cd {b}; echo true > bad.sh; bash {bad}",
+        "cat > w.sh <<'EOF'\nrm -rf $E/srv\nEOF\n(cd /var/tmp; echo true > w.sh); bash w.sh",
+        f"bash -n +o noexec {bad}",
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_unsafe_rm(cmd), cmd
+    allowed = [
+        f"echo true > {bad}; bash {bad}",
+        f"(echo hi)\n(echo true > {bad}; bash {bad})",  # a plain subshell is no function
+        f"cd {a} && [ -d {b} ] && cd {b}; echo true > bad.sh; bash bad.sh",  # the same file, whichever folder it's in
+        f"bash -o noexec {bad}",
+    ]
+    for cmd in allowed:
+        assert agent_hook.detect_unsafe_rm(cmd) is None, cmd
+
+
+def test_guard_reads_filters_and_eval_in_the_order_bash_does(tmp_path):
+    files = {"bad": "rm -rf $E/srv\n", "rel": "rm -rf srv\n", "strict": "set -u\n", "guarded": 'rm -rf "${E:?}/srv"\n',
+             "brief": "Bad example:\nrm -rf $E/srv\nor `rm -rf $E/srv`\n", "big": "echo ok\n" * 6000}
+    for name, text in files.items():
+        (tmp_path / f"{name}.sh").write_text(text)
+    bad, rel, strict, guarded, brief, big = (tmp_path / f"{name}.sh" for name in files)
+    blocked = [
+        # A `<(...)` argument is a file of its own: the pipe still feeds the command.
+        f"cat {bad} | grep -v -f <(echo '^#') | bash", f"cat {bad} | cat - <(echo '# done') | bash", f"cat {bad} | bash -s <(echo ok)",
+        f"{{ grep -v -f <(echo '^#') | bash; }} < {bad}", f"bash --rcfile <(echo ok) {bad}",
+        f"echo 'cd /' | cat - {rel} | bash", f"echo 'rm -rf \"${{E:?}}/srv\"' | cat - {strict} | bash",
+        f'cat {bad} | eval "$(cat)"', f"cat {bad} | eval 'bash'", f"eval 'bash' < {bad}",
+        "echo '# note' | { cat; echo 'rm -rf /srv'; cat; } | bash",
+    ]
+    for cmd in blocked:
+        assert agent_hook.detect_unsafe_rm(cmd, cwd=tmp_path), cmd
+    allowed = [
+        f"echo 'set -u' | cat - {guarded} | bash",
+        "echo 'echo hi' | { cat; echo 'set -u'; echo 'rm -rf \"${E:?}/srv\"'; cat; } | bash",
+        f"bash -c \"echo $USER; codex exec '$(cat {brief})'\"",
+    ]
+    for cmd in allowed:
+        assert agent_hook.detect_unsafe_rm(cmd, cwd=tmp_path) is None, cmd
+    assert agent_hook.detect_unsafe_rm(f"bash -c \"echo $USER '$E' $(cat {brief})\"", cwd=tmp_path)
+    start = time.process_time()
+    assert agent_hook.detect_unsafe_rm('bash -c "' + f"$(cat {big});" * 20 + '"', cwd=tmp_path) is None
+    assert time.process_time() - start < 4
+
+
 def test_shortened_recursive_flag_is_recursive(tmp_path):
     """GNU rm accepts any unambiguous start of `--recursive`."""
     full = "--recursive"
