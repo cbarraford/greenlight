@@ -255,7 +255,9 @@ class Control:
         with self.decisions.book() as recs:
             rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
-            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
+            ts = rec["ts"] - 60 * int(mins)
+            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": ts,
+                    "attention": {"why": "blocking", "ts": ts, "stuck": [], "origin": qid}}
             if workspace:
                 rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
             recs.append(rec)
