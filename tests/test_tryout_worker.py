@@ -329,7 +329,8 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
                             gui_secs_remaining=3600.0, gui_end_ts=time.time() + 3600.0, screen_locked=False)
             if hb["claimable"]:
                 jid = hb["claimable"][0]
-                cl = tw.server_claim_job(root, "macbook", jid)
+                sent = tw.state_io.read_json(tw.job_dir(root, "macbook", jid) / "job.json", {})["enqueued_at"]
+                cl = tw.server_claim_job(root, "macbook", jid, now=sent + 12)  # it was busy that long
                 assert cl["ok"]
                 src = tw.server_fetch_source(root, "macbook", jid)
                 work = tmp_path / "mac-work"
@@ -341,7 +342,7 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
                 tw.server_finish_job(root, "macbook", jid, {
                     "ok": True, "tier": "swift", "runner": "worker:macbook",
                     "gates": [{"name": "test-ui", "ok": True, "secs": 1.0}],
-                    "screenshots": [str(shot)], "defects": [], "unproven": [], "telemetry": {},
+                    "screenshots": [str(shot)], "defects": [], "unproven": [], "telemetry": {"wait_secs": 3.0},
                 })
                 return
             time.sleep(0.05)
@@ -354,6 +355,7 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
     )
     t.join(timeout=5)
     assert res["ok"] is True and res["runner"] == "worker:macbook"
+    assert res["telemetry"]["wait_secs"] == 15.0  # until it was claimed, then for its slot
     assert len(res["screenshots"]) == 1 and Path(res["screenshots"][0]).is_file()
 
 
@@ -811,6 +813,25 @@ def test_claimed_job_drop_artifact_failures_and_bounded_capacity(env, tmp_path, 
     monkeypatch.setattr(client, "_ssh", fake_ssh_fetch_fail)
     client._run_job("f1")
     assert len(finished_payloads) == 1 and finished_payloads[0]["reroute_reason"] == "worker_fetch_failed"
+
+    # 3b. A job that gives up because no slot came free says how long it queued.
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("x")
+
+    def fake_ssh_fetched(subcmd, extra_args, *, input_bytes=None, timeout=30):
+        if subcmd == "claim":
+            job = {"job_id": "s1", "gates": ["lint"], "split_pools": False, "max_slots": 1, "slot_wait_secs": 1, "min_free_gb": 0.01}
+            return mock.MagicMock(returncode=0, stdout=json.dumps({"ok": True, "job": job}).encode())
+        if subcmd == "fetch":
+            return mock.MagicMock(returncode=0, stdout=tw.pack_dir_tar(src))
+        return fake_ssh_fetch_fail(subcmd, extra_args, input_bytes=input_bytes, timeout=timeout)
+
+    monkeypatch.setattr(client, "_ssh", fake_ssh_fetched)
+    monkeypatch.setattr(tw, "local_sensors", lambda *a, **k: {"enabled": True, "ac_power": True})
+    with tryout.acquire_slot(client.local_root / "locks", max_slots=1, wait_secs=1, label="other job"):
+        client._run_job("s1")
+    assert finished_payloads[-1]["reroute_reason"] == "worker_error" and finished_payloads[-1]["telemetry"]["wait_secs"] >= 0.9
 
     # 4. Bounded worker capacity: server_heartbeat returns at most max_slots claimable jobs & skips when busy.
     tw.server_enqueue_job(root, "capmac", {"job_id": "c1", "gates": ["test-ios"], "needs_window": False}, b"s")

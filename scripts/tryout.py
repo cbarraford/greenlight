@@ -1047,17 +1047,21 @@ def _try_acquire_slot(
     cancel_event: threading.Event | None = None,
 ) -> Iterator[bool]:
     with contextlib.ExitStack() as stack:
-        t0 = time.monotonic()
+        t0, acquired = time.monotonic(), True
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
         except TimeoutError:
-            if _cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
-                _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
-                yield False
-                return
-            raise
-        _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
-        yield True
+            if not (_cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios")):  # after other pools: keep what they passed
+                raise
+            acquired = False
+        finally:
+            _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
+        yield acquired
+
+
+def _queued() -> float:
+    """How long this thread's last exec_local queued, also when it raised because no slot came free."""
+    return round(getattr(_waited, "secs", 0.0), 1)
 
 
 def _run_pool_phase(
@@ -1261,7 +1265,7 @@ def exec_local(
                         )
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
-    telemetry["wait_secs"] = round(_waited.secs, 1)
+    telemetry["wait_secs"] = _queued()
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
     telemetry["gates_failed"] = sum(1 for r in results if not r["ok"])
     if skipped:
@@ -2203,12 +2207,17 @@ def run_tryout(
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
     with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:
-        bundle = _execute_pending_gates(
-            chosen_host, root, local_out, pending, tier, remote_root, cfg,
-            gates_override, False, want_screenshots, eff_fail_fast,
-            had_mac_gates=had_mac_gates, budget_secs=budget_secs,
-            explicit_host=bool(host),
-        )
+        try:
+            bundle = _execute_pending_gates(
+                chosen_host, root, local_out, pending, tier, remote_root, cfg,
+                gates_override, False, want_screenshots, eff_fail_fast,
+                had_mac_gates=had_mac_gates, budget_secs=budget_secs,
+                explicit_host=bool(host),
+            )
+        except TimeoutError:  # no slot came free here: the longest wait of all
+            if waited := _queued():  # 0: it queued on a hybrid run's other thread, so leave it out
+                sp["wait_secs"] = waited
+            raise
         sp["wait_secs"] = _wait_secs(bundle)
     after_tree, after_base = _tree_and_base(root, base)
     unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
@@ -2481,6 +2490,13 @@ def _poll_worker_job(
         time.sleep(poll_secs)
 
 
+def _claim_wait(wid: str, jid: str) -> float:
+    """How long a job sat before its worker took it (this host's clock at both ends), or until now when none did."""
+    meta = state_io.read_json(tryout_worker.job_dir(tryout_root(), wid, jid) / "job.json", {})
+    sent = tryout_worker.safe_float(meta.get("enqueued_at")) if isinstance(meta, dict) else None
+    return max(0.0, (tryout_worker.safe_float(meta.get("claimed_at")) or time.time()) - sent) if sent else 0.0
+
+
 def _run_worker_tryout(
     host: str, root: Path, local_out: Path, gates: list[str], tier: str,
     cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
@@ -2524,6 +2540,7 @@ def _run_worker_tryout(
     if not isinstance(res.get("telemetry"), dict):
         res["telemetry"] = {}
     res["telemetry"]["sync_complete"] = complete
+    res["telemetry"]["wait_secs"] = round(_wait_secs(res) + _claim_wait(wid, jid), 1)
     res.setdefault("tier", tier)
     res.setdefault("runner", host)
     _unpack_worker_artifacts(tryout_worker.job_dir(tryout_root(), wid, jid), local_out, res, want_screenshots=want_screenshots)
@@ -2848,6 +2865,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         res = {"ok": False, "error": str(e)}
+        if a.cmd == "_exec-local":
+            res["telemetry"] = {"wait_secs": _queued()}  # the caller records it
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) is not False else 1
 

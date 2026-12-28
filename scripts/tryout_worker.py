@@ -1358,6 +1358,10 @@ class WorkerClient:
             diag.event("tryout", op="worker_job", **diag.failure(e))
             if claimed_job is not None:
                 err_res = _recoverable_job_error(claimed_job, self.worker_id, "worker_error", f"worker execution error: {type(e).__name__}")
+                if isinstance(e, TimeoutError):  # no slot came free: say how long it queued
+                    import tryout  # noqa: PLC0415 - as run_job's: tryout imports this module
+
+                    err_res["telemetry"]["wait_secs"] = tryout._queued()
                 with contextlib.suppress(Exception):
                     self._send_finish_with_retry(job_id, err_res)
         finally:

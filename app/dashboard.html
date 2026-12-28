@@ -6097,7 +6097,8 @@ const GOAL_SAY = {mr_open: "Being built", ci_green: "Waiting on checks", no_conf
 const WAITS = new Set(["ci_green", "review_bot", "approved"]);  // what goes on with nobody on it: anything else is just waiting for someone
 const askHits = (it, p) => it.wsAll ? it.wsAll.includes(p.name) && askedHere(it.asker, p) : it.path ? it.path === p.path : it.ws === p.name;  // a ping can name several: each of them has it
 const askOn = (it, p) => it.on.has(fsTwin(p));  // on: runwayGoals' own, the workspaces it's about, whichever host's copy asks
-const waitSay = p => p.owner === "dependency" || p.auto_parked ? cap(short(String(p.action || "").replace(/^targets \S+: /, "").replace(/ to merge first$/, " to merge").replace(/^parked until ([!#]\d+) merges$/, "waiting on $1 to merge"), 160)) : "";  // what it waits on, in the scan's words
+const SIBLING = /^Waiting on sibling · stacked on (.+?)(?: \(([#!]\d+)\))?, which an agent /;  // planner.wait_state's words for a deferral (conflict_radar.deferrals)
+const waitSay = p => (m => m && `Waiting on ${m[2] || m[1]}, which an agent is still changing`)(SIBLING.exec(p.full_send_status || "")) || (p.owner === "dependency" || p.auto_parked ? cap(short(String(p.action || "").replace(/^targets \S+: /, "").replace(/ to merge first(?: \(the goal says after [!#]\d+\))?$/, " to merge").replace(/^parked until ([!#]\d+) merges$/, "waiting on $1 to merge"), 160)) : "");  // what it waits on, in the scan's words
 function goalPart(p, asks, usual, now, waits, asked){  // one workspace of a goal: {kind, say}. The goal takes its most urgent part's, so the two never disagree
   const own = asks.filter(it => askOn(it, p)), off = !gone(p) && goalOff([p], usual, now), busy = p.agent?.state === "working";
   const answer = {kind: "needs", say: "Waiting on your answer"}, wait = isFS(p) && !busy && waitSay(p);
@@ -6126,8 +6127,8 @@ function runwayGoals(){  // {goals, reviews}: every goal of yours in this window
     const copies = new Map(), part = new Map();
     for (const p of every) { const k = mrKey(p) || fsTwin(p); copies.set(k, [...(copies.get(k) || []), p]) }
     const ps = [...copies.values()].map(cs => {  // one MR open in two workspaces is one part: the copy Chief drives stands for it, and a question on either shows
-      const p = cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
-      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits, asked)})).filter(({c, kind}) => c === p || !driven(p) || kind === "needs" || asks.some(it => askOn(it, c)))));  // needs: one you snoozed isn't in asks
+      const p = cs.find(c => driven(c) && !isParked(c)) || cs.find(driven) || cs.find(p => !gone(p)) || cs[0];
+      part.set(p, urgent(cs.map(c => ({c, ...goalPart(c, asks, usual, now, waits, asked)})).filter(({c, kind, parked}) => c === p || !parked && (!driven(p) || kind === "needs" || asks.some(it => askOn(it, c))))));  // needs: one you snoozed isn't in asks. parked: another copy's park stops only that copy
       return p;
     });
     const live = ps.filter(p => !gone(p)), chief = live.filter(driven), items = asks.filter(it => every.some(p => askOn(it, p)));
@@ -6309,7 +6310,7 @@ function rwyTrackEl({p, g, t}, since, top){
   return h("li", {class: "rwytrack" + (on ? " open" : ""), onclick: e => { if (!e.target.closest("a, button, .rwytrail")) flip() }},
     h("div", {class: "rwyt0"}, prSlot(p.mr), h("button", {type: "button", id: "tr-" + cssId(id), class: "rwyname", "aria-expanded": String(on), title: g.ps.length > 1 ? `${title}\nPart of ${g.title}` : title, onclick: flip}, title), icon(on ? "chevron-down" : "chevron-right", 12)),
     h("div", {class: "rwyline", role: "img", "aria-label": `In ${RWY_STAGES[t.stage]}${moved ? `, moved since ${fsDayClock(since)}` : ""}`}, h("i", {class: "a"}), h("i", {class: "b", style: `width:${pc(t.was)}`}), moved ? h("i", {class: "c", style: `left:${pc(t.was)};width:${pc(t.now - t.was)}`}) : null, h("i", {class: "d" + (dot && " k-" + dot), style: `left:${pc(t.now)}`})),
-    h("div", {class: "rwysay" + (parked ? " pk" : ""), title: text}, held ? `${text}, ${held}` : text, parked ? h("button", {type: "button", id: "tu-" + cssId(id), class: "btn sm", "aria-label": `Unpark ${title}`, onclick: () => { park([p], false); document.getElementById("tr-" + cssId(id))?.focus({preventScroll: true}) }}, "Unpark") : null), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
+    h("div", {class: "rwysay" + (parked ? " pk" : ""), title: text}, held ? `${text}, ${held}` : text, parked ? h("button", {type: "button", id: "tu-" + cssId(id), class: "btn sm", "aria-label": `Unpark ${title}`, onclick: () => { ui.runwayAt = Date.now(); park([p], false); document.getElementById("tr-" + cssId(id))?.focus({preventScroll: true}) }}, "Unpark") : null), h("div", {class: "rwyfor", title: had ? `Chief has had it since ${fsDayClock(num(p.full_send_since))}` : null}, had),
     h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)),  // a double-click's second would send back the row that slid up
     on ? h("div", {class: "rwytrail"}, rwyTrail(p, g, top)) : null);
 }

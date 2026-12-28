@@ -1374,7 +1374,7 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     assert 1 <= given["test-ios"] <= 40
 
 
-def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path):
+def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, monkeypatch, capsys):
     _, _, tryout, _, _, _, diag = isolated_env
     locks = tmp_path / "locks"
 
@@ -1388,6 +1388,14 @@ def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path):
     assert busy["telemetry"]["wait_secs"] >= 0.5 and free["telemetry"]["wait_secs"] < 0.5
     assert json.loads((tmp_path / "busy" / "bundle.json").read_text())["telemetry"]["wait_secs"] == busy["telemetry"]["wait_secs"]
 
+    with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="other PR"):  # no budget: it gives up with an error
+        monkeypatch.setenv("GREENLIGHT_TRYOUT_SLOT_WAIT", "1")
+        capsys.readouterr()
+        assert tryout.main(["_exec-local", "--cwd", str(tmp_path), "--out", str(tmp_path / "gone"), "--gates", "typecheck", "--tier", "swift",
+                            "--slot-dir", str(locks), "--min-free-gb", "0", "--split-pools"]) == 1
+    gave_up = json.loads(capsys.readouterr().out)
+    assert "busy" in gave_up["error"] and gave_up["telemetry"]["wait_secs"] >= 0.9
+
     a, b, old = {"telemetry": {"wait_secs": 40.0}}, {"telemetry": {"wait_secs": 2.5}}, {"telemetry": {}}
     assert tryout._merge_bundles(a, b, "swift", "mini")["telemetry"]["wait_secs"] == 40.0  # side by side
     assert tryout._merge_bundles(a, old, "swift", "mini")["telemetry"]["wait_secs"] == 40.0
@@ -1396,12 +1404,18 @@ def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path):
     import tryout_worker
     assert tryout_worker._merge_phase_bundles(a, b, "swift", "w")["telemetry"]["wait_secs"] == 42.5
 
-    root = tmp_path / "ws"
+    root, cfg = tmp_path / "ws", tryout.load_config(".")
     root.mkdir()
     with mock.patch.object(tryout, "_execute_pending_gates", return_value={"ok": True, "gates": [], **a}):
         tryout.run_tryout(root, gates_override=["typecheck"], host="local", use_cache=False)
     runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
     assert runs[-1]["wait_secs"] == 40.0
+
+    monkeypatch.setattr(tryout, "load_config", lambda *a, **k: {**cfg, "slot_wait_secs": 1, "local_max_slots": 1})
+    with tryout.acquire_slot(tryout.tryout_root() / "locks", wait_secs=1, label="other PR"), pytest.raises(TimeoutError):
+        tryout.run_tryout(root, gates_override=["lint"], host="local", use_cache=False)
+    runs = [e for e in map(json.loads, diag.path().read_text().splitlines()) if e["kind"] == "tryout" and e.get("op") == "run"]
+    assert "err" in runs[-1] and runs[-1]["wait_secs"] >= 0.9
 
 
 @pytest.mark.parametrize("split", [True, False])

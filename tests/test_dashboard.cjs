@@ -1576,9 +1576,9 @@ test("Runway: a parked change Chief drives says so, counts as yours and unparks 
     await p.fill("#q", "unpark it");
     assert.equal(await p.locator("li.rwytrack").count(), 1, "a search finds it by its words");
     await p.fill("#q", "");
-    await p.click("li.rwytrack button:has-text('Unpark')");
+    await p.dblclick("li.rwytrack button:has-text('Unpark')");
     assert.deepEqual((await posts(p, "park")).map(m => [m.name, m.on]), [["base", false]]);
-    assert.equal(await p.locator("li.rwytrack.open").count(), 0, "the button doesn't open the row");
+    assert.equal(await p.locator("li.rwytrack.open").count(), 0, "the button doesn't open the row, nor does a double-click's second");
     assert.doesNotMatch(await say(), /Parked/, "at once, before the next snapshot");
     assert.equal(await p.locator("li.rwytrack button:has-text('Unpark')").count(), 0);
     assert.equal(await head(), "Nothing needs you");
@@ -1605,11 +1605,14 @@ test("Runway: parked gives way to a question, a crash and a merge, and a copy pa
   } finally { await p.close() }
 });
 test("Runway: a change waiting on another PR names it, and stays calm", async page => {
-  const p = await boot(page.context().browser(), {view: "runway"});
+  const now = Math.floor(Date.now() / 1000), p = await boot(page.context().browser(), {view: "runway", runway: JSON.stringify({seen: now - 7200, at: 1})});
   try {
     const base = {...puck("base", "Base", "idle"), full_send: true, state: "queued", step: "verified", owner: "dependency", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
     for (const [over, said] of [
       [{action: "waiting on #12, #13 to merge first"}, "Waiting on #12, #13 to merge"],
+      [{action: "waiting on #12 to merge first (the goal says after #12)"}, "Waiting on #12 to merge"],
+      [{owner: "agent", action: "Verify", full_send_status: "Waiting on sibling · stacked on b-two (#12), which an agent is still changing; rebasing or re-verifying now would only be redone after it"}, "Waiting on #12, which an agent is still changing"],
+      [{owner: "agent", action: "Verify", full_send_status: "Waiting on sibling · stacked on b-two, which an agent is still changing; rebasing or re-verifying now would only be redone after it"}, "Waiting on b-two, which an agent is still changing"],
       [{action: "targets b-two: waiting on !12 to merge first"}, "Waiting on !12 to merge"],
       [{owner: "parked", step: "parked", hidden: true, auto_parked: true, action: "parked until #12 merges"}, "Waiting on #12 to merge"],
     ]) {
@@ -1618,6 +1621,31 @@ test("Runway: a change waiting on another PR names it, and stays calm", async pa
       assert.equal(await p.textContent(".rwyhead h1"), "Nothing needs you");
       assert.equal(await p.locator("li.rwytrack button:has-text('Unpark')").count(), 0, "nothing to unpark: it comes back by itself");
     }
+    assert.equal(await p.textContent("li.rwytrack .rwysay"), "Waiting on #12 to merge");
+    const steps = ["mr_open", "reviewed", "ci_green", "verified", "merge"], move = (ago, a, b) => ({ts: now - ago, kind: "stage", ok: true, summary: `1.0 ${a}/agent → 2.0 ${b}/agent`});
+    const back = {...base, steps, step: "reviewed", step_index: 1, activity: [move(600, "verified", "reviewed"), move(9000, "mr_open", "verified")]};
+    await p.evaluate(q => mc.update({ts: 1, scanned: 1, pucks: [q]}), {...back, owner: "agent", action: "Review", sig: "back"});
+    assert.match(await p.textContent("li.rwytrack .rwysay"), /^Sent back to Review/, "the fixture did go back");
+    await p.evaluate(q => mc.update({ts: 1, scanned: 1, pucks: [q]}), {...back, action: "waiting on #12 to merge first", sig: "back2"});
+    assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on #12 to merge/, "what it waits on says more than that it went back");
+    assert.equal(await p.locator("li.rwytrack .d.k-back").count(), 0);
+    for (const [q, n] of [["waiting on #12", 1], ["sent back", 0]]) { await p.fill("#q", q); assert.equal(await p.locator("li.rwytrack").count(), n, q) }
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+test("Runway: of one PR in two workspaces, a parked copy never speaks for the one still moving", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const live = {...puck("base", "Base", "idle"), full_send: true, step: "ci_green", state: "queued", mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const parked = {...live, name: "base-copy", path: "/x/base-copy", hidden: true, owner: "parked", step: "parked", state: "quiet", action: "parked until you unpark it"};
+    for (const pucks of [[live, parked], [parked, live]]) {
+      await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), pucks.map(q => ({...q, sig: q.name + pucks[0].name})));
+      assert.deepEqual([await p.locator("li.rwytrack").count(), await p.textContent(".rwyhead h1"), await p.locator("li.rwytrack button:has-text('Unpark')").count()], [1, "Nothing needs you", 0]);
+      assert.match(await p.textContent("li.rwytrack .rwysay"), /^Waiting on checks/);
+    }
+    await p.evaluate(qs => mc.update({ts: 1, scanned: 1, pucks: qs}), [{...parked, name: "base", path: live.path, sig: "p1"}, {...parked, sig: "p2"}]);
+    await p.click("li.rwytrack button:has-text('Unpark')");
+    assert.deepEqual((await posts(p, "park")).map(m => [m.name, m.on]), [["base", false]], "both parked: the row's own");
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
