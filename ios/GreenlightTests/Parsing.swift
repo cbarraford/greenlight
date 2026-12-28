@@ -1251,7 +1251,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let store = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
         func age(_ d: Date?, is hours: Double) -> Bool { abs((d.map { -$0.timeIntervalSinceNow } ?? 0) / 3600 - hours) < 0.1 }
         #expect(!store.unheard && store.loading)
-        #expect(age(store.asOf, is: 30) && age(store.oldest([store.hosts[0].boardPage.at]), is: 40))
+        #expect(age(store.asOf, is: 30) && age(store.oldest([store.hosts[0].boardPage.updated]), is: 40))
 
         #expect(await store.answer(try #require(store.asked.first), "Retry it"))
         let after = try #require(known.last([Question].self, "questions", host))
@@ -1260,7 +1260,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(store.offline && age(store.asOf, is: 30))
         await store.refresh()  // it has questions again, and still not its goals or its board
         #expect(!store.offline && !store.loading && store.hosts[0].trouble == nil)
-        #expect(age(store.asOf, is: 30) && age(store.oldest([store.hosts[0].boardPage.at]), is: 40))
+        #expect(age(store.asOf, is: 30) && age(store.oldest([store.hosts[0].boardPage.updated]), is: 40))
         #expect(store.oldest([store.hosts[0].updated]) == nil)
     }
 

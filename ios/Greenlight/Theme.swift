@@ -72,8 +72,7 @@ extension ButtonStyle where Self == DSButton {
     static func ds(_ kind: DSButton.Kind) -> DSButton { DSButton(kind: kind) }
 }
 
-/// A line to type in that grows, at the size iOS types in, 17 points: at 15, Apple's audit finds its hit area too small.
-/// The space around the words opens the keyboard too, as the text itself is only a line tall.
+/// A line to type in that grows, at the size iOS types in. The space around the words opens the keyboard too: the text itself is only 21 points tall.
 struct WordsField: View {
     let prompt: String
     @Binding var words: String

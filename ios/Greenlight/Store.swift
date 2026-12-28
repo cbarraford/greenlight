@@ -32,20 +32,20 @@ struct Draft {
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
         /// When all that the Loft shows of it was last known to be right.
-        var since: Date? { [updated, loftPage.at].compactMap(\.self).min() }
+        var since: Date? { [updated, loftPage.updated].compactMap(\.self).min() }
 
         /// As this phone last knew it.
         init(host: Host, known: Known) {
             self.host = host
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
-            if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, at: was.at) }
-            if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, at: was.at) }
+            if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, updated: was.at) }
+            if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, updated: was.at) }
         }
     }
 
     /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
-    struct Paged<T> { var page: T?, etag: String?, at: Date?, failed = false, seq = 0 }
+    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
 
     /// A workspace and the host it's on.
     struct Spot: Identifiable, Hashable {
@@ -445,8 +445,8 @@ struct Draft {
         guard let i = hosts.firstIndex(where: { $0.host == was.host }), hosts[i].round == was.round, hosts[i][keyPath: at].seq == seq else { return }
         if case .success(let new) = got { known.keep(new?.0, name, was.host) }
         switch got {
-        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, at: .now, seq: seq)
-        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].at) = (false, .now)
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, seq: seq)
+        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated) = (false, .now)
         case .failure: hosts[i][keyPath: at].failed = true
         }
     }
@@ -468,7 +468,10 @@ struct Draft {
               hosts[i].fetchSeq == was.fetchSeq else { return true }
         switch got {
         case .success(let new):
-            if let new { (hosts[i].questions, hosts[i].etag) = (new.questions, new.etag) }
+            if let new {
+                hosts[i].questions = new.questions
+                hosts[i].etag = new.etag
+            }
             known.keep(new?.questions, "questions", was.host)
             (hosts[i].updated, hosts[i].trouble, hosts[i].fresh) = (.now, nil, true)
             // Reconcile any stale questions on this host now that the server confirmed current state

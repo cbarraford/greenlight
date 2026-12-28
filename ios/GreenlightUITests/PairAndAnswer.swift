@@ -265,6 +265,7 @@ import XCTest
         see(app.staticTexts["Not sent yet"])
         XCTAssertEqual(try host.answers, [])
         try host("start")  // and it goes by itself
+        XCTAssertTrue(app.staticTexts["Can't reach studio"].waitForNonExistence(timeout: 15))
         title("Nothing needs you")
         XCTAssertEqual(try host.answers, ["Retry it, phone"])
     }
