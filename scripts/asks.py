@@ -75,21 +75,45 @@ def _label(v):
 
 # ---- the situation
 
+def _stage_label(step, mr):
+    if step == "ci_green" and isinstance(mr, dict) and mr.get("pipeline") == "failed":
+        return "CI failed"
+    return str(step or "").replace("_", " ")
+
+
 def _stages(row):
     """(where it is, every stage in order) from the repo's lifecycle; ("", []) when it can't be read."""
     import greenlight  # noqa: PLC0415
-    step = (decisions.clean_row(row).get("next") or {}).get("step") or ""
+    clean = decisions.clean_row(row)
+    step = (clean.get("next") or {}).get("step") or ""
+    mr = clean.get("mr") if isinstance(clean.get("mr"), dict) else {}
+    label = _stage_label(step, mr)
     with contextlib.suppress(Exception):
         keys = [s["key"] for s in greenlight.lifecycle_doc(row["project"])["stages"]]
         if step in keys:
-            return f"{step.replace('_', ' ')} (stage {keys.index(step) + 1} of {len(keys)})", keys
-        return step.replace("_", " "), keys
-    return step.replace("_", " "), []
+            return f"{label} (stage {keys.index(step) + 1} of {len(keys)})", keys
+        return label, keys
+    return label, []
 
 
-def _pr_state(row, f=None):
+def stage_line(row, *, steps=None, idx=None):
+    """Single backend source for a workspace's human-readable stage line (e.g. 'reviewed (stage 2 of 4)')."""
+    clean = decisions.clean_row(row) if isinstance(row, dict) else {}
+    step = (clean.get("next") or {}).get("step") or ""
+    if not step or step == "freeform":
+        return ""
+    mr = clean.get("mr") if isinstance(clean.get("mr"), dict) else {}
+    label = _stage_label(step, mr)
+    if isinstance(steps, list) and steps:
+        pos = idx if isinstance(idx, int) and 0 <= idx < len(steps) else (steps.index(step) if step in steps else -1)
+        if pos >= 0:
+            return f"{label} (stage {pos + 1} of {len(steps)})"
+    return _stages(row)[0]
+
+
+def pr_state(row):
     """One-line factual PR/MR status (ref, draft/ready, CI, conflicts, threads, approvals, verify, target)."""
-    mr = (row or {}).get("mr") or {}
+    mr = (row or {}).get("mr") if isinstance(row, dict) else None
     if not isinstance(mr, dict) or not (mr.get("ref") or mr.get("iid") or mr.get("web_url") or mr.get("state")):
         return ""
     ref = mr.get("ref") or (f"#{mr['iid']}" if mr.get("iid") else "")
@@ -105,8 +129,9 @@ def _pr_state(row, f=None):
     bits = [lead] if lead else []
     pl = mr.get("pipeline")
     if pl:
+        pl_text = "passed" if pl == "success" else str(pl)
         failed = [str(name) for j in (mr.get("failed_jobs") or [])[:4] if isinstance(j, dict) and isinstance(name := j.get("name"), str) and name]
-        bits.append(f"CI {pl}" + (f" ({', '.join(failed)})" if pl == "failed" and failed else ""))
+        bits.append(f"CI {pl_text}" + (f" ({', '.join(failed)})" if pl == "failed" and failed else ""))
     if mr.get("conflicts") is True:
         bits.append("has conflicts")
     elif mr.get("conflicts") is False:
@@ -130,6 +155,9 @@ def _pr_state(row, f=None):
     return f"{summary} → {target}" if summary and target else summary
 
 
+_pr_state = pr_state
+
+
 def _read_whole_said(path):
     """Fetch the newest assistant message in full, tolerating 1-arg test stubs of dash.last_said."""
     if not isinstance(path, str) or not path:
@@ -145,7 +173,7 @@ def _read_whole_said(path):
     return ""
 
 
-def facts(row, card, raw):
+def facts(row, card, raw, *, local=None):
     """What the model writes from. Strings from agents and forges are data, fenced in the prompt."""
     import fullsend  # noqa: PLC0415
     mr, nxt, ag = (row.get(k) if isinstance(row.get(k), dict) else {} for k in ("mr", "next", "agent"))
@@ -153,16 +181,17 @@ def facts(row, card, raw):
     card = card if isinstance(card, dict) else {}
     at, stages = _stages(row)
     said = _read_whole_said(row.get("path"))
-    local = ""
-    with contextlib.suppress(Exception):
-        local = fullsend.relation(row)
+    if local is None:
+        local = ""
+        with contextlib.suppress(Exception):
+            local = fullsend.relation(row)
     last_msg = said or str(ag.get("said") or ag.get("last") or "").strip()
     out = {
         "greenlight_says": raw, "workspace": row.get("name"), "goal": row.get("goal"), "stage": at, "lifecycle": stages,
         "next_step": {k: nxt.get(k) for k in ("owner", "action")},
         "pr": {k: mr.get(k) for k in ("ref", "title", "draft", "pipeline", "conflicts", "mergeable", "threads", "approvals", "approvals_required",
                                       "target_branch", "web_url") if mr.get(k) not in (None, "", [])} | {"about": _line(mr.get("description"), 1500)},
-        "pr_state": _pr_state(row),
+        "pr_state": pr_state(row),
         "failed_jobs": [{"name": j.get("name"), "url": j.get("url")} for j in (mr.get("failed_jobs") or [])[:6] if isinstance(j, dict)],
         "verification": {k: v.get(k) for k in ("verdict", "phase", "round", "max_rounds", "stale", "summary", "defects", "unproven") if v.get(k)},
         "local_branch": {"synchronized": "same commit as the PR", "diverged": "rewritten locally, not pushed", "dirty": "uncommitted changes",
@@ -180,7 +209,7 @@ def facts(row, card, raw):
 
 # ---- the answers allowed
 
-def allowed(row, native):
+def allowed(row, native, *, local=None):
     """The actions this question may offer, the caller's own first."""
     import fullsend  # noqa: PLC0415
     ag, v, step = row.get("agent") or {}, (row.get("mr") or {}).get("verify") or {}, (row.get("next") or {}).get("step")
@@ -191,9 +220,10 @@ def allowed(row, native):
         if v.get("verdict") == "fail" or v.get("unproven"):
             acts.append({"id": "fix", "label": "Fix them and verify again", "does": "Sends a builder the verifier's list, then a fresh verifier checks it."})
         acts.append({"id": "accept", "label": "Accept it as is", "does": "Counts this verdict as a pass, and the PR moves on."})
-    local = ""
-    with contextlib.suppress(Exception):
-        local = fullsend.relation(row)
+    if local is None:
+        local = ""
+        with contextlib.suppress(Exception):
+            local = fullsend.relation(row)
     if ag.get("state") == "waiting" or ag.get("state") != "working" and local != "rebase":
         acts.append({"id": "tell"})
     if not any(re.match(r"(leave|keep|i'll|choose)", o, re.I) for o in native[1:]):
@@ -290,7 +320,7 @@ def _plain(row, f, raw, acts, *, verbatim=False):
     v_block = ("The verifier's list:\n" + "\n".join(f"- {_line(x, 200)}" for x in found[:6])) if found else ""
     now_parts = [p for p in (rest.strip(), v_block if v_block and v_block not in rest else "") if p]
     last = str((f.get("agent") or {}).get("last_message") or "").strip()
-    include_agent = bool(last) and last not in raw_s and (len(last) < 80 or last[:80] not in raw_s)
+    include_agent = bool(last) and last not in raw_s
     return {"question": head.strip(), "now": "\n\n".join(now_parts), "agent": last if include_agent else "",
             "answers": answers, "confidence": 0.0}
 
@@ -299,7 +329,7 @@ def _text(row, f, q):
     row = decisions.clean_row(row)
     mr, name = row.get("mr") or {}, row.get("name") or ""
     about = q.get("about") or _line(f.get("goal"), 300)
-    pr_line = f.get("pr_state") or _pr_state(row, f)
+    pr_line = f.get("pr_state") or pr_state(row)
     head = f"{name}: {q['question']}" if name and not q["question"].startswith(name) else q["question"]
     url = mr.get("web_url") or ""
     now = q.get("now") or ""
@@ -308,11 +338,20 @@ def _text(row, f, q):
         f"Stage: {f['stage']}" if f.get("stage") else "",
         f"PR: {pr_line}" if pr_line else "",
     ) if x)
+    agent_summary = str(q.get("agent") or "").strip()
+    whole_agent = str((f.get("agent") or {}).get("last_message") or "").strip()
+    agent_parts = []
+    if agent_summary:
+        agent_parts.append(f"Its agent says: {agent_summary}")
+        if whole_agent and whole_agent not in agent_summary and whole_agent not in now and whole_agent not in head:
+            agent_parts.append(f"Its agent's last message:\n{whole_agent}")
+    elif whole_agent and whole_agent not in now and whole_agent not in head:
+        agent_parts.append(f"Its agent says: {whole_agent}")
     parts = [head,
              meta_lines,
              now, f"Why you: {q['why_you']}" if q.get("why_you") else "",
              "Tried:\n" + "\n".join(f"- {x}" for x in q["tried"]) if q.get("tried") else "", f"Checks: {q['checked']}" if q.get("checked") else "",
-             f"Its agent says: {q['agent']}" if q.get("agent") else "", f"Recommended: {q['because']}" if q.get("because") else "",
+             *agent_parts, f"Recommended: {q['because']}" if q.get("because") else "",
              "If you pick:\n" + "\n".join(f"- {a['label']}: {a['does']}" for a in q["answers"] if a.get("does")) if any(a.get("does") for a in q["answers"]) else "",
              url if url and url not in head and url not in now else ""]
     return "\n\n".join(p for p in parts if p)
@@ -344,11 +383,22 @@ def _ask_model(f, acts, key, raw, sha=None):
     finally:
         _spent[0] += time.monotonic() - t
     if q:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(q))
-        os.replace(tmp, cache)
+        with contextlib.suppress(OSError):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(q))
+            os.replace(tmp, cache)
     return q
+
+
+def _safe_ask_model(f, acts, key, raw, sha, kind):
+    """Run _ask_model, falling back cleanly to _plain() if the model writer or harness raises."""
+    import diag  # noqa: PLC0415
+    try:
+        return _ask_model(f, acts, key, raw, sha)
+    except Exception as e:  # noqa: BLE001 - plain structured fallback still carries full context
+        diag.event("ping", ping_kind=kind, op="ask_model", err=type(e).__name__)
+        return None
 
 
 def _acted_before(row, recs):
@@ -623,12 +673,12 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False, verbat
     with contextlib.suppress(Exception):
         local = fullsend.relation(row)
     if verbatim:
-        f = facts(row, card, raw)
+        f = facts(row, card, raw, local=local)
         q = _plain(row, f, raw, [], verbatim=True)
         body = _text(row, f, q)
         kind_r = decisions.slug(decisions.kind_of(kind, key, [decisions.situation(row)]))
         return {"text": body + (f"\nOptions: {' | '.join(native)}" if native else ""), "options": native, "shown": native, "acts": [], "raw": text, "auto": None,
-                "written": False, "verbatim": True, "full_send": False, "confidence": 0.0, "sure": None, "kind": kind_r,
+                "written": False, "verbatim": True, "full_send": in_fs, "confidence": 0.0, "sure": None, "kind": kind_r,
                 "asked_why": {"reason": "verbatim", "bar": None, "tree": local},
                 "repo": row.get("project"), "workspace": row.get("name"), "worktree_id": row.get("id")}
     # a looping step: its stuck fork becomes the diagnostic ask; a question with answers of its own keeps them, never auto
@@ -637,9 +687,9 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False, verbat
         return diagnostic_ask(row, card, text, loop=looped)
     if looped and not ask:
         return None  # send custom CLI options verbatim, without a model rewrite
-    f = facts(row, card, raw)
-    acts = allowed(row, native)
-    written = _ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"))
+    f = facts(row, card, raw, local=local)
+    acts = allowed(row, native, local=local)
+    written = _safe_ask_model(f, acts, key, raw, (row.get("mr") or {}).get("sha"), kind)
     q = written or _plain(row, f, raw, acts)
     if any(_pushes_past(a, key, row, local) for a in q["answers"]):
         q = q | {"now": "\n\n".join(x for x in (q.get("now"), PUSH_ELSEWHERE) if x)}
@@ -1163,7 +1213,9 @@ def run_answers(rows, now=None, *, full=True):
         via = rec.get("answer_via")
         if rec.get("did") or rec.get("undone"):
             continue
-        if act and act["id"] in OWN and row and not row.get("_stale_forge") and (via != "auto" or rec.get("loop_breaker") or fullsend.is_member(row)):
+        if act and act["id"] in OWN and row and not row.get("_stale_forge") and (
+                (via != "auto" or rec.get("loop_breaker") or fullsend.is_member(row))
+                and not (via == "deadline" and act["id"] in ACTING and rec.get("full_send") is False)):
             if _awaits_push_yes(rec, row, act):
                 continue
             if msg := _run_one_answer(rec, row, act, now_ts):

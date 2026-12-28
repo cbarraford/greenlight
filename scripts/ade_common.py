@@ -716,7 +716,20 @@ def own_session(ag, agents):
     return None if twin else ag.get("sessionId")
 
 
-SAID_H_TAIL = 2000  # chars of a reply its hash covers: under every copy's cut (the scan row keeps 3000, the live listing 4000)
+MAX_SAID_CHARS = 20000
+SAID_TAIL_KEEP = 4000
+SAID_H_TAIL = 2000  # chars of a reply its hash covers: always inside SAID_TAIL_KEEP so keep_said() hashes identically to the full transcript
+
+
+def keep_said(text: str | None, limit: int = MAX_SAID_CHARS) -> str:
+    """Keep a reply's opening and closing intact within `limit` chars so opening context, closing questions, and said_hash all survive."""
+    s = str(text or "")
+    if len(s) <= limit:
+        return s
+    sep = "\n\n…\n\n"
+    tail = min(SAID_TAIL_KEEP, max(0, limit // 4))
+    head = max(0, limit - tail - len(sep))
+    return s[:head].rstrip() + sep + s[-tail:] if tail and head else s[:limit]
 
 
 def said_hash(said):

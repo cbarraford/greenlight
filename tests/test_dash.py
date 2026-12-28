@@ -121,9 +121,9 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done",
     assert o.call_args.args[-2] == "Do both:\n- keep the cache\n\n- log misses"  # at its prompt, a reply keeps its lines
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "x" * 5000}, "t1", {"tail": ["❯"]})):
     assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 5000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
-with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "OPENING " + "x" * 25000}, "t1", {"tail": ["❯"]})):
+with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "OPENING " + "x" * 25000 + " CLOSING_TAIL?"}, "t1", {"tail": ["❯"]})):
     got_long = dash.ask_user("ws")["question"]
-    assert len(got_long) == 20000 and got_long.startswith("OPENING ")  # over cap keeps opening, never slices from end
+    assert len(got_long) <= 20000 and got_long.startswith("OPENING ") and got_long.endswith("CLOSING_TAIL?")  # over cap keeps both opening and closing question
 # a chat's reply ends the agent's turn at its prompt ("done"): only a chat message may go to it, never a plain answer
 DONE = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
 TERMS = {"terminals": [{"worktreeId": "w1", "agentIdentity": "claude", "handle": "t1"}]}

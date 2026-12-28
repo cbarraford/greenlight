@@ -83,7 +83,7 @@ def state_of(r, blk=None):
         is_trust = isinstance(ag.get("asking"), dict) and ag["asking"].get("kind") == "trust"
         what = greenlight.prompt_text(ag)
         lead = "agent is waiting on a trust prompt" if is_trust else "agent is waiting on your answer"
-        return "needs", f"{lead}: {greenlight._clip_words(what, 200)}" if what else lead
+        return "needs", f"{lead}: {greenlight._closing_question(what, 200)}" if what else lead
     if r.get("local"):
         return ("done" if nxt["step"] == "done" else "quiet"), nxt["action"]
     if nxt["step"] == "error" or "logged out" in nxt.get("action", ""):
@@ -316,7 +316,7 @@ def update_agent(r, w, ag, now, full):
         )
         # Keep the full opening of any waiting agent's message so no surface cuts mid-sentence or drops context.
         keep_full = full or state == "waiting" or waiting_reply
-        last_text = raw_last[:20000] if keep_full else raw_last[-400:]
+        last_text = ade_common.keep_said(raw_last) if keep_full else raw_last[-400:]
         agent.update(state=state, type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=last_text,
                      task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",

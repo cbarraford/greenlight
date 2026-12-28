@@ -2040,8 +2040,8 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   await page.click("#dq .dqsel .rwyexp");
   assert.equal((await page.textContent("#dq .dqsel .dqx")).includes("QUEUE_TAIL_MARKER"), false, "Show less collapses again");
 
-  // 3. Non-Full-send workspace: an unrelated ping (e.g. kind: "ci") or an interactive permission prompt never hides the agent's wait,
-  // while an agent-waiting ping for a reply wait switches cleanly to the composed ping.
+  // 3. Unrelated pings, optionless info pings, stale pings, and real interactive prompts (command, question, plan, edit)
+  // never hide the waiting agent in EITHER Full send or board mode; fresh agent-waiting ping replaces a reply wait.
   const boardPuck = {...guardPuck, name: "board-ws", path: "/w/board-ws", full_send: false,
     agent: {state: "waiting", type: "codex", last: "Approve rm?", since: t0 * 1000, asking: {agent: "codex", kind: "reply", text: "Should we continue?"}}};
   const ciPing = {...longPing, id: "q-ci", kind: "ci", ws: ["board-ws"]};
@@ -2051,19 +2051,43 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   }, [boardPuck, ciPing, t0 + 70]);
   assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-ci", "w:board-ws"], "unrelated non-agent ping does not hide waiting agent on board");
 
-  const permPuck = {...boardPuck, agent: {...boardPuck.agent, asking: {agent: "codex", kind: "permission", text: "Approve command?"}}};
-  const agPing = {...longPing, id: "q-ag", kind: "agent-waiting", ws: ["board-ws"]};
+  const fsCiPing = {...longPing, id: "q-fsci", kind: "ci", ws: ["guard-verifier-rm"]};
   await page.evaluate(([p, q, t]) => {
     window.mc.update({ts: t, scanned: t, pucks: [p]});
     window.mc.decisions({pings: [q], approvals: []});
-  }, [permPuck, agPing, t0 + 80]);
-  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-ag", "w:board-ws"], "interactive permission prompt is not hidden by ping on board");
+  }, [guardPuck, fsCiPing, t0 + 72]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-fsci", "w:guard-verifier-rm"], "unrelated CI ping does not hide waiting agent in Full send");
 
+  const infoPing = {...longPing, id: "q-info", kind: "agent-waiting", options: [], ws: ["guard-verifier-rm"]};
   await page.evaluate(([p, q, t]) => {
     window.mc.update({ts: t, scanned: t, pucks: [p]});
     window.mc.decisions({pings: [q], approvals: []});
-  }, [boardPuck, agPing, t0 + 90]);
-  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-ag"], "agent-waiting ping replaces raw reply wait on board");
+  }, [guardPuck, infoPing, t0 + 74]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-info", "w:guard-verifier-rm"], "optionless info ping does not hide waiting agent");
+
+  const stalePing = {...longPing, id: "q-stale", kind: "agent-waiting", ts: t0 - 120, ws: ["guard-verifier-rm"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [guardPuck, stalePing, t0 + 76]);
+  assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-stale", "w:guard-verifier-rm"], "stale older ping does not hide newer agent wait");
+
+  for (const [kind, agentType] of [["command", "codex"], ["question", "claude"], ["plan", "claude"]]) {
+    const interPuck = {...boardPuck, full_send: kind === "question", agent: {...boardPuck.agent, type: agentType, asking: {agent: agentType, kind, text: "Approve?"}}};
+    const agPing = {...longPing, id: `q-ag-${kind}`, kind: "agent-waiting", ws: ["board-ws"]};
+    await page.evaluate(([p, q, t]) => {
+      window.mc.update({ts: t, scanned: t, pucks: [p]});
+      window.mc.decisions({pings: [q], approvals: []});
+    }, [interPuck, agPing, t0 + 80]);
+    assert.deepEqual((await rows(page)).map(r => r.key).sort(), [`q:q-ag-${kind}`, "w:board-ws"], `interactive ${kind} prompt is not hidden by ping`);
+  }
+
+  const replyPing = {...longPing, id: "q-ag-reply", kind: "agent-waiting", ws: ["board-ws"]};
+  await page.evaluate(([p, q, t]) => {
+    window.mc.update({ts: t, scanned: t, pucks: [p]});
+    window.mc.decisions({pings: [q], approvals: []});
+  }, [boardPuck, replyPing, t0 + 90]);
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-ag-reply"], "agent-waiting ping replaces raw reply wait on board");
 });
 
 (async () => {

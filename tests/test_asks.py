@@ -2248,10 +2248,11 @@ def test_non_full_send_workspace_gets_full_format_and_is_never_auto_answered(mem
     for expected in (
         "Goal: Guard verifiers, reviewers, and dispatched agents against unsafe recursive rm",
         "Stage: reviewed (stage 2 of 7)",
-        "PR: #1160 (draft) · CI success · no conflicts · 0/1 approved → main",
+        "PR: #1160 (draft) · CI passed · no conflicts · 0/1 approved → main",
         "Checks: CI passed on e26ab7ee",
         "If you pick:\n- Add reviewed label:",
         "https://github.com/octo/greenlight/pull/1160",
+        long_msg,  # full original agent message survives even when the model writer succeeds
     ):
         assert expected in rec["question"], expected
     ev = greenlight.outbox_events()[-1]
@@ -2283,7 +2284,9 @@ def test_non_full_send_plain_fallback_includes_goal_stage_pr_and_whole_agent_mes
     monkeypatch.setattr(greenlight, "lifecycle_doc", lambda p: {"stages": [{"key": k} for k in ("mr_open", "reviewed", "merge")]})
     monkeypatch.setattr(dash, "last_said", lambda *a: whole_msg)
     say["out"] = ""  # model writer unavailable
-    sent = greenlight.ping(f"{r['name']}: agent is waiting on your answer", key=r["id"], ws=[r["id"]], kind="agent-waiting")
+    # Even when raw carries a 300-char excerpt of whole_msg, plain fallback must still include whole_msg (never drop closing question).
+    raw_excerpt = f"{r['name']}: agent is waiting on you: {whole_msg[:300]}"
+    sent = greenlight.ping(raw_excerpt, key=r["id"], ws=[r["id"]], kind="agent-waiting")
     assert sent and sent.get("asked") and "auto" not in sent
     rec = decisions.load()[-1]
     assert decisions.is_open(rec) and rec["answer"] is None
@@ -2292,6 +2295,16 @@ def test_non_full_send_plain_fallback_includes_goal_stage_pr_and_whole_agent_mes
     assert "PR: #1160 (draft) · CI failed (lint, test-py) · has conflicts · 2 unresolved threads · 0/1 approved → main" in rec["question"]
     assert f"Its agent says: {whole_msg}" in rec["question"]
     assert opening in rec["question"] and closing in rec["question"]
+
+    # When _ask_model raises an exception, compose() still falls back to _plain() (never bare raw text without Goal/Stage/PR).
+    monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("writer crashed")))
+    sent_err = greenlight.ping(raw_excerpt, key="@fallback-exc", ws=[r["id"]], kind="agent-waiting", dedupe=False)
+    assert sent_err and sent_err.get("asked") and "auto" not in sent_err
+    rec_err = decisions.load()[-1]
+    assert "Goal: Guard verifiers against unsafe recursive rm" in rec_err["question"]
+    assert "Stage: reviewed (stage 2 of 3)" in rec_err["question"]
+    assert "PR: #1160 (draft) · CI failed (lint, test-py)" in rec_err["question"]
+    assert whole_msg in rec_err["question"]
 
 
 def test_verbatim_and_proactive_pings_get_structured_context_safely(member, gl_home, monkeypatch):
@@ -2314,7 +2327,7 @@ def test_verbatim_and_proactive_pings_get_structured_context_safely(member, gl_h
     assert rec["options"] == ["Push it", "Leave it"] and not rec.get("acts")
     assert "Independent review found a dropped migration." in rec["question"]
     assert "Goal: Add a footer" in rec["question"] and "Stage: verified (stage 3 of 4)" in rec["question"]
-    assert "PR: #7 (draft) · CI success" in rec["question"]
+    assert "PR: #7 (draft) · CI passed" in rec["question"]
     assert "Its agent says: I need a decision about the footer." in rec["question"]
 
     # 2. Held proactive ping: spends zero model calls
@@ -2322,13 +2335,77 @@ def test_verbatim_and_proactive_pings_get_structured_context_safely(member, gl_h
     held = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-held", ws=[r["id"]], proactive=True)
     assert "held" in held and not say["prompts"]
 
-    # 3. Allowed proactive ping: composes with full context and never auto-answers even at confidence 1.0
+    # 3. Allowed proactive ping on a Full send member: records never_auto (never not_full_send) and never auto-answers
+    fullsend.set_member(r["path"], r["name"], r["card"], True, wid=r["id"], branch=r["branch"])
     monkeypatch.setattr(autonomy, "gate", lambda *a, **kw: {"ok": True, "kind": "proactive", "score": 1, "threshold": 0.5, "acted": 5, "dismissed": 0, "waiting": 0})
     say["out"] = _reply(confidence=1.0)
     allowed_res = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-ok", ws=[r["id"]], proactive=True)
     assert allowed_res and allowed_res.get("asked") and "auto" not in allowed_res
     assert len(say["prompts"]) == 1
-    assert decisions.is_open(decisions.load()[-1])
+    pro_rec = decisions.load()[-1]
+    assert decisions.is_open(pro_rec) and pro_rec["asked_why"]["reason"] == "never_auto"
+
+
+def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_stage_source(member, gl_home, monkeypatch):
+    """Non-Full-send workspaces never auto-answer via deadline on synthesized actions, keep tier-2 suggest/proposal, and share stage/PR formatting."""
+    import ade_common
+    import autonomy
+    r, say = member
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid=r["id"], branch=r["branch"])
+    r["mr"]["pipeline"] = "failed"
+    r["mr"]["failed_jobs"] = [{"name": "lint"}]
+    r["next"] = {"owner": "me", "step": "ci_green", "action": "Fix CI"}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [r]}))
+
+    # 1. Single backend stage/PR source: ci_green + failed pipeline says "CI failed", never "CI pending"
+    assert asks.stage_line(r, steps=["mr_open", "ci_green", "merge"], idx=1) == "CI failed (stage 2 of 3)"
+    assert "CI failed (lint)" in asks.pr_state(r)
+
+    # 2. Opted-in deadline on agent-waiting outside Full send must NOT attach a deadline or execute a model-synthesized tell action
+    monkeypatch.setattr(autonomy, "settings", lambda *a, **kw: {"deadline": ["agent-waiting"], "rounds": ["09:00"]})
+    monkeypatch.setattr(autonomy, "next_round_at", lambda *a, **kw: (int(time.time()) + 60, "09:00"))
+    say["out"] = _reply(
+        question="Tell agent to continue?",
+        answers=[
+            {"id": "tell", "label": "Continue", "does": "Tells agent to keep going.", "say": "Continue."},
+            {"id": "leave", "label": "Leave it", "does": "Does nothing."},
+        ],
+        confidence=1.0,
+    )
+    res_dl = greenlight.ping("footer: agent waiting", key="@dl-non-fs", ws=[r["id"]], kind="agent-waiting", dedupe=False)
+    assert res_dl and res_dl.get("asked") and "auto" not in res_dl
+    dl_rec = decisions.load()[-1]
+    assert not dl_rec.get("deadline"), "synthesized tell action outside Full send must never receive a deadline"
+    # Even if a deadline record somehow existed on a non-Full-send ACTING action, run_answers must refuse to execute it
+    with decisions.book() as recs:
+        recs[-1]["deadline"] = {"at": int(time.time()) - 10, "label": "09:00", "choice": "Continue"}
+        recs[-1]["answer"] = "Continue"
+        recs[-1]["answer_via"] = "deadline"
+        recs[-1]["answered"] = int(time.time()) - 5
+    did_calls: list = []
+    monkeypatch.setattr(asks, "_do", lambda *a, **kw: did_calls.append(a))
+    asks.run_answers([r])
+    assert not did_calls, "run_answers must never execute a deadline ACTING action outside Full send"
+
+    # 3. Tier-2 suggest and proposal learning survive composition outside Full send
+    prop = {"tier": 2, "choice": "Mark ready", "index": 0, "prob": 0.85, "count": 6, "agree": 5}
+    monkeypatch.setattr(autonomy, "quiet_propose", lambda *a, **kw: dict(prop))
+    say["out"] = ""  # plain fallback keeps native options ["Mark ready", "Leave it"]
+    res_t2 = greenlight.ping("footer: ready to publish?\nOptions: Mark ready | Leave it", key="@t2-non-fs", ws=[r["id"]], kind="keep-draft", dedupe=False)
+    assert res_t2 and res_t2.get("asked")
+    t2_rec = decisions.load()[-1]
+    assert t2_rec.get("proposal") == prop
+    ev = greenlight.outbox_events()[-1]
+    assert ev.get("suggest", {}).get("choice") == "Mark ready" and ev["suggest"]["index"] == 0
+
+    # 4. Over-20k replies keep both opening and closing tail so said_hash and closing questions survive
+    huge = "OPENING_HUGE: start. " + ("x" * 24000) + "\n\nShould we ship A or B?"
+    kept = ade_common.keep_said(huge)
+    assert len(kept) <= ade_common.MAX_SAID_CHARS
+    assert kept.startswith("OPENING_HUGE: start.") and kept.endswith("Should we ship A or B?")
+    assert ade_common.said_hash(kept) == ade_common.said_hash(huge)
+    assert greenlight.ask_para(kept) == "Should we ship A or B?"
+    assert greenlight._closing_question("Long preamble. " + ("detail. " * 80) + "Should we merge now?", 120) == "Should we merge now?"
 
 
 def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(tmp_path, monkeypatch):
