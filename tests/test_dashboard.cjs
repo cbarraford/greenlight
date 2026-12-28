@@ -4141,6 +4141,47 @@ test("landing strip: Greenlight's question about a parked copy is asked before i
   await tell(page, "send ws-a"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []); await page.waitForSelector(".sheet .pchips");
   await redis(page, q); await pingSaid(page, q, "sent"); assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["on", "hosta"]]);
 });
+test("landing strip: a parked copy at a trust prompt doesn't hide Greenlight's question about it: the workspace stays", async page => {
+  const two = [{...puck("ws-a", "A", "working"), _runHost: "hosta"}, trustOn({...puck("ws-a", "A", "waiting"), path: "/b/ws-a", _runHost: "hostb", hidden: true})];
+  await upTo(page, 2, two); await bells(page, ping("q1", ["ws-a"], {host: "hostb"})); await upTo(page, 3, two); await tell(page, "send ws-a"); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), []); assert.ok(!(await posts(page, "offer")).pop()?.items.some(x => x.name === "ws-a"));
+  await bells(page); await page.evaluate(() => closePage()); await upTo(page, 4, two); await tell(page, "send ws-a"); assert.deepEqual(await fsOps(page), ["on ws-a"], "its trust prompt alone can wait");
+});
+test("Tell Chief: a workspace called \"all\" keeps \"send all\" Chief's to read while it's busy or parked too", async page => {
+  await upTo(page, 2, [puck("all", "All", "waiting"), threeWs[1]]); await page.evaluate(() => act(puckOf("all"), "x")); assert.equal(await tell(page, "send all"), null);
+  await upTo(page, 3, [{...puck("all", "All", "idle"), hidden: true}, threeWs[1]]); assert.equal(await tell(page, "send all"), null); assert.deepEqual(await fsOps(page), []);
+});
+test("landing strip: a parked copy's agent is asked only along with Greenlight's question, and that one answered from the inbox lets it go", async page => {
+  const two = [{...puck("ws-a", "A", "working"), _runHost: "hosta"}, {...puck("ws-a", "A", "waiting"), path: "/b/ws-a", _runHost: "hostb", hidden: true}], q = ping("q1", ["ws-a"], {host: "hostb"});
+  await upTo(page, 2, two); await bells(page, q); await upTo(page, 3, two); await tell(page, "send ws-a"); await page.waitForSelector(".sheet"); await bells(page); await pingSaid(page, q, "sending", "sent"); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), ["on ws-a"]); assert.equal(await page.locator(".sheet").count(), 0);
+});
+test("landing strip: with its agent's sheet up, Greenlight's question answered from the inbox doesn't drop it", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await bells(page, q); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox"); await bells(page); await page.waitForTimeout(100); await pingSaid(page, q, "sending", "sent");
+  await agentSaid(page, "ws-a"); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]);
+});
+test("landing strip: after an answer in its sheet, a trust prompt or its host gone doesn't drop the rest", async page => {
+  for (const gone of [false, true]) {
+    const n = gone ? "ws-d" : "ws-a", c = gone ? "ws-e" : "ws-c", q = ping("q-" + n, [n]);
+    await upTo(page, 2, [puck(n, n, "working"), puck(c, c, "waiting")]); await bells(page, q); await tell(page, `send ${n} ${c}`); await redis(page, q);
+    await upTo(page, 3, [...(gone ? [] : [trustOn(puck(n, n, "waiting"))]), puck(c, c, "waiting")]); await page.waitForSelector(".sheet .abox"); await agentSaid(page, c); await page.waitForTimeout(50);
+    assert.ok((await fsOps(page)).includes("on " + c)); assert.ok(!(await fsOps(page)).includes("on " + n)); if (!gone) assert.match(await page.locator(".toast").innerText(), /ws-a: answer its trust prompt/);
+  }
+});
+test("landing strip: the workspace whose sheet is up leaves the board: what else asks is still asked", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), puck("ws-c", "C", "waiting")]); await tell(page, "send ws-a ws-c"); await page.waitForSelector(".sheet .abox"); await upTo(page, 3, [puck("ws-c", "C", "waiting")]);
+  await page.waitForFunction(() => ui.answering === "ws-c"); await agentSaid(page, "ws-c"); assert.deepEqual(await fsOps(page), ["on ws-c"]);
+});
+test("landing strip: an agent that crashes with its question open wasn't answered: it stays", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox");
+  await upTo(page, 3, [{...puck("ws-a", "A", "none"), state: "crashed"}, threeWs[1]]); await page.waitForTimeout(1200); assert.deepEqual(await fsOps(page), ["on ws-b"]);
+});
+test("landing strip: Undo right after a send reaches both hosts of one, beside another repo's workspace of its name", async page => {
+  const at = (r, h) => ({...puck("same", r, "working"), project: "acme/" + r, repo: r, path: `/${h}/same`, _runHost: h});
+  await upTo(page, 2, [at("a", "hosta"), at("a", "hostc"), at("b", "hostb")]); await tell(page, "send everything"); await page.click("#toast-act");
+  const m = await posts(page, "fullsend"), on = op => m.filter(x => x.op === op).map(x => x.host).sort(); assert.deepEqual(on("off"), on("on"));
+});
 test("landing strip: Undo right after a send names each one's own host, two workspaces of one name too", async page => {
   await upTo(page, 2, [{...puck("same", "A", "working"), project: "acme/a", repo: "a", path: "/a/same", _runHost: "hosta"}, {...puck("same", "B", "working"), project: "acme/b", repo: "b", path: "/b/same", _runHost: "hostb"}]);
   await tell(page, "send everything"); await page.click("#toast-act");
@@ -4150,6 +4191,7 @@ test("landing strip: answered from the inbox, its sheet makes way for the next o
   const q = ping("q1", ["ws-a"]);
   await upTo(page, 2, [threeWs[0], threeWs[1], puck("ws-c", "C", "waiting")]); await bells(page, q); await tell(page, "send ws-a ws-c"); await page.waitForSelector(".sheet .pchips"); await bells(page); await pingSaid(page, q, "sending");
   await page.waitForFunction(() => ui.answering === "ws-c" || ui.answeringKey?.includes("ws-c")); await agentSaid(page, "ws-c"); assert.deepEqual(await fsOps(page), []);
+  await pingSaid(page, q, "failed"); await bells(page, q); await page.waitForFunction(() => ui.answering === "ws-a"); assert.deepEqual(await fsOps(page), []); await page.evaluate(q => ansPost(q, "Redis"), q); await bells(page); await pingSaid(page, q, "sending");
   await pingSaid(page, q, "sent"); await page.waitForTimeout(50); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-c"]);
 });
 test("landing strip: a trust prompt that comes up while an answer is on its way is named, and the rest are still asked", async page => {

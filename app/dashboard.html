@@ -4807,7 +4807,7 @@ function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, p
     if (k) ws.add(k);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
       : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];
-    if (!on && k && !hosts.length && fsWorker(row)._runHost) hosts.push(fsWorker(row)._runHost);  // holds are by name, and another repo's workspace of this name has it: never by name alone  // isFS: one held on, not yet in a snapshot, too
+    if (!on && k && !hosts.length) hosts.push(...new Set(copiesOf(row).map(p => p._runHost).filter(Boolean)));  // holds are by name, and another repo's workspace of this name has it: every host it can have gone to, never by name alone  // isFS: one held on, not yet in a snapshot, too
     ui.fsing[n] = on;
     const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
@@ -9931,17 +9931,22 @@ function opens(p){
   if (trustSheet(r)) return [{p: up, trust: true}];
   const st = ui.ask[k];
   if ((asking(r) || chatOn(r) || st?.sending) && !agentTold(r)) out.push({p: up, tok: `agent\n${st?.sending ? st.told : askKey(r)}`, out: !!st?.sending});  // a scan can show it at work before word of your answer, or while it replies in a chat about its question
+  return [...out, ...pingsOf(p)];
+}
+function pingsOf(p){
+  const k = wsKey(p), up = ui.puckByKey?.get(k) || p, r = ui.rawPuckByKey?.get(k) || p, out = [];
   const about = q => arr(q.ws).includes(p.name) && pingFor(q, r), qs = new Map([...[...PINGS.values()].filter(q => pingOut(q) && about(q)), up.asked, ...arr(ui.bell.asked).filter(about)].filter(Boolean).map(q => [`${q.id}\n${q.ts || 0}`, q]));  // one asked again while its first answer is on its way is two
   for (const q of qs.values()) { const st = pingOut(q); if (st !== "sent") out.push({p: up, tok: `${q.id}\n${q.ts || 0}`, id: q.id, ts: q.ts || 0, out: st === "sending"}) }
   return out;
 }
 let twinsOf = {};
-function copiesOf(p){  // its workspace, whole: the copy a send goes to, then the others on the board
+function twinsOn(p){  // every copy of its workspace on the board
   if (twinsOf.snap !== ui.snap) { twinsOf = {snap: ui.snap, by: new Map()}; for (const q of arr(ui.snap?.pucks)) { const k = fsTwin(q); if (!twinsOf.by.has(k)) twinsOf.by.set(k, []); twinsOf.by.get(k).push(q) } }
-  const w = fsWorker(p); return [w, ...arr(twinsOf.by.get(fsTwin(p))).filter(q => wsKey(q) !== wsKey(w) && !isParked(q))];
+  return arr(twinsOf.by.get(fsTwin(p)));
 }
-const parkedOf = p => arr(twinsOf.by.get(fsTwin(p))).filter(q => isParked(q) && wsKey(q) !== wsKey(fsWorker(p)));
-const asksOf = p => [...copiesOf(p).flatMap(opens), ...parkedOf(p).flatMap(opens).filter(x => x.id)];  // a workspace goes, or is offered, only when none of its copies asks. A parked one's agent can wait; Greenlight's question about it can't
+const copiesOf = p => { const w = fsWorker(p); return [w, ...twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && !isParked(q))] };  // its workspace, whole: the copy a send goes to, then the others not parked
+const parkedOf = p => { const w = fsWorker(p); return twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && isParked(q)) };
+const asksOf = p => [...copiesOf(p), ...parkedOf(p).filter(q => pingsOf(q).length)].flatMap(opens);  // a workspace goes, or is offered, only when none of its copies asks. A parked one's agent can wait; Greenlight's question about it can't
 const broken = p => copiesOf(p).some(q => fsNeeds(q) && !opens(q).length);  // needs you, with nothing to answer
 const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
 const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
@@ -10001,37 +10006,39 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   openAnswer(ui.puckByKey?.get(next.k) || p);
 }
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
-   workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there to say it doesn't,
+   workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
    its last answer delivered (bad: it wasn't) */
 function nextSaw(xs, seen){
   for (const {p, id, ts, trust} of xs) if (!trust) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); if (!seen.has(k)) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false}) }
 }
-const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : !ui.puckByKey?.has(s.copy) || s.bad && !open.some(x => !x.id && wsKey(x.p) === s.copy)));
+const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.bad && !open.some(x => !x.id && wsKey(x.p) === s.copy)));
+const nextOpen = (n, it) => asksOf(n.ps.map(q => ui.puckByKey?.get(wsKey(q))).find(p => p && fsTwin(p) === n.tw) || it);  // all its workspace asks, judged from the copy that was sent
 const nextLive = () => NEXT.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(Boolean);
 function nextHeard(q){  // word of any answer. q: Greenlight's question, once its answer was recorded
   if (!NEXT.k) return;
   if (q) for (const s of NEXT.seen.values()) if (s.id === q.id && s.ts <= (PINGS.get(q.id)?.ts ?? 0)) s.ok = true;
   const it = ui.puckByKey?.get(NEXT.k);
   if (ui.answeringKey === NEXT.k && it && trustSheet(it)) return;  // sendNextDrop's
-  if (ui.answeringKey === NEXT.k && it && opens(it).some(x => !x.out && x.tok === NEXT.tok) && !nextLost(NEXT.tw, asksOf(it), NEXT.seen)) return;  // its question is still up
+  const all = it ? nextOpen(NEXT, it) : [];
+  if (ui.answeringKey === NEXT.k && all.some(x => !x.out && x.tok === NEXT.tok) && !nextLost(NEXT.tw, all, NEXT.seen)) return;  // its question is still up
   askNext(nextLive(), {...NEXT.o, at: null});
 }
 function sendNextDrop(){  // after each draw
   if (!NEXT.k || NEXT.busy) return;
   const was = NEXT, {k, tw, seen} = was, o = {...was.o, at: null}, it = ui.puckByKey?.get(k);
   for (const p of nextLive()) nextSaw(asksOf(p), seen);
-  const on = it ? opens(it) : [], ask = on.find(x => x.tok && !x.out);
+  const all = it ? nextOpen(was, it) : [], on = all.filter(x => wsKey(x.p) === k), ask = on.find(x => x.tok && !x.out);
   if (ui.answeringKey === k) {
-    const up = on => on.some(x => x.tok === was.tok && !(x.id && x.out)), over = (on, p) => !up(on) || nextLost(tw, asksOf(p), seen), mine = was.tok.startsWith("agent\n");
-    if (!up(on) && ask) was.tok = ask.tok;  // the sheet shows this one now: its answer, or closing it, is about this one
+    const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && !lost(all);
+    if (!up(all) && ask) was.tok = ask.tok;  // the sheet shows this one now: its answer, or closing it, is about this one
     if (it && trustSheet(it)) { if (was.ps.some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)) }  // can't be answered there: the rest go on
-    else if ((!it || over(on, it)) && !was.late) was.late = setTimeout(() => {  // closed somewhere else: on to the next. Not at once: an answer from the inbox closes it just before word that it's on its way
-      was.late = 0; const now = ui.puckByKey?.get(k); if (NEXT === was && ui.answeringKey === k && (!now || over(opens(now), now))) askNext(nextLive(), o);
+    else if ((!up(all) || lost(all)) && !was.late) was.late = setTimeout(() => {  // closed somewhere else: on to the next. Not at once: an answer from the inbox closes it just before word that it's on its way
+      was.late = 0; const p = ui.puckByKey?.get(k), now = p ? nextOpen(was, p) : []; if (NEXT === was && ui.answeringKey === k && (!up(now) || lost(now))) askNext(nextLive(), o);
     }, mine ? 0 : LAND.late);  // its agent's closes with word of the answer, never before
     return;
   }
-  if (on.some(x => x.out && x.tok === was.tok)) return;  // its answer is on the way
-  if (was.wait) return queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // no sheet was up to close: something else came up, so look again
+  if (on.some(x => x.out && x.tok === was.tok)) { was.wait = true; return }  // its answer is on the way
+  if (was.wait || !it) return queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // you didn't close it: something came up, or it left the board. Look again
   const rest = nextLive().filter(p => fsTwin(p) !== tw && asksOf(p).every(x => x.out)); NEXT = {};  // closed unanswered, or gone: it stays, and so does what else asks
   if (rest.length) queueMicrotask(() => askNext(rest, o, seen));
 }
@@ -10067,8 +10074,8 @@ function sendNamed(text){  // "send tile-cache and everything in review" → its
   if (arr(ui.snap.pucks).some(p => /[\s,]|[.!]$/.test(p.name) && raw.includes(flat(p.name)))) return null;  // "red fox" can be one workspace or two
   const pool = shown().filter(p => !gone(p)), hit = new Set(), stageOf = w => SEND_PART.findIndex(re => re.test(w)); let staged = false;  // staged: the last part named a stage, so "and review" is another
   for (const part of said.split(/ ?, ?(?:and )?| and /)) {
-    const some = SEND_SOME.exec(part), named = pool.some(p => p.name.toLowerCase() === part);
-    if (named && (some || stageOf(part) >= 0) || some?.[2] && pool.some(p => p.name.toLowerCase() === some[2])) return null;  // a workspace called "review" or "all"
+    const some = SEND_SOME.exec(part), taken = w => arr(ui.snap.pucks).some(p => p.name.toLowerCase() === w), named = taken(part);
+    if (named && (some || stageOf(part) >= 0) || some?.[2] && taken(some[2])) return null;  // a workspace called "review" or "all"
     const st = some ? some[2] == null ? null : stageOf(some[2]) : staged ? stageOf(part) : -1;
     if (some ? st === -1 || st === null && !/^(everything|all|all .*(workspaces|changes))$/.test(part) : !(st >= 0)) {
       if (some) return null;

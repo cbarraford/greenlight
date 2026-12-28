@@ -696,7 +696,7 @@ struct ChatView: View, Looked {
                 .showsPickedStep(c, sv)
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: c.offerShows) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: c.offerShows) { if c.offerShows { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } } }
                 .onChange(of: c.queue.count) { sv.scrollTo("bottom", anchor: .bottom) }
             }.overlay { if !shown.contains(where: { $0.role != .note }) && c.run == nil && c.queue.isEmpty && c.offer.isEmpty { emptyState } }  // a note alone (New chat's) is still empty
             if c.verbose { rule; FeedPanel(f: c.feed, c: c) }
