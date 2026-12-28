@@ -198,54 +198,66 @@ struct FeedTail: View {
     }
 }
 
-/// The run in progress: who's working, a status line with Stop, the progress track, the steps so far, and the reply as it streams.
-/// Default (§10.17): a hairline card, quiet type, the working glyph and colour; Phosphor: a dashed box, brackets and a hash bar.
+/// The run in progress: a status line with the clock and Stop, the steps, and the reply as it streams.
+/// Default (§10.17): dots before the first step, then the look the steps call for (RunLooks.swift); Phosphor: a dashed box,
+/// brackets, a hash bar and the steps as a list, with the same strip.
 struct RunCard: View, Looked {
     @ObservedObject var r: Run
     @ObservedObject var c: Core
     @ObservedObject var clock: Core.RunClock
     init(r: Run, c: Core) { self.r = r; self.c = c; _clock = ObservedObject(wrappedValue: c.runClock) }
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s8) {
-            label
-            framed(VStack(alignment: .leading, spacing: DS.Space.s12) {
-                head
-                bar
-                if !r.steps.isEmpty {
-                    VStack(spacing: 0) {
-                        ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
-                            StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.ok == nil, n: i + 1)
-                        }
-                    }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
-                        .padding(.top, mono ? DS.Space.s8 : 0)
-                        .overlay(alignment: .top) { if mono { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) } }
-                }
-            })
+        let look = RunLook.of(r.steps, now: c.now, mono: mono)
+        VStack(alignment: .leading, spacing: mono ? DS.Space.s8 : DS.Space.s12) {
+            if mono { label; framed(VStack(alignment: .leading, spacing: DS.Space.s12) { head(look); bar; steps(look) }) }
+            else {
+                head(look)
+                if r.thinks { DotField() } else if r.steps.isEmpty { bar } else { steps(look) }
+            }
             if !r.live.isEmpty { liveText }
             if c.liveLine { activity }
-        }
+        }.onChange(of: r.picked) { c.stepInView = r.picked.map { PickedStep.place(r.id, $0) } }
     }
-    var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size) }
+    /// The steps in the run's look, then the slim record and the step picked on either strip.
+    @ViewBuilder func steps(_ look: RunLook) -> some View {
+        if look == .strip { strip(slim: false) }
+        else if look == .line { LineMap(steps: r.steps, start: r.start, now: c.now, picked: $r.picked) }
+        else if look == .screens { ScreenWindows(screens: screensSeen(r.steps), c: c) }
+        else if mono, !r.steps.isEmpty {
+            VStack(spacing: 0) {
+                ForEach(Array(r.steps.enumerated()), id: \.element.id) { i, s in
+                    StepRow(s: s, now: c.now, current: i == r.steps.count - 1 && s.ok == nil, n: i + 1)
+                }
+            }.padding(.horizontal, -DS.Space.s12)  // the rows carry their own inset (for MsgView's list); line them up with the head
+                .padding(.top, DS.Space.s8)
+                .overlay(alignment: .top) { HLine().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])).frame(height: 1) }
+        } else if !mono { CardStack(steps: r.steps, now: c.now) }
+        if look != .strip && !r.steps.isEmpty && c.now.timeIntervalSince(r.start) >= RunLook.record { strip(slim: true) }
+        if let i = r.picked, r.steps.indices.contains(i) { PickedStep(owner: r.id, s: r.steps[i], now: c.now, n: i) }
+    }
+    func strip(slim: Bool) -> some View { TimeStrip(steps: r.steps, start: r.start, now: c.now, slim: slim, picked: $r.picked) }
+    var activity: some View { Activity(c: c, r: r, fg: fg, dim: dim, accent: mono ? fg : working, size: DS.TypeRole.label.size, call: mono) }  // the default look names the step on its card or strip
     var state: String { r.stopping ? "stopping" : "working" }
-    /// "Name · working" above the card, with the working glyph (Phosphor: a prompt and [working]).
-    @ViewBuilder var label: some View {
-        if mono { Text("\(Text("\(c.name.lowercased())@greenlight ").foregroundColor(dim))[\(state)]").font(ui(DS.TypeRole.body, .bold)).foregroundColor(fg) }
-        else {
-            HStack(spacing: DS.Space.s4) {
-                Image(ds: "working", size: iconSize(DS.TypeRole.label.size)).foregroundColor(working).modifier(Spin(active: true)).accessibilityHidden(true)
-                Text("\(Text(c.name).foregroundColor(fg)) · \(state.capitalized)")
-            }.font(ds(DS.TypeRole.label)).foregroundColor(dim)
-        }
+    /// Phosphor's prompt and [working] over its box.
+    var label: some View {
+        Text("\(Text("\(c.name.lowercased())@greenlight ").foregroundColor(dim))[\(state)]").font(ui(DS.TypeRole.body, .bold)).foregroundColor(fg)
     }
-    /// The status line: the status and stats, Stop.
-    var head: some View {
-        HStack(spacing: DS.Space.s12) {
-            VStack(alignment: .leading, spacing: DS.Space.s2) {
-                Text(mono ? "> \(r.status.lowercased())" : r.status).lineLimit(1).foregroundColor(fg).font(ui(DS.TypeRole.strong, mono ? .bold : nil))
-                Text(stats).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim).lineLimit(2)
+    /// The status line: what's happening, the run's clock (large while a step runs long), Stop.
+    func head(_ look: RunLook) -> some View {
+        let going = r.steps.last { $0.ok == nil }, counts = !mono && countsSteps(r.steps, status: r.status, look: look)
+        let title = counts ? "Step \(r.steps.count)" : r.status, big = look == .strip, time = fmt(max(0, c.now.timeIntervalSince(r.start)))
+        return VStack(alignment: .leading, spacing: DS.Space.s2) {
+            HStack(spacing: DS.Space.s8) {
+                if !mono { Image(ds: "working", size: iconSize(DS.TypeRole.strong.size)).foregroundColor(working).modifier(Spin(active: true)).accessibilityLabel("\(c.name) is \(state)") }
+                Text(mono ? "> \(title.lowercased())" : title).lineLimit(1).foregroundColor(fg).font(ui(DS.TypeRole.strong, mono ? .bold : nil))
+                Spacer(minLength: DS.Space.s4)
+                Text(time).font(ui(big ? DS.TypeRole.display : DS.TypeRole.caption).monospacedDigit())
+                    .foregroundColor(big ? fg : dim).fixedSize().accessibilityLabel("Time so far: \(time)")
+                stop
             }
-            Spacer(minLength: DS.Space.s4)
-            stop
+            if big, let d = going?.detail, !d.isEmpty { Text(d).font(ds(DS.TypeRole.code, mono: true)).foregroundColor(sub).lineLimit(1).truncationMode(.middle).textSelection(.enabled) }
+            let s = stats(counted: counts)
+            if !s.isEmpty { Text(s).font(ui(DS.TypeRole.caption).monospacedDigit()).foregroundColor(dim).lineLimit(2) }
         }
     }
     /// Stop: a secondary button (§10.2), or Phosphor's [ stop ].
@@ -265,11 +277,10 @@ struct RunCard: View, Looked {
         if mono { Text("[" + String((0..<10).map { lit($0) ? "#" : "." }) + "]").font(ui(DS.TypeRole.body)).foregroundColor(fg).accessibilityHidden(true) }
         else { ProgressView().progressViewStyle(.linear).tint(working).frame(height: DS.Space.s4).clipped().accessibilityLabel("Working") }
     }
-    /// The card around head, bar and steps: a hairline card (radius md, 12 in), or Phosphor's dashed box.
+    /// Phosphor's dashed box around head, bar and steps.
     func framed<V: View>(_ v: V) -> some View {
         v.padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(mono ? Color.clear : bg))
-            .overlay(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).stroke(line, style: StrokeStyle(lineWidth: 1, dash: mono ? [4, 3] : [])))
+            .overlay(Rectangle().stroke(line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
     }
     /// The reply as it streams, with the look's cursor.
     var liveText: some View {
@@ -279,11 +290,10 @@ struct RunCard: View, Looked {
         return Text("\(mono ? Text("\(c.name.lowercased())> ").foregroundColor(dim) : Text(""))\(Text(mdStreaming(rest)))\(cur)")
             .font(chatFace(size: DS.TypeRole.bodyCopy.size)).lineSpacing(DS.TypeRole.bodyCopy.line - DS.TypeRole.bodyCopy.size - 3).textSelection(.enabled).foregroundColor(fg)
     }
-    var stats: String {
-        let n = r.steps.count, t = max(0, Int(c.now.timeIntervalSince(r.start))), tps = c.tps > 0 ? " · \(Int(c.tps)) tok/s" : ""
-        let b = byline(r, now: c.now, lead: false), by = b.isEmpty ? "" : " · " + b  // the plan, time left, what just finished
-        // the byline before time and speed where the line may wrap (the card is narrow, and those two are on the live line under it too)
-        let s = (n == 0 ? "No steps yet" : "Step \(n)") + by + " · \(fmt(TimeInterval(t)))\(tps)"
+    /// The step count (unless the title has it), the plan, time left and what just finished, and the speed.
+    func stats(counted: Bool) -> String {
+        let n = r.steps.count
+        let s = [counted ? "" : n == 0 ? "No steps yet" : "Step \(n)", byline(r, now: c.now, lead: false), c.tps > 0 ? "\(Int(c.tps)) tok/s" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
         return mono ? s.lowercased() : s
     }
 }
@@ -340,10 +350,19 @@ struct MsgView: View, Looked {
     /// What was said and how the run went. Phosphor leads with the name's prompt.
     @ViewBuilder func turn(_ said: String) -> some View {
         let col = VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if !said.isEmpty { MDText(text: unmood(said)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
+            let answer = dotAnswer(said, count: mono ? nil : m.count)
+            if let n = answer.dots { DotCount(n: n.n, words: n.words, fresh: m.start.map { Date().timeIntervalSince($0 + m.duration) < 2 } ?? false) }
+            if !answer.prose.isEmpty { MDText(text: unmood(answer.prose)).font(prose).lineSpacing(leading).textSelection(.enabled).foregroundColor(m.failed ? crashedInk : fg) }
             work
         }
         if mono { HStack(alignment: .firstTextBaseline, spacing: 0) { Text("\(name.lowercased())> ").font(prose).foregroundColor(dim); col } } else { col }
+    }
+
+    static func closedAnswerPresentation(_ answer: String) -> (icon: String, label: String, value: String?) {
+        if answer == "(dismissed)" { return ("close", "Dismissed without an answer", nil) }
+        if answer == "(superseded)" { return ("close", "Asked again", nil) }
+        if answer.hasPrefix("(resolved:") { return ("close", "No longer open", nil) }
+        return ("done", "You answered", answer)
     }
 
     /// The choices a reply ends on. Open: a needs banner (§10.21: tint, glyph, the question) with the choices as buttons, the
@@ -354,14 +373,16 @@ struct MsgView: View, Looked {
         }
         return VStack(alignment: .leading, spacing: DS.Space.s12) {
             if open {
+                if !mono, let s = screenAsked(m.steps, about: ask?.rows ?? [], c.pucks) { ScreenWindows(screens: [s], c: c, nested: true) }
                 needsTag
                 if let q { question(q) }  // the question sits with its answers
             }
-            if !open, let a = ask?.answer {  // answered: the choice made, the others folded away
+            if !open, let a = ask?.answer {  // answered, dismissed, superseded, or resolved: the choices fold away
+                let view = Self.closedAnswerPresentation(a)
                 HStack(spacing: DS.Space.s8) {
-                    Image(ds: a == "(dismissed)" ? "close" : "done", size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
-                    Text(a == "(dismissed)" ? "Dismissed without an answer" : "You answered")
-                    if a != "(dismissed)" { Text(a).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
+                    Image(ds: view.icon, size: iconSize(DS.TypeRole.label.size)).foregroundColor(dim)
+                    Text(view.label)
+                    if let val = view.value { Text(val).fontWeight(.semibold).foregroundColor(fg).lineLimit(2) }
                 }.font(ui(DS.TypeRole.label)).foregroundColor(dim)
             } else {
                 ViewThatFits(in: .horizontal) {
@@ -475,6 +496,11 @@ struct MsgView: View, Looked {
     @ViewBuilder var work: some View {
         if !m.steps.isEmpty || m.duration > 0 {
             Button { m.expanded.toggle() } label: { worked.contentShape(Rectangle()) }.buttonStyle(.plain)
+            if m.duration >= RunLook.record, let t0 = m.start ?? m.steps.map(\.start).min(), !m.steps.isEmpty {
+                TimeStrip(steps: m.steps, start: t0, end: max(t0 + m.duration, m.steps.compactMap(\.end).max() ?? t0), slim: true, picked: $m.picked)
+                    .onChange(of: m.picked) { c.stepInView = m.picked.map { PickedStep.place(m.id, $0) } }
+                if let i = m.picked, m.steps.indices.contains(i) { PickedStep(owner: m.id, s: m.steps[i], now: Date(), n: i) }
+            }
             if m.expanded && !m.steps.isEmpty {
                 VStack(spacing: 0) { ForEach(Array(m.steps.enumerated()), id: \.element.id) { i, s in StepRow(s: s, now: Date(), current: false, n: i + 1) } }
                     .padding(.vertical, DS.Space.s8).background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.md).fill(card))
@@ -668,6 +694,7 @@ struct ChatView: View, Looked {
                 }
                 .onChange(of: c.msgs.count) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.canvasTick) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after the panel's layout (#208)
+                .showsPickedStep(c, sv)
                 .onChange(of: c.run?.steps.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: c.offer.isEmpty) { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }

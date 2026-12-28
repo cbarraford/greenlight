@@ -939,13 +939,9 @@ def _run_parallel_gates(
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], bool]:
     """Run independent read-only local gates concurrently, cancelling siblings on fail-fast failure."""
-    cancel: threading.Event | None = None
-    if fail_fast:
-        cancel = threading.Event()
-    elif cancel_event is not None:
-        cancel = cancel_event
+    cancel = cancel_event if cancel_event is not None and not fail_fast else threading.Event()
     stop_bridge = threading.Event()
-    if cancel is not None and cancel_event is not None and cancel is not cancel_event:
+    if cancel_event is not None and cancel is not cancel_event:
         def _bridge() -> None:
             while not stop_bridge.is_set():
                 if cancel_event.wait(0.05):
@@ -956,14 +952,18 @@ def _run_parallel_gates(
     failed = False
     try:
         with ThreadPoolExecutor(max_workers=len(gates)) as ex:
-            futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
-            for fut in as_completed(futs):
-                res = fut.result()
-                by_name[futs[fut]] = res
-                if not res.get("ok") and not res.get("aborted"):
-                    failed = True
-                    if fail_fast and cancel is not None:
-                        cancel.set()
+            try:
+                futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    by_name[futs[fut]] = res
+                    if not res.get("ok") and not res.get("aborted"):
+                        failed = True
+                        if fail_fast:
+                            cancel.set()
+            except BaseException:  # a kill (_unwind_on_kill): the executor's exit waits for every gate, so stop them first
+                cancel.set()
+                raise
     finally:
         stop_bridge.set()
     results, defects, aborted = [], [], []
@@ -1038,20 +1038,32 @@ def _capture_shots_budgeted(
     return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env, deadline=deadline, cancel_event=cancel_event)
 
 
+class SlotTimeout(TimeoutError):
+    """No slot came free. It carries how long the run queued, so the wait survives the thread it is raised in."""
+
+    def __init__(self, message: str, wait_secs: float) -> None:
+        super().__init__(message)
+        self.wait_secs = round(wait_secs, 1)
+
+
+_waited = threading.local()  # secs: how long this thread's exec_local has queued for slots (its pools run one after another)
+
+
 @contextlib.contextmanager
 def _try_acquire_slot(
     slot_dir: Path, max_slots: int, wait_secs: int, label: str, deadline: float | None,
     cancel_event: threading.Event | None = None,
 ) -> Iterator[bool]:
     with contextlib.ExitStack() as stack:
+        t0, acquired = time.monotonic(), True
         try:
             stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
-        except TimeoutError:
-            if _cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
-                yield False
-                return
-            raise
-        yield True
+        except TimeoutError as e:
+            if not (_cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios")):  # after other pools: keep what they passed
+                raise SlotTimeout(str(e), getattr(_waited, "secs", 0.0) + time.monotonic() - t0) from e
+            acquired = False
+        _waited.secs = getattr(_waited, "secs", 0.0) + time.monotonic() - t0
+        yield acquired
 
 
 def _run_pool_phase(
@@ -1212,6 +1224,7 @@ def exec_local(
 
     telemetry: dict[str, Any] = {"runner_os": platform.system(), "free_gb": free_gb}
     t0 = time.monotonic()
+    _waited.secs = 0.0
     eff_budget = _finite_budget(budget_secs)
     deadline: float | None = (t0 + max(1.0, eff_budget)) if eff_budget is not None else None
 
@@ -1254,6 +1267,7 @@ def exec_local(
                         )
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
+    telemetry["wait_secs"] = round(_waited.secs, 1)
     telemetry["gates_passed"] = sum(1 for r in results if r["ok"])
     telemetry["gates_failed"] = sum(1 for r in results if not r["ok"])
     if skipped:
@@ -1861,12 +1875,19 @@ def _compute_base_comparisons(local_out: Path, base_dir: Path) -> list[dict[str,
     return comps
 
 
+def _wait_secs(bundle: dict[str, Any]) -> float:
+    """How long a run queued for its slots: 0 from a host whose copy doesn't say."""
+    secs = (bundle.get("telemetry") or {}).get("wait_secs")
+    return float(secs) if isinstance(secs, int | float) else 0.0
+
+
 def _merge_bundles(local_b: dict[str, Any], remote_b: dict[str, Any], tier: str, host: str) -> dict[str, Any]:
     gates = [*(local_b.get("gates") or ()), *(remote_b.get("gates") or ())]
     defects = [*(local_b.get("defects") or ()), *(remote_b.get("defects") or ())]
     unproven = [*(local_b.get("unproven") or ()), *(remote_b.get("unproven") or ())]
     shots = [*(local_b.get("screenshots") or ()), *(remote_b.get("screenshots") or ())]
     tel = {**(local_b.get("telemetry") or {}), **(remote_b.get("telemetry") or {})}
+    tel["wait_secs"] = max(_wait_secs(local_b), _wait_secs(remote_b))  # the two ran side by side
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     return {
@@ -2187,13 +2208,18 @@ def run_tryout(
     chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
-    with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote"):
-        bundle = _execute_pending_gates(
-            chosen_host, root, local_out, pending, tier, remote_root, cfg,
-            gates_override, False, want_screenshots, eff_fail_fast,
-            had_mac_gates=had_mac_gates, budget_secs=budget_secs,
-            explicit_host=bool(host),
-        )
+    with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:
+        try:
+            bundle = _execute_pending_gates(
+                chosen_host, root, local_out, pending, tier, remote_root, cfg,
+                gates_override, False, want_screenshots, eff_fail_fast,
+                had_mac_gates=had_mac_gates, budget_secs=budget_secs,
+                explicit_host=bool(host),
+            )
+        except SlotTimeout as e:  # no slot came free here: the longest wait of all
+            sp["wait_secs"] = e.wait_secs
+            raise
+        sp["wait_secs"] = _wait_secs(bundle)
     after_tree, after_base = _tree_and_base(root, base)
     unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
     sync_complete = (bundle.get("telemetry") or {}).get("sync_complete") is not False
@@ -2465,6 +2491,13 @@ def _poll_worker_job(
         time.sleep(poll_secs)
 
 
+def _claim_wait(wid: str, jid: str) -> float:
+    """How long a job sat before its worker took it (this host's clock at both ends), or until now when none did."""
+    meta = state_io.read_json(tryout_worker.job_dir(tryout_root(), wid, jid) / "job.json", {})
+    sent = tryout_worker.safe_float(meta.get("enqueued_at")) if isinstance(meta, dict) else None
+    return max(0.0, (tryout_worker.safe_float(meta.get("claimed_at")) or time.time()) - sent) if sent else 0.0
+
+
 def _run_worker_tryout(
     host: str, root: Path, local_out: Path, gates: list[str], tier: str,
     cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
@@ -2508,6 +2541,7 @@ def _run_worker_tryout(
     if not isinstance(res.get("telemetry"), dict):
         res["telemetry"] = {}
     res["telemetry"]["sync_complete"] = complete
+    res["telemetry"]["wait_secs"] = round(_wait_secs(res) + _claim_wait(wid, jid), 1)
     res.setdefault("tier", tier)
     res.setdefault("runner", host)
     _unpack_worker_artifacts(tryout_worker.job_dir(tryout_root(), wid, jid), local_out, res, want_screenshots=want_screenshots)
@@ -2552,6 +2586,7 @@ def _merge_failover_bundles(
     prev_unp = [u for u in (prev.get("unproven") or ()) if not any(tok in str(u) for tok in drop_unp)]
     unproven = [*prev_unp, *(nxt.get("unproven") or ())]
     tel = {**(prev.get("telemetry") or {}), **(nxt.get("telemetry") or {})}
+    tel["wait_secs"] = round(_wait_secs(prev) + _wait_secs(nxt), 1)
     tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
     tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
     tel["rerouted_from"] = prev_host
@@ -2812,14 +2847,15 @@ def main(argv: list[str] | None = None) -> int:
                     val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
                     if math.isfinite(val):
                         env_budget = max(1.0, val)
-            res = exec_local(
-                Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
-                max_slots=a.max_slots, min_free_gb=a.min_free_gb,
-                want_fuzz=a.fuzz, want_screenshots=a.screenshots,
-                gc_hours=a.gc_hours, runner_label=a.runner_label,
-                fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
-                slot_wait_secs=env_wait, budget_secs=env_budget,
-            )
+            with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                res = exec_local(
+                    Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
+                    max_slots=a.max_slots, min_free_gb=a.min_free_gb,
+                    want_fuzz=a.fuzz, want_screenshots=a.screenshots,
+                    gc_hours=a.gc_hours, runner_label=a.runner_label,
+                    fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
+                    slot_wait_secs=env_wait, budget_secs=env_budget,
+                )
         else:
             gates_ov = _parse_gates_override(a.gates)
             res = run_tryout(
@@ -2830,6 +2866,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     except (ValueError, RuntimeError, TimeoutError, OSError) as e:
         res = {"ok": False, "error": str(e)}
+        if isinstance(e, SlotTimeout):
+            res["telemetry"] = {"wait_secs": e.wait_secs}  # the caller records it
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) is not False else 1
 

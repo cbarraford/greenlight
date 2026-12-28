@@ -462,7 +462,7 @@ The top floor, for work you've handed over. Reach it from the floor bar, with ‚å
 If something needs you, one question sits on top with its context and its answers: pick one there, or press its number. Under it, each
 change Chief is driving is a track over Build, Review, Check, Try it out and Merge (earliest stage first), bright where it moved since you last looked, with
 its PR link and how long Chief has had it. Merged changes stay listed, newest first, with what was checked and what wasn't, until you
-clear them, or press **Hide** to keep them folded to a count until **Show** (search still finds them). Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
+clear them, or press **Hide** to keep them folded to a count until **Show** (search still finds them). Click a change to open Full send's swimlanes under it, with **Jump** to its agent's session; click again to close it. Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
 
 ## Full send
 
@@ -512,7 +512,7 @@ Chief's calls use the model with System One's own call settings. The Full send v
 confidence-based pauses on forks, rig-only verify triage, and Full send written questions whenever the model answers, while hard safety
 boundaries still stop it (sign-offs, held merges, keep-draft goals, required forge approvals, audit blocks, destructive command guards,
 retry/loop caps, unprovable rewritten branches below 90% certainty, dirty worktrees, and unreachable models). YOLO also never asks you
-anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up, files side work as one follow-up
+anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up (never a serious verifier fault, a weakened test or a skipped review), files side work as one follow-up
 issue per PR (GitHub repos you own), and parks a suspected secret or a step that can't go on. A daily digest lists what it decided, filed and parked. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
 
 ## Diagnostics & privacy
@@ -559,6 +559,8 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_answers.py` | what a paired phone may see and answer; merges, sign-offs, promotions, verdicts and trust stay on the Mac |
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
+| `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
+| `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
 | `scripts/ci_intel.py` | CI failure & flake intelligence for the tick: fingerprints failed job logs (bounded, cached fetches), holds N Fix CI agents behind one `@ci-outage` ping when a repo's base or its CI is broken, retries an infra failure, a verified flake or a job its target branch fails too once per (sha, job), leaving an aggregate GitHub `ci-gate` job out; `summary` / `flakes` / `classify` |

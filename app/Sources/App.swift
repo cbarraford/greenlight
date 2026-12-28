@@ -331,14 +331,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces
-            if state == "failed" || state == "stale" {  // waiting again (or closed): the queue's list first, so its row is back with the word, not a tick later
-                self.pushDecisionsIfNeeded()
-            }
+            self.syncQuestionsUI()  // immediately retire from bell, Decision Queue, Runway, Glance, menubar, and all windows
             let payload: [String: Any] = ["id": q.id.uuidString, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
                                           "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
         greenlight.board = { [weak self] in self?.primaryCenter.web.dashboardJS }
+        greenlight.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
+        greenlight.onResolveRecord = { [weak self] rid, fromHost, answer, reason, dismissed, superseded, ts in
+            self?.forwardResolveRecord(rid, from: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
+        }
         greenlight.unattach = { [weak self] key in
             self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
         }
@@ -2314,10 +2316,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Each pane is a tmux session on its own socket, so quitting the app only detaches: relaunch reattaches, and
     /// after a reboot `new-session -A` starts it fresh in the workspace. Options go inline: no config on either host.
-    static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -s escape-time 0", "set -g set-titles on",
+    static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -g set-titles on",
+        "set -s escape-time 25",  // not 0: a wheel event that ssh delivers in two pieces would be typed into the shell, and an arrow read as Escape
+        "set-environment -g COLORTERM truecolor",  // ssh doesn't carry it, and apps ask it before they use full colour
         // the inner app's own title (Claude Code's "✳ name"); else the folder, not tmux's default (the hostname); "⌬ " for codex, "◈ " for agy
         "set -g set-titles-string '#{?#{m:*codex*,#{pane_current_command}},⌬ ,#{?#{m:*agy*,#{pane_current_command}},◈ ,}}#{?#{==:#{pane_title},#{host}},#{pane_current_path},#{pane_title}}'",
-        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB'",
+        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB:hyperlinks'",  // without hyperlinks, tmux drops an OSC 8 link's URL
         "set -gq allow-passthrough on",  // -q: tmux < 3.3 (e.g. Ubuntu 22.04's 3.2a) rejects unknown options and aborts start-server/new-session
         "set -g history-limit 50000", "set -s 'terminal-overrides[90]' '*:smcup@:rmcup@'",  // no alternate screen: slow output also lands in the page's own scrollback
         // tmux draws screens, not lines: a fast burst reaches the page as its last screenful, so the history is tmux's. The page's
@@ -2857,6 +2861,35 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     private var lastThemeVarsVal = ""
     private(set) var themeVarsRebuilds = 0
 
+    func pushBellIfNeeded() {
+        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
+        if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
+            dashSync.bellSig = bellSig
+            let mainCount = greenlight.scopedWaiting.count
+            let bell = "\(mainCount), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
+            if dashSync.bell != bell {
+                dashSync.bell = bell
+                webs.forEach { $0.dashboardJS.bell(count: mainCount, inboxOpen: greenlight.inboxOpen, asked: greenlight.asked) }
+                glance.update(asked: appScopedAskedWorkspaces)
+                let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.terminalJS.asked(asked) }
+            }
+        }
+    }
+
+    func forwardResolveRecord(_ rid: String, from fromHost: String, answer: String?, reason: String, dismissed: Bool, superseded: Bool, ts: Date = Date()) {
+        for c in secondaryCenters {
+            c.core.retireRecord(rid, on: fromHost, answer: answer, reason: reason, dismissed: dismissed, superseded: superseded, ts: ts)
+        }
+        syncQuestionsUI()
+    }
+
+    func syncQuestionsUI() {
+        pushBellIfNeeded()
+        pushDecisionsIfNeeded()
+        menuBar.syncGlanceIfScopesChanged()
+        menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
+    }
+
     func pushDecisionsIfNeeded() {
         let now = Date()
         let dSig = greenlight.deskStateSig()
@@ -2940,18 +2973,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
             return
         }
-        let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
-        if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
-            dashSync.bellSig = bellSig
-            let mainCount = greenlight.scopedWaiting.count
-            let bell = "\(mainCount), \(greenlight.inboxOpen), \(greenlight.askedJSON)"  // re-pushed whenever a question changes, not only the count
-            if dashSync.bell != bell {
-                dashSync.bell = bell
-                webs.forEach { $0.dashboardJS.bell(count: mainCount, inboxOpen: greenlight.inboxOpen, asked: greenlight.asked) }
-                glance.update(asked: appScopedAskedWorkspaces)
-                let asked = askedWorkspaces.sorted(); termWebs.forEach { $0.terminalJS.asked(asked) }
-            }
-        }
+        pushBellIfNeeded()
         pushDecisionsIfNeeded()
         if !waitingDash.isEmpty || dashSync.repos.isEmpty { syncDashPaths() }
         for c in allCenters {
@@ -3199,8 +3221,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's
         Core.quitting = true  // the chats' ssh processes end below; their turns go on and are followed at the next launch
-        tunnels.values.forEach { $0.terminate() }
-        rpcProcs.values.forEach { if $0.proc.isRunning { $0.proc.terminate() } }; rpcProcs.removeAll()
+        tunnels.values.forEach { terminateProcessGroup($0) }
+        rpcProcs.values.forEach { terminateProcessGroup($0.proc) }; rpcProcs.removeAll()
         discardStandbyTermWeb()
         discardAllPreopens()
         termBridge.stopAll()
@@ -3209,7 +3231,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         sshRpcMux?.stopAll(); sshRpcMux = nil
         flushTermStates()
         allCenters.forEach { $0.core.flushPersistence() }
-        historyProcs.values.forEach { $0.terminate() }; historyProcs.removeAll()
+        historyProcs.values.forEach { terminateProcessGroup($0) }; historyProcs.removeAll()
         wakeWork?.cancel(); wakeWork = nil
         netMonitor?.cancel(); netMonitor = nil
         if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObs = nil }
@@ -3217,14 +3239,16 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let o = screenWakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); screenWakeObs = nil }
         memoryPressureSource?.cancel(); memoryPressureSource = nil
         dashStream.stopAll()
-        greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil
-        greenlight.localOutboxProc?.terminate(); greenlight.localOutboxProc = nil
+        greenlight.stopOutbox()
         allCenters.forEach { c in
-            c.core.proc?.terminate(); c.core.proc = nil
+            terminateProcessGroup(c.core.proc); c.core.proc = nil
             if !c.core.voice.idle { c.core.voice.stopAll() }
         }
         Speech.shared.stop()
         uitestServer?.stop()
+        if uitest, ProcessInfo.processInfo.environment["GREENLIGHT_TMUX_SOCKET"] == nil, tmuxSocketName.hasPrefix("gl-uitest-") {
+            UITestServer.killUITestTmuxServers([tmuxSocketName])
+        }
         if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
         greenlight.settings.reopenIfAsked()

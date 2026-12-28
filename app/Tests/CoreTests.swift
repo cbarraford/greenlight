@@ -812,14 +812,164 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let sameNewMsg = Msg(.greenlight, sameNew.text); sameNewMsg.options = sameNew.options
     mainC.msgs.append(contentsOf: [sameOldMsg, sameNewMsg])
     let mappedDistinctly = mainC.question(for: sameOldMsg)?.id == sameOld.id && mainC.question(for: sameNewMsg)?.id == sameNew.id
-    mainC.choose(sameNewMsg, "second")
-    let sameNewSent = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #2@beef-cafe: \"Which run?\")\nsecond") == true
     mainC.dismissOn([sameOld])
     let dismissed = sshLog.last { $0.remote.contains("decisions.py dismiss") }.flatMap { $0.stdin.data(using: .utf8) }
         .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] }?.first
-    check("core: identically worded cards map to separate records and the chosen occurrence reaches Chief",
+    mainC.choose(sameNewMsg, "second")
+    let sameNewSent = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("(Replying to your chat question #2@beef-cafe: \"Which run?\")\nsecond") == true
+    let dupRetired = mainC.questions.first { $0.id == sameOld.id }?.answer == "(superseded)" && mainC.waiting.isEmpty
+    check("core: answering a duplicate chat card names its record for Chief and retires the older copy",
           mappedDistinctly && sameNewSent && (dismissed?["decision_id"] as? String) == "feed-cafe"
-          && (dismissed?["ordinal"] as? Int) == 1 && mainC.questions.first { $0.id == sameOld.id }?.answer == nil)
+          && (dismissed?["ordinal"] as? Int) == 1 && dupRetired)
+
+    // Exact repeat of a chat question supersedes the older open copy and retracts its banner; reworded copies stay separate
+    mainC.questions = []; mainC.retractedBannerIDs = []; mainC.lastBanner = nil
+    let prevQuietRetire = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
+    let prevPopoverShown = mainC.popoverShown; mainC.popoverShown = { false }
+    var changedHits = 0
+    mainC.onQuestionsChanged = { changedHits += 1 }
+    let rVer1 = Run("status", on: host)
+    let exactVerText = "Started a fresh agent in fix-pr-lookup.\n\nShould I also dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No"
+    mainC.finish(rVer1, ok: true,
+                 text: exactVerText,
+                 questionStatus: "saved", questionID: "ver-copy-1")
+    let qVer1 = mainC.waiting.last
+    let ver1Banner = mainC.lastBanner?["bannerID"] as? String ?? ""
+    let rVer2 = Run("follow-up", on: host)
+    mainC.finish(rVer2, ok: true,
+                 text: "Started a fresh agent in fix-pr-lookup.\n\nShould I also dispatch a fix so every verifier gets  the safety rule?\nOptions: Yes, fix the verifiers | No",
+                 questionStatus: "saved", questionID: "ver-copy-2",
+                 supersededQuestionIDs: ["ver-copy-1"])
+    let ver1Superseded = mainC.questions.first { $0.id == qVer1?.id }?.answer == "(superseded)"
+    let ver1BannerRetracted = !ver1Banner.isEmpty && ver1Banner.hasPrefix("chat:") && mainC.retractedBannerIDs.contains(ver1Banner)
+    ud.set(prevQuietRetire, forKey: "quiet"); mainC.popoverShown = prevPopoverShown
+    let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-2"
+    let rVer3 = Run("in-flight", on: host)  // started before qVer2 was answered
+    let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
+    if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
+    let verifierZeroOpen = mainC.waiting.isEmpty
+    // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
+    mainC.lastBanner = nil
+    let prevQuietMid = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
+    let prevPopMid = mainC.popoverShown; mainC.popoverShown = { false }
+    mainC.finish(rVer3, ok: true,
+                 text: exactVerText,
+                 questionStatus: "saved", questionID: "ver-copy-3",
+                 supersededQuestionIDs: ["ver-copy-2"])
+    let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
+    mainC.finish(rVer3Reword, ok: true,
+                 text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
+                 questionStatus: "saved", questionID: "ver-copy-3b")
+    let midTurnRewordKeptOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-3b"
+    mainC.questions = []
+    // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
+    mainC.lastBanner = nil
+    let rVer4 = Run("in-flight-backend", on: host)
+    mainC.finish(rVer4, ok: true,
+                 text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
+                 questionStatus: "already_answered", questionID: nil)
+    let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
+    let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
+    // Different options on the same prompt stay independently open (exact repeats only)
+    mainC.questions = []
+    mainC.finish(Run("relabel-1", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "rl-1")
+    mainC.finish(Run("relabel-2", on: host), ok: true, text: "Merge #10?\nOptions: Merge | Hold", questionStatus: "saved", questionID: "rl-2")
+    let relabelledKeptSeparate = mainC.waiting.count == 2
+    // Delayed remote resolve_record arriving during a new turn does NOT set local answeredAt and must NOT suppress a fresh backend-saved question
+    mainC.questions = []
+    mainC.finish(Run("delay-1", on: host), ok: true, text: "Deploy canary?\nOptions: Yes | No", questionStatus: "saved", questionID: "dl-1")
+    let rDelay2 = Run("delay-2", on: host)
+    mainC.ping(#"{"ts": 1798406000, "resolve_record": "dl-1", "reason": "answered", "answered": "Yes"}"#)
+    mainC.finish(rDelay2, ok: true, text: "Deploy canary?\nOptions: Yes | No", questionStatus: "saved", questionID: "dl-2")
+    let delayedDidNotSuppressFresh = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "dl-2" && mainC.msgs.last?.options == ["Yes", "No"]
+    // Failed queued chat answer after resolve_record(superseded: true) on an exact repeat: answerBack must reopen Q2 so user can retry onto Q3
+    mainC.questions = []; mainC.queue = []
+    mainC.finish(Run("qfail-0", on: host), ok: true, text: "Fix verifiers?\nOptions: Yes, fix | No", questionStatus: "saved", questionID: "qf-2")
+    let qf2 = mainC.waiting.first!
+    let rInFlight = Run("qfail-1", on: host)
+    mainC.run = rInFlight
+    responder = { _, _, _ in (["{\"e\":\"done\",\"ok\":false,\"text\":\"usage limit\"}"], 0) }
+    mainC.answer(qf2, "Yes, fix", send: true)  // queued because mainC.run != nil
+    mainC.ping(#"{"ts": 1798406200, "resolve_record": "qf-2", "reason": "superseded", "superseded": true, "superseded_by": "qf-3"}"#)
+    mainC.finish(rInFlight, ok: true, text: "Fix verifiers?\nOptions: Yes, fix | No",
+                 questionStatus: "saved", questionID: "qf-3", supersededQuestionIDs: ["qf-2"])
+    let queuedFailedReopened = mainC.waiting.contains { $0.id == qf2.id } && mainC.questions.first { $0.id == qf2.id }?.answer == nil
+    // Distinct, reworded, and symbol-differing questions must ALL remain independently open in the app
+    let separatePairs: [(String, String)] = [
+        ("Merge #10?\nOptions: Yes, merge it | No", "Merge #11?\nOptions: Yes, merge it | No"),
+        ("fix-auth is stuck. Should I nudge it?\nOptions: Restart agent | No",
+         "Still open: fix-billing is stuck. Should I restart the agent?\nOptions: Restart agent | No"),
+        ("hedwig and harry are full. Should I clean them?\nOptions: Yes | No",
+         "Should I clean hedwig?\nOptions: Yes | No"),
+        ("Staging is up but production is down. Should I restart it?\nOptions: Yes | No",
+         "Should I restart staging?\nOptions: Yes | No"),
+        ("Delete branch fix-auth?\nOptions: Yes | No",
+         "Delete branch fix-auth*?\nOptions: Yes | No"),
+        ("Delete ~/tmp?\nOptions: Yes | No",
+         "Delete /tmp?\nOptions: Yes | No"),
+        ("Set timeout to -1?\nOptions: Yes | No",
+         "Set timeout to 1?\nOptions: Yes | No"),
+        ("Fix the C++ parser?\nOptions: Yes | No",
+         "Fix the C parser?\nOptions: Yes | No"),
+    ]
+    var distinctKept = true
+    for (idx, pair) in separatePairs.enumerated() {
+        mainC.questions = []
+        mainC.finish(Run("sep-\(idx)-a", on: host), ok: true, text: pair.0, questionStatus: "saved", questionID: "sep-\(idx)-a")
+        mainC.finish(Run("sep-\(idx)-b", on: host), ok: true, text: pair.1, questionStatus: "saved", questionID: "sep-\(idx)-b")
+        if mainC.waiting.count != 2 { distinctKept = false }
+    }
+    // Host-sent supersededQuestionIDs still retires the named older copy cleanly
+    mainC.questions = []
+    mainC.finish(Run("rec-1", on: host), ok: true,
+                 text: "Delete old build caches?\nOptions: Yes | No",
+                 questionStatus: "saved", questionID: "rec-copy-1")
+    mainC.finish(Run("rec-2", on: host), ok: true,
+                 text: "Delete old build caches?\nOptions: Yes | No",
+                 questionStatus: "saved", questionID: "rec-copy-2",
+                 supersededQuestionIDs: ["rec-copy-1"])
+    let exactRepeatDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "rec-copy-2"
+    // MsgView closed answer presentation + Inbox sections (chat resolved excluded from autoCleared, superseded excluded from answered)
+    let pDismiss = MsgView.closedAnswerPresentation("(dismissed)")
+    let pSuper = MsgView.closedAnswerPresentation("(superseded)")
+    let pRes = MsgView.closedAnswerPresentation("(resolved: stale)")
+    let pAns = MsgView.closedAnswerPresentation("Yes, fix the verifiers")
+    let viewsOk = pDismiss.icon == "close" && pDismiss.label == "Dismissed without an answer" && pDismiss.value == nil
+        && pSuper.icon == "close" && pSuper.label == "Asked again" && pSuper.value == nil
+        && pRes.icon == "close" && pRes.label == "No longer open" && pRes.value == nil
+        && pAns.icon == "done" && pAns.label == "You answered" && pAns.value == "Yes, fix the verifiers"
+    var qChatRes = Question(text: "Stale chat?", options: ["a"], ping: false); qChatRes.answer = "(resolved: stale)"
+    var qPingRes = Question(text: "Stale ping?", options: ["a"], ping: true); qPingRes.answer = "(resolved: merged)"
+    var qSup = Question(text: "Old copy?", options: ["a"], ping: false); qSup.answer = "(superseded)"
+    var qDone = Question(text: "Real?", options: ["a"], ping: false); qDone.answer = "a"
+    let secs = Inbox.sections(from: [qChatRes, qPingRes, qSup, qDone])
+    let inboxSectionsOk = secs.answered.map(\.id) == [qDone.id] && secs.autoCleared.map(\.id) == [qPingRes.id]
+    // Outbox resolve_record retires both pings and chat questions with exact answer/dismissed/superseded state and forwards to L1
+    mainC.questions = []; mainC.retractedBannerIDs = []
+    var forwardedRIDs = [String]()
+    let l1C = Core(session: 1)
+    l1C.questions = []
+    var l1ChatQ = Question(text: "Deploy L1?", options: ["Yes, deploy L1", "No"], ping: false, kind: "chat")
+    l1ChatQ.host = host; l1ChatQ.decisionID = "l1-dec-1"
+    l1C.questions.append(l1ChatQ)
+    mainC.onResolveRecord = { rid, fromHost, ans, why, dis, sup, ts in
+        forwardedRIDs.append(rid)
+        l1C.retireRecord(rid, on: fromHost, answer: ans, reason: why, dismissed: dis, superseded: sup, ts: ts)
+    }
+    mainC.ping(#"{"ts": 1798406100, "record": "ping-ans-1", "text": "ws-x: retry CI?\nOptions: Retry | Skip", "key": "ws-x", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"resolve_record": "ping-ans-1", "reason": "answered", "answered": "Retry"}"#)
+    let pingRetiredWithAnswer = mainC.questions.first { $0.record == "ping-ans-1" }?.answer == "Retry" && mainC.waiting.isEmpty
+    mainC.ping(#"{"resolve_record": "l1-dec-1", "reason": "answered", "answered": "Yes, deploy L1", "chat": "chat-1"}"#)
+    let l1ChatRetired = forwardedRIDs.contains("l1-dec-1")
+        && l1C.questions.first { $0.decisionID == "l1-dec-1" }?.answer == "Yes, deploy L1" && l1C.waiting.isEmpty
+    mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
+    check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
+          ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
+          && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledKeptSeparate && delayedDidNotSuppressFresh && queuedFailedReopened
+          && distinctKept && exactRepeatDeduped
+          && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)
     mainC.choose(msgWithOpts, "a")
@@ -2394,9 +2544,91 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
             check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
                   missingStartOk && missingGotPing)
+
+            // 8. tailOutbox terminates any previous outboxProc on replace and refuses to start while Core.quitting
+            let prevQuitting = Core.quitting
+            defer { Core.quitting = prevQuitting }
+            let (p9, pipe9) = startRealTail(home: outboxDir.path)
+            _ = spin(until: { startLine.v.hasPrefix("#start ") })
+            let (p10, pipe10) = startRealTail(home: outboxDir.path)
+            let prevEndedOnReplace = spin(until: { !p9.isRunning })
+            pipe9.fileHandleForReading.readabilityHandler = nil
+            outboxC.stopOutbox()
+            let stoppedByStopOutbox = spin(until: { !p10.isRunning })
+            pipe10.fileHandleForReading.readabilityHandler = nil
+            Core.quitting = true
+            var spawnedWhileQuitting = false
+            sshOverride = { _, _, _, _, _ in spawnedWhileQuitting = true; return Process() }
+            outboxC.tailOutbox(on: testH, home: outboxDir.path)
+            check("core: tailOutbox replaces old tail without leaking and refuses to spawn while quitting",
+                  prevEndedOnReplace && stoppedByStopOutbox && !spawnedWhileQuitting)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }
+
+        // terminateProcessGroup ends both a shell leader and its background child in the same process group
+        do {
+            let pidPath = FileManager.default.temporaryDirectory.appendingPathComponent("gl-tpg-\(UUID().uuidString).pid")
+            defer { try? FileManager.default.removeItem(at: pidPath) }
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", "sleep 60 & echo $! > \(shellQuote(pidPath.path)); wait"]
+            sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            var kidPid: Int32 = 0
+            _ = spin(until: {
+                if let txt = try? String(contentsOf: pidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   let v = Int32(txt), v > 1 { kidPid = v; return true }
+                return false
+            })
+            terminateProcessGroup(sh)
+            let shDied = spin(until: { !sh.isRunning })
+            let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
+            if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
+            check("ProcessSSH: terminateProcessGroup terminates both shell leader and child in its process group",
+                  shDied && kidDied)
+        } catch {
+            check("ProcessSSH: terminateProcessGroup setup (\(error))", false)
+        }
+
+        // killDescendants (the wedged-app fallback) reaches a job in a group of its own under a shell, not only direct children
+        do {
+            let pidPath = FileManager.default.temporaryDirectory.appendingPathComponent("gl-kd-\(UUID().uuidString).pid")
+            defer { try? FileManager.default.removeItem(at: pidPath) }
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", "/bin/sh -c 'set -m; sleep 60 & echo $! > \(pidPath.path); wait'; :"]
+            sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            var kidPid: Int32 = 0
+            _ = spin(until: {
+                kidPid = (try? String(contentsOf: pidPath, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+                return kidPid > 1
+            })
+            let ownGroup = kidPid > 1 && getpgid(kidPid) == kidPid
+            UITestServer.killDescendants(of: sh.processIdentifier)
+            let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
+            if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
+            sh.terminate()
+            check("UITestServer: killDescendants ends a grandchild that leads its own process group", ownGroup && kidDied)
+        } catch {
+            check("UITestServer: killDescendants setup (\(error))", false)
+        }
+
+        // UITestServer watchdog logic and gl-uitest-* tmux socket filtering
+        let wdHealthy = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 10, idleLimit: 60) == nil
+        let wdOwnerDead = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in false }, socketExists: { true }, idleSeconds: 0, idleLimit: 60) == .ownerExited
+        let wdSocketGone = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { false }, idleSeconds: 0, idleLimit: 60) == .socketGone
+        let wdIdle = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 61, idleLimit: 60) == .idleTimeout
+        let wdIdleOff = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 99999, idleLimit: nil) == nil
+        let wdSocks = UITestServer.uitestTmuxSockets(
+            env: ["GREENLIGHT_REMOTE_TMUX_SOCKET": "gl-uitest-abcd1234-remote"],
+            defaultSocket: "gl-uitest-abcd1234"
+        )
+        let wdRealSocks = UITestServer.uitestTmuxSockets(env: ["GREENLIGHT_REMOTE_TMUX_SOCKET": "greenlight"], defaultSocket: "greenlight")
+        check("UITestServer: watchdog classifies owner exit, missing socket, and idle timeout and filters only gl-uitest-* tmux sockets",
+              wdHealthy && wdOwnerDead && wdSocketGone && wdIdle && wdIdleOff
+              && wdSocks == ["gl-uitest-abcd1234", "gl-uitest-abcd1234-remote"] && wdRealSocks.isEmpty)
 
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()

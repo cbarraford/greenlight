@@ -1185,7 +1185,10 @@ def test_fresh_option_avoids_the_full_send_model_and_refuses_a_busy_agent(member
     monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
     assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
     assert len(calls) == 1 and calls[0][calls[0].index("--agent") + 1] == "codex"
-    assert calls[0][calls[0].index("--prompt") + 1] == "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    from orch.briefs import with_test_rig_safety
+    assert calls[0][calls[0].index("--prompt") + 1] == with_test_rig_safety(
+        "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    )
     for state in ("working", "waiting"):
         agent["state"] = state
         assert state in dash.run_fresh(r["name"], "x", r["id"], "claude")["error"]
@@ -1585,7 +1588,8 @@ def test_loop_defers_capped_fork_then_delivers_once(member, gl_home, monkeypatch
     (gl_home / "provider-limits.json").unlink()
     assert fork() == sent
     assert decisions.deliver(_msg(original, "Park it"))["did"] == "tick"
-    assert len(greenlight.outbox_events()) == len(decisions.load()) == 1
+    evs = greenlight.outbox_events()  # original ping + resolve_record emitted when deliver() settles it
+    assert len(evs) == 2 and len([e for e in evs if "text" in e]) == len(decisions.load()) == 1 and evs[1].get("resolve_record") == original["id"]
     assert decisions.load()[0]["loop_breaker"]
     assert len([a for a in autonomy.audit_log() if a.get("act") == "held"]) == 1
 
@@ -1832,7 +1836,8 @@ def test_diagnostic_uses_live_loop_evidence(member, gl_home, monkeypatch, action
         asks.run_answers([r])
         assert writes == ([action] if change == "persisted" else [])
         if change == "persisted":
-            assert len(decisions.load()) == len(greenlight.outbox_events()) == 1
+            evs = greenlight.outbox_events()  # original ping + resolve_record emitted when deliver() settles it
+            assert len(evs) == 2 and len(decisions.load()) == len([e for e in evs if "text" in e]) == 1 and evs[1].get("resolve_record") == decisions.load()[0]["id"]
     elif change == "persisted":
         assert len(decisions.load()) == 1 and decisions.deliver(msg)["did"] == "chief"
     else:

@@ -26,7 +26,7 @@ def harness_env(gl_home, monkeypatch):
 def test_argv_safe_defaults(harness_env):
     assert harness.argv("claude", "hi", model="m", sid="s1", system="SYS")[0] == [
         "claude", "-p", "--permission-mode", "acceptEdits", "--append-system-prompt", "SYS", "--system-prompt-snapshot", "off",
-        "--model", "m", "--resume", "s1",
+        "--model", "m", "--resume", "s1", "--settings", json.dumps(harness._with_claude_rm_guard(None)),
     ]
     cmd, text = harness.argv("codex", "hi", effort="max", system="SYS", stream=True)
     assert cmd == [
@@ -99,13 +99,21 @@ def test_claude_interactive_sends_plain_text_questions_to_ask_tool(harness_env):
     assert cmd.endswith("agent_hook.py --claude-stop-ask || true") and Path(shlex.split(cmd)[1]).is_file(), cmd
     hooks = json.loads(flags[1])["hooks"]
     assert hooks["PreToolUse"][0]["matcher"] == "^AskUserQuestion$"
+    assert hooks["PreToolUse"][1]["matcher"] == "^Bash$"
+    guard_cmd = hooks["PreToolUse"][1]["hooks"][0]["command"]
+    guard_script = next(w for w in shlex.split(guard_cmd) if w.endswith("agent_hook.py"))
+    assert "--claude-guard-rm" in guard_cmd and Path(guard_script).is_file(), guard_cmd
     assert hooks["PostToolUse"][0]["matcher"] == "^(Edit|Write|MultiEdit|NotebookEdit)$"
     assert any("--relay artifact" in h["command"] for h in hooks["PostToolUse"][0]["hooks"])
     for event, token in (("SessionStart", "start"), ("UserPromptSubmit", "submit"),
                          ("PermissionRequest", "permission"), ("PreToolUse", "question"),
                          ("PostToolUse", "edit"), ("Stop", "stop")):
         assert any(f"--relay {token}" in h["command"] for group in hooks[event] for h in group["hooks"])
-    assert "--settings" not in harness.argv("claude", "x")[0]  # headless (chat.py) has no AskUserQuestion
+    headless = harness.argv("claude", "x")[0]
+    headless_settings = json.loads(headless[headless.index("--settings") + 1])
+    assert "Stop" not in headless_settings["hooks"]  # headless (chat.py) has no AskUserQuestion
+    assert headless_settings["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
+    assert "--claude-guard-rm" in headless_settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
 
 
 def test_claude_bypass_skips_its_one_time_warning_for_the_session_only(harness_env, tmp_path):
@@ -118,7 +126,10 @@ def test_claude_bypass_skips_its_one_time_warning_for_the_session_only(harness_e
         assert cmd.count("--settings") == 1, cmd
         got = json.loads(cmd[cmd.index("--settings") + 1])
         assert got["skipDangerousModePermissionPrompt"] is True and got["hooks"]["Stop"], got
-    assert harness.ask_hook("codex") == [] and "--settings" not in harness.argv("claude", "x")[0]  # -p shows no warning
+    headless = harness.argv("claude", "x")[0]
+    headless_settings = json.loads(headless[headless.index("--settings") + 1])
+    assert harness.ask_hook("codex") == [] and "skipDangerousModePermissionPrompt" not in headless_settings  # -p shows no warning
+    assert headless_settings["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
     harness_env.update(claude={"bypass": "yes"})  # strict True only, as the permission args
     assert "skipDangerousModePermissionPrompt" not in json.loads(harness.ask_hook("claude")[1])
 
@@ -1200,12 +1211,37 @@ def test_argv_claude_settings_before_allowed_tools(harness_env):
     prof = {"permissions": {"allow": ["Bash(gh pr view:*)"], "additionalDirectories": ["/w"]}}
     cmd, _ = harness.argv("claude", "hi", allow=("WebSearch",), settings=prof)
     i = cmd.index("--settings")
-    assert json.loads(cmd[i + 1]) == prof and i < cmd.index("--allowedTools") and cmd[-2:] == ["--allowedTools", "WebSearch"]
+    merged = json.loads(cmd[i + 1])
+    assert merged["permissions"] == prof["permissions"]
+    assert merged == harness._with_claude_rm_guard(prof)
+    assert "hooks" not in prof  # caller dict not mutated
+    assert merged["hooks"]["PreToolUse"][0]["matcher"] == "^Bash$"
+    assert "--claude-guard-rm" in merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert i < cmd.index("--allowedTools") and cmd[-2:] == ["--allowedTools", "WebSearch"]
     restricted = harness.argv("claude", "hi", settings=prof, tools=False)[0]
     assert restricted.count("--settings") == 1
     assert json.loads(restricted[restricted.index("--settings") + 1]) == {"permissions": {"deny": ["Read", "Bash", "Write", "Edit"]}}
     assert "--settings" not in harness.argv("codex", "hi", settings=prof)[0]
-    assert "--settings" not in harness.argv("claude", "hi")[0]
+    plain = harness.argv("claude", "hi")[0]
+    assert plain.count("--settings") == 1
+    assert json.loads(plain[plain.index("--settings") + 1]) == harness._with_claude_rm_guard(None)
+
+
+def test_claude_rm_guard_fails_open_when_script_deleted(harness_env, tmp_path, monkeypatch):
+    """A removed checkout must not wedge Bash calls with python's exit code 2."""
+    gone = tmp_path / "removed checkout" / "agent_hook.py"
+    monkeypatch.setattr(harness.update, "stable_script", lambda *_: gone)
+    harness._hook_settings.cache_clear()
+    try:
+        headless_cmd, _ = harness.argv("claude", "hi")
+        headless_s = json.loads(headless_cmd[headless_cmd.index("--settings") + 1])
+        interactive_s = json.loads(harness.ask_hook("claude")[1])
+    finally:
+        harness._hook_settings.cache_clear()
+    for settings in (headless_s, interactive_s):
+        bash_hook = next(g for g in settings["hooks"]["PreToolUse"] if g["matcher"] == "^Bash$")["hooks"][0]["command"]
+        res = subprocess.run(["sh", "-c", bash_hook], input='{"tool_input":{"command":"ls"}}', text=True, capture_output=True, check=False)
+        assert res.returncode == 0, res.stderr
 
 
 def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):

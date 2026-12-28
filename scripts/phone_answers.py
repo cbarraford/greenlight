@@ -85,17 +85,24 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
     """One question as the phone shows it."""
     acts = rec.get("acts") or []
     labels = rec.get("shown") or rec.get("options") or []
+    guess: dict[str, Any] = rec.get("proposal") or {}  # Chief's own, from autonomy.py; only its tier 2 is sure enough to suggest
     return {
         "id": rec["id"], "seen": seen(rec), "kind": rec.get("kind"), "question": rec["question"], "asked": rec["ts"],
         "workspace": rec.get("workspace"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
         "options": [{"label": label, "does": acts[i].get("does") or "" if i < len(acts) else "", "held": held(rec, label)} for i, label in enumerate(labels)],
+        "suggest": {k: guess.get(k) for k in ("choice", "agree", "count")} if guess.get("tier") == 2 and guess.get("choice") in labels else None,
         "typed_held": held(rec, None),  # why it can't be answered in your own words, or null
     }
 
 
+def open_records() -> list[dict[str, Any]]:
+    """Every open question's record, the oldest first."""
+    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+
+
 def questions() -> list[dict[str, Any]]:
     """Every open question, the oldest first."""
-    return [view(r) for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+    return [view(r) for r in open_records()]
 
 
 def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
@@ -114,8 +121,4 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
             if why := held(r, text):
                 return {"did": "held", "why": why}
         return r, text
-    res = decisions.land(find, "inbox", device, tick_only=True, held_why=NEEDS_CHIEF)  # "inbox": the push gate and full send act on an answer you gave, and only on that
-    if res["did"] == "tick":  # on a retry too: the first try may have died before this line, and a second one changes nothing
-        import greenlight  # noqa: PLC0415
-        greenlight.outbox({"resolve_record": rec_id, "reason": "answered on your phone"})
-    return res
+    return decisions.land(find, "inbox", device, tick_only=True, held_why=NEEDS_CHIEF)  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() emits resolve_record on outbox.jsonl
