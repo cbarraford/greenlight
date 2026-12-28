@@ -414,6 +414,10 @@ _COUNTED = [
     ("Run it?\n```\n[count: 3 left]\n```\nOptions: Yes | No", "Run it?\n```\n[count: 3 left]\n```"),
     ("[count: 12 open PRs]\nOptions: Review | Later\n[screen]\nTwo are red.", "Two are red."),
     ("Which one?\n[screen]\n[count: 2 red]\nBoth on CI.\nOptions: a | b", "2 red\nBoth on CI.\n\nWhich one?"),
+    ("[count: 12 open PRs]\n[screen]\nOptions: Review | Later", "12 open PRs"),
+    ("[count: 1,204 tests]\nOptions: Run | Skip\n[screen]\nTwo failed.\n```stage\n{}\n```", "Two failed."),
+    ("Run it?\nOptions: Yes | No\n[count: 12\n[hexes: a]", "Run it?"),
+    ("Run it?\nOptions: Yes | No\n[hexes: a]\n[count: 3 left]\n[chat: reset]", "Run it?"),
 ]
 
 
@@ -430,3 +434,9 @@ def test_a_counted_question_is_recorded_as_the_app_quotes_it(env, reply, shown):
 
 def test_a_reply_that_is_only_a_count_asks_nothing():
     assert chat.asked_question("[count: 12 open PRs]\n[hexes:]") is None
+
+
+def test_a_counted_reply_with_a_long_blank_run_is_read_quickly():
+    started = time.perf_counter()
+    assert chat.asked_question("[count: 2]\nReview?\nOptions: Yes | No\n" + " " * 100_000 + "[hexes:]") == "Review?\nOptions: Yes | No"
+    assert time.perf_counter() - started < 5

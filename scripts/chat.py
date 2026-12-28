@@ -2189,38 +2189,42 @@ def _split_screen(text):
 
 
 def _take_count(text, words=False):
-    """`text` without its `[count: 12 open PRs]` lines outside code, and what the first said, as the app's takeCount does.
-    `words`: leave what each says in its place."""
+    """`text` without its `[count: 12 open PRs]` lines outside code, nor a last one cut short, and what the first whole one
+    said, as the app's takeCount does. `words`: leave what each says in its place."""
     out, said, fence = [], None, ""
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
         if m := re.match(r"[ \t]*(`{3,}|~{3,})", line):
             if not fence:
                 fence = m[1]
             elif m[1].startswith(fence) and not line[m.end():].strip():
                 fence = ""
-        elif not fence and (m := re.fullmatch(r"\[count:([^\]]*)\]", line.strip(), re.I)):
-            inner = m[1].strip()
-            said = inner if said is None else said
-            if words:
-                out.append(inner)
+        elif not fence and (m := re.fullmatch(r"\[count:([^\]]*)(\]?)", line.strip(), re.I)) and (m[2] or i == len(lines) - 1):
+            if m[2]:
+                inner = m[1].strip()
+                said = inner if said is None else said
+                if words:
+                    out.append(inner)
             continue
         out.append(line)
     return "\n".join(out), said
 
 
-def _strip_end_markers(text):
-    return re.sub(r"(?:\s*\[(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])+\s*\Z", "", text).strip()
+_END_MARKER = r"(?:(?i:task|hexe?s?|voice|console|open|chat|stage)|[a-z]+):(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]"
+_END_MARKERS_RE = re.compile(rf"(?:\s*\[{_END_MARKER})+\s*\Z")
+_END_NOT_COUNT_RE = re.compile(rf"(?:\s*\[(?!(?i:count):){_END_MARKER})+\s*\Z")
 
 
-def _without_count(reply):
+def _without_count(reply, staged):
     """The reply's text as the app keeps it: a count's line is gone, or says its words when nothing else is said. The app quotes
-    a question by that text, so an answer finds its record only when both agree."""
-    gist, detail = _split_screen(reply)
+    a question by that text, so an answer finds its record only when both agree. `staged`: it drew on the stage too."""
+    gist, detail = _split_screen(_END_NOT_COUNT_RE.sub("", reply).strip())
     gist, said = _take_count(gist)
     if detail is not None:
         detail = _take_count(detail, words=True)[0]
+    prose = lambda part: decisions.split_options(_END_MARKERS_RE.sub("", part or ""))[0]
     drawn = re.match(r"[0-9]{1,4}(?: |\Z)", said or "")
-    if said and not decisions.split_options(_strip_end_markers(gist))[0] and not (drawn and detail):
+    if said and not prose(gist) and not (prose(detail) if drawn else staged):
         gist = f"{said}\n{gist.strip()}"
     return gist if detail is None else f"{gist}\n[screen]\n{detail}"
 
@@ -2230,8 +2234,8 @@ def asked_question(reply):
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
     text = _STAGE_RE.sub("", reply or "")
     if "[count:" in text.lower():
-        text = _without_count(text)
-    text = _strip_end_markers(text)
+        text = _without_count(text, staged=text != reply)
+    text = _END_MARKERS_RE.sub("", text).strip()
     gist, detail = _split_screen(text)
     if detail is not None:
         g_body, g_opts = decisions.split_options(gist)
