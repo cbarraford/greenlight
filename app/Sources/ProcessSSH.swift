@@ -472,6 +472,20 @@ final class MockExecutor: RemoteExecutor {
     }
 }
 
+/// Terminates `p` and its own process group (when `p` leads a group other than ours), so a shell wrapper and its child
+/// (e.g., `/bin/sh` + `tail -F`) die together instead of leaving the child orphaned under PID 1.
+func terminateProcessGroup(_ p: Process?) {
+    guard let p, p.isRunning else { return }
+    let pid = p.processIdentifier
+    if pid > 1 {
+        let pgid = getpgid(pid)
+        if pgid == pid && pgid != getpgrp() {
+            kill(-pgid, SIGTERM)
+        }
+    }
+    p.terminate()
+}
+
 /// Compatibility wrapper: runs `<remote>` where greenlight lives (`remoteArgv`), calling `onLine` (main thread) per stdout line and `onExit` when it ends.
 @discardableResult
 func ssh(_ remote: String, on h: String = host, stdin: String = "", mux: Bool = true, keepStdin: Bool = false,

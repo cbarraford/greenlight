@@ -1131,7 +1131,7 @@ final class DashboardStreamCoordinator {
         serverStreamGen &+= 1
         localStreamGen &+= 1
         closeStdin(dashProc); closeStdin(localDashProc)
-        for p in [dashProc, localDashProc, treesProc, localTreesProc] where p?.isRunning == true { p?.terminate() }
+        for p in [dashProc, localDashProc, treesProc, localTreesProc] { terminateProcessGroup(p) }
         dashProc = nil; localDashProc = nil; treesProc = nil; localTreesProc = nil
     }
 }
