@@ -71,6 +71,7 @@ struct TimeStrip: View, Looked {
         }
         .frame(height: height)
         .focusable(interactions: .activate)
+        .allowsWindowActivationEvents(true)  // as a button does: the click that brings the window forward also picks
         .background(UITestTag(id: "runStrip"))
         .onMoveCommand { d in if d == .left { move(-1) } else if d == .right { move(1) } }
         .accessibilityElement().accessibilityLabel("Steps over time")
