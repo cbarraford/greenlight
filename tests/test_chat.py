@@ -7295,3 +7295,38 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
     chat.head_bound("watch #42 or " * 4000 + "#43?")
     chat.head_bound("Want me to watch #42" + " " * 32000 + "now?")
     assert time.monotonic() - t0 < 2
+
+
+def test_hex_sha_boundaries_whitespace_normalization_and_binding_module():
+    """Issue #1174: English words like 'feedback' aren't SHAs, repeated horizontal spaces normalize, and chat_core.binding works."""
+    from chat_core import binding
+
+    assert chat._HEX_SHA_RE is binding._HEX_SHA_RE
+    assert chat.head_bound is binding.head_bound
+    assert chat._is_status_statement is binding._is_status_statement
+    assert chat._reply_reports_head is binding._reply_reports_head
+    assert chat._reported_new_head is binding._reported_new_head
+
+    # English words containing >=7 hex chars must not match _HEX_SHA_RE.
+    for non_sha in ("feedback", "FEEDBACK", "deafened", "deadbeefy", "xdeadbeef", "0xdeadbeef"):
+        assert binding._HEX_SHA_RE.findall(non_sha) == [], non_sha
+    for real_sha in ("feedbac", "deadbeef", "`deadbeef`", "(abcd1234)", "sha=abcd123"):
+        assert len(binding._HEX_SHA_RE.findall(real_sha)) == 1, real_sha
+
+    # "feedback" in a reply or ask does not look like a conflicting commit SHA ("feedbac").
+    sha_b = "bbbb999" + "0" * 33
+    assert chat._reply_reports_head(
+        "I addressed your feedback at bbbb999. Approve #42 after feedback?", sha_b,
+        question="Approve #42 after feedback?", target_ref="#42",
+    )
+    assert not chat._reply_reports_head(
+        "I addressed your feedback. Approve #42?", "feedbac" + "0" * 33, target_ref="#42",
+    )
+
+    # Repeated horizontal whitespace is normalized before status-statement & head-bound checks.
+    assert not chat._is_status_statement("i  can merge")
+    assert not chat._is_status_statement("i\t\tcan merge #42")
+    assert not chat._is_status_clause("i   can merge")
+    assert chat.head_bound("I  can merge #42. Watch #42?")
+    assert chat.head_bound("I\t\tcan approve #42. Hold #42?")
+    assert not chat.head_bound("Your  push  landed.  Watch  #42?")
