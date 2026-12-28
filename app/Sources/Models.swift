@@ -372,6 +372,15 @@ func splitOptions(_ text: String) -> (String, [String]) {
             last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
 }
 
+/// The option a typed message is, whatever its case, spacing or closing punctuation (decisions.py chat_pick), else nil.
+func pickedOption(_ options: [String], _ text: String) -> String? {
+    let plain = { (s: String) in
+        s.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ").replacingOccurrences(of: #"[ .!?,;:]+$"#, with: "", options: .regularExpression)
+    }
+    let t = plain(text)
+    return t.isEmpty ? nil : options.first { plain($0) == t }
+}
+
 /// The watch's diff: workspaces (name -> why) needing the user in this snapshot, and those that weren't in the last one.
 /// No last snapshot (launch) = nothing new: what already needed you isn't news.
 func newNeeds(_ old: [String: String]?, _ pucks: [[String: Any]]) -> (now: [String: String], new: [String: String]) {

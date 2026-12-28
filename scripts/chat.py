@@ -1397,8 +1397,8 @@ def _target_stale_field(target, identity, backfilled, bound=True):
     return None
 
 
-def _stale_pending_detail(snapshot):
-    """Return (label, field, worktree_id, mr_ref, bound) for the first stale open chat target, else None."""
+def _stale_pending_detail(snapshot, recs=None):
+    """Return (label, field, worktree_id, mr_ref, bound) for the first stale open chat target (of recs, else of all), else None."""
     if snapshot is None:
         return None
     allow = snapshot[1]
@@ -1418,9 +1418,7 @@ def _stale_pending_detail(snapshot):
                                                row.get("id"), row.get("branch") or "", stage))
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    for rec in decisions.load():
-        if rec.get("via") != "chat" or rec.get("chat") != chat_identity() or not decisions.is_open(rec):
-            continue
+    for rec in decisions.open_chat(chat_identity()) if recs is None else recs:
         bound = _rec_head_bound(rec)
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("worktree_id"):
@@ -1443,9 +1441,26 @@ def has_request_question():
                for rec in decisions.load())
 
 
-def clear_stale_question_unlocked():
-    """Close a stale or undelivered chat question and drop `asked`, keeping the chat session intact."""
-    decisions.forget_chat(chat=chat_identity(), reason="stale")
+def _older_questions(text=""):
+    """(this chat's current question: the one a message replies to, else the newest; the open ones before it)."""
+    recs = decisions.load()
+    waiting = decisions.open_chat(chat_identity(), recs)
+    if not waiting:
+        return None, []
+    pick = decisions.chat_pick(text, recs, chat_identity())
+    current = pick[0] if pick else waiting[-1]
+    return current, [r for r in waiting if r is not current]
+
+
+def _drop_stale_older_unlocked(snapshot, text=""):
+    """Close only the older questions whose own targets moved: they must not take the current question down with them."""
+    if gone := {r["id"] for r in _older_questions(text)[1] if _stale_pending_detail(snapshot, [r])}:
+        decisions.forget_chat(chat=chat_identity(), reason="stale", ids=gone)
+
+
+def clear_stale_question_unlocked(ids=None):
+    """Close a stale or undelivered chat question (every open one without ids) and drop `asked`, keeping the chat session intact."""
+    decisions.forget_chat(chat=chat_identity(), reason="stale", ids=ids)
     with contextlib.suppress(OSError):
         os.remove(asked_path())
     TURN["stale_cleared"] = True
@@ -1566,39 +1581,45 @@ def question_targets(question, allow):
     return {}
 
 
-def live_question_status(snapshot):
-    """Check head-bound questions against the forge, including pushes since the last scan."""
+def _workspace_status(live_targets):
+    """"stale" or "unavailable" when a question's workspace moved or can't be checked, else None."""
+    try:
+        import greenlight
+        live = {w["worktreeId"]: w for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]}
+    except Exception:
+        return "unavailable"
+    for target in live_targets:
+        w = live.get(target["worktree_id"])
+        if w is None or target.get("branch") is not None and \
+                (w.get("branch") or "").removeprefix("refs/heads/") != target["branch"]:
+            return "stale"
+        comment = (w.get("comment") or "").strip()
+        if target.get("goal") is not None and comment and not greenlight.STATUS_LINE_RE.search(comment) and comment != target["goal"]:
+            return "stale"
+        if target.get("goal") and not comment:
+            try:
+                with open(greenlight.STATE / "last.json") as fh:
+                    scan_rows = json.load(fh)["rows"]
+            except Exception:
+                return "unavailable"
+            if not any(r.get("id") == target["worktree_id"] and r.get("_goal_backfill") for r in scan_rows):
+                return "stale"
+        link_key = "linkedPR" if target.get("forge") == "github" else "linkedGitLabMR"
+        if target.get("mr") and link_key in w and (linked := greenlight.linked_number(w.get(link_key))) is not None:
+            if (f"#{linked}" if link_key == "linkedPR" else f"!{linked}") != target["mr"]:
+                return "stale"
+    return None
+
+
+def live_question_status(snapshot, recs=None):
+    """Check head-bound questions (recs, else every open one) against the forge, including pushes since the last scan."""
     allow = snapshot[1]
     current = {identity[6]: identity for identity in _allow_identities(allow).values() if isinstance(identity, tuple) and len(identity) > 6}
-    open_questions = [rec for rec in decisions.load() if rec.get("via") == "chat" and rec.get("chat") == chat_identity() and decisions.is_open(rec)]
+    open_questions = decisions.open_chat(chat_identity()) if recs is None else recs
     live_targets = [target for rec in open_questions for target in [rec] + (rec.get("workspaces") or [])
                     if target.get("worktree_id") and (target.get("branch") is not None or target.get("goal") is not None)]
-    if live_targets:
-        try:
-            import greenlight
-            live = {w["worktreeId"]: w for w in greenlight.orca("worktree", "ps", "--limit", "10000")["worktrees"]}
-        except Exception:
-            return "unavailable"
-        for target in live_targets:
-            w = live.get(target["worktree_id"])
-            if w is None or target.get("branch") is not None and \
-                    (w.get("branch") or "").removeprefix("refs/heads/") != target["branch"]:
-                return "stale"
-            comment = (w.get("comment") or "").strip()
-            if target.get("goal") is not None and comment and not greenlight.STATUS_LINE_RE.search(comment) and comment != target["goal"]:
-                return "stale"
-            if target.get("goal") and not comment:
-                try:
-                    with open(greenlight.STATE / "last.json") as fh:
-                        scan_rows = json.load(fh)["rows"]
-                except Exception:
-                    return "unavailable"
-                if not any(r.get("id") == target["worktree_id"] and r.get("_goal_backfill") for r in scan_rows):
-                    return "stale"
-            link_key = "linkedPR" if target.get("forge") == "github" else "linkedGitLabMR"
-            if target.get("mr") and link_key in w and (linked := greenlight.linked_number(w.get(link_key))) is not None:
-                if (f"#{linked}" if link_key == "linkedPR" else f"!{linked}") != target["mr"]:
-                    return "stale"
+    if live_targets and (status := _workspace_status(live_targets)):
+        return status
     for rec in open_questions:
         for target in [rec] + (rec.get("workspaces") or []):
             if not target.get("sha") or not target.get("mr"):
@@ -2233,7 +2254,7 @@ def _without_count(reply, staged):
 def asked_question(reply):
     """The end of a reply that ends on a question (a `?` or the Options line, under the app's [hexes:] lines), else None:
     the question with the offer above it, "I can add a meter.\n\nWhere should it go?"."""
-    text = _STAGE_RE.sub("", reply or "")
+    text = decisions.CHAT_MARK_RE.sub("", _STAGE_RE.sub("", reply or ""))
     if "[count:" in text.lower():
         text = _without_count(text, staged=any(m[0].endswith("```") for m in _STAGE_RE.finditer(reply)))
     text = _END_MARKERS_RE.sub("", text).strip()
@@ -3032,11 +3053,12 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
         _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
         verify_snapshot = _snapshot_with_shas(request_snapshot, accepted_shas)
+        _drop_stale_older_unlocked(verify_snapshot)
         pending_is_stale = stale_pending_question(verify_snapshot)
         unrecorded = bool(live_worktrees and not live_worktrees <= _recorded_worktrees(record_id))
         if not forge_current or pending_is_stale or unrecorded:
             reason = _stale_after_save_reason(forge_current, pending_is_stale, verify_snapshot, bound)
-            clear_stale_question_unlocked()
+            clear_stale_question_unlocked(ids={record_id} if record_id else None)
             _mark_question_stale_unlocked(reason)
             return False
         if record_id and superseded_out is not None:
@@ -3268,6 +3290,7 @@ class _ChatRequest:
     kind: str | None
     reservation: tuple[str, str] | None
     started_at: float = 0.0
+    open_note: str = ""
 
     def message(self, engine, sid, key, seen, handoff, image_marker):
         if self.compact:
@@ -3275,7 +3298,7 @@ class _ChatRequest:
         history = continuation_note(engine, sid, self.prompt)
         board = board_note(self.text, key, seen, self.snapshot)
         files = "\n\n" + attach.note(self.stored, image_marker) if self.stored else ""
-        return done_note(TURN.get("done")) + self.stale_note + handoff + history + board + WRAP + self.text + files
+        return done_note(TURN.get("done")) + self.stale_note + self.open_note + handoff + history + board + WRAP + self.text + files
 
 
 INPUT_CLOSED_ERR = "model closed its input before reading the prompt"
@@ -3586,17 +3609,21 @@ def _turn_board(engine, compact, reservation):
     return SCOPE_SNAPSHOT if scoped and snapshot is not None else snapshot
 
 
-def _refresh_question_unlocked(snapshot):
+def _refresh_question_unlocked(snapshot, text=""):
     """A cached display can start a turn. An answer requires a new check under the conversation lock."""
     import dash  # noqa: PLC0415
     try:
         fresh = dash.board(with_ids=True)
     except Exception:
         fresh = None
+    ids = None
     if fresh is not None:
+        _drop_stale_older_unlocked(fresh, text)
         if not stale_pending_question(fresh):
             return fresh, fresh, ""
         snapshot = fresh
+        current, older = _older_questions(text)
+        ids = {current["id"]} if older else None
         if detail := _stale_pending_detail(fresh):
             p_label, p_field, p_wid, p_mr, p_bound = detail
             _log_question_stale("load", "board", p_field, bound=p_bound, target=p_wid, mr=p_mr)
@@ -3610,8 +3637,34 @@ def _refresh_question_unlocked(snapshot):
     else:
         # The question disappeared while we were waiting for the lock.
         return snapshot, SCOPE_SNAPSHOT, ""
-    clear_stale_question_unlocked()
+    clear_stale_question_unlocked(ids)
     return snapshot, None, stale_question_notice(reason)
+
+
+def _live_question_status(snapshot, text):
+    """(live_question_status of the current question, the ids to close with it: None is all, the older ones that failed on their own)."""
+    status = live_question_status(snapshot)
+    current, older = _older_questions(text) if status != "valid" else (None, [])
+    if not older:
+        return status, None, set()
+    return (live_question_status(snapshot, [current]), {current["id"]},
+            {r["id"] for r in older if live_question_status(snapshot, [r]) != "valid"})
+
+
+def open_questions_note(text, kind):
+    """What still waits for the user in this chat, and how Chief marks one done: only a clear pick closes a question by itself."""
+    recs = decisions.load()
+    pick = decisions.chat_pick(text, recs, chat_identity())
+    waiting = [r for r in decisions.open_chat(chat_identity(), recs) if r.get("id") and not (pick and r is pick[0])][-8:]
+    if not waiting:
+        return ""
+    rows = "\n".join(f"- {r['id']}: {' '.join(r['question'].split())[-240:]}" + (f" (Options: {' | '.join(r['options'])})" if r.get("options") else "")
+                     for r in waiting)
+    answered = ("" if kind or decisions.button_prompt(text) else
+                "If the user's message below answers one in their own words, add a line `[question: answered ID]`. "
+                "A new topic or a question back is no answer: leave it open. ")
+    return (f"OPEN QUESTIONS you asked in this chat, still on the user's screen:\n{rows}\n{answered}"
+            "If you now ask one of them again in other words, add a line `[question: replaced ID]`. The app hides these lines.\n\n")
 
 
 def _answer_context_unlocked(text, kind):
@@ -3634,8 +3687,8 @@ def _answer_context_unlocked(text, kind):
     target = decisions.chat_reply_target(text.strip(), records, identity)
     if target:
         context = target[0]["question"]
-    elif kind:
-        context = None  # proactive turns always start a new question
+    elif kind or decisions.button_prompt(text):
+        context = None  # proactive turns and button prompts always start a new question
     return context, notice
 
 
@@ -3645,16 +3698,18 @@ def _prepare_answer(snapshot, text, kind, stale_note):
     with scope_lock():
         _require_scope_unlocked()
         if needs_check:
-            snapshot, live_snapshot, notice = _refresh_question_unlocked(snapshot)
+            snapshot, live_snapshot, notice = _refresh_question_unlocked(snapshot, text)
             stale_note += notice
 
     # Live forge calls must leave Stop and Clear free to acquire the lock. Recheck before using the answer.
-    live_status = live_question_status(live_snapshot) if live_snapshot is not None else "valid"
+    live_status, ids, older = _live_question_status(live_snapshot, text) if live_snapshot is not None else ("valid", None, set())
     with scope_lock():
         _require_scope_unlocked()
+        if older:
+            decisions.forget_chat(chat=chat_identity(), reason="stale", ids=older)
         if live_status in ("stale", "unavailable"):
             _log_question_stale("load", "live", live_status)
-            clear_stale_question_unlocked()
+            clear_stale_question_unlocked(ids)
             reason = ("the pending question referred to an earlier commit, target branch, goal, or MR state"
                       if live_status == "stale" else "live state for the previous question could not be verified")
             stale_note += stale_question_notice(reason)
@@ -3662,7 +3717,8 @@ def _prepare_answer(snapshot, text, kind, stale_note):
         stale_note += notice
     if stale_note and new_instruction(text):
         stale_note = NEW_INSTRUCTION_NOTICE
-    request = context + ANSWER + text if context else text
+    said = decisions.reply_of(text) if decisions.button_prompt(text) else text  # its header would read as a request for a change
+    request = context + ANSWER + said if context else said
     os.environ["GREENLIGHT_REQUEST"] = request[-16384:]
     return snapshot, stale_note
 
@@ -3684,7 +3740,6 @@ def _save_turn_session_unlocked(result, compact):
 
 
 _CHAT_REPLY_RE = re.compile(r"^\(Replying to your chat question #\d{1,5}(?:@[0-9a-f]+-[0-9a-f]+)?: \"")
-_DRAGGED_HEAD = "The user dragged these workspaces from the dashboard into the chat; this message is about them:\n"
 
 
 def turn_source(text):
@@ -3695,7 +3750,7 @@ def turn_source(text):
         if body.startswith("(Greenlight, "):
             _, _, body = body.partition("\n")
             body = body.lstrip("\n")
-        elif body.startswith(_DRAGGED_HEAD):
+        elif body.startswith(decisions.DRAGGED_HEAD):
             _, sep, rest = body.partition("\n\n")
             if not sep:
                 break
@@ -3711,11 +3766,22 @@ def turn_source(text):
     return "voice" if is_voice else "chat"
 
 
-def _record_reply_unlocked(request, result, question, forge_current, live_targets):
+def _settle_question_unlocked(request, reply):
+    """The question this message answered, if any: its own clear pick, else what Chief's reply marks."""
     answered = None
+    before = decisions.open_chat(chat_identity())
     if ((not request.kind and not request.stale_note)
             or decisions.reply_of(request.text).startswith(tuple(decisions.REPLY.values()))):
         answered = decisions.quiet("heard", request.text, chat=chat_identity())
+    if before and not request.kind and not request.stale_note and not decisions.button_prompt(request.text):
+        answered = decisions.quiet("chat_marked", reply, request.text, chat=chat_identity()) or answered
+        if plain := {r["id"] for r in before if r.get("id") and not r.get("options")}:  # no card to answer it on later: it goes with the reply after it
+            decisions.quiet("forget_chat", chat=chat_identity(), reason="moved on", ids=plain)
+    return answered
+
+
+def _record_reply_unlocked(request, result, question, forge_current, live_targets):
+    answered = _settle_question_unlocked(request, result.norm.reply)
     saved = None
     status = "none"
     superseded_ids: list[str] = []
@@ -3732,6 +3798,7 @@ def _record_reply_unlocked(request, result, question, forge_current, live_target
         elif result_id is not False:
             saved = result_id
             status = "saved"
+            superseded_ids += decisions.quiet("chat_replaced", result.norm.reply, saved, chat=chat_identity()) or []
         else:
             status = "expired"
     elif os.path.exists(asked_path()):
@@ -3808,9 +3875,10 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
         kind = decisions.turn_kind(text)
         if not compact:
             snapshot, stale_note = _prepare_answer(snapshot, text, kind, stale_note)
+        open_note = "" if compact or stale_note else open_questions_note(text, kind)
         request = _ChatRequest(text=text, prompt=prompt, compact=compact, verbose=verbose, stored=stored,
                                guard=watch_for_attachments(), snapshot=snapshot, stale_note=stale_note,
-                               kind=kind, reservation=reservation, started_at=time.time())
+                               kind=kind, reservation=reservation, started_at=time.time(), open_note=open_note)
         return _commit_turn(request, _run_chat_candidates(ordered, proactive, request))
     except _TurnRejected as exc:
         return _turn_failure(str(exc))

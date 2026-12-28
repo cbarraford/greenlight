@@ -1141,6 +1141,18 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         let deniedClean = remoteDenyMsg?.decided == "denied" && xh.doneSince == ["LocalBtn: ok"]
         localPending.decided = "denied"  // clear local pending so queue tests below run freely
 
+        // Typing answers this chat's question only when it is one of the options; other words go to Chief and leave it open
+        replyMode = "plain"
+        xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
+        xhSends.removeAll()
+        xh.input = "draw me a map"; xh.submit()
+        let otherLeftOpen = xhSends.count == 1 && xhSends[0].stdin.hasSuffix("draw me a map") && !xhSends[0].stdin.contains("Replying to")
+            && xh.questions[0].answer == nil
+        xh.input = "next week."; xh.submit()
+        check("core: typing an option answers the open chat question with it; anything else goes to Chief and leaves it open",
+              otherLeftOpen && xhSends.count == 2 && xh.questions[0].answer == "Next week")
+        xh.questions = []
+
         // Cross-host follow-up Options: propagates host, does not hijack chatHost submit(), and routes choose() to "srv" without closing chatHost questions
         replyMode = "options"
         var srvOptPing = Question(text: "ws: check?", options: ["go", "stop"], ping: true, key: "ws-opt")

@@ -1724,11 +1724,13 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
+        let q = t.isEmpty ? nil : openChatQuestion
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false); settleAnswer(q.id) }; send(t, files: fs) }  // with files: no answerBack
+        // Typing one of its options answers it now. Anything else goes as it is: Chief says whether it was the answer (decisions.py chat_marked)
+        let last = msgs.last { $0.role == .greenlight }, asksElse = last.map { $0.options.isEmpty && $0.text.hasSuffix("?") } ?? false
+        if let q, fs.isEmpty, !asksElse, let o = pickedOption(q.options, t) { answer(q, o) } else { send(t, files: fs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {

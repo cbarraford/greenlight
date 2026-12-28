@@ -132,6 +132,7 @@ private func _stagedUncached(_ s: String) -> Staged {
         if link == nil, closed { link = forgeURL(String(text[r].dropFirst(6).dropLast())) }  // closed only: a cut-off one never opens
         text.removeSubrange(r)
     }
+    text = text.replacingOccurrences(of: #"(?m)^[ \t]*`?\[question:[^\]\n]*(\]`?[ \t]*(\n|\z)|\z)"#, with: "", options: [.regularExpression, .caseInsensitive])  // Chief marks a question answered or replaced (decisions.py CHAT_MARK_RE)
     let reset = text.range(of: #"\[chat: ?reset\]"#, options: [.regularExpression, .caseInsensitive]).map { text.removeSubrange($0); return true } ?? false  // asked to start over
     if let r = text.range(of: #"\[stage: ?(full|normal)\]"#, options: [.regularExpression, .caseInsensitive]) { text.removeSubrange(r) }  // the old size line: no full size any more
     var stageOpen: String?
@@ -1065,6 +1066,8 @@ func applePick(_ reply: String, _ pucks: [[String: Any]], asked: Bool, named: [S
 }
 
 
+/// Above a dashboard button's prompt to Chief, so it never answers an open question (decisions.py BUTTON).
+let buttonNote = "(Greenlight's button, not typed by the user: they clicked it on the dashboard, and it asks you this.)\n"
 let voiceNote = "(Voice mode: the user is talking to you out loud. Your reply has two parts. First the spoken part, read aloud: the gist, "
     + "one or two short sentences, the answer first, no preamble or recap, like a person talking; no markdown, links or lists. Write it for the ear: "
     + "never read out commit hashes, MR or PR numbers, IDs, branch names, file paths, URLs or symbols; say \"the latest commit\" or \"the three reviews on the API\" "

@@ -71,6 +71,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: true) == gl
           && windowScope(paths: ["/w/greenlight/chat-scope"], repos: ["greenlight"], shown: false) == nil
           && windowScope(paths: nil, repos: nil, shown: true) == nil && windowScope(paths: [], repos: nil, shown: true) == focusScope(["paths": [], "repos": []]))
+    let mark = "[question: answered 18f0a1-ab12]"
+    check("Chief's [question: …] lines are hidden, closed or still streaming, and never part of the text or the options",
+          staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.options == ["Yes", "No"]
+          && staged("Sure.\n\(mark)\nMend it?\nOptions: Yes | No").parts.shown == "Sure.\nMend it?"
+          && staged("Mend it?\nOptions: Yes | No\n`\(mark)`\n[hexes: selkie]").text == "Mend it?\nOptions: Yes | No"
+          && staged("Sure.\n[question: answ").text == "Sure." && staged("I'd write \(mark) there.").text == "I'd write \(mark) there.")
+    check("a typed answer is an option only when it is that option, whatever its case, spacing or closing punctuation",
+          pickedOption(["Blue, two coats", "Leave it"], " blue,  two coats. ") == "Blue, two coats"
+          && ["blue", "Leave it as it is", "", "?"].allSatisfy { pickedOption(["Blue, two coats", "Leave it"], $0) == nil })
     let hp: [[String: Any]] = [["name": "acme/mr-5339", "mr": ["ref": "!5339", "title": "pending liquidity receipts"]], ["name": "selkie"], ["name": "mr-1802"]]
     check("hexes: Chief's [hexes: …] line, stripped and resolved; the model's picks only when the reply points at them",
           staged("Merge it.\nOptions: yes | no\n[hexes: selkie, !5339, nope]").hexes == ["selkie", "!5339", "nope"]

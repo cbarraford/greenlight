@@ -907,13 +907,42 @@ def _quoted(message, prefix, recs):
     return None
 
 
+DRAGGED_HEAD = "The user dragged these workspaces from the dashboard into the chat; this message is about them:\n"
+BUTTON = "(Greenlight's button, not typed by the user"  # DashboardBridge.swift askChief: Diagnose, Ask Chief…, Change…
+
+
 def reply_of(message):
     """A chat message without the app's own notes above a reply ("(Greenlight, not typed by the user: …)" lines: where the user
-    was, voice). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
-    lines = message.strip().split("\n")
-    while len(lines) > 1 and lines[0].startswith("(Greenlight") and not lines[0].startswith(tuple(REPLY.values())):
-        lines.pop(0)
-    return "\n".join(lines)
+    was, voice, dragged workspaces). Only those: a reply quoted further down (pasted, an agent's words) is no answer."""
+    text = message.strip()
+    while True:
+        end = "\n\n" if text.startswith(DRAGGED_HEAD) else "\n" if text.startswith(("(Greenlight", "(Voice mode: ")) else None
+        if end is None or end not in text:
+            return text
+        text = text.partition(end)[2].lstrip("\n")
+
+
+def button_prompt(message):
+    """True for a dashboard button's prompt to Chief: the user's click, but never their answer to an open question."""
+    return BUTTON in message.strip().removesuffix(reply_of(message))
+
+
+def open_chat(chat, recs=None):
+    """One chat's open questions, oldest first. Another window's Chief asked its own."""
+    return [r for r in (load() if recs is None else recs) if r.get("via") == "chat" and is_open(r) and r.get("chat") == chat]
+
+
+def chat_pick(message, recs=None, chat=None):
+    """(question, answer) when a message clearly answers one of this chat's open questions: a reply on its card, or, typed or
+    spoken, exactly an option of the newest one (any case, any closing punctuation). Anything else is for Chief to mark."""
+    message = reply_of(message)
+    if re.search(r'(?m)^\(Replying to your chat question #', message):
+        return chat_reply_target(message, recs, chat)
+    message = message.partition("\n\nAPPROVED RUN:")[0]
+    plain = lambda t: " ".join(t.lower().split()).rstrip(" .!?,;:")
+    waiting = open_chat(chat, recs) if plain(message) else []
+    option = next((o for o in waiting[-1].get("options") or [] if plain(o) == plain(message)), None) if waiting else None
+    return (waiting[-1], option) if option else None
 
 
 def _said(act):
@@ -1089,17 +1118,9 @@ def _retire_chat_answer(r: dict[str, Any], dups: list[str], chat: str | None) ->
 def heard(message, chat=None):
     """A message from the user arrived in the menubar chat. If it answers a question, write the answer into that
     question's record and return it. Otherwise (plain chat, nothing open) return None."""
+    if button_prompt(message):
+        return None
     message = reply_of(message)
-    if re.search(r'(?m)^\(Replying to your chat question #', message):
-        with book() as recs:
-            target = chat_reply_target(message, recs, chat)
-            if target:
-                r, answer = target
-                settle(r, answer, "chat")
-                dups = _supersede_chat_duplicates(recs, r)
-            else:
-                r, dups = None, []
-        return _retire_chat_answer(r, dups, chat) if r else None
     for via, prefix in REPLY.items():
         if not message.startswith(prefix):
             continue
@@ -1133,14 +1154,54 @@ def heard(message, chat=None):
             return None  # deliver() recorded it before this turn (retired under lock above)
         _retire_outbox(settled_ping["id"], "answered", answered=settled_ping["answer"])
         return settled_ping
-    with book() as recs:  # typing (or a chip) answers the open chat question, as in the app's submit()
-        waiting = [r for r in recs if r["via"] == "chat" and is_open(r) and r.get("chat") == chat]  # this chat's: another window's Chief asked its own
-        if not waiting or not message:
+    with book() as recs:
+        hit = chat_pick(message, recs, chat)
+        if not hit:
             return None
-        r = waiting[-1]
-        settle(r, message, "chat")
+        r, answer = hit
+        settle(r, answer, "chat")
         dups = _supersede_chat_duplicates(recs, r)
     return _retire_chat_answer(r, dups, chat)
+
+
+CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:[ \t]*(answered|replaced)[ \t]+([0-9a-f]+-[0-9a-f]+)[ \t]*\]`?[ \t]*$\n?", re.I | re.M)
+
+
+def _marked(reply, what):
+    return {m[2].lower() for m in CHAT_MARK_RE.finditer(reply or "") if m[1].lower() == what}
+
+
+def chat_marked(reply, message, chat=None):
+    """Settle the open questions Chief's reply says the user's message answered in their own words (`[question: answered ID]`).
+    Returns the last one settled, else None."""
+    ids, answer = _marked(reply, "answered"), reply_of(message).partition("\n\nAPPROVED RUN:")[0].strip()
+    done = []
+    if not ids or not answer or button_prompt(message):
+        return None
+    with book() as recs:
+        for r in open_chat(chat, recs):
+            if r["id"] in ids and is_open(r):  # still: an exact copy above may have closed it
+                settle(r, answer, "chat")
+                done.append((r, _supersede_chat_duplicates(recs, r)))
+    for r, dups in done:
+        _retire_chat_answer(r, dups, chat)
+    return done[-1][0] if done else None
+
+
+def chat_replaced(reply, new_id, chat=None):
+    """Close the open questions Chief's reply says its new one takes the place of (`[question: replaced ID]`). Returns their ids."""
+    ids = _marked(reply, "replaced") - {new_id}
+    gone: list[str] = []
+    if not ids:
+        return gone
+    with book() as recs:
+        for r in open_chat(chat, recs):
+            if r["id"] in ids:
+                r.update(closed="superseded", closed_ts=int(time.time()), superseded_by=new_id)
+                gone.append(r["id"])
+    for old_id in gone:
+        _retire_outbox(old_id, "superseded", superseded=True, superseded_by=new_id, chat=chat)
+    return gone
 
 
 # the app's own turns (Greenlight.swift checkIn and watchTurn): their questions are the proactive kinds autonomy.py gates
@@ -1929,12 +1990,12 @@ def resolve(key, why, withdraw=None):
     return keys
 
 
-def forget_chat(chat=None, *, reason="chat cleared"):
-    """Close open chat questions (on `chat.py new` or when a pending question goes stale)."""
+def forget_chat(chat=None, *, reason="chat cleared", ids=None):
+    """Close open chat questions (on `chat.py new` or when a pending question goes stale); ids: only these."""
     closed_ids: list[str] = []
     with book() as recs:
-        for r in recs:
-            if is_open(r) and r["via"] == "chat" and r.get("chat") == chat:
+        for r in open_chat(chat, recs):
+            if ids is None or r["id"] in ids:
                 r["closed"] = f"resolved: {reason}"
                 closed_ids.append(r["id"])
     for rid in closed_ids:
