@@ -1185,7 +1185,10 @@ def test_fresh_option_avoids_the_full_send_model_and_refuses_a_busy_agent(member
     monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
     assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
     assert len(calls) == 1 and calls[0][calls[0].index("--agent") + 1] == "codex"
-    assert calls[0][calls[0].index("--prompt") + 1] == "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    from orch.briefs import with_test_rig_safety
+    assert calls[0][calls[0].index("--prompt") + 1] == with_test_rig_safety(
+        "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    )
     for state in ("working", "waiting"):
         agent["state"] = state
         assert state in dash.run_fresh(r["name"], "x", r["id"], "claude")["error"]
