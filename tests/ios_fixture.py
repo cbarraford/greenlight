@@ -10,6 +10,7 @@ import contextlib
 import http.server
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -488,23 +489,29 @@ def _stop_workers(workers: list[subprocess.Popen[str]], timeout: float = 3.0) ->
                 w.wait(timeout=timeout)
 
 
-def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[str], str]:
+def _spawn_host_worker(host_label: str, home: Path, stdin: int = subprocess.PIPE, alive: int | None = None) -> tuple[subprocess.Popen[str], str]:
+    """It stops once `stdin` closes. `alive`: the end of a pipe it holds for as long as it runs."""
     proc = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "--host-worker", host_label, str(home)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        stdin=stdin, stdout=subprocess.PIPE, text=True, pass_fds=() if alive is None else (alive,),
     )
     assert proc.stdout is not None
-    url = proc.stdout.readline().strip()
+    try:
+        url = proc.stdout.readline().strip()
+    except BaseException:  # the run was stopped: it needn't wait for a host that isn't up
+        proc.kill()
+        raise
     if not url:
         proc.kill()
         raise RuntimeError(f"host worker {host_label!r} exited before printing its control URL")
     return proc, url
 
 
-def _run_janitor(project: str, keep: bool) -> int:
+def _run_janitor(project: str, keep: bool, hosts: int) -> int:
     """Make a run's temporary folder, print it, and clean up once the run's end of the pipe closes, however it ended. A timed-out gate's
     whole process tree is killed after a few seconds, less than a simulator takes to go, so this leaves that tree (a fork whose parent
-    exits) and has all it needs loaded: the checkout may be deleted under it."""
+    exits) and has all it needs loaded: the checkout may be deleted under it. The hosts can outlive the run, and write in the folder as they
+    stop, so it goes only once `hosts`, a pipe whose other end they hold, has closed too (or a host has hung)."""
     import ios as ios_mod  # noqa: PLC0415
 
     if os.fork():
@@ -519,24 +526,29 @@ def _run_janitor(project: str, keep: bool) -> int:
         if not keep:
             ios_mod.cleanup_workspace(project)
     finally:
+        select.select([hosts], [], [], 30)
         shutil.rmtree(owned_root, ignore_errors=True)
     return 0
 
 
-def _start_janitor(project: str, keep: bool) -> tuple[subprocess.Popen[str], Path]:
-    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--janitor", project, *(["--keep"] if keep else [])],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+def _start_janitor(project: str, keep: bool) -> tuple[subprocess.Popen[str], Path, int]:
+    """The process, the folder, and the end of the pipe the hosts are to hold."""
+    hosts, alive = os.pipe()
+    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--janitor", project, str(hosts), *(["--keep"] if keep else [])],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True, pass_fds=(hosts,))
+    os.close(hosts)
     assert p.stdout is not None
     folder = p.stdout.readline().strip()
     p.wait()  # the fork is on its own once its parent is gone
     if not folder:
         raise RuntimeError("the cleanup process didn't start")
-    return p, Path(folder)
+    return p, Path(folder), alive
 
 
-def _finish_janitor(p: subprocess.Popen[str]) -> None:
+def _finish_janitor(p: subprocess.Popen[str], alive: int) -> None:
     """Have it clean up now, and wait until it has."""
     assert p.stdin is not None and p.stdout is not None
+    os.close(alive)
     p.stdin.close()
     p.stdout.read()
 
@@ -569,13 +581,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
-    ap.add_argument("--janitor", metavar="PROJECT", help=argparse.SUPPRESS)
+    ap.add_argument("--janitor", nargs=2, metavar=("PROJECT", "HOSTS"), help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
     if a.janitor:
-        return _run_janitor(a.janitor, a.keep)
+        return _run_janitor(a.janitor[0], a.keep, int(a.janitor[1]))
     from tryout import _unwind_on_kill  # noqa: PLC0415
     with _unwind_on_kill():
         return _run(a)
@@ -585,14 +597,16 @@ def _run(a: argparse.Namespace) -> int:
     real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
-    janitor, owned_root = _start_janitor(project, a.keep)
+    janitor, owned_root, alive = _start_janitor(project, a.keep)
     r: dict = {"ok": False}
+    until, end = os.pipe()
+    running = os.fdopen(end, "w")  # closing it stops every host, also one a SIGTERM kept out of `workers`: the cleanup waits for them all
     try:
         studio_home = _make_owned_home(owned_root, "studio")
         mini_home = _make_owned_home(owned_root, "mini")
-        w1, url1 = _spawn_host_worker("studio", studio_home)
+        w1, url1 = _spawn_host_worker("studio", studio_home, until, alive)
         workers.append(w1)
-        w2, url2 = _spawn_host_worker("mini", mini_home)
+        w2, url2 = _spawn_host_worker("mini", mini_home, until, alive)
         workers.append(w2)
         real_env["TEST_RUNNER_GL_CONTROL"] = url1
         real_env["TEST_RUNNER_GL_CONTROL2"] = url2
@@ -606,9 +620,12 @@ def _run(a: argparse.Namespace) -> int:
                 r["ok"] = False  # and the bundle stays, the only copy of them
     finally:
         try:
+            running.close()
             _stop_workers(workers, timeout=12)  # it lets Chief finish
-        finally:
-            _finish_janitor(janitor)
+        finally:  # a SIGTERM may have cut that short; there is no second one
+            running.close()
+            _stop_workers(workers, timeout=12)
+            _finish_janitor(janitor, alive)
     if r.get("ok") and r.get("result_bundle"):
         with contextlib.suppress(OSError):
             shutil.rmtree(r.pop("result_bundle"))  # a passing run's is only disk

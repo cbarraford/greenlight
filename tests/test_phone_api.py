@@ -1033,6 +1033,73 @@ def test_ios_fixture_cleans_up_when_it_is_killed(tmp_path, how):
         _eventually(lambda pid=pid: not _running(pid))
 
 
+def test_ios_fixture_keeps_its_folder_until_its_hosts_have_ended(tmp_path):
+    """They outlive a run that is killed alone, and write in it as they stop: a file put there while it was being deleted left it behind."""
+    co, env = _fixture_checkout(tmp_path)
+    p = subprocess.Popen([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, start_new_session=True)
+    try:
+        _eventually((tmp_path / "simulator").exists)
+        os.killpg(p.pid, signal.SIGSTOP)  # the hosts are slow to end
+        p.kill()
+        p.wait(30)
+        _eventually((tmp_path / "deleted").exists)  # the simulator doesn't wait for them
+        time.sleep(1)
+        [folder] = (tmp_path / "temp").glob("gl-phone-*")
+        assert {"studio", "mini"} <= {f.name for f in folder.iterdir()}
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        with contextlib.suppress(FileNotFoundError):
+            for pid in map(int, (tmp_path / "pids").read_text().split()):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+    _eventually(lambda: not folder.exists(), 10)  # less than the cleanup waits for a host that hangs
+
+
+@pytest.mark.parametrize("host", ["busy(60)", "atexit.register(busy, 60)"], ids=["starting", "stopping"])
+def test_ios_fixture_ends_when_stopped_while_a_host_is_busy(tmp_path, host):
+    """The run waits for the cleanup, which waits for the hosts: one the run forgot to stop would wait for the run."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    with (co / "tests/voice_standin.py").open("a") as f:  # only a host loads it
+        f.write(f"""
+import atexit, os, sys, time
+from pathlib import Path
+def busy(secs):
+    Path(os.environ["SIM"]).with_name("busy").touch()
+    time.sleep(secs)
+if "studio" in sys.argv:
+    {host}
+""")
+    p = subprocess.Popen([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, start_new_session=True)
+    try:
+        _eventually((tmp_path / "busy").exists)
+        time.sleep(0.2)
+        p.terminate()
+        assert p.wait(20) == 128 + signal.SIGTERM
+        assert not list((tmp_path / "temp").glob("gl-phone-*"))
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+
+
+def test_ios_fixture_ends_when_stopped_as_a_host_starts(tmp_path):
+    """The SIGTERM comes before the run has the host in hand."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    (co / "stopped.py").write_text("""
+import os, runpy, signal, subprocess
+class Popen(subprocess.Popen):
+    def __init__(self, args, **kw):
+        super().__init__(args, **kw)
+        if "--host-worker" in args:
+            os.kill(os.getpid(), signal.SIGTERM)
+subprocess.Popen = Popen
+runpy.run_path("tests/ios_fixture.py", run_name="__main__")
+""")
+    p = subprocess.run([sys.executable, "stopped.py"], cwd=co, env=env, capture_output=True, text=True, check=False, timeout=20)
+    assert p.returncode == 128 + signal.SIGTERM, p.stderr
+    assert (tmp_path / "cleaned").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
+
+
 @pytest.mark.parametrize("passes", ["", "1"])
 def test_ios_fixture_reports_a_run_whose_shots_cant_be_read(tmp_path, passes):
     bundle = tmp_path / "run.xcresult"
