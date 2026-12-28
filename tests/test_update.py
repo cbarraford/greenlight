@@ -342,6 +342,229 @@ def test_deploy_brings_a_copy_up_to_its_source_and_keeps_its_own_files(env):
     assert (env["skill"] / "GEMINI.md").is_symlink()
 
 
+def test_deploy_removes_files_the_repo_deleted_but_never_someones_own(env):
+    src = _source_repo(env["tmp"] / "src")
+    git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    names = ["scripts/gone é.py", "scripts/stale.py", "scripts/edited.py", "scripts/back.py",
+             "scripts/merge_drop.py", "memory/note.md"]
+    (src / "memory").mkdir(exist_ok=True)
+    for n in names:
+        (src / n).write_text(f"# {n}\n")
+    (src / "EXTRA_LINK.md").symlink_to("AGENTS.md")
+    subprocess.run([*git, "add", "-Af"], check=True)
+    subprocess.run([*git, "commit", "-qm", "initial tracked files"], check=True)
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    (skill / "memory").mkdir(exist_ok=True)
+    (skill / "memory" / "note.md").write_text("# memory/note.md\n")  # the user's notes are never the deploy's to touch
+    (skill / "scripts" / "edited.py").write_text("# mine now\n")
+    (skill / "scripts" / "own.py").write_text("# never in the repo\n")
+    (skill / "EXTRA_LINK.md").unlink()
+    (skill / "EXTRA_LINK.md").symlink_to("SKILL.md")  # user retargeted symlink must stay
+    # Side branch keeps scripts/merge_drop.py so only the merge commit itself drops it (exercises git log -m)
+    default_branch = _git_at(src, "rev-parse", "--abbrev-ref", "HEAD")
+    subprocess.run([*git, "checkout", "-qb", "side"], check=True)
+    (src / "scripts" / "side.py").write_text("# side\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "side work"], check=True)
+    subprocess.run([*git, "checkout", "-q", default_branch], check=True)
+    # Commit 1: delete one file and edit stale.py before later deleting it (skipped release)
+    subprocess.run([*git, "rm", "-q", "scripts/gone é.py"], check=True)
+    (src / "scripts" / "stale.py").write_text("# v2 before delete\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "drop one and edit stale"], check=True)
+    # Commit 2: delete remaining files and both tracked symlinks (multi-commit deletions)
+    subprocess.run([*git, "rm", "-q", "scripts/stale.py", "scripts/edited.py", "scripts/back.py",
+                    "memory/note.md", "GEMINI.md", "EXTRA_LINK.md"], check=True)
+    subprocess.run([*git, "commit", "-qm", "drop the rest"], check=True)
+    # Merge commit drops scripts/merge_drop.py while both parents still have it
+    subprocess.run([*git, "merge", "--no-ff", "--no-commit", "-q", "side"], check=True)
+    subprocess.run([*git, "rm", "-q", "scripts/merge_drop.py"], check=True)
+    subprocess.run([*git, "commit", "-qm", "merge and drop merge_drop"], check=True)
+    (src / "scripts" / "back.py").write_text("# scripts/back.py\n")  # deleted once, then put back unchanged
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "one returns"], check=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert not (skill / "scripts" / "gone é.py").exists(), "a file the repo deleted is still in the copy"
+    assert not (skill / "scripts" / "stale.py").exists(), "an unmodified file edited before deletion stayed"
+    assert not (skill / "scripts" / "merge_drop.py").exists(), "a file dropped in a merge commit stayed"
+    assert not os.path.lexists(skill / "GEMINI.md"), "a deleted repo symlink stayed in the copy"
+    assert (skill / "EXTRA_LINK.md").is_symlink() and os.readlink(skill / "EXTRA_LINK.md") == "SKILL.md"
+    assert (skill / "scripts" / "edited.py").read_text() == "# mine now\n"
+    assert (skill / "scripts" / "own.py").exists() and (skill / "scripts" / "back.py").exists()
+    assert (skill / "memory" / "note.md").exists()
+
+
+def test_deploy_never_deletes_through_symlinks_or_overwrites_concurrent_edit(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    git = ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=tester"]
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    for rel, text in [
+        ("docs/outside.md", "# same bytes\n"),
+        ("old/moved.py", "# relocated unchanged\n"),
+        ("docs_mem/note.md", "# protected memory note\n"),
+        ("scripts/reg.py", "target.txt"),
+        ("scripts/race.py", "# original\n"),
+    ]:
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(text)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "add guard fixtures"], check=True)
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    # 1) External directory symlink
+    outside = env["tmp"] / "outside_docs"
+    outside.mkdir()
+    (outside / "outside.md").write_text("# same bytes\n")
+    shutil.rmtree(skill / "docs")
+    (skill / "docs").symlink_to(outside)
+    # 2) Internal directory symlink to a live relocated directory (old -> new)
+    (skill / "new").mkdir(exist_ok=True)
+    (skill / "new" / "moved.py").write_text("# relocated unchanged\n")
+    shutil.rmtree(skill / "old")
+    (skill / "old").symlink_to("new")
+    # 3) Internal directory symlink pointing into SKIP'd memory/
+    (skill / "memory").mkdir(exist_ok=True)
+    (skill / "memory" / "note.md").write_text("# protected memory note\n")
+    shutil.rmtree(skill / "docs_mem")
+    (skill / "docs_mem").symlink_to("memory")
+    # 4) Replace regular file with a user symlink whose target string matches the regular file's bytes
+    (skill / "scripts" / "reg.py").unlink()
+    (skill / "scripts" / "reg.py").symlink_to("target.txt")
+    # Repo moves old/moved.py -> new/moved.py unchanged and deletes the other fixtures
+    (src / "new").mkdir(exist_ok=True)
+    (src / "new" / "moved.py").write_text("# relocated unchanged\n")
+    subprocess.run([*git, "rm", "-q", "docs/outside.md", "old/moved.py", "docs_mem/note.md",
+                    "scripts/reg.py", "scripts/race.py"], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "move and drop guard fixtures"], check=True)
+    # 5) Simulate an editor saving race.py during copytree
+    real_copytree = shutil.copytree
+
+    def copytree_with_edit(*args, **kwargs):
+        out = real_copytree(*args, **kwargs)
+        (skill / "scripts" / "race.py").write_text("# saved mid-deploy\n")
+        return out
+
+    monkeypatch.setattr(shutil, "copytree", copytree_with_edit)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert (outside / "outside.md").read_text() == "# same bytes\n", "deploy deleted through an external directory symlink"
+    assert (skill / "new" / "moved.py").read_text() == "# relocated unchanged\n", "deploy deleted live file through internal symlink"
+    assert (skill / "memory" / "note.md").read_text() == "# protected memory note\n", "deploy bypassed SKIP through internal symlink"
+    assert (skill / "scripts" / "reg.py").is_symlink() and os.readlink(skill / "scripts" / "reg.py") == "target.txt"
+    assert (skill / "scripts" / "race.py").read_text() == "# saved mid-deploy\n"
+
+
+def test_deploy_handles_signed_commits_diff_merges_config_and_non_utf8_history(env):
+    src = _source_repo(env["tmp"] / "src")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    key = env["tmp"] / "sign_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "t", "-f", str(key)], check=True)
+    for k, v in (("gpg.format", "ssh"), ("user.signingkey", f"{key}.pub"),
+                 ("log.showSignature", "true"), ("log.diffMerges", "combined")):
+        _git_at(src, "config", k, v)
+    for name in ("scripts/signed_old.py", "scripts/signed_head.py", "scripts/merge_cfg.py"):
+        (src / name).write_text(f"# {name}\n")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "add files")
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert all((env["skill"] / n).exists() for n in ("scripts/signed_old.py", "scripts/signed_head.py", "scripts/merge_cfg.py"))
+    # Commit a non-UTF-8 path into git history (without touching OS filenames) and remove it in the next commit
+    oid = subprocess.run(["git", "-C", str(src), "hash-object", "-w", "--stdin"], input=b"# bad\n",
+                         check=True, capture_output=True).stdout.strip()
+    subprocess.run(["git", "-C", str(src), "update-index", "-z", "--index-info"],
+                   input=b"100644 blob " + oid + b"\tscripts/bad\xff.py\0", check=True)
+    bad_tree = _git_at(src, "write-tree")
+    head = _git_at(src, "rev-parse", "HEAD")
+    bad_commit = _git_at(src, "commit-tree", bad_tree, "-p", head, "-m", "non-utf8 path")
+    _git_at(src, "update-ref", "HEAD", bad_commit)
+    subprocess.run(["git", "-C", str(src), "update-index", "--force-remove", "--stdin"],
+                   input=b"scripts/bad\xff.py\n", check=True)
+    _git_at(src, "commit", "-qm", "drop non-utf8 path")
+    # Signed older single-file deletion
+    _git_at(src, "rm", "-q", "scripts/signed_old.py")
+    _git_at(src, "commit", "-q", "-S", "-m", "signed drop older")
+    # Merge-only deletion under log.diffMerges=combined
+    default_branch = _git_at(src, "rev-parse", "--abbrev-ref", "HEAD")
+    _git_at(src, "checkout", "-qb", "side")
+    (src / "scripts" / "side_cfg.py").write_text("# side\n")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "side commit")
+    _git_at(src, "checkout", "-q", default_branch)
+    (src / "SKILL.md").write_text("# skill v2\n")
+    _git_at(src, "commit", "-qam", "main commit")
+    _git_at(src, "merge", "--no-ff", "--no-commit", "-q", "side")
+    _git_at(src, "rm", "-q", "scripts/merge_cfg.py")
+    _git_at(src, "commit", "-qm", "merge drop")
+    # Signed HEAD deletion
+    _git_at(src, "rm", "-q", "scripts/signed_head.py")
+    _git_at(src, "commit", "-q", "-S", "-m", "signed drop head")
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    assert not (skill / "scripts" / "signed_old.py").exists()
+    assert not (skill / "scripts" / "signed_head.py").exists()
+    assert not (skill / "scripts" / "merge_cfg.py").exists()
+
+
+def test_deploy_replaces_destination_symlinks_before_cleanup(env):
+    src = _source_repo(env["tmp"] / "src")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    (src / "scripts" / "old_target.py").write_text("# relocated body\n")
+    (src / "reference").mkdir()
+    (src / "reference" / "a.md").write_text("# ref doc\n")
+    (src / "docs").symlink_to("reference")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "add old_target and docs symlink")
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    # File-level dangling symlink new_target.py -> old_target.py while old_target.py is absent
+    (skill / "scripts" / "old_target.py").unlink()
+    (skill / "scripts" / "new_target.py").symlink_to("old_target.py")
+    # Dangling directory symlink and external directory symlink where repo will ship real dirs + nested symlink
+    (skill / "dangling_dir").symlink_to("nonexistent_dir")
+    outside = env["tmp"] / "outside_target"
+    outside.mkdir()
+    (outside / "guide.md").write_text("# keep outside untouched\n")
+    (skill / "ext_dir").symlink_to(outside)
+    # Repo: move old_target -> new_target, replace GEMINI.md symlink with file & drop AGENTS.md,
+    # replace docs -> reference symlink with real docs/ & drop reference/, and add dangling_dir/ + ext_dir/ with nested symlink
+    (src / "scripts" / "new_target.py").write_text("# relocated body\n")
+    _git_at(src, "rm", "-q", "scripts/old_target.py", "AGENTS.md", "reference/a.md", "docs")
+    (src / "GEMINI.md").unlink()
+    (src / "GEMINI.md").write_text("# agents\n")
+    (src / "docs").mkdir()
+    (src / "docs" / "a.md").write_text("# ref doc\n")
+    (src / "dangling_dir").mkdir()
+    (src / "dangling_dir" / "x.md").write_text("# fresh\n")
+    (src / "ext_dir").mkdir()
+    (src / "ext_dir" / "guide.md").write_text("# repo guide\n")
+    (src / "ext_dir" / "LINK.md").symlink_to("guide.md")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "replace file and directory symlinks")
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert not (skill / "scripts" / "new_target.py").is_symlink()
+    assert (skill / "scripts" / "new_target.py").read_text() == "# relocated body\n"
+    assert not os.path.lexists(skill / "scripts" / "old_target.py")
+    assert not (skill / "GEMINI.md").is_symlink() and (skill / "GEMINI.md").read_text() == "# agents\n"
+    assert not os.path.lexists(skill / "AGENTS.md")
+    assert not (skill / "docs").is_symlink() and (skill / "docs" / "a.md").read_text() == "# ref doc\n"
+    assert not os.path.lexists(skill / "reference" / "a.md")
+    assert not (skill / "dangling_dir").is_symlink() and (skill / "dangling_dir" / "x.md").read_text() == "# fresh\n"
+    assert not (skill / "ext_dir").is_symlink() and (skill / "ext_dir" / "LINK.md").is_symlink()
+    assert (outside / "guide.md").read_text() == "# keep outside untouched\n"
+    assert not (outside / "LINK.md").exists()
+    # Second deploy with nested symlink already present must not fail with EEXIST
+    (src / "SKILL.md").write_text("# skill v3\n")
+    _git_at(src, "commit", "-qam", "follow-up deploy")
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert (skill / "ext_dir" / "LINK.md").is_symlink() and (skill / "SKILL.md").read_text() == "# skill v3\n"
+
+
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
     src = _source_repo(env["tmp"] / "src", broken=True)
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))

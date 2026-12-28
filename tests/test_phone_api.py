@@ -190,7 +190,8 @@ def test_a_phone_nobody_allowed_can_do_nothing_and_goes(srv, monkeypatch):
     while not asked and time.monotonic() < end:
         time.sleep(0.01)
     assert asked == [(r.doc["device"], "Evil phone")]
-    for method, path, body in (("GET", "/v1/questions", None), ("GET", "/v1/host", None), ("DELETE", "/v1/host", None),
+    for method, path, body in (("GET", "/v1/questions", None), ("GET", "/v1/loft", None), ("GET", "/v1/runway", None),
+                               ("GET", "/v1/host", None), ("DELETE", "/v1/host", None),
                                ("GET", "/v1/away", None), ("POST", "/v1/away", {"enabled": False}),
                                ("POST", "/v1/device/push", {"token": "ab" * 32, "topic": "com.example.app", "sandbox": True}),
                                ("POST", f"/v1/questions/{q['id']}/answer", {"seen": "x", "answer": "Retry it"})):
@@ -856,8 +857,22 @@ def test_the_loft_of_a_host_never_scanned_is_empty_not_an_error(srv, home, monke
     monkeypatch.setattr(dash, "live_agents", lambda **_: {})
     monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
     assert not (home / "last.json").exists()
-    r = call(srv, "GET", "/v1/loft", token=paired(srv))
+    token = paired(srv)
+    r = call(srv, "GET", "/v1/loft", token=token)
     assert r.code == 200 and r.doc["goals"] == []
+    r2 = call(srv, "GET", "/v1/runway", token=token)
+    assert r2.code == 200 and r2.doc["tracks"] == [] and r2.doc["merged"] == []
+
+
+def test_runway_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
+    monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_api.phone_loft, "FRESH_SECS", -1)
+    monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: {"pucks": [], "merged": [], "scanned": time.time()})
+    assert call(srv, "GET", "/v1/runway").code == 401
+    token = paired(srv)
+    r = call(srv, "GET", "/v1/runway", token=token)
+    assert r.code == 200 and r.doc == {"stages": list(phone_api.phone_runway.STAGES), "tracks": [], "merged": []}
+    assert call(srv, "GET", "/v1/runway", token=token, headers={"If-None-Match": r.etag}).code == 304
 
 
 def test_only_a_fairly_sure_guess_of_chiefs_is_a_suggestion(home):

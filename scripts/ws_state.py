@@ -766,8 +766,16 @@ def is_stale_confirmed(card, sha="", target=""):
     return stale_t or stale_s
 
 
+def _real_path(p):
+    """The folder a path names, or "" when it names none: not a string, unreadable, or relative to a deleted folder."""
+    try:
+        return os.path.realpath(os.path.expanduser(p)) if p and isinstance(p, str) else ""
+    except (OSError, ValueError):
+        return ""
+
+
 def resolve_card_key(arg, project=None, rows=None):
-    """Resolve a workspace name, exact card key, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
+    """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
     m = MR_REF_RE.match((arg or "").strip())
     if m:
@@ -788,6 +796,12 @@ def resolve_card_key(arg, project=None, rows=None):
         raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
     if len(by_name) == 1:
         return by_name[0]["card"], by_name[0]
+    real = _real_path(arg)
+    by_path = [r for r in rows if real and _real_path(r.get("path")) == real]
+    if len(by_path) > 1:
+        raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
+    if by_path:
+        return by_path[0]["card"], by_path[0]
     if arg and path(arg).exists():
         return arg, None
     raise LookupError(f"no scanned workspace or card found for {arg!r}")

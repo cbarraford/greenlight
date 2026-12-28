@@ -3571,8 +3571,14 @@ def after_holds(rows, known=()):
         for m in AFTER_RE.finditer(r.get("goal") or ""):
             n = int(next(g for g in m.groups() if g))
             if (dep := open_mrs.get((r.get("project"), n))) is not None and dep.get("id", dep) != r.get("id", r):
-                r["next"] = {**nxt, "owner": "dependency", "cmd": None,
-                             "action": f"waiting on {ref(r.get('forge'), n)} to merge first (the goal says after {ref(r.get('forge'), n)})"}
+                dep_ref = ref(r.get("forge"), n)
+                r["next"] = {
+                    **nxt,
+                    "owner": "dependency",
+                    "cmd": None,
+                    "action": f"waiting on {dep_ref} to merge first (the goal says after {dep_ref})",
+                    "waiting_on": {"kind": "merge", "ref": dep_ref},
+                }
                 break
     return rows
 

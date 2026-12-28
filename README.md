@@ -553,6 +553,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
+| `scripts/phone_runway.py` | the phone's Runway: Chief's tracks over five stages, recent step moves, and merged changes with recorded proof |
 | `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
 | `scripts/phone_chief.py` | the phone's own conversation with Chief: messages, streamed replies, what you allow, and the answers Chief acts on |
 | `scripts/phone_live.py` | the phone's Live Chat: a tunnel to OpenAI's or Gemini's voice service that keeps the key on the host |

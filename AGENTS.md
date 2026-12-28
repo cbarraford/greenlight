@@ -3,6 +3,9 @@
 Read by Codex, Antigravity (`agy`), and other `AGENTS.md` harnesses; Claude Code reads it through `CLAUDE.md`, Gemini CLI through `GEMINI.md`.
 The user-facing docs are `README.md` (setup, layout, tests) and `SKILL.md` (how the skill runs).
 
+**Before you design, add, remove or change how something behaves, read [`PHILOSOPHY.md`](PHILOSOPHY.md)**: one page on which
+option wins when two both work. A direct request beats it; if the two conflict, do what was asked and name the belief in the PR.
+
 ## Troubleshooting: read the diagnostic trail first
 
 When something misbehaves (a failed scan, an automation that keeps failing, a slow or crashing app), query the trail

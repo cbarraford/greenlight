@@ -752,3 +752,177 @@ def test_no_library_copies_an_objective_c_header():
     assert libraries
     for t in libraries:
         assert 'SWIFT_OBJC_INTERFACE_HEADER_NAME: ""' in t, t.partition(":")[0]
+
+
+def test_parse_xcresult_detects_suite_setup_failure_dropping_unexecuted_tests(tmp_path, monkeypatch):
+    """Issue #1186.3: XCTest Suite Set Up failures drop unexecuted suites with skippedTests=0 and must be flagged."""
+    bundle = tmp_path / "setup-fail.xcresult"
+    bundle.mkdir()
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+
+    # 1. Summary testFailures reports Suite Set Up with failedTests=0, skippedTests=0.
+    def fake_summary_setup(argv, **_kw):
+        if argv[4] == "summary":
+            return _cp(argv, 0, json.dumps({
+                "result": "Failed",
+                "totalTestCount": 5,
+                "passedTests": 5,
+                "failedTests": 0,
+                "skippedTests": 0,
+                "testFailures": [{
+                    "testName": "Suite Set Up",
+                    "testIdentifierString": "BrokenSuite/Suite Set Up",
+                    "message": "failed - class setUp crashed",
+                }],
+            }))
+        return _cp(argv, 0, json.dumps({"testNodes": []}))
+
+    monkeypatch.setattr(ios, "_run", fake_summary_setup)
+    xc = ios.parse_xcresult(bundle)
+    assert xc is not None
+    assert xc["unexecuted_suites_dropped"] is True
+    assert xc["failed"] == 1 and xc["passed"] == 5 and xc["skipped"] == 0
+    assert len(xc["suite_setup_failures"]) == 1
+    assert xc["suite_setup_failures"][0]["test"] == "BrokenSuite/Suite Set Up"
+    assert "setUp crashed" in xc["suite_setup_failures"][0]["message"]
+
+    # 2. Summary omits testFailures, while test-results tests tree shows Suite Set Up and a failed empty Test Suite.
+    def fake_tree_setup(argv, **_kw):
+        if argv[4] == "summary":
+            return _cp(argv, 0, json.dumps({
+                "result": "Failed",
+                "totalTestCount": 4,
+                "passedTests": 4,
+                "failedTests": 0,
+                "skippedTests": 0,
+                "testFailures": [],
+            }))
+        return _cp(argv, 0, json.dumps({
+            "testNodes": [{
+                "nodeType": "Unit test bundle",
+                "name": "DemoTests",
+                "result": "Failed",
+                "children": [
+                    {
+                        "nodeType": "Test Suite",
+                        "name": "PassingSuite",
+                        "result": "Passed",
+                        "children": [{"nodeType": "Test Case", "name": "testOk()", "result": "Passed"}],
+                    },
+                    {
+                        "nodeType": "Test Suite",
+                        "name": "CrashSuite",
+                        "result": "Failed",
+                        "children": [{
+                            "nodeType": "Test Case",
+                            "name": "Suite Set Up",
+                            "nodeIdentifier": "CrashSuite/Suite Set Up",
+                            "result": "Failed",
+                            "children": [{"nodeType": "Failure Message", "name": "CrashSuite.swift:10: failed - fixture init"}],
+                        }],
+                    },
+                    {
+                        "nodeType": "Test Suite",
+                        "name": "EmptyFailSuite",
+                        "result": "Failed",
+                        "children": [],
+                    },
+                ],
+            }],
+        }))
+
+    monkeypatch.setattr(ios, "_run", fake_tree_setup)
+    xc_tree = ios.parse_xcresult(bundle)
+    assert xc_tree is not None
+    assert xc_tree["unexecuted_suites_dropped"] is True
+    assert xc_tree["failed"] == 2 and xc_tree["skipped"] == 0
+    names = [f["test"] for f in xc_tree["suite_setup_failures"]]
+    assert "CrashSuite/Suite Set Up" in names and "EmptyFailSuite/Suite Set Up" in names
+
+    # 3. Summary says Failed with failedTests=0 and test-results tests fails: fallback still flags dropped suites.
+    def fake_fallback(argv, **_kw):
+        if argv[4] == "summary":
+            return _cp(argv, 0, json.dumps({
+                "result": "Failed", "totalTestCount": 3, "passedTests": 3, "failedTests": 0, "skippedTests": 0, "testFailures": [],
+            }))
+        return _cp(argv, 1, "", "xcresulttool tests unavailable")
+
+    monkeypatch.setattr(ios, "_run", fake_fallback)
+    xc_fb = ios.parse_xcresult(bundle)
+    assert xc_fb is not None and xc_fb["unexecuted_suites_dropped"] is True and xc_fb["failed"] == 1
+
+    # 4. Clean passing run does not flag suite setup failures or run a second xcresulttool query.
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        ios,
+        "_run",
+        lambda argv, **_kw: calls.append(argv) or _cp(argv, 0, json.dumps({
+            "result": "Passed", "totalTestCount": 5, "passedTests": 5, "failedTests": 0, "skippedTests": 0, "testFailures": [],
+        })),
+    )
+    xc_ok = ios.parse_xcresult(bundle)
+    assert xc_ok is not None and xc_ok["unexecuted_suites_dropped"] is False
+    assert xc_ok["suite_setup_failures"] == [] and xc_ok["failed"] == 0 and len(calls) == 1
+
+    # 5. Non-list scalar children / testFailures in xcresult JSON never raise TypeError.
+    assert ios._node_failure_message({"name": "Suite Set Up", "children": 1}) == ""
+    assert ios._summary_failures({"testFailures": 1}) == ([], [])
+    monkeypatch.setattr(
+        ios,
+        "_run",
+        lambda argv, **_kw: _cp(
+            argv, 0,
+            json.dumps({
+                "result": "Failed", "totalTestCount": 0, "passedTests": 0, "failedTests": 0,
+                "skippedTests": 0, "testFailures": 1,
+            }) if argv[4] == "summary" else json.dumps({
+                "testNodes": [{"nodeType": "Test Suite", "name": "ScalarSuite", "result": "Failed",
+                               "children": [{"nodeType": "Failure Message", "name": "Suite Set Up", "result": "Failed", "children": 1}]}],
+            }),
+        ),
+    )
+    xc_scalar = ios.parse_xcresult(bundle)
+    assert xc_scalar is not None and xc_scalar["unexecuted_suites_dropped"] is True
+
+
+def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path, monkeypatch, capsys):
+    """Issue #1186.3: test_app marks ok=False with a clear diagnostic when Suite Set Up drops unexecuted tests."""
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "suiteapp"
+    ws.mkdir()
+    (ws / "Demo.xcodeproj").mkdir()
+    (ws / ".greenlight.json").write_text(json.dumps({"ios": {"scheme": "Demo", "bundle_id": "com.acme.demo"}}))
+    monkeypatch.setattr(ios, "ensure_simulator", lambda *_a, **_kw: {"udid": "SIM-1"})
+
+    def fake_run(argv, **_kw):
+        if argv[0] == "xcodebuild" and "test" in argv:
+            bundle = Path(argv[argv.index("-resultBundlePath") + 1])
+            bundle.mkdir(parents=True, exist_ok=True)
+            return _cp(argv, 0, "Executed 4 tests, with 0 failures (0 unexpected) in 0.20 seconds\n** TEST SUCCEEDED **\n")
+        if argv[:4] == ["xcrun", "xcresulttool", "get", "test-results"] and argv[4] == "summary":
+            return _cp(argv, 0, json.dumps({
+                "result": "Failed",
+                "totalTestCount": 4,
+                "passedTests": 4,
+                "failedTests": 0,
+                "skippedTests": 0,
+                "testFailures": [{
+                    "testName": "Suite Set Up",
+                    "testIdentifierString": "AuthSuite/Suite Set Up",
+                    "message": "failed - keychain unavailable",
+                }],
+            }))
+        if argv[:4] == ["xcrun", "xcresulttool", "get", "test-results"] and argv[4] == "tests":
+            return _cp(argv, 0, json.dumps({"testNodes": []}))
+        return _cp(argv, 0, "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+    res = ios.test_app(ws)
+    assert res["ok"] is False
+    assert res["tests"]["unexecuted_suites_dropped"] is True
+    assert res["tests"]["failed"] == 1 and res["tests"]["skipped"] == 0
+    assert "Suite Set Up" in res["error"] and "AuthSuite/Suite Set Up" in res["error"] and "skipped=0" in res["error"]
+
+    ios._print_human("test", res)
+    printed = capsys.readouterr().out
+    assert "FAIL: test Demo" in printed and "Suite Set Up" in printed
