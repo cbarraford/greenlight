@@ -2672,4 +2672,41 @@ def test_plain_fallback_and_verbatim_preserve_long_goal_and_all_long_verifier_fi
         assert mine["question"] == q_text and long_goal in mine["question"] and all(f_txt in mine["question"] for f_txt in findings), label
 
 
+def test_trust_prompt_ping_skips_compose_even_with_stale_scan_row(member, gl_home, monkeypatch):
+    """ade_basement.surface_trust_prompt and trust-prompt/trust pings must never call asks.compose, _yolo_question, or add options,
+    even when last.json predates the prompt (agent state none), both inside and outside Full send."""
+    import ade_basement
+    row, _say = member
+    row["agent"] = {"state": "none", "type": "codex", "last": ""}  # stale scan predates the trust prompt
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    calls = {"model": 0, "yolo": 0}
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: calls.__setitem__("model", calls["model"] + 1))
+    monkeypatch.setattr(greenlight, "_yolo_question", lambda *_a, **_k: calls.__setitem__("yolo", calls["yolo"] + 1))
+
+    for in_fs in (False, True):
+        fullsend.set_member(row["path"], row["name"], row["card"], in_fs, wid=row["id"], branch=row["branch"])
+        (greenlight.STATE / "pinged.json").write_text("{}")
+        with decisions.book() as recs:
+            for r in recs:
+                r["closed"] = "resolved:test"
+        before = len(decisions.load())
+        ade_basement.surface_trust_prompt(row["path"], "codex", {"kind": "trust", "text": "Trust folder?"},
+                                          name=row["name"], wid=row["id"])
+        recs = decisions.load()
+        assert len(recs) == before + 1, in_fs
+        rec = recs[-1]
+        assert rec["options"] == [] and rec.get("shown") in (None, []) and "Options:" not in rec["question"], (in_fs, rec)
+        assert "open its terminal to confirm or decline" in rec["question"], (in_fs, rec["question"])
+        # Direct asks.compose calls with kind="trust-prompt", "trust", or key-only "@trust:..." also return None on a stale scan row
+        assert asks.compose("footer: waiting on a trust prompt", f"@other:{in_fs}", [row["id"]], "trust-prompt", True) is None
+        assert asks.compose("footer: waiting on a trust prompt", f"@other2:{in_fs}", [row["id"]], "trust", True) is None
+        assert asks.compose("footer: waiting on a trust prompt", f"@trust:keyonly-{in_fs}", [row["id"]], "other", True) is None
+        # Key-only "@trust:..." ping with unrelated kind also skips compose and yolo
+        greenlight.ping("footer: trust needed", key=f"@trust:keyonly-{in_fs}", ws=[row["id"]], kind="other", ask=True, dedupe=False)
+        assert decisions.load()[-1]["options"] == []
+    assert calls == {"model": 0, "yolo": 0}
+
+
+
 

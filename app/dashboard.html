@@ -6242,17 +6242,8 @@ function closingAskOf(text, p){
     return "";
   };
   const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
-  const kt = String(p?.agent?.asking?.text || "").trim();
-  if (kt && isAsk(kt)) {
-    const nkt = normWs(kt);
-    if (nkt && normWs(s).includes(nkt)) {
-      // Backend folds newlines in asking.text; recover the matching paragraph's original line breaks when present.
-      const matchedPara = [...paras].reverse().find(par => normWs(par) === nkt);
-      const fromKt = pickFromBlock(matchedPara || kt);
-      if (fromKt) return fromKt;
-    }
-  }
-  // When a question is followed by a blank-line-separated list (and optional short non-ask sign-off), promote the introducing ask even if a list item contains "?".
+  // When a question is followed by a blank-line-separated list (and optional short non-ask sign-off), promote the introducing ask
+  // even if a list item contains "?" and backend asking.text pointed to that item.
   const isListPara = x => /^(?:\d+[.)]|[-*•])\s/.test(x);
   let li = paras.length - 1;
   if (li >= 2 && !isListPara(paras[li]) && !isAsk(paras[li]) && paras[li].length <= 160 && isListPara(paras[li - 1])) li--;
@@ -6261,6 +6252,16 @@ function closingAskOf(text, p){
     if (li >= 0) {
       const found = pickFromBlock(paras[li]);
       if (found) return found;
+    }
+  }
+  const kt = String(p?.agent?.asking?.text || "").trim();
+  if (kt && isAsk(kt)) {
+    const nkt = normWs(kt);
+    if (nkt && normWs(s).includes(nkt)) {
+      // Backend folds newlines in asking.text; recover the matching paragraph's original line breaks when present.
+      const matchedPara = [...paras].reverse().find(par => normWs(par) === nkt);
+      const fromKt = pickFromBlock(matchedPara || kt);
+      if (fromKt) return fromKt;
     }
   }
   for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {

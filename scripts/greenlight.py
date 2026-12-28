@@ -2330,10 +2330,24 @@ def reply_ask(ag):
     return ask_para(said)
 
 
+_LIST_PARA_RE = re.compile(r"^(?:\d+[.)]|[-*•])\s")
+
+
 def ask_para(said):
     """The paragraph of a reply that asks, not a sign-off after it (else its last); kept whole so its opening isn't cut."""
-    paras = [x.strip() for x in str(said or "").split("\n\n") if x.strip()]
-    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1] if paras else "")
+    paras = [x.strip() for x in re.split(r"\r?\n[ \t]*\r?\n", str(said or "")) if x.strip()]
+    if not paras:
+        return ""
+    li = len(paras) - 1
+    if (li >= 2 and not _LIST_PARA_RE.match(paras[li]) and not REPLY_ASKS_RE.search(paras[li])
+            and len(paras[li]) <= 160 and _LIST_PARA_RE.match(paras[li - 1])):
+        li -= 1
+    if li >= 1 and _LIST_PARA_RE.match(paras[li]):
+        while li >= 0 and _LIST_PARA_RE.match(paras[li]):
+            li -= 1
+        if li >= 0 and REPLY_ASKS_RE.search(paras[li]):
+            return paras[li]
+    return next((x for x in reversed(paras) if REPLY_ASKS_RE.search(x)), paras[-1])
 
 
 def reply_asking(ag, q):
@@ -4030,7 +4044,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    is_trust_ping = _mod("asks").is_trust_ping(kind, key)
+    q = None if (proactive or is_trust_ping) else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
     if q == "later":
         return None
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
@@ -4046,7 +4061,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             # A corrected publication answer belongs to the original commit and assignment, even during a rescan.
             key, ws = reuse["key"], [reuse["worktree_id"]]
             publication = {f: reuse.get(f) for f in (*_mod("decisions").FIELDS, "fs_generation")} | {"undo_of": reuse["id"]}
-    elif not (key or "").startswith("@undo:") and not _proactive_held_early(proactive, kind, text):
+    elif not is_trust_ping and not (key or "").startswith("@undo:") and not _proactive_held_early(proactive, kind, text):
         ws_targets = [*([key] if key and not key.startswith("@") else []), *ws]
         is_fs = bool(_full_send_of(ws_targets))
         try:  # before the lock: compose full context (model writer for non-verbatim, plain structured context for verbatim/fallback)

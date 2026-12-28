@@ -44,6 +44,12 @@ TICK_KINDS = decisions.TICK_KINDS  # kinds whose own answers the tick reads; any
 NEVER_AUTO = ("signoff", "merge-held", "goal", "asked", "promotion", "demotion")  # asked: you opened its answer window for it
 # Additional kinds Full send written questions never auto-answer (kept outside NEVER_AUTO so opt-in deadline defaults stay eligible).
 DIAL_GUARD_KINDS = frozenset({"keep-draft"})
+TRUST_PING_KINDS = frozenset({"trust-prompt", "trust"})
+
+
+def is_trust_ping(kind, key):
+    """True when a ping is a terminal trust prompt, which must never call the model writer or add options."""
+    return str(kind or "").strip().lower() in TRUST_PING_KINDS or str(key or "").startswith("@trust:")
 LOCAL_HOLD_STATES = frozenset({"diverged", "dirty", "rebase", "merging"})
 OVERRIDE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|discard|accept|delete)\b", re.I)
 PAST_GATE_RE = re.compile(r"\b(?:anyway|despite|bypass|override|skip|past)\b", re.I)  # with a push: the audit refuses it whoever asks
@@ -672,6 +678,8 @@ def compose(text, key, ws, kind, ask, auto_ok=False, *, never_auto=False, verbat
     import autonomy  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
+    if is_trust_ping(kind, key):
+        return None  # a trust prompt is answered in its terminal, even if the last scan predates it
     row = autonomy.resolve_row([*ws, key])
     if not row or not row.get("path") or ((row.get("agent") or {}).get("asking") or {}).get("kind") == "trust":
         return None  # a trust prompt is answered in its terminal

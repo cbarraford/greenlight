@@ -12643,13 +12643,16 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
       const rwyBody = await rp.textContent(".rwycard .rwybody");
       assert.ok(!/(?:^|\s)\d+[.)]…?\s*$/.test(rwyBody) && rwyBody.endsWith("…"), `Runway body must not end on bare number for ${style}, got: ${rwyBody}`);
     }
-    // Blank-line-separated list without asking.text still promotes the introducing question in Runway heading (never PR title),
-    // even when the last list item itself contains a "?".
-    for (const [label, blankList] of [
-      ["plain-items", "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Third option\n\n4. Fourth option"],
-      ["question-in-last-item", "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Drop the legacy hook (or defer it?)"],
+    // Blank-line-separated list promotes the introducing question in Runway heading (never PR title or last list item),
+    // whether asking.text is missing, built with real greenlight.reply_asking(), or pointing to a last list item containing "?".
+    const blankListQItem = "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Drop the legacy hook (or defer it?)";
+    for (const [label, blankList, askObj] of [
+      ["plain-items", "I audited the migration scripts.\n\nWhich of these should I do first?\n\n1. First option\n\n2. Second option\n\n3. Third option\n\n4. Fourth option", undefined],
+      ["question-in-last-item-no-meta", blankListQItem, undefined],
+      ["question-in-last-item-real-asking", blankListQItem, {agent: "codex", kind: "reply", text: realAsking(blankListQItem), cmd: ""}],
+      ["question-in-last-item-legacy-meta", blankListQItem, {agent: "codex", kind: "reply", text: "3. Drop the legacy hook (or defer it?)", cmd: ""}],
     ]) {
-      const pBlankList = {...guardPuck, agent: {...guardPuck.agent, last: blankList, asking: undefined}};
+      const pBlankList = {...guardPuck, agent: {...guardPuck.agent, last: blankList, asking: askObj}};
       await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pBlankList, t0 + 107]);
       assert.equal(await rp.textContent(".rwycard h2"), "Which of these should I do first?", `Blank-line list (${label}) keeps introducing question in Runway heading`);
     }

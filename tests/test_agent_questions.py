@@ -1193,3 +1193,6 @@ def test_waiting_action_closing_question_never_splits_abbrevs_dates_quotes_or_co
     inline_100 = f"{pad}Which item? 99. Keep legacy state 100. Drop legacy state"
     assert greenlight._closing_question(inline_100, 300) == "Which item?"
     assert not greenlight._clip_words("Which item? 99. Keep legacy state 100. Drop legacy state", 41).endswith("100.…")
+    # Blank-line-separated list whose last item contains "?" still returns the introducing question from ask_para()
+    blank_list_q = "Audited the scripts.\n\nWhich of these should I do first?\n\n1. Option A\n\n2. Option B (or defer it?)"
+    assert greenlight.ask_para(blank_list_q) == "Which of these should I do first?"

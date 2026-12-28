@@ -2179,14 +2179,26 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFoldedList, t0]);
     assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", `Queue .dqask promotes introducing ask for >420-char ${style} list`);
   }
-  // Blank-line-separated list without asking.text still shows introducing bold question in Decision Queue when hidden below fold,
-  // even when the last list item contains a "?".
+  // Blank-line-separated list shows introducing bold question in Decision Queue when hidden below fold,
+  // even when the last list item contains "?" and asking.text comes from real greenlight.reply_asking() or points to that last item.
   const blankListQ = `${longIntro}\n\nWhich of these should I do first?\n\n`
     + Array.from({length: 5}, (_, k) => `${k + 1}. Keep compatibility layer item ${k + 1} across every remote host and worker`).join("\n\n")
     + "\n\n6. Drop the legacy hook right now (or defer it?)";
-  const pBlankQ = {...guardPuck, name: "dq-blank-list", path: "/w/dq-blank-list", agent: {state: "waiting", type: "codex", last: blankListQ, since: t0 * 1000}};
-  await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pBlankQ, t0]);
-  assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", "Blank-line list with ? in last item still shows introducing .dqask in Queue");
+  const { execFileSync } = require("child_process");
+  const realBlankAsk = execFileSync("python3", [
+    "-c",
+    "import sys; sys.path.insert(0, 'scripts'); import greenlight; ag = {'type': 'codex', 'said': sys.argv[1]}; greenlight.reply_asking(ag, greenlight.ask_para(sys.argv[1])); print(ag['asking']['text'], end='')",
+    blankListQ,
+  ], {encoding: "utf8"});
+  for (const [tag, askObj] of [
+    ["none", undefined],
+    ["real", {kind: "reply", text: realBlankAsk}],
+    ["legacy-last-item", {kind: "reply", text: "6. Drop the legacy hook right now (or defer it?)"}],
+  ]) {
+    const pBlankQ = {...guardPuck, name: `dq-blank-${tag}`, path: `/w/dq-blank-${tag}`, agent: {state: "waiting", type: "codex", last: blankListQ, ...(askObj ? {asking: askObj} : {}), since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pBlankQ, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), "Which of these should I do first?", `Blank-line list (${tag}) with ? in last item shows introducing .dqask in Queue`);
+  }
 
   // Decision Queue expands a >300-char goal and all 8 >200-char verifier findings whole in place
   const longGoalQ = "LONG_GOAL_QUEUE_OPEN: Ensure every question Greenlight puts to the user — Full send or not — carries complete goal, stage, PR state, verifier findings, and the agent's whole message without ever cutting mid-sentence on Runway, Decision Queue, Answer Sheet, Overview cards, notifications, or the iPhone app, while keeping non-Full-send workspaces manual. LONG_GOAL_QUEUE_END.";
