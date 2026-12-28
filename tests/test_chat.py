@@ -7060,7 +7060,9 @@ def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
         for q in (f"Watch {ref}, or do you want to?", f"Watch {ref}, or that?", f"Watch {ref}, or yes?",
                   f"Watch {ref}, or both?", f"That, hold {ref}, or watch {ref}?", f"Do you want to, hold {ref}, or watch {ref}?",
                   f"Watch {ref}? Or that?", f"I can watch {ref}. Or may I?",
-                  f"Watch {ref} and should I?", f"Watch {ref}, or I can now?"):
+                  f"Watch {ref} and should I?", f"Watch {ref}, or I can now?",
+                  f"Watch {ref}, or this one?", f"Watch {ref}, or what about that?", f"Watch {ref}, or that too?",
+                  f"Which do you want, or watch {ref}?", f"If you want, or watch {ref}?", f"Which one, or watch {ref}?"):
             assert chat.head_bound(lead + q), q
     # a choice that names its own action, declines, or picks among the action's targets stays free
     for q in (
@@ -7068,7 +7070,9 @@ def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
         "Turn full send on for #42, #43, or both?", "Watch #42 or #43?", "Turn full send on for #42 and #43, or just #42?",
         "If you want, I can watch #42?", "Should I also watch #43?",
         "Which would you like: watch #42 or hold #42?", "Which should I watch: #42 or #43?",
-        "Which should I watch, #42 or #43?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
+        "Which should I watch, #42 or #43?",
+        "Would you like me to:\n- watch #42, or\n- hold #42?", "Should I (for now) watch #42?", "I can, if you want, watch #42.",
+        "I can watch #42 if you want me to.", "Should I watch #42 if you want me to?", "Watch #42 or #43? Or both?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
         "Watch #42, ok?", "Watch #42 today or tomorrow?",
         "Turn full send on for #42 and #43? Both, or just one?", "Do you want me to: watch #42, or hold it?",
     ):
@@ -7108,6 +7112,10 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "aaaa111 <- bbbb999. Approve !42?",
         "I reviewed aaaa111 (the previous head). bbbb999 just landed. Approve !42?",
         "I reviewed aaaa111, and then bbbb999 landed. Approve !42?",
+        "The old commit aaaa111 was reviewed, and bbbb999 just landed. Approve !42?",
+        "bbbb999 just landed and I haven't **reviewed** it yet. Approve !42?",
+        "I reviewed only _the old commit_. bbbb999 just landed. Approve !42?",
+        "The diff bbbb999 .. HEAD passed. Approve !42?",
         "The review covered aaaa111. bbbb999 just landed. Approve !42?",
         "Reviewed aaaa111. bbbb999 just landed. Approve !42?",
         "I'd reviewed aaaa111. bbbb999 just landed. Approve !42?",
@@ -7126,6 +7134,10 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
         "New head: bbbb999 (old: aaaa111). Approve !42?",
         "The new head is bbbb999 (previous head aaaa111). Approve !42?",
         "The new head is bbbb999 (base: main). Approve !42?",
+        "Your push landed at bbbb999. It didn't fail the lint check. Approve !42?",
+        "Your push landed at bbbb999. It didn't break the test. Approve !42?",
+        "Your push landed at bbbb999 -> CI green. Approve !42?",
+        "Your push landed at <bbbb999>. Approve !42?",
         "I reviewed bbbb999. No review comments left. Approve !42?",
         "Your push landed: bbbb999 -> main. Approve !42?",
         "aaaa111 -> bbbb999 -> main. Approve !42?",
@@ -7137,6 +7149,8 @@ def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas(
     ):
         assert chat._reply_reports_head(q, sha_b), q
     assert chat._reply_reports_head("The head moved bbbb999 -> aaaa111. Approve !42?", sha_a)
+    assert chat._reply_reports_head(
+        "I reviewed #43 at cccc333, and #42 replaced aaaa111 with bbbb999. Approve #42?", sha_b, target_ref="#42")
     t0 = time.monotonic()
     chat._reply_reports_head("not " * 8000 + "bbbb999 ->" * 4000 + " Approve !42?", sha_b)
     chat.head_bound("do you want to, " * 4000 + "watch #42?")
