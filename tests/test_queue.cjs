@@ -2040,8 +2040,10 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   await page.fill("#dq-reply", "half-typed answer");
   await page.evaluate(q => window.mc.decisions({pings: [q], approvals: []}), longPing);
   assert.deepEqual((await rows(page)).map(r => r.key).sort(), ["q:q-long", "w:guard-verifier-rm"], "half-typed draft keeps raw agent row visible");
+  assert.equal(await page.textContent(".dqbtn .badge"), "2", "bell badge counts both while queue draft holds raw row");
   await page.fill("#dq-reply", "");
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-long"], "clearing draft lets composed ping replace raw agent row immediately");
+  assert.equal(await page.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when queue draft is cleared");
   const before = await page.textContent("#dq .dqsel .dqx");
   assert.ok(before.startsWith("Goal: Guard verifiers") && !before.includes("QUEUE_TAIL_MARKER"));
   const beforeClipped = await page.evaluate(() => {
@@ -2118,11 +2120,18 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     const pOne = {...guardPuck, name: `one-para-${label}`, path: `/w/one-para-${label}`, agent: {state: "waiting", type: "codex", last: onePara, since: t0 * 1000}};
     await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pOne, t0]);
     assert.equal(await page.textContent("#dq .dqsel .dqask"), ending, `collapsed Decision Queue keeps 1-paragraph ${label} ask visible`);
+    const dqAskWeight = await page.locator("#dq .dqsel .dqask").evaluate(el => Number(getComputedStyle(el).fontWeight));
+    assert.ok(dqAskWeight >= 600, `.dqask must render with semibold weight, got ${dqAskWeight}`);
     assert.ok((await page.textContent("#dq .dqsel .dqx")).startsWith("ONE_PARA_QUEUE:"));
     await page.click("#dq .dqsel .rwyexp");
     assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Show more drops duplicate 1-paragraph ask heading");
     assert.equal(await page.textContent("#dq .dqsel .dqx"), onePara);
   }
+  // Short intro + 1,600-char closing paragraph keeps only the asking sentence in .dqask
+  const longClose = "Short intro.\n\n" + "Detailed explanation of every edge case checked in the patch. ".repeat(26) + "Should I switch?";
+  const pLongClose = {...guardPuck, name: "long-close-q", path: "/w/long-close-q", agent: {state: "waiting", type: "codex", last: longClose, since: t0 * 1000}};
+  await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pLongClose, t0]);
+  assert.equal(await page.textContent("#dq .dqsel .dqask"), "Should I switch?", "Long closing paragraph promotes only its asking sentence in Decision Queue");
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {

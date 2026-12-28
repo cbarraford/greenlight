@@ -1214,7 +1214,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .abox .shd small{font-size:var(--fs-2);font-weight:400;color:var(--text2)} .abox .shd small .el{color:var(--text3)}
 .abox .shd .afull,.achat .afull{display:flex;align-items:center;gap:var(--sp-1);padding:0;border:0;background:none;font:inherit;font-size:var(--fs-2);color:var(--text2)} .abox .shd .afull[aria-expanded=true] .ic{transform:rotate(90deg)}
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
-.aqhead{margin:0;font:var(--ds-type-body-strong);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
+.aqhead{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
 .actx,.dqctx{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-default)} .actx{margin-top:var(--ds-space-4)} .ctxl{color:var(--ds-fg-muted);font-weight:400} .ctxv{color:var(--ds-fg-default);font-weight:500}
 .sayexp{display:inline-flex;align-items:center;min-height:24px;padding:0 var(--ds-space-8);margin-top:var(--ds-space-2);margin-left:var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .sayexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .sayexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
@@ -1311,7 +1311,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .dqh .dqm{flex-shrink:0;max-width:40%}
 .dqb{display:flex;flex-direction:column;gap:var(--sp-2);padding-left:calc(12px + var(--sp-2))}
 .dqx{margin:0;font:var(--ds-type-body-copy);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
-.dqask{margin:0;font:var(--ds-type-body-strong);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere}
+.dqask{margin:0;font:var(--ds-type-strong);letter-spacing:var(--ds-type-strong-track);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere}
 pre.dqx{max-height:10lh;overflow:auto;font:var(--ds-type-code);padding:var(--sp-2);border-radius:var(--r-1);background:var(--card)}
 pre.dqx.full{max-height:none}
 .dqn{margin:0;font:var(--ds-type-caption);color:var(--text3);overflow-wrap:anywhere}
@@ -6158,20 +6158,39 @@ const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|re
 function closingAskOf(text, p){
   const s = String(text || "").trim();
   if (!s) return "";
-  const noUrl = x => x.replace(/https?:\/\/\S+/gi, "");
-  const isAsk = x => { const clean = noUrl(x).trim(); return !!clean && (clean.includes("?") || ASK_DIRECTIVE_RE.test(clean)); };
-  const kt = String(p?.agent?.asking?.text || "").trim();
-  if (kt && kt !== s && s.includes(kt) && isAsk(kt)) return kt;
-  const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
-  if (paras.length >= 2) {
-    for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
-      if (isAsk(paras[i])) return paras[i];
+  const cleanAsk = x => x.replace(/`[^`\n]*`/g, "").replace(/https?:\/\/\S+/gi, "").replace(/\?\./g, "");
+  const isAsk = x => { const clean = cleanAsk(x).trim(); return !!clean && (clean.includes("?") || ASK_DIRECTIVE_RE.test(clean)); };
+  const pickSent = block => {
+    const b = String(block || "").trim();
+    if (!b || !isAsk(b)) return "";
+    // Mask inline code spans when locating sentence boundaries so `?` or `.` inside backticks never splits a sentence.
+    const masked = b.replace(/`[^`\n]*`/g, m => " ".repeat(m.length));
+    const sents = [];
+    let start = 0;
+    for (const m of masked.matchAll(/(?<=[.!?])\s+/g)) {
+      const part = b.slice(start, m.index).trim();
+      if (part) sents.push(part);
+      start = m.index + m[0].length;
     }
-    return "";
+    const tail = b.slice(start).trim();
+    if (tail) sents.push(tail);
+    if (sents.length > 1) {
+      for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
+        if (isAsk(sents[i])) return sents[i];
+      }
+      return "";
+    }
+    return b;
+  };
+  const kt = String(p?.agent?.asking?.text || "").trim();
+  if (kt && kt !== s && s.includes(kt)) {
+    const fromKt = pickSent(kt);
+    if (fromKt && fromKt.length <= 500) return fromKt;
   }
-  const sentences = s.split(/(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
-  for (let i = sentences.length - 1; i >= Math.max(0, sentences.length - 2); i--) {
-    if (isAsk(sentences[i])) return sentences[i];
+  const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
+  for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
+    const found = pickSent(paras[i]);
+    if (found && found.length <= 500) return found;
   }
   return "";
 }
@@ -6179,14 +6198,7 @@ function agentHeadline(text, fallback, p){
   const s = String(text || "").trim();
   if (!s) return fallback;
   if (s.length <= 200 && !s.includes("\n")) return s;
-  const ask = closingAskOf(s, p);
-  if (ask) {
-    if (!ask.includes("\n")) return ask;
-    const sentences = ask.split(/(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
-    const picked = [...sentences].reverse().find(x => x.replace(/https?:\/\/\S+/gi, "").includes("?") || ASK_DIRECTIVE_RE.test(x));
-    return picked || ask;
-  }
-  return fallback;
+  return closingAskOf(s, p) || fallback;
 }
 function collapsibleNodes(text, key, limit, onToggle, cls = "rwybody"){
   const full = !!ui.fullAsk[key], clipped = clipProse(text, limit);
@@ -10105,8 +10117,8 @@ function dqDrafted(it, text){
   const was = String(ui.dq.drafts[it.id] || "").trim(), now = String(text || "").trim();
   ui.dq.drafts[it.id] = text; ui.dq.draftOf[it.id] = askSame(it);
   if (was && !now && it.tier === "agent") {
-    if (ui.dq.open) syncQueue();
-    else if (ui.view === "runway") { if (ui.rwyAsk === it.id) ui.rwyAsk = null; if (ui.rwyIn?.id === it.id) ui.rwyIn = null; renderMain(); }
+    if (ui.dq.open) { syncQueue(); topBar(ui.page ? [] : fsPucks()); }
+    else if (ui.view === "runway") { if (ui.rwyAsk === it.id) ui.rwyAsk = null; if (ui.rwyIn?.id === it.id) ui.rwyIn = null; render(); }
   }
 }
 const dqTold = (it, label) => { ui.dq.told[it.id] = {ask: askSame(it), label} };  // once it's on its way: one refused leaves the last one's record

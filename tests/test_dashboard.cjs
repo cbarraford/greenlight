@@ -12575,8 +12575,10 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     };
     await rp.evaluate(q => mc.decisions({pings: [q]}), richPing);
     assert.equal(await rp.textContent(".rwycard h2"), closing, "half-typed Runway draft keeps raw card visible");
+    assert.equal(await rp.textContent(".dqbtn .badge"), "2", "bell badge counts both while draft holds raw card");
     await rp.fill(".rwycard .rwyreply input", "");
     assert.equal(await rp.textContent(".rwyhead h1"), "One answer needed", "no duplicate raw+composed answer count after clearing draft");
+    assert.equal(await rp.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when Runway draft is cleared");
     assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card on draft clear");
     assert.equal(await rp.locator(".rwynext").count(), 0, "raw agent card is not duplicated under Next:");
     assert.match(await rp.textContent(".rwycard dl"), /Goal.*Distinct goal: keep verifier rm guards safe/);
@@ -12674,12 +12676,33 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.textContent(".sheet #aq"), giantPara);
 
   // Closing question over 300 chars still promotes to .aqhead when collapsed; non-question closing sign-off does not
-  const longQ = "LONG_QUESTION_HEAD: " + "Should we keep the existing fallback path, migrate every caller to the new schema, or split the rollout across two phases? ".repeat(4).trim();
-  assert.ok(longQ.length > 350);
+  const longQ = "LONG_QUESTION_HEAD: Should we keep the existing fallback path across all multi-host snapshots, migrate every caller to the normalized block schema in one pass, split the rollout across two phases behind a feature flag, or pause rollout until the benchmark confirms there is zero regression on narrow layouts?";
+  assert.ok(longQ.length > 300);
   const withLongQ = "LONG_Q_OPENING: " + "Detailed investigation context before the final question. ".repeat(30) + "\n\n" + longQ;
   await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withLongQ);
   assert.equal(await page.textContent(".sheet .aqhead"), longQ, "Closing question >300 chars stays visible as heading when collapsed");
+  const headWeight = await page.locator(".sheet .aqhead").evaluate(el => Number(getComputedStyle(el).fontWeight));
+  assert.ok(headWeight >= 600, `.aqhead must render with semibold/bold heading weight, got ${headWeight}`);
   assert.ok((await page.textContent(".sheet #aq")).startsWith("LONG_Q_OPENING:"));
+
+  // Short intro + 1,600-char closing paragraph: heading shows only the closing asking sentence, keeping Answer Sheet reply box in view at 480x900
+  const longLastPara = "Short intro.\n\n" + "Detailed explanation of every edge case checked in the patch. ".repeat(26) + "Should I switch?";
+  assert.ok(longLastPara.length > 1600);
+  await page.setViewportSize({width: 480, height: 900});
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, longLastPara);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Should I switch?", "Long closing paragraph promotes only its asking sentence");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longLastPara), "Should I switch?");
+  const replyBottom = await page.locator(".sheet #areply").evaluate(el => el.getBoundingClientRect().bottom);
+  assert.ok(replyBottom > 0 && replyBottom <= 900, `Answer Sheet reply box must stay in 480x900 viewport, got bottom=${replyBottom}`);
+  await page.setViewportSize({width: 1280, height: 800});
+
+  // Code containing ? (optional chaining / inline backticks) must not be promoted as a question or split a sentence inside backticks
+  const codeOptChain = "CODE_OPENING: " + "Refactored the workspace selector across all views. ".repeat(32) + "\n\nI replaced `p?.agent` and obj?.name with a shared helper.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, codeOptChain);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Code containing ? must not become heading");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), codeOptChain), "Fallback title");
+  assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? I logged `foo? bar`.", "Fallback title", null)), "Should I switch?");
+  assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? Tests passed. Build succeeded.", "Fallback title", null)), "Fallback title");
   const withSignoff = "SIGNOFF_OPENING: " + "Detailed status summary covering every changed file. ".repeat(32) + "\n\nWaiting on your review.";
   await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withSignoff);
   assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Non-question closing sign-off must not be promoted to heading");
