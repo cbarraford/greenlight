@@ -460,6 +460,7 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
 
 def _git_bytes(src: Path, *args: str) -> bytes:
     try:
+        # Disable user log.showSignature / log.diffMerges overrides so `_deleted_blobs`'s `git log -m --raw` stays 5-field rows
         p = subprocess.run(["git", "-C", str(src), "-c", "log.showSignature=false", "-c", "log.diffMerges=separate", *args],
                            capture_output=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -568,16 +569,12 @@ def _deleted_blobs(src: Path, sha: str, root: Path) -> dict[Path, set[_Blob]]:
         name_b = rest.rstrip(b"\0")
         if not sep or not name_b:
             continue
-        if name_b in seen:
-            rel = seen[name_b]
-            if rel is None:
-                continue
-        else:
-            rel = Path(os.fsdecode(name_b))
-            if rel.is_absolute() or ".." in rel.parts or bool(SKIP & set(rel.parts)) or os.path.lexists(root / rel):
-                seen[name_b] = None
-                continue
-            seen[name_b] = rel
+        if name_b not in seen:
+            cand = Path(os.fsdecode(name_b))
+            ignored = cand.is_absolute() or ".." in cand.parts or (SKIP & set(cand.parts)) or os.path.lexists(root / cand)
+            seen[name_b] = None if ignored else cand
+        if (rel := seen[name_b]) is None:
+            continue
         old_mode, new_mode, old_oid, new_oid, status = meta.lstrip(b"\n:").split()
         if status == b"D":
             was_deleted.add(rel)
@@ -585,6 +582,20 @@ def _deleted_blobs(src: Path, sha: str, root: Path) -> dict[Path, set[_Blob]]:
             if mode in _BLOB_MODES:
                 blobs.setdefault(rel, set()).add((mode == b"120000", oid.decode("ascii")))
     return {rel: blobs[rel] for rel in was_deleted if rel in blobs}
+
+
+def _unlink_replaced_symlinks(root: Path, base: Path) -> None:
+    """Remove symlinks in base at paths root will write: copytree fails with EEXIST on links and writes files through them."""
+    for p in root.rglob("*"):
+        if p.is_dir() and not p.is_symlink():
+            continue
+        rel = p.relative_to(root)
+        if SKIP & set(rel.parts) or rel.name == ".gitignore" or rel == Path("VERSION"):
+            continue
+        if any((base / par).is_symlink() for par in rel.parents if par != Path(".")):
+            continue
+        if (old := base / rel).is_symlink():
+            old.unlink(missing_ok=True)
 
 
 def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
@@ -617,14 +628,11 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
             _mark_copy(PARTIAL + sha)
-            for link in (p for p in root.rglob("*") if p.is_symlink()):  # copytree can't overwrite a link (EEXIST): the copy's goes first
-                with contextlib.suppress(FileNotFoundError):
-                    if (old := skill_path() / link.relative_to(root)).is_symlink():
-                        old.unlink()
-            shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
+            base = skill_path()
+            _unlink_replaced_symlinks(root, base)
+            shutil.copytree(root, base, symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
                                                      or n == "VERSION" and Path(d) == root])
-            base = skill_path()
             for rel, blobs in deleted.items():
                 if _copy_entry_blob(base, rel) in blobs:  # checked right before unlink so concurrent edits survive
                     (base / rel).unlink(missing_ok=True)

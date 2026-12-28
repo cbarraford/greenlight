@@ -472,6 +472,7 @@ def test_deploy_handles_signed_commits_diff_merges_config_and_non_utf8_history(e
     _git_at(src, "commit", "-qm", "add files")
     env["skill"].mkdir(parents=True)
     assert update.deploy(wait=1)["did"] == "deployed"
+    assert all((env["skill"] / n).exists() for n in ("scripts/signed_old.py", "scripts/signed_head.py", "scripts/merge_cfg.py"))
     # Commit a non-UTF-8 path into git history (without touching OS filenames) and remove it in the next commit
     oid = subprocess.run(["git", "-C", str(src), "hash-object", "-w", "--stdin"], input=b"# bad\n",
                          check=True, capture_output=True).stdout.strip()
@@ -507,6 +508,33 @@ def test_deploy_handles_signed_commits_diff_merges_config_and_non_utf8_history(e
     assert not (skill / "scripts" / "signed_old.py").exists()
     assert not (skill / "scripts" / "signed_head.py").exists()
     assert not (skill / "scripts" / "merge_cfg.py").exists()
+
+
+def test_deploy_replaces_destination_symlinks_before_cleanup(env):
+    src = _source_repo(env["tmp"] / "src")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    (src / "scripts" / "old_target.py").write_text("# relocated body\n")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "add old_target")
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    # Case 1: copy has dangling symlink new_target.py -> old_target.py while old_target.py is absent
+    (skill / "scripts" / "old_target.py").unlink()
+    (skill / "scripts" / "new_target.py").symlink_to("old_target.py")
+    # Repo moves old_target.py -> new_target.py unchanged, AND converts GEMINI.md symlink -> regular file while dropping AGENTS.md
+    (src / "scripts" / "new_target.py").write_text("# relocated body\n")
+    _git_at(src, "rm", "-q", "scripts/old_target.py", "AGENTS.md")
+    (src / "GEMINI.md").unlink()
+    (src / "GEMINI.md").write_text("# agents\n")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "move target and replace symlink with regular file")
+    assert update.deploy(wait=1)["did"] == "deployed"
+    assert not (skill / "scripts" / "new_target.py").is_symlink()
+    assert (skill / "scripts" / "new_target.py").read_text() == "# relocated body\n"
+    assert not os.path.lexists(skill / "scripts" / "old_target.py")
+    assert not (skill / "GEMINI.md").is_symlink() and (skill / "GEMINI.md").read_text() == "# agents\n"
+    assert not os.path.lexists(skill / "AGENTS.md")
 
 
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
