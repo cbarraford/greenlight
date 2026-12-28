@@ -329,7 +329,8 @@ import XCTest
                 c.fill(CGRect(x: frame.minX, y: frame.minY, width: 60, height: frame.height))
             }
         }
-        let clear = screen(.black, at: open), faint = screen(UIColor.black.withAlphaComponent(0.15), at: open), empty = screen(.white, at: open)
+        // `pale` is opaque: `fill` copies a see-through ink's alpha into the picture instead of mixing it with the white, and `contrast` reads that as black
+        let pale = UIColor.lightGray, clear = screen(.black, at: open), faint = screen(pale, at: open), empty = screen(.white, at: open)
         // Below the screen before the audit, in the open now: with a still or missing anchor (`moved` false) too, the picture decides
         for moved in [false, true] {
             XCTAssertFalse(readsWell(was: below, in: empty, now: open, in: faint, hittable: true, open: between, moved: moved), "faint words in view are the audit's to report, moved: \(moved)")
@@ -343,7 +344,7 @@ import XCTest
         XCTAssertTrue(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, open: between, moved: true))
         // In plain sight, wholly or mostly, but something stops a tap: still measured
         for now in [open, edge] {
-            let nowFaint = screen(UIColor.black.withAlphaComponent(0.15), at: now)
+            let nowFaint = screen(pale, at: now)
             XCTAssertFalse(readsWell(was: open, in: clear, now: now, in: nowFaint, hittable: false, open: between, moved: true), "faint words in sight at \(now.minY)")
             XCTAssertTrue(readsWell(was: open, in: clear, now: now, in: screen(.black, at: now), hittable: false, open: between, moved: true))
         }
