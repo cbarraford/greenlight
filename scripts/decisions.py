@@ -39,7 +39,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
@@ -596,43 +596,6 @@ def _pending_loop(r, rec, *, held=None):
             and (chosen(r) or {}).get("id") in ("park", "fresh"))
 
 
-_CHAT_STOPWORDS = frozenset({
-    "a", "all", "also", "an", "and", "any", "are", "as", "at", "be", "both", "but", "by", "can",
-    "could", "did", "do", "does", "either", "for", "from", "have", "i", "if", "in", "is", "it",
-    "its", "just", "me", "mr", "my", "no", "now", "of", "on", "one", "only", "or", "our",
-    "out", "please", "pr", "should", "so", "still", "that", "the", "them", "there", "these",
-    "they", "thing", "this", "those", "to", "up", "us", "want", "we", "what", "when", "where",
-    "which", "will", "with", "would", "yes", "you", "your",
-})
-# Keep direction, scope, quantifier, question, and possessive words in ordered prompt comparison so opposite/wider questions never collide.
-_CHAT_ORDERED_FILLER = _CHAT_STOPWORDS - frozenset({
-    "all", "and", "both", "from", "in", "my", "on", "one", "only", "or", "our", "out", "to", "up", "when", "where", "your",
-})
-_GENERIC_CHAT_OPTIONS = frozenset({
-    "yes", "no", "ok", "okay", "sure", "cancel", "skip", "continue", "proceed", "stop", "done",
-    "later", "ignore", "dismiss", "leave", "leave it", "never mind", "nevermind", "both",
-    "neither", "all", "none", "approve", "deny", "confirm", "retry", "keep", "drop", "wait", "hold",
-})
-_REMINDER_CUE_RE = re.compile(
-    r"\b(?:still\s+waiting\s+on\s+your\s+(?:call|answer|decision)|"
-    r"still\s+(?:open|waiting|pending|needs?\s+your\s+(?:call|answer|decision|input|go[- ]?ahead))|"
-    r"one\s+thing\s+still\s+open|open\s+question|as\s+asked|waiting\s+on\s+your\s+(?:call|answer|decision)|"
-    r"reminder)\b",
-    re.I,
-)
-_LEADING_ASK_RE = re.compile(
-    r"^(?:(?:are you )?ready to|(?:do you )?want me to|would you like me to|should i|can i) (?:go ahead(?: and)? )?",
-    re.I,
-)
-_TRAILING_NOT_ONLY_RE = re.compile(r",? not only (?:this|that|these|those) [a-z0-9_-]+$", re.I)
-_ANAPHORA_RE = re.compile(r"\b(?:it|its|them|their|this|that|these|those|either|both|which\s+one)\b", re.I)
-_CHOICE_PROMPT_RE = re.compile(r"\b(?:which|pick|choose|prefer|option|either)\b", re.I)
-_NUMBER_RE = re.compile(r"(?<![\w#!])(\d+(?:\.\d+)*)(?!\w)")
-_NEGATION_RE = re.compile(r"\b(?:not|don't|dont|never|without)\b(?!\s+only\b)", re.I)
-_PROMPT_REF_RE = re.compile(r"(?<![\w#!])([#!]\d+)(?!\d)")
-_MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\([^)\s\[\n]*\)")
-
-
 def _emit_outbox(ev: dict[str, Any]) -> bool:
     """Append an event to outbox.jsonl without importing greenlight.py. Returns True on success."""
     state = _state()
@@ -682,162 +645,8 @@ def _retire_outbox(
     return _emit_outbox(ev)
 
 
-def _strip_md(text: str) -> str:
-    plain = _MD_LINK_RE.sub(r"\1", text or "")
-    plain = re.sub(r"\*\*([^\n*]+)\*\*", r"\1", plain)
-    plain = re.sub(r"(?<!\w)\*([^\s*][^\n*]*?)\*(?!\w)", r"\1", plain)
-    return re.sub(r"[`_]", "", plain).strip()
-
-
-def _norm_chat_text(text: str) -> str:
-    plain = _strip_md(text).lower()
-    plain = re.sub(r"[^a-z0-9#!\s.*-]+", " ", plain)
-    return " ".join(plain.split())
-
-
 def _chat_asking_paragraph(text: str) -> str:
-    """Return the paragraph containing the asking sentence (excluding unrelated earlier paragraphs)."""
-    plain = _strip_md(text)
-    if not plain:
-        return ""
-    paras = [p.strip() for p in re.split(r"\n\s*\n+", plain) if p.strip()]
-    for para in reversed(paras):
-        if "?" in para:
-            return para
-    return paras[-1] if paras else plain
-
-
-def _chat_para_extra(para: str) -> str:
-    """Non-question sentences in the asking paragraph (e.g. target or scope lead-ins)."""
-    if not para or "?" not in para:
-        return ""
-    return " ".join(s.strip() for s in re.split(r"(?<=[.?!])\s+", para) if s.strip() and "?" not in s)
-
-
-def _chat_question_prompt(text: str) -> str:
-    """Extract the asking sentence(s) from a chat reply, ignoring unrelated status preambles."""
-    para = _chat_asking_paragraph(text)
-    if not para:
-        return ""
-    if "?" in para:
-        sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", para) if "?" in s]
-        if sents:
-            return " ".join(sents)
-    return para
-
-
-def _stem_token(tok: str) -> str:
-    for suf in ("ering", "ered", "ing", "ied", "ed", "ers", "er", "es", "s"):
-        if len(tok) > len(suf) + 3 and tok.endswith(suf):
-            return tok[:-len(suf)]
-    if len(tok) > 5 and tok.endswith("ery"):
-        return tok[:-1]
-    return tok
-
-
-def _chat_content_tokens(text: str) -> set[str]:
-    norm = _norm_chat_text(text)
-    tokens: set[str] = set()
-    for raw in norm.split():
-        tok = raw.strip(".-")
-        if tok and tok not in _CHAT_STOPWORDS:
-            tokens.add(_stem_token(tok))
-    return tokens
-
-
-def _chat_ordered_tokens(text: str) -> tuple[str, ...]:
-    """Ordered stemmed tokens keeping direction, quantifier, and scope words."""
-    norm = _norm_chat_text(text)
-    out: list[str] = []
-    for raw in norm.split():
-        tok = raw.strip(".-")
-        if tok and tok not in _CHAT_ORDERED_FILLER:
-            out.append(_stem_token(tok))
-    return tuple(out)
-
-
-_GENERIC_CHAT_OPTION_TOKENS: frozenset[str] = frozenset().union(*(_chat_content_tokens(w) for w in _GENERIC_CHAT_OPTIONS))
-
-
-def _explicit_targets_in(rec: dict[str, Any], haystack: str) -> set[str]:
-    targets = {m.group(1) for m in _PROMPT_REF_RE.finditer(haystack)}
-    ws_names: set[str] = set()
-    for item in [rec, *(rec.get("workspaces") or ())]:
-        if isinstance(item, dict) and isinstance(item.get("workspace"), str) and len(item["workspace"]) > 2:
-            ws_names.add(item["workspace"])
-    for ws in ws_names:
-        if re.search(rf"(?<![\w/.-]){re.escape(ws)}(?![\w/-])", haystack, re.I):
-            targets.add(f"ws:{ws.lower()}")
-    return targets
-
-
-class _ChatQuestion(NamedTuple):
-    norm_full: str
-    norm_para: str
-    norm_para_extra: str
-    norm_prompt: str
-    options: tuple[str, ...]
-    prompt_targets: frozenset[str]
-    context_targets: frozenset[str]
-    numbers: frozenset[str]
-    negated: bool
-    anaphoric: bool
-    choice_prompt: bool
-    has_cue: bool
-    prompt_seq: tuple[str, ...]
-    core_prompt_seq: tuple[str, ...]
-    prompt_tokens: frozenset[str]
-    core_prompt_tokens: frozenset[str]
-    para_extra_tokens: frozenset[str]
-    para_tokens: frozenset[str]
-    full_tokens: frozenset[str]
-    option_tokens: frozenset[str]
-
-
-def _parse_chat_question(rec: dict[str, Any]) -> _ChatQuestion:
-    text = str(rec.get("question") or "")
-    para = _chat_asking_paragraph(text)
-    para_extra = _chat_para_extra(para)
-    prompt = _chat_question_prompt(text)
-    has_cue = bool(_REMINDER_CUE_RE.search(text))
-    cue_free = " ".join(_REMINDER_CUE_RE.sub(" ", prompt).lstrip(" :-").split())
-    cue_free = _LEADING_ASK_RE.sub("", cue_free)
-    core_prompt = _TRAILING_NOT_ONLY_RE.sub("", cue_free.rstrip(" ?.!"))
-    opts = tuple(filter(None, (_norm_chat_text(str(o)) for o in (rec.get("options") or ()))))
-    opts_s = " ".join(opts)
-    prompt_targets = _explicit_targets_in(rec, prompt + " " + opts_s)
-    para_targets = _explicit_targets_in(rec, para + " " + opts_s)
-    context_targets = para_targets or _explicit_targets_in(rec, text + " " + opts_s)
-    cue_free_extra = _REMINDER_CUE_RE.sub(" ", para_extra)
-    norm_para_extra = " ".join(tok for raw in _norm_chat_text(cue_free_extra).split() if (tok := raw.strip(".-")))
-    cue_free_para = _REMINDER_CUE_RE.sub(" ", para)
-    cue_free_text = _REMINDER_CUE_RE.sub(" ", text)
-    return _ChatQuestion(
-        norm_full=_norm_chat_text(text),
-        norm_para=_norm_chat_text(para),
-        norm_para_extra=norm_para_extra,
-        norm_prompt=_norm_chat_text(cue_free),
-        options=opts,
-        prompt_targets=frozenset(prompt_targets),
-        context_targets=frozenset(context_targets),
-        numbers=frozenset(_NUMBER_RE.findall(cue_free)),
-        negated=bool(_NEGATION_RE.search(cue_free)),
-        anaphoric=bool(_ANAPHORA_RE.search(core_prompt)),
-        choice_prompt=bool(_CHOICE_PROMPT_RE.search(core_prompt)),
-        has_cue=has_cue,
-        prompt_seq=_chat_ordered_tokens(cue_free),
-        core_prompt_seq=_chat_ordered_tokens(core_prompt),
-        prompt_tokens=frozenset(_chat_content_tokens(cue_free)),
-        core_prompt_tokens=frozenset(_chat_content_tokens(core_prompt)),
-        para_extra_tokens=frozenset(_chat_content_tokens(cue_free_extra)),
-        para_tokens=frozenset(_chat_content_tokens(cue_free_para)),
-        full_tokens=frozenset(_chat_content_tokens(cue_free_text)),
-        option_tokens=frozenset(_chat_content_tokens(opts_s)),
-    )
-
-
-def _raw_chat_asking_paragraph(text: str) -> str:
-    """Raw asking paragraph preserving exact characters (e.g. wildcards/paths) with whitespace collapsed."""
+    """Return the asking paragraph with whitespace collapsed, preserving every symbol."""
     raw = (text or "").strip()
     if not raw:
         return ""
@@ -848,118 +657,28 @@ def _raw_chat_asking_paragraph(text: str) -> str:
     return " ".join((paras[-1] if paras else raw).split())
 
 
-def _same_exact_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
-    """True only when full question text, asking paragraph, and options are all verbatim identical (whitespace-collapsed)."""
+def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    """True only when full question text, asking paragraph, and options match verbatim after collapsing whitespace."""
     text_a = " ".join(str(old.get("question") or "").split())
     text_b = " ".join(str(new.get("question") or "").split())
     if not text_a or text_a != text_b:
         return False
-    para_a = _raw_chat_asking_paragraph(str(old.get("question") or ""))
-    para_b = _raw_chat_asking_paragraph(str(new.get("question") or ""))
+    para_a = _chat_asking_paragraph(str(old.get("question") or ""))
+    para_b = _chat_asking_paragraph(str(new.get("question") or ""))
     opts_a = tuple(" ".join(str(o).split()) for o in (old.get("options") or ()) if str(o).strip())
     opts_b = tuple(" ".join(str(o).split()) for o in (new.get("options") or ()) if str(o).strip())
     return bool(para_a and para_a == para_b and opts_a == opts_b)
 
 
-def _has_specific_option(opts: tuple[str, ...]) -> bool:
-    return any(any(t not in _GENERIC_CHAT_OPTION_TOKENS for t in _chat_content_tokens(opt)) for opt in opts)
-
-
-def _compatible_options(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
-    """Identical options, or unambiguous relabeled choices using only prompt/option/confirm-decline words."""
-    if qa.options == qb.options:
-        return True
-    if not qa.options or not qb.options or qa.anaphoric or qb.anaphoric or qa.choice_prompt or qb.choice_prompt:
-        return False
-    allowed_a = qa.prompt_tokens | qa.option_tokens | _GENERIC_CHAT_OPTION_TOKENS
-    allowed_b = qb.prompt_tokens | qb.option_tokens | _GENERIC_CHAT_OPTION_TOKENS
-    return qb.option_tokens <= allowed_a and qa.option_tokens <= allowed_b
-
-
-def _context_targets_conflict(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
-    """True when both replies name context targets with differing PR/MR refs (ignoring a one-sided workspace name)."""
-    a, b = qa.context_targets, qb.context_targets
-    if not a or not b:
-        return False
-    refs_a = {t for t in a if not t.startswith("ws:")}
-    refs_b = {t for t in b if not t.startswith("ws:")}
-    return refs_a != refs_b if (refs_a or refs_b) else a != b
-
-
-def _asking_paragraphs_agree(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
-    """Require asking paragraphs to agree for every non-exact match (no trigger-word or content-word-count gates)."""
-    if _context_targets_conflict(qa, qb):
-        return False
-    if (qa.anaphoric or qb.anaphoric) and not qa.norm_para_extra and not qb.norm_para_extra:
-        if not (qa.full_tokens & qb.full_tokens) or qb.full_tokens != qa.full_tokens:
-            return False
-    return qa.norm_para_extra == qb.norm_para_extra
-
-
-def _anaphoric_reminder_match(qa: _ChatQuestion, qb: _ChatQuestion) -> bool:
-    """Match an anaphoric question against a concrete reminder that expands its pronoun without changing scope."""
-    if not qa.anaphoric or qb.anaphoric or _context_targets_conflict(qa, qb):
-        return False
-    if qa.prompt_tokens and qa.prompt_tokens <= qb.core_prompt_tokens:
-        if qb.core_prompt_seq != qb.prompt_seq and "every" not in qb.core_prompt_tokens:
-            return False
-        return (qb.para_extra_tokens | qb.core_prompt_tokens) <= qa.para_tokens and _compatible_options(qa, qb)
-    if qb.has_cue and len(qa.options) >= 2 and qa.options == qb.options and _has_specific_option(qa.options):
-        option_grounding = ((qa.option_tokens - qa.prompt_tokens) - _GENERIC_CHAT_OPTION_TOKENS) & qb.core_prompt_tokens
-        extra_shared = qa.para_extra_tokens & qb.para_extra_tokens
-        if not option_grounding or (len(extra_shared) >= 2 and (qa.para_extra_tokens - qb.para_extra_tokens) and (qb.para_extra_tokens - qa.para_extra_tokens)):
-            return False
-        body_shared = ((qa.para_tokens | qa.option_tokens) & qb.para_tokens) - _GENERIC_CHAT_OPTION_TOKENS
-        return len(body_shared) >= 2 and (len(body_shared - qa.option_tokens) >= 1 or len(body_shared) >= 3)
-    return False
-
-
-def same_chat_question(old: dict[str, Any], new: dict[str, Any]) -> bool:
-    """Whether two chat questions in the same chat ask the same pending question (open-card dedup only).
-
-    Requires matching explicit prompt targets, numbers, negation, ordered prompt tokens, and agreeing asking
-    paragraphs for every non-exact match (never relying on trigger words or content-word counts). Queued and
-    mid-turn answer carryover use `_same_exact_chat_question` instead.
-    """
-    if _same_exact_chat_question(old, new):
-        return True
-    qa, qb = _parse_chat_question(old), _parse_chat_question(new)
-    if (qa.prompt_targets or qb.prompt_targets) and qa.prompt_targets != qb.prompt_targets:
-        if not (qa.anaphoric and not qb.anaphoric and not qa.prompt_targets
-                and qa.context_targets == qb.prompt_targets
-                and qb.core_prompt_tokens <= (qa.prompt_tokens | qa.context_targets)):
-            return False
-    if qa.numbers != qb.numbers or qa.negated != qb.negated:
-        return False
-    exact_prompt = bool(qa.norm_prompt and qa.norm_prompt == qb.norm_prompt and len(qa.norm_prompt.split()) >= 2)
-    same_seq = bool(len(qa.prompt_seq) >= 2 and qa.prompt_seq == qb.prompt_seq)
-    seq_a = qa.core_prompt_seq if qa.has_cue else qa.prompt_seq
-    seq_b = qb.core_prompt_seq if qb.has_cue else qb.prompt_seq
-    # Only strip a trailing ', not only this/that <noun>' on a cue-bearing reminder when the base prompt already states universal scope ('every').
-    qualifier_stripped = (qa.has_cue and qa.core_prompt_seq != qa.prompt_seq) or (qb.has_cue and qb.core_prompt_seq != qb.prompt_seq)
-    same_core_reminder = bool(
-        (qa.has_cue or qb.has_cue) and len(seq_a) >= 2 and seq_a == seq_b
-        and (not qualifier_stripped or ("every" in qa.core_prompt_tokens and "every" in qb.core_prompt_tokens))
-    )
-    if exact_prompt or same_seq or same_core_reminder:
-        if not _compatible_options(qa, qb):
-            return False
-        if (qa.anaphoric or qb.anaphoric) and qa.options != qb.options:
-            return False
-        return _asking_paragraphs_agree(qa, qb)
-    return _anaphoric_reminder_match(qa, qb)
-
-
 def _supersede_chat_duplicates(recs: list[dict[str, Any]], target: dict[str, Any], *, reason: str = "superseded") -> list[str]:
-    """Close any other open chat question in the same chat that asks the same thing as `target`."""
+    """Close any other open chat question in the same chat that asks the exact same question as `target`."""
     closed_ids: list[str] = []
     now_ts = int(time.time())
     chat = target.get("chat")
-    target_idx = next((i for i, r in enumerate(recs) if r is target), len(recs))
-    for idx, r in enumerate(recs):
+    for r in recs:
         if r is target or r.get("via") != "chat" or r.get("chat") != chat or not is_open(r):
             continue
-        if same_chat_question(r, target) and (idx < target_idx or same_chat_question(target, r)):
+        if same_chat_question(r, target):
             r["closed"] = reason
             r["closed_ts"] = now_ts
             if reason == "superseded":
@@ -982,7 +701,7 @@ def chat_already_answered(text: str, *, chat: str | None = None, since: float,
     for r in load():
         if (r.get("via") == "chat" and r.get("chat") == chat and r.get("answer") is not None
                 and (not exclude_id or r.get("id") != exclude_id)
-                and _answered_at(r) >= since and _same_exact_chat_question(r, probe)):
+                and _answered_at(r) >= since and same_chat_question(r, probe)):
             return True
     return False
 
@@ -1147,7 +866,7 @@ def _follow_superseded_chat(recs, rec, chat):
             return None
         seen.add(nxt_id)
         cur = by_id.get(nxt_id)
-    if cur is None or not is_open(cur) or not _same_exact_chat_question(rec, cur):
+    if cur is None or not is_open(cur) or not same_chat_question(rec, cur):
         return None
     return cur
 

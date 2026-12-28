@@ -1278,33 +1278,12 @@ final class Core: ObservableObject {
         else { send("(Replying to your notification: \"\(about)\")\n\(text)", shown: text) }
     }
 
-    private static let chatLinkRe = try! NSRegularExpression(pattern: #"\[([^\[\]\n]*)\]\([^)\s]*\)"#)
-    private static let chatNonWordRe = try! NSRegularExpression(pattern: #"[^a-z0-9#!\s.-]+"#)
-    private static let chatChoicePromptRe = try! NSRegularExpression(pattern: #"\b(?:which|pick|choose|prefer|option|either|it|that|this|them|those|both)\b"#, options: .caseInsensitive)
-    private static let chatGenericOpts: Set<String> = [
-        "yes", "no", "ok", "okay", "sure", "cancel", "skip", "continue", "proceed", "stop", "done",
-        "later", "ignore", "dismiss", "leave", "it", "never", "mind", "nevermind", "both", "neither",
-        "all", "none", "approve", "deny", "confirm", "retry", "keep", "drop", "wait", "hold",
-    ]
-
     private static func normChatText(_ text: String) -> String {
-        let ns = text as NSString
-        let unlinked = chatLinkRe.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
-        let low = unlinked.replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "*", with: "")
-            .replacingOccurrences(of: "_", with: "")
-            .lowercased()
-        let lns = low as NSString
-        let cleaned = chatNonWordRe.stringByReplacingMatches(in: low, range: NSRange(location: 0, length: lns.length), withTemplate: " ")
-        return cleaned.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func normChatOptions(_ options: [String]) -> [String] {
         options.map(normChatText).filter { !$0.isEmpty }
-    }
-
-    private static func collapseSpaces(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func chatAskingParagraph(_ text: String) -> String {
@@ -1312,33 +1291,15 @@ final class Core: ObservableObject {
         let paras = normalized.components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        return collapseSpaces(paras.last(where: { $0.contains("?") }) ?? paras.last ?? text)
+        return normChatText(paras.last(where: { $0.contains("?") }) ?? paras.last ?? text)
     }
 
-    /// Verbatim full text, asking paragraph, and options match (whitespace-collapsed only, preserving wildcards/punctuation) for carrying over mid-turn answers.
-    static func sameVerbatimChatQuestion(_ a: Question, _ b: Question) -> Bool {
-        let fullA = collapseSpaces(a.text), fullB = collapseSpaces(b.text)
-        guard !fullA.isEmpty, fullA == fullB else { return false }
-        let paraA = chatAskingParagraph(a.text), paraB = chatAskingParagraph(b.text)
-        let optsA = a.options.map(collapseSpaces).filter { !$0.isEmpty }
-        let optsB = b.options.map(collapseSpaces).filter { !$0.isEmpty }
-        return !paraA.isEmpty && paraA == paraB && optsA == optsB
-    }
-
-    /// Exact normalized text + compatible options match for legacy/offline chat duplicates; reworded matching uses the host's authoritative `superseded_question_ids`.
+    /// Exact full text, asking paragraph, and options match (whitespace-collapsed only, preserving every symbol).
     static func sameExactChatQuestion(_ a: Question, _ b: Question) -> Bool {
         let fullA = normChatText(a.text), fullB = normChatText(b.text)
         guard !fullA.isEmpty, fullA == fullB else { return false }
-        let optsA = normChatOptions(a.options), optsB = normChatOptions(b.options)
-        if optsA == optsB { return true }
-        guard !optsA.isEmpty, !optsB.isEmpty else { return false }
-        let ns = fullA as NSString
-        guard chatChoicePromptRe.firstMatch(in: fullA, range: NSRange(location: 0, length: ns.length)) == nil else { return false }
-        let promptWords = Set(fullA.split(whereSeparator: \.isWhitespace).map(String.init))
-        let wordsA = Set(optsA.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) })
-        let wordsB = Set(optsB.flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) })
-        return wordsB.isSubset(of: promptWords.union(wordsA).union(chatGenericOpts))
-            && wordsA.isSubset(of: promptWords.union(wordsB).union(chatGenericOpts))
+        let paraA = chatAskingParagraph(a.text), paraB = chatAskingParagraph(b.text)
+        return !paraA.isEmpty && paraA == paraB && normChatOptions(a.options) == normChatOptions(b.options)
     }
 
     /// Retires open questions matching `predicate`, clearing away holds, replying state, and retracting their banners.
@@ -2435,7 +2396,7 @@ final class Core: ObservableObject {
                 !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
                     && ($0.answeredAt ?? .distantPast) >= r.start
                     && sameHost(askedOn($0), r.runHost)
-                    && Self.sameVerbatimChatQuestion($0, q)
+                    && Self.sameExactChatQuestion($0, q)
             }
             if answeredMidTurn {
                 m.options = []

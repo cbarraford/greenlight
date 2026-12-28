@@ -814,21 +814,22 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           mappedDistinctly && sameNewSent && (dismissed?["decision_id"] as? String) == "feed-cafe"
           && (dismissed?["ordinal"] as? Int) == 1 && dupRetired)
 
-    // Repeated follow-up Chief replies (reworded verifiers & data-recovery cases) supersede the older open copy and retract its banner
+    // Exact repeat of a chat question supersedes the older open copy and retracts its banner; reworded copies stay separate
     mainC.questions = []; mainC.retractedBannerIDs = []; mainC.lastBanner = nil
     let prevQuietRetire = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
     let prevPopoverShown = mainC.popoverShown; mainC.popoverShown = { false }
     var changedHits = 0
     mainC.onQuestionsChanged = { changedHits += 1 }
     let rVer1 = Run("status", on: host)
+    let exactVerText = "Started a fresh agent in fix-pr-lookup.\n\nShould I also dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No"
     mainC.finish(rVer1, ok: true,
-                 text: "Started a fresh agent in fix-pr-lookup.\n\nThat safety rule only covers this agent. Should I also dispatch a fix so every verifier gets it?\nOptions: Yes, fix the verifiers | No",
+                 text: exactVerText,
                  questionStatus: "saved", questionID: "ver-copy-1")
     let qVer1 = mainC.waiting.last
     let ver1Banner = mainC.lastBanner?["bannerID"] as? String ?? ""
     let rVer2 = Run("follow-up", on: host)
     mainC.finish(rVer2, ok: true,
-                 text: "Got it, no recovery.\n\nOne thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\nOptions: Yes, fix the verifiers | No",
+                 text: "Started a fresh agent in fix-pr-lookup.\n\nShould I also dispatch a fix so every verifier gets  the safety rule?\nOptions: Yes, fix the verifiers | No",
                  questionStatus: "saved", questionID: "ver-copy-2",
                  supersededQuestionIDs: ["ver-copy-1"])
     let ver1Superseded = mainC.questions.first { $0.id == qVer1?.id }?.answer == "(superseded)"
@@ -844,15 +845,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let prevQuietMid = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
     let prevPopMid = mainC.popoverShown; mainC.popoverShown = { false }
     mainC.finish(rVer3, ok: true,
-                 text: "Got it, no recovery.\n\nOne thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\nOptions: Yes, fix the verifiers | No",
+                 text: exactVerText,
                  questionStatus: "saved", questionID: "ver-copy-3",
                  supersededQuestionIDs: ["ver-copy-2"])
     let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
     mainC.finish(rVer3Reword, ok: true,
                  text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
-                 questionStatus: "saved", questionID: "ver-copy-3b",
-                 supersededQuestionIDs: ["ver-copy-2"])
+                 questionStatus: "saved", questionID: "ver-copy-3b")
     let midTurnRewordKeptOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-3b"
     mainC.questions = []
     // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
@@ -864,11 +864,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
     let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
-    // Relabeled options on identical unambiguous question supersede locally; distinct choice prompts stay open
+    // Different options on the same prompt stay independently open (exact repeats only)
     mainC.questions = []
     mainC.finish(Run("relabel-1", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "rl-1")
     mainC.finish(Run("relabel-2", on: host), ok: true, text: "Merge #10?\nOptions: Merge | Hold", questionStatus: "saved", questionID: "rl-2")
-    let relabelledDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "rl-2"
+    let relabelledKeptSeparate = mainC.waiting.count == 2
     // Delayed remote resolve_record arriving during a new turn does NOT set local answeredAt and must NOT suppress a fresh backend-saved question
     mainC.questions = []
     mainC.finish(Run("delay-1", on: host), ok: true, text: "Deploy canary?\nOptions: Yes | No", questionStatus: "saved", questionID: "dl-1")
@@ -888,35 +888,41 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rInFlight, ok: true, text: "Fix verifiers?\nOptions: Yes, fix | No",
                  questionStatus: "saved", questionID: "qf-3", supersededQuestionIDs: ["qf-2"])
     let queuedFailedReopened = mainC.waiting.contains { $0.id == qf2.id } && mainC.questions.first { $0.id == qf2.id }?.answer == nil
-    // Failed queued chat answer when successor has RELABELLED options (Q3 stays open): Q2 must stay closed "(superseded)" instead of reopening beside Q3
-    mainC.questions = []; mainC.queue = []
-    mainC.finish(Run("qrel-0", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "qr-2")
-    let qr2 = mainC.waiting.first!
-    let rInFlightRel = Run("qrel-1", on: host)
-    mainC.run = rInFlightRel
-    responder = { _, _, _ in (["{\"e\":\"done\",\"ok\":false,\"text\":\"usage limit\"}"], 0) }
-    mainC.answer(qr2, "Yes", send: true)  // queued because mainC.run != nil
-    mainC.ping(#"{"ts": 1798406250, "resolve_record": "qr-2", "reason": "superseded", "superseded": true, "superseded_by": "qr-3"}"#)
-    mainC.finish(rInFlightRel, ok: true, text: "Merge #10?\nOptions: Merge | Hold",
-                 questionStatus: "saved", questionID: "qr-3", supersededQuestionIDs: ["qr-2"])
-    let relabelledFailedKeptSingleOpen = mainC.waiting.count == 1
-        && mainC.waiting.first?.decisionID == "qr-3"
-        && mainC.questions.first { $0.id == qr2.id }?.answer == "(superseded)"
-    // Distinct questions remain independently open
-    mainC.questions = []
-    mainC.finish(Run("q-a", on: host), ok: true, text: "Merge #10?\nOptions: Yes, merge it | No", questionStatus: "saved", questionID: "aa-1")
-    mainC.finish(Run("q-b", on: host), ok: true, text: "Merge #11?\nOptions: Yes, merge it | No", questionStatus: "saved", questionID: "bb-1")
-    let distinctKept = mainC.waiting.count == 2
-    // Data-recovery example: host sends supersededQuestionIDs so Swift supersedes the older copy cleanly without duplicating fuzzy heuristics
+    // Distinct, reworded, and symbol-differing questions must ALL remain independently open in the app
+    let separatePairs: [(String, String)] = [
+        ("Merge #10?\nOptions: Yes, merge it | No", "Merge #11?\nOptions: Yes, merge it | No"),
+        ("fix-auth is stuck. Should I nudge it?\nOptions: Restart agent | No",
+         "Still open: fix-billing is stuck. Should I restart the agent?\nOptions: Restart agent | No"),
+        ("hedwig and harry are full. Should I clean them?\nOptions: Yes | No",
+         "Should I clean hedwig?\nOptions: Yes | No"),
+        ("Staging is up but production is down. Should I restart it?\nOptions: Yes | No",
+         "Should I restart staging?\nOptions: Yes | No"),
+        ("Delete branch fix-auth?\nOptions: Yes | No",
+         "Delete branch fix-auth*?\nOptions: Yes | No"),
+        ("Delete ~/tmp?\nOptions: Yes | No",
+         "Delete /tmp?\nOptions: Yes | No"),
+        ("Set timeout to -1?\nOptions: Yes | No",
+         "Set timeout to 1?\nOptions: Yes | No"),
+        ("Fix the C++ parser?\nOptions: Yes | No",
+         "Fix the C parser?\nOptions: Yes | No"),
+    ]
+    var distinctKept = true
+    for (idx, pair) in separatePairs.enumerated() {
+        mainC.questions = []
+        mainC.finish(Run("sep-\(idx)-a", on: host), ok: true, text: pair.0, questionStatus: "saved", questionID: "sep-\(idx)-a")
+        mainC.finish(Run("sep-\(idx)-b", on: host), ok: true, text: pair.1, questionStatus: "saved", questionID: "sep-\(idx)-b")
+        if mainC.waiting.count != 2 { distinctKept = false }
+    }
+    // Host-sent supersededQuestionIDs still retires the named older copy cleanly
     mainC.questions = []
     mainC.finish(Run("rec-1", on: host), ok: true,
-                 text: "The deleting has stopped. Do you need either of those back?\nOptions: Yes, try to recover | No, I don't need them",
+                 text: "Delete old build caches?\nOptions: Yes | No",
                  questionStatus: "saved", questionID: "rec-copy-1")
     mainC.finish(Run("rec-2", on: host), ok: true,
-                 text: "OK, leaving abc1234 unpushed. #99 waits for the split to merge.\n\nThe deleted files still need your call. Do you need archive-a or disk.img recovered?\nOptions: Yes, try to recover | No, I don't need them",
+                 text: "Delete old build caches?\nOptions: Yes | No",
                  questionStatus: "saved", questionID: "rec-copy-2",
                  supersededQuestionIDs: ["rec-copy-1"])
-    let recoveryDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "rec-copy-2"
+    let exactRepeatDeduped = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "rec-copy-2"
     // MsgView closed answer presentation + Inbox sections (chat resolved excluded from autoCleared, superseded excluded from answered)
     let pDismiss = MsgView.closedAnswerPresentation("(dismissed)")
     let pSuper = MsgView.closedAnswerPresentation("(superseded)")
@@ -953,8 +959,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
     check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
-          && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledDeduped && delayedDidNotSuppressFresh && queuedFailedReopened && relabelledFailedKeptSingleOpen
-          && distinctKept && recoveryDeduped
+          && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledKeptSeparate && delayedDidNotSuppressFresh && queuedFailedReopened
+          && distinctKept && exactRepeatDeduped
           && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
     mainC.msgs.append(msgWithOpts)
