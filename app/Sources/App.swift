@@ -2063,8 +2063,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.termSaveWork.removeValue(forKey: wid)?.cancel()
             self.lastSavedTermStateData.removeValue(forKey: wid)
             self.pendingPalette[wid] = nil
-            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.closingTermWins.remove(wid); self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil; self.termBadges[wid] = nil
-            let n = self.termBadges.values.reduce(0, +); NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+            self.paintedWebs.remove(ObjectIdentifier(web)); self.termWins[wid] = nil; self.closingTermWins.remove(wid); self.paneReplay.forget(wid, open: Set(self.termWins.keys)); self.pendingTermLaunch[wid] = nil; self.pendingFloor[wid] = nil; self.floors[wid] = nil; self.floorGo[ObjectIdentifier(w)] = nil;
             ud.set((ud.array(forKey: "termWindows") as? [[String: Any]] ?? []).filter { $0["id"] as? Int != wid }, forKey: "termWindows")
             let url = self.termState(wid)
             self.termSaveQ.sync { try? FileManager.default.removeItem(at: url) }  // behind a write already queued, never before it
@@ -2809,7 +2808,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
-    var termLoaded = false, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
+    var termLoaded = false, tunnels: [String: Process] = [:]
     /// Open in editor's app: Settings › General › Editor's pick, else the first installed (the list is cached off MainActor in `termMetadata` with 60s TTL).
     func editorApp() -> (bid: String, url: URL, name: String)? {
         TermMetadataCache.pickEditor(termMetadata.cachedEditors(), greenlight.editor).map { ($0.bid, $0.url, $0.name) }

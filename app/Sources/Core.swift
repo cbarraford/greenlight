@@ -2405,7 +2405,7 @@ final class Core: ObservableObject {
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
-            if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
+            if chatVisible || r.stopping || r.checkIn { q.deferredToRound = true }  // no banner posted (chat already open, or an idle suggestion): never light menu bar needs-you (#650)
             let supersededSet = Set(supersededQuestionIDs)
             let answeredMidTurn = questions.contains {
                 !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
@@ -2463,12 +2463,16 @@ final class Core: ObservableObject {
                 [spoken, parts.detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
             let notifyWs = chatQ?.targetWorkspaces ?? st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             if r.delivery != "board" && inOwnScope(workspaces: notifyWs, pingHost: r.runHost) { missed += 1 }
-            let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
+            let approve = m.approvals.contains(where: \.runnable)
+            let title = r.watch ? "\(name) asks" : approve ? "Needs your approval: \(r.question.prefix(60))" : ok ? "Done: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
             let allowReply = !st.questionExpired && !suppressedRepeat
-            notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
-                   reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
-                   pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: (r.checkIn || r.watch) && chatQ?.inQueue == true,
-                   workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
+            // A finished reply or an idle suggestion is news: Center has it. Only what can't go on without you interrupts.
+            if !r.checkIn && (r.watch || chatQ != nil || approve || !ok) {
+                notify(title: title, body: String(said.prefix(240)), subtitle: r.watch ? nil : fmt(m.duration),
+                       reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
+                       pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: r.watch && chatQ?.inQueue == true,
+                       workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
+            }
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
@@ -3246,7 +3250,7 @@ final class Core: ObservableObject {
         return due
     }
 
-    /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
+    /// Checks whether a scheduled round slot is due; fires at most once per slot, and only sets `pendingRound`.
     @discardableResult
     func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
         let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
@@ -3268,10 +3272,7 @@ final class Core: ObservableObject {
         lastRoundSlot = due.slotKey; deskCaughtUp = true  // fired: the launch's slot is spent
         setDeskSettled(base: deskSettledBase - baseIn, baseTs: deskSettledBaseTs, times: settledTimes.filter { $0 >= cutoff })
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
-        pendingRound = state
-        let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
-        notify(title: name, body: body, subtitle: nil, reply: false, id: "round:\(due.slotKey)",
-               delivery: "banner", pingKind: "round", roundMeta: ["slot": due.slotKey, "settled": settled], now: now, calendar: calendar)
+        pendingRound = state  // the menu bar and Center say so; no notification
         return state
     }
 
@@ -3353,20 +3354,17 @@ final class Core: ObservableObject {
                             spoken: server.empty ? mac.spoken : "\(server.spoken) On this Mac: \(mac.spoken)", empty: false)
     }
 
-    /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.
+    /// Delivers a brief/handoff to Center's chat, with no notification, and optionally speaks it on the voice stage.
     func deliverBrief(_ payload: BriefPayload, slot: String, now: Date = Date(), calendar: Calendar = .current) {
         let md = payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !md.isEmpty else { return }
         msgs.append(Msg(.greenlight, md))
         if !popoverShown() { missed += 1 }
         let isMorning = payload.kind == "morning"
-        let title = isMorning ? "\(name): Morning brief" : "\(name): End-of-day handoff"
         let body = payload.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? String(md.prefix(160))
             : payload.headline
         let pk = isMorning ? "morning-brief" : "eod-handoff"
-        notify(title: title, body: body, subtitle: nil, reply: false, id: "brief:\(slot)",
-               delivery: "banner", pingKind: pk, now: now, calendar: calendar, openChat: true)
         let quietOrAway = ud.bool(forKey: "quiet") || awayHoursConfig.shouldHold(pingKind: pk, at: now, calendar: calendar)
         if speakBriefs && !quietOrAway && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             voice.presentBrief(title: body, markdown: md, spoken: payload.spoken)

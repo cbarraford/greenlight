@@ -175,12 +175,10 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let repeatRound = c.checkRound(now: utc(2026, 12, 14, 8, 35), calendar: cal)
     let dqPings = (c.decisions["pings"] as? [[String: Any]]) ?? []
     let dqRound = c.decisions["round"] as? [String: Any]
-    check("desk round: fires at 08:30 with exact count and settled, deduplicates slot, spends no banner budget, exposes kind+round in decisions",
+    check("desk round: fires at 08:30 with exact count and settled, deduplicates slot, posts no banner, exposes kind+round in decisions",
           beforeRound == nil
           && atRound?.n == 2 && atRound?.settled == 2
-          && roundBanner?["text"] as? String == "Round: 2 decisions, 2 settled without you"
-          && roundBanner?["pingKind"] as? String == "round"
-          && ((roundBanner?["round"] as? [String: Any])?["settled"] as? Int == 2)
+          && roundBanner == nil && c.pendingRound?.n == 2 && c.pendingRound?.settled == 2
           && repeatRound == nil
           && c.deskSettledSinceLastRound == 0
           && c.bannerBudgetUsed(on: utc(2026, 12, 14, 8, 30), calendar: cal) == 0
@@ -296,7 +294,7 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let waitedOut = c.checkRound(now: utc(2026, 12, 16, 8, 43).addingTimeInterval(Core.deskReadyWait), calendar: cal)
     check("desk round: a launch waits for the board before announcing or emptying a slot, then catches up with every workspace",
           early == nil && untouched && stillWaiting == nil && caughtUp?.n == 3 && caughtUp?.slot == "2026-12-16 08:30"
-          && (c.lastBanner?["text"] as? String) == "Round: 3 decisions, 0 settled without you" && waitedOut?.n == 3)
+          && c.lastBanner == nil && c.pendingRound?.n == 3 && waitedOut?.n == 3)
     // Past the wait with a host still out, an empty board isn't known empty: the slot stays open for its workspaces (review)
     c.lastRoundSlot = ""; c.emptySlot = ""; c.pucks = []
     let outEmpty = c.checkRound(now: utc(2026, 12, 16, 8, 50), calendar: cal)

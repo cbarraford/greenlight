@@ -329,6 +329,26 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     check("#650 Core.finish(): defers chat questions when popoverShown or r.stopping without posting banner or lighting needs-you",
           openPopDeferred && stopDeferred)
 
+    // Silence is the promise: a finished reply and an idle check-in are news Center holds; only a turn that can't go on without you banners
+    func ended(_ r: Run, ok: Bool = true, _ text: String) -> (banner: String?, missed: Int) {
+        c.questions = []; c.msgs = []; c.lastBanner = nil; c.missed = 0
+        c.finish(r, ok: ok, text: text)
+        return (c.lastBanner?["text"] as? String, c.missed)
+    }
+    let plainEnd = ended(Run("sort it"), "Sorted.")
+    let idle = Run("What to work on next"); idle.checkIn = true
+    let idleEnd = ended(idle, "Next?\nOptions: ws-a | ws-b")
+    let idleQuiet = c.appScopedBannerWaiting.isEmpty && c.waiting.count == 1
+    check("quiet: a finished reply and an idle check-in wait in Center with no banner",
+          plainEnd.banner == nil && plainEnd.missed == 1 && idleEnd.banner == nil && idleEnd.missed == 1 && idleQuiet)
+    let askEnd = ended(Run("pick"), "Which one?\nOptions: Alpha | Beta")
+    let failEnd = ended(Run("ship it"), ok: false, "The host went away.")
+    let stuck = Run("list hosts"); stuck.approvals = [Approval(id: "0123456789ad", tool: "Bash", what: "orca host list")]
+    let approveEnd = ended(stuck, "I need to run a command.")
+    check("quiet: a reply that asks, failed, or waits for approval still banners",
+          askEnd.banner?.hasPrefix("Which one?") == true && failEnd.banner != nil && approveEnd.banner != nil)
+    c.questions = []; c.msgs = []; c.lastBanner = nil; c.missed = 0
+
     // pendingApprovalCount counts live approvals and skips decided / expired approvals
     c.msgs = []
     let liveApp = Msg(.greenlight, "live"); liveApp.approvals = [Approval(id: "a1", tool: "Bash", what: "echo ok")]; liveApp.approvalsAt = Date()
