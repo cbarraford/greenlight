@@ -90,6 +90,11 @@ def _write_crash(ts: float, ver: str, err: str = "KeyError") -> None:
         fh.write(json.dumps(rec) + "\n")
 
 
+def _decline(pending: dict[str, Any], **kw: Any) -> dict[str, Any]:
+    """The popover's Skip button: you don't report this error. It is a request to the app; no test is skipped."""
+    return er.run({"op": "skip", "id": pending["id"], "upto": pending["upto"], **kw})
+
+
 def test_parse_helpers_and_version_to_ref() -> None:
     assert bn.parse_github_url("https://github.com/cbarraford/greenlight/issues/42") == ("cbarraford/greenlight", "issue", 42)
     assert bn.parse_github_url("https://github.com/cbarraford/greenlight/pull/55") == ("cbarraford/greenlight", "pr", 55)
@@ -155,11 +160,11 @@ def test_detected_error_manual_report_and_form_recording(env: tuple[FakeGitHub, 
     assert bn.sync_records(store, now=form_rec["hit_at"] + 60, ttl=0, fetch=gh.fetch) is True
     assert form_rec["issue_number"] == 99 and form_rec["status"] == "open"
 
-    # 4. Detected error opened via pre-filled GitHub form (skip + form=True) and matched by signature
+    # 4. Detected error opened via pre-filled GitHub form (declined here, form=True) and matched by signature
     _write_crash(NOW + 20, OLD_SHA[:7], err="ValueError")
     pending2 = er.run({"op": "status"})["pending"]
     assert pending2 is not None and pending2["err"] == "ValueError"
-    assert er.run({"op": "skip", "id": pending2["id"], "upto": pending2["upto"], "form": True})["ok"] is True
+    assert _decline(pending2, form=True)["ok"] is True
     store = bn.load_store(NOW)
     rec2 = bn.find_record(store, sig=pending2["id"])
     assert rec2 is not None and rec2["status"] == "pending_form" and rec2["source"] == "detected_form"
@@ -614,7 +619,7 @@ def test_an_error_that_is_only_seen_or_skipped_is_followed_too(env: tuple[FakeGi
     gh, _ = env
     _write_crash(NOW + 10, OLD_SHA[:7])
     p = er.run({"op": "status"})["pending"]
-    er.run({"op": "skip", "id": p["id"], "upto": p["upto"]})
+    _decline(p)
     q = f"%22{p['id']}%22%20repo%3A{diag.REPO.replace('/', '%2F')}%20is%3Aissue"
     gh.set(f"search/issues?q={q}&per_page=20", {"items": [{"number": 42, "body": p["id"]}]})
     _fixed(gh, 42)
@@ -992,7 +997,7 @@ def test_a_bug_known_only_by_its_pr_is_reported_anew_when_it_comes_back(env: tup
     st = er.run({"op": "status", "current_version": TARGET_SHA[:7]})
     assert st.get("reopen") is None and st["pending"]["id"] == sig, "a merged PR can't be reopened"
     assert not st.get("fixed_notices"), "it isn't fixed"
-    er.run({"op": "skip", "id": sig, "upto": st["pending"]["upto"]})
+    _decline(st["pending"])
     assert not er.run({"op": "notices", "current_version": TARGET_SHA[:7]}).get("fixed_notices")
 
 
