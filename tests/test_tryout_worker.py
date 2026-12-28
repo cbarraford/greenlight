@@ -220,6 +220,8 @@ def test_windowless_hosts_take_no_jobs_that_open_the_app(env):
 
         assert pick(["test-ios"]) == pick(["typecheck"]) == "spare"
         assert pick(["test-ui"]) == pick(["typecheck", "test-ui"]) == pick(["typecheck"], shots=True) == "mini"
+        for listed, host in (("spare", "mini"), ([" spare ", " "], "mini"), (True, "spare")):  # hand-written config
+            assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": listed}, pool="gui", needs_window=True) == host
         # A failover with only such hosts left finds none, rather than running the app on this machine.
         assert tryout.select_remote_host(["spare"], cfg, pool="gui", needs_window=True) == ""
         assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": []}, pool="gui", needs_window=True) == "spare"

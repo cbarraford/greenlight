@@ -1827,6 +1827,12 @@ def _normalize_candidates(hosts: list[str], exclude: set[str] | frozenset[str] =
     return candidates
 
 
+def _windowless_hosts(cfg: dict[str, Any]) -> list[str]:
+    listed = cfg.get("windowless_hosts") or []
+    names = [listed] if isinstance(listed, str) else listed if isinstance(listed, list) else []  # one name as text still counts
+    return _normalize_candidates([n for x in names if (n := str(x).strip())])
+
+
 def select_remote_host(
     hosts: list[str], cfg: dict[str, Any], pool: str = "",
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
@@ -1835,8 +1841,7 @@ def select_remote_host(
     candidates = _normalize_candidates(hosts, exclude=exclude)
     if not candidates:
         return "local"
-    if needs_window and (listed := cfg.get("windowless_hosts")):
-        no_desktop = _normalize_candidates(listed)
+    if needs_window and (no_desktop := _windowless_hosts(cfg)):
         candidates = [h for h in candidates if h not in no_desktop]
         if not candidates:
             return ""  # not "local": a failover would run the app here
@@ -2017,10 +2022,9 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
 
 def _drop_windowed(host: str, cfg: dict[str, Any], gates: list[str], want_screenshots: bool) -> tuple[list[str], bool, list[str]]:
     """What can still run, and what can't be proven, when no configured host has a desktop: the app never opens here instead."""
-    if host or not cfg.get("windowless_hosts"):
-        return gates, want_screenshots, []
-    hosts = _normalize_candidates(configured_hosts(cfg))
-    if not hosts or not set(hosts) <= set(_normalize_candidates(cfg["windowless_hosts"])):
+    no_desktop = [] if host else _windowless_hosts(cfg)
+    hosts = _normalize_candidates(configured_hosts(cfg)) if no_desktop else []
+    if not hosts or not set(hosts) <= set(no_desktop):
         return gates, want_screenshots, []
     dropped = [g for g in gates if tryout_worker.needs_window([g])]
     names = [f"gate `{g}`" for g in dropped] + (["screenshots"] if want_screenshots else [])
