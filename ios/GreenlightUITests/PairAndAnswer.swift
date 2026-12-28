@@ -59,18 +59,6 @@ import XCTest
         see(app.buttons["Retry it"])
     }
 
-    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
-    private func fill(_ field: String, _ text: String, line: UInt = #line) {
-        let f = app.textFields[field]
-        see(f, line: line)
-        f.tap()
-        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
-        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
-        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
-        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
-        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
-    }
-
     func testUnpairHereAndRevokeThere() throws {
         launch()
         try pair()
@@ -341,10 +329,38 @@ import XCTest
             relaunch(args)
             title("Two answers needed")
             shot("loft-" + look)
-            found += try audit("loft", look)
+            let nav = app.navigationBars.firstMatch
+            let top = nav.exists && nav.frame.maxY > 0 ? nav.frame.maxY : app.staticTexts["title"].frame.minY
+            var covered: Set<String> = []
+            found += try audit("loft", look, known: underTheBar { covered.insert($0.label) })
+            let bar = app.tabBars.firstMatch.frame
+            let clear: (String) -> Bool = { label in
+                let matches = self.app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
+                return matches.contains { $0.isHittable && $0.frame.minY >= top && !$0.frame.intersects(bar) }
+                    && !matches.contains { $0.frame.intersects(bar) }
+            }
+            if covered.isEmpty {
+                app.swipeUp()  // what the tab bar covered
+            } else {
+                for _ in 0..<4 where !covered.allSatisfy(clear) { app.swipeUp(velocity: .slow) }
+                for label in covered.sorted() {
+                    XCTAssertTrue(clear(label), "loft-\(look): covered element [\(label)] never cleared the bars after scrolling")
+                }
+            }
+            shot("loft-lower-" + look)
+            found += try audit("loft-lower", look, known: underBars(top: top))
+            app.swipeDown(velocity: .fast)
+            app.swipeDown(velocity: .fast)
+            for tab in ["Center", "Loft"] {  // it shows on both floors
+                app.tabBars.buttons[tab].tap()
+                title(tab == "Loft" ? "Two answers needed" : tab)
+                let count = badge()
+                XCTAssertTrue(count.amber > 200 && count.red == 0, "Loft's count is amber, not the system's red: \(count)")
+            }
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Details for'")).firstMatch.tap()
             see(app.buttons["send"])
             shot("answer-" + look)
+            XCTAssertFalse(app.tabBars.buttons["Center"].exists, "the answer's own button has the bottom to itself")
             found += try audit("answer", look)
             app.navigationBars.buttons.firstMatch.tap()
             app.buttons["Hosts"].tap()
