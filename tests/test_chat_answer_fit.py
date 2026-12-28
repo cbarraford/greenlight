@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -148,13 +149,18 @@ def test_a_mark_names_only_the_ids_after_its_own_word():
     assert (decisions._marked(both, "answered"), decisions._marked(both, "replaced")) == ({"1a-1"}, {"2b-2"})
     for loose in ("not answered 1a-1", "answered 2b-2, still open 1a-1", "2b-2 answered, 1a-1 still open", "not replaced 1a-1", "answered"):
         assert decisions._marked(f"Sure.\n[question: {loose}]", "answered") == decisions._marked(f"[question: {loose}]", "replaced") == set()
+    slow = "[question: " + "answered 1a-1, " * 2000 + "!]"  # a line that goes on and on is read once, not over and over
+    t0 = time.process_time()
+    assert decisions._marked(slow, "answered") == set() and time.process_time() - t0 < 2
     assert decisions._marked("Sure.\n[question: answered 1a-1", "answered") == set()  # cut off: hidden, but no mark
     assert chat.asked_question("Mend it?\nOptions: Yes | No\n[question: answ") == "Mend it?\nOptions: Yes | No"
 
 
 @pytest.mark.parametrize(("before", "after", "counts"), [
     ('```stage {"title": "Shed"}```\n', "", True), ("```echo hi``` ran.\n", "", True), ("```\nls\n```\n", "", True), ("~~~\n```\n~~~\n", "", True),
-    ("```\n```text\n", "\n```\n```", False), ("````\n```\n", "\n````", False), ("```\n", "", False)])
+    ("```\n```text\n", "\n```\n```", False), ("````\n```\n", "\n````", False), ("```\n", "", False),
+    ('```stage\n{"title": "Shed"}```\n', "", True), ('```stage\n{"title": "a ```b"}\n```\n', "", True), ("Use a ```stage block.\n", "", True),
+    ('```python\ns = "```stage"\n```\n', "", True), ("A ```stage block draws.\n```text\n", "\n```", False), ("````stage\n{}\n```\n", "\n````", False)])
 def test_a_mark_counts_after_code_but_not_inside_it(before, after, counts):
     assert decisions._marked(f"{before}[question: answered 1a-1]{after}", "answered") == ({"1a-1"} if counts else set())
 

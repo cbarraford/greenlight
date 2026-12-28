@@ -1091,6 +1091,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                     onLine(#"{"e":"done","ok":true,"text":"Resetting remote.\n[chat: reset]"}"#)
                 case "plain question":
                     onLine(#"{"e":"done","ok":true,"text":"Want me to look at the gate?\n[screen]\nIt squeaks.","question_status":"saved","question_id":"1a-2b"}"#)
+                case "failed":
+                    onLine(#"{"e":"done","ok":false,"text":"usage limit"}"#)
                 case "expired":
                     onLine(#"{"e":"done","ok":true,"text":"Paint the gate?\nOptions: Today | Never","question_status":"expired"}"#)
                 default:
@@ -1162,10 +1164,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.input = "how is the gate?"; xh.submit()
         let asked = xh.msgs.last
         let savedAsk = asked.flatMap { try? JSONEncoder().encode($0.saved) }.flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        xhSends.removeAll(); replyMode = "plain"
+        xh.send(buttonNote + "Why is twin stuck?", shown: "Why is twin stuck?")  // it answers nothing, nor does a turn that failed
+        replyMode = "failed"
+        xh.input = "today"; xh.submit()
+        let othersLeft = xhSends.count == 2 && asked?.asksPlainly == true
+        xh.input = ""
         replyMode = "plain"; xhSends.removeAll()
         xh.input = "today"; xh.submit()
         check("core: an option typed after a newer question without a card leaves the older card open",
-              asked?.text.hasSuffix("It squeaks.") == true && savedAsk?.asksPlainly == true && xhSends.count == 1
+              othersLeft && asked?.text.hasSuffix("It squeaks.") == true && savedAsk?.asksPlainly == true && xhSends.count == 1
               && xhSends[0].stdin.hasSuffix("today") && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
 
         xh.input = "today"; xh.submit()  // the plain one is done with, so this is the card's again
@@ -1196,6 +1204,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.input = "park the two auth ones"; xh.submit()
         check("core: an open question holds back a board command only right after it was asked",
               ranAtOnce && dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("park the two auth ones"))
+        for q in xh.questions.indices { xh.questions[q].answer = "(dismissed)" }  // with no card open at all
         replyMode = "plain question"
         xh.input = "and the gate?"; xh.submit()
         xhSends.removeAll()

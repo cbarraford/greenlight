@@ -1167,31 +1167,42 @@ def heard(message, chat=None):
 
 # Any `[question: …]` line, even a malformed or cut-off one: the app hides them all (StageProtocol.swift staged)
 CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:([^\]\n]*)(\]`?[ \t]*(?:\n|\Z)|\Z)", re.I | re.M)
-_AND = r"(?: ?(?:,|;|&|\band\b))* ?"
-_MARK_SAID = rf"(answered|replaced) ?:?((?:{_AND}#?[0-9a-f]+-[0-9a-f]+\b)+)"
-_MARK_RE = re.compile(rf"{_MARK_SAID}(?:{_AND}{_MARK_SAID})*", re.I)
+_CHAT_ID_RE = re.compile(r"[0-9a-f]+-[0-9a-f]+")
 
 
 def _outside_code(text):
-    """The text without its fenced code blocks. One line that opens and closes its own backticks is no block."""
-    out, fence = [], ""
+    """The text without its fenced code blocks. One line that opens and closes its own backticks is no block, and a stage block
+    may close at the end of its last line."""
+    out, fence, stage = [], "", False
     for line in text.split("\n"):
         m = re.match(r"[ \t]*(`{3,}|~{3,})(.*)", line)
-        if not fence and m and not (m[1][0] == "`" and "`" in m[2]):
-            fence = m[1]
-        elif not fence:
-            out.append(line)
-        elif m and m[1].startswith(fence) and not m[2].strip():
+        if not fence:
+            if m and not (m[1][0] == "`" and "`" in m[2]):
+                fence, stage = m[1], bool(re.match(r"[ \t]*stage(?![A-Za-z0-9])", m[2], re.I))
+            else:
+                out.append(line)
+        elif (m and m[1].startswith(fence) and not m[2].strip()) or (stage and line.rstrip().endswith(fence)):
             fence = ""
     return "\n".join(out)
 
 
+def _mark_ids(mark, what):
+    """The ids after `what` in one mark, say `answered 1a-1, 2b-2 and replaced 3c-3`. None of them if it says anything else ("not answered 1a-1")."""
+    word, ids = "", set()
+    for part in re.split(r"[\s,;:&#]+", mark.lower().strip(" \t,;:&#")):
+        if part in ("answered", "replaced"):
+            word = part
+        elif word and _CHAT_ID_RE.fullmatch(part):
+            ids |= {part} if word == what else set()
+        elif part != "and":
+            return set()
+    return ids
+
+
 def _marked(reply, what):
-    """The ids a reply's closed marks name as `what`, one or several on a line. A mark saying anything else ("not answered ID")
-    counts for nothing, and one shown in a code block is an example."""
-    said = [" ".join(m[1].split()) for m in CHAT_MARK_RE.finditer(_outside_code(reply or "")) if m[2]]
-    return {i.lower() for mark in said if _MARK_RE.fullmatch(mark) for word, ids in re.findall(_MARK_SAID, mark, re.I) if word.lower() == what
-            for i in re.findall(r"[0-9a-f]+-[0-9a-f]+", ids, re.I)}
+    """The ids a reply's closed marks name as `what`, one or several on a line. One shown in a code block is an example."""
+    marks = [m[1] for m in CHAT_MARK_RE.finditer(_outside_code(reply or "")) if m[2]]
+    return set().union(*(_mark_ids(mark, what) for mark in marks))
 
 
 def chat_marked(reply, message, chat=None):

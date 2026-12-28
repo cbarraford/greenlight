@@ -74,7 +74,7 @@ final class Msg: ObservableObject, Identifiable {
     var duration: TimeInterval = 0
     var options: [String] = []
     var questionExpired = false
-    var asksPlainly = false  // it asked a question without options, so no card shows it: chat.py has it as the newest one
+    var asksPlainly = false  // it asked something no card shows (without options, or expired as it was asked), and you haven't been heard since
     var failed = false
     var canvas = false  // this reply drew the chat's canvas (#208): "Updated the canvas" under it
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
@@ -742,6 +742,7 @@ final class Run: ObservableObject {
     var told: [String] = []  // the buttons this turn told Chief about (Core.acted, chat.py --done): back in the queue if it fails
     var meterStale = false  // Clear or a harness change mid-turn: its usage is the old conversation's, not the meter's
     var files: [ChatFile] = [], text = ""  // what it sent; a failed turn puts them back in the composer
+    var button = false  // a dashboard button's prompt (buttonNote): it answers no question
     var spoken = false  // said out loud in voice mode: its files went with it from the stage's tray
     var model = ""  // the --model it was sent with: the picker can change mid-turn
     var fellBack = false  // a fallback event just set r.status: keep it visible across the immediate start event
