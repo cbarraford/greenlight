@@ -24,6 +24,7 @@ import calendar
 import contextlib
 import copy
 import hashlib
+import http.client
 import json
 import platform
 import re
@@ -153,6 +154,7 @@ def _default_record(rec_id: str, now: float) -> dict[str, Any]:
         "title": "",
         "issue_number": None,
         "issue_url": None,
+        "after_issue": None,
         "pr_number": None,
         "pr_url": None,
         "err": None,
@@ -289,14 +291,18 @@ def _make_record_id(rec_repo: str, title: str, sig: str | None, issue_num: int |
     return f"bug:{digest}"
 
 
-def _unlink(rec: dict[str, Any], status: str, ts: float) -> None:
-    """Start over on what GitHub says: another issue is linked now, or this one is open again."""
+TOLD = ("announced_at", "announced_in", "announced_via", "announced_commit")
+
+
+def _unlink(rec: dict[str, Any], status: str, ts: float, *, told: bool = False) -> None:
+    """Start over on what GitHub says: another issue is linked now, or this one is open again. `told`: keep which fix was announced."""
+    keep = {k: rec[k] for k in TOLD} if told else dict.fromkeys(TOLD)
     rec.update(
         status=status, close_reason=None, duplicate_of=None,
         canonical_number=None, canonical_url=None, canonical_title=None,
         fix_pr=None, fix_commit=None, fixed_at=None, fixed_in_version=None, fixed_in_build=None, in_versions={},
-        announced_at=None, announced_in=None, announced_via=None, announced_commit=None,
         reopened_at=None, reopen_dismissed_v=None, checked_at=0.0, hit_v=None, hit_at=ts,
+        **keep,
     )
 
 
@@ -338,9 +344,9 @@ def record_bug(
     else:
         if rec["status"] != "pending_form":
             rec["hit_count"] = int(rec.get("hit_count") or 1) + 1
-        if (issue_num or pr_num) and (rec["status"] in ("fixed", "closed_unfixed")
-                                      or (rec["issue_number"], rec["pr_number"]) not in ((None, None), (issue_num, pr_num))):
-            _unlink(rec, "open", ts)
+        same = (rec["issue_number"], rec["pr_number"]) == (issue_num, pr_num)
+        if (issue_num or pr_num) and (rec["status"] in ("fixed", "closed_unfixed") or not (same or (rec["issue_number"], rec["pr_number"]) == (None, None))):
+            _unlink(rec, "open", ts, told=same)
             rec.update(issue_number=None, issue_url=None, pr_number=None, pr_url=None)
     rec["sig"] = sig or rec.get("sig")
     rec["source"] = source
@@ -392,9 +398,9 @@ def record_form(
         key = sig or ("form:" + hashlib.sha256(f"{rec_repo}:{clean_title}:{int(ts)}".encode()).hexdigest()[:12])
         rec = _default_record(key, ts)
         store["records"].append(rec)
-    elif rec["status"] != "open":  # a new form about a settled issue is a new issue
-        _unlink(rec, "pending_form", ts)
-        rec.update(issue_number=None, issue_url=None, pr_number=None, pr_url=None)
+    elif rec["status"] != "open":  # a new form about a settled issue is a new issue: a later one than the old
+        _unlink(rec, "pending_form", ts, told=True)
+        rec.update(after_issue=rec["issue_number"] or rec["after_issue"], issue_number=None, issue_url=None, pr_number=None, pr_url=None)
     if not (rec["issue_number"] or rec["pr_number"]):
         rec["status"] = "pending_form"
     rec.update(source=source or ("detected_form" if sig else "manual_form"), repo=rec_repo, hit_v=rec["hit_v"] or hit_v, last_hit_at=ts)
@@ -404,17 +410,17 @@ def record_form(
 
 # ---- GitHub API helpers (gh CLI when signed in, public REST API fallback)
 
-def _gh_signed_in(gh: str | None) -> bool:
+def _gh_signed_in(gh: str | None, timeout: float = 10) -> bool:
     if not gh:
         return False
     try:
-        return diag.gh_run(gh, "auth", "status", "--hostname", "github.com", timeout=10).returncode == 0
+        return diag.gh_run(gh, "auth", "status", "--hostname", "github.com", timeout=timeout).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
 
 def _issue_links(data: Any) -> dict[str, Any] | None:
-    """What only GraphQL says about a closed issue: {duplicate: (repo, number), pr: number, commit: sha}, absent when unknown."""
+    """What only GraphQL says about a closed issue: {duplicate: (repo, number), pr: (repo, number), commit: sha}, absent when unknown."""
     try:
         issue = data["data"]["repository"]["issue"]
         repo_of = lambda x: str(x["repository"]["nameWithOwner"])  # noqa: E731
@@ -438,12 +444,14 @@ class Fetcher:
     `graphql:<owner>/<repo>#<n>` gives an issue's `_issue_links`, which needs a sign-in."""
 
     def __init__(self, budget: float | None = None) -> None:
+        self.budget = budget or 0.0
         self.until = None if budget is None else time.monotonic() + budget
         self._gh: str | None = None
         self._ready = False
 
-    def spent(self) -> bool:
-        return self.until is not None and time.monotonic() >= self.until
+    def spent(self, keep: float = 0) -> bool:
+        """No time left, beyond `keep` of the budget."""
+        return self.until is not None and time.monotonic() >= self.until - keep * self.budget
 
     def _timeout(self) -> float:
         return 15.0 if self.until is None else max(0.1, min(15.0, self.until - time.monotonic()))
@@ -453,7 +461,9 @@ class Fetcher:
             return None
         if not self._ready:  # asked only once something needs GitHub
             gh = diag.find_gh()
-            self._gh, self._ready = gh if _gh_signed_in(gh) else None, True
+            self._gh, self._ready = gh if _gh_signed_in(gh, min(10, self._timeout())) else None, True
+            if self.spent():
+                return None
         ep = endpoint.lstrip("/")
         links = re.fullmatch(r"graphql:([^/#]+)/([^/#]+)#(\d+)", ep)
         if self._gh:
@@ -471,7 +481,7 @@ class Fetcher:
             f"{GH_API}/{ep}",
             headers={"Accept": "application/vnd.github+json", "User-Agent": "Greenlight"},
         )
-        with (contextlib.suppress(OSError, ValueError), diag.span("report", tool="github", sub="api"),  # URLError is an OSError
+        with (contextlib.suppress(OSError, ValueError, http.client.HTTPException), diag.span("report", tool="github", sub="api"),  # URLError is an OSError
               urllib.request.urlopen(req, timeout=self._timeout()) as resp):  # noqa: S310 - fixed https://api.github.com host
             if resp.status == 200:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -530,19 +540,19 @@ def _closing_prs(timeline: list[dict[str, Any]], repo: str, num: int, reopened: 
 
 
 def _find_fix(
-    timeline: list[dict[str, Any]], links: dict[str, Any], repo: str, num: int, fetch: FetchFn,
+    timeline: list[dict[str, Any]], links: dict[str, Any], issue: dict[str, Any], repo: str, num: int, fetch: FetchFn,
 ) -> dict[str, Any] | None:
     """The merged PR or commit that closed an issue, as record fields; None when it was closed without one."""
     last = lambda name: next((ev for ev in reversed(timeline) if ev.get("event") == name), {})  # noqa: E731
     closed, reopened = last("closed"), parse_iso_ts(last("reopened").get("created_at")) or 0.0
     by_pr = [links["pr"][1]] if "pr" in links and links["pr"][0].lower() == repo.lower() else []
+    sha = links.get("commit") or closed.get("commit_id")
+    if not by_pr and isinstance(sha, str) and HEX_SHA_RE.fullmatch(sha):  # GitHub's own word, before what a PR says of itself
+        return {"fix_commit": sha.lower(), "fix_pr": None, "fixed_at": parse_iso_ts(closed.get("created_at") or issue.get("closed_at"))}
     for pr_num in by_pr or _closing_prs(timeline, repo, num, reopened):
         got = _resolve_pr(repo, pr_num, fetch)
         if got["status"] == "fixed":
             return {k: got[k] for k in ("fix_commit", "fix_pr", "fixed_at")}
-    sha = links.get("commit") or closed.get("commit_id")
-    if isinstance(sha, str) and HEX_SHA_RE.fullmatch(sha):
-        return {"fix_commit": sha.lower(), "fix_pr": None, "fixed_at": parse_iso_ts(closed.get("created_at"))}
     return None
 
 
@@ -585,54 +595,63 @@ def _resolve_issue(repo: str, num: int, fetch: FetchFn, visited: frozenset[int] 
     if issue.get("state") == "open":
         return {"status": "open", **here}
     reason = str(issue.get("state_reason") or "").lower() or "completed"
-    links = fetch(f"graphql:{repo}#{num}") or {}
-    timeline = _timeline(repo, num, fetch)
-    if reason == "completed" and (fix := _find_fix(timeline, links, repo, num, fetch)):
+    answer = fetch(f"graphql:{repo}#{num}")
+    links = answer or {}
+    settled = "duplicate" in links if reason == "duplicate" else reason == "completed" and bool(links.keys() & {"pr", "commit"})
+    timeline = [] if settled else _timeline(repo, num, fetch)
+    if reason == "completed" and (fix := _find_fix(timeline, links, issue, repo, num, fetch)):
         return {"status": "fixed", "close_reason": reason, **here, **fix}
     dup = links.get("duplicate") if reason == "duplicate" else None
     dup = dup or _duplicate_target(timeline, repo, num, loose=reason == "duplicate")
     if dup and dup[0].lower() == repo.lower():
         return {"duplicate_of": dup[1], **_resolve_issue(repo, dup[1], fetch, visited | {num})}
-    if reason == "duplicate" and not dup:
-        raise Unanswered  # of what? a signed-in look may say
+    if reason == "duplicate" and not dup and answer is None:
+        raise Unanswered  # of what? only a signed-in look may say
     return {"status": "closed_unfixed", "close_reason": "duplicate" if dup else reason, **here}
 
 
+def _search_signature(repo: str, sig: str, what: str, after: int, fetch: FetchFn) -> dict[str, Any] | None:
+    """The newest issue or PR (`what`) that carries an error's signature. Raises Unanswered."""
+    q = urllib.parse.quote(f'"{sig}" repo:{repo} is:{what}', safe="")
+    res = fetch(f"search/issues?q={q}&per_page=20")
+    if not isinstance(res, dict) or not isinstance(res.get("items"), list):
+        raise Unanswered
+    hits = [it for it in res["items"] if isinstance(it, dict) and isinstance(it.get("number"), int) and it["number"] > after and sig in (it.get("body") or "")]
+    return max(hits, key=lambda it: it["number"], default=None)
+
+
+def _search_title(rec: dict[str, Any], store: dict[str, Any], fetch: FetchFn) -> dict[str, Any] | None:
+    """The issue a pre-filled form of your own became: the same title, opened since. Raises Unanswered."""
+    repo, want, hit_at = rec["repo"], rec["title"].strip().lower(), float(rec["hit_at"] or 0)
+    taken = {r["issue_number"] for r in store["records"] if r is not rec and r["repo"] == repo}
+    items = fetch(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=30")
+    if not isinstance(items, list):
+        raise Unanswered
+    for it in items:
+        if not isinstance(it, dict) or isinstance(it.get("pull_request"), dict) or not isinstance(it.get("number"), int) or it["number"] in taken:
+            continue
+        opened = parse_iso_ts(it.get("created_at"))
+        if str(it.get("title") or "").strip().lower() == want and opened is not None and hit_at - 60 <= opened <= hit_at + FORM_EXPIRE_SECS:
+            return it
+    return None
+
+
 def _match_pending_form(rec: dict[str, Any], store: dict[str, Any], fetch: FetchFn, now: float) -> bool:
-    """Try to link a pre-filled form submission to its created GitHub issue."""
-    repo = rec["repo"]
-    sig = rec.get("sig")
-    taken = {r.get("issue_number") for r in store["records"] if r is not rec and r.get("repo") == repo and r.get("issue_number")}
-    hit_at = float(rec.get("hit_at") or 0)
-    if sig:
-        q = urllib.parse.quote(f'"{sig}" repo:{repo} is:issue', safe="")
-        res = fetch(f"search/issues?q={q}&per_page=5")
-        items = res.get("items") if isinstance(res, dict) else None
-        if isinstance(items, list):
-            hits = [it for it in items if isinstance(it, dict) and isinstance(it.get("number"), int) and sig in (it.get("body") or "")]
-            if hits:  # the newest: an error filed again has more than one
-                it = max(hits, key=lambda i: i["number"])
-                rec["issue_number"] = it["number"]
-                rec["issue_url"] = str(it.get("html_url") or f"https://github.com/{repo}/issues/{it['number']}")
-                rec["status"] = "open"
-                return True
-    elif rec.get("title"):
-        items = fetch(f"repos/{repo}/issues?state=all&sort=created&direction=desc&per_page=30")
-        if isinstance(items, list):
-            want = rec["title"].strip().lower()
-            for it in items:
-                if not isinstance(it, dict) or isinstance(it.get("pull_request"), dict):
-                    continue
-                num = it.get("number")
-                c_ts = parse_iso_ts(it.get("created_at"))
-                if (isinstance(num, int) and num not in taken
-                        and str(it.get("title") or "").strip().lower() == want
-                        and c_ts is not None and hit_at - 60 <= c_ts <= hit_at + FORM_EXPIRE_SECS):
-                    rec["issue_number"] = num
-                    rec["issue_url"] = str(it.get("html_url") or f"https://github.com/{repo}/issues/{num}")
-                    rec["status"] = "open"
-                    return True
-    if now - hit_at > FORM_EXPIRE_SECS:
+    """Try to link a bug whose issue isn't known yet: a form you may have submitted, or an error someone else may have reported."""
+    repo, sig, after = rec["repo"], rec["sig"], int(rec["after_issue"] or 0)
+    kind = "issue"
+    it = _search_signature(repo, sig, "issue", after, fetch) if sig else _search_title(rec, store, fetch)
+    if not it and sig and rec["source"] == "detected":
+        kind, it = "pr", _search_signature(repo, sig, "pull-request", after, fetch)
+    expired = now - float(rec["hit_at"] or 0) > FORM_EXPIRE_SECS
+    if not it and expired and after:  # the form was never sent: back to the issue there is
+        it = {"number": after}
+    if it:
+        path = "issues" if kind == "issue" else "pull"
+        url = str(it.get("html_url") or f"https://github.com/{repo}/{path}/{it['number']}")
+        rec.update({f"{kind}_number": it["number"], f"{kind}_url": url, "status": "open"})
+        return True
+    if expired and not sig:  # an error with a signature can still be reported by someone else
         rec["status"] = "unsubmitted"
     return False
 
@@ -659,8 +678,14 @@ def _apply_resolution(rec: dict[str, Any], res: dict[str, Any]) -> None:
         rec["fixed_at"] = None
 
 
+def _told(rec: dict[str, Any]) -> bool:
+    """Whether this very fix was announced through this record: an earlier one that didn't hold doesn't count."""
+    return rec["announced_at"] is not None and rec["announced_commit"] in (None, rec["fix_commit"])
+
+
 def _due(rec: dict[str, Any], ts: float, ttl: float) -> bool:
-    if rec["status"] in ("fixed", "closed_unfixed") and (rec["status"] == "closed_unfixed" or rec["announced_at"] is not None):
+    if (rec["status"] == "closed_unfixed" or (rec["status"] == "fixed" and _told(rec))
+            or (rec["status"] == "pending_form" and ts - float(rec["hit_at"] or 0) > FORM_EXPIRE_SECS)):
         if ts - float(rec["last_hit_at"] or 0) > RECHECK_FOR:
             return False
         ttl = max(ttl, RECHECK_TTL)
@@ -670,7 +695,9 @@ def _due(rec: dict[str, Any], ts: float, ttl: float) -> bool:
 
 
 def sync_records(store: dict[str, Any], *, now: float | None = None, ttl: float = SYNC_TTL, fetch: FetchFn | None = None) -> bool:
-    """Ask GitHub about the records due, longest unasked first, while there is time. Returns True if any record changed."""
+    """Ask GitHub about the records due, longest unasked first. Returns True if any record changed.
+
+    Stops halfway through a budget: the other half is for which builds hold the fixes already known."""
     ts = time.time() if now is None else now
     due = sorted((r for r in store["records"] if _due(r, ts, ttl)), key=lambda r: float(r["checked_at"] or 0))
     if not due:
@@ -678,18 +705,39 @@ def sync_records(store: dict[str, Any], *, now: float | None = None, ttl: float 
     api = fetch or make_fetcher()
     changed = False
     for rec in due:
-        if isinstance(api, Fetcher) and api.spent():
+        if isinstance(api, Fetcher) and api.spent(keep=0.5):
             break
         rec["checked_at"] = ts  # answered or not: the others get their turn before this one is asked again
         changed = True
-        if rec["status"] == "pending_form" and not _match_pending_form(rec, store, api, ts):
-            continue
         with contextlib.suppress(Unanswered):
+            if rec["status"] == "pending_form" and not _match_pending_form(rec, store, api, ts):
+                continue
             if rec.get("issue_number"):
                 _apply_resolution(rec, _resolve_issue(rec["repo"], int(rec["issue_number"]), api))
             elif rec.get("pr_number"):
                 _apply_resolution(rec, _resolve_pr(rec["repo"], int(rec["pr_number"]), api))
     return changed
+
+
+# What a click changes, or a report. Two polls at once only ask GitHub the same things twice.
+CLICKED = ("issue_number", "pr_number", "hit_at", "announced_commit", "reopened_at", "reopen_dismissed_v")
+
+
+def _merge(fresh: dict[str, Any], before: dict[str, dict[str, Any]], mine: dict[str, dict[str, Any]]) -> tuple[bool, set[str]]:
+    """Put what `mine` changed since `before` into `fresh`, except in records a click changed meanwhile, which it returns."""
+    moved: set[str] = set()
+    dirty = False
+    for rec in fresh["records"]:
+        old, new = before.get(rec["id"]), mine.pop(rec["id"], None)
+        if old is None or new is None or any(rec[k] not in (old[k], new[k]) for k in CLICKED):
+            moved.add(rec["id"])
+            continue
+        changes = {k: v for k, v in new.items() if v != old[k]}
+        dirty = dirty or bool(changes)
+        rec.update(changes)
+    added = [r for i, r in mine.items() if i not in before]
+    fresh["records"] += added
+    return dirty or bool(added), moved
 
 
 def refresh(work: Callable[[dict[str, Any], FetchFn], Any], *, budget: float, now: float) -> tuple[Any, set[str]]:
@@ -701,20 +749,9 @@ def refresh(work: Callable[[dict[str, Any], FetchFn], Any], *, budget: float, no
         store = load_store(now)
     before = {r["id"]: copy.deepcopy(r) for r in store["records"]}
     out = work(store, make_fetcher(budget))
-    mine = {r["id"]: r for r in store["records"]}
-    moved: set[str] = set()
     with state_io.file_lock(lock_path()):
         fresh = load_store(now)
-        have = {r["id"] for r in fresh["records"]}
-        added = [r for i, r in mine.items() if i not in before and i not in have]
-        dirty = bool(added)
-        for rec in fresh["records"]:
-            if rec != before.get(rec["id"]):
-                moved.add(rec["id"])
-            elif rec != mine[rec["id"]]:
-                rec.update(mine[rec["id"]])
-                dirty = True
-        fresh["records"] += added
+        dirty, moved = _merge(fresh, before, {r["id"]: r for r in store["records"]})
         if dirty:
             save_store(fresh)
     return out, moved
@@ -754,19 +791,25 @@ def _check_commit_in_ref(repo: str, fix_commit: str, target_ref: str, fetch: Fet
     return None
 
 
-def _record_in_ref(rec: dict[str, Any], target_ref: str | None, fetch: FetchFn | None) -> tuple[bool, bool]:
-    """Cached ancestor check on rec['in_versions']. Returns (included, cache_mutated)."""
+def _record_in_ref(rec: dict[str, Any], target_ref: str | None, fetch: FetchFn | None) -> tuple[bool | None, bool]:
+    """Cached ancestor check on rec['in_versions']. Returns (included, or None when nobody can say; cache_mutated)."""
     fix_commit = rec.get("fix_commit")
     if not isinstance(fix_commit, str) or not fix_commit or not target_ref:
-        return False, False
+        return None, False
     inv = rec.setdefault("in_versions", {})
     if target_ref in inv:
         return bool(inv[target_ref]), False
     got = _check_commit_in_ref(rec["repo"], fix_commit, target_ref, fetch=fetch)
     if got is None:
-        return False, False
+        return None, False
     inv[target_ref] = got
     return got, True
+
+
+def _hit_despite(rec: dict[str, Any], fetch: FetchFn) -> tuple[bool, bool]:
+    """Whether the bug was hit on a build that had the fix, or after the fix on one nobody can place. Returns (it was, cache_mutated)."""
+    had, mut = _record_in_ref(rec, version_to_ref(rec["hit_v"]), fetch)
+    return had is True or (had is None and float(rec["last_hit_at"] or 0) > float(rec["fixed_at"] or 0)), mut
 
 
 # ---- Announcement builders
@@ -792,8 +835,8 @@ def _unannounced(store: dict[str, Any]) -> list[dict[str, Any]]:
     return [r for r in store["records"] if r["status"] == "fixed" and r["fix_commit"] and _fix_key(r, r["fix_commit"]) not in told]
 
 
-def _mark_announced(rec: dict[str, Any], ts: float, version: str | None, via: str) -> None:
-    rec.update(announced_at=ts, announced_in=version or diag.version(), announced_via=via, announced_commit=rec["fix_commit"])
+def _mark_announced(rec: dict[str, Any], ts: float, version: str | None, via: str, commit: str) -> None:
+    rec.update(announced_at=ts, announced_in=version or diag.version(), announced_via=via, announced_commit=commit)
 
 
 def _notice_item(rec: dict[str, Any], record_ids: list[str]) -> dict[str, Any]:
@@ -818,7 +861,7 @@ def _dedupe_notices(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in records:
         groups.setdefault(_canonical_key(r), []).append(r)
-    return [_notice_item(rs[0], [x["id"] for x in rs]) for rs in groups.values()]
+    return [_notice_item(rs[0], [f"{x['id']}@{x['fix_commit']}" for x in rs]) for rs in groups.values()]
 
 
 def fixes_for_update(
@@ -850,6 +893,10 @@ def fixes_for_update(
             changed = changed or mut2
             if in_cur:
                 continue
+        despite, mut3 = _hit_despite(rec, api)
+        changed = changed or mut3
+        if despite:
+            continue
         if target_version and not rec.get("fixed_in_version"):
             rec["fixed_in_version"] = target_version
             if isinstance(target_build, int) and target_build > 0:
@@ -880,14 +927,12 @@ def installed_fixes(
         changed = changed or mut
         if not in_cur:
             continue
-        hit_ref = version_to_ref(rec.get("hit_v"))
-        if hit_ref == c_ref or (not hit_ref and float(rec["last_hit_at"] or 0) > float(rec["fixed_at"] or 0)):
-            continue  # hit on this very build, or after the fix on a build nobody can place
-        if hit_ref:
-            in_hit, mut2 = _record_in_ref(rec, hit_ref, api)
-            changed = changed or mut2
-            if in_hit:
-                continue
+        if version_to_ref(rec["hit_v"]) == c_ref:
+            continue
+        despite, mut2 = _hit_despite(rec, api)
+        changed = changed or mut2
+        if despite:
+            continue
         matched.append(rec)
     return _dedupe_notices(matched), changed
 
@@ -900,19 +945,24 @@ def ack_fixes(
     via: str = "installed",
     now: float | None = None,
 ) -> int:
-    """Mark the given fix record IDs (and any duplicate-chain siblings) as announced once."""
+    """Mark the fixes a notice named (its `record_ids`), and any duplicate-chain siblings, as announced once.
+
+    An acknowledgment can come days late: it is for the commit that was shown, not for a fix found since."""
     ts = time.time() if now is None else now
-    wanted = {str(x) for x in ids if isinstance(x, str) and x}
-    if not wanted:
-        return 0
-    canon_keys = {_canonical_key(r) for r in store["records"] if r.get("id") in wanted}
+    by_id = {r["id"]: r for r in store["records"]}
+    shown: dict[tuple[str, str], str] = {}
+    for x in ids:
+        rec_id, _, commit = str(x).partition("@")
+        r = by_id.get(rec_id)
+        if r and (sha := commit or r["fix_commit"]):
+            shown[_canonical_key(r)] = sha
     count = 0
     for rec in store["records"]:
-        if rec["announced_at"] is not None and rec["announced_commit"] in (None, rec["fix_commit"]):
+        told_of = shown.get(_canonical_key(rec))
+        if told_of is None or _told(rec) or (rec["fix_commit"] and rec["announced_commit"] == told_of):
             continue
-        if rec.get("id") in wanted or _canonical_key(rec) in canon_keys:
-            _mark_announced(rec, ts, version, via if via in ("update_prompt", "installed") else "installed")
-            count += 1
+        _mark_announced(rec, ts, version, via if via in ("update_prompt", "installed") else "installed", told_of)
+        count += 1
     if count:
         diag.event("bug_notice", op="ack_fixes", via=via, outcome="ok", count=count)
     return count
@@ -1005,8 +1055,8 @@ def find_reopen_candidate(
         changed = changed or mut
         if not in_build:
             continue
-        if rec["announced_at"] is None:
-            _mark_announced(rec, ts, ev_v, "recurred")
+        if not _told(rec):
+            _mark_announced(rec, ts, ev_v, "recurred", rec["fix_commit"])
             changed = True
         if rec["reopen_dismissed_v"] == ev_v or not (rec["canonical_number"] or rec["issue_number"]):
             continue

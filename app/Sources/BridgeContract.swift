@@ -375,7 +375,7 @@ enum DashboardCommand {
             else { return nil }
             let id = d.string("id", maxLength: 40) ?? ""
             guard !["file", "skip", "reopen", "reopen_skip"].contains(op) || !id.isEmpty else { return nil }
-            let rawIDs = Array((d.stringArray("ids") ?? []).prefix(300).filter { !$0.isEmpty && $0.count <= 64 })
+            let rawIDs = Array((d.stringArray("ids") ?? []).prefix(300).filter { !$0.isEmpty && $0.count <= 128 })
             let shown = d.string("shown", maxLength: 8192) ?? ""
             return .bug(op: op, id: id, upto: d.numberDouble("upto"), never: d.bool("never"), auto: d.bool("auto"),
                         form: d.bool("form"), ids: rawIDs, shown: shown)

@@ -9,7 +9,7 @@ import SwiftUI
 /// One bug the user hit or reported whose fix is included in an offered update (issue #1159).
 struct FixedBug: Equatable, Identifiable {
     let id: String
-    let recordIDs: [String]
+    let recordIDs: [String]  // what an acknowledgment names: the record and the fix (`<id>@<commit>`)
     let title: String
     let issueNumber: Int?
     let issueURL: URL?
@@ -175,9 +175,9 @@ final class Updater: ObservableObject {
     func begin() {
         guard here == .works else { return }
         reckon()
-        if ud.integer(forKey: "updateTried") == 0 { ackFixes() }  // one that didn't get through last time
+        ackOwed()
         if auto { check() }
-        timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in if self?.auto == true { self?.check() } }
+        timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.ackOwed(); if self?.auto == true { self?.check() } }
     }
 
     /// `updateTried` is there when a restart was for an update. This build, or a later one: up, once it has run a while. An older
@@ -322,6 +322,8 @@ final class Updater: ObservableObject {
     }
     /// The fixes the last update prompt named, until every host has noted that you were told. Their footers stay quiet meanwhile.
     var unackedFixes: [String] { ud.stringArray(forKey: "updateAnnouncedFixes") ?? [] }
+    /// An acknowledgment that didn't get through: not while a restart is still being judged, as that one may be rolled back.
+    private func ackOwed() { if ud.integer(forKey: "updateTried") == 0 { ackFixes() } }
     private func ackFixes() {
         let ids = unackedFixes
         guard !ids.isEmpty else { return }

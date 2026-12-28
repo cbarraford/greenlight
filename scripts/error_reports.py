@@ -161,6 +161,11 @@ def _track(store, g, j, now, source):
     )
 
 
+def _current(fixes, moved):
+    """The notices none of whose records a click changed while GitHub was being asked."""
+    return [f for f in fixes if not any(i.partition("@")[0] in moved for i in f["record_ids"])]
+
+
 def _check_notices(s, j, app_events, now):
     """Sync tracked bug records and return (fixed_notices, reopen_candidate, suppressed_sigs). Asks GitHub: call it with no lock held."""
     cur_v = j.get("current_version") if isinstance(j.get("current_version"), str) else None
@@ -180,7 +185,7 @@ def _check_notices(s, j, app_events, now):
         (fixes, reopen, suppressed), moved = bug_notices.refresh(work, budget=bug_notices.STATUS_BUDGET, now=now)
     except OSError:
         return [], None, set()
-    fixes = [f for f in fixes if not (moved | held) & set(f["record_ids"])]
+    fixes = [f for f in _current(fixes, moved) if not held & set(f["record_ids"])]
     return fixes, None if reopen and reopen["id"] in moved else reopen, suppressed
 
 
@@ -275,7 +280,7 @@ def _update_fixes(j, now):
         )[0]
 
     fixes, moved = bug_notices.refresh(work, budget=bug_notices.UPDATE_BUDGET, now=now)
-    return {"ok": True, "fixes": [f for f in fixes if not moved & set(f["record_ids"])]}
+    return {"ok": True, "fixes": _current(fixes, moved)}
 
 
 def _run_notice_op(op, s, j, app, now):
