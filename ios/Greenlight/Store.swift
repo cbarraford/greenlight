@@ -1,6 +1,18 @@
 import Foundation
 import Observation
 
+/// Where a workspace is: its host's id there, and its own.
+struct Place: Hashable, Sendable { let host: URL, id: String }
+
+/// What you've begun to tell a workspace's agent. The store keeps it, so it outlives the screen.
+struct Draft {
+    var words = ""
+    var about: String?    // the question on screen when the words were begun: they answer that one, not a later one
+    var note: String?     // why the last message didn't go, or that it did
+    var going: Message?   // on its way
+    var unsure: Message?  // sent, with no word back: the same again keeps its id
+}
+
 /// Everything the screens show: each paired host, its open questions, and the answers on their way.
 @Observable @MainActor final class Store {
     struct HostState: Identifiable {
@@ -9,9 +21,22 @@ import Observation
         var etag: String?
         var updated: Date?      // when the questions were last known to be right
         var trouble: Trouble?
+        var loftPage = Paged<LoftPage>()
+        var boardPage = Paged<BoardPage>()
+        var loft: LoftPage? { loftPage.page }
         var round = 0           // goes up on settle or revocation, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
+    }
+
+    /// A page as the host last sent it. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
+    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
+
+    /// A workspace and the host it's on.
+    struct Spot: Identifiable, Hashable {
+        let host: Host, space: Space
+        var place: Place { Place(host: host.id, id: space.id) }
+        var id: Place { place }
     }
 
     /// A question and the host asking it: ids repeat across hosts.
@@ -45,10 +70,12 @@ import Observation
     var done: Notice?                                   // the last answer's result, shown for a few seconds
     var opened: String?                                 // the Asked.id of a notification that was tapped
     var muted = false                                   // notifications are turned off for Greenlight in Settings
+    var drafts: [Place: Draft] = [:]
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
     private var awayWork: Task<Void, Never>?            // the last save or sync of `away`: the next waits for it
-    private let vault: any HostVault, every: Duration
+    private let vault: any HostVault
+    let every: Duration  // between refreshes
 
     init(vault: any HostVault = Vault(), every: Duration = .seconds(4)) {
         (self.vault, self.every) = (vault, every)
@@ -92,6 +119,124 @@ import Observation
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
     func hostState(forAskedID id: String) -> HostState? { hosts.first { id.hasPrefix(Asked.id($0.host, "")) } }
 
+    // ---- the Loft, across hosts
+
+    /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
+    var loadingGoals: Bool { goals.isEmpty && awaitingGoals }
+    /// Every host's goals are here: only then does an empty list say there are none.
+    var knowsGoals: Bool { hosts.allSatisfy { $0.loft != nil && !$0.loftPage.failed && $0.trouble == nil } }
+    /// A host's goals are still to come.
+    var awaitingGoals: Bool { hosts.contains { $0.loft == nil && !$0.loftPage.failed && $0.trouble == nil } }
+
+    /// Which of two copies of one PR stands for it, the lowest first: one that needs you, else Chief's, else the more urgent. As phone_loft._stand has it on one host.
+    private static func stand(_ kind: Goal.Kind, _ driven: Bool) -> (Int, Int, Int) { (kind == .needs ? 0 : 1, driven ? 0 : 1, kind.rank) }
+
+    private static func parts(_ copies: [Goal]) -> [Goal.Part] {
+        Dictionary(grouping: copies.flatMap { $0.parts ?? [] }, by: \.id).values
+            .compactMap { $0.min { stand($0.kind, $0.driven ?? false) < stand($1.kind, $1.driven ?? false) } }
+            .sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
+    }
+
+    /// One goal as every host has it. Copies with the same id or a part in common are one: a PR stacked on another may be open on only one host.
+    private struct Joined { var keys: Set<String>, copies: [(host: Host, goal: Goal)] }
+    private var joined: [Joined] {
+        var out: [Joined] = []
+        for h in hosts {
+            for g in h.loft?.goals ?? [] {
+                var one = Joined(keys: Set([g.id] + (g.parts ?? []).map(\.id)), copies: [])
+                let met = out.filter { !$0.keys.isDisjoint(with: one.keys) }
+                out.removeAll { !$0.keys.isDisjoint(with: one.keys) }
+                one.keys = met.reduce(one.keys) { $0.union($1.keys) }
+                one.copies = met.flatMap(\.copies) + [(h.host, g)]
+                out.append(one)
+            }
+        }
+        return out
+    }
+
+    private static func goal(_ copies: [Goal]) -> Goal? {
+        // a host with only the end of a stack names it by a PR that another host has under the one leading it
+        let leads = copies.filter { c in !copies.contains { o in o.id != c.id && o.parts?.contains { $0.id == c.id } == true } }
+        guard var g = copies.min(by: { stand($0.kind, $0.driven > 0) < stand($1.kind, $1.driven > 0) }),
+              let name = (leads.isEmpty ? copies : leads).min(by: { $0.id < $1.id }) else { return nil }
+        (g.id, g.title) = (name.id, name.title)  // the same whichever copy is urgent
+        let parts = parts(copies), told = copies.map(\.progress).filter { $0.unit == "parts" }
+        if let first = parts.first, copies.allSatisfy({ $0.parts?.isEmpty == false }) { (g.kind, g.say) = (first.kind, first.say) }  // so it never disagrees with its page
+        guard g.kind != .done else { return nil }  // each host knew of a part that another saw merge
+        let of = max(parts.count, told.map(\.of).max() ?? 0)
+        // a merged part with a question still open is `needs` here, and done in its host's own count
+        if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
+        (g.driven, g.moved) = (copies.map(\.driven).max() ?? 0, copies.map(\.moved).max() ?? 0)
+        return g
+    }
+
+    var goals: [Goal] {
+        joined.compactMap { Self.goal($0.copies.map(\.goal)) }.sorted { ($0.kind.rank, -$0.moved, $0.id) < ($1.kind.rank, -$1.moved, $1.id) }
+    }
+
+    private func copies(_ goal: String) -> [(host: Host, goal: Goal)] { joined.first { $0.copies.contains { $0.goal.id == goal } }?.copies ?? [] }
+
+    /// A goal's workspaces on every host that has it, the most urgent first.
+    func parts(_ goal: String) -> [Goal.Part] { Self.parts(copies(goal).map(\.goal)) }
+
+    /// Where those are, every host's copy.
+    func places(_ goal: String) -> Set<Place> {
+        Set(copies(goal).flatMap { c in (c.goal.parts ?? []).compactMap { $0.workspace.map { Place(host: c.host.id, id: $0) } } })
+    }
+
+    /// The goal a page was opened for. Its id changes when its PR opens, say: then it's the one with a workspace this one `had`.
+    func goal(_ id: String, had: Set<Place>) -> Goal? {
+        let same = copies(id)
+        return same.isEmpty ? goals.first { !places($0.id).isDisjoint(with: had) } : Self.goal(same.map(\.goal))
+    }
+
+    private static func waits(_ copies: [(host: Host, goal: Goal)], on a: Asked) -> Bool { copies.contains { $0.host == a.host && $0.goal.asks.contains(a.q.id) } }
+
+    /// The open questions a goal waits on, on any host.
+    func asked(about goal: String) -> [Asked] {
+        let copies = copies(goal)
+        return asked.filter { Self.waits(copies, on: $0) }
+    }
+
+    /// The workspace a part's row opens, on the host this copy of it came from.
+    func place(_ p: Goal.Part, of goal: String) -> Place? {
+        guard let id = p.workspace, let c = copies(goal).first(where: { $0.goal.parts?.contains(p) == true }) else { return nil }
+        return Place(host: c.host.id, id: id)
+    }
+
+    var shipped: [LoftPage.Shipped] {
+        var seen: Set<String> = []
+        return hosts.flatMap { $0.loft?.shipped ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0.id).inserted }
+    }
+
+    var decided: [LoftPage.Decided] {
+        var seen: Set<LoftPage.Decided> = []  // a row's id is all it says, so the same one twice would open together
+        return hosts.flatMap { $0.loft?.decided ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0).inserted }
+    }
+
+    /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
+    func headline(_ a: Asked) -> String {
+        joined.first { Self.waits($0.copies, on: a) }.flatMap { Self.goal($0.copies.map(\.goal)) }.map { "Holds up \($0.title)" } ?? a.q.headline
+    }
+
+    // ---- the Center, across hosts
+
+    var loadingBoard: Bool { hosts.contains { $0.boardPage.page == nil && !$0.boardPage.failed && $0.trouble == nil } }
+
+    /// Every workspace, the most urgent first. The same PR open on two hosts is shown from the one where it's more urgent, but a host with several on it keeps them all.
+    var spots: [Spot] {
+        let all = hosts.flatMap { h in (h.boardPage.page?.workspaces ?? []).map { Spot(host: h.host, space: $0) } }
+        func pr(_ s: Spot) -> String { s.space.project + s.space.ref }
+        var best: [String: Spot] = [:], count: [String: Int] = [:]
+        for s in all { count["\(s.host.id) \(pr(s))", default: 0] += 1 }
+        for s in all where !s.space.ref.isEmpty {
+            if let b = best[pr(s)], b.space.state.rank <= s.space.state.rank { continue }
+            best[pr(s)] = s
+        }
+        return all.filter { s in best[pr(s)].map { $0.host.id == s.host.id } ?? true || count["\(s.host.id) \(pr(s))", default: 0] > 1 }
+            .sorted { ($0.space.state.rank, $0.space.name, $0.host.name, $0.space.id) < ($1.space.state.rank, $1.space.name, $1.host.name, $1.space.id) }
+    }
+
     // ---- hosts
 
     func pair(_ link: PairLink, phone: String) async throws(Trouble) {
@@ -109,6 +254,7 @@ import Observation
             throw .refused("Your iPhone couldn't save the pairing. Restart it and pair again.")
         }
         hosts = kept
+        dropDrafts(host.id)
         pruneQuestionState()
         for old in replaced where old.token != host.token {
             if (try? await API.unpair(old)) == nil {
@@ -117,6 +263,7 @@ import Observation
                 hostNotices[old] = nil
             }
         }
+        Task { await refreshPages(host) }  // the sheet closes on the questions, however long the board takes
         await refreshHost(host)
     }
 
@@ -133,6 +280,7 @@ import Observation
             return
         }
         hosts = remaining
+        dropDrafts(host.id)
         pruneQuestionState()
         if !told {
             hostNotices[host] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
@@ -141,22 +289,67 @@ import Observation
         }
     }
 
+    /// A new pairing is a new phone to the host, so it can't tell that a message was sent before.
+    private func dropDrafts(_ host: URL) { drafts = drafts.filter { $0.key.host != host } }
+
     // ---- questions
 
-    /// Keeps the list current while the app is open.
+    /// Keeps the lists current while the app is open. Each at its own pace: a slow board never holds up a new question.
     func follow() async {
+        async let pages: Void = poll { await self.refreshPages() }
+        await poll {
+            await self.refreshQuestions()
+            if self.awayUnsaved, !self.reached.isEmpty { await self.syncAway() }
+        }
+        await pages
+    }
+
+    private func poll(_ refresh: () async -> Void) async {
         while !Task.isCancelled {
             await refresh()
-            if awayUnsaved, !reached.isEmpty { await syncAway() }
             try? await Task.sleep(for: every)
         }
     }
 
-    /// Every host's questions, or only `one`'s.
-    func refresh(_ one: Host? = nil) async {
+    /// Every host's questions, goals and workspaces.
+    func refresh() async {
+        async let pages: Void = refreshPages()
+        await refreshQuestions()
+        await pages
+    }
+
+    /// Every host's questions, or only `one`'s. All that a notification needs: iOS gives it little time, and a board can be slow.
+    func refreshQuestions(_ one: Host? = nil) async { await eachHost(one) { await self.refreshHost($0) } }
+    private func refreshPages() async { await eachHost { await self.refreshPages($0) } }
+
+    private func eachHost(_ one: Host? = nil, _ refresh: @escaping @MainActor (Host) async -> Void) async {
         if vaultError == .unavailable { reloadVault() }  // the Keychain can't be read before the first unlock
         await withTaskGroup { group in
-            for host in hosts.map(\.host) where one == nil || one == host { group.addTask { _ = await self.refreshHost(host) } }
+            for host in hosts.map(\.host) where one == nil || one == host { group.addTask { await refresh(host) } }
+        }
+    }
+
+    /// Its goals and its workspaces: the two pages read from its board.
+    private func refreshPages(_ host: Host) async {
+        async let goals: Void = refresh(host, \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) }
+        await refresh(host, \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) }
+        await goals
+    }
+
+    private func refresh<T: Sendable>(_ host: Host, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
+        guard let at0 = hosts.firstIndex(where: { $0.host == host }) else { return }
+        hosts[at0][keyPath: at].seq += 1
+        let was = hosts[at0], seq = was[keyPath: at].seq
+        let got: Result<(T, etag: String?)?, Trouble>
+        do throws(Trouble) { got = .success(try await get(was.host, was[keyPath: at].etag)) } catch { got = .failure(error) }
+        // as in refreshHost: revoked, answered or superseded meanwhile
+        guard !Task.isCancelled, let i = hosts.firstIndex(where: { $0.host == was.host }),
+              hosts[i].round == was.round, hosts[i][keyPath: at].seq == seq else { return }
+        switch got {
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, seq: seq)
+        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated) = (false, .now)
+        case .failure(.unpaired): markUnpaired(was.host)
+        case .failure: hosts[i][keyPath: at].failed = true
         }
     }
 
@@ -266,6 +459,7 @@ import Observation
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
+            (hosts[i].loftPage, hosts[i].boardPage) = (Paged(), Paged())
             hosts[i].round += 1
         }
         pruneQuestionState()

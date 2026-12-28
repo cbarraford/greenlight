@@ -201,9 +201,9 @@ extension App {
         center.isPrimary ? mainWebs : [center.web]
     }
 
-    /// Loft and Center share a window: moves `center`'s page to `f` when it's one of the two. False: a floor below, another window's.
+    /// Runway and Center share a window: moves `center`'s page to `f` when it's one of the two. False: a floor below, another window's.
     @discardableResult func pageFloor(_ f: String, of center: CenterWindowController) -> Bool {
-        guard f == "loft" || f == "greenlight" else { return false }
+        guard f == "runway" || f == "greenlight" else { return false }
         center.web.dashboardJS.floor(f)
         return true
     }
@@ -297,17 +297,6 @@ extension App {
 
     func setChat(hidden: Bool) { setChat(primaryCenter, hidden: hidden) }
 
-    /// Taking the keys selects the composer's text, so the next key would replace the draft: the cursor goes after it, in the same turn as
-    /// the keys arrive. Laying the chat out runs SwiftUI's pending update (typeTick's focus); should that take longer, it looks again for up to a second.
-    static func cursorToEnd(in chat: NSView, tries: Int = 50) {
-        chat.layoutSubtreeIfNeeded()
-        if let tv = chat.window?.firstResponder as? NSTextView, tv.isDescendant(of: chat) {
-            return tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
-        }
-        guard tries > 1 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak chat] in if let chat { cursorToEnd(in: chat, tries: tries - 1) } }
-    }
-
     func popChat(_ center: CenterWindowController, out: Bool) {
         if !center.core.prompting { center.core.hint = "" }  // the pop knob moves out from under the cursor: no hover-exit comes
         center.core.chatOut = out
@@ -335,7 +324,6 @@ extension App {
         if center.chatSlot.isHidden == pane {
             center.chatSlot.isHidden = !pane
             center.split.adjustSubviews(); center.split.layoutSubtreeIfNeeded()
-            if center.isPrimary && termOrb.isVisible { placeOrb(termOrb) }
         }
         if pane && center.chatSlot.frame.width < 320 { App.defaultDivider(center.split) }  // a restored collapse comes back a sliver
         if out && !center.chatHidden {

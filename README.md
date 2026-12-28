@@ -19,8 +19,8 @@ asks you what only you can answer.
 - **A macOS menubar app** with four floors:
   - **the Pipe**: just the terminal, dark;
   - **the Basement** (⌘B): the terminal with a sidebar of hosts and workspaces;
-  - **Loft**: your goals rather than your workspaces: which need an answer, which are on track, what shipped, and what Chief
-    decided for you;
+  - **Runway**: work you've handed to Chief: the one question that needs you, how far each change has come, and what merged
+    with what proof;
   - **Greenlight Center** (⌘⇧G): the dashboard of every workspace and its lifecycle stage, plus a chat (text or voice)
     with **Chief**, Greenlight's own agent, which can answer questions about the board and act on it.
 - **The Decision Queue** (⌘⇧U, or the bell): every gate waiting on you in one keyboard list: Chief's denied calls and
@@ -119,8 +119,7 @@ its scan went stale, or a CI retry it started. A scheduled tick that finds a mic
 `lock_wait` seconds, default 600, and at most a third of the automation's timeout) instead of skipping. Set `"microticks": {"poll": false}` in `config.json` to turn
 the poll off. Set `"microticks": {"local": true}` to also
 queue one the moment a local agent pane goes from working to done or waiting, or exits, and run `auto.py watch` to
-drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown. Forge CI and review events
-can queue micro-ticks too, through `webhooks.py serve`, a signed listener on 127.0.0.1 (see its docstring).
+drain within seconds; without it, the minute timer drains the queue. Bursts within the debounce window run once, and each workspace has a cooldown.
 
 Greenlight can run on another machine (a dev box that's always on): put the checkout there, and pick it in the app's **Settings › Hosts** (any `Host` in `~/.ssh/config`; **Test** checks it, then relaunch; `ssh <host>` in a terminal must connect without asking for a password or a yes), or set `GREENLIGHT_HOST`. Update that checkout with `git pull` there, or `make deploy` here. `scripts/sync.sh` is for trying a branch on a host without a checkout: it copies this one there.
 When a remote host is selected, Greenlight Center combines its workspaces with those on the local Mac, regardless of which host runs Chief or each repo. The Basement also lists workspaces from both machines; its other SSH hosts are shell destinations.
@@ -457,17 +456,17 @@ When the model's login fails across 15 minutes with no answer in between (an exp
 
 A model can only add to what the patterns find: it can add a hold or a draft but never remove one, and it parks a workspace only at P ≥ 0.85. `decide.py test` asks each configured model a question with a known answer.
 
-## Loft
+## Runway
 
-The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Loft" in the command palette.
-Each row is a goal: your own work, with a campaign's workspaces or a stack of PRs joined into one. A row says whether the goal needs
-you, is off track, is your move or is on track, how much is done, and who drives it; **Hand to Chief** puts the rest of it in Full send.
-Up to two questions sit on top, with their safe answers as buttons. Open a goal for its parts. Quiet goals and reviews are counted in
-one line and stay in Center, along with every step, check and agent.
+The top floor, for work you've handed over. Reach it from the floor bar, with ⌘↑ from Center, or as "Runway" in the command palette.
+If something needs you, one question sits on top with its context and its answers: pick one there, or press its number. Under it, each
+change Chief is driving is a track over Build, Review, Check, Try it out and Merge (earliest stage first), bright where it moved since you last looked, with
+its PR link and how long Chief has had it. Merged changes stay listed, newest first, with what was checked and what wasn't, until you
+clear them, or press **Hide** to keep them folded to a count until **Show** (search still finds them). Click a change to open Full send's swimlanes under it, with **Jump** to its agent's session; click again to close it. Goals you haven't handed over are one line: open it and use **Hand to Chief**. Reviews stay in Center.
 
 ## Full send
 
-Start dragging a workspace to reveal the **Full send** box at the bottom right, beside the orb. Drop it there to hand it to
+Start dragging a workspace to reveal the **Full send** box at the bottom right. Drop it there to hand it to
 Chief. The box stays while Chief is driving work, with how many need you: click it to open **Full send**.
 The workspace moves from the Overview and List into **Full send**. Chief drives it to merge. Its coding agents and Chief's calls about it run on one strong model
 (the fresh verifier keeps its own, different agent). The merge that would be yours ("merge it?", or your solo review) is
@@ -505,7 +504,9 @@ Chief's calls use the model with System One's own call settings. The Full send v
 **Cautious** (`0.90`), **Balanced** (`0.75`), **Bold** (`0.50`), and **YOLO** (`0.0`). Turning the dial all the way to **YOLO** removes
 confidence-based pauses on forks, rig-only verify triage, and Full send written questions whenever the model answers, while hard safety
 boundaries still stop it (sign-offs, held merges, keep-draft goals, required forge approvals, audit blocks, destructive command guards,
-retry/loop caps, unprovable rewritten branches below 90% certainty, dirty worktrees, and unreachable models). `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
+retry/loop caps, unprovable rewritten branches below 90% certainty, dirty worktrees, and unreachable models). YOLO also never asks you
+anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up, files side work as one follow-up
+issue per PR (GitHub repos you own), and parks a suspected secret or a step that can't go on. A daily digest lists what it decided, filed and parked. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
 
 ## Diagnostics & privacy
 
@@ -547,12 +548,12 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/decisions.py` | the decision record: every question Greenlight asked you, the situation, and your answer (`~/.greenlight/decisions.jsonl`) |
 | `scripts/auto.py` | Greenlight's own cron-style automations (`--orchestrator`: the deterministic tick instead of an agent) |
 | `scripts/microtick.py` | the micro-tick queue: debounced, cooled-down single-workspace ticks (`enqueue`, `drain`, `poll`, `watch`) |
-| `scripts/webhooks.py` | opt-in GitHub/GitLab webhook listener (HMAC / token verified, loopback by default) that queues micro-ticks |
-| `scripts/web_terminal.py` | opt-in read-only web/phone server for `app/terminal.html` over loopback or Tailscale (`init-token`, `check`, `serve`; see [docs/web-terminal.md](docs/web-terminal.md)) |
 | `scripts/phone_api.py` | opt-in server for the iPhone app: pair and revoke phones, open questions out, answers in, on loopback behind `tailscale serve` (`check`, `pair`, `revoke`, `install`; see [docs/iphone.md](docs/iphone.md)) |
 | `scripts/phone_answers.py` | what a paired phone may see and answer; merges, sign-offs, promotions, verdicts and trust stay on the Mac |
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
+| `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
+| `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
 | `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
 | `scripts/ci_intel.py` | CI failure & flake intelligence for the tick: fingerprints failed job logs (bounded, cached fetches), holds N Fix CI agents behind one `@ci-outage` ping when a repo's base or its CI is broken, retries an infra failure, a verified flake or a job its target branch fails too once per (sha, job), leaving an aggregate GitHub `ci-gate` job out; `summary` / `flakes` / `classify` |

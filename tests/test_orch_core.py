@@ -9,7 +9,6 @@ from pathlib import Path
 
 import harness
 from orch import briefs, context, executor, guards, phases, planner
-from orch.context import TickContext
 
 
 # ---- Layering invariants ----
@@ -87,19 +86,6 @@ def test_decisions_register_hooks_wiring_override_and_fallback(monkeypatch):
 
 
 # ---- orch.context ----
-
-
-def test_tick_context_lifecycle(tmp_path):
-    ctx = TickContext.from_opts({"max_dispatch": 3}, log_path=tmp_path / "log.jsonl")
-    assert ctx.opts["max_dispatch"] == 3
-    assert ctx.opts["watchdog_minutes"] == 90
-    d1 = ctx.ensure_gate_deadline(now=100.0)
-    assert d1 == 100.0 + context.TICK_GATE_BUDGET
-    assert ctx.ensure_gate_deadline(now=200.0) == d1
-    ctx.tick_records.append({"id": "r1"})
-    ctx.replan_cap.append((1, "cap"))
-    ctx.reset_tick()
-    assert ctx.gate_deadline is None and ctx.tick_records == [] and ctx.replan_cap == []
 
 
 def test_context_helpers(tmp_path):

@@ -70,7 +70,7 @@ class Env:
 
 
 def test_only_our_own_crashes_with_a_place_count(env):
-    for kw in ({"kind": "cmd"}, {"msg_class": "network"}, {"msg_class": "auth"}, {"msg_class": "timeout"}, {"msg_class": "disk_full"}, {"comp": "run_js_tests"},
+    for kw in ({"kind": "cmd"}, {"msg_class": "network"}, {"msg_class": "auth"}, {"msg_class": "timeout"}, {"msg_class": "disk_full"}, {"msg_class": "ssh_mux"}, {"comp": "run_js_tests"},
                {"err": "ConfigError"}, {"where": []}, {"v": "bbb2222"}):  # the last: a branch's checkout, not this install
         env.crash(**kw)
         assert env.pending() is None, kw

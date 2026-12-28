@@ -1,6 +1,6 @@
 // usage meters (issue 193): each configured agent's plan usage (usage.py, through the snapshot or dash.py trees). The footer shows one
 // meter per agent, in config `agents` order: its mark, a bar, % used and the tightest window's reset; clicking a meter opens that provider's windows.
-const UM = {list: [], pop: null, at: "", hint: "", clear: () => 0, reset: null, confirm: null, busy: new Set(), feedback: new Map()};  // clear: what the page keeps free at its right
+const UM = {list: [], pop: null, at: "", hint: "", reset: null, confirm: null, busy: new Set(), feedback: new Map()};
 const UM_STALE = 600;  // seconds: older windows say how old they are
 function umEl(tag, cls, ...kids){ const e = document.createElement(tag); if (cls) e.className = cls; for (const k of kids) if (k != null && k !== false) e.append(k); return e }
 const umRowKey = (provider, sub) => `${provider}#${sub || "default"}`;
@@ -245,7 +245,7 @@ function umPlace(){
   if (!anchor) return umClose();
   const r = anchor.getBoundingClientRect();
   if (!r.width && !r.height) return umClose();
-  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8 - UM.clear()));
+  const left = Math.max(8, Math.min(r.left, innerWidth - UM.pop.offsetWidth - 8));
   UM.pop.style.left = left + "px"; UM.pop.style.transformOrigin = `${Math.round(r.left + r.width / 2 - left)}px 100%`;  // grows from its meter
   UM.pop.style.bottom = Math.max(8, innerHeight - r.top + 8) + "px";
 }

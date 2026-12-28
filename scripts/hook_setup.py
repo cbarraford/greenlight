@@ -48,6 +48,12 @@ def command(event: str) -> str:
     return MARK + shlex.join(["python3", str(stable_script("agent_hook.py", __file__)), "--relay", event]) + " || true"
 
 
+def guard_command(flag: str) -> str:
+    """Destructive-rm guard hook: skips silently if the checkout was removed, but preserves exit 2 denials when present."""
+    script = str(stable_script("agent_hook.py", __file__))
+    return MARK + shlex.join(["sh", "-c", f'if [ -f "$1" ]; then exec python3 "$1" {flag}; fi', "_", script])
+
+
 def _read(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -107,6 +113,8 @@ def _codex(data: dict[str, Any], install: bool) -> dict[str, Any]:
             raise ValueError(f"Codex {event} hooks must be a JSON array")
         kept = [clean for g in groups if (clean := _without_own(g)) is not None]
         if install:
+            if event == "PreToolUse":
+                kept.append({"matcher": "^Bash$", "hooks": [{"type": "command", "command": guard_command("--claude-guard-rm"), "timeout": CODEX_TIMEOUT}]})
             group: dict[str, Any] = {"hooks": [{"type": "command", "command": command(token), "timeout": CODEX_TIMEOUT}]}
             if matcher:
                 group["matcher"] = matcher
@@ -134,6 +142,10 @@ def _agy(data: dict[str, Any], install: bool) -> dict[str, Any]:
         ):
             handler = {"type": "command", "command": command(token), "timeout": 2}
             entry[event] = [{"matcher": matcher, "hooks": [handler]}] if matcher else [handler]
+        entry["PreToolUse"].append({
+            "matcher": "^run_command$",
+            "hooks": [{"type": "command", "command": guard_command("--agy-guard-rm"), "timeout": 10}],
+        })
         entry["PostToolUse"][0]["hooks"].append({"type": "command", "command": command("artifact"), "timeout": 2})
         data[AGY_NAME] = entry
     return data

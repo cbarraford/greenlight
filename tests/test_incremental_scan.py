@@ -103,6 +103,9 @@ greenlight._backoff["spent"] = 0.0
 # a full disk under any tool says so, and what to do
 info = greenlight.scan_failure(RuntimeError("orca worktree list: No space left on device"))
 assert (info["class"], info["msg"], info["fix"]) == ("disk_full", "Orca disk full", "free up disk space, then ↻"), info
+# so does a broken shared ssh connection, which was "network" or "other" before it had a class of its own (#986)
+info = greenlight.scan_failure(RuntimeError("orca worktree list: mux_client_request_session: write packet: Broken pipe"))
+assert (info["class"], info["msg"], info["fix"]) == ("ssh_mux", "Orca shared SSH connection failed", "try ↻ again"), info
 
 # who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out; gh's name stands in for ME_RETRY, then
 # glab is asked again and its name is kept for good
@@ -1229,6 +1232,16 @@ with fake_forge():
     with mock.patch.object(greenlight, "mr_details", side_effect=full_disk_details):
         b6 = rows_by_name(greenlight.scan(save=False))["ws-b"]
     assert b6["_stale_forge"] and b6["_stale_class"] == "disk_full" and not b6.get("_stale_lasting") and b6["mr"], b6
+
+    def mux_details(project, iid, forge="gitlab"):
+        if (project, iid) == ("acme/widgets", 2):
+            with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="mux_client_request_session: write packet: Broken pipe")):
+                return greenlight.run(["glab", "api", "x"], tries=1)
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=mux_details):
+        b7 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b7["_stale_forge"] and b7["_stale_class"] == "ssh_mux" and not b7.get("_stale_lasting") and b7["mr"], b7
 assert "disk_full" not in greenlight.FORGE_OUTAGE_CLASSES, "a full disk here is never a forge that is down"
 print("per-row stale fallback ok")
 

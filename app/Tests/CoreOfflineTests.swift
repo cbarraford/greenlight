@@ -134,6 +134,45 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("byline: a long finished title is cut, so the line stays one glance", byline(br, now: t0 + 10, lead: false).hasSuffix("✓ " + String(repeating: "x", count: 39) + "…"))
     check("byline: time left is never seconds", timeLeft(10) == "under a minute left" && timeLeft(70) == "about a minute left" && timeLeft(400) == "about 7 min left"
           && timeLeft(3000) == "over 20 min left" && timeLeft(0) == nil && timeLeft(-5) == nil)
+    do {  // how a run shows its steps (RunLooks.swift)
+        func st(_ from: Double, _ to: Double?) -> Step { Step(id: "\(from)", title: "s", detail: "", ok: to.map { _ in true }, start: t0 + from, end: to.map { t0 + $0 }) }
+        check("run look: quick steps stack; one past 20 s is a strip, and stays one after it ends", RunLook.of([], now: t0) == .stack
+              && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 25) == .stack && RunLook.of([st(0, 5), st(5, nil)], now: t0 + 26) == .strip
+              && RunLook.of([st(0, 5), st(5, 26), st(26, nil)], now: t0 + 27) == .strip)
+        let bars = stepBars([st(2, 6), st(5.5, 20), st(10, nil), st(12, 13), st(14, 15)], start: t0, now: t0 + 30)
+        check("time strip: steps at the same time get their own lane, a brief overlap doesn't, a freed lane is used again: \(bars.map(\.lane))",
+              bars.map(\.lane) == [0, 0, 1, 2, 2] && bars[2] == StepBar(step: 2, lane: 1, from: 10, to: 30))
+        check("time strip: a clock behind a step's start draws no negative bar", stepBars([st(5, nil)], start: t0, now: t0 + 4) == [StepBar(step: 0, lane: 0, from: 5, to: 5)])
+        check("time strip: room ahead while it runs, all of it once over", stripSpan(5, running: true) == 20 && stripSpan(100, running: true) > 100 && stripSpan(100, running: false) == 100 && stripSpan(0, running: false) > 0)
+        check("time strip: a click takes the nearest bar within reach, its own lane first", barHit(bars, at: 6.2, lane: 0, slop: 2) == 1 && barHit(bars, at: 1, lane: 0, slop: 2) == 0
+              && barHit(bars, at: 12.5, lane: 2, slop: 0) == 3 && barHit(bars, at: 25, lane: 0, slop: 2) == 2 && barHit(bars, at: 40, lane: 0, slop: 2) == nil && barHit([], at: 1, lane: 0, slop: 9) == nil)
+        let same = stepBars((0..<5).map { _ in st(0, nil) }, start: t0, now: t0 + 40)
+        check("time strip: at most four lanes, and of bars on the same spot a click takes the one drawn on top: \(same.map(\.lane))",
+              same.map(\.lane) == [0, 1, 2, 3, 3] && barHit(same, at: 20, lane: 3, slop: 0) == 4
+              && barHit(stepBars([st(0, 0.3), st(0, 0.3), st(0, 0.3)], start: t0, now: t0 + 40), at: 0.1, lane: 0, slop: 1) == 2)
+        // Reduce Motion: drawn at the last tick, 0.8 s ago, a click in the middle of a half-second bar still means that bar
+        let tick = t0 + 30, edge = [st(25, 25.5), st(25.5, nil)], shown = stripTime(end: nil, tick: tick, live: tick + 0.8, still: true)
+        let spot = 25.25 / stripSpan(30, running: true)  // where on the strip it was drawn, 0…1
+        check("time strip: a click is read at the moment on show", shown == tick && stripTime(end: nil, tick: tick, live: tick + 0.8, still: false) == tick + 0.8
+              && stripTime(end: t0, tick: tick, live: tick, still: true) == t0
+              && barHit(stepBars(edge, start: t0, now: shown), at: spot * stripSpan(shown.timeIntervalSince(t0), running: true), lane: 0, slop: 0.1) == 0)
+        check("time strip: ← → step along the bars, from the near end when none is picked, and stop at the ends",
+              stepMove(nil, by: 1, count: 3) == 0 && stepMove(nil, by: -1, count: 3) == 2 && stepMove(0, by: 1, count: 3) == 1 && stepMove(2, by: 1, count: 3) == 2
+              && stepMove(0, by: -1, count: 3) == 0 && stepMove(nil, by: 1, count: 0) == nil)
+        var named = [st(0, 1), st(1, nil)]; named[1].title = "Run the tests"
+        check("run card: the status line counts steps only over the card that names the same step, and never hides a lost connection",
+              countsSteps(named, status: "Run the tests", look: .stack) && !countsSteps(named, status: "Reconnecting to mini", look: .stack)
+              && !countsSteps(named, status: "Run the tests", look: .strip) && !countsSteps([], status: "", look: .stack))
+        check("card stack: at most four, the newest in front, and one still going ahead of a later one that ended",
+              CardStack.order((0..<6).map { st(Double($0), Double($0) + 1) }) == [2, 3, 4, 5] && CardStack.order([st(0, 1), st(1, nil), st(2, 3)]) == [0, 2, 1]
+              && CardStack.order([st(0, 9), st(1, 3)]) == [1, 0])
+        let kept = Msg(.greenlight, "done"); kept.start = t0
+        let cut = Msg(.greenlight, "Stopped."); cut.failed = true; cut.steps = [st(0, 5), st(5, nil)]; cut.steps[1].end = t0 + 40  // as saved before a reply closed its steps
+        let cutSteps = Msg(cut.saved).steps
+        check("a stopped reply saved with its last step open doesn't load as still running", cutSteps.map(\.ok) == [true, false] && cutSteps[1].end == t0 + 40 && cutSteps[1].out == "interrupted")
+        let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
+        check("time strip: a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
+    }
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
           == Staged(text: "Here's the PR.", stage: nil, open: URL(string: "https://github.com/acme/widgets/pull/7"))
@@ -512,9 +551,11 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("config: paneWhere validates @host and absolute paths without ..",
           paneWhere("@devbox")?.host == "devbox" && paneWhere("@bad host") == nil
           && paneWhere("/w/ok")?.cwd == "/w/ok" && paneWhere("/w/my app")?.cwd == "/w/my app" && paneWhere("/w/$(id)") == nil && paneWhere("/w/../etc") == nil && paneWhere("")?.cwd == "")
-    check("config: remoteArgv routes local vs ssh host",
+    let devArgs = remoteArgv("echo 1", on: "devbox").1
+    check("config: remoteArgv routes local vs ssh host and disables user ControlMaster on direct calls",
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
-          && remoteArgv("echo 1", on: "devbox").1.contains("devbox"))
+          && devArgs.contains("devbox") && devArgs.contains("ControlMaster=no")
+          && devArgs.contains("ControlPath=none") && devArgs.contains("ControlPersist=no"))
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"
@@ -688,7 +729,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           accents.map(\.id) == ["signal", "teal", "graphite"] && migratedAccent("2AC3DE") == "teal" && migratedAccent("7aa2f7") == "teal"
           && migratedAccent("BD93F9") == "teal" && migratedAccent("9ECE6A") == "signal" && migratedAccent("F5A524") == "signal" && migratedAccent(nil) == "signal")
     check("config: appearance is one setting for every window: System leaves NSApp's own, Light and Dark override it",
-          App.appearances.map(\.0) == ["auto", "light", "dark"] && Floors.levels.map(\.1) == ["Loft", "Center", "Basement", "Pipe"])
+          App.appearances.map(\.0) == ["auto", "light", "dark"] && Floors.levels.map(\.1) == ["Runway", "Center", "Basement", "Pipe"])
     ud.set("gemini-4-neon", forKey: "testSavedModel")
     check("config: savedModel migrates legacy gemini-4-neon id", savedModel("testSavedModel", fallback: "codex") == "gemini-4-neon-medium")
     do {
@@ -1059,11 +1100,18 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("diag: classify and verb map stderr and scripts safely",
           Diag.classify("Permission denied (publickey)") == "auth"
           && Diag.classify("Connection timed out") == "timeout"
+          && Diag.classify("mux_client_request_session: write packet: Broken pipe") == "ssh_mux"
+          && Diag.classify("Control socket connect(/tmp/s): Connection refused") == "ssh_mux"
           && Diag.classify("Connection refused") == "network"
+          && Diag.classify("Write failed: Broken pipe") == "network"
           && Diag.classify("command not found") == "not_found"
           && Diag.classify("HTTP 429 rate limit") == "rate_limit"
           && Diag.classify("Traceback (most recent)") == "traceback"
           && Diag.classify("Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/Users'") == "traceback"
+          && Diag.classify("Traceback (most recent call last):\n  File \"scripts/chat_core/fast_entry.py\", line 230\nOSError: [Errno 28] No space left on device: '/tmp/turns/1.in'") == "disk_full"
+          && Diag.classify("Traceback (most recent call last):\nOSError: [Errno 122] Disk quota exceeded") == "disk_full"
+          && Diag.classify("Traceback (most recent call last):\nOSError: [Errno 69] Disc quota exceeded") == "disk_full"
+          && Diag.classify("ENOSPC") == "disk_full"
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)
@@ -1088,10 +1136,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         guard case .park(let name, let on, let h)? = DashboardCommand.decode(b) else { return [] }
         return [name, on ? "on" : "off", h ?? "nil"]
     }
-    if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "loft"]), at == "loft",
-       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil, case .newGoal? = DashboardCommand.decode(["cmd": "newGoal"]) {
-        check("Loft: the page reports only its own two floors", true)
-    } else { check("Loft: the page reports only its own two floors", false) }
+    if case .floor(let at)? = DashboardCommand.decode(["cmd": "floor", "at": "runway"]), at == "runway",
+       DashboardCommand.decode(["cmd": "floor", "at": "pipe"]) == nil {
+        check("Runway: the page reports only its own two floors", true)
+    } else { check("Runway: the page reports only its own two floors", false) }
     if case .answer(_, _, _, _, _, let h)? = DashboardCommand.decode(["cmd": "answer", "name": "ws", "text": "yes", "host": "local"]),
        case .ask(_, _, _, _, _, let k)? = DashboardCommand.decode(["cmd": "ask", "name": "ws"]) {
         check("bridge: an answer carries the copy's host, and a question asked of a one-host snapshot none", h == "local" && k == nil)
@@ -1099,6 +1147,88 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     check("bridge: a park carries the copy's host, and none from a one-host snapshot",
           parkOf(["cmd": "park", "name": "ws", "on": true, "host": "local"]) == ["ws", "on", "local"]
           && parkOf(["cmd": "park", "name": "ws", "on": false]) == ["ws", "off", "nil"] && parkOf(["cmd": "park", "name": "ws"]) == [])
+    if case .merge(let path, let mHost, let exp)? = DashboardCommand.decode([
+        "cmd": "merge", "path": "/w/land-ws", "host": "local",
+        "expected": ["project": "acme/widgets", "forge": "gitlab", "iid": 42, "ref": "!42", "sha": "aaa111", "target": "main", "how": "Squash"],
+    ]), let exp {
+        let roundTrip = (try? JSONSerialization.jsonObject(with: Data(exp.jsonString().utf8))) as? [String: Any]
+        check("bridge: merge carries host and expected MR identity and serializes cleanly for dash.py stdin",
+              path == "/w/land-ws" && mHost == "local" && exp.project == "acme/widgets" && exp.forge == "gitlab"
+              && exp.iid == 42 && exp.ref == "!42" && exp.sha == "aaa111" && exp.target == "main" && exp.how == "Squash"
+              && roundTrip?["sha"] as? String == "aaa111" && (roundTrip?["iid"] as? Int) == 42)
+    } else { check("bridge: merge carries host and expected MR identity", false) }
+    if case .merge(let p2, let h2, let e2)? = DashboardCommand.decode(["cmd": "merge", "path": "/w/plain"]) {
+        check("bridge: merge without host or expected stays compatible, and malformed expected is dropped",
+              p2 == "/w/plain" && h2 == nil && e2 == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": "bad"]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["iid": true]]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["iid": 0]]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["forge": "BAD FORGE"]]) == nil
+              && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["sha": "abc\ndef"]]) == nil)
+    } else { check("bridge: merge without host or expected decodes", false) }
+    do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
+        let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()
+        let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"op": "merge", "path": "/w/a b", "ok": true}"#, exitCode: 0) }
+        var replies = [String]()
+        defaultExecutor = mock
+        callJSObserver = { w, fn, json in if w === web, fn.contains("mc.merged") { replies.append(json) } }
+        defer { defaultExecutor = saved; callJSObserver = savedJS }
+        let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
+        app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "local", "expected": expected], from: web)
+        let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
+        check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",
+              mock.calls.count == 1 && mock.calls[0].host == "local" && mock.calls[0].remote.hasSuffix("/dash.py tree merge '/w/a b'")
+              && sent.map { NSDictionary(dictionary: $0).isEqual(to: expected) } == true && replies.count == 1 && replies[0].contains("\"ok\"") && replies[0].contains("\"host\":\"local\""))
+        mock.reset(); replies = []
+        app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "a-host-no-longer-shown", "expected": expected], from: web)
+        check("bridge: a merge confirmed on a host the app no longer shows is refused, never run on another",
+              mock.calls.isEmpty && replies.count == 1 && replies[0].contains("merge target host changed") && replies[0].contains("a-host-no-longer-shown"))
+        // undraft, signoff, answer and run also carry host in requests and echo host in replies (#1126, #1128)
+        mock.reset()
+        var ranReplies = [String](), ansReplies = [String]()
+        callJSObserver = { w, fn, json in
+            guard w === web else { return }
+            if fn.contains("mc.merged") { replies.append(json) }
+            else if fn.contains("mc.ran") { ranReplies.append(json) }
+            else if fn.contains("mc.answered") { ansReplies.append(json) }
+        }
+        let firstArg: (String) -> [String: Any]? = { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [[String: Any]])?.first }
+        replies = []
+        app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "local"], from: web)
+        app.dashMessage(["cmd": "signoff", "path": "/w/a b", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/o'brien/fix-ci", "prompt": "Fix CI", "kind": "ci", "host": "local"], from: web)
+        app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "local"], from: web)
+        check("bridge: undraft, signoff, run and answer route to the named host, pass --path on run, and echo host/path in replies",
+              mock.calls.count == 5 && mock.calls.allSatisfy { $0.host == "local" }
+              && mock.calls[2].remote.contains("--path '/w/a b'")
+              && mock.calls[3].remote.contains("--path '/w/o'\\''brien/fix-ci'")
+              && replies.count == 2 && replies.allSatisfy { firstArg($0)?["host"] as? String == "local" }
+              && ranReplies.count == 2
+              && firstArg(ranReplies[0])?["host"] as? String == "local" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
+              && firstArg(ranReplies[1])?["host"] as? String == "local" && firstArg(ranReplies[1])?["path"] as? String == "/w/o'brien/fix-ci"
+              && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "local")
+        mock.reset(); replies = []; ranReplies = []; ansReplies = []
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/bad\0path", "prompt": "Fix CI", "host": "local"], from: web)
+        check("bridge: run refuses a NUL-bearing path instead of falling back to name-only launch",
+              mock.calls.isEmpty && ranReplies.count == 1
+              && firstArg(ranReplies[0])?["error"] as? String == "invalid workspace path"
+              && firstArg(ranReplies[0])?["path"] as? String == "/w/bad\0path")
+        mock.reset(); replies = []; ranReplies = []; ansReplies = []
+        app.dashMessage(["cmd": "undraft", "path": "/w/a b", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "run", "name": "twin", "path": "/w/a b", "prompt": "Fix CI", "host": "gone-host"], from: web)
+        app.dashMessage(["cmd": "answer", "name": "twin", "text": "yes", "host": "gone-host"], from: web)
+        check("bridge: undraft, run and answer on a removed host refuse without falling back to another host",
+              mock.calls.isEmpty && replies.count == 1 && firstArg(replies[0])?["host"] as? String == "gone-host"
+              && ranReplies.count == 1 && firstArg(ranReplies[0])?["host"] as? String == "gone-host" && firstArg(ranReplies[0])?["path"] as? String == "/w/a b"
+              && ansReplies.count == 1 && firstArg(ansReplies[0])?["host"] as? String == "gone-host")
+        check("bridge: a confirmation that names nothing still says so, and dash.py refuses it", MergeTarget.decode([:])?.jsonString() == "{}")
+        mock.reset()
+        let pane = NSWindow(); pane.isReleasedWhenClosed = false; pane.contentView = web; app.termWins[0] = pane  // the page of a terminal window
+        app.termMessage(["cmd": "tree", "op": "merge", "path": "/w/a b", "text": #"{"sha":"aaa111"}"#], from: web)
+        check("bridge: the sidebar's merge passes its MR on stdin too",
+              mock.calls.first { $0.remote.contains("tree merge") }?.stdin == #"{"sha":"aaa111"}"#)
+    }
     check("diag: verb names dash.py tree's op, only the ops the app sends, never a path",
           Diag.verb("python3 /x/scripts/dash.py tree info '/w/a b'") == "dash.tree.info"
           && Diag.verb("python3 /x/scripts/dash.py tree rm '/w/a' --force") == "dash.tree.rm"

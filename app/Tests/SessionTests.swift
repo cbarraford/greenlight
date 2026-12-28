@@ -217,6 +217,103 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
               tallDocH > finalVisH && tallClipY > 0 && finalDocH < finalVisH && finalClipY <= 1)
     }
 
+    // 8b. The time strip (RunLooks.swift): a real click on a bar picks its step, on a live run (full and slim) and on the reply it leaves
+    do {
+        let s = -9105, c = Core(session: s)
+        defer {
+            ud.removeObject(forKey: Core.draftKey(s)); ud.removeObject(forKey: Core.scrollKey(s))
+            try? FileManager.default.removeItem(at: c.transcriptFile); try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        c.light = { _, _ in }
+        var w = NSWindow()
+        func host(_ height: CGFloat, voice: Bool = false) {  // off screen, a scroll view's later content gets no key views: each state gets a window of its own
+            w.orderOut(nil); w.contentView = nil
+            w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 420, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            let view = NSHostingView(rootView: voice ? AnyView(StageTranscript(c: c)) : AnyView(ChatView(c: c)))
+            w.contentView = view
+            w.orderBack(nil)  // SwiftUI makes its key views only in a window that's in
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        }
+        defer { w.orderOut(nil); w.contentView = nil }
+        func all(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(all) }
+        func strip() -> NSView? {  // the newest; it's the only control as wide as the conversation
+            w.contentView.map(all)?.filter { String(describing: type(of: $0)) == "KeyViewProxy" && $0.frame.width > 300 }.max { $0.convert($0.bounds, to: nil).minY > $1.convert($1.bounds, to: nil).minY }
+        }
+        func clickStrip(again: Bool = false, height: CGFloat = 640, voice: Bool = false) {  // its middle
+            if !again { host(height, voice: voice) }
+            guard let k = strip() else { return }
+            let f = k.convert(k.bounds, to: nil)
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSEvent.mouseEvent(with: t, location: NSPoint(x: f.midX, y: f.midY), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: w.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1).map(w.sendEvent)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        /// The newest open step's row and what its transcript shows of the conversation, in the window.
+        func rows() -> [NSView] { (w.contentView.map(all) ?? []).filter { $0.identifier?.rawValue == "runStep" } }
+        func inSight() -> (at: NSRect, seen: NSRect, ok: Bool) {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let row = rows().min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }, clip = row?.enclosingScrollView?.contentView
+            let at = row.map { $0.convert($0.bounds, to: nil) } ?? .zero, seen = clip.map { $0.convert($0.bounds, to: nil) } ?? .zero
+            return (at, seen, at.height > 0 && seen.insetBy(dx: -1, dy: -1).contains(at))
+        }
+        var arrows: [Int] = []
+        UITestServer.runDemo(c, "record"); clickStrip()
+        let slim = c.run?.picked
+        c.run = nil; UITestServer.runDemo(c, "strip"); clickStrip()
+        let full = c.run?.picked
+        if let k = strip() {  // the arrow keys, with the keys on the strip
+            w.makeFirstResponder(k)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))  // SwiftUI's focus follows a turn later
+            for (code, ch) in [(UInt16(123), NSLeftArrowFunctionKey), (123, NSLeftArrowFunctionKey), (124, NSRightArrowFunctionKey)] {
+                let s = String(UnicodeScalar(ch)!)
+                NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
+                                 windowNumber: w.windowNumber, context: nil, characters: s, charactersIgnoringModifiers: s, isARepeat: false, keyCode: code).map(w.sendEvent)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                arrows.append(c.run?.picked ?? -1)
+            }
+        }
+        check("session: ← ← → on the time strip step along its bars: \(arrows)", arrows == [2, 1, 2])
+        let began = c.run?.start
+        if let r = c.run { c.finish(r, ok: true, text: "Demo: done") }  // the real end of a run
+        check("session: a finished run's reply keeps when it began and how long it took", c.msgs.last?.start == began && began != nil && (c.msgs.last?.duration ?? 0) >= 85
+              && c.msgs.last?.steps.allSatisfy { $0.ok == true && $0.end != nil } == true && c.msgs.last?.failed == false)
+        clickStrip(height: 330)  // so short that the step opens below the fold
+        let reply = c.msgs.last?.picked, below = inSight()
+        check("session: the step picked under a reply scrolls into view: \(below)", below.ok)
+        clickStrip(again: true)
+        check("session: a click on the time strip picks the step under it, live and on the reply, and a second one lets go: \(slim ?? -1) \(full ?? -1) \(reply ?? -1)",
+              slim == 1 && full == 3 && reply == 3 && c.msgs.last?.picked == nil && c.run == nil)
+        c.msgs.last?.expanded = true; clickStrip()
+        check("session: a bar shows its step with the whole list open too", c.msgs.last?.picked == 3 && rows().count == 1)
+        c.msgs.last?.expanded = false
+
+        // a second reply whose steps have the first one's ids (Codex starts at item_0 every turn), with the first one's same step open
+        UITestServer.runDemo(c, "strip")
+        if let r = c.run { r.stopping = true; c.finish(r, ok: false, text: "Stopped.") }
+        let cut = c.msgs.last?.steps.last
+        check("session: a stopped run's open step ends as interrupted, not still running", cut?.ok == false && cut?.end != nil && cut?.out == "interrupted")
+        clickStrip(height: 330)
+        let twin = inSight()
+        check("session: the same step id open under an older reply doesn't keep the newer one's out of view: \(twin)", c.msgs.last?.picked == 3 && rows().count == 2 && twin.ok)
+        c.msgs.last?.picked = nil
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))  // put away while the chat still shows it
+        clickStrip(height: 330, voice: true)
+        let spoken = inSight()
+        check("session: voice mode's transcript scrolls to a picked step too: \(spoken)", c.msgs.last?.picked == 3 && spoken.ok)
+
+        let was = c.voice.look
+        defer { c.voice.look = was }
+        c.voice.look = lookNamed("phosphor")
+        c.msgs = []  // so the run is in sight from the start
+        var phosphor: [Int] = []
+        for to in ["record", "strip"] { c.run = nil; UITestServer.runDemo(c, to); clickStrip(); phosphor.append(c.run?.picked ?? -1) }
+        c.run = nil
+        check("session: Phosphor's run card has the same strips to click: \(phosphor)", phosphor == [1, 3])
+    }
+
     // 9. ChatScrollObserver: clearing chat cancels a pending savedScroll restore so later tall content stays at bottom
     do {
         func findScrollViews(_ v: NSView) -> [NSScrollView] {

@@ -43,7 +43,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import ios  # noqa: E402
-from _gl import repo_config  # noqa: E402
+from _gl import repo_config, state_io  # noqa: E402
 import verify_grade  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -462,9 +462,7 @@ def write_env_file(ws_path: str | Path, extra: dict[str, str] | None = None) -> 
         return {"ok": False, "written": False, "path": str(target), "error": f"{ENV_FILE} exists and isn't Greenlight's: left alone"}
     env = _server_env(cfg, rec, extra)
     body = ENV_MARKER + "\n" + "".join(f"{k}={_env_quote(v)}\n" for k, v in sorted(env.items()))
-    tmp = target.with_name(f".{ENV_FILE}.{os.getpid()}.tmp")
-    tmp.write_text(body)
-    os.replace(tmp, target)
+    state_io.write_private_atomic(target, body)  # the repo's web.env may hold a secret
     return {"ok": True, "written": True, "path": str(target), "env": env, "excluded": _exclude_env_file(root)}
 
 

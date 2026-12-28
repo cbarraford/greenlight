@@ -1,6 +1,6 @@
 import Foundation
 
-/// A pseudo-terminal child process, for the T orb's terminal.
+/// A pseudo-terminal child process, for the Basement's terminal.
 final class Pty {
     private(set) var pid: pid_t = 0, exe = ""  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
     private var fd: Int32 = -1, src: DispatchSourceRead?

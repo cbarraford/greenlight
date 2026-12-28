@@ -19,7 +19,19 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     let asked: Double
     let workspace: String?, goal: String?
     let options: [Option]
+    var suggest: Suggestion?
 
+    /// What Chief would pick, and how often you picked the same: `agree` of the last `count` like it.
+    struct Suggestion: Codable, Hashable, Sendable {
+        let choice: String, agree: Int?, count: Int?
+        var words: String {
+            let past = agree.flatMap { a in count.map { n in n > 0 ? " You chose this \(a) of \(n) times." : "" } } ?? ""
+            return "Chief suggests “\(choice)”.\(past)"
+        }
+    }
+
+    /// Chief's suggestion, when that answer can be given from here.
+    var offered: Suggestion? { suggest.flatMap { s in options.contains { $0.label == s.choice && $0.held == nil } ? s : nil } }
     var askedAt: Date { Date(timeIntervalSince1970: asked) }
     var about: String? { [goal, workspace].compactMap { $0 }.first { !$0.isEmpty } }
     var headline: String { about.map { "Holds up \($0)" } ?? "Needs you" }
@@ -28,6 +40,88 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
         let words = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
         return (n < words.count ? words[n] : "\(n)") + (n == 1 ? " answer needed" : " answers needed")
     }
+}
+
+/// One host's goals, what shipped and what Chief decided there (scripts/phone_loft.py).
+struct LoftPage: Codable, Hashable, Sendable {
+    struct Shipped: Codable, Identifiable, Hashable, Sendable { let id: String, title: String, at: Double }
+    struct Decided: Codable, Identifiable, Hashable, Sendable {
+        let what: String, why: String, goal: String, workspace: String, at: Double
+        var id: Self { self }
+    }
+    let goals: [Goal], shipped: [Shipped], decided: [Decided], confidence: String
+}
+
+struct Goal: Codable, Identifiable, Hashable, Sendable {
+    /// Most urgent first; `done` is only ever a part's. A word this app doesn't know yet counts as quiet.
+    enum Kind: String, Codable, CaseIterable, Sendable {
+        case needs, off, move, track, quiet, done
+        init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
+        var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
+    }
+    struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
+    /// One of its workspaces. A PR open in two is one part.
+    struct Part: Codable, Identifiable, Hashable, Sendable {
+        let id: String, title: String, kind: Kind, say: String
+        var workspace: String?  // Space.id; an older host sends none
+        var driven: Bool?       // by Chief; the same
+    }
+    // var: what Store joins from every host's copy
+    var id: String, title: String
+    var kind: Kind
+    var say: String
+    var progress: Progress
+    var driven: Int             // workspaces Chief drives, of those still going: the most on any one host
+    var moved: Double
+    let asks: [String]          // Question.id
+    var parts: [Part]?          // most urgent first; an older host sends none
+
+    var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
+}
+
+/// One host's workspaces (scripts/phone_center.py).
+struct BoardPage: Codable, Hashable, Sendable { let workspaces: [Space] }
+
+/// A workspace as a hex shows it.
+struct Space: Codable, Identifiable, Hashable, Sendable {
+    /// Most urgent first. A word this app doesn't know yet counts as quiet.
+    enum State: String, Codable, CaseIterable, Sendable {
+        case needs, crashed, raised, working, ci, queued, quiet, done
+        init(from d: any Decoder) throws { self = State(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
+        var rank: Int { State.allCases.firstIndex(of: self) ?? 0 }
+    }
+    let id: String, name: String, title: String, project: String
+    let ref: String, url: String  // its PR, or empty
+    let state: State
+    let agent: String, next: String
+}
+
+/// A workspace's own page.
+struct SpacePage: Codable, Hashable, Sendable {
+    struct Option: Codable, Hashable, Sendable { let key: String, label: String, does: String, held: String? }
+    /// What its agent is stopped on. `seen` goes back with the answer, so one meant for an older question is refused.
+    struct Ask: Codable, Hashable, Sendable {
+        let seen: String, question: String, typed_held: String?
+        let options: [Option]
+    }
+    struct Agent: Codable, Hashable, Sendable { let state: String, type: String, since: Double? }
+    let name: String, title: String, ref: String, url: String, state: Space.State
+    let goal_text: String
+    let stages: [String], stage: String?, at: String
+    let `do`: String, by: String, said: String
+    let ask: Ask?
+    var asks: [String]?  // Question.id, the ones about it
+    let agent: Agent
+    let terminal: Bool
+    var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
+}
+
+/// Something typed or pressed for an agent. The host types an `id` once, so sending it again after a lost reply is safe.
+struct Message: Encodable, Sendable {
+    var id = UUID().uuidString
+    let seen: String?, key: String?, text: String?
+    /// Words are the same whatever is asked by now: the first try may have answered it. A choice's key means something else on another question.
+    func same(_ o: Message) -> Bool { (key, text) == (o.key, o.text) && (text != nil || seen == o.seen) }
 }
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
@@ -106,6 +200,10 @@ enum API {
     private static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 10
+        #if DEBUG
+        let args = CommandLine.arguments  // a UI test's launch argument, as in App.swift, which the widget doesn't have
+        if let i = args.firstIndex(of: "-timeout"), args.count > i + 1, let secs = Double(args[i + 1]) { c.timeoutIntervalForRequest = secs }
+        #endif
         c.httpCookieStorage = nil
         c.urlCache = nil
         return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
@@ -155,11 +253,33 @@ enum API {
     /// The host's open questions, each id once so the app, the badge and the widget count the same, or nil when they're the ones `etag` came with.
     static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
-        let (code, data, tag) = try await call("GET", h.url.appending(path: "v1/questions"), token: h.token, etag: etag)
+        var ids = Set<String>()
+        return try await page(Page.self, h, "v1/questions", etag).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.1) }
+    }
+
+    static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
+
+    static func board(_ h: Host, etag: String?) async throws(Trouble) -> (BoardPage, etag: String?)? { try await page(BoardPage.self, h, "v1/center", etag) }
+    static func space(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (SpacePage, etag: String?)? { try await page(SpacePage.self, h, "v1/center/\(id)", etag) }
+
+    static func terminal(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (lines: [String], etag: String?)? {
+        struct Page: Decodable { let lines: [String] }
+        return try await page(Page.self, h, "v1/center/\(id)/terminal", etag).map { ($0.0.lines, $0.1) }
+    }
+
+    /// nil once its agent has it, else why not, and whether that's because it asks something else now.
+    static func tell(_ h: Host, _ id: String, _ m: Message) async throws(Trouble) -> (why: String, changed: Bool)? {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/center/\(id)/tell"), token: h.token, body: m)
+        let f = try? JSONDecoder().decode(Fault.self, from: data)
+        guard let did = f?.did else { throw fault(code, data) }
+        return did == "sent" ? nil : (f?.why ?? "Its agent didn't take that.", did == "changed")
+    }
+
+    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
+        let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag)
         if code == 304 { return nil }
         guard code == 200 else { throw fault(code, data) }
-        var ids = Set<String>()
-        return (try decode(Page.self, data).questions.filter { ids.insert($0.id).inserted }, tag)
+        return (try decode(T.self, data), tag)
     }
 
     /// Safe to send again: the same answer from this phone is recorded once.

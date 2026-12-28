@@ -1,9 +1,12 @@
 """Tests for scripts/auto.py: cron matching, precheck/fallback execution, process tree kill, and launchd plist."""
+import io
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -133,7 +136,7 @@ def test_automation_uses_same_harness_fallback_after_model_quota(signed_in_agent
         return auto.subprocess.CompletedProcess(cmd, 0, json.dumps({"event": "result", "result": result}), "")
 
     monkeypatch.setattr(auto.harness, "binary", lambda h: h)
-    monkeypatch.setattr(auto.subprocess, "run", run)
+    monkeypatch.setattr(auto, "_run_isolated", run)
     auto.execute("job")
     record = json.loads((auto.DIR / "runs.jsonl").read_text())
     assert models == ["gemini-4-neon-high", "gemini-3.8-flash-medium"]
@@ -157,7 +160,7 @@ def test_automation_uses_second_codex_subscription_before_other_provider(signed_
             return auto.subprocess.CompletedProcess(cmd, 1, "You've hit your usage limit", "")
         return auto.subprocess.CompletedProcess(cmd, 0, "done", "")
 
-    monkeypatch.setattr(auto.subprocess, "run", run)
+    monkeypatch.setattr(auto, "_run_isolated", run)
     result = auto._run_candidates({"prompt": "check", "provider": "codex"}, io.StringIO())
     assert result["status"] == "ok" and result["engine"] == "codex" and result["subscription"] == "b"
     assert seen == [("codex", str(gl_home / "codex-a")), ("codex", str(gl_home / "codex-b"))]
@@ -756,7 +759,334 @@ def test_automation_falls_back_when_claude_never_ran(signed_in_agents, gl_home, 
 
     # A timeout keeps both streams, and a final JSON line without a trailing newline stays parseable
     partial_json = json.dumps({"type": "result", "is_error": False, "result": "partial reply", "usage": {"input_tokens": 7, "output_tokens": 3}})
-    monkeypatch.setattr(auto.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(
+    monkeypatch.setattr(auto, "_run_isolated", lambda *a, **kw: (_ for _ in ()).throw(
         subprocess.TimeoutExpired(a[0], 1, output=partial_json.encode(), stderr=b"stderr warning")))
     out, code, toks = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path)}, "claude", io.StringIO())
     assert code == 124 and "partial reply" in out and "stderr warning" in out and toks.get("in_tokens") == 7, (out, code, toks)
+
+
+def test_timed_out_agent_and_precheck_kill_child_writers_and_keep_partial_output(signed_in_agents, gl_home, tmp_path, monkeypatch):
+    """Issue #1052: timed-out agent and shell precheck kill their owned process group before clearing the live marker."""
+    import io
+
+    # 1. Timed-out agent: spawns a delayed child writer in its process group, prints partial JSON + stderr, then hangs
+    agent_sentinel = tmp_path / "agent-late.txt"
+    partial_json = json.dumps({"type": "result", "is_error": False, "result": "partial agent work",
+                               "usage": {"input_tokens": 11, "output_tokens": 4}})
+    fake_claude = tmp_path / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s' '{partial_json}'\n"
+        "printf 'agent stderr note\\n' >&2\n"
+        f'(sleep 0.5; echo late > "{agent_sentinel}") &\n'
+        "sleep 10\n"
+    )
+    fake_claude.chmod(0o755)
+    monkeypatch.setitem(auto.CONFIG, "agents", ["claude"])
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {"claude": {"bin": str(fake_claude), "bypass": True}})
+    monkeypatch.setattr(auto, "AGENT_TIMEOUT_UNIT", 0.25)
+
+    out, code, toks = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path), "timeout": 1}, "claude", io.StringIO())
+    assert code == 124 and "partial agent work" in out and "agent stderr note" in out and "[timed out]" in out
+    assert toks.get("in_tokens") == 11 and toks.get("out_tokens") == 4
+
+    auto.save({"agent-job": {"schedule": "* * * * *", "prompt": "check", "provider": "claude", "cwd": str(tmp_path), "timeout": 1}})
+    auto.execute("agent-job")
+    assert not auto.alive("agent-job") and not (auto.DIR / "agent-job.pid").exists()
+    rec = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
+    assert rec["status"] == "failed" and rec["engine"] == "claude" and rec.get("in_tokens") == 11
+    assert "[timed out]" in Path(rec["log"]).read_text() and "partial agent work" in Path(rec["log"]).read_text()
+
+    # 2. Timed-out shell precheck: spawns a delayed child writer, prints partial output, then hangs
+    precheck_sentinel = tmp_path / "precheck-late.txt"
+    monkeypatch.setattr(auto, "PRECHECK_TIMEOUT", 0.25)
+    monkeypatch.setattr(auto, "agent", lambda *a: (_ for _ in ()).throw(AssertionError("agent must not run after precheck timeout")))
+    auto.save({"precheck-job": {
+        "schedule": "* * * * *",
+        "prompt": "check",
+        "cwd": str(tmp_path),
+        "precheck": f'printf "checking %s\\n" partial; printf "err %s\\n" partial >&2; (sleep 0.5; echo late > "{precheck_sentinel}") & sleep 10',
+    }})
+    auto.execute("precheck-job")
+    assert not auto.alive("precheck-job") and not (auto.DIR / "precheck-job.pid").exists()
+    rec2 = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
+    assert rec2["status"] == "failed" and rec2["summary"] == "precheck timed out"
+    precheck_log = Path(rec2["log"]).read_text()
+    assert "checking partial" in precheck_log and "err partial" in precheck_log and "[timed out]" in precheck_log
+
+    # Wait past both delayed writers' windows: neither sentinel may appear after failure
+    time.sleep(0.8)
+    assert not agent_sentinel.exists(), "timed-out agent child wrote after failure"
+    assert not precheck_sentinel.exists(), "timed-out precheck child wrote after failure"
+
+
+def test_timed_out_precheck_bounds_reaping_and_preserves_detached_service(gl_home, tmp_path, monkeypatch):
+    """An intentionally detached service in its own session survives a timeout without hanging reaping."""
+    import contextlib
+    import signal
+
+    detached_pid_file = tmp_path / "detached.pid"
+    detached_ok = tmp_path / "detached.ok"
+    in_group_late = tmp_path / "in-group-late.txt"
+    helper = tmp_path / "spawn_detached.py"
+    detached_cmd = f'sleep 0.6; printf alive > "{detached_ok}"; sleep 5'
+    helper.write_text(
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"detached = subprocess.Popen(['/bin/sh', '-c', {detached_cmd!r}], start_new_session=True)\n"
+        f"Path({str(detached_pid_file)!r}).write_text(str(detached.pid))\n"
+        "sys.stdout.write('partial before timeout\\n'); sys.stdout.flush()\n"
+        "time.sleep(10)\n"
+    )
+    monkeypatch.setattr(auto, "PRECHECK_TIMEOUT", 0.45)
+    monkeypatch.setattr(auto, "_KILL_DRAIN_TIMEOUT", 0.2)
+    monkeypatch.setattr(auto, "_KILL_REAP_TIMEOUT", 0.5)
+    auto.save({"detached-job": {
+        "schedule": "* * * * *",
+        "prompt": "check",
+        "cwd": str(tmp_path),
+        "precheck": f'({sys.executable} "{helper}") & (sleep 0.85; echo late > "{in_group_late}") & sleep 10',
+    }})
+    t0 = time.monotonic()
+    try:
+        auto.execute("detached-job")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"reaping hung on detached service holding pipes ({elapsed:.2f}s)"
+        assert not auto.alive("detached-job") and not (auto.DIR / "detached-job.pid").exists()
+        rec = json.loads((auto.DIR / "runs.jsonl").read_text().splitlines()[-1])
+        assert rec["status"] == "failed" and rec["summary"] == "precheck timed out"
+        assert "partial before timeout" in Path(rec["log"]).read_text()
+        deadline = time.monotonic() + 2.0
+        while not detached_ok.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert detached_ok.exists() and detached_ok.read_text() == "alive"
+        time.sleep(0.3)
+        assert not in_group_late.exists()
+    finally:
+        if detached_pid_file.exists():
+            with contextlib.suppress(OSError, ValueError):
+                os.killpg(int(detached_pid_file.read_text()), signal.SIGKILL)
+
+
+def _late_writer(tmp_path, delay=1.5):
+    """(script, started, late): a command that says it runs, then writes `late` `delay` s later."""
+    started, late = tmp_path / "started", tmp_path / "late"
+    return f'echo $$ > "{started}"; sleep {delay}; echo late > "{late}"', started, late
+
+
+def _assert_stopped(started, late):
+    assert started.exists(), "the writer never started: this proves nothing"
+    pid = int(started.read_text())
+    with pytest.raises((ProcessLookupError, PermissionError)):  # gone when the run returns (EPERM: all zombies, on macOS)
+        os.killpg(pid, 0)
+    time.sleep(1.8)
+    assert not late.exists(), "a timed-out run's child wrote after it failed"
+
+
+@pytest.mark.parametrize("own", ["group", "session"])
+def test_timed_out_agent_stops_tool_commands_in_their_own_session(signed_in_agents, tmp_path, monkeypatch, own):
+    """Claude, Codex and agy start each tool command in a new session, which a kill of the agent's group misses."""
+    script, started, late = _late_writer(tmp_path)
+    fake = tmp_path / "claude"
+    kw = "process_group=0" if own == "group" else "start_new_session=True"
+    fake.write_text(f"#!{sys.executable}\nimport subprocess\nsubprocess.run(['/bin/sh', '-c', {script!r}], {kw}, "
+                    "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    fake.chmod(0o755)
+    monkeypatch.setitem(auto.CONFIG, "harnesses", {"claude": {"bin": str(fake), "bypass": True}})
+    monkeypatch.setattr(auto, "AGENT_TIMEOUT_UNIT", 1)
+    _, code, _ = auto.agent({"prompt": "check", "provider": "claude", "cwd": str(tmp_path), "timeout": 1}, "claude", io.StringIO())
+    assert code == 124
+    _assert_stopped(started, late)
+
+
+def test_timed_out_precheck_stops_a_child_in_its_own_group(tmp_path):
+    """`timeout` and `set -m` put a command in a new group of the same session; its closed pipes end the drain at once."""
+    script, started, late = _late_writer(tmp_path)
+    helper = tmp_path / "own_group.py"
+    helper.write_text(f"import os\nos.setpgid(0, 0)\nos.execv('/bin/sh', ['/bin/sh', '-c', {script!r}])\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        auto._run_isolated(f'"{sys.executable}" "{helper}" >/dev/null 2>&1; echo done', shell=True, timeout=0.8)
+    _assert_stopped(started, late)
+
+
+def test_timed_out_run_is_gone_before_it_returns(tmp_path, monkeypatch):
+    """The live marker clears next, so returning waits for the killed groups to go, but not for ever."""
+    real, probes = auto._signal_group, []
+
+    def slow_to_die(group, sig):
+        if sig:
+            return real(group, sig)
+        probes.append(group)
+        return stuck or len(probes) < 4
+
+    monkeypatch.setattr(auto, "_signal_group", slow_to_die)
+    monkeypatch.setattr(auto, "_KILL_REAP_TIMEOUT", 0.5)
+    for stuck in (False, True):
+        probes.clear()
+        with pytest.raises(subprocess.TimeoutExpired):
+            t0 = time.monotonic()
+            auto._run_isolated(["sleep", "30"], timeout=0.1)
+        assert len(probes) >= 4 and time.monotonic() - t0 < 10
+
+
+@pytest.fixture
+def interruptible():
+    """A shell's background job starts with SIGINT ignored, and Python then never raises KeyboardInterrupt."""
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, old)
+
+
+def test_interrupted_run_stops_its_children(interruptible, tmp_path):
+    script, started, late = _late_writer(tmp_path)
+
+    def interrupt():
+        deadline = time.monotonic() + 20
+        while not (started.exists() and started.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    with pytest.raises(KeyboardInterrupt):
+        auto._run_isolated(f"({script}) & sleep 30", shell=True, timeout=60)
+    _assert_stopped(started, late)
+
+
+def test_interrupt_after_the_shell_exited_stops_what_it_left_running(interruptible, tmp_path):
+    """communicate() reaps an exited shell while it handles the interrupt; its child still holds the pipes."""
+    script, started, late = _late_writer(tmp_path)
+    real = subprocess.Popen._communicate
+
+    def interrupted(p, *args):
+        deadline = time.monotonic() + 20
+        while not (started.exists() and started.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.3)  # the shell has nothing left to do but exit; nobody has reaped it yet
+        signal.raise_signal(signal.SIGINT)
+        return real(p, *args)
+
+    with mock.patch.object(subprocess.Popen, "_communicate", interrupted), pytest.raises(KeyboardInterrupt):
+        auto._run_isolated(f"({script}) & exit 0", shell=True, timeout=60)
+    _assert_stopped(started, late)
+
+
+def test_second_interrupt_kills_and_reaps_the_run(monkeypatch):
+    seen = mock.Mock(side_effect=KeyboardInterrupt)
+    monkeypatch.setattr(auto, "_owned_groups", seen)
+    with pytest.raises(KeyboardInterrupt):
+        auto._run_isolated(["sleep", "30"], timeout=0.1)
+    with pytest.raises(ProcessLookupError):  # not stopped, and not a zombie
+        os.kill(seen.call_args.args[0], 0)
+
+
+def test_interrupt_during_the_kill_waits_until_all_are_killed(interruptible, monkeypatch):
+    """Interrupted between two kills, the other groups would stay stopped for ever."""
+    real, killed = auto._signal_group, []
+
+    def interrupted(group, sig):
+        if sig == signal.SIGKILL:
+            if not killed:
+                signal.raise_signal(signal.SIGINT)
+            killed.append(group)
+        return real(group, sig)
+
+    monkeypatch.setattr(auto, "_signal_group", interrupted)
+    tool = "import subprocess\nsubprocess.run(['sleep', '30'], start_new_session=True)\n"
+    with pytest.raises(KeyboardInterrupt):
+        auto._run_isolated([sys.executable, "-c", tool], timeout=1.2, tree=True)
+    assert len(killed) == 2
+    for group in killed:
+        with pytest.raises((ProcessLookupError, PermissionError)):
+            os.killpg(group, 0)
+    assert signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+
+
+@pytest.mark.parametrize("tool_exits", [False, True])
+def test_group_started_while_the_run_is_listed_is_stopped_too(tmp_path, monkeypatch, tool_exits):
+    """A tool command in its own session runs on while `ps` reads, so one listing can miss the group it starts next. When it
+    then exits and a nested agent reaps it, only the first listing knew its session."""
+    writer, started, late = _late_writer(tmp_path)
+    go, reaped = tmp_path / "go", tmp_path / "reaped"
+    start = "Popen" if tool_exits else "run"
+    tool = (f"import os, subprocess, time\nwhile not os.path.exists({str(go)!r}): time.sleep(0.01)\n"
+            f"subprocess.{start}(['/bin/sh', '-c', {writer!r}], process_group=0, stdin=subprocess.DEVNULL, "
+            f"stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    root = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {tool!r}], start_new_session=True)\n"
+    if tool_exits:
+        nested = f"{root}open({str(reaped)!r}, 'w').close()\nimport time\ntime.sleep(30)\n"
+        root = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {nested!r}], start_new_session=True)\n"
+    real = auto._owned_groups
+
+    def slow_listing(run, tree, known):
+        groups = real(run, tree, known)
+        if not go.exists():
+            assert len(groups) == 2 + tool_exits, "the tool command wasn't running yet: this proves nothing"
+            go.touch()
+            deadline = time.monotonic() + 20
+            while not (started.exists() and started.read_text().strip() and reaped.exists() == tool_exits) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        return groups
+
+    monkeypatch.setattr(auto, "_owned_groups", slow_listing)
+    with pytest.raises(subprocess.TimeoutExpired):
+        auto._run_isolated([sys.executable, "-c", root], timeout=1.5, tree=True)
+    assert reaped.exists() == tool_exits
+    _assert_stopped(started, late)
+
+
+@pytest.mark.parametrize("same_session", [True, False])
+def test_timed_out_agent_and_an_orphan_of_its_tool_command(tmp_path, same_session):
+    """An orphan in a live tool command's session is still the run's; one that got a session of its own is a service, and lives on."""
+    writer, started, late = _late_writer(tmp_path, delay=2)
+    # the launcher exits at once, so the writer's parent is init; it sits in its own group, or its own session
+    own = "process_group=0" if same_session else "start_new_session=True"
+    launcher = (f"import subprocess\nsubprocess.Popen(['/bin/sh', '-c', {writer!r}], {own}, stdin=subprocess.DEVNULL, "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    tool = f"import subprocess, sys, time\nsubprocess.run([sys.executable, '-c', {launcher!r}])\ntime.sleep(30)\n"
+    root = f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {tool!r}], start_new_session=True)\n"
+    with pytest.raises(subprocess.TimeoutExpired):
+        auto._run_isolated([sys.executable, "-c", root], timeout=1.2, tree=True)
+    if same_session:
+        _assert_stopped(started, late)
+        return
+    assert started.exists()
+    deadline = time.monotonic() + 10
+    while not late.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert late.exists(), "a service the agent detached was killed"
+
+
+@pytest.mark.parametrize("broken", [FileNotFoundError("ps"), subprocess.TimeoutExpired("ps", 5), "1 2\n"])
+def test_run_is_killed_when_ps_cannot_list_it(monkeypatch, broken):
+    ps = mock.Mock(side_effect=broken) if isinstance(broken, Exception) else mock.Mock(return_value=mock.Mock(stdout=broken))
+    monkeypatch.setattr(auto.subprocess, "run", ps)
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        auto._run_isolated("sleep 30 & sleep 30", shell=True, timeout=0.1)
+    assert ps.called and time.monotonic() - t0 < 4  # the pipes closed, so both sleeps are dead
+
+
+def test_partial_output_outlives_a_drain_that_only_waits(monkeypatch):
+    """Pipes at EOF, process not reaped yet: the drain's own timeout then carries no output, and the first one's must stay."""
+    monkeypatch.setattr(auto, "_kill_run", lambda *a: None)  # stands in for a process SIGKILL can't end yet
+    monkeypatch.setattr(auto, "_KILL_DRAIN_TIMEOUT", 1.0)
+    with pytest.raises(subprocess.TimeoutExpired) as e:
+        auto._run_isolated("echo out; echo err >&2; sleep 0.9; exec >/dev/null 2>&1; sleep 2", shell=True, timeout=0.5)
+    assert auto._decode_timeout_output(e.value) == ("out\n", "err\n")
+
+
+def test_precheck_output_that_is_not_text(tmp_path):
+    """A timeout keeps the bytes it read; a finished command's background job isn't killed over them."""
+    with pytest.raises(subprocess.TimeoutExpired) as e:
+        auto._run_isolated(r"printf 'a\377b'; sleep 30", shell=True, timeout=0.5)
+    assert auto._decode_timeout_output(e.value) == ("a\ufffdb", "")
+    with pytest.raises(subprocess.TimeoutExpired) as e:  # pipes already closed: only the drain has the output
+        auto._run_isolated(r"printf 'a\377b'; echo err >&2; exec >/dev/null 2>&1; sleep 30", shell=True, timeout=0.5)
+    assert auto._decode_timeout_output(e.value) == ("a\ufffdb", "err\n")
+    done = tmp_path / "done"
+    with pytest.raises(UnicodeDecodeError):
+        auto._run_isolated(f"(sleep 0.5; echo x > '{done}') >/dev/null 2>&1 & printf '\\377'", shell=True, timeout=30)
+    deadline = time.monotonic() + 10
+    while not done.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert done.exists()

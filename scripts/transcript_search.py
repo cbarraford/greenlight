@@ -554,11 +554,6 @@ def _discover_sources_with_status(
     return out, failed
 
 
-def discover_sources(days: int = DEFAULT_DAYS, harness_filter: str | None = None) -> list[DiscoveredSource]:
-    sources, _ = _discover_sources_with_status(days=days, harness_filter=harness_filter)
-    return sources
-
-
 # ---------- transcript parsers (byte-offset incremental) ----------
 
 

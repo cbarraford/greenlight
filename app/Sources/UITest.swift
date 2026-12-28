@@ -26,6 +26,113 @@ final class UITestServer {
     private let stateLock = NSLock()
     private var listenFD: Int32 = -1
     private var stopped = false
+    private var lastActivity = Date()
+    private var watchdogTimer: DispatchSourceTimer?
+    private let watchdogQ = DispatchQueue(label: "dev.greenlight.uitest.watchdog", qos: .utility)
+
+    enum WatchdogReason: String, Equatable {
+        case ownerExited = "owner_exited"
+        case socketGone = "socket_gone"
+        case idleTimeout = "idle_timeout"
+    }
+
+    static func watchdogReason(
+        ownerPid: Int32?,
+        ownerAlive: (Int32) -> Bool,
+        socketExists: () -> Bool,
+        idleSeconds: TimeInterval,
+        idleLimit: TimeInterval?
+    ) -> WatchdogReason? {
+        if let pid = ownerPid, pid > 1, !ownerAlive(pid) { return .ownerExited }
+        if !socketExists() { return .socketGone }
+        if let limit = idleLimit, limit > 0, idleSeconds >= limit { return .idleTimeout }
+        return nil
+    }
+
+    static func uitestTmuxSockets(env: [String: String] = ProcessInfo.processInfo.environment, defaultSocket: String = tmuxSocketName) -> [String] {
+        var out = [String]()
+        for cand in [defaultSocket, env["GREENLIGHT_REMOTE_TMUX_SOCKET"] ?? ""] {
+            if cand.hasPrefix("gl-uitest-"), !out.contains(cand) { out.append(cand) }
+        }
+        return out
+    }
+
+    static func killUITestTmuxServers(_ sockets: [String] = uitestTmuxSockets()) {
+        guard !sockets.isEmpty, let tmuxBin = LocalTmux.findBinary() else { return }
+        for sock in sockets where sock.hasPrefix("gl-uitest-") {
+            _ = Subprocess.runBounded(exe: tmuxBin, args: ["-L", sock, "kill-server"], timeout: 3.0)
+        }
+    }
+
+    /// SIGKILLs every process under `root` (not `root` itself), with the group each one leads. Asks the kernel, not our Process
+    /// objects: those belong to the main thread, and this runs when it's stuck. Grandchildren are taken before their parent
+    /// dies: after that nothing links them to us.
+    static func killDescendants(of root: pid_t = getpid()) {
+        var kids = [pid_t](repeating: 0, count: 1024)
+        let size = Int32(kids.count * MemoryLayout<pid_t>.stride)
+        guard proc_listchildpids(root, &kids, size) > 0 else { return }
+        for kid in kids where kid > 1 {
+            killDescendants(of: kid)
+            if getpgid(kid) == kid { kill(-kid, SIGKILL) }
+            kill(kid, SIGKILL)
+        }
+    }
+
+    private func startWatchdog() {
+        let env = ProcessInfo.processInfo.environment
+        let ownerPid: Int32? = env["GREENLIGHT_UITEST_OWNER_PID"].flatMap { Int32($0) }.flatMap { $0 > 1 ? $0 : nil }
+        let idleLimit: TimeInterval? = {
+            if let raw = env["GREENLIGHT_UITEST_IDLE_SECS"], let v = Double(raw) {
+                return v > 0 ? v : nil
+            }
+            return 1800  // 30 min default: well under runner-health's 2 h threshold
+        }()
+        let pollSecs: TimeInterval = {
+            if let raw = env["GREENLIGHT_UITEST_WATCHDOG_POLL_SECS"], let v = Double(raw), v.isFinite {
+                return min(max(v, 0.1), 30.0)
+            }
+            return 2.0
+        }()
+        let t = DispatchSource.makeTimerSource(queue: watchdogQ)
+        let ms = max(100, Int((pollSecs * 1000).rounded()))
+        t.schedule(deadline: .now() + .milliseconds(ms), repeating: .milliseconds(ms))
+        t.setEventHandler { [weak self] in
+            self?.checkWatchdog(ownerPid: ownerPid, idleLimit: idleLimit)
+        }
+        stateLock.withLock {
+            watchdogTimer?.cancel()
+            watchdogTimer = t
+            lastActivity = Date()
+        }
+        t.resume()
+    }
+
+    private func checkWatchdog(ownerPid: Int32?, idleLimit: TimeInterval?) {
+        let (isStopped, idle) = stateLock.withLock { (stopped, Date().timeIntervalSince(lastActivity)) }
+        guard !isStopped else { return }
+        let reason = Self.watchdogReason(
+            ownerPid: ownerPid,
+            ownerAlive: { pid in kill(pid, 0) == 0 || errno == EPERM },
+            socketExists: { access(self.socketPath, F_OK) == 0 },
+            idleSeconds: idle,
+            idleLimit: idleLimit
+        )
+        guard let reason else { return }
+        NSLog("uitest: watchdog triggering shutdown (%@)", reason.rawValue)
+        stop()
+        Self.killUITestTmuxServers()
+        DispatchQueue.main.async { [weak self] in
+            self?.app?.greenlight.stopOutbox()
+            self?.app?.dashStream.stopAll()
+            NSApp.terminate(nil)
+        }
+        // Fallback in case the main runloop is wedged so a hung --uitest app never lingers past its driver.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+            Self.killUITestTmuxServers()
+            Self.killDescendants()  // stopOutbox and stopAll never ran: the outbox tail would outlive us
+            Darwin._exit(0)
+        }
+    }
     /// nativeDrag's held press (hold: true): the page, where the pointer is in its window, and the modifiers held with it.
     private var held: (web: WKWebView, at: NSPoint, flags: NSEvent.ModifierFlags)?
     /// treesHold's fetches: how many were asked for, how many held ones ended, the one held now.
@@ -143,17 +250,21 @@ final class UITestServer {
             close(fd)
             return
         }
-        stateLock.withLock { listenFD = fd }
+        stateLock.withLock { listenFD = fd; lastActivity = Date() }
+        startWatchdog()
         q.async { [weak self] in self?.acceptLoop() }
     }
 
     func stop() {
-        let fdToClose: Int32 = stateLock.withLock {
+        let (fdToClose, timer): (Int32, DispatchSourceTimer?) = stateLock.withLock {
             stopped = true
             let fd = listenFD
             listenFD = -1
-            return fd
+            let t = watchdogTimer
+            watchdogTimer = nil
+            return (fd, t)
         }
+        timer?.cancel()
         if fdToClose >= 0 {
             close(fdToClose)
         }
@@ -184,6 +295,7 @@ final class UITestServer {
 
     private func handleClient(_ fd: Int32) {
         defer { close(fd) }
+        stateLock.withLock { lastActivity = Date() }
         var tv = timeval(tv_sec: 10, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -269,7 +381,6 @@ final class UITestServer {
         case "setup": return app.setupWindow
         case "update": return app.updateWindow
         case "chat": return app.chatWindow  // the chat popped out into its own window (popChat)
-        case "orb": return app.termOrb  // the floating orb's own panel
         case "palette": return app.palettePanel  // the native Command Palette's panel, while it's up
         case "glance": return UITestServer.glanceWin  // the glance in its stand-in panel, once the "glance" step opened it
         case "popover": return NSApp.windows.first { $0.isVisible && String(describing: type(of: $0)).contains("Popover") }  // a SwiftUI .popover's own window, while it's up
@@ -501,6 +612,8 @@ final class UITestServer {
                     "lastKeyWindow": app.lastKeyWindowId ?? "",
                     "dashPuckCount": app.greenlight.pucks.count,
                     "coreBusy": app.greenlight.run != nil,
+                    "runLook": app.greenlight.run.map { RunLook.of($0.steps, now: Date()).rawValue } ?? "",
+                    "runPicked": app.greenlight.run?.picked ?? app.greenlight.msgs.last?.picked ?? -1,
                     "clearing": app.greenlight.clearing,
                     "chatMsgCount": app.greenlight.msgs.count,
                     "lastChatText": app.greenlight.msgs.last?.text ?? "",
@@ -574,7 +687,7 @@ final class UITestServer {
         switch name {
             case "floor":
                 let to = req["to"] as? String ?? "basement"
-                if to == "center" || to == "greenlight" || to == "loft" {
+                if to == "center" || to == "greenlight" || to == "runway" {
                     if !app.upstairs { app.followUp() }  // as the app's own switches up: Center rings the tab's workspace
                     app.show()
                     app.pageFloor(to == "center" ? "greenlight" : to, of: app.primaryCenter)
@@ -598,7 +711,7 @@ final class UITestServer {
                 guard m.items[i].isEnabled else { return done(["ok": true, "enabled": false]) }
                 m.performActionForItem(at: i)
                 done(["ok": true, "enabled": true])
-            case "floorBar":  // --window W --to loft|greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
+            case "floorBar":  // --window W --to runway|greenlight|basement|pipe: W's title-bar floor control, as a click on it (the app's own paths)
                 guard let w = window(for: req["window"] as? String ?? "dashboard", app: app), let go = app.floorGo[ObjectIdentifier(w)]?.1
                 else { return done(["ok": false, "error": "no floor bar"]) }
                 go(req["to"] as? String ?? "basement")
@@ -868,6 +981,11 @@ final class UITestServer {
                 if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
+            case "runDemo":  // --to stack|record|strip|parallel|reply|off: the chat as such a run shows it (RunLooks.swift), its steps
+                // backdated, nothing sent; "reply" leaves the run's reply in its place. --look default|phosphor: the chat's look
+                if let l = req["look"] as? String { app.greenlight.voice.look = lookNamed(l) }
+                Self.runDemo(app.greenlight, req["to"] as? String ?? "stack")
+                done(["ok": true])
             case "agePointed":  // --secs N: Chief pointed at its agent N s ago (Core.pointed: the 10-minute cutoff)
                 app.greenlight.pointed?.at = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
                 done(["ok": true, "pointed": app.greenlight.pointed != nil])
@@ -1107,6 +1225,9 @@ final class UITestServer {
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
+            case "hang":  // the main thread stuck for good, as a wedged app's is: only the watchdog's fallback can end it now
+                done(["ok": true])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { while true { sleep(60) } }
             case "quit":
                 done(["ok": true])
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { NSApp.terminate(nil) }
@@ -1470,8 +1591,38 @@ final class UITestServer {
 }
 
 extension UITestServer {
-    /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents, the orb's
-    /// click, a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
+    /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents,
+    /// a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
+    static func runDemo(_ c: Core, _ to: String) {
+        if to == "off" { c.run = nil; c.msgs.removeAll { $0.text.hasPrefix("Demo: ") }; return }
+        if to == "reply" {
+            guard let r = c.run else { return }
+            c.msgs.append(r.reply("Demo: they pass, 84 passed and 1 was skipped.", ok: true)); c.run = nil
+            return
+        }
+        if c.run == nil { c.msgs.append(Msg(.you, "Demo: run the UI tests and tell me if they pass")) }
+        // title, command, output, seconds it took (nil: still going), seconds after the last one started
+        let quick: [(String, String, String, Double?, Double)] = [
+            ("Find the branch", "git branch --list 'tab-*'", "tab-bar", 2, 1), ("Look up the PR", "gh pr view 1166", "open, 12 checks", 3, 2.5),
+            ("Read its checks", "gh pr checks 1166", "1 failing", 2, 3.5), ("Check its open questions", "decisions.py list", "", nil, 2.5)]
+        let long = quick.prefix(3) + [("Run the UI tests on the test Mac", "tryout.py run --gates test-ui", "", nil, 2.5)]
+        let (steps, secs): ([(String, String, String, Double?, Double)], Double) = switch to {
+        case "strip": (Array(long), 85)
+        case "parallel": (Array(long) + [("Watch CI", "gh run watch", "", nil, 5), ("Read the log", "tail -n 50 test.log", "no such file", 9, 4)], 60)
+        case "record": (quick.map { ($0.0, $0.1, $0.2, $0.3.map { $0 * 4 }, $0.4 * 4) }, 42)
+        default: (quick, 11)
+        }
+        let r = Run("demo", on: c.chatHost)
+        r.start = Date(timeIntervalSinceNow: -secs)
+        var at = r.start
+        for (i, s) in steps.enumerated() {
+            at += s.4
+            r.steps.append(Step(id: "demo\(i)", title: s.0, detail: s.1, out: s.2, ok: s.3.map { _ in s.2 != "no such file" }, start: at, end: s.3.map { at + $0 }))
+        }
+        r.status = steps.last { $0.3 == nil }?.0 ?? ""
+        c.now = Date(); c.run = r
+    }
+
     func press(_ step: String, app: App) -> String? {
         func key(_ c: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = [.command, .shift]) {
             guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0, windowNumber: 0,
@@ -1481,7 +1632,6 @@ extension UITestServer {
         switch step {
         case "toggle": key("T", 17)  // ⌘⇧T: Window › Basement (Terminal)
         case "up": key("G", 5)  // ⌘⇧G: Window › Up to Greenlight Center
-        case "orb": app.orbState.tap()
         case "floorBar:basement": app.floorGo[ObjectIdentifier(app.window)]?.1("basement")
         case "floorBar:center": app.floorGo[ObjectIdentifier(app.termWindow)]?.1("greenlight")
         case "glance:basement": app.glanceDid(.basement)
@@ -1498,7 +1648,7 @@ extension UITestServer {
     }
 
     /// The steps that name a window (`<what>@<window>`, the window as `window(for:)` reads it, `glance` among them): "click:<control>@<window>"
-    /// (a mouse click on it, viewFrame; none: the window's middle, the orb), "key:<c>@<window>" (one key, or return/tab/escape/space/left/right, to whatever has
+    /// (a mouse click on it, viewFrame; none: the window's middle), "key:<c>@<window>" (one key, or return/tab/escape/space/left/right, to whatever has
     /// that window's keys) and "keys@<window>" (its page takes the keys). An error string when it can't be taken.
     private func pressMore(_ step: String, app: App) -> String? {
         guard let at = step.lastIndex(of: "@") else { return "unknown step: \(step)" }
@@ -1529,7 +1679,7 @@ extension UITestServer {
 
     /// A left click delivered as AppKit delivers the window server's: NSWindow.sendEvent hit-tests it to the view under the
     /// point (no Accessibility grant: the events never leave the process). The mouse-up is queued first, so a control that
-    /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle (the orb).
+    /// tracks the press (a text field's selection) finds it. `spec`: where (viewFrame); empty: the window's middle.
     private func click(_ win: NSWindow, _ spec: String) -> String? {
         guard win.isVisible else { return "window not visible" }  // nobody clicks a hidden one
         win.contentView?.superview?.layoutSubtreeIfNeeded()  // the title bar's controls too: the floor bar's segments change width with the floor
@@ -1586,7 +1736,7 @@ extension UITestServer {
 
     /// A control's frame in window coordinates, found by its view (SwiftUI builds no accessibility tree without a client):
     /// "<Class>" the first view whose class name contains it, "<Class>#n" the n-th keyboard-focusable control in that
-    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–3 Loft, Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
+    /// view (SwiftUI's KeyViewProxy, in the order SwiftUI made them): Floors#0–3 Runway, Center, Basement, Pipe; GlanceView#4–5 Center, Basement.
     /// "<Class>~n": the n-th in reading order (top to bottom, then left to right; negative from the end), for a view whose
     /// controls come and go: InboxOverlay~-1 the inbox footer's Clear all, ~-2 the last Answered row's Ask again.
     /// "segment:n": the n-th of equal parts of the window's first segmented control. Wide labels move the segments: check what it chose.

@@ -147,6 +147,55 @@ enum DashboardFullSendOp {
     case toggle(op: String, name: String, host: String?)
 }
 
+struct MergeTarget: Equatable {
+    let project: String?
+    let forge: String?
+    let iid: Int?
+    let ref: String?
+    let sha: String?
+    let target: String?
+    let how: String?
+
+    static func decode(_ raw: [String: Any]) -> MergeTarget? {
+        func optString(_ key: String, maxLength: Int) -> (ok: Bool, value: String?) {
+            guard let v = raw[key], !(v is NSNull) else { return (true, nil) }
+            guard let s = v as? String, !s.isEmpty, s.count <= maxLength,
+                  !s.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return (false, nil) }
+            return (true, s)
+        }
+        let project = optString("project", maxLength: 1024)  // longer than any forge or git allows: a refused payload answers nothing
+        let forge = optString("forge", maxLength: 32)
+        let ref = optString("ref", maxLength: 64)
+        let sha = optString("sha", maxLength: 128)
+        let target = optString("target", maxLength: 1024)
+        let how = optString("how", maxLength: 64)
+        guard project.ok, forge.ok, ref.ok, sha.ok, target.ok, how.ok else { return nil }
+        if let f = forge.value, f.range(of: #"\A[a-z0-9_-]{1,32}\z"#, options: .regularExpression) == nil { return nil }
+        let iid: Int?
+        if let rawIid = raw["iid"], !(rawIid is NSNull) {
+            guard let n = PayloadDecoder(raw).exactInt("iid"), n > 0 else { return nil }
+            iid = n
+        } else {
+            iid = nil
+        }
+        return MergeTarget(project: project.value, forge: forge.value, iid: iid, ref: ref.value, sha: sha.value, target: target.value, how: how.value)
+    }
+
+    func jsonString() -> String {
+        var obj: [String: Any] = [:]
+        if let project { obj["project"] = project }
+        if let forge { obj["forge"] = forge }
+        if let iid { obj["iid"] = iid }
+        if let ref { obj["ref"] = ref }
+        if let sha { obj["sha"] = sha }
+        if let target { obj["target"] = target }
+        if let how { obj["how"] = how }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }  // never empty: dash.py reads no input as a caller that doesn't say
+        return text
+    }
+}
+
 enum DashboardCommand {
     case ready
     case error(message: String, name: Any, line: Any, col: Any)
@@ -168,7 +217,6 @@ enum DashboardCommand {
     case answerPing(id: String, text: String, dismiss: Bool)
     case toggleChat
     case floor(at: String)
-    case newGoal
     case queue
     case approve(id: String, always: Bool)
     case deny(id: String, always: Bool)
@@ -190,15 +238,15 @@ enum DashboardCommand {
     case steward(op: String, name: String)
     case fullsend(DashboardFullSendOp)
     case suggest(name: String, retry: String)
-    case merge(path: String)
-    case undraft(path: String)
-    case signoff(path: String)
+    case merge(path: String, host: String?, expected: MergeTarget?)
+    case undraft(path: String, host: String?)
+    case signoff(path: String, host: String?)
     case tree(op: String, path: String, text: String, force: Bool, req: Int?, host: String?, comparison: String)
     case edit(path: String, host: String?)
     case editPrompt(repo: String, kind: String)
     case askChief(text: String, shown: String?)
     case resetAttempts(path: String)
-    case run(name: String, prompt: String, kind: String?, saved: Bool)
+    case run(name: String, prompt: String, kind: String?, saved: Bool, host: String?, path: String?)
 
     static let maxTextBytes = 4 << 20
     static let maxTreeTextChars = 20_000
@@ -285,10 +333,8 @@ enum DashboardCommand {
         case "toggleChat":
             return .toggleChat
         case "floor":
-            guard let at = d.string("at"), ["loft", "greenlight"].contains(at) else { return nil }
+            guard let at = d.string("at"), ["runway", "greenlight"].contains(at) else { return nil }
             return .floor(at: at)
-        case "newGoal":
-            return .newGoal
         case "queue":
             return .queue
         case "approve":
@@ -367,13 +413,20 @@ enum DashboardCommand {
             return .suggest(name: name, retry: d.string("retry") ?? "")
         case "merge":
             guard let path = d.posixPath("path") else { return nil }
-            return .merge(path: path)
+            let expected: MergeTarget?
+            if let rawExp = d.raw["expected"], !(rawExp is NSNull) {
+                guard let expDict = rawExp as? [String: Any], let parsed = MergeTarget.decode(expDict) else { return nil }
+                expected = parsed
+            } else {
+                expected = nil
+            }
+            return .merge(path: path, host: d.string("host", maxLength: 120), expected: expected)
         case "undraft":
             guard let path = d.posixPath("path") else { return nil }
-            return .undraft(path: path)
+            return .undraft(path: path, host: d.string("host", maxLength: 120))
         case "signoff":
             guard let path = d.posixPath("path") else { return nil }
-            return .signoff(path: path)
+            return .signoff(path: path, host: d.string("host", maxLength: 120))
         case "tree":
             guard let op = d.string("op"), pageTreeOps.contains(op),
                   let path = d.posixPath("path") else { return nil }
@@ -403,9 +456,10 @@ enum DashboardCommand {
             return .resetAttempts(path: path)
         case "run":
             guard let name = d.string("name"), let prompt = d.string("prompt"), !prompt.isEmpty else { return nil }
+            let path = d.string("path").flatMap { $0.isEmpty ? nil : $0 }
             let kind = d.string("kind")
             let saved = d.bool("saved") && ["ci", "conflicts", "threads"].contains(kind ?? "")
-            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved)
+            return .run(name: name, prompt: prompt, kind: d.moveKind("kind"), saved: saved, host: d.string("host", maxLength: 120), path: path)
         default:
             return nil
         }
@@ -650,7 +704,7 @@ struct DashboardJS {
     func glance(_ kind: String) { web.callJS("window.mc && mc.glance", [kind]) }
     func rescanned(_ code: Int32) { web.callJS("window.mc && mc.rescanned", [code]) }
     func usageResetResult(_ payload: [String: Any]) { web.callJS("window.mc && mc.usageResetResult", [payload]) }
-    func floor(_ f: String) { web.callJS("window.mc && mc.floor", [f]) }  // Loft, or back to the Center view it was on
+    func floor(_ f: String) { web.callJS("window.mc && mc.floor", [f]) }  // Runway, or back to the Center view it was on
     func paletteAction(_ kind: String, _ value: String) { web.callJS("window.mc && mc.paletteAction", [kind, value]) }
     func focus(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.mc && mc.focus", done: done) }
     func ringPath(_ path: String, done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.mc && mc.ringPath", [path], done: done) }
@@ -680,15 +734,14 @@ struct DashboardJS {
     func round(_ payload: [String: Any]) { web.callJS("window.mc && mc.round", [payload]) }
     func queue(_ open: Bool) { web.callJS("window.mc && mc.queue", [open]) }
     func suggest(_ payload: [String: Any]) { web.callJS("window.mc && mc.suggest", [payload]) }
+    func merged(_ payload: [String: Any]) { web.callJS("window.mc && mc.merged", [payload]) }
     func merged(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.merged", payload) }
     func tree(_ payload: [String: Any]) { web.callJS("window.mc && mc.tree", [payload]) }
     func ran(_ payload: [String: Any]) { web.callJS("window.mc && mc.ran", [payload]) }
     func ran(_ payload: ValidatedJSON) { web.callJSRawJSON("window.mc && mc.ran", payload) }
     func keysLeft(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysLeft", done: done) }
+    func keysBack(done: ((Any?, Error?) -> Void)? = nil) { web.callJS("window.keysBack", done: done) }
     func editor(_ name: String) { web.callJS("window.mc && mc.editor", [name]) }
-    func setOrbWidth(_ width: String) {
-        web.callJS("((v) => { document.documentElement.style.setProperty('--orb-w', v); window.render && render(); })", [width])
-    }
 }
 
 /// Compile-time checked outbound facade for `terminal.html` (`window.term.*`).
@@ -776,7 +829,6 @@ struct DashboardSyncState: Equatable {
     var decisions = ""
     var decisionsSig = ""
     var chat = ""
-    var orb = ""
     var editor = ""
 
     /// Resets all cached keys (e.g. when an L1 dashboard page reloads).
@@ -788,7 +840,6 @@ struct DashboardSyncState: Equatable {
         decisions = ""
         decisionsSig = ""
         chat = ""
-        orb = ""
         editor = ""
     }
 
@@ -798,7 +849,6 @@ struct DashboardSyncState: Equatable {
         bell = ""
         decisions = ""
         chat = ""
-        orb = ""
         editor = ""
     }
 

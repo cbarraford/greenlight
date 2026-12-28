@@ -36,11 +36,43 @@ FULL_SEND_RULE = (
     "round, the step's label), so finish yours and end your turn;"
 )
 
+# YOLO mode (scripts/yolo.py): nobody answers at all
+YOLO_RULE = (
+    "- Full send is on in YOLO mode: nobody will answer a question, so never ask one. Take the option that gets this PR "
+    'merged soonest and list it under "Decisions I made" in the PR description (in your last message if you can\'t edit '
+    "it). Fix in this PR only what it caused, what the goal fails without, or a security or data-loss risk; anything "
+    'else (it was there before, a nit, an improvement) goes under "Follow-ups" there, not into the code. If going on '
+    "would publish a secret, lose work or spend money, stop and say so in your last message. Greenlight dispatches the "
+    "next lifecycle step (starting a verifier, the next review round, the step's label), so finish yours and end your turn;"
+)
+
+YOLO_VERIFIER_RULE = (
+    "\nYOLO mode: you, not the builder, decide what this PR must fix. Record as a defect only what this PR caused, what its "
+    "goal fails without, or a security or data-loss risk. Keep everything else (it was there before, a nit, an improvement, "
+    "and what still holds of the description's own Follow-ups) for a later issue with "
+    '`python3 {script} later --workspace <this checkout> "<one line each>"`, and don\'t fail the PR for it.'
+)
+
 LOST_STEP_QUESTION = (
     f" Full send is on: ask it again only for {FULL_SEND_STOPS}. Otherwise don't ask it again: pick the most sensible "
     "default, say which you picked, do only your own brief's part and end your turn; Greenlight dispatches the next "
     "lifecycle step."
 )
+
+TEST_RIG_SAFETY_RULE = (
+    "Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, "
+    "scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built "
+    "path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` "
+    '(for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).'
+)
+
+
+def with_test_rig_safety(text: str) -> str:
+    """Append `TEST_RIG_SAFETY_RULE` once if `text` does not already carry the full canonical rule."""
+    if not text or TEST_RIG_SAFETY_RULE in text:
+        return text
+    return f"{text.rstrip()}\n\n{TEST_RIG_SAFETY_RULE}"
+
 
 NO_PUSH_LINES: tuple[tuple[str, str], ...] = (
     (
@@ -54,7 +86,7 @@ NO_PUSH_LINES: tuple[tuple[str, str], ...] = (
 )
 
 
-def brief_rules(doc: dict[str, Any], full_send: bool = False) -> str:
+def brief_rules(doc: dict[str, Any], full_send: bool = False, yolo: bool = False) -> str:
     """Build default brief rules from the repo's actual lifecycle stages."""
     keys = {s["key"] for s in doc.get("stages") or []}
     lines: list[str] = []
@@ -71,7 +103,7 @@ def brief_rules(doc: dict[str, Any], full_send: bool = False) -> str:
     if not keys or "ready" in keys:
         lines.append("- keep drafts as drafts;")
     lines += [
-        FULL_SEND_RULE if full_send else
+        YOLO_RULE if full_send and yolo else FULL_SEND_RULE if full_send else
         "- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool "
         "(agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with "
         "neither tool asks in plain text, ending its last message on the question; don't guess;",
@@ -80,6 +112,7 @@ def brief_rules(doc: dict[str, Any], full_send: bool = False) -> str:
         "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — "
         "never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh "
         "worker when new events arrive).",
+        f"- {TEST_RIG_SAFETY_RULE}",
     ]
     return "\n".join(lines)
 
@@ -236,7 +269,7 @@ def publish_brief(
         + steps +
         "List other findings in your final report and don't start another review round. "
         "Stop without pushing only when someone else moved the PR head, on a hold, someone else's changes or a failure you can't "
-        "resolve. Report any refusal and stop. Do not merge." + lost_question
+        f"resolve. Report any refusal and stop. Do not merge.\n{TEST_RIG_SAFETY_RULE}" + lost_question
     )
 
 
@@ -292,6 +325,9 @@ __all__ = [
     "FIX_KIND",
     "FULL_SEND_RULE",
     "LOST_STEP_QUESTION",
+    "TEST_RIG_SAFETY_RULE",
+    "YOLO_RULE",
+    "YOLO_VERIFIER_RULE",
     "NO_PUSH_LINES",
     "apply_fullsend_push_note",
     "brief_rules",
@@ -303,4 +339,5 @@ __all__ = [
     "publish_brief",
     "tryout_prebake_context",
     "verify_fix_extra",
+    "with_test_rig_safety",
 ]

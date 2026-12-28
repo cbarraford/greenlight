@@ -713,7 +713,8 @@ def _forge_path(checkout):
     """org/repo from checkout's git remote when checkout exists on disk, else ''."""
     if not Path(checkout).is_dir():
         return ""
-    pid = (ade_common.project_id(git(checkout, "remote", "get-url", "origin")) or "").removeprefix("git:")
+    _, url = ade_common.base_remote(checkout, git_fn=git, fallback_other=False)
+    pid = (ade_common.project_id(url) or "").removeprefix("git:")
     _, _, fp = pid.partition("/")
     return fp
 
@@ -2291,6 +2292,10 @@ def remove(worktree_id, force=False, hooks=True):
         all_panes = []
     targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths, {a.get("handle"): a.get("agentType") for a in ws.get("agents") or []})
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
+    with contextlib.suppress(Exception):
+        import greenlight  # noqa: PLC0415
+
+        greenlight.merged_keep(ws["path"], ws.get("repo") or "")
     ade_common.set_goal(ws["path"], "")
     harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):

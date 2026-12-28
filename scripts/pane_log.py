@@ -1067,12 +1067,6 @@ def _scan_log_activity(path: Path) -> tuple[int | None, int | None, int | None, 
     return None, best_non_ka, earliest, saw_data
 
 
-def _max_visible_ts(path: Path) -> tuple[int | None, bool]:
-    """Return (newest epoch-ms ts of chunks with visible text, whether any chunk existed) in one JSONL log file."""
-    best_vis, _, _, saw_data = _scan_log_activity(path)
-    return best_vis, saw_data
-
-
 def log_activity_summary(session: str, log_dir: Path | None = None) -> dict[str, Any]:
     """Return {vis_ts, non_ka_ts, earliest_ts, has_log} across .jsonl and .jsonl.1 without trusting keepalives."""
     session = valid_session(session)
@@ -1084,12 +1078,6 @@ def log_activity_summary(session: str, log_dir: Path | None = None) -> dict[str,
     non_ka = max((t for t in (c_non_ka, p_non_ka) if t is not None), default=None)
     earliest = min((t for t in (c_first, p_first) if t is not None), default=None)
     return {"vis_ts": p_vis, "non_ka_ts": non_ka, "earliest_ts": earliest, "has_log": c_any or p_any}
-
-
-def last_visible_output_ts(session: str, log_dir: Path | None = None) -> tuple[int | None, bool]:
-    """(epoch-ms of last visible non-keepalive PTY output, log_has_chunks) for `session`."""
-    info = log_activity_summary(session, log_dir=log_dir)
-    return info["vis_ts"], bool(info["has_log"])
 
 
 def read_session(
@@ -1144,15 +1132,6 @@ def _path_owned(cwd: str, root: str, worktree_paths: list[str] | None = None, *,
     candidates = _candidates if _candidates is not None else sorted({p.rstrip("/") for p in (worktree_paths or []) if p} | {target}, key=len, reverse=True)
     owner = next((w for w in candidates if _under_path(cwd, w)), None)
     return owner == target
-
-
-def _session_mtime(d: Path, sess: str) -> float:
-    mt = 0.0
-    for p in (d / f"{sess}.jsonl", d / f"{sess}.jsonl.1"):
-        if p.is_file() and not p.is_symlink():
-            with contextlib.suppress(OSError):
-                mt = max(mt, p.stat().st_mtime)
-    return mt
 
 
 def workspace_sessions(

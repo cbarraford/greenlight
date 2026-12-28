@@ -82,27 +82,6 @@ def write_private_atomic(path: str | Path, text: str, *, mode: int = 0o600) -> N
                 tmp_path.unlink()
 
 
-def read_jsonl(path: str | Path) -> list[Any]:
-    """Read newline-delimited JSON values from `path`, skipping blank or corrupt lines."""
-    p = Path(path)
-    if not p.is_file():
-        return []
-    out: list[Any] = []
-    try:
-        with open(p, encoding="utf-8") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    out.append(json.loads(s))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
-    return out
-
-
 def append_jsonl_locked(
     path: str | Path,
     record: Any,

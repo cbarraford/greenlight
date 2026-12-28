@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import dash
 import decisions
 import diag
 import greenlight
@@ -287,6 +288,20 @@ def test_a_phone_revoked_while_its_answer_is_on_the_way_is_refused(srv):
     assert rec_of(q["id"])["answer"] is None
 
 
+def test_a_phone_revoked_while_its_message_is_on_the_way_is_refused(srv, monkeypatch):
+    typed, token = [], paired(srv)
+    monkeypatch.setattr(phone_api.phone_center, "tell", lambda *a: typed.append(a) or {"did": "sent"})
+    body = json.dumps({"id": "message-1", "seen": None, "text": "Add a test"}).encode()
+    with socket.create_connection(srv.server_address, 10) as s:
+        s.sendall(f"POST /v1/center/0123456789abcdef/tell HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode() + body[:5])
+        time.sleep(0.3)  # it is past the first check, waiting for the rest
+        assert phone_api.revoke(device()["id"])
+        s.sendall(body[5:])
+        assert s.recv(128).startswith(b"HTTP/1.1 401 ")
+    assert not typed
+
+
 # ---- what gets in
 
 @pytest.fixture
@@ -487,7 +502,7 @@ def act(aid, label, say="Go."):
 
 
 @pytest.mark.parametrize("kind,option", [
-    ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("fleet-review", act("o0", "Yes")),
+    ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("demotion", act("o0", "Yes")),
     ("trust", act("o0", "Yes")), ("trust-prompt", act("o0", "Yes")), ("brand-new-kind", act("tell", "Retry it")), (None, act("tell", "Retry it")),
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
     ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
@@ -534,7 +549,7 @@ def test_whitespace_cannot_bypass_mac_label_and_reworded_options_stay_held(srv):
     assert send(srv, token, shown_reword, "Ship it").code == 403
 
 
-def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
+def test_merge_step_stays_on_mac(srv):
     token = paired(srv)
     q_merge = ask(kind="agent-stuck", question="Continue merge?", acts=[act("o0", "Continue", "")], key="@t:merge")
     q_multi = ask(kind="asked", question="Multi?", acts=[act("tell", "Go", "Proceed.")], key="@t:multi")
@@ -546,16 +561,6 @@ def test_merge_step_and_expired_fleet_review_stay_on_mac(srv, monkeypatch):
         assert shown["options"][0]["held"] == phone_answers.ON_MAC
         assert send(srv, token, shown, shown["options"][0]["label"]).code == 403
         assert rec_of(q["id"])["answer"] is None
-    # An expired fleet-review running claim must never be reclaimed or executed by a phone
-    ran = []
-    monkeypatch.setattr(decisions, "_deliver_fleet_review", lambda *a: ran.append(a) or {"did": "tick"})
-    q_fr = ask(kind="fleet-review", question="Apply proposal?", acts=[act("o0", "Apply it", "")], key="@t:fr")
-    with decisions.book() as recs:
-        rec = next(r for r in recs if r["id"] == q_fr["id"])
-        rec |= {"review_proposals": [{"label": "Apply it", "proposal_id": "p1"}],
-                "answer": "Apply it", "did": "running", "did_at": time.time() - 120}
-    r = call(srv, "POST", f"/v1/questions/{q_fr['id']}/answer", {"seen": phone_answers.seen(rec_of(q_fr["id"])), "answer": "Apply it"}, token)
-    assert (r.code, r.doc["did"]) == (403, "held") and not ran
 
 
 def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
@@ -758,6 +763,32 @@ def test_away_hours_and_push_tokens_through_the_server(srv, home):
     assert call(srv, "POST", "/v1/device/push", push, token).code == 200
     assert call(srv, "POST", "/v1/device/push", push | {"token": "no"}, token).code == 400
     assert json.loads((home / "phone.json").read_text())["devices"][0]["push"] == push | {"told": []}
+
+
+def test_the_loft_needs_a_paired_phone_and_answers_unchanged(srv, monkeypatch):
+    monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
+    monkeypatch.setattr(phone_api.phone_loft, "FRESH_SECS", -1)
+    monkeypatch.setattr(phone_api.phone_loft, "snapshot", lambda: {"pucks": [], "scanned": time.time()})
+    assert call(srv, "GET", "/v1/loft").code == 401
+    token = paired(srv)
+    r = call(srv, "GET", "/v1/loft", token=token)
+    assert r.code == 200 and r.doc["goals"] == []
+    assert call(srv, "GET", "/v1/loft", token=token, headers={"If-None-Match": r.etag}).code == 304  # scanned again since, and the same
+
+
+def test_the_loft_of_a_host_never_scanned_is_empty_not_an_error(srv, home, monkeypatch):
+    monkeypatch.setattr(dash, "live_agents", lambda **_: {})
+    monkeypatch.setattr(phone_api.phone_loft, "_last", (0, {}))
+    assert not (home / "last.json").exists()
+    r = call(srv, "GET", "/v1/loft", token=paired(srv))
+    assert r.code == 200 and r.doc["goals"] == []
+
+
+def test_only_a_fairly_sure_guess_of_chiefs_is_a_suggestion(home):
+    rec = ask()
+    for proposal, shown in (({"choice": "Retry it", "tier": 2, "agree": 8, "count": 9}, {"choice": "Retry it", "agree": 8, "count": 9}),
+                            ({"choice": "Retry it", "tier": 3}, None), ({"choice": "Not an option", "tier": 2}, None), (None, None)):
+        assert phone_answers.view(rec | {"proposal": proposal})["suggest"] == shown
 
 
 def test_the_push_loop_outlives_a_failure_and_notes_each_kind_once(home, monkeypatch):

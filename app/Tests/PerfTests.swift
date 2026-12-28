@@ -120,6 +120,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                 && (mergedCap?["max_concurrent_agents"] as? Int) == 7
                 && (mergedFallbackCap?["max_concurrent_agents"] as? Int) == 3)
 
+        var landed = DashStreamState()
+        _ = landed.apply(["kind": "full", "seq": 1, "rev": "m1", "ts": 100.0, "pucks": []])
+        _ = landed.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "m2", "ts": 105.0, "merged": [["name": "a"]]])
+        let landedSet = (landed.lastSnap?["merged"] as? [[String: Any]])?.first?["name"] as? String == "a"
+        _ = landed.apply(["kind": "delta", "seq": 3, "base_seq": 2, "rev": "m3", "ts": 110.0, "merged": NSNull()])
+        check("perf: Runway's merged changes arrive, and go, in a delta frame", landedSet && landed.lastSnap?["merged"] == nil)
+
         // Sequence gap on heartbeat or delta must trigger resyncNeeded
         let gapHb: [String: Any] = ["kind": "heartbeat", "seq": 9, "rev": "r2"]
         let gapDelta: [String: Any] = ["kind": "delta", "seq": 5, "base_seq": 4, "pucks": []]

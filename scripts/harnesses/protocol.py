@@ -2,15 +2,15 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Sequence
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Sequence
+from typing import Protocol, runtime_checkable
 
 from _gl import harnesses_gen
 
 
 @runtime_checkable
 class HarnessAdapter(Protocol):
-    """Per-harness behavioral adapter for screen parsing, prompt extraction, and transcript scanning."""
+    """Per-harness behavioral adapter for matching commands and extracting prompts."""
 
     name: str
     title_glyphs: tuple[str, ...]
@@ -20,26 +20,10 @@ class HarnessAdapter(Protocol):
         """Return True if a tmux command basename belongs to this harness."""
         ...
 
-    def parse_pending_question(
-        self, lines: Sequence[str], *, capture: Sequence[str] | None = None
-    ) -> dict[str, Any] | None:
-        """Return a structured pending question dict if this harness's interactive picker is active."""
-        ...
-
-    def has_question_menu(
-        self, rows: Sequence[str], capture: Sequence[str] | None = None
-    ) -> bool:
-        """Return True when `rows` hold an active harness-specific question menu."""
-        ...
-
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str
     ) -> str:
         """Extract the command text associated with a blocking prompt at `rows[idx]`, or ''."""
-        ...
-
-    def scan_transcript(self, lines: Iterable[str]) -> Any:
-        """Scan harness JSONL transcript lines and return the harness-specific turn summary."""
         ...
 
 
@@ -57,26 +41,10 @@ class BaseAdapter:
             return True
         return any(cmd_base.startswith(p) for p in self.command_prefixes)
 
-    def parse_pending_question(
-        self, lines: Sequence[str], *, capture: Sequence[str] | None = None
-    ) -> dict[str, Any] | None:
-        del lines, capture
-        return None
-
-    def has_question_menu(
-        self, rows: Sequence[str], capture: Sequence[str] | None = None
-    ) -> bool:
-        del rows, capture
-        return False
-
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str
     ) -> str:
         del rows, top, idx, last, kind, text
-        return ""
-
-    def scan_transcript(self, lines: Iterable[str]) -> Any:
-        del lines
         return ""
 
 

@@ -8,7 +8,7 @@ extension SettingsView {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             sectionHeader("Open on launch")
             HStack(alignment: .top, spacing: DS.Space.s16) {
-                ForEach(Floors.levels.filter { $0.0 != "loft" }, id: \.0) { floor in
+                ForEach(Floors.levels.filter { $0.0 != "runway" }, id: \.0) { floor in
                     let description = floor.0 == "greenlight" ? "Dashboard and chat" : floor.0 == "basement" ? "Terminal with sidebar" : "Terminal only"
                     SettingsChoice(title: floor.1, subtitle: description, selected: c.termOpens == floor.0, floor: floor.0, dark: isDark) {
                         c.termOpens = floor.0
@@ -469,10 +469,8 @@ extension SettingsView {
     }
 
     @ViewBuilder var terminal: some View {
-        box("Floating orbs") {
-            toggleRow("Show floating orbs", "The buttons bottom right that ride between floors. Off: ⌘↑ / ⌘↓ still ride.",
-                      Binding(get: { !c.orbsHidden }, set: { c.orbsHidden = !$0 }))
-            row("Ride animation", "The orb's flip between floors. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
+        box("Floors") {
+            row("Ride animation", "How long the ride between floors takes. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
             row("Sidebar slide", "How long the Basement's sidebar takes to slide in. 0: it's just there.") { seconds("Sidebar slide", $c.sidebarSlide) }
         }
         box("Tab names") {

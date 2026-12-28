@@ -108,13 +108,6 @@ def move_launch(r, pick, default=None, order=None, defer_agent=None):
     return agent, harness.interactive_flags(agent, r.get("path"), model, effort), available
 
 
-def fresh_verifier_agent(r, card):
-    """The Basement's Verify with no prompt pick: as orchestrate's own fresh verifier, an agent that didn't build the MR (the
-    card says who did, else the row's agent), the builder's only when no other is configured; one the scan saw out of tokens last."""
-    import orchestrate  # noqa: PLC0415 - orchestrate imports this module
-    return orchestrate.verifier_order(r, card or {}, greenlight.CONFIG.get("agents") or ["claude"])[0]
-
-
 def launch_flags(pick):
     """`agent launch`'s --model/--effort for a pick (nothing for an unset part: the harness's own default)."""
     _, m, e = pick or (None, None, None)

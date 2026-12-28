@@ -17,7 +17,7 @@ import asks
 import decisions
 import microtick
 
-# Not here, so held: merge-held and any merge step, signoff, promotion, demotion, fleet-review, trust, trust-prompt, and a kind nobody listed.
+# Not here, so held: merge-held and any merge step, signoff, promotion, demotion, trust, trust-prompt, and a kind nobody listed.
 PHONE_KINDS = frozenset({
     "agent-stalled", "agent-stuck", "agent-waiting", "asked", "auth-outage", "automation-failed", "bughunt-summary", "check-in", "ci-outage",
     "cleanup", "delete-workspace", "forge-outage", "keep-draft", "milestone", "review-request", "review-verdict", "rereview",
@@ -85,17 +85,24 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
     """One question as the phone shows it."""
     acts = rec.get("acts") or []
     labels = rec.get("shown") or rec.get("options") or []
+    guess: dict[str, Any] = rec.get("proposal") or {}  # Chief's own, from autonomy.py; only its tier 2 is sure enough to suggest
     return {
         "id": rec["id"], "seen": seen(rec), "kind": rec.get("kind"), "question": rec["question"], "asked": rec["ts"],
         "workspace": rec.get("workspace"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
         "options": [{"label": label, "does": acts[i].get("does") or "" if i < len(acts) else "", "held": held(rec, label)} for i, label in enumerate(labels)],
+        "suggest": {k: guess.get(k) for k in ("choice", "agree", "count")} if guess.get("tier") == 2 and guess.get("choice") in labels else None,
         "typed_held": held(rec, None),  # why it can't be answered in your own words, or null
     }
 
 
+def open_records() -> list[dict[str, Any]]:
+    """Every open question's record, the oldest first."""
+    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+
+
 def questions() -> list[dict[str, Any]]:
     """Every open question, the oldest first."""
-    return [view(r) for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+    return [view(r) for r in open_records()]
 
 
 def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:

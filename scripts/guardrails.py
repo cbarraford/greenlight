@@ -362,6 +362,11 @@ def _kill(term):
     return True
 
 
+def _yolo_on(r):
+    import yolo  # noqa: PLC0415
+    return yolo.on(r)
+
+
 def _escalate(r, rec, term, opts, mins):
     """Hand a stalled workspace to the user: owner me for this tick, one keyed ping per stall; kill only on opt-in."""
     killed = opts.get("watchdog_action") == "kill" and not rec.get("pinged") and _kill(term)
@@ -373,7 +378,7 @@ def _escalate(r, rec, term, opts, mins):
         return []
     key = f"{WATCH_PREFIX}{r.get('card') or r['id']}"
     sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True)
-    if sent is not None or key in greenlight.pinged():
+    if sent is not None or key in greenlight.pinged() or _yolo_on(r):  # YOLO doesn't ask: the daily digest lists it
         rec["pinged"] = key
     rec["killed"] = killed
     diag.event("guard", guard="watchdog", did="kill" if killed else "escalate",

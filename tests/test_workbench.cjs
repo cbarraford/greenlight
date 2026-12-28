@@ -203,8 +203,29 @@ test("lifecycle bar: Merge arms then merges (Cancel and 5s disarm); Mark ready a
   await page.keyboard.up("Enter");
   assert.equal((await posts(page, "merge")).length, 0, "a double-click or a held Enter only arms it");
   await page.click("#wp-mergeno");
-  await page.click("#wp-merge"); await page.click("#wp-merge");
-  assert.deepEqual(await lastPost(page, "merge"), {cmd: "merge", path: "/w/feat-x"});
+  // Armed merge survives an unchanged refresh, but disarms when MR or head changes (#1050)
+  await page.click("#wp-merge");
+  assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Confirm merge !7");
+  await page.evaluate(s => window.mc.update({...s, ts: s.ts + 1, scanned: s.scanned + 1}), SNAP);
+  assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Confirm merge !7", "unchanged refresh keeps workspace page merge armed");
+  const drifted = JSON.parse(JSON.stringify(SNAP));
+  drifted.pucks[0].mr.sha = "newhead999";
+  drifted.pucks[0].sig = "feat-x-drifted";
+  await page.evaluate(s => window.mc.update(s), drifted);
+  assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7", "changed head disarms workspace page merge");
+  await page.click("#wp-merge");
+  assert.equal((await posts(page, "merge")).length, 0, "first click after head drift only arms");
+  // gone for a moment (deleted, or a same-named twin in its place), then back: the old confirmation stays spent
+  await page.evaluate(s => window.mc.update({...s, pucks: s.pucks.map((p, i) => i ? p : {...p, path: "/w2/feat-x"})}), drifted);
+  assert.equal(await page.$("#wp-merge"), null, "the page's own workspace is gone");
+  await page.evaluate(s => window.mc.update(s), drifted);
+  assert.equal(await page.$eval("#wp-merge", b => b.textContent), "Merge !7", "coming back doesn't revive the armed merge");
+  await page.click("#wp-merge");
+  await page.click("#wp-merge");
+  assert.deepEqual(await lastPost(page, "merge"), {
+    cmd: "merge", path: "/w/feat-x",
+    expected: {project: "acme/widgets", iid: 7, ref: "!7", sha: "newhead999", target: "main", how: "Squash"},
+  });
   assert.equal(await page.$eval("#wp-merge", b => b.disabled), true, "busy while it merges");
   await page.evaluate(() => window.mc.merged({op: "merge", path: "/w/feat-x", ok: true, ref: "!7", target: "main", how: "squash"}));
   assert.match(await page.textContent(".toast"), /Merged !7 into main/);

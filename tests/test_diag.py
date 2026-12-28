@@ -91,6 +91,12 @@ def test_classify_error_messages():
     assert diag.classify(OSError(errno.EDQUOT, "localized quota")) == "disk_full"
     assert proc.classify_error(OSError(errno.ENOSPC, "localized full disk")) == "disk_full"
     assert proc.classify_error("No space left on device") == "disk_full"
+    assert diag.classify("mux_client_request_session: write packet: Broken pipe") == "ssh_mux"
+    assert diag.classify("muxclient: master hello exchange failed") == "ssh_mux"
+    assert diag.classify("ControlSocket /tmp/s already exists, disabling multiplexing") == "ssh_mux"
+    assert diag.classify("Control socket connect(/tmp/s): Connection refused") == "ssh_mux"
+    assert proc.classify_error("mux_client_request_session: write packet: Broken pipe") == "ssh_mux"
+    assert diag.classify("Write failed: Broken pipe") == "network"
     assert diag.classify("weird") == "other"
 
 

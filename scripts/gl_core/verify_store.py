@@ -107,6 +107,55 @@ def verify_drop(key: str, *, state: Path, verifications_fn: Any) -> None:
         _atomic_write_json(f, vs)
 
 
+MERGED_KEEP = 200  # ponytail: newest rows only, cleared ones too (the page alone knows which); page the list if that ever drops one still wanted
+
+
+def merged_save(row: dict[str, Any], merged_ms: Any, repo: str = "", *, state: Path, verifications_fn: Any) -> bool:
+    """Keep a merged change's row, shaped like the board's, once its workspace goes: Runway lists it until the user clears it.
+    `merged_ms` is cleanup's own look at the forge: the saved row can still say it's open. `repo` is the worktree listing's name for
+    its repository, which a window's project filter goes by (`last.json` has only the forge's path)."""
+    mr = row.get("mr") or {}
+    if mr.get("role") == "review" or not (row.get("project") and mr.get("iid")):
+        return False
+    key = f"{row['project']}#{mr['iid']}"
+    v = verify_status(row["project"], mr["iid"], mr.get("sha"), verifications_fn=verifications_fn)
+    rec: dict[str, Any] = {
+        **{k: row[k] for k in ("name", "path", "project") if row.get(k)},
+        **({"repo": repo} if repo else {}),
+        "goal": str(row.get("goal") or "")[:300],
+        "state": "done",
+        "mr": {**{k: mr[k] for k in ("iid", "ref", "forge", "web_url", "title", "pipeline", "approvals", "merged_at") if mr.get(k)}, "state": "merged"},
+    }
+    if merged_ms:
+        rec["mr"]["merged_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(merged_ms / 1000))
+    if v:
+        rec["mr"]["verify"] = {
+            "phase": v["phase"],  # a pass on an earlier commit isn't one on what merged
+            **{k: v[k] for k in ("verdict", "accepted", "scores", "quality", "gates") if v.get(k)},
+            "unproven": [str(u)[:200] for u in (v.get("unproven") or ())[:5]],
+        }
+    f = state / "merged.json"
+    with (state / "verify.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = {f"{r.get('project')}#{(r.get('mr') or {}).get('iid')}": r for r in merged_rows(state=state)}
+        was = old.pop(key, None)
+        if was and not v and (was.get("mr") or {}).get("verify"):  # its second workspace: the first one's cleanup took the receipt
+            rec["mr"]["verify"] = was["mr"]["verify"]
+        rows = list(old.values())
+        rows = sorted([rec, *rows], key=lambda r: str((r.get("mr") or {}).get("merged_at") or ""), reverse=True)
+        _atomic_write_json(f, {"rows": rows[:MERGED_KEEP]})
+    return True
+
+
+def merged_rows(*, state: Path) -> list[dict[str, Any]]:
+    """The merged changes whose workspaces are gone, newest first ([] when none, or unreadable)."""
+    try:
+        rows = json.loads((state / "merged.json").read_text())["rows"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
 def verify_triage(
     project: Any,
     iid: Any,
@@ -360,19 +409,15 @@ def build_verify_rec(
     return rec
 
 
-def mr_row(project: Any, iid: Any, *, state: Path) -> dict[str, Any]:
-    """`last.json`'s row for `project#iid` that has a worktree path (`{}` when none)."""
+def mr_row(project: Any, iid: Any, path: Any = None, *, state: Path) -> dict[str, Any]:
+    """`last.json`'s row for `project#iid` that has a worktree path, `path`'s own first (`{}` when none)."""
     try:
         data = json.loads((state / "last.json").read_text())
     except (OSError, ValueError):
         return {}
-    for row in data.get("rows") or ():
-        if not isinstance(row, dict):
-            continue
-        mr = row.get("mr") or {}
-        if row.get("project") == project and str(mr.get("iid")) == str(iid) and row.get("path"):
-            return row
-    return {}
+    found = [row for row in data.get("rows") or () if isinstance(row, dict)
+             and row.get("project") == project and str((row.get("mr") or {}).get("iid")) == str(iid) and row.get("path")]
+    return next((row for row in found if row["path"] == path), found[0] if found else {})
 
 
 def workspace_path_for_mr(project: Any, iid: Any, workspace: Any = "", *, state: Path) -> str:
@@ -455,6 +500,7 @@ def verify_record(
     docs_fasttrack: bool | str = False,
     required_scenarios: Any = (),
     revision_verified: bool = True,
+    quality: Any = (),
 ) -> dict[str, Any] | None:
     """Record a verifier's verdict on `project#iid` at `sha`."""
     if verdict not in ("pass", "fail", "uncertain", "auto", "reset"):
@@ -476,6 +522,8 @@ def verify_record(
                 required_gates=required_gates, docs_fasttrack=docs_fasttrack,
                 required_scenarios=pins, revision_verified=revision_verified,
             )
+            if quality:
+                rec["quality"] = quality
             rec["evidence"] = rec["evidence"] or gl.verify_html(project, iid, rec)
             rec["checked"] = [
                 c for c in [[prev.get("sha"), prev.get("ts") or 0], *(prev.get("checked") or [])]
@@ -614,6 +662,8 @@ def _build_verify_parser() -> argparse.ArgumentParser:
     ap.add_argument("--unproven", action="append", default=[], help="something it could not prove (repeatable)")
     ap.add_argument("--screenshot", action="append", default=[], help="a screenshot image path to embed in the HTML dossier (repeatable)")
     ap.add_argument("--score", action="append", default=[], help="rubric score <dim>=<1..5>[:<note>] (repeatable)")
+    ap.add_argument("--quality", action="append", default=[],
+                    help="what was checked of one quality: <area>=full|part|none:<how, or why not> (repeatable)")
     ap.add_argument("--grade-file", action="append", default=[],
                     help="JSON grade/evidence report from tryout.py, web_env.py or verify_grade.py (repeatable: joined)")
     ap.add_argument("--tier", default="", help="verification tier (python|web|ios|swift|macos|full|docs)")
@@ -622,12 +672,36 @@ def _build_verify_parser() -> argparse.ArgumentParser:
     return ap
 
 
+# What a change is held to beyond its goal: the review and the try-out each check these, and the verifier records how far (`--quality`).
+# Coverage, not a grade: a problem found is a defect and blocks, a part or none is a gap Runway shows on the merged change.
+QUALITY = ("bugs", "reliability", "security", "speed", "design", "clean_code", "ux")
+
+
+def parse_quality(raw: Any) -> dict[str, dict[str, str]]:
+    """`["speed=part:timed one list", ...]` as `{"speed": {"state": "part", "note": "timed one list"}}`."""
+    out: dict[str, dict[str, str]] = {}
+    for item in raw or ():
+        area, _, rest = str(item).partition("=")
+        state, _, note = rest.partition(":")
+        area, state, note = area.strip(), state.strip(), " ".join(note.split())[:240]
+        if area not in QUALITY or state not in ("full", "part", "none"):
+            raise ValueError(f"bad --quality {item!r}: expected <area>=full|part|none:<note>, an area being one of {', '.join(QUALITY)}")
+        if not note:
+            raise ValueError(f"--quality {area}={state} needs a note: {'why it was not checked' if state == 'none' else 'what was run or read'}")
+        out[area] = {"state": state, "note": note}
+    return out
+
+
 def verify_cli(args: list[str], *, gl: Any) -> None:
     """`greenlight.py verify` CLI entrypoint."""
     ap = _build_verify_parser()
     a = ap.parse_args(args)
     if a.verdict != "reset" and not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
         ap.error("--sha needs the commit it checked (7-40 hex digits): a verdict is pinned to it")
+    try:
+        quality = parse_quality(a.quality)
+    except ValueError as e:
+        ap.error(str(e))
     gf = gl._load_grade_files(a.grade_file)
     scores = a.score if a.score else gf.get("scores")
     if a.tier and gf.get("tier") and a.tier != str(gf["tier"]):
@@ -659,7 +733,10 @@ def verify_cli(args: list[str], *, gl: Any) -> None:
             required_gates=required,
             required_scenarios=gf.get("required_scenarios") or (),
             revision_verified=gf.get("revision_verified", True) is True,
+            quality=quality,
         )
     except ValueError as e:  # a verify.json it can't read: nothing was written
         sys.exit(f"greenlight.py verify: {e}")
+    if rec and (silent := [k for k in QUALITY if k not in quality]):
+        print(f"greenlight.py verify: no --quality for {', '.join(silent)}: Runway shows them as not checked", file=sys.stderr)
     print(json.dumps(rec or {"reset": f"{a.project}#{a.iid}"}, indent=1))

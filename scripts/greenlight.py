@@ -75,7 +75,7 @@ from gl_core import (  # noqa: E402
 
 _SELF = sys.modules[__name__]
 
-_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks", "campaigns"})
+_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
 
 def _mod(name):
@@ -191,11 +191,6 @@ def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
 def retry_wait(i, err="", rate_limited=False):
     """Seconds before try i+2: exponential with jitter; a rate limit waits longer, honouring Retry-After, capped."""
     return _proc.retry_wait(i, err=err, rate_limited=rate_limited)
-
-
-def _spend_backoff(secs):
-    """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
-    return _proc.spend_backoff(secs)
 
 
 def scrub(err):
@@ -322,11 +317,22 @@ def _branch_name(w):
     return (w.get("branch") or "").removeprefix("refs/heads/")
 
 
+def _same_host_base_remote(path):
+    """Base remote name when `gh-resolved = base` is set on a same-host remote, else 'origin' (zero extra git calls on normal repos)."""
+    bases = _repo_config.gh_resolved_bases(path)
+    if any(b != "origin" for b in bases):
+        return ade_common.base_remote(path)[0] or "origin"
+    return "origin"
+
+
 def _repo_default_branch(path):
     if not path or not os.path.isdir(path):
         return ""
-    head = ade_common.git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-    return head.split("/", 1)[1] if "/" in head else ""
+    for rem in dict.fromkeys((_same_host_base_remote(path), "origin")):
+        head = ade_common.git(path, "symbolic-ref", "--short", f"refs/remotes/{rem}/HEAD")
+        if "/" in head:
+            return head.split("/", 1)[1]
+    return ""
 
 
 def base_branches(wts):
@@ -533,10 +539,6 @@ def _gh_host_flags(project):
     return _forge.gh_host_flags(project, gl=_SELF)
 
 
-def _host_for_gl_path(path):
-    return _forge.host_for_gl_path(path, gl=_SELF)
-
-
 def gl(path, host=""):
     return _forge.gl_api(path, host=host, gl=_SELF)
 
@@ -608,10 +610,6 @@ def seed_row_main(row):
         seed_mains({row["path"]: (row.get("forge"), proj)})
 
 
-def _lifecycle_names(project):
-    return _lifecycle.lifecycle_names(project)
-
-
 def _repo_lifecycle(project):
     return _lifecycle.repo_lifecycle(project, gl=_SELF)
 
@@ -667,10 +665,6 @@ _JSON_FILE_CACHE: dict[str, tuple[tuple[str, int, int, int, int], str]] = {}
 _SCAN_CLOCK_ID: str | None = None
 
 
-def _clone_lifecycle_doc(doc):
-    return _lifecycle.clone_lifecycle_doc(doc)
-
-
 def clear_caches():
     """Reset in-process stat-keyed caches (for tests and explicit invalidation)."""
     global _SCAN_CLOCK_ID
@@ -686,10 +680,6 @@ def _file_stat_key(path):
 
 def _prompts_stat_key(main):
     return _lifecycle.prompts_stat_key(main, stat_key_fn=diag.stat_key)
-
-
-def _is_repo_untrusted(main):
-    return _lifecycle.is_repo_untrusted(main, UNTRUSTED)
 
 
 def _lifecycle_cache_key(project):
@@ -719,20 +709,12 @@ def _stamp(text):
     return _lifecycle.stamp(text)
 
 
-def _scp_url(remote):
-    return _lifecycle.scp_url(remote)
-
-
 def _forge_key(remote):
     return _lifecycle.forge_key(remote)
 
 
 def _base_id(project, kind, f=None):
     return _lifecycle.base_id(project, kind, f, gl=_SELF)
-
-
-def _part_hash(doc, k):
-    return _lifecycle.part_hash(doc, k)
 
 
 def _follow_base(project, doc, stamp):
@@ -743,10 +725,6 @@ def stamped_lifecycle_md(project, doc, unsent=()):
     return _lifecycle.stamped_lifecycle_md(project, doc, unsent=unsent, gl=_SELF)
 
 
-def _settled_md(project, doc):
-    return _lifecycle.settled_md(project, doc, state=STATE, root=ROOT)
-
-
 def _as_saved(project, f, text, kind):
     return _lifecycle.as_saved(project, f, text, kind, root=ROOT)
 
@@ -755,20 +733,8 @@ def _writes(project, doc):
     return _lifecycle.writes(project, doc)
 
 
-def _keeps_stamp(project, prev, kind, bid):
-    return _lifecycle.keeps_stamp(project, prev, kind, bid, gl=_SELF)
-
-
 def _parse_lifecycle(f, text, source):
     return _lifecycle.parse_lifecycle(f, text, source, root=ROOT)
-
-
-def _format_stage(i, s):
-    return _lifecycle.format_stage(i, s)
-
-
-def _format_options(opts):
-    return _lifecycle.format_options(opts)
 
 
 def lifecycle_md(repo, doc):
@@ -853,10 +819,6 @@ _MAC_BUILD_RE = _lifecycle._MAC_BUILD_RE
 _MAC_PKG_RE = _lifecycle._MAC_PKG_RE
 _MAC_REASON_CACHE: dict[str, tuple[float, str | None]] = {}
 _MAC_REASON_TTL = _lifecycle._MAC_REASON_TTL
-
-
-def _read_head(path, limit=8192):
-    return _lifecycle.read_head(path, limit)
 
 
 def _scan_mac_tree(root):
@@ -947,6 +909,33 @@ def verify_drop(key):
     _verify_store.verify_drop(key, state=STATE, verifications_fn=verifications)
 
 
+def merged_save(project, iid, merged_ms=None, repo="", known=None):
+    """`known`: the workspace's name, path and MR as the forge has it now, which wins over the last scan's row (or stands in for none)."""
+    row, mr = _mr_row(project, iid, (known or {}).get("path")), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
+    if row:
+        was = row["mr"]
+        if mr.get("sha") and was.get("sha") != mr["sha"]:  # its checks and approvals were the older commit's
+            was = {k: v for k, v in was.items() if k not in ("pipeline", "approvals")}
+        row = {**row, "mr": {**was, **mr}}
+    elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
+        row = {**known, "project": project, "mr": {"iid": int(iid), **mr}}
+    return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
+
+
+def merged_keep(path, repo=""):
+    """A workspace deleted by hand, as cleanup does: Runway still lists its change if the last scan saw it merged."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or ()
+    except (OSError, ValueError, AttributeError):
+        return False
+    row = next((r for r in rows if isinstance(r, dict) and r.get("path") == path and (r.get("mr") or {}).get("state") == "merged"), None)
+    return _verify_store.merged_save(row, None, repo, state=STATE, verifications_fn=verifications) if row else False
+
+
+def merged_rows():
+    return _verify_store.merged_rows(state=STATE)
+
+
 def verify_triage(project, iid, sha, provable, rig_only=None):
     return _verify_store.verify_triage(project, iid, sha, provable, rig_only, state=STATE, verifications_fn=verifications)
 
@@ -980,10 +969,6 @@ def waivable(defects, unproven):
     return _verify_store.waivable(defects, unproven, config=CONFIG, verify_grade_mod=verify_grade)
 
 
-def _note_line(x):
-    return _verify_store.note_line(x)
-
-
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
@@ -998,12 +983,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     )
 
 
-def _mr_row(project, iid):
-    return _verify_store.mr_row(project, iid, state=STATE)
-
-
-def _workspace_path_for_mr(project, iid, workspace=""):
-    return _verify_store.workspace_path_for_mr(project, iid, workspace, state=STATE)
+def _mr_row(project, iid, path=None):
+    return _verify_store.mr_row(project, iid, path, state=STATE)
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
@@ -1026,19 +1007,16 @@ def _verification_pins(project, iid, workspace):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True,
+                  quality=()):
     return _verify_store.verify_record(
         project, iid, verdict, gl=_SELF, sha=sha, summary=summary, evidence=evidence,
         defects=defects, unproven=unproven, screenshots=screenshots, scores=scores, gates=gates,
         tier=tier, runner=runner, scenarios=scenarios, telemetry=telemetry, comparisons=comparisons,
         provider=provider, workspace=workspace, trigger_microtick=trigger_microtick,
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
-        required_scenarios=required_scenarios, revision_verified=revision_verified,
+        required_scenarios=required_scenarios, revision_verified=revision_verified, quality=quality,
     )
-
-
-def _load_grade_file(path_str):
-    return _verify_store.load_grade_file(path_str)
 
 
 _GRADE_LISTS = _verify_store._GRADE_LISTS
@@ -1059,20 +1037,6 @@ def _diff_plan(project, iid, sha, workspace=""):
     )
 
 
-def _repo_root(path):
-    return _verify_store.repo_root(path)
-
-
-def _checkout_at(path, sha):
-    return _verify_store.checkout_at(path, sha)
-
-
-def _diff_files(path, target, sha):
-    import local_gates  # noqa: PLC0415
-
-    return _verify_store.diff_files(path, target, sha, local_gates_mod=local_gates)
-
-
 def _verify_tier_and_gates(a, gf):
     import verify_grade  # noqa: PLC0415
 
@@ -1085,10 +1049,6 @@ def verify_cli(args):
 
 def release_milestone(project, forge="gitlab"):
     return _forge.release_milestone(project, forge=forge, gl=_SELF)
-
-
-def _gl_mr_subfetches(project, base, mr):
-    return _forge.gl_mr_subfetches(project, base, mr, gl=_SELF)
 
 
 def mr_details(project, iid, forge="gitlab"):
@@ -1243,8 +1203,13 @@ def gh_open_prs_with(project, number):
     return _forge.gh_open_prs_with(project, number, gl=_SELF)
 
 
-def gh_branch_prs(project, branches):
-    return _forge.gh_branch_prs(project, branches, gl=_SELF)
+def gh_branch_prs(project, branches, *, head_repo=""):
+    return _forge.gh_branch_prs(project, branches, head_repo=head_repo, gl=_SELF)
+
+
+def branch_cache_key(branch, head_repo=""):
+    """Cache key for branch -> PR lookups: scoped by fork head repo when pushing from a fork."""
+    return f"{head_repo.lower()}:{branch}" if head_repo else branch
 
 
 def mr_state(forge, project, iid):
@@ -1320,7 +1285,8 @@ def stack_step(ws, mr):
     if hold := _mod("stacks").human_hold(mr, _me(), repo_bot(proj)):
         return "me", (f"{pref} merged and this now targets {target}: the cascade rebase force-pushes, which resets {hold}. "
                       "Rebase it now?"), rebase
-    onto = f"git rebase --onto origin/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase origin/{target}"
+    base_rem = ws.get("_base_remote") or "origin"
+    onto = f"git rebase --onto {base_rem}/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase {base_rem}/{target}"
     return "agent", f"Rebase Branch onto {target} (stack cascade: {pref} merged; `{onto}` drops its commits)", None
 
 
@@ -1335,14 +1301,6 @@ def linked_number(v):
 APPROVAL_RULES_TTL = _forge.APPROVAL_RULES_TTL
 APPROVAL_RULES_MISS_TTL = _forge.APPROVAL_RULES_MISS_TTL
 _APPROVAL_RULES_LOCK = _forge._APPROVAL_RULES_LOCK
-
-
-def _load_approval_rules(f):
-    return _forge.load_approval_rules(f)
-
-
-def _save_approval_rules(f, key, entry):
-    _forge.save_approval_rules(f, key, entry, state_dir_fn=_ensure_state_dir)
 
 
 def gh_branch_rules(project, branch):
@@ -1551,7 +1509,8 @@ def _carry_verify(proj, mr, workspace):
     old, target = rec.get("sha") or "", mr.get("target_branch") or ""
     if rec.get("verdict") != "pass" or not head or not old or head.startswith(old) or old.startswith(head) or not target:
         return None
-    if not _same_change((workspace or {}).get("path"), old, head, f"origin/{target}"):
+    base_rem = (workspace or {}).get("_base_remote") or "origin"
+    if not _same_change((workspace or {}).get("path"), old, head, f"{base_rem}/{target}"):
         return None
     st = (mr.get("head_pipeline") or {}).get("status")
     if st in LIVE_PIPELINE:
@@ -1581,22 +1540,6 @@ def _check_verify(proj, mr, workspace=None):
     return _evaluator.check_verify(proj, mr, workspace, gl=_SELF)
 
 
-def _check_pipeline(mr):
-    return _evaluator.check_pipeline(mr)
-
-
-def _check_threads(mr):
-    return _evaluator.check_threads(mr, gl=_SELF)
-
-
-def _check_metadata(step, mr, ws, milestone):
-    return _evaluator.check_metadata(step, mr, ws, milestone, gl=_SELF)
-
-
-def _blocked_merge(mr, opts):
-    return _evaluator.blocked_merge(mr, opts)
-
-
 def _audited_merge(ws, mr, merge, *, full_send=False):
     return _evaluator.audited_merge(ws, mr, merge, full_send=full_send, gl=_SELF)
 
@@ -1611,22 +1554,6 @@ def _check_merge(mr, ws):
 
 def check(step, mr, ws, milestone):
     return _evaluator.check(step, mr, ws, milestone, gl=_SELF)
-
-
-def _step_result(proj, step, hit, name):
-    return _evaluator.step_result(proj, step, hit, name, gl=_SELF)
-
-
-def _parked_step(ws, mr):
-    return _evaluator.parked_step(ws, mr, gl=_SELF)
-
-
-def _goal_step(ws, milestone, name, steps):
-    return _evaluator.goal_step(ws, milestone, name, steps, gl=_SELF)
-
-
-def _review_step(mr, me):
-    return _evaluator.review_step(mr, me, gl=_SELF)
 
 
 def evaluate(ws, mr, milestone):
@@ -1780,8 +1707,10 @@ def holds_tip(r, mr):
     would otherwise match. ponytail: no default branch: the tip only; reflogs expire
     (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
-    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
-                    ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/origin/{b}")), None)
+    base_rem = r.get("_base_remote") or (_same_host_base_remote(path) if os.path.isdir(path) else "origin")
+    rems = tuple(dict.fromkeys((base_rem, "origin")))
+    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
+                    for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
     anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
                                       capture_output=True, timeout=30).returncode == 0
     off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
@@ -2635,7 +2564,7 @@ RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "netw
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 # Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
 # auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
-STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "other"}  # other: a forge reply nothing recognises (a proxy page)
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "ssh_mux", "other"}  # other: a forge reply nothing recognises (a proxy page)
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2869,7 +2798,7 @@ def _write_last(result):
 # The types last.json's readers count on, by row section ("" is the row itself); an absent or null field is fine.
 _ROW_TYPES: dict[str, dict[str, Any]] = {
     "": dict.fromkeys(("name", "path", "branch", "project", "forge", "goal", "comment", "card", "_stale_class"), str)
-        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit", "campaign"), dict)
+        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
     "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
@@ -3167,6 +3096,17 @@ def _scan_inputs(only=None):
     for t in term_list:
         terminals.setdefault(t["worktreeId"], []).append(t)
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
+    # If an ADE (e.g. legacy Orca) reported origin's projectId for a local fork with gh-resolved = base, upgrade it to the base repo.
+    seen_rids: set[str] = set()
+    for w in full.values():
+        rid, wpath = w.get("repoId"), w.get("path")
+        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)):
+            continue
+        seen_rids.add(rid)
+        if (fo := ade_common.fork_origin(wpath)) and (fg := forge_for_host(fo[0])) == "github":
+            cur = projects.get(rid)
+            if cur is None or (cur[0] == fg and cur[1].lower() == fo[1].lower()):
+                projects[rid] = (fg, fo[3])
     seed_mains(projects)
     return wts, projects, terminals
 
@@ -3222,6 +3162,11 @@ def _scan_rows(wts, projects, backfills, save=False):
     rows, skipped, bases = [], 0, base_branches(wts)
     import fullsend  # noqa: PLC0415
     members = fullsend.members()
+    fork_by_repo: dict[str, tuple[str, str, str, str] | None] = {}
+    for w in wts:
+        rid, wpath = w.get("repoId"), w.get("path")
+        if rid and rid not in fork_by_repo and wpath and os.path.isdir(wpath):
+            fork_by_repo[rid] = ade_common.fork_origin(wpath)
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
         rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
@@ -3231,6 +3176,8 @@ def _scan_rows(wts, projects, backfills, save=False):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
         forge, project = projects.get(w["repoId"], ("", ""))
+        fo = fork_by_repo.get(w["repoId"])
+        hrepo, brem = (fo[1], fo[2]) if (fo and forge == "github" and fo[3].lower() == project.lower()) else ("", "")
         local = workbench.local_record(w, forge, save)
         if local:
             forge, project = "", w.get("repo") or _repo_config.repo_name(w["repoId"])
@@ -3238,6 +3185,10 @@ def _scan_rows(wts, projects, backfills, save=False):
             skipped += 1
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
+        if forge == "github":
+            row["_head_repo"] = hrepo  # always set (including "") so _row_head_repo avoids re-reading .git/config
+            if brem:
+                row["_base_remote"] = brem
         if rebase:
             working = (row.get("agent") or {}).get("state") == "working" or any(
                 a.get("state") == "working" for a in w.get("agents") or ())
@@ -3296,6 +3247,7 @@ def mr_summary(r, mr):
         "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == _me() else "review",
         "fork": bool(mr.get("fork")) or (bool(mr.get("source_project_id")) and bool(mr.get("target_project_id"))
                                          and mr["source_project_id"] != mr["target_project_id"]),
+        **({"head_repo": mr["head_repo"]} if mr.get("head_repo") else {}),
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan
@@ -3317,33 +3269,59 @@ def mr_summary(r, mr):
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
 
+_BRANCH_TRUNCATED = object()
+
+
+def _row_head_repo(r):
+    """'owner/repo' of origin when r is a GitHub fork checkout (gh-resolved = base on another remote), else ''."""
+    if r.get("forge") != "github":
+        return ""
+    if "_head_repo" in r:
+        return r["_head_repo"] or ""
+    path = r.get("path") or ""
+    if path and os.path.isdir(path) and (fo := ade_common.fork_origin(path)) and fo[3].lower() == (r.get("project") or "").lower():
+        return fo[1]
+    return ""
+
+
 class RowScanner:
     """Finds each row's MR (listing first, then per-branch lookups) and evaluates its next step. Thread-safe per row."""
 
     def __init__(self, listing, cache, backfills, terminals, roster, save, prev_rows=None):
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
+        self.open_by_fork: dict[tuple[str, str, str], int] = {}
+        self.closes_by_fork: dict[tuple[str, str, int], int] = {}
+        for (proj, _iid), pr in self.listed.items():
+            if not isinstance(pr, dict) or pr.get("isCrossRepository") is not True:
+                continue
+            hr = _forge.gh_head_repo(pr).lower()
+            if not hr or not pr.get("headRefName"):
+                continue
+            self.open_by_fork.setdefault((proj, hr, pr["headRefName"]), pr["number"])
+            for i in pr.get("closingIssuesReferences") or []:
+                self.closes_by_fork.setdefault((proj, hr, i["number"]), pr["number"])
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
-        self.looked_up = {}  # {(project, branch): PR number or None}: look_up_branches()
+        self.looked_up = {}  # {(project, head_repo_lower, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
-        self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
-        self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
+
+    def _open_for(self, r, branch, head_repo=""):
+        if head_repo:
+            return self.open_by_fork.get((r["project"], head_repo.lower(), branch))
+        return self.open_by_branch.get((r["project"], branch))
 
     def persist(self):
-        """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
-        never re-pins a cascade)."""
+        """After keep() accepted this scan: only an accepted scan moves the stack graph on (a stale one never re-pins a cascade)."""
         if ctx := self.stack_ctx:
             stacks_mod = _mod("stacks")
             stacks_mod.update(lambda d: stacks_mod.observe(stacks_mod.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
-        if self.campaigns and self.campaigns[0]["campaigns"]:
-            _, rows, prev_list = self.campaigns
-            camps_mod = _mod("campaigns")
-            camps_mod.update(lambda d: camps_mod.sync_closed(camps_mod.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
         if r["forge"] == "github":
+            if head_repo := _row_head_repo(r):
+                return self.closes_by_fork.get((r["project"], head_repo.lower(), issue))
             return self.closes.get((r["project"], issue))
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
@@ -3353,48 +3331,63 @@ class RowScanner:
 
     def look_up_branches(self, rows):
         """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
-        want: dict[str, set[str]] = {}
+        want: dict[tuple[str, str], set[str]] = {}
         for r in rows:
             if r["forge"] != "github" or r["linked_mr"]:
                 continue
+            head_repo = _row_head_repo(r)
             branch = lookup_branch(r)[0]
-            if branch and (r["project"], branch) not in self.open_by_branch and \
-                    self.cache.get_branch("github", r["project"], branch, _local_head_sha(r)) is _BRANCH_MISS:
-                want.setdefault(r["project"], set()).add(branch)
-        for project, branches in want.items():
+            if branch and self._open_for(r, branch, head_repo) is None and \
+                    self.cache.get_branch("github", r["project"], branch_cache_key(branch, head_repo), _local_head_sha(r)) is _BRANCH_MISS:
+                want.setdefault((r["project"], head_repo.lower()), set()).add(branch)
+        for (project, hr), branches in want.items():
             if len(branches) > 1:
-                self.looked_up |= {(project, b): n for b, n in gh_branch_prs(project, branches).items()}
+                found = gh_branch_prs(project, branches, head_repo=hr)
+                self.looked_up |= {(project, hr, b): n for b, n in found.items()}
 
-    def _by_branch_forge(self, r, branch):
+    def _by_branch_forge(self, r, branch, head_repo=""):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
-            if (r["project"], branch) in self.looked_up:
-                return self.looked_up[r["project"], branch]
+            key = (r["project"], head_repo.lower(), branch)
+            if key in self.looked_up:
+                return self.looked_up[key]
+            if head_repo:
+                hits, truncated = _forge.gh_find_fork_prs(r["project"], branch, head_repo, first_only=True, gl=_SELF)
+                if hits:
+                    return hits[0]["number"]
+                return _BRANCH_TRUNCATED if truncated else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
 
-    def by_branch(self, r, branch, *, head_sha=None):
+    def by_branch(self, r, branch, *, head_sha=None, head_repo=""):
         """Newest MR/PR of any state whose source branch is this one, with TTL + HEAD-SHA caching (including None misses)."""
-        if (open_iid := self.open_by_branch.get((r["project"], branch))) is not None:
+        ckey = branch_cache_key(branch, head_repo)
+        if (open_iid := self._open_for(r, branch, head_repo)) is not None:
             if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
-                self.cache.invalidate_branch(r["forge"], r["project"], branch)
+                self.cache.invalidate_branch(r["forge"], r["project"], ckey)
             return open_iid
         if head_sha and self.cache is not None and hasattr(self.cache, "get_branch"):
-            cached = self.cache.get_branch(r["forge"], r["project"], branch, head_sha)
+            cached = self.cache.get_branch(r["forge"], r["project"], ckey, head_sha)
             if cached is not _BRANCH_MISS:
                 return cached
-        iid = self._by_branch_forge(r, branch)
+        iid = self._by_branch_forge(r, branch, head_repo)
+        if iid is _BRANCH_TRUNCATED:
+            return None  # truncated fork search: never poison the branch cache with a false miss
         if head_sha and self.cache is not None and hasattr(self.cache, "put_branch"):
-            self.cache.put_branch(r["forge"], r["project"], branch, head_sha, iid)
+            self.cache.put_branch(r["forge"], r["project"], ckey, head_sha, iid)
         return iid
 
     def is_ours(self, r, mr, tracked):
         """An MR/PR found only by its branch's name is this workspace's work: not a stranger's from their fork, nor an older
         finished one whose name was reused."""
-        if strangers_fork(mr) and not holds_tip(r, mr):
+        head_repo = _row_head_repo(r)
+        if head_repo:
+            if not _forge.gh_matches_head_repo(mr, head_repo) and not holds_tip(r, mr):
+                return False
+        elif strangers_fork(mr) and not holds_tip(r, mr):
             return False
         if mr.get("state") == "opened":
             return True
@@ -3404,14 +3397,15 @@ class RowScanner:
     def find_mr(self, r):
         upstream, tracked = lookup_branch(r)
         gitlab = r["forge"] == "gitlab"
+        head_repo = _row_head_repo(r)
         named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
-        open_up = self.open_by_branch.get((r["project"], upstream))
-        open_br = self.open_by_branch.get((r["project"], r["branch"]))
+        open_up = self._open_for(r, upstream, head_repo)
+        open_br = self._open_for(r, r["branch"], head_repo)
         if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
             if open_up is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], upstream)
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(upstream, head_repo))
             if open_br is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], r["branch"])
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(r["branch"], head_repo))
         iid = r["linked_mr"] or open_up or open_br or (named and int(named[1]))
         if not iid and (m := re.search(r"!(\d+)" if gitlab else r"^(?:Review|Merge) #(\d+)", r["comment"])):  # old status line: "Thread !129 — dispatched …"
             iid = int(m[1])
@@ -3419,7 +3413,7 @@ class RowScanner:
             iid = self.closing(r, int(m[1]))
         by_name = not iid
         if by_name:
-            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r))
+            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r), head_repo=head_repo)
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
@@ -3512,10 +3506,6 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
-    prev_list = list(prev_rows.values())
-    camps_mod = _mod("campaigns")
-    camps = camps_mod.load()
-    camps_mod.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
     stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
              for r in rows if (cls := failed.get((r["forge"], r["project"])))
@@ -3548,10 +3538,8 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
         rows = [_eval_one(r) for r in live_rows] + stale
-    after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
+    after_holds(rows, list(prev_rows.values()))  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     asking_holds(rows)
-    scanner.newly_merged = camps_mod.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
-    scanner.campaigns = (camps, rows, prev_list)
     return rows
 
 
@@ -3915,7 +3903,14 @@ def _which_repo(key, ws):
     return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
+def _never_given(q):
+    """The question with no answer Greenlight may give for you, and a reason why it was asked."""
+    raw_why = q.get("asked_why")
+    why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
+    return q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+
+
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
@@ -3928,8 +3923,12 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None
-    if reuse and reuse.get("acts"):
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    if q == "later":
+        return None
+    if q:  # answered already: nothing about it is asked, whatever the caller wanted
+        reuse, ask, never_auto, verbatim = None, False, False, False
+    elif reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
              | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
                 "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
@@ -3950,10 +3949,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
     if q:
         q["text"] = named(q["text"])
-    if q and never_auto:
-        raw_why = q.get("asked_why")
-        why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
-        q = q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+        q = _never_given(q) if never_auto else q
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
@@ -3962,7 +3958,20 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+
+
+def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
+    """In YOLO mode, the answer to a question about one Full send workspace (scripts/yolo.py), or None to ask it as usual.
+    yours: you opened its answer window."""
+    if yours or (key or "").startswith("@undo:") or not _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+        return None
+    try:
+        yolo = _mod("yolo")
+        return yolo.question(text, key, ws, kind, ask, auto_ok) if yolo.on() else None
+    except Exception as e:  # noqa: BLE001 - the question still goes out
+        diag.event("ping", ping_kind=kind, op="yolo", err=type(e).__name__)
+        return None
 
 
 def _full_send_of(keys, *, generation=False):
@@ -4085,7 +4094,13 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     late = ""
     if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
         late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
-    elif q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
+            with decisions_mod.book() as recs:
+                for r in recs:
+                    if r["id"] == rid:
+                        r["closed"] = "superseded"
+            return None
+    elif q["auto"] is not None and not q.get("yolo") and _outcome_held(rid, decisions_mod):
         late = "outcome_held"
     if late:
         q = q | {"auto": None}
@@ -4260,6 +4275,8 @@ def _checked_loop(prop, q, *args):
 
 def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask):
     """Resolve loop hold, autonomy proposal, and Full send context for a ping."""
+    if q and q.get("yolo"):
+        return None, None, None, q
     if q and (q.get("loop") or ask or not slug):
         loop = q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
                                  if q.get("auto") is not None else None)
@@ -4322,7 +4339,7 @@ def _schedule_deadline_wake(decision_ws, deadline):
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None, extra_meta=None, infer_ws=True):
+                          decisions_mod, delivery_meta, trail, publication=None, deadline=None, extra_meta=None, infer_ws=True):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     auto_valid_while = None
     key_s = str(key or "")
@@ -4347,7 +4364,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
                 _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {}) | (extra or {})
+    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {})
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
@@ -4361,14 +4378,14 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
-    if key and not ask:
+    if key and not ask and not (q and q.get("yolo")):  # yolo.question counts its own tries
         if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
@@ -4403,6 +4420,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
             return done
         prop, auto_failed = None, True
     if q and q["auto"] is not None:
+        if q.get("yolo"):
+            delivery_meta = delivery_meta | {"delivery": "board"}  # no banner: the daily digest has it
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
@@ -4411,7 +4430,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         trail = trail | {"delivery": "desk"}
         ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication, extra=extra, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
+                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
 
 
 FLAP = 24 * 3600
@@ -4489,6 +4508,20 @@ def resolve(key, why, only=None):
         pinged({k: t for k, t in pinged().items() if k not in keys})
 
 
+def release_closed_key(key):
+    """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
+    _ensure_state_dir()
+    dec = _mod("decisions")
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+            return False
+        cur = pinged()
+        if key in cur:
+            pinged({k: t for k, t in cur.items() if k != key})
+        return True
+
+
 def grouped_moot(names, asked, rows):
     """A grouped question is moot once every workspace it names has finished or gone since it was asked.
     asked: their situations in its decision record, which is the last scan's view of them. One already finished then (a deploy,
@@ -4562,7 +4595,12 @@ def stuck_moot(key, rec, row, card):
             return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
-        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+        head = local_gates.head_sha(row["path"])
+        if key.startswith(fullsend.hold_key(row, head, status)):
+            return ""
+        if fullsend.publish_answer_covers(row, rec, head, status):
+            return ""
+        return "its local work changed"
     if ":rebase@" in key:
         return working if row.get("rebase") else "the rebase is over"
     if ":asked@" in key:
@@ -4762,14 +4800,15 @@ SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
 SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
             "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
-            "transient": "server error", "permission": "permission denied", "disk_full": "disk full"}
+            "transient": "server error", "permission": "permission denied", "disk_full": "disk full",
+            "ssh_mux": "shared SSH connection failed"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
 SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
                   "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻",
-                  "disk_full": "free up disk space, then ↻"}
+                  "disk_full": "free up disk space, then ↻", "ssh_mux": "try ↻ again"}
 
 
 def _class_fix(cls, tool, host=None):

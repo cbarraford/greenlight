@@ -93,6 +93,37 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
           capped.count == Core.doneCap && capped.first == Core.doneMore && capped.last == "- park on ws19: done"
           && sent.count == 2 && sent.allSatisfy { $0.contains(" --done ") && $0.contains("park on ws19") } && kept == capped
           && mainC.doneSince.isEmpty && !mainC.msgs.contains { $0.text.contains("--done") || $0.text.contains("park on ws19") })
+    // #986: oversized --done lines (such as a huge denied approval command) are newline-collapsed and capped in bytes
+    let hugeLine = "Denied: " + String(repeating: "a\nb", count: 100_000)
+    let boundedOne = Core.boundDone([hugeLine])
+    let twelveLarge = (0..<12).map { i in "Denied \(i): " + String(repeating: "z", count: 900) }
+    let boundedMany = Core.boundDone(twelveLarge)
+    let boundedManyBytes = boundedMany.joined(separator: "\n").utf8.count
+    let hugeMsg = Msg(.greenlight, "needs approval")
+    hugeMsg.approvals = [Approval(id: "0123456789ab", tool: "Bash", what: String(repeating: "x\n", count: 50_000))]
+    mainC.deny(hugeMsg)
+    let hugeDeniedLine = mainC.doneSince.last ?? ""
+    // A card's calls share the line: a long first command must not hide that the second was denied too
+    let pairMsg = Msg(.greenlight, "needs approval")
+    pairMsg.approvals = [Approval(id: "0123456789ac", tool: "Bash", what: "cat <<EOF\n" + String(repeating: "é\n", count: 5_000)),
+                         Approval(id: "0123456789ad", tool: "Bash", what: "git push origin main")]
+    mainC.deny(pairMsg)
+    let pairLine = mainC.doneSince.last ?? ""
+    let manyLine = Core.deniedLine((0..<40).map { "call\($0) " + String(repeating: "y", count: 200) })
+    let crowd = Core.deniedLine((0..<300).map { "echo \($0)" })  // too many to name them all: the rest are counted, never dropped unsaid
+    check("core: a denied card names every call, however long the first is (#986)",
+          pairLine.hasPrefix("Denied: cat <<EOF é") && pairLine.hasSuffix("…, git push origin main") && pairLine.utf8.count <= Core.doneLineMaxBytes
+          && (0..<40).allSatisfy { manyLine.contains("call\($0) ") } && manyLine.utf8.count <= Core.doneLineMaxBytes
+          && crowd.hasPrefix("Denied: echo 0, echo 1, ") && crowd.hasSuffix(", echo 54, and 245 more") && crowd.utf8.count <= Core.doneLineMaxBytes
+          && Core.deniedLine(["orca host list", "ls"]) == "Denied: orca host list, ls")
+    mainC.doneSince = [hugeLine]
+    mainC.send("after huge done")
+    let hugeSent = sent.last ?? ""
+    check("core: --done bounds each line and total byte size even for oversized denied commands (#986)",
+          boundedOne.count == 1 && boundedOne[0].utf8.count <= Core.doneLineMaxBytes && boundedOne[0].hasSuffix("…") && !boundedOne[0].contains("\n")
+          && boundedMany.first == Core.doneMore && boundedMany.last?.hasPrefix("Denied 11: ") == true && boundedManyBytes <= Core.doneMaxBytes
+          && hugeDeniedLine.hasPrefix("Denied: ") && hugeDeniedLine.utf8.count <= Core.doneLineMaxBytes && !hugeDeniedLine.contains("\n")
+          && hugeSent.contains(" --done ") && hugeSent.utf8.count < Core.doneMaxBytes + 2048 && mainC.doneSince.isEmpty)
     mainC.fed([["name": "w1", "state": "working", "step": "ci", "owner": "agent"]])
     mainC.fed([["name": "w1", "state": "needs", "step": "review", "owner": "me"]])
     mainC.model = "codex"
@@ -1086,7 +1117,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     follows = 0
     mainC.send("Another")
     RunLoop.main.run(until: Date() + 0.2)
-    let gaveUp = follows == 5 && mainC.msgs.last?.text.contains("Lost the connection") == true && mainC.run == nil
+    let gaveUp = follows == 5 && mainC.msgs.last?.text == Core.lostText(mainC.chatHost, 255) && mainC.run == nil
         && (ud.dictionary(forKey: mainC.lostKey)?["id"] as? String) == tid
     // the next sends take over pendingKey: one fails before its "turn" (the host still away), one is refused there
     sshOverride = { _, _, _, _, onExit in onExit(255); return Process() }
@@ -1683,6 +1714,261 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let whyShown = safe.repoError == "host is down" && safe.repoUnloaded && wrote.isEmpty
     down = false; safe.retryRepo()
     check("settings: a repo that didn't load says why, and Retry loads it", whyShown && !safe.repoUnloaded && safe.repoError == "" && safe.rules == "Widgets only")
+    // Reopening the already-selected repo skips redundant GETs so edits typed right after aren't overwritten,
+    // while prompt-kind switches and failed-load retries still run.
+    do {
+        var failOps = Set<String>(), gets = [String](), delayed = [() -> Void](), reopenAsked = [String](), allowDrop = false
+        let flush: () -> Void = { let q = delayed; delayed = []; q.forEach { $0() } }
+        let reopenExec = CfgExec { cmd, _, _, done in
+            let op = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'").first ?? ""
+            if op.hasSuffix("-get") { gets.append(op) }
+            let isCiPrompt = cmd.contains("/ci'")
+            let answers = [
+                "lifecycle-get": #"{"stages":[{"key":"ci","req":"ci"}],"options":{"solo":""},"rules":"Old","source":"yours","builtins":{"ci":"CI"}}"#,
+                "prompt-get": isCiPrompt
+                    ? #"{"kind":"ci","text":"CI prompt","default":"Def","own":true,"vars":["mr"]}"#
+                    : #"{"kind":"review","text":"Old","default":"Def","own":true,"vars":["mr"]}"#,
+                "autorun-get": #"{"on":{"ci":0},"kinds":[{"kind":"ci","when":"fail","gates":["a"]}]}"#,
+                "repo-config-get": #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text"}],"warnings":[],"files":[".greenlight/config.json"]}"#,
+            ]
+            let answer = RPCResult(stdout: failOps.contains(op) ? #"{"error":"host is down"}"# : answers[op] ?? "{}", exitCode: 0)
+            if op.hasSuffix("-get") { delayed.append { done(answer) } } else { done(answer) }
+        }
+        let reopen = RulesStore(executor: reopenExec)
+        reopen.targetHost = "devbox.example"
+        reopen.askDrop = { reopenAsked.append($0); return allowDrop }
+        reopen.open("widgets"); flush()
+        gets = []
+        reopen.open("widgets")  // already selected & clean: must not re-fetch
+        reopen.rules = "Draft rules"; reopen.review = "Draft prompt"; reopen.cfgDraft["name"] = "Draft cfg"
+        flush()
+        let keptAfterReopen = gets.isEmpty && reopen.rules == "Draft rules" && reopen.review == "Draft prompt"
+            && reopen.cfgDraft["name"] == "Draft cfg"
+            && reopen.lifecycleEdited && reopen.promptEdited && reopen.repoEdits == ["lifecycle and rules", "prompt", "config"]
+        check("settings: reopening the selected clean repo skips redundant reloads and keeps edits typed after the click", keptAfterReopen)
+
+        // Same-repo prompt-kind switch still loads only the new prompt and preserves Rules edits
+        reopen.review = "Old"; reopen.cfgDraft = [:]  // leave only Rules edited
+        gets = []; reopenAsked = []
+        reopen.open("widgets", kind: "ci")
+        let onlyPromptFetched = gets == ["prompt-get"] && reopen.kind == "ci" && !reopen.promptLoaded && reopenAsked.isEmpty
+        flush()
+        let switchedKindKeptRules = onlyPromptFetched && reopen.promptLoaded && reopen.review == "CI prompt"
+            && reopen.rules == "Draft rules" && reopen.lifecycleEdited
+        // Prompt edits still guard a prompt-kind switch on the same repo
+        reopen.review = "Dirty CI"; gets = []; reopenAsked = []; allowDrop = false
+        reopen.open("widgets", kind: "review")
+        let guardedKindSwitch = gets.isEmpty && reopen.kind == "ci" && reopen.review == "Dirty CI" && reopenAsked == ["prompt of widgets"]
+        check("settings: same-repo prompt-kind change loads only the prompt while keeping Rules edits and prompt dirty checks",
+              switchedKindKeptRules && guardedKindSwitch)
+
+        // Clicking the same repo while its initial load is still in flight does not fire duplicate GETs
+        allowDrop = true; gets = []
+        reopen.open("gadgets")
+        let initialCount = gets.count
+        reopen.open("gadgets")
+        let noDupInFlight = initialCount == 4 && gets.count == 4
+        flush()
+        check("settings: reopening a repo while its load is in flight does not fire duplicate GETs",
+              noDupInFlight && reopen.repo == "gadgets" && !reopen.repoUnloaded && reopen.rules == "Old")
+
+        // Full failed-load retry via reopening the same repo
+        failOps = ["lifecycle-get", "prompt-get", "autorun-get", "repo-config-get"]
+        reopen.open("gizmos", kind: "review"); flush()
+        let fullFailed = reopen.repoUnloaded && reopen.repoError == "host is down" && reopen.cfgError == "host is down"
+        failOps = []; gets = []
+        reopen.open("gizmos"); flush()
+        let fullRetried = fullFailed && Set(gets) == Set(["lifecycle-get", "prompt-get", "autorun-get", "repo-config-get"])
+            && !reopen.repoUnloaded && reopen.repoError == "" && reopen.cfgError == ""
+            && reopen.rules == "Old" && reopen.review == "Old" && reopen.cfgKeys.first?.value == "Widgets"
+
+        // Partial failed-load retry via reopening the same repo retries only what failed and keeps edits in loaded parts
+        failOps = ["prompt-get"]
+        reopen.open("sprockets"); flush()
+        let partialFailed = reopen.lifecycleLoaded && !reopen.promptLoaded && reopen.repoUnloaded && reopen.repoError == "host is down"
+        reopen.rules = "Edited before retry"
+        failOps = []; gets = []
+        reopen.open("sprockets")
+        let onlyPromptRetried = gets == ["prompt-get"]
+        reopen.rules = "Edited during retry"
+        flush()
+        let partialRetried = partialFailed && onlyPromptRetried && !reopen.repoUnloaded && reopen.repoError == ""
+            && reopen.promptLoaded && reopen.rules == "Edited during retry" && reopen.lifecycleEdited
+
+        // Config-only failed-load retry via reopening the same repo retries only repo-config-get
+        failOps = ["repo-config-get"]
+        reopen.open("cogs"); flush()
+        let cfgFailed = !reopen.repoUnloaded && reopen.cfgError == "host is down" && reopen.cfgKeys.isEmpty
+        failOps = []; gets = []
+        reopen.open("cogs")
+        let onlyCfgRetried = gets == ["repo-config-get"]
+        flush()
+        let cfgRetried = cfgFailed && onlyCfgRetried && reopen.cfgError == "" && reopen.cfgKeys.first?.value == "Widgets"
+        check("settings: reopening a repo after a failed or partial load retries only what failed without clobbering edits",
+              fullRetried && partialRetried && cfgRetried)
+    }
+    // Replies out of order: each request is held, and answered by hand with its own text.
+    do {
+        var asks = [(op: String, arg: String, done: (String) -> Void)]()
+        let store = RulesStore(executor: CfgExec { cmd, _, _, done in
+            let parts = cmd.components(separatedBy: "task '").last?.components(separatedBy: "'") ?? []
+            asks.append((op: parts.first ?? "", arg: parts.count > 2 ? parts[2] : "", done: { done(RPCResult(stdout: $0, exitCode: 0)) }))
+        })
+        store.targetHost = "devbox.example"
+        store.askDrop = { _ in true }
+        func body(_ op: String, _ arg: String, _ text: String) -> String {
+            if op.hasPrefix("lifecycle") {
+                return #"{"stages":[{"key":"ci","req":"ci"}],"options":{},"rules":"\#(text)","source":"yours","builtins":{"ci":"CI"}}"#
+            }
+            if op.hasPrefix("autorun") { return #"{"on":{"\#(text)":0},"kinds":[]}"# }
+            if op.hasPrefix("prompt") {
+                return #"{"kind":"\#(arg.components(separatedBy: "/").last ?? "")","text":"\#(text)","default":"Def","own":true,"vars":[]}"#
+            }
+            return #"{"keys":[{"key":"name","value":"Widgets","source":"repo","kind":"text"}],"warnings":[],"files":[]}"#
+        }
+        /// Answer the oldest held request for op (and arg); false: there's none.
+        func reply(_ op: String, _ arg: String, _ text: String, fails: Bool = false) -> Bool {
+            guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == arg }) else { return false }
+            asks.remove(at: i).done(fails ? #"{"error":"\#(text)"}"# : body(op, arg, text)); return true
+        }
+        func replyAll(_ text: String) { while let a = asks.first { _ = reply(a.op, a.arg, text) } }
+
+        // widgets → gadgets → widgets: the first visit's replies come late, some before the second's and some after
+        store.open("widgets"); store.open("gadgets"); store.open("widgets")
+        var sent = reply("lifecycle-get", "widgets", "stale") && reply("prompt-get", "widgets/review", "stale", fails: true)
+        let early = sent && !store.lifecycleLoaded && store.repoError.isEmpty && store.rules.isEmpty
+        store.open("widgets")  // the second visit's requests are still out: nothing to ask again
+        let noneTwice = asks.filter { $0.op == "lifecycle-get" && $0.arg == "widgets" }.count == 1
+            && asks.filter { $0.op == "prompt-get" && $0.arg == "widgets/review" }.count == 1
+        let oldAuto = asks.firstIndex { $0.op == "autorun-get" && $0.arg == "widgets" }.map { asks.remove(at: $0) }
+        sent = reply("autorun-get", "widgets", "fresh")
+        oldAuto?.done(body("autorun-get", "widgets", "stale"))
+        replyAll("fresh")
+        check("settings: replies from an earlier visit to a repo are ignored, before and after this visit's",
+              early && noneTwice && sent && oldAuto != nil && Set(store.autoOn.keys) == ["fresh"]
+                  && store.rules == "fresh" && store.review == "fresh" && store.repoError.isEmpty && store.repoEdits.isEmpty)
+        store.open("widgets")
+        check("settings: a repo with no auto-run jobs counts as loaded, and isn't asked for again", store.autoKinds.isEmpty && asks.isEmpty)
+
+        /// Answers every request for op and arg but the newest with older text; false: there was no newer one.
+        func dropOlder(_ op: String, _ arg: String) -> Bool {
+            let n = asks.filter { $0.op == op && $0.arg == arg }.count
+            for _ in 1 ..< max(n, 1) { _ = reply(op, arg, "stale") }
+            return n > 1
+        }
+        // Saved, left and come back to: the save's reply lands on a blank page, which nobody typed. It's loaded again, now that it's saved
+        store.rules = "Mine"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-set", "widgets", "Mine")
+        let blank = sent && !store.lifecycleLoaded && !store.lifecycleEdited
+        sent = dropOlder("lifecycle-get", "widgets") && !store.lifecycleLoaded && reply("lifecycle-get", "widgets", "Mine")
+        check("settings: a save answered after you left the repo and came back shows what was saved, never a blank page as your edit",
+              blank && sent && store.rules == "Mine" && store.stages.count == 1 && !store.lifecycleEdited)
+        replyAll("Mine"); store.rules = "Mine"
+
+        store.review = "My prompt"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-set", "widgets/review", "My prompt") && sent
+        let promptBlank = sent && !store.promptLoaded && !store.promptEdited
+        sent = dropOlder("prompt-get", "widgets/review") && !store.promptLoaded && reply("prompt-get", "widgets/review", "My prompt")
+        check("settings: so does a prompt's save after you switched prompts and back",
+              promptBlank && sent && store.review == "My prompt" && store.reviewOwn && !store.promptEdited)
+        replyAll("My prompt"); store.review = "My prompt"
+
+        // The same trips, but this visit's load read the host before the save did, and is answered first: its older text isn't yours
+        store.rules = "New"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "Mine") && reply("lifecycle-set", "widgets", "New")
+        check("settings: a reload's older rules, answered before the save, don't replace the saved ones", sent && store.rules == "New" && !store.lifecycleEdited)
+        replyAll("New")
+        store.review = "New"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-get", "widgets/review", "My prompt") && reply("prompt-set", "widgets/review", "New") && sent
+        check("settings: nor does a reload's older prompt", sent && store.review == "New" && !store.promptEdited)
+        replyAll("New")
+
+        store.rules = "Sent"; store.save()
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "New")
+        store.rules = "New, typed after"
+        sent = reply("lifecycle-set", "widgets", "Sent") && sent
+        check("settings: text typed on the reloaded page outlives the earlier save's reply", sent && store.rules == "New, typed after" && store.lifecycleEdited)
+        replyAll("Sent"); store.rules = "Sent"
+        store.review = "Sent"; store.saveReview()
+        sent = reply("prompt-agent-set", "widgets/review", "")
+        store.pickKind("ci"); store.pickKind("review")
+        sent = reply("prompt-get", "widgets/review", "New") && sent
+        store.review = "New, typed after"
+        sent = reply("prompt-set", "widgets/review", "Sent") && sent
+        check("settings: and so does a prompt typed on its reloaded page", sent && store.review == "New, typed after" && store.promptEdited)
+        replyAll("Sent"); store.review = "Sent"
+
+        // A save or Use default answered after you came back, and the host picked before you left, or since: neither brings back the last one
+        func answer(_ op: String, host mode: String) -> Bool {
+            guard let i = asks.firstIndex(where: { $0.op == op && $0.arg == "widgets" }) else { return false }
+            asks.remove(at: i).done(#"{"stages":[{"key":"ci","req":"ci"}],"options":{"host":"\#(mode)"},"host_info":{"mode":"\#(mode)"},"mode":"\#(mode)","rules":"Sent","source":"yours","builtins":{"ci":"CI"}}"#)
+            return true
+        }
+        func shows(_ mode: String) -> Bool { store.options["host"] == mode && store.repoHostMode == mode }
+        for op in ["lifecycle-set", "lifecycle-reset"] {
+            if op == "lifecycle-set" { store.save() } else { store.reset() }
+            store.setHost("auto"); sent = answer("host-set", host: "auto")
+            store.open("gadgets"); store.open("widgets")
+            sent = answer(op, host: "mac") && dropOlder("lifecycle-get", "widgets") && answer("lifecycle-get", host: "auto") && sent
+            check("settings: \(op) answered after you came back keeps the host picked before you left",
+                  sent && store.lifecycleLoaded && shows("auto") && !store.lifecycleEdited && !store.status.isEmpty)
+            replyAll("Sent")
+
+            if op == "lifecycle-set" { store.save() } else { store.reset() }
+            store.open("gadgets"); store.open("widgets")
+            store.setHost("auto")
+            sent = answer(op, host: "mac") && dropOlder("lifecycle-get", "widgets") && answer("lifecycle-get", host: "mac")
+            check("settings: \(op) answered after you came back keeps the host picked since", sent && store.lifecycleLoaded && shows("auto") && !store.lifecycleEdited)
+            replyAll("Sent")
+        }
+
+        // Use default on a page whose load failed, after a host pick: the default's host shows, and counts as your change
+        var cleared = [Bool]()
+        store.hostSync.update = { _, _, clear in cleared.append(clear) }
+        store.open("gadgets"); store.open("widgets")
+        sent = reply("lifecycle-get", "widgets", "host is down", fails: true)
+        store.setHost("mac"); sent = answer("host-set", host: "mac") && sent
+        store.reset(); cleared = []
+        sent = answer("lifecycle-reset", host: "server") && answer("lifecycle-get", host: "server") && sent
+        check("settings: Use default on a page that didn't load drops the host you picked", sent && store.lifecycleLoaded && shows("server") && cleared == [true])
+        replyAll("Sent")
+
+        // Two auto-run switches saved, the second answered first, then away and back: the first's answer is no longer the latest
+        store.setAuto("ci", 0); store.setAuto("threads", 0)
+        let firstAuto = asks.firstIndex { $0.op == "autorun-set" }.map { asks.remove(at: $0) }
+        sent = reply("autorun-set", "widgets", "both")
+        store.open("gadgets"); store.open("widgets")
+        firstAuto?.done(body("autorun-set", "widgets", "first"))
+        sent = dropOlder("autorun-get", "widgets") && !store.autoLoaded && reply("autorun-get", "widgets", "both") && sent
+        check("settings: an older auto-run save answered before the page you came back to loads never hides a newer one", firstAuto != nil && sent && Set(store.autoOn.keys) == ["both"])
+        replyAll("x")
+
+        // An auto-run switch flipped while an older load is out: the load's reply doesn't flip it back
+        store.pick("widgets"); store.setAuto("ci", 0)
+        sent = reply("autorun-get", "widgets", "stale")
+        check("settings: an auto-run switch isn't flipped back by a load that was already on its way", sent && store.autoOn["ci"] == 0 && store.autoOn["stale"] == nil)
+        replyAll("x")
+
+        // A failed prompt's error goes when another prompt is opened; a config save that fails mid-load leaves a reopen able to load it
+        store.open("gizmos")
+        sent = reply("lifecycle-get", "gizmos", "R") && reply("autorun-get", "gizmos", "ci") && reply("prompt-get", "gizmos/review", "host is down", fails: true)
+        let said = sent && store.repoError == "host is down"
+        store.open("gizmos", kind: "ci")
+        check("settings: opening another prompt clears the last one's load error", said && store.repoError.isEmpty && !store.promptLoaded)
+        store.setConfig("name", "x")
+        sent = reply("repo-config-set", "gizmos", "host is down", fails: true) && reply("repo-config-get", "gizmos", "")
+        let dropped = sent && store.cfgKeys.isEmpty
+        store.open("gizmos")
+        check("settings: a config load dropped by a save that failed is asked for again on reopening",
+              dropped && reply("repo-config-get", "gizmos", "") && store.cfgKeys.count == 1)
+    }
     _ = (mainC.localShown, mainC.hostPending, mainC.shortcut, mainC.pasteFiles())
     mainC.dockIcon = "Default"
     // Legacy gemini-4-neon migration on session 0 (uses isolated unittest UserDefaults)
@@ -1737,6 +2023,9 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         ], "trees": [["path": "/srv/1", "nativeHost": false]]],
         primaryHost: "devbox", secondaryHost: "local"
     )
+    let runwayMerged = mergeSnapshots(["merged": [["name": "a"]]], ["merged": [["name": "b"]]], primaryHost: "devbox", secondaryHost: "local")?["merged"] as? [[String: Any]]
+    check("Runway's merged changes come from both hosts, each tagged with its own", runwayMerged?.compactMap { $0["_runHost"] as? String } == ["devbox", "local"]
+          && mergedSnap?["merged"] == nil)
     let mergedSnapPrimaryErr = mergeSnapshots(
         ["ts": 10, "scanned": 10, "scan_started": 8, "scan_error": ["ts": 15, "msg": "GitLab login expired", "fix": "run glab auth login, then ↻"], "pucks": [], "trees": []],
         ["ts": 12, "scanned": 12, "pucks": [], "trees": []],
@@ -2097,9 +2386,91 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             check("core: tailOutbox ignores startup output before #start on premature disconnect", preDropKeptSeen)
             check("core: tailOutbox with a missing home directory and unset seen emits #start 0 0 and delivers pings once created",
                   missingStartOk && missingGotPing)
+
+            // 8. tailOutbox terminates any previous outboxProc on replace and refuses to start while Core.quitting
+            let prevQuitting = Core.quitting
+            defer { Core.quitting = prevQuitting }
+            let (p9, pipe9) = startRealTail(home: outboxDir.path)
+            _ = spin(until: { startLine.v.hasPrefix("#start ") })
+            let (p10, pipe10) = startRealTail(home: outboxDir.path)
+            let prevEndedOnReplace = spin(until: { !p9.isRunning })
+            pipe9.fileHandleForReading.readabilityHandler = nil
+            outboxC.stopOutbox()
+            let stoppedByStopOutbox = spin(until: { !p10.isRunning })
+            pipe10.fileHandleForReading.readabilityHandler = nil
+            Core.quitting = true
+            var spawnedWhileQuitting = false
+            sshOverride = { _, _, _, _, _ in spawnedWhileQuitting = true; return Process() }
+            outboxC.tailOutbox(on: testH, home: outboxDir.path)
+            check("core: tailOutbox replaces old tail without leaking and refuses to spawn while quitting",
+                  prevEndedOnReplace && stoppedByStopOutbox && !spawnedWhileQuitting)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }
+
+        // terminateProcessGroup ends both a shell leader and its background child in the same process group
+        do {
+            let pidPath = FileManager.default.temporaryDirectory.appendingPathComponent("gl-tpg-\(UUID().uuidString).pid")
+            defer { try? FileManager.default.removeItem(at: pidPath) }
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", "sleep 60 & echo $! > \(shellQuote(pidPath.path)); wait"]
+            sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            var kidPid: Int32 = 0
+            _ = spin(until: {
+                if let txt = try? String(contentsOf: pidPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   let v = Int32(txt), v > 1 { kidPid = v; return true }
+                return false
+            })
+            terminateProcessGroup(sh)
+            let shDied = spin(until: { !sh.isRunning })
+            let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
+            if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
+            check("ProcessSSH: terminateProcessGroup terminates both shell leader and child in its process group",
+                  shDied && kidDied)
+        } catch {
+            check("ProcessSSH: terminateProcessGroup setup (\(error))", false)
+        }
+
+        // killDescendants (the wedged-app fallback) reaches a job in a group of its own under a shell, not only direct children
+        do {
+            let pidPath = FileManager.default.temporaryDirectory.appendingPathComponent("gl-kd-\(UUID().uuidString).pid")
+            defer { try? FileManager.default.removeItem(at: pidPath) }
+            let sh = Process()
+            sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+            sh.arguments = ["-c", "/bin/sh -c 'set -m; sleep 60 & echo $! > \(pidPath.path); wait'; :"]
+            sh.standardOutput = FileHandle.nullDevice; sh.standardError = FileHandle.nullDevice
+            try sh.run()
+            var kidPid: Int32 = 0
+            _ = spin(until: {
+                kidPid = (try? String(contentsOf: pidPath, encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+                return kidPid > 1
+            })
+            let ownGroup = kidPid > 1 && getpgid(kidPid) == kidPid
+            UITestServer.killDescendants(of: sh.processIdentifier)
+            let kidDied = kidPid > 1 && spin(until: { kill(kidPid, 0) != 0 && errno == ESRCH })
+            if kidPid > 1 && kill(kidPid, 0) == 0 { kill(kidPid, SIGKILL) }
+            sh.terminate()
+            check("UITestServer: killDescendants ends a grandchild that leads its own process group", ownGroup && kidDied)
+        } catch {
+            check("UITestServer: killDescendants setup (\(error))", false)
+        }
+
+        // UITestServer watchdog logic and gl-uitest-* tmux socket filtering
+        let wdHealthy = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 10, idleLimit: 60) == nil
+        let wdOwnerDead = UITestServer.watchdogReason(ownerPid: 100, ownerAlive: { _ in false }, socketExists: { true }, idleSeconds: 0, idleLimit: 60) == .ownerExited
+        let wdSocketGone = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { false }, idleSeconds: 0, idleLimit: 60) == .socketGone
+        let wdIdle = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 61, idleLimit: 60) == .idleTimeout
+        let wdIdleOff = UITestServer.watchdogReason(ownerPid: nil, ownerAlive: { _ in true }, socketExists: { true }, idleSeconds: 99999, idleLimit: nil) == nil
+        let wdSocks = UITestServer.uitestTmuxSockets(
+            env: ["GREENLIGHT_REMOTE_TMUX_SOCKET": "gl-uitest-abcd1234-remote"],
+            defaultSocket: "gl-uitest-abcd1234"
+        )
+        let wdRealSocks = UITestServer.uitestTmuxSockets(env: ["GREENLIGHT_REMOTE_TMUX_SOCKET": "greenlight"], defaultSocket: "greenlight")
+        check("UITestServer: watchdog classifies owner exit, missing socket, and idle timeout and filters only gl-uitest-* tmux sockets",
+              wdHealthy && wdOwnerDead && wdSocketGone && wdIdle && wdIdleOff
+              && wdSocks == ["gl-uitest-abcd1234", "gl-uitest-abcd1234-remote"] && wdRealSocks.isEmpty)
 
         // primaryHost didSet syncs initialLocalTreesDone only when the host changes
         let hostApp = App()
@@ -2581,6 +2952,173 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     check("project host: a Mac without greenlight's scripts gets the fix, not \"Lost the connection to this Mac\"",
           missing.contains("aren't on this Mac") && missing.contains("srv") && !missing.contains("Lost the connection")
           && gone == "Lost the connection to srv (exit 2)." && allLocal == "Lost the connection to this Mac (exit 2).")
+    check("lostText: full disk, script tracebacks, and exit 255 causes (network/timeout/mux/auth/other/local) each get their own message",
+          Core.lostText("srv", 1, stderrClass: "disk_full", server: "srv") == "srv's disk is full. Free some space and send again."
+          && Core.lostText("local", 1, stderrClass: "disk_full", server: "local") == "This Mac's disk is full. Free some space and send again."
+          && Core.lostText("srv", 1, stderrClass: "traceback", server: "srv") == "Greenlight's script failed on srv (exit 1)."
+          && Core.lostText("local", 1, stderrClass: "traceback", server: "local") == "Greenlight's script failed on this Mac (exit 1)."
+          && Core.lostText("srv", 255, stderrClass: "network", server: "srv") == "Lost the connection to srv (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "timeout", server: "srv") == "Connection to srv timed out (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "ssh_mux", server: "srv") == "The shared SSH connection to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "auth", server: "srv") == "SSH authentication to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "other", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "none", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "disk_full", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("srv", 255, stderrClass: "traceback", server: "srv") == "SSH to srv failed (exit 255)."
+          && Core.lostText("local", 255, stderrClass: "none", server: "local") == "Greenlight's script failed on this Mac (exit 255)."
+          && Core.lostText("srv", 137, stderrClass: "none", server: "srv") == "Lost the connection to srv (exit 137).")
+    do {  // #952 / #1127: Core.send classifies stderrTail from the executor into lostText
+        final class ErrExec: RemoteExecutor {
+            var next = RPCResult(stdout: "", stderrTail: "", exitCode: 0)
+            @discardableResult
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onFinish(RPCResult(stdout: "", exitCode: 0)); return Process()
+            }
+            @discardableResult
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                onFinish(next); return Process()
+            }
+        }
+        let ex = ErrExec(), c = Core(session: -9052, executor: ex)
+        defer {
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        c.syncChatHost("srv")
+        ex.next = RPCResult(stdout: "", stderrTail: "Traceback (most recent call last):\n  File \"scripts/chat_core/fast_entry.py\", line 230, in maybe_run_fast\nOSError: [Errno 28] No space left on device: '/tmp/turns/1.in'\n", exitCode: 1)
+        c.send("hi")
+        let fullMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Traceback (most recent call last):\nKeyError: 'boom'\n", exitCode: 1)
+        c.send("hi again")
+        let tbMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Connection reset by peer\n", exitCode: 255)
+        c.send("once more")
+        let dropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "mux_client_request_session: write packet: Broken pipe\n", exitCode: 255)
+        c.send("mux fail")
+        let muxMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Permission denied (publickey).\n", exitCode: 255)
+        c.send("auth fail")
+        let authMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Operation timed out\n", exitCode: 255)
+        c.send("timeout fail")
+        let timeoutMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Bad configuration option: bogus\n", exitCode: 255)
+        c.send("other fail")
+        let otherMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "", exitCode: 255)
+        c.send("silent fail")
+        let silentMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Unauthorized access is prohibited.\nConnection closed by remote host.\n", exitCode: 255)
+        c.send("banner drop")
+        let bannerDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Authentication failed attempts are logged.\nConnection closed by remote host.\n", exitCode: 255)
+        c.send("auth banner drop")
+        let authBannerDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "mux_client_request_session: write packet: Broken pipe\nShared connection to srv closed.\n", exitCode: 255)
+        c.send("mux closed")
+        let muxClosedMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Permission denied (password).\n", exitCode: 255)
+        c.send("pw auth")
+        let pwAuthMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Can't open user config file ~/.ssh/config: Permission denied\n", exitCode: 255)
+        c.send("cfg perm")
+        let cfgPermMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Control socket connect(/tmp/gl-login): Permission denied\n", exitCode: 255)
+        c.send("mux perm")
+        let muxPermMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Timeout, server srv not responding.\n", exitCode: 255)
+        c.send("keepalive timeout")
+        let keepaliveMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "user@jump: Permission denied (publickey).\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy auth fail")
+        let proxyAuthMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host jump port 22: Operation timed out\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy timeout fail")
+        let proxyTimeoutMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "Connection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy silent drop")
+        let proxyDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: " \t\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy blank drop")
+        let proxyBlankDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "kex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy kex drop")
+        let proxyKexDropMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "/bin/sh: 1: no-such-proxy: not found\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy missing bin")
+        let proxyMissingMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "proxy: failed to open tunnel\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy err")
+        let proxyErrMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "command-line line 0: Bad configuration option: bogus\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy bad opt")
+        let proxyBadOptMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "channel 0: open failed: administratively prohibited: open failed\nstdio forwarding failed\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535\n", exitCode: 255)
+        c.send("proxy forbidden fwd")
+        let proxyForbidMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Network is down\n", exitCode: 255)
+        c.send("net down")
+        let netDownMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Software caused connection abort\n", exitCode: 255)
+        c.send("conn abort")
+        let connAbortMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Can't assign requested address\n", exitCode: 255)
+        c.send("addr not avail mac")
+        let addrMacMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Cannot assign requested address\n", exitCode: 255)
+        c.send("addr not avail linux")
+        let addrLinuxMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host srv port 22: Network dropped connection on reset\n", exitCode: 255)
+        c.send("net reset")
+        let netResetMsg = c.msgs.last?.text ?? ""
+        c.syncChatHost("login.example.com")
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host login.example.com port 22: Connection refused\n", exitCode: 255)
+        c.send("login host refused")
+        let loginRefusedMsg = c.msgs.last?.text ?? ""
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host login.example.com port 22: Operation timed out\n", exitCode: 255)
+        c.send("login host timeout")
+        let loginTimeoutMsg = c.msgs.last?.text ?? ""
+        c.syncChatHost("timeout.example.com")
+        ex.next = RPCResult(stdout: "", stderrTail: "ssh: connect to host timeout.example.com port 22: Connection refused\n", exitCode: 255)
+        c.send("timeout host refused")
+        let timeoutHostRefusedMsg = c.msgs.last?.text ?? ""
+        check("send: ENOSPC, traceback, and exit 255 stderr classes (network, mux, auth, timeout, other, empty, login/timeout hostnames, banners, proxy jumps) map accurately",
+              fullMsg == "srv's disk is full. Free some space and send again."
+              && tbMsg == "Greenlight's script failed on srv (exit 1)."
+              && dropMsg == "Lost the connection to srv (exit 255)."
+              && muxMsg == "The shared SSH connection to srv failed (exit 255)."
+              && authMsg == "SSH authentication to srv failed (exit 255)."
+              && timeoutMsg == "Connection to srv timed out (exit 255)."
+              && otherMsg == "SSH to srv failed (exit 255)."
+              && silentMsg == "SSH to srv failed (exit 255)."
+              && bannerDropMsg == "Lost the connection to srv (exit 255)."
+              && authBannerDropMsg == "Lost the connection to srv (exit 255)."
+              && muxClosedMsg == "The shared SSH connection to srv failed (exit 255)."
+              && pwAuthMsg == "SSH authentication to srv failed (exit 255)."
+              && cfgPermMsg == "SSH to srv failed (exit 255)."
+              && muxPermMsg == "The shared SSH connection to srv failed (exit 255)."
+              && keepaliveMsg == "Connection to srv timed out (exit 255)."
+              && proxyAuthMsg == "SSH authentication to srv failed (exit 255)."
+              && proxyTimeoutMsg == "Connection to srv timed out (exit 255)."
+              && proxyDropMsg == "Lost the connection to srv (exit 255)."
+              && proxyBlankDropMsg == "Lost the connection to srv (exit 255)."
+              && proxyKexDropMsg == "Lost the connection to srv (exit 255)."
+              && proxyMissingMsg == "SSH to srv failed (exit 255)."
+              && proxyErrMsg == "SSH to srv failed (exit 255)."
+              && proxyBadOptMsg == "SSH to srv failed (exit 255)."
+              && proxyForbidMsg == "SSH to srv failed (exit 255)."
+              && netDownMsg == "Lost the connection to srv (exit 255)."
+              && connAbortMsg == "Lost the connection to srv (exit 255)."
+              && addrMacMsg == "Lost the connection to srv (exit 255)."
+              && addrLinuxMsg == "Lost the connection to srv (exit 255)."
+              && netResetMsg == "Lost the connection to srv (exit 255)."
+              && loginRefusedMsg == "Lost the connection to login.example.com (exit 255)."
+              && loginTimeoutMsg == "Connection to login.example.com timed out (exit 255)."
+              && timeoutHostRefusedMsg == "Lost the connection to timeout.example.com (exit 255).")
+    }
     check("project host: tests never prefix Mac-side commands with a backend copy", localBackendPrefix(server: "srv").isEmpty)
     do {  // the copy itself: the server's login shell reads the line first, and tcsh stops at a `!` even inside quotes
         let code = NSTemporaryDirectory() + "gl-pack-it's!x-\(getpid())", fm = FileManager.default
@@ -2822,11 +3360,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               String(decoding: out, as: UTF8.self).contains("direct-pty-ok"))
 
         let longHost = String(repeating: "h", count: 60) + ".example.internal"
-        let s1 = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: [], slotId: 1, pid: 99999)
-        let s2 = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: [], slotId: 2, pid: 99999)
-        let sDev = SshMux.socketPath(dir: "/tmp/gl-mux-501", host: longHost, devArgs: ["-o", "ProxyCommand=nc -U x"], slotId: 1, pid: 99999)
-        check("sshMux: socketPath stays well under macOS 104-byte sun_path limit and isolates slots/devArgs",
-              s1.utf8.count < 80 && s1 != s2 && s1 != sDev && s1.hasSuffix(".sock"))
+        let s1 = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 1, pid: 99999)
+        let s2 = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 2, pid: 99999)
+        let sDev = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: ["-o", "ProxyCommand=nc -U x"], slotId: 1, pid: 99999)
+        let sTerm = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "term", host: longHost, devArgs: [], slotId: 1, pid: 99999)
+        let sRpc = SshMux.socketPath(dir: "/tmp/gl-mux-501", pool: "rpc", host: longHost, devArgs: [], slotId: 1, pid: 99999)
+        check("sshMux: socketPath stays well under macOS 104-byte sun_path limit and isolates slots/devArgs/pools",
+              s1.utf8.count < 80 && s1 != s2 && s1 != sDev && s1.hasSuffix(".sock")
+              && sTerm != sRpc && sTerm.utf8.count < 80 && sRpc.utf8.count < 80)
 
         let mArgs = SshMux.masterArgs(host: "box", sockPath: s1, devArgs: ["-o", "ProxyCommand=nc -U x"])
         check("sshMux: masterArgs sets ControlPersist=no, BatchMode=yes, ClearAllForwardings=yes, keepalives",

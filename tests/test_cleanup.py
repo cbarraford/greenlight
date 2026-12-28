@@ -12,6 +12,8 @@ import time
 import urllib.parse
 from unittest import mock
 
+import pytest
+
 import cleanup
 
 
@@ -736,17 +738,23 @@ def test_merged_removal_logs_the_forge_merge_time(gl_home, tmp_path, monkeypatch
     assert "merged_at" not in logged["stale"]
 
 
-def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("saved", [True, False])
+def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys, saved):
     import sys
+
+    if not saved:  # the disk is full: the receipt is the only proof left, so it stays
+        monkeypatch.setattr(cleanup.greenlight, "merged_save", mock.Mock(side_effect=OSError("disk full")))
 
     state = cleanup.greenlight.STATE
     state.mkdir(parents=True, exist_ok=True)
     (state / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass"}, "octo/app#8": {"verdict": "fail"}}))
+    (state / "last.json").write_text(json.dumps({"rows": [{"name": "done", "path": "/w/done", "project": "octo/app", "goal": "Ship it", "mr": {
+        "iid": 7, "state": "opened", "title": "Ship it", "web_url": "https://x/7"}}]}))  # scanned before it merged
     rows = []
     for name, key in (("done", "octo/app#7"), ("closed", None)):
         (tmp_path / name).mkdir()
         rows.append({"id": name, "ids": [name], "name": name, "path": str(tmp_path / name), "tip": "tip", "branch": "b",
-                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key})
+                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key, "merged_at": 1_796_947_200_000 if key else None, "repo": "app"})
     monkeypatch.setattr(cleanup, "scan", lambda: rows)
     monkeypatch.setattr(cleanup, "git", lambda _path, *args, **kw: "tip" if args[0] == "rev-parse" else "")
     monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
@@ -759,7 +767,34 @@ def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path,
     monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
     cleanup.main()
     assert all(r["removed"] for r in json.loads(capsys.readouterr().out))
+    if not saved:
+        assert "octo/app#7" in json.loads((state / "verify.json").read_text())
+        return
     assert json.loads((state / "verify.json").read_text()) == {"octo/app#8": {"verdict": "fail"}}  # a closed MR's stays
+    kept = cleanup.greenlight.merged_rows()  # Runway still lists the merge, with its link and what was proved
+    assert [(r["name"], r["repo"], r["mr"]["web_url"], r["mr"]["state"], r["mr"]["merged_at"], r["mr"]["verify"]["verdict"]) for r in kept] == [
+        ("done", "app", "https://x/7", "merged", "2026-12-11T00:00:00Z", "pass")]
+
+
+def test_a_verified_change_the_last_scan_missed_keeps_its_proof(gl_home):
+    gl = cleanup.greenlight
+    gl.STATE.mkdir(parents=True, exist_ok=True)
+    (gl.STATE / "merged.json").unlink(missing_ok=True)
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    mr = {"iid": 7, "ref": "#7", "forge": "github", "sha": "a" * 40, "title": "Ship it", "web_url": "https://x/7"}
+    (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
+    known = {"name": "done", "path": "/w/done", "mr": mr}
+    seen = lambda: [(r["name"], r["mr"]["ref"], r["mr"]["web_url"], r["mr"]["title"], r["mr"]["verify"]["phase"]) for r in gl.merged_rows()]
+    assert gl.merged_save("octo/app", "7", 1_796_947_200_000, "app", known=known)
+    assert seen() == [("done", "#7", "https://x/7", "Ship it", "pass")]
+    # the forge's commit decides what the try-out covered, not the last scan's
+    scanned = {"project": "octo/app", "mr": {**mr, "pipeline": "success", "approvals": 1}}
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": [{**scanned, "name": "twin", "path": "/w/twin"}, {**scanned, "name": "done", "path": "/w/done"}]}))
+    assert gl.merged_save("octo/app", "7", None, "app", known=known) and seen()[0][-1] == "pass" and gl.merged_rows()[0]["mr"]["pipeline"] == "success"
+    assert gl.merged_save("octo/app", "7", None, "app", known={**known, "mr": {**mr, "sha": "b" * 40}}) and seen()[0][-1] == "verify"
+    assert seen()[0][0] == "done" and not {"pipeline", "approvals"} & gl.merged_rows()[0]["mr"].keys()  # nor what its checks covered
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    assert not gl.merged_save("octo/app", "8", None, "app", known=known)  # never verified: it may be someone else's, reviewed here
 
 
 def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):
@@ -862,11 +897,45 @@ def _squashed_world(tmp_path, monkeypatch, conflict=False, body=False):
     return wt, rp
 
 
+def test_cleanup_keeps_the_forges_own_facts_of_what_merged(gl_home, tmp_path, monkeypatch, capsys):
+    """From the scan to the saved row: the last scan saw an older commit, still open, and the try-out was of that one."""
+    import sys
+
+    wt, rp = _squashed_world(tmp_path, monkeypatch)
+    pr = {**rp.mrs()[0], "title": "Add b", "web_url": "https://x/7"}
+    monkeypatch.setattr(rp, "mrs", lambda *a: [pr], raising=False)
+    rp.error = None
+    tree = {"id": str(wt), "path": str(wt), "repoId": "r", "repo": "app", "branch": "refs/heads/feat", "displayName": "feat", "isMainWorktree": False}
+    main = {"id": "m", "path": str(tmp_path / "other"), "repoId": "r", "repo": "app", "isMainWorktree": True}
+    removed = []
+    monkeypatch.setattr(cleanup, "orca", lambda *a: {"worktrees": [main, tree]} if a[1] == "list" else removed.append(a))
+    monkeypatch.setattr(cleanup, "Repo", lambda path: rp)
+    monkeypatch.setattr(cleanup, "_prefetch", lambda *a: None)
+    monkeypatch.setattr(cleanup, "busy_terminals", lambda: (set(), set()))
+    monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **kw: None)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda _rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+    state = cleanup.greenlight.STATE
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "merged.json").unlink(missing_ok=True)
+    (state / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
+    (state / "last.json").write_text(json.dumps({"rows": [{"name": "feat", "path": str(wt), "project": "octo/app", "mr": {
+        "iid": 7, "sha": "a" * 40, "state": "opened", "pipeline": "success"}}]}))
+    cleanup.main()
+    assert removed, capsys.readouterr().out
+    row = cleanup.greenlight.merged_rows()[0]
+    assert (row["repo"], row["mr"]["title"], row["mr"]["web_url"], row["mr"]["ref"], row["mr"]["verify"]["phase"]) == ("app", "Add b", "https://x/7", "#7", "verify")
+    assert "pipeline" not in row["mr"]
+
+
 def test_squash_merged_workspace_is_a_candidate(gl_home, tmp_path, monkeypatch):
     wt, rp = _squashed_world(tmp_path, monkeypatch)
     w = {"id": str(wt), "path": str(wt), "branch": "refs/heads/feat"}
     assert _git(wt, "rev-list", "HEAD", "--not", "--remotes")  # the old check's "not on any remote"
     assert cleanup.evaluate(w, rp, set()) == ("candidate", "MR #7 merged")  # merge-tree: tree equals origin/main's
+    assert (w["merged_mr"]["ref"], w["merged_mr"]["iid"], w["merged_mr"]["forge"]) == ("#7", 7, rp.forge) and w["merged_mr"]["sha"]  # what Runway keeps of it
     assert w["verify_key"] == "octo/app#7"  # the receipt apply drops with it
 
     wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)  # landed, but merge-tree can't show it: a human

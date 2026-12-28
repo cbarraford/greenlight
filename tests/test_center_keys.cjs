@@ -131,7 +131,7 @@ test("a refresh or activation keeps the control Tab reached, in the board's view
   assert.equal((await active(page)).id, "wa-commits", "Enter dropped the focus from #wa-commits");
   await page.focus("#pb-mv-ci"); await page.keyboard.press("Enter");  // act() disables #pb-mv-ci on rebuild -> falls back to an enabled toolbar control
   assert.equal((await active(page)).id, "pb-basement", "activating #pb-mv-ci dropped focus to body when disabled");
-  await page.evaluate(u => { delete ui.acting.billing; mc.update(u) }, moved(SNAP_PG, ts++));
+  await page.evaluate(u => { delete ui.acting[wsKey(puckOf("billing"))]; mc.update(u) }, moved(SNAP_PG, ts++));
   await page.focus("#pb-mv-ci");
   const SNAP_PG_NO_MV = {...SNAP_PG, pucks: SNAP_PG.pucks.map(p => p.name === "billing" ? {...p, moves: []} : p)};
   await page.evaluate(u => mc.update(u), moved(SNAP_PG_NO_MV, ts++));  // move vanished on refresh -> falls back in the toolbar
@@ -490,7 +490,7 @@ test("on a workspace's page or in the answer sheet, a question replaced by a ref
   assert.equal(await page.evaluate(() => document.activeElement.id.startsWith("ap-")), false, "Enter on agent option jumped focus into the unrelated bell ping box");
   await page.keyboard.press("Enter");
   assert.equal((await posts(page, "answerPing")).length, sidePingsBefore, "second Enter after agent option dismissed the unrelated bell ping");
-  await page.evaluate(() => { mc.bell(0, false, []); delete ui.ask["ask-me"]; closePage(); toView("overview") });
+  await page.evaluate(() => { mc.bell(0, false, []); delete ui.ask[wsKey(puckOf("ask-me"))]; closePage(); toView("overview") });
   // Activating an agent option in answerSheet (single waiting agent) disables it and falls back to #ahead so Escape still works
   const SINGLE_WAIT = {ts: nextTs(), scanned: nextTs(), pucks: [RICH.pucks.find(p => p.name === "ask-me")]};
   await page.evaluate(u => { mc.update(u); openAnswer("ask-me"); mc.asked({name: "ask-me", kind: "menu", question: "Ship it?", options: [{key: "1", label: "Ship"}, {key: "2", label: "Wait"}]}) }, SINGLE_WAIT);
@@ -500,7 +500,7 @@ test("on a workspace's page or in the answer sheet, a question replaced by a ref
   assert.equal((await active(page)).id, "ahead", "Enter on answerSheet option dropped focus to body instead of #ahead");
   await page.keyboard.press("Escape");
   assert.equal(await page.$(".sheet"), null, "Escape after answerSheet option Enter didn't close the sheet");
-  await page.evaluate(u => { delete ui.ask["ask-me"]; delete ui.acting["ask-me"]; mc.update(u) }, tickSnap(RICH));
+  await page.evaluate(u => { const k = wsKey(puckOf("ask-me")); delete ui.ask[k]; delete ui.acting[k]; mc.update(u) }, tickSnap(RICH));
 });
 
 test("the Desk's Overview and List: a control that goes as it is used, or on a refresh, never hands the focus to an unrelated workspace", async page => {
@@ -683,11 +683,11 @@ test("a switch of the Desk's view, or the page on show opened again, keeps the k
   assert.equal((await active(page)).name, "billing", "a view switch with the keys away lost the waiting ring");
 
   // ... and one that waited for the keys is dropped once another screen came between
-  await page.evaluate(() => toView("loft")); await page.evaluate(() => { const b = document.querySelector("#main button"); b.focus(); keysLeft(); toView("overview"); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
+  await page.evaluate(() => toView("runway")); await page.evaluate(() => { const b = document.querySelector("#main button"); b.focus(); keysLeft(); toView("overview"); mc.openPage("billing"); closePage(); dispatchEvent(new Event("focus")) });
   assert.equal(await page.evaluate(() => !!document.activeElement.closest("#bar .seg")), false, "a view switch's deferred focus outlived the screen");
 
   // ... and a view changed under an open page still hands the focus on as the page gives way to it
-  await page.evaluate(() => { toView("loft"); mc.openPage("billing"); ui.view = "overview"; render() }); await page.focus("#wp-goal"); await page.evaluate(() => toView("overview"));
+  await page.evaluate(() => { toView("runway"); mc.openPage("billing"); ui.view = "overview"; render() }); await page.focus("#wp-goal"); await page.evaluate(() => toView("overview"));
   assert.equal(await seg("overview"), true, "a view changed under a page dropped the focus as the page closed");
 
   // The page on show, opened again (the inbox's Open): the same place, now and once the keys are back; another workspace's page never inherits it
@@ -724,13 +724,13 @@ test("a control that leaves a workspace's page or a Full send log, on a refresh 
   const ask = q => page.evaluate(q => mc.asked({name: "billing", kind: "menu", question: q, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}), q);
   await show(waits); await ask("Ship?"); await page.focus(".aopts button"); await upd([{...B, agent: agent("working", "")}]);
   assert.equal(await at(), "wp-goal", "an answer option that went as the agent resumed dropped the focus");
-  await show(waits); await page.evaluate(() => { delete ui.ask.billing; render() }); await ask("Ship?");
-  await page.evaluate(() => { const st = ui.ask.billing; st.chat = {thread: [{who: "you", text: "Why?"}, {who: "agent", text: "Because."}]}; render() });
+  await show(waits); await page.evaluate(() => { delete ui.ask[wsKey(puckOf("billing"))]; render() }); await ask("Ship?");
+  await page.evaluate(() => { const st = askOf("billing"); st.chat = {thread: [{who: "you", text: "Why?"}, {who: "agent", text: "Because."}]}; render() });
   await press("#aendchat"); assert.equal(await page.evaluate(() => !document.getElementById("aendchat") && document.activeElement.id), "aq", "End chat dropped the focus");
   // every layout of a question takes the focus: a trust prompt, and the next of several
-  await show(waits); await page.evaluate(() => { delete ui.ask.billing; render() }); await ask("Ship?"); await page.focus(".aopts button");
+  await show(waits); await page.evaluate(() => { delete ui.ask[wsKey(puckOf("billing"))]; render() }); await ask("Ship?"); await page.focus(".aopts button");
   await page.evaluate(() => mc.asked({name: "billing", kind: "trust", question: "Trust this folder?"})); assert.equal(await at(), "aq", "a trust prompt replaced the question and dropped the focus");
-  await page.evaluate(() => { delete ui.ask.billing; render() });
+  await page.evaluate(() => { delete ui.ask[wsKey(puckOf("billing"))]; render() });
   await page.evaluate(() => mc.asked({name: "billing", kind: "menu", question: "One?", options: [], questions: ["One?", "Two?"].map(question => ({question, options: [{key: "1", label: "Yes"}, {key: "2", label: "No"}]}))}));
   await press("#aopt-0-0"); assert.equal(await at(), "aq", "the next of several questions dropped the focus");
   await press("#aopt-1-0"); await press("#arev-0"); assert.equal(await at(), "aq", "Change on the review dropped the focus");
@@ -788,13 +788,13 @@ test("a workspace's page, with a question replaced or answered: the focus goes t
   // An option is its question's, not its place, and what it does is part of it
   await upd([A, waits("Drop the table?"), C]); await page.evaluate(() => mc.openPage("billing")); await batch("Drop the table?");
   await page.focus("#aopt-0-0"); await batch("Drop them all?"); assert.equal(await at(), "aq", "a refresh kept the focus on a new question's option");
-  const detail = d => page.evaluate(d => { ui.ask.billing.resp = {...ui.ask.billing.resp, questions: ui.ask.billing.resp.questions.map(q => ({...q, options: q.options.map(o => ({...o, description: d}))}))}; render() }, d);
+  const detail = d => page.evaluate(d => { const st = askOf("billing"); st.resp = {...st.resp, questions: st.resp.questions.map(q => ({...q, options: q.options.map(o => ({...o, description: d}))}))}; render() }, d);
   await detail("on staging"); await page.focus("#aopt-0-0"); await detail("on production"); assert.equal(await at(), "aq", "an option that does something else now kept the focus");
   // The own-words field is its question's: another question's never takes the typing, nor the next one's as Enter goes on to it
   await page.focus("#aother"); await batch("Keep them all?"); assert.equal(await at(), "aq", "a new question's own words field took the focus");
-  await page.fill("#aother", "maybe"); await page.keyboard.press("Enter"); assert.deepEqual([await page.evaluate(() => ui.ask.billing.b.step), await at()], [1, "aq"], "Enter in one question's own words went into the next one's");
+  await page.fill("#aother", "maybe"); await page.keyboard.press("Enter"); assert.deepEqual([await page.evaluate(() => askOf("billing").b.step), await at()], [1, "aq"], "Enter in one question's own words went into the next one's");
   // Enter in the last question's own-words field goes on from it
-  await page.evaluate(() => { const b = bState(ui.ask.billing); b.step = 1; render() }); await page.fill("#aother", "maybe"); await page.keyboard.press("Enter"); assert.equal(await at(), "aq", "going on from the last question's own words dropped the focus");
+  await page.evaluate(() => { const b = bState(askOf("billing")); b.step = 1; render() }); await page.fill("#aother", "maybe"); await page.keyboard.press("Enter"); assert.equal(await at(), "aq", "going on from the last question's own words dropped the focus");
   // A sent reply leaves the focus on the question, from the field or from Send reply
   await upd([A, waits("Ship?"), C]); await page.evaluate(() => { ui.ask = {}; render() }); await reply("Ship?"); await page.focus("#areply"); await page.keyboard.type("yes"); await page.keyboard.press("Enter");
   assert.deepEqual([(await posts(page, "answer")).length, await at()], [1, "aq"], "a sent reply dropped the focus from its question");
@@ -830,7 +830,7 @@ for (const focused of [true, false]) test(`${focused ? "a focused" : "an unfocus
     assert.deepEqual(await caret(), ["aother", "maybe", 4, 4], `${how}, a refresh of ${where} lost the own-words field or its caret`);
     await batch("Other?"); assert.equal(await at(), safe, `${how}, on ${where}, a new question's own-words field took the focus`);
     await page.click("#aother"); await page.keyboard.type("maybe"); await page.keyboard.press("Enter");
-    assert.deepEqual([await page.evaluate(() => ui.ask.billing.b.step), await at()], [1, safe], `${how}, on ${where}, Enter in one question's own words went into the next one's`);
+    assert.deepEqual([await page.evaluate(() => askOf("billing").b.step), await at()], [1, safe], `${how}, on ${where}, Enter in one question's own words went into the next one's`);
     // The reply field: the caret and the scroll stay; sent, the focus goes to the question's text
     await reset([A, waits(B), C]); await page.evaluate(open); await reply(); await page.click("#areply");
     for (let i = 0; i < 30; i++) { await page.keyboard.type("line"); await page.keyboard.press("Shift+Enter") }
@@ -862,7 +862,7 @@ for (const focused of [true, false]) test(`${focused ? "a focused" : "an unfocus
   await reset([waits(A), waits(B), C]); await page.evaluate(() => { toView("fullsend"); fsSelect("auth-login") }); await reply("auth-login"); await page.click("#areply");
   await page.evaluate(() => { ui.fsSel = "billing"; render() }); await reply(); assert.ok(await page.$("#areply")); assert.equal(await at(), "aq", `${how}, the next Full send workspace's reply field took the focus`);
   await reset([waits(A), waits(B), C]); await page.evaluate(() => openAnswer("auth-login")); await reply("auth-login"); await page.click("#areply");
-  await page.evaluate(() => { ui.ask.billing = null; ui.answering = "billing"; render() }); await reply(); assert.equal(await at(), "ahead", `${how}, the next agent's reply field took the focus`);
+  await page.evaluate(() => { delete ui.ask[wsKey(puckOf("billing"))]; ui.answering = "billing"; ui.answeringKey = null; render() }); await reply(); assert.equal(await at(), "ahead", `${how}, the next agent's reply field took the focus`);
   // The search field waits for the keys through a refresh and a change of view, never through a page opened meanwhile
   await reset([A, B, C]); await page.click("#q"); await page.evaluate(() => { keysLeft(); render(); toView("list"); dispatchEvent(new Event("focus")) }); assert.equal(await at(), "q", `${how}, the search field didn't get the keys back`);
   for (const before of [false, true]) {
@@ -907,27 +907,27 @@ test("another agent or session asking the same thing never inherits the focus fr
   for (const [where, open, safe] of [["page", () => mc.openPage("billing"), "aq"], ["sheet", () => openAnswer("billing"), "ahead"], ["Full send log", () => { toView("fullsend"); fsSelect("billing") }, "aq"]]) for (const [chat, sel] of [[false, "#asend"], [true, "#asend"], [true, "[id^='aopt-']"]]) {
     const says = w => { const p = who(w); return chat ? {...p, agent: {...p.agent, state: "done"}} : p };
     await page.evaluate(() => { closePage(); closeAnswer(); ui.fsSel = null; toView("overview"); ui.ask = {}; ui.acting = {} }); await upd([who(s1)]);
-    if (chat) { await page.evaluate(q => mc.asked({name: "billing", kind: "prompt", question: q, options: [{label: "Go on"}]}), Q); await page.evaluate(() => { ui.ask.billing.chat = {thread: [{who: "you", text: "Why?"}], at: Date.now()} }); await upd([says(s1)]) }
+    if (chat) { await page.evaluate(q => mc.asked({name: "billing", kind: "prompt", question: q, options: [{label: "Go on"}]}), Q); await page.evaluate(() => { askOf("billing").chat = {thread: [{who: "you", text: "Why?"}], at: Date.now()} }); await upd([says(s1)]) }
     await page.evaluate(open); await page.focus("#areply"); await page.keyboard.type("yes"); await tabTo(sel); n = await count("answer"); const sel0 = await at();
     await upd([says(s1)]); assert.equal(await at(), sel0, `on the ${where}, ${sel} lost the focus on a refresh`);
     await upd([says(s2)]); assert.equal(await at(), safe, `on the ${where}, ${chat ? "in a chat" : "still loading"}, ${sel} kept the focus for another session`);
     await page.keyboard.press("Enter"); assert.equal(await count("answer"), n, `on the ${where}, ${chat ? "in a chat" : "still loading"}, Enter answered another session`);
   }
-  // The options' new ids don't change the views that share this code: Loft's choice, and a sheet over it drawn again under the queue, still never take it
+  // The options' new ids don't change the views that share this code: Runway's choice, and a sheet over it drawn again under the queue, still never take it
   await page.evaluate(() => { document.hasFocus = () => false });  // behind a ride, or the keys in the composer
-  const loft = "#main [id^='td-'][id$='-0']";
+  const runway = "#main [id^='td-'][id$='-0']";
   for (const away of [false, true]) {
-    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {}; toView("loft") }); await upd([who(s1)]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
-    await page.focus(loft); if (away) await page.evaluate(() => keysLeft()); n = await count("answer");
+    await page.evaluate(() => { closePage(); closeAnswer(); ui.ask = {}; ui.acting = {}; toView("runway") }); await upd([who(s1)]); await page.evaluate(() => { askState(puckOf("billing")) }); await menu();
+    await page.focus(runway); if (away) await page.evaluate(() => keysLeft()); n = await count("answer");
     await upd([who(s2)]); await page.evaluate(() => dispatchEvent(new Event("focus")));
-    assert.ok(await page.$(loft), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed Loft choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n);
+    assert.ok(await page.$(runway), "no choice on the new card"); assert.equal(await at(), "body", "a refreshed Runway choice took the focus"); await page.keyboard.press("Enter"); assert.equal(await count("answer"), n);
   }
   // ... and Answer… over Full send's workspaces, which names whoever waits first, is as before: a window without the focus doesn't put it back, so it can't pass to the next one
   await page.evaluate(() => { ui.ask = {}; ui.fsSel = null; toView("fullsend") }); await upd([who(s1), who(s2, {name: "next", path: "/w/next"})]);
   await page.focus("#fsf-answer"); await upd([who(s2, {name: "next", path: "/w/next"})]);
   assert.ok(await page.$("#fsf-answer"), "no Answer… for the next one"); assert.equal(await at(), "body", "an unfocused window put the focus back on Answer…, which is the next workspace's now");
   await page.evaluate(() => toView("overview"));
-  for (const view of ["overview", "loft"]) {
+  for (const view of ["overview", "runway"]) {
     await page.evaluate(v => { closeAnswer(); ui.ask = {}; toView(v) }, view); await upd([who(s1)]); await page.evaluate(() => openAnswer("billing")); await menu(); await page.focus(".sheet .aopts button");
     await page.evaluate(() => dqOpen()); await upd([who(s2)]); assert.ok(await page.$(".sheet .aopts button"), "the new session's options aren't drawn"); await page.evaluate(() => dqClose()); n = await count("answer");
     assert.equal(await page.evaluate(() => !!document.activeElement.closest(".aopts")), false, `over ${view}, a sheet's option handed its focus to a new session's`);
@@ -1146,6 +1146,82 @@ test("? toggles a calm shortcuts sheet: it lists only Center's keys, traps the f
   await page.keyboard.press("?"); assert.ok(await page.$(".kdlg"));
   await page.keyboard.press("Escape");
   assert.equal(await page.$(".kdlg"), null); assert.equal(await bellHasFocus(page), true);
+});
+
+test("keysBack restores deferred ring and control focus without a DOM focus event and holds ring restore during a press", async page => {
+  // Ring a workspace, leave keys (keysLeft), refresh so activeElement drops to body with ringLater armed, then return via keysBack() alone (no DOM window focus event)
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
+  await page.evaluate(u => { keysLeft(); mc.update(u) }, moved(SNAP, 2));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
+  assert.equal(await page.evaluate(() => mc.focus().path), "/w/billing");
+  await page.evaluate(() => keysBack());
+  assert.equal((await active(page)).name, "billing", "keysBack() alone did not restore the waiting ring");
+  // A subsequent refresh keeps the ring (keysAway was cleared), and a duplicate DOM focus event after focus moves to #q leaves #q focused
+  await page.evaluate(u => mc.update(u), moved(SNAP, 3));
+  assert.equal((await active(page)).name, "billing", "keysBack() left keysAway true");
+  await page.focus("#q");
+  await page.evaluate(() => dispatchEvent(new Event("focus")));
+  assert.equal((await active(page)).id, "q", "duplicate focus event after keysBack() moved focus off #q");
+  // keysBack() itself clears ringLater even when blocked by a dialog (no focusin runs): closing the dialog to body and firing a duplicate focus event must not re-ring
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/billing")), true);
+  await page.evaluate(u => { keysLeft(); mc.update(u); ui.stats = {open: true, window: "7d", status: "ok", data: {}}; keysBack(); ui.stats = null; dispatchEvent(new Event("focus")) }, moved(SNAP, 4));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "keysBack() failed to clear ringLater when blocked, allowing duplicate focus to re-ring");
+  // Deferred focusLater (Decision Queue) also restores via keysBack() alone without a DOM focus event
+  await page.evaluate(u => { mc.queue(); keysLeft(); mc.update(u) }, moved(SNAP, 5));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body), true, "refresh with keys away focused Decision Queue");
+  await page.evaluate(() => keysBack());
+  assert.equal(await page.evaluate(() => ui.dq.open && document.getElementById("dq").contains(document.activeElement)), true, "keysBack() alone did not restore Decision Queue focus");
+  await page.evaluate(() => dqClose(true));
+  // If another control (#q) takes focus before keysBack(), keysBack() still clears keysAway without moving focus off #q (verified by a subsequent refresh)
+  assert.equal(await page.evaluate(() => mc.ringPath("/w/auth-login")), true);
+  await page.evaluate(u => { keysLeft(); mc.update(u); document.getElementById("q").focus(); keysBack() }, moved(SNAP, 6));
+  await page.evaluate(u => mc.update(u), moved(SNAP, 7));
+  assert.equal((await active(page)).id, "q", "keysBack() moved focus off #q or left keysAway stuck");
+  // Holding a pointer press while a stack member is in ringLater: keysBack() arriving mid-press must wait until after release so the stack fan cannot open over the clicked hex
+  const STACK = {ts: 10, scanned: 10, pucks: [
+    puck("neighbor", "Neighbor hex", "needs"),
+    puck("s1", "Stack 1", "working"),
+    puck("s2", "Stack 2", "working"),
+    puck("s3", "Stack 3", "working"),
+  ]};
+  await page.evaluate(s => mc.update(s), STACK);
+  await page.evaluate(() => { document.querySelector(".fp[data-name='s2']").focus(); keysLeft(); ui.openStack = null });
+  await page.evaluate(s => mc.update(s), moved(STACK, 11));
+  assert.equal(await page.evaluate(() => document.activeElement === document.body && mc.focus().path === "/w/s2" && !document.querySelector(".fan.open")), true);
+  await page.evaluate(() => {
+    const hex = document.querySelector(".cell[data-name='neighbor']");
+    dispatchEvent(new PointerEvent("pointerdown", {button: 0, pointerId: 7, bubbles: true}));
+    keysBack();
+    window.__fanDuringPress = !!document.querySelector(".fan.open");
+    hex.click();
+    dispatchEvent(new PointerEvent("pointerup", {button: 0, pointerId: 7, bubbles: true}));
+  });
+  await page.waitForFunction(() => press.owed.length === 0);
+  assert.equal(await page.evaluate(() => window.__fanDuringPress), false, "keysBack() opened the stack fan mid-press before click");
+  assert.equal(await page.evaluate(() => ui.page?.name), "neighbor", "mid-press keysBack() prevented the clicked hex from opening");
+  // Releasing a press on empty background without selecting another target flushes the held keysBack restore
+  await page.evaluate(s => { closePage(); mc.update(s); document.querySelector(".fp[data-name='s2']").focus(); keysLeft(); ui.openStack = null }, moved(STACK, 12));
+  await page.evaluate(s => mc.update(s), moved(STACK, 13));
+  await page.evaluate(() => {
+    dispatchEvent(new PointerEvent("pointerdown", {button: 0, pointerId: 8, bubbles: true}));
+    keysBack();
+    window.__duringEmptyPress = {body: document.activeElement === document.body, fan: !!document.querySelector(".fan.open")};
+    dispatchEvent(new PointerEvent("pointerup", {button: 0, pointerId: 8, bubbles: true}));
+  });
+  await page.waitForFunction(() => press.owed.length === 0);
+  assert.deepEqual(await page.evaluate(() => window.__duringEmptyPress), {body: true, fan: false}, "keysBack() restored stack ring before pointer release");
+  assert.equal((await active(page)).name, "s2", "held keysBack() did not restore the waiting stack member after release");
+  // If keys leave again before release, the held keysBack restore is cancelled
+  await page.evaluate(() => { keysLeft(); ui.openStack = null });
+  await page.evaluate(s => mc.update(s), moved(STACK, 14));
+  await page.evaluate(() => {
+    dispatchEvent(new PointerEvent("pointerdown", {button: 0, pointerId: 9, bubbles: true}));
+    keysBack();
+    keysLeft();
+    dispatchEvent(new PointerEvent("pointerup", {button: 0, pointerId: 9, bubbles: true}));
+  });
+  await page.waitForFunction(() => press.owed.length === 0);
+  assert.equal(await page.evaluate(() => document.activeElement === document.body && !document.querySelector(".fan.open")), true, "held keysBack() restored focus after keysLeft() ran before release");
 });
 
 (async () => {

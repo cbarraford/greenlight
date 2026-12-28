@@ -326,6 +326,9 @@ def test_transient_blip_suppression_vs_high_rate_surfacing(gl_home: Path, tmp_pa
             }
             for i in range(3)
         ),
+        # 6) One shared ssh connection dying among good calls (the app's direct retry recovers it) -> SUPPRESSED
+        *({"ts": now - 80 + i, "comp": "app", "kind": "ssh_exit", "verb": "chat.send", "rc": 0} for i in range(20)),
+        {"ts": now - 50, "comp": "app", "kind": "ssh_exit", "verb": "chat.send", "rc": 255, "msg_class": "ssh_mux", "run": "mux01"},
     ]
 
     _write_jsonl(gl_home / "diag" / "events.jsonl", events)
@@ -339,6 +342,7 @@ def test_transient_blip_suppression_vs_high_rate_surfacing(gl_home: Path, tmp_pa
     assert "blip0" not in details
     assert "lone01" not in details
     assert "full01" not in details
+    assert "mux01" not in details
     assert "dash/usage_fetch" in titles
     assert "auth0" in details
     assert "rl0" in details
