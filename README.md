@@ -537,7 +537,6 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | path | what |
 |---|---|
 | `SKILL.md` | the skill: how Claude Code runs Greenlight |
-| `PHILOSOPHY.md` | what Greenlight believes: which option wins when two both work |
 | `AGENTS.md` | notes for coding agents (Codex, agy; `CLAUDE.md` and `GEMINI.md` point at it): the diagnostic trail and its privacy rules |
 | `scripts/greenlight.py` | scan, next step per workspace, report, pings |
 | `scripts/adopt.py` | a workspace for each open MR/PR of yours or awaiting your review |
