@@ -215,6 +215,11 @@ def test_superseded_by_deadline_question_does_not_push_and_closes_old(host):
     tick(now + 30)
     assert [b["closed"] for _, _, b in host.sent[1:]] == [["q3"]]
 
+    # An open ping that retains its stored attention dict but gains a deadline in-place must not push either.
+    ask(5, key="w5", attention={"why": "blocking", "ts": int(now), "stuck": ["w6"], "origin": "q5"}, deadline={"at": int(now) + 900})
+    tick(now + 40)
+    assert len(host.sent) == 2
+
 
 def test_registering_preserves_and_seeds_superseded_ids(host):
     now = time.time()
