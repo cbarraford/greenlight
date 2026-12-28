@@ -3808,9 +3808,49 @@ test("landing strip: R sends the copy the ring is on, not the first of that name
 test("landing strip: a parked row whose working copy asks opens that copy's question", async page => {
   const at = (h, x) => ({...puck("same", "Same", "working"), _runHost: h, path: "/w/" + h, ...x});
   await page.evaluate(ps => { ui.showParked = true; mc.update({ts: 2, scanned: 2, pucks: ps}) }, [at("one", {hidden: true, goal: "Same (parked)"}), {...puck("same", "Same", "waiting"), _runHost: "two", path: "/w/two"}]);
-  await page.evaluate(() => runwaySend([ui.snap.pucks.find(p => p._runHost === "one")]));
+  await page.click("#main .cell[data-name='same'][data-host='one']", {modifiers: ["Meta"]});
   await page.waitForSelector(".sheet .abox"); assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
   assert.equal(await page.evaluate(() => answeringPuck()._runHost), "two");
+});
+const twinWs = (one, two) => [["one", one], ["two", two]].map(([h, {st = "working", ...x}]) => ({...puck("same", "Same", st), _runHost: h, path: "/w/" + h, ...x}));
+test("landing strip: a workspace on two hosts is asked about as one: closing its question sends neither copy, answering it sends it", async page => {
+  const up = (a, b, ts) => page.evaluate(ps => { ui.showParked = true; mc.update(ps) }, {ts, scanned: ts, pucks: twinWs(a, b)}), say = () => page.evaluate(() => mc.sendSay("send same", "m1", Date.now() + 2000).reply);
+  await up({st: "waiting"}, {}, 2);
+  assert.equal(await say(), "same asks you something first. It goes once you answer.");
+  await page.waitForSelector(".sheet .abox"); await page.keyboard.press("Escape"); await page.waitForSelector(".sheet .abox", {state: "detached"});
+  await page.waitForTimeout(50); assert.deepEqual(await posts(page, "fullsend"), [], "its other copy went with the question closed");
+  await up({hidden: true, goal: "Same (parked)"}, {st: "waiting"}, 3);
+  assert.equal(await say(), "same asks you something first. It goes once you answer.");
+  await page.waitForSelector(".sheet .abox textarea:enabled"); await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "same", host: "two", ok: true}));
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]), [["on", "two"]]);
+});
+test("landing strip: a workspace whose copies on two hosts both ask gets each question, then both go", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), twinWs({st: "waiting"}, {st: "waiting"}));
+  assert.equal(await page.evaluate(() => mc.sendSay("send same", "m1", Date.now() + 2000).reply), "same asks you something first. It goes once you answer.");
+  for (const host of ["one", "two"]) {
+    await page.waitForFunction(h => answeringPuck()?._runHost === h && document.querySelector(".sheet .abox textarea:enabled"), host);
+    assert.deepEqual(await posts(page, "fullsend"), []); await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter");
+    await page.evaluate(host => mc.answered({name: "same", host, ok: true}), host);
+  }
+  assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), ["one", "two"]);
+});
+test("landing strip: a parked copy whose working one is at a trust prompt says only that", async page => {
+  const trust = puck("same", "Same", "waiting").agent;
+  await page.evaluate(ps => { ui.showParked = true; mc.update({ts: 2, scanned: 2, pucks: ps}) }, twinWs({hidden: true, goal: "Same (parked)"}, {st: "waiting", agent: {...trust, asking: {kind: "trust", text: "Trust this folder?"}}}));
+  assert.equal(await page.evaluate(() => mc.sendSay("send same", "m1", Date.now() + 2000).reply), "same: answer its trust prompt in the terminal, then send it again.");
+  assert.deepEqual(await posts(page, "fullsend"), []);
+});
+test("landing strip: another question's answer doesn't send the one whose own is still open", async page => {
+  const heard = q => page.evaluate(q => { for (const state of ["sending", "sent"]) mc.answerState({...q, state, text: "Redis"}) }, q);
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [{...puck("same", "One", "waiting"), project: "acme/one", _runHost: "one", path: "/w/one"}, {...puck("same", "Two", "working"), project: "acme/two", _runHost: "two", path: "/w/two"}]);
+  await page.click("#main .cell[data-name='same'][data-host='one']", {modifiers: ["Meta"]}); await page.waitForSelector(".sheet .abox");
+  await heard({id: "q2", host: "two", ws: ["same"]}); assert.deepEqual(await posts(page, "fullsend"), [], "the other host's answer sent it");
+  await page.keyboard.press("Escape"); await page.waitForSelector(".sheet .abox", {state: "detached"});
+  await page.evaluate(ps => mc.update({ts: 3, scanned: 3, pucks: ps}), [puck("ws-a", "A", "waiting"), threeWs[1]]);
+  await page.evaluate(() => mc.bell(1, false, [{id: "q1", text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["ws-a", "ws-b"]}]));
+  await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]}); await page.waitForSelector(".sheet .abox");
+  await heard({id: "q1", ws: ["ws-a", "ws-b"]}); assert.deepEqual(await posts(page, "fullsend"), [], "Greenlight's question was answered, its agent's wasn't");
 });
 test("landing strip: one question about two workspaces sends both once it's answered", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
@@ -3832,6 +3872,7 @@ test("landing strip: with several sent, closing the question unanswered still se
 test("landing strip: one at a trust prompt stays, and the rest still go, with the toast saying so beside its Undo", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, puck("plan-a", "Alpha", "waiting"), {...puck("plan-t", "Trust", "waiting"), agent: {...puck("plan-t", "Trust", "waiting").agent, asking: {kind: "trust", text: "Trust this folder?"}}}]);
   assert.equal((await page.evaluate(() => mc.sendSay("send plan-t", "m0", Date.now() + 2000))).reply, "plan-t: answer its trust prompt in the terminal, then send it again.");
+  assert.equal((await page.evaluate(() => { const p = {...puckOf("plan-t"), name: "plan-u", path: "/w/plan-u"}; mc.update({...ui.raw, ts: 3, scanned: 3, pucks: [...ui.raw.pucks, p]}); return mc.sendSay("send plan-t plan-u", "m0", Date.now() + 2000) })).reply, "plan-t, plan-u: answer their trust prompts in the terminal, then send them again.");
   assert.match(await page.textContent(".toast"), /Answer its trust prompt first/); assert.equal(await page.evaluate(() => ui.page?.name), "plan-t"); await page.evaluate(() => closePage());
   assert.match((await page.evaluate(() => mc.sendSay("send ws-a plan-t plan-a", "m1", Date.now() + 2000))).reply, /^plan-a asks you something first\. It goes once you answer, and the other one goes then too\. plan-t: answer its trust prompt/);
   await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.answering), "plan-a", "the question behind the trust prompt was dropped");
@@ -3840,8 +3881,9 @@ test("landing strip: one at a trust prompt stays, and the rest still go, with th
   assert.deepEqual((await fsOps(page)).sort(), ["on plan-a", "on ws-a"]);
   assert.match(await page.textContent(".toast"), /plan-t: answer its trust prompt/); assert.ok(await page.isVisible("#toast-act"));
 });
-test("landing strip: R does nothing on the page of one that's merged, as its button", async page => {
+test("landing strip: R does nothing on one that's merged, on its row or its page, as its button", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [{...puck("done-ws", "Done", "working"), mr: {iid: 7, state: "merged"}}, ...threeWs]);
+  await page.evaluate(() => { ui.view = "list"; render() }); await page.focus("#main .lrow[data-name='done-ws']"); await page.keyboard.press("r"); assert.deepEqual(await fsOps(page), [], "R sent it from its row");
   await page.evaluate(() => openPage("done-ws")); await page.waitForSelector("#wp-fullsend"); assert.ok(await page.isDisabled("#wp-fullsend"));
   await page.keyboard.press("r"); assert.deepEqual(await fsOps(page), []);
   await page.evaluate(() => openPage("ws-a")); await page.waitForSelector("#wp-fullsend:enabled"); await page.keyboard.press("r"); assert.deepEqual(await fsOps(page), ["on ws-a"]);
@@ -3854,8 +3896,9 @@ test("landing strip: its lanes start beside the parked rail, not a rail's width 
 });
 test("landing strip: a workspace on two hosts gets one lane and one Undo", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ["one", "two"].map(h => ({...puck("same", "Same", "working"), _runHost: h, path: "/w/" + h})));
-  await page.evaluate(() => { runwaySend(ui.snap.pucks) });
+  await page.evaluate(() => mc.sendSay("send same", "m1", Date.now() + 2000));
   assert.deepEqual(await laneNames(page), ["same"]); await page.click("#toast-act");
+  assert.equal(await page.evaluate(() => LAND.away.size), 0, "a copy's own leaving animation stays off for good");
   assert.deepEqual((await posts(page, "fullsend")).filter(m => m.op === "off").map(m => m.host).sort(), ["one", "two"]);
 });
 test("landing strip: more than it has room for share a last lane that counts them; Undo of a second send leaves the first's lanes", async page => {
@@ -3863,7 +3906,7 @@ test("landing strip: more than it has room for share a last lane that counts the
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...many, ...threeWs]);
   await page.evaluate(() => mc.sendSay("send ws-a", "m1", Date.now() + 2000)); await page.evaluate(() => mc.sendSay("send ws-b", "m2", Date.now() + 2000));
   assert.deepEqual(await laneNames(page), ["ws-a", "ws-b"]);
-  await page.evaluate(() => ui.toast.done.act.go()); assert.deepEqual(await laneNames(page), ["ws-a"]);
+  await page.click("#toast-act"); assert.deepEqual(await laneNames(page), ["ws-a"]);
   await page.waitForSelector("#strip", {state: "hidden"});
   await page.evaluate(() => mc.sendSay("send " + Array.from({length: 30}, (_, i) => "w" + i).join(" "), "m3", Date.now() + 2000));
   const lanes = await laneNames(page); assert.ok(lanes.length > 2 && lanes.length < 30, `${lanes.length} lanes`);
@@ -3942,8 +3985,8 @@ test("Chief offers: its buttons work with a workspace's page open, and Undo brin
   await page.evaluate(() => openPage("ws-c"));
   await page.evaluate(k => mc.offerSend(k.slice(0, 2), "o1"), keys);
   assert.deepEqual(await last(), [], "the card stayed after Send"); assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
-  await page.evaluate(() => closePage()); await page.click("#toast-act");
-  assert.deepEqual(await last(), ["ws-a", "ws-b", "ws-c"]); assert.deepEqual((await posts(page, "sendBack")).map(m => m.id), ["o1"]);
+  await page.click("#toast-act");
+  assert.deepEqual(await last(), ["ws-a", "ws-b", "ws-c"], "Undo with the page still open left the card away"); await page.evaluate(() => closePage()); assert.deepEqual((await posts(page, "sendBack")).map(m => m.id), ["o1"]);
   await page.evaluate(() => openPage("ws-c")); await page.evaluate(() => mc.offerNo()); assert.deepEqual(await last(), [], "Not now left the card");
 });
 test("Chief offers: a reloaded page with nothing to offer says so, so an older card goes", async page => {

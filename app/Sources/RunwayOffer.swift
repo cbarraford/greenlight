@@ -63,7 +63,9 @@ extension Core {
         let id = UUID().uuidString, by = Date().addingTimeInterval(2)
         sendAsking = id
         b.sendSay(t, id: id, by: by) { [weak self] in self?.sendRead(raw, id, $0) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.sendRead(raw, id, nil) }  // a page that hangs doesn't hold the message, and won't send it late
+        // a page that hangs doesn't hold the message, and won't start on it after `by`. One that started just before gets the half second
+        // to answer, timed from here: after a stall of the app's own, both would be due and its answer has to come first, or it goes twice
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.sendRead(raw, id, nil) } }
         return true
     }
     /// The page's answer to it, once: what Chief says, or nil and it's Chief's to read. It goes as it was at Return, whatever the composer has now.

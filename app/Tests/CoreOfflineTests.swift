@@ -389,6 +389,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []
         let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []; core.sendAsking = nil  // no late hand-over to Chief
         check("runway: with a question open, its own choice answers it and any other “send …” still goes to the page", !choice && named && calls.filter { $0.contains("sendSay") }.count == 1)
+        web.evaluateJavaScript("window.mc = {sendMatch: () => 1, sendSay: () => ({reply: 'Sent.'})}")
+        core.msgs = []; core.input = "send a"
+        let stall = Timer(timeInterval: 0, repeats: false) { _ in _ = core.sendSaid("send a"); Thread.sleep(forTimeInterval: 2.2) }  // the app's main thread, held past the page's time
+        RunLoop.main.add(stall, forMode: .default)
+        let until = Date() + 10
+        while core.msgs.isEmpty && Date() < until { RunLoop.main.run(until: Date() + 0.02) }
+        check("runway: after a stall of the app's own, the page's answer still comes before giving up on it (\(core.msgs.map(\.text)))", core.msgs.map(\.text) == ["send a", "Sent."])
         core.msgs = []; let m = Msg(.greenlight, "Sent 2."); core.msgs = [m]; core.offerSaid = ["o": m.id]
         core.sentBack("o"); let offerGone = core.msgs.isEmpty
         core.sentBack("typed")

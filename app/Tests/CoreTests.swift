@@ -1023,7 +1023,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.stop()
     delayedExit?(1)
     let stoppedMsg = mainC.msgs.contains { $0.text == "Stopped." }
+    mainC.input = "send the report to Bob"; mainC.sendAsking = "s3"
     mainC.clear()
+    let cleared = mainC.msgs.count, turns = mainC.queue.count; mainC.sendRead("send the report to Bob", "s3", nil)
+    check("runway: a “send …” still being read when the chat is cleared never reaches the new one, and stays in the composer",
+          mainC.msgs.count == cleared && mainC.queue.count == turns && mainC.run == nil && mainC.input == "send the report to Bob")
+    mainC.input = ""
     check("core: reply, choose, submit, stale-backend, reset, DWIM error/retry, and stop/queue flows",
           validReplyAnswered && expiredRecorded && staleNoteHit && resetCleared && errToast?.failed == true && retryMsg && queuedWhileBusy && stoppedMsg)
 

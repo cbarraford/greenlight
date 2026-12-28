@@ -1972,6 +1972,7 @@ final class Core: ObservableObject {
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
+        sendAsking = nil  // a "send …" the page is still reading: it stays in the composer, never a message to the new conversation
         pointed = nil
         canvas.reset()  // a new conversation starts without the last one's canvas, its cards included (#208)
         dwimStore.cancelPlans()
