@@ -392,7 +392,7 @@ def test_reopen_skip_and_notices_op_and_cli(env: tuple[FakeGitHub, Path], monkey
 
     # The update prompt's question, through the CLI as the app asks it
     bn_store = bn.load_store(NOW)
-    bn_store["records"][0].update(announced_at=None, announced_commit=None, last_hit_at=NOW)
+    bn_store["records"][0].update(announced_at=None, announced_commits=[], last_hit_at=NOW)
     bn.save_store(bn_store)
     monkeypatch.setattr(diag, "_ver", OLD_SHA[:7])
     gh.set(f"repos/{diag.REPO}/compare/{FIX_SHA}...{TARGET_SHA}", {"status": "ahead"})
@@ -707,14 +707,14 @@ def test_github_is_asked_with_no_lock_held_and_a_click_meanwhile_wins(env: tuple
             with bn.state_io.file_lock(bn.lock_path(), nonblock=True), bn.state_io.file_lock(er.state_path().with_suffix(".lock"), nonblock=True):
                 mine = bn.load_store(NOW)
                 bn.record_form(mine, title="Another", now=NOW)
-                mine["records"][0].update(announced_at=NOW, announced_commit="0" * 40)  # an acknowledgment
+                mine["records"][0].update(announced_at=NOW, announced_commits=["0" * 40])  # an acknowledgment
                 bn.save_store(mine)
         return gh.fetch(ep)
 
     monkeypatch.setattr(bn, "make_fetcher", lambda budget=None: fetch)
     assert er.run({"op": "notices"})["fixed_notices"] == [], "what was worked out is out of date"
     after = bn.load_store(NOW)["records"]
-    assert clicked and len(after) == 2 and after[0]["announced_commit"] == "0" * 40 and after[0]["status"] == "open"
+    assert clicked and len(after) == 2 and after[0]["announced_commits"] == ["0" * 40] and after[0]["status"] == "open"
     assert [f["id"] for f in er.run({"op": "notices"})["fixed_notices"]] == [rec["id"]]
 
 
@@ -873,7 +873,7 @@ def test_a_form_waits_for_its_own_issue_not_the_old_one(env: tuple[FakeGitHub, P
 def test_a_second_fix_that_fails_too_is_not_called_fixed(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
     _, _sig = _recur(env, monkeypatch)
     store = bn.load_store(NOW)
-    store["records"][0].update(announced_at=NOW, announced_commit=FIX_SHA_2)  # the first fix, told and undone
+    store["records"][0].update(announced_at=NOW, announced_commits=[FIX_SHA_2])  # the first fix, told and undone
     bn.save_store(store)
     st = er.run({"op": "status"})
     assert st["reopen"]["issue_number"] == 42 and "fixed_notices" not in st
@@ -887,7 +887,7 @@ def test_a_late_acknowledgment_is_for_the_fix_it_named(env: tuple[FakeGitHub, Pa
     shown = bn.fixes_for_update(store, now=NOW + 100, **ask)[0][0]["record_ids"]
     gh.set(f"repos/{diag.REPO}/issues/42", {"number": 42, "state": "open", "title": "Bug 42"})
     bn.sync_records(store, now=NOW + 4000, fetch=gh.fetch)
-    assert bn.ack_fixes(store, shown, now=NOW + 4001) == 1 and rec["announced_commit"] == FIX_SHA
+    assert bn.ack_fixes(store, shown, now=NOW + 4001) == 1 and FIX_SHA in rec["announced_commits"]
     _fixed(gh, 42, sha=FIX_SHA_2, pr=57)
     again = bn.fixes_for_update(store, now=NOW + 8000, **ask)[0]
     assert len(again) == 1
@@ -989,8 +989,11 @@ def test_a_bug_known_only_by_its_pr_is_reported_anew_when_it_comes_back(env: tup
     monkeypatch.setattr(diag, "_ver", TARGET_SHA[:7])
     gh.set(f"repos/{diag.REPO}/compare/{FIX_SHA}...{TARGET_SHA[:7]}", {"status": "ahead"})
     _write_crash(NOW + 200, TARGET_SHA[:7])
-    st = er.run({"op": "status"})
+    st = er.run({"op": "status", "current_version": TARGET_SHA[:7]})
     assert st.get("reopen") is None and st["pending"]["id"] == sig, "a merged PR can't be reopened"
+    assert not st.get("fixed_notices"), "it isn't fixed"
+    er.run({"op": "skip", "id": sig, "upto": st["pending"]["upto"]})
+    assert not er.run({"op": "notices", "current_version": TARGET_SHA[:7]}).get("fixed_notices")
 
 
 def test_an_unsent_form_goes_back_to_the_pr_that_fixed_it(env: tuple[FakeGitHub, Path]) -> None:
@@ -1006,8 +1009,7 @@ def test_an_unsent_form_goes_back_to_the_pr_that_fixed_it(env: tuple[FakeGitHub,
     assert rec["pr_number"] == 55
     bn.record_form(store, title="KeyError", sig=sig, source="detected_form", hit_v=OLD_SHA[:7], now=NOW + 10)
     assert rec["status"] == "pending_form" and rec["pr_number"] is None
-    for day in (8, 10):
-        bn.sync_records(store, now=NOW + day * 86400, fetch=gh.fetch)
+    bn.sync_records(store, now=NOW + 91 * 86400, fetch=gh.fetch)
     assert (rec["pr_number"], rec["status"]) == (55, "fixed")
 
 
@@ -1055,10 +1057,31 @@ def test_an_acknowledgment_naming_two_fixes_counts_once_for_the_one_here(env: tu
     store, rec = _tracked(42)
     rec.update(status="fixed", fix_commit=FIX_SHA)
     both = [f"{rec['id']}@{FIX_SHA}", f"{rec['id']}@{FIX_SHA_2}"]
-    assert bn.ack_fixes(store, both, now=NOW + 1) == 1 and rec["announced_commit"] == FIX_SHA
+    assert bn.ack_fixes(store, both, now=NOW + 1) == 1 and bn._told(rec)
     assert bn.ack_fixes(store, both, now=NOW + 2) == 0
     rec.update(status="open", fix_commit=None)  # opened again: a retried acknowledgment changes nothing
     assert bn.ack_fixes(store, both, now=NOW + 3) == 0 and rec["announced_at"] == NOW + 1
+
+
+def test_both_fixes_acknowledged_while_the_issue_is_open_stay_told(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    for sha in (FIX_SHA, FIX_SHA_2):
+        store, rec = _tracked(42, sig=f"gle-{sha[:12]}")
+        assert bn.ack_fixes(store, [f"{rec['id']}@{FIX_SHA}", f"{rec['id']}@{FIX_SHA_2}"], now=NOW + 1) == 1
+        _fixed(gh, 42, sha=sha)
+        assert bn.installed_fixes(store, current_version=TARGET_SHA, now=NOW + 9000, fetch=gh.fetch)[0] == [] and rec["fix_commit"] == sha
+
+
+def test_a_bug_reported_again_is_not_dropped_as_told(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bn, "MAX_RECORDS", 2)
+    store, rec = _tracked(1)
+    rec.update(status="fixed", fix_commit=FIX_SHA)
+    bn.ack_fixes(store, [f"{rec['id']}@{FIX_SHA}"], now=NOW)
+    for n, at in ((2, NOW + 1), (3, NOW + 2)):
+        bn.record_bug(store, title=f"Bug {n}", url=f"{ISSUES}/{n}", now=at)
+    bn.record_bug(store, title="Bug", url=f"{ISSUES}/1", now=NOW + 3)
+    bn.save_store(store)
+    assert [r["issue_number"] for r in bn.load_store(NOW)["records"]] == [3, 1]
 
 
 def test_a_closing_pr_in_another_repo_does_not_hide_the_duplicate(env: tuple[FakeGitHub, Path]) -> None:

@@ -177,6 +177,7 @@ final class Updater: ObservableObject {
         reckon()
         ackOwed()
         if auto { check() }
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: period, repeats: true) { [weak self] _ in self?.ackOwed(); if self?.auto == true { self?.check() } }
     }
 

@@ -183,7 +183,7 @@ def _default_record(rec_id: str, now: float) -> dict[str, Any]:
         "announced_at": None,
         "announced_in": None,
         "announced_via": None,
-        "announced_commit": None,
+        "announced_commits": [],
         "reopened_at": None,
         "reopen_dismissed_v": None,
     }
@@ -198,6 +198,8 @@ def _normalize_record(raw: Any, now: float) -> dict[str, Any] | None:
             rec[k] = raw[k]
     if not isinstance(rec["in_versions"], dict):
         rec["in_versions"] = {}
+    if not isinstance(rec["announced_commits"], list):
+        rec["announced_commits"] = []
     return rec
 
 
@@ -254,7 +256,7 @@ def save_store(store: dict[str, Any]) -> None:
         if isinstance(inv, dict) and len(inv) > MAX_IN_VERSIONS:
             r["in_versions"] = dict(list(inv.items())[-MAX_IN_VERSIONS:])
     if len(recs) > MAX_RECORDS:
-        recs = sorted(recs, key=lambda r: (r.get("announced_at") is None, float(r.get("last_hit_at") or 0)))[-MAX_RECORDS:]
+        recs = sorted(recs, key=lambda r: (not _told(r), float(r.get("last_hit_at") or 0)))[-MAX_RECORDS:]
     out = {"format": RECORDS_FORMAT, "records": recs}
     state_io.write_json_atomic(records_path(), out, mode=0o600)
 
@@ -315,6 +317,7 @@ def record_bug(
     source: str = "detected_filed",
     hit_v: str | None = None,
     now: float | None = None,
+    last_hit_at: float | None = None,
     err: str | None = None,
     where: str | None = None,
     comp: str | None = None,
@@ -335,6 +338,7 @@ def record_bug(
             rec = None  # one issue, two errors: each keeps its own record
     if rec is None:
         rec = _default_record(_make_record_id(rec_repo, title, sig, issue_num, pr_num, ts), ts)
+        rec["last_hit_at"] = 0.0
         store["records"].append(rec)
     else:
         if rec["status"] != "pending_form":
@@ -361,7 +365,7 @@ def record_bug(
     if hit_v:
         rec["hit_v"] = rec.get("hit_v") or hit_v
         rec["last_hit_v"] = hit_v
-    rec["last_hit_at"] = max(float(rec.get("last_hit_at") or 0), ts)
+    rec["last_hit_at"] = max(float(rec["last_hit_at"] or 0), last_hit_at or ts)
     if rec["status"] in ("pending_form", "unsubmitted") and (issue_num or pr_num):
         rec["status"] = "open"
     if checked_at is not None:
@@ -378,6 +382,7 @@ def record_form(
     source: str | None = None,
     hit_v: str | None = None,
     now: float | None = None,
+    last_hit_at: float | None = None,
     err: str | None = None,
     where: str | None = None,
     comp: str | None = None,
@@ -392,13 +397,15 @@ def record_form(
     if rec is None:
         key = sig or ("form:" + hashlib.sha256(f"{rec_repo}:{clean_title}:{int(ts)}".encode()).hexdigest()[:12])
         rec = _default_record(key, ts)
+        rec["last_hit_at"] = 0.0
         store["records"].append(rec)
     elif rec["status"] != "open":  # a new form about a settled issue is a new issue: a later one than the old
         _unlink(rec, "pending_form", ts)
         rec.update(after_issue=rec["issue_number"] or rec["after_issue"], issue_number=None, issue_url=None, pr_number=None, pr_url=None)
     if not (rec["issue_number"] or rec["pr_number"]):
         rec["status"] = "pending_form"
-    rec.update(source=source or ("detected_form" if sig else "manual_form"), repo=rec_repo, hit_v=rec["hit_v"] or hit_v, last_hit_at=ts)
+    rec.update(source=source or ("detected_form" if sig else "manual_form"), repo=rec_repo, hit_v=rec["hit_v"] or hit_v,
+               last_hit_at=max(float(rec["last_hit_at"] or 0), last_hit_at or ts))
     _apply_optional_fields(rec, {"sig": sig, "title": clean_title, "last_hit_v": hit_v, "err": err, "where": where, "comp": comp, "kind": kind})
     return rec
 
@@ -637,12 +644,13 @@ def _search_title(rec: dict[str, Any], store: dict[str, Any], fetch: FetchFn) ->
 def _match_pending_form(rec: dict[str, Any], store: dict[str, Any], fetch: FetchFn, now: float) -> bool:
     """Try to link a bug whose issue isn't known yet: a form you may have submitted, or an error someone else may have reported."""
     repo, sig, after = rec["repo"], rec["sig"], int(rec["after_issue"] or 0)
+    expired = now - float(rec["hit_at"] or 0) > FORM_EXPIRE_SECS
     it = _search_signature(repo, sig, "is:issue", after, fetch) if sig else _search_title(rec, store, fetch)
-    if not it and sig and rec["source"] == "detected" and (pr := _search_signature(repo, sig, "is:pr is:merged", 0, fetch)):
+    # an unsent form about an issue goes back to that one, below
+    if not it and sig and (rec["source"] == "detected" or (expired and not after)) and (pr := _search_signature(repo, sig, "is:pr is:merged", 0, fetch)):
         # only a merged one: an open PR can still be dropped for another
         rec.update(pr_number=pr["number"], pr_url=str(pr.get("html_url") or f"https://github.com/{repo}/pull/{pr['number']}"), status="open")
         return True
-    expired = now - float(rec["hit_at"] or 0) > FORM_EXPIRE_SECS
     if not it and expired and after:  # the form was never sent: back to the issue there is
         it = {"number": after}
     if it:
@@ -679,7 +687,7 @@ def _apply_resolution(rec: dict[str, Any], res: dict[str, Any]) -> None:
 
 def _told(rec: dict[str, Any]) -> bool:
     """Whether this very fix was announced through this record: an earlier one that didn't hold doesn't count."""
-    return bool(rec["fix_commit"]) and rec["announced_commit"] == rec["fix_commit"]
+    return rec["fix_commit"] in rec["announced_commits"]
 
 
 def _due(rec: dict[str, Any], ts: float, ttl: float) -> bool:
@@ -720,7 +728,7 @@ def sync_records(store: dict[str, Any], *, now: float | None = None, ttl: float 
 
 
 # What a click or a report changes, and the fix all the rest is about. Two polls that learn the same don't conflict.
-DECISIVE = ("issue_number", "pr_number", "hit_at", "announced_commit", "reopened_at", "reopen_dismissed_v", "fix_commit")
+DECISIVE = ("issue_number", "pr_number", "hit_at", "announced_commits", "reopened_at", "reopen_dismissed_v", "fix_commit")
 
 
 def _merge(fresh: dict[str, Any], before: dict[str, dict[str, Any]], mine: dict[str, dict[str, Any]]) -> tuple[bool, set[str]]:
@@ -831,12 +839,12 @@ def _fix_key(rec: dict[str, Any], commit: str | None) -> tuple[tuple[str, str], 
 
 def _unannounced(store: dict[str, Any]) -> list[dict[str, Any]]:
     """Fixed records whose fix nobody was told about, through this record or another that led to the same issue."""
-    told = {_fix_key(r, r["announced_commit"]) for r in store["records"] if r["announced_commit"]}
+    told = {_fix_key(r, sha) for r in store["records"] for sha in r["announced_commits"]}
     return [r for r in store["records"] if r["status"] == "fixed" and r["fix_commit"] and _fix_key(r, r["fix_commit"]) not in told]
 
 
-def _mark_announced(rec: dict[str, Any], ts: float, version: str | None, via: str, commit: str) -> None:
-    rec.update(announced_at=ts, announced_in=version or diag.version(), announced_via=via, announced_commit=commit)
+def _mark_announced(rec: dict[str, Any], ts: float, version: str | None, via: str, *commits: str) -> None:
+    rec.update(announced_at=ts, announced_in=version or diag.version(), announced_via=via, announced_commits=sorted({*rec["announced_commits"], *commits}))
 
 
 def _notice_item(rec: dict[str, Any], record_ids: list[str]) -> dict[str, Any]:
@@ -856,9 +864,10 @@ def _notice_item(rec: dict[str, Any], record_ids: list[str]) -> dict[str, Any]:
     }
 
 
-def record_id(token: str) -> str:
-    """The record in one of a notice's `record_ids`, `<record>@<the fix's commit>`."""
-    return token.partition("@")[0]
+def split_token(token: str) -> tuple[str, str]:
+    """One of a notice's `record_ids`, `<record>@<the fix's commit>`, as (record, commit)."""
+    rec_id, _, sha = token.partition("@")
+    return rec_id, sha
 
 
 def _dedupe_notices(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -955,16 +964,16 @@ def ack_fixes(
     by_id = {r["id"]: r for r in store["records"]}
     shown: dict[tuple[str, str], set[str]] = {}  # two hosts can have named different fixes of one bug
     for x in ids:
-        r = by_id.get(record_id(str(x)))
-        if r and (sha := str(x).partition("@")[2] or r["fix_commit"]):
+        rec_id, sha = split_token(str(x))
+        r = by_id.get(rec_id)
+        if r and (sha := sha or r["fix_commit"]):
             shown.setdefault(_canonical_key(r), set()).add(sha)
     count = 0
     for rec in store["records"]:
-        told_of = shown.get(_canonical_key(rec), set())
-        if not told_of or _told(rec) or (rec["fix_commit"] not in told_of and rec["announced_commit"] in told_of):
+        news = shown.get(_canonical_key(rec), set()).difference(rec["announced_commits"])
+        if not news:
             continue
-        _mark_announced(rec, ts, version, via if via in ("update_prompt", "installed") else "installed",
-                        rec["fix_commit"] if rec["fix_commit"] in told_of else min(told_of))
+        _mark_announced(rec, ts, version, via if via in ("update_prompt", "installed") else "installed", *news)
         count += 1
     if count:
         diag.event("bug_notice", op="ack_fixes", via=via, outcome="ok", count=count)
@@ -1047,12 +1056,13 @@ def find_reopen_candidate(
         sig = rec.get("sig")
         if sig and rec["status"] == "open" and rec["reopened_at"]:
             suppressed.add(sig)
-        if not sig or not rec["issue_number"] or rec["status"] != "fixed" or not rec["fix_commit"] or sig not in recent_groups:
+        if not sig or rec["status"] != "fixed" or not rec["fix_commit"] or sig not in recent_groups:
             continue
         g = recent_groups[sig]
         if float(g["last"]) <= recurrence_floor(rec):
             continue
-        suppressed.add(sig)
+        if rec["issue_number"]:
+            suppressed.add(sig)
         ev_v = str(g["e"].get("v"))
         in_build, mut = _record_in_ref(rec, version_to_ref(g.get("v") or ev_v), api)
         changed = changed or mut
@@ -1061,7 +1071,7 @@ def find_reopen_candidate(
         if not _told(rec):
             _mark_announced(rec, ts, ev_v, "recurred", rec["fix_commit"])
             changed = True
-        if rec["reopen_dismissed_v"] == ev_v:
+        if not rec["issue_number"] or rec["reopen_dismissed_v"] == ev_v:  # a merged PR can't be reopened: it's reported anew
             continue
         item = render_reopen_comment(rec, g)
         if hit_gate and hit_gate(item["comment"]):

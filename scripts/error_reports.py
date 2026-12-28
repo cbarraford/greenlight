@@ -155,16 +155,16 @@ def waiting(g, j, now):
 def _track(store, g, j, now, source):
     """Remember an error whose issue, if it has one, isn't known yet."""
     r = render(g)
-    rec = bug_notices.record_form(
+    bug_notices.record_form(
         store, title=r["title"], repo=diag.REPO, sig=g["id"], source=source, hit_v=event_version(g["e"], j), now=now,
+        last_hit_at=g["last"],  # when it happened, which can be well before anyone looked
         err=r["err"], where=r["where"], comp=g["e"].get("comp"), kind=g["e"].get("kind"),
     )
-    rec["last_hit_at"] = g["last"]  # when it happened, which can be well before anyone looked
 
 
 def _current(fixes, moved):
     """The notices none of whose records a click changed while GitHub was being asked."""
-    return [f for f in fixes if not any(bug_notices.record_id(i) in moved for i in f["record_ids"])]
+    return [f for f in fixes if not any(bug_notices.split_token(i)[0] in moved for i in f["record_ids"])]
 
 
 def _check_notices(s, j, app_events, now):
@@ -258,14 +258,13 @@ def file(s, j, app_events, now):
     save(s)
     with contextlib.suppress(OSError), state_io.file_lock(bug_notices.lock_path()):
         store = bug_notices.load_store(now)
-        rec = bug_notices.record_bug(
+        bug_notices.record_bug(
             store, title=r["title"], url=url, repo=diag.REPO, sig=sig,
             source="detected_known" if known else "detected_filed",
-            hit_v=event_version(g["e"], j), now=now,
+            hit_v=event_version(g["e"], j), now=now, last_hit_at=g["last"],
             err=r["err"], where=r["where"], comp=g["e"].get("comp"), kind=g["e"].get("kind"),
             checked_at=now,
         )
-        rec["last_hit_at"] = g["last"]
         bug_notices.save_store(store)
     return {"ok": True, "filed": not known, "known": bool(known), "url": url}
 
