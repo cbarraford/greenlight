@@ -776,6 +776,11 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
     bad.write_text("rm -rf $E/srv\n")
     guarded.write_text('rm -rf "${E:?}/srv"\n')
     brief.write_text("Bad example:\nrm -rf $E/srv\nor `rm -rf $E/srv`\n")
+    strict = tmp_path / "strict.sh"
+    strict.write_text("set -u\necho hi\n")
+    (tmp_path / "two").mkdir()
+    (tmp_path / "both.sh").write_text("set -u\n")
+    (tmp_path / "two" / "both.sh").write_text('rm -rf "${E:?}/srv"\n')
     say = "echo 'rm -rf $E/srv'"
     blocked = [
         # A write that may be skipped doesn't hide what the file holds.
@@ -802,6 +807,38 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         # A nested shell reads the same stdin.
         f"cat {bad} | bash -c 'source /dev/stdin'",
         f"{say} | bash -c 'cd /tmp; bash -s'",
+        # A group's input reaches a shell behind a filter inside it.
+        *(f"{g} <<'EOF'\nrm -rf $E/srv\nEOF" for g in (
+            "(cat | bash)", "{ tee log | bash; }", "(sed s/a/b/ | sudo bash -s)", "if true; then cat | bash; fi",
+            "while true; do cat | bash; done", "{ tr -d x | bash; }", "{ (cat) | bash; }")),
+        f"(cat | bash) < {bad}",
+        "cat <<'EOF' | { envsubst | bash; }\nrm -rf $E/srv\nEOF",
+        f"cat {bad} > >(bash)", f"cat {bad} > /dev/stdout | bash",
+        # The old file's `set -u` doesn't vouch for the text that may have replaced it.
+        *(f"{w} {strict} <<'EOF'\nrm -rf \"${{E:?}}/srv\"\nEOF\n{end}bash {strict}" for w, end in (
+            ("if true; then cat >", "fi; "), ("[ -f x ] || cat >", ""), ("for i in 1; do cat >", "done; "))),
+        f"f()\n{{ echo true > {bad}; }}\nbash {bad}",
+        # Nor does a write in a shell that may not run, or an append.
+        f"trap 'echo true > {bad}' EXIT; bash {bad}",
+        f"[ -f {bad} ] || bash -c 'echo true > {bad}'; bash {bad}",
+        f"if false; then bash -c 'echo true > {bad}'; fi; bash {bad}",
+        f"find /nowhere -exec sh -c 'echo true > {bad}' \\; ; bash {bad}",
+        f"echo true &>> {bad}; bash {bad}",
+        # `cd` may have failed, so `both.sh` is either file, and one's `set -u` doesn't guard the other.
+        f"[ -d {tmp_path}/two ] && cd {tmp_path}/two; bash < both.sh",
+        # Process substitutions among other arguments, and nested or piped input.
+        f"cat > {new} <(cat {bad}); bash {new}",
+        f"tee {new} < <(cat {bad}); bash {new}",
+        f"cat <(cat {bad}) /dev/null | bash",
+        "cat <(echo 'cd /') <(echo 'rm -rf srv') | bash",
+        f"cat {bad} | bash -c \"$(cat)\"",
+        "( (bash) ) <<'EOF'\nrm -rf $E/srv\nEOF", "{ (bash); } <<'EOF'\nrm -rf $E/srv\nEOF",
+        f"(case x in x) cat {bad};; esac) | bash",
+        # Pieces of one line.
+        "{ printf 'rm -rf '; printf '%s\n' /srv; } | bash",
+        f"echo -n 'rm -rf ' > {new}; echo /srv >> {new}; bash {new}",
+        # A `-c` script that starts like a flag.
+        "bash -c '-n; rm -rf $E/srv'",
         # Not syntax-only: an interactive shell ignores -n, and +n turns it off.
         "bash -in -c 'rm -rf $E/srv'",
         f"bash -n +n {bad}",
@@ -826,6 +863,14 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
         "{ echo 'set -euo pipefail'; echo 'rm -rf \"${E:?}/srv\"'; } | bash",
         f"bash <(echo 'set -u'; cat {guarded})",
         f'bash -c "set -u; $(cat {guarded})"',
+        "{ echo true | bash; } <<'EOF'\nrm -rf $E/srv\nEOF",
+        f"if true; then cat > {new} <<'EOF'\nset -u\nrm -rf \"${{E:?}}/srv\"\nEOF\nfi; bash {new}",
+        "cat '\0' | bash",
+        "case x in <(case y in a", "case x in x) cat <(if true; then (case y in", "bash <( ( { while",  # unfinished
+        f"bash -o errexit -n {bad}",
+        f"{{ bash -n < {bad}; echo true; }} | bash",
+        f"echo \"DIR=$TMPDIR\" > {new}; cat >> {new} <<'EOF'\necho 'Never `rm -rf $E/srv`'\nEOF\nbash {new}",
+        "{ printf 'echo '; echo 'rm -rf /srv'; } | bash",
         # Text that went elsewhere.
         f"{{ {say} > notes; echo true; }} | bash",
         f"{{ {say} >&2; echo true; }} | bash",
@@ -853,6 +898,7 @@ def test_shell_text_follows_groups_pipes_and_redirects(tmp_path):
     new.write_text("echo ok\n" * 7000)
     assert agent_hook.detect_unsafe_rm(f"echo true > {bad}; " + f"cat {bad} >> {bad}; " * 40 + f"bash {bad}") is None
     assert agent_hook.detect_unsafe_rm("{ " + f"cat {new}; " * 40 + "} | bash") is None
+    assert agent_hook.detect_unsafe_rm("echo true" + " | (cat; cat)" * 30 + " | bash") is None
     assert time.process_time() - start < 6
     bad.write_text("rm -rf $E/srv\n")
     assert agent_hook.detect_unsafe_rm(f"bash -x {bad}") and agent_hook.detect_unsafe_rm(f"bash {bad} -n")
