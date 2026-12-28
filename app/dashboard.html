@@ -4794,7 +4794,7 @@ function fsDial(){
 const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
-function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, parked there or not (an Undo). Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
+function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows' own hosts, parked there or not; off, to every host a send can have reached. Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const sent = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
@@ -4807,7 +4807,7 @@ function fullSend(names, on, rows = [], exact){  // exact: to rows' own hosts, p
     if (k) ws.add(k);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
       : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];
-    if (!on && k && (!hosts.length || arr(ui.snap?.pucks).some(p => p.name === n && fsTwin(p) !== k))) for (const h of copiesOf(row).map(p => p._runHost)) if (h && !hosts.includes(h)) hosts.push(h);  // holds are by name, and another repo's workspace can have it: every host it can have gone to, never by name alone
+    if (!on && exact && k && (!hosts.length || arr(ui.snap?.pucks).some(p => p.name === n && fsTwin(p) !== k))) for (const h of copiesOf(row).map(p => p._runHost)) if (h && !hosts.includes(h)) hosts.push(h);  // Undo of a send: holds are by name, and another repo's workspace can have it, so every host it can have gone to
     ui.fsing[n] = on;
     const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
@@ -9966,7 +9966,7 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   if (seen) { free.forEach(p => LAND.away.add(hexKey(p))); LAND.at = hcPt }
   const sent = fullSend(free.map(p => p.name), true, free), stop = seen ? land(one, from, up, free.map(hexKey)) : () => {};
   note("Sent to the Runway", `${sent.length === 1 ? sent[0] : nWs(sent.length)}: Chief drives ${sent.length === 1 ? "it" : "them"} to merge.${arr(o.trust).length ? ` ${trustSay(o.trust)}` : ""}`, false, {label: "Undo", go: () => {
-    stop(true); fullSend(one.map(p => p.name), false, one);
+    stop(true); fullSend(one.map(p => p.name), false, one, true);
     if (o.offer) { for (const p of free) OFFER.no.delete(wsKey(p)); offerKeep(); offerSync(true) }  // Chief's card comes back with them, a page open or not
     if (o.id) post({cmd: "sendBack", id: o.id});
     if (free.length === 1) ringBack(free[0].name);
