@@ -13026,6 +13026,39 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaUrl);
   assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Single-paragraph trailing URL with ? must not become heading");
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaUrl), "Fallback title");
+
+  // Full send banner (.fsfask), Full send row (fsNow), and List row (listWhyText) show the closing question
+  // when a >200-char closing paragraph ends in a question (built with real greenlight.reply_asking()).
+  const { execFileSync } = require("child_process");
+  const over200Para = "Audited every scheduler limit and confirmed that legacy callers would now ignore the custom override whenever a run is dispatched through the shared pool with a short timeout. Should the caller's budget win, or the policy's?";
+  assert.ok(over200Para.length > 210);
+  const realOver200Ask = execFileSync("python3", [
+    "-c",
+    "import sys; sys.path.insert(0, 'scripts'); import greenlight; ag = {'type': 'codex', 'said': sys.argv[1]}; greenlight.reply_asking(ag, greenlight.ask_para(sys.argv[1])); print(ag['asking']['text'], end='')",
+    over200Para,
+  ], {encoding: "utf8"});
+  const listOver200 = {
+    ...guardPuck, name: "list-over200", path: "/w/list-over200", full_send: false,
+    agent: {state: "waiting", type: "codex", last: over200Para, asking: {agent: "codex", kind: "reply", text: realOver200Ask, cmd: ""}, since: 500_000},
+  };
+  const fsOver200 = {...listOver200, name: "fs-over200", path: "/w/fs-over200", full_send: true};
+  await page.keyboard.press("Escape");
+  await page.evaluate(ps => { ui.answering = null; mc.update({ts: 520, scanned: 520, pucks: ps}) }, [listOver200, fsOver200]);
+  await page.click("#bar .seg button:has-text('List')");
+  const listRowWhy = await page.textContent('article.lrow[data-name="list-over200"] .lwhy');
+  assert.equal(listRowWhy, "Should the caller's budget win, or the policy's?", `List row must show closing question, got: ${listRowWhy}`);
+  await page.click("#fsbox");
+  const fsBanner = await page.textContent(".fsfask");
+  assert.ok(fsBanner.includes("Should the caller's budget win, or the policy's?"), `Full send banner must show closing question, got: ${fsBanner}`);
+  const fsRowNow = await page.textContent("#fs-fs-over200 .fsnow");
+  assert.equal(fsRowNow, "Should the caller's budget win, or the policy's?", `Full send row must show closing question, got: ${fsRowNow}`);
+  // Single question over 200 chars clips cleanly on word boundary with "…" in agentBriefAsk, and Chief-only p.asked with stale agent.last keeps p.why
+  const singleOver200 = "Should we keep the full backward-compatibility shim across every multi-host snapshot, remote worker queue, narrow layout, and diagnostic trail before cutting over to the new format?";
+  assert.ok(singleOver200.length > 170);
+  const briefOver200 = await page.evaluate(q => agentBriefAsk({agent: {state: "waiting", last: q, asking: {kind: "reply", text: q}}}, 120), singleOver200);
+  assert.ok(briefOver200.startsWith("Should we keep") && briefOver200.endsWith("…") && briefOver200.length <= 120, `brief >limit single question clips cleanly, got: ${briefOver200}`);
+  const chiefOnly = await page.evaluate(() => fsNow({name: "fs-chief", full_send: true, state: "needs", why: "Chief needs approval to rebase", asked: {id: "p1", text: "Rebase?", options: ["Yes"]}, agent: {state: "done", last: "STALE_AGENT_NOTE?"}}));
+  assert.equal(chiefOnly, "Chief needs approval to rebase", "Chief-only question with stale agent.last keeps p.why");
 });
 
 (async () => {

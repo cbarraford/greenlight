@@ -4289,7 +4289,7 @@ function workspaceList(){
 }
 // Keep every workspace in the keyboard order. Expensive contents (signals, icons and clocks)
 // are built once, when a long list brings the row near the viewport or the user focuses it.
-const listWhyText = p => p.agent.state === "waiting" && agentAsk(p) ? short(agentAsk(p), 200) : p.state === "quiet" ? null : sayOf(p);
+const listWhyText = p => p.agent.state === "waiting" && agentAsk(p) ? agentBriefAsk(p, 200) : p.state === "quiet" ? null : sayOf(p);
 const listRowAria = p => [STATE[faceOf(p)].label, mrTitle(p), p.name, p.mr?.ref, p.project, stepTag(p)].filter(Boolean).join(", ");
 function listParts(p){
   const mr = p.mr || {}, a = p.agent, {n, i} = stepsOf(p), steps = p.steps || [];
@@ -4881,7 +4881,7 @@ function fsGlyph(p){  // its state as glyph and colour together (§2.4): [icon, 
 const fsChecking = p => p.step === "no_conflicts" && p.owner === "ci";
 function fsNow(p){  // what it's on: your answer on its way, its agent's question, Chief's, else Chief's latest move, else what the scan says
   if (p.answering || p.answerErr) return ansSay(p.answering || p.answerErr);
-  if (asksYou(p)) return short(agentAsk(p) || p.why, 200);
+  if (asksYou(p)) return (asking(p) ? agentBriefAsk(p, 200) : "") || short(p.why, 200);
   if (p.full_send_status) return short(p.full_send_status, 200);
   if (p.asked) return short(p.why, 200);
   if (fsChecking(p)) return "Checking conflicts";
@@ -5394,7 +5394,7 @@ function fsTipStage(bar, c){
   const by = [...new Set(runs.map(r => fsBy(r.e, p)))], usual = c.usual[s.step] ? dur(c.usual[s.step]) : "";
   const ci = s.step === "ci_green" ? ["ci_queued", "ci_running"].map(k => c.spans.filter(x => x.state === k).map(fsHost).reduce((n, [a, b]) => n + Math.max(0, Math.min(b, s.t1) - Math.max(a, s.t0)), 0)) : [0, 0];
   const n = fsTries(sp.stages).get(s);
-  return {title: fsTipStep(s.step, p), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentAsk(p) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
+  return {title: fsTipStep(s.step, p), status, ...fsWhen(s, now), text: verdict?.why || why || (!s.open ? "" : asking(p) ? agentBriefAsk(p, 200) || p.why : p.full_send_status || (p.asked ? p.why : "")), rows: [
     ["This part", bar.turn && s.step !== "done" ? `${{agents: "Agents' turn", tests: "Tests running", you: "Your turn", wait: "Waiting"}[bar.turn]}, ${dur(bar.t1 - bar.t0)}` : ""],
     ["Try", n > 1 ? `${n}${({2: "nd", 3: "rd"})[n] || "th"} time in this step` : ""],
     ["From", s.from && s.from !== s.step ? fsTipStep(s.from, p) : ""],
@@ -5466,7 +5466,7 @@ function fsTipMark(e, c){  // one moment: a decision, or Chief taking or giving 
 }
 function fsTipAsk(c){  // your turn, now
   const {p, acts, sp, now} = c, wait = fsAskSecs(p, sp, acts, now);
-  return {title: "Waiting on you", status: fsGlyph(p), when: wait != null ? `Since ${fsStamp(now - wait, now)}` : "Now", took: wait != null ? dur(wait) : "", text: asking(p) ? agentAsk(p) || p.why : p.why, rows: [
+  return {title: "Waiting on you", status: fsGlyph(p), when: wait != null ? `Since ${fsStamp(now - wait, now)}` : "Now", took: wait != null ? dur(wait) : "", text: asking(p) ? agentBriefAsk(p, 200) || p.why : p.why, rows: [
     ["Asked by", asking(p) ? fsWho(p.agent.asking?.agent || p.agent.type || "agent") : "Chief"], ["Step", p.step ? fsTipStep(p.step, p) : ""]]};
 }
 const fsTipOff = (o, c) => ({title: o.title, status: ["alert", "needs", "Looks off"], ...(o.span ? fsWhen(o.span, c.now) : {when: fsStamp(o.at, c.now)}), text: o.ev});
@@ -5921,7 +5921,7 @@ function fsFleet(all){  // no workspace picked (issue 616): who waits on you, th
           h("small", {}, [r.p.mr?.ref, fsStepNow(r.p)].filter(Boolean).join(" · ")))),
         fsTrack(r.p.name, lane(r)), h("span", {class: "fsfnow" + (nowC ? " " + nowC : "")}, nowT))] });
   return [
-    ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${short(asking(ask) ? agentAsk(ask) || ask.why : ask.why || ask.full_send_status, 200) || "it has a question"}`,
+    ask && !ui.answering ? h("div", {class: "fsfask", role: "status"}, icon("needs-fill", 16), h("span", {}, h("b", {}, ask.name), ` is waiting on you: ${(asking(ask) ? agentBriefAsk(ask, 200) || short(ask.why, 200) : short(ask.why || ask.full_send_status, 200)) || "it has a question"}`,
       askRow.wait != null ? [" · ", h("span", {class: "fsfwait"}, askRow.wait < 60 ? "just now" : `waited ${dur(askRow.wait)}`)] : null,
       asks.length > 1 ? [" · ", h("button", {type: "button", id: "fsf-more", class: "fsflink", title: `Open ${asks[1].p.name}'s lanes`, onclick: () => fsSelect(fsId(asks[1].p))}, `+${asks.length - 1} more waiting`)] : null),
       h("button", {type: "button", id: "fsf-answer", class: "btn sm sec", onclick: () => fsAnswer(ask)}, "Answer…")) : null,
@@ -5963,7 +5963,7 @@ function fsPanel(all, old){  // the selected workspace's log, or every workspace
       h("button", {type: "button", id: "fs-close", class: "btn ico", "aria-label": "Close the log", title: "Close the log", onclick: () => { ui.fsSel = null; ui.fsCardWin = null; renderMain() }}, icon("close", 16))], [
     p.full_send_status ? h("div", {class: "fsask" + (tone && tone !== "needs" ? " " + tone : "")}, icon(glyph, 16), h("span", {}, p.full_send_status)) : null,
     ask && ui.answering ? h("div", {class: "fsask"}, icon("needs-fill", 16), h("span", {}, short(ask, 400))) : null,  // the box below says it in full
-    (asking(p) || p.asked) && !ui.answering ? h("section", {class: deciding(p) ? "fsans" : "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) && !deciding(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, short(agentAsk(p) || p.why, 400)),
+    (asking(p) || p.asked) && !ui.answering ? h("section", {class: deciding(p) ? "fsans" : "needs fsans"}, pingAsks(p) ? pingBox(p.asked, p.name) : fsByName(p) && !deciding(p) ? answerBox(p, true) : [h("p", {style: "margin-top:0"}, (asking(p) ? agentBriefAsk(p, 400) : "") || short(p.why, 400)),
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     ...fsTrail(p, all)], old);
 }
@@ -6317,31 +6317,32 @@ function parseAskSections(parts, skipTitle = ""){
   }
   return {facts, rest};
 }
-function closingAskOf(text, p){
+function closingAskOf(text, p, maxWhole = 420){
   const s = String(text || "").trim();
   if (!s) return "";
+  const clipMax = Math.min(360, maxWhole);
   const isAsk = x => {
     const clean = maskCode(x).replace(/\?\./g, "").trim();
     return !!clean && (/[?？]/.test(clean) || ASK_DIRECTIVE_RE.test(clean));
   };
   const normWs = x => plainAsk(x).replace(/\s+/g, " ").trim();
-  // Show the whole asking paragraph when <= 420 chars; only split/shorten when a single paragraph exceeds 420 chars.
+  // Show the whole asking paragraph when <= maxWhole chars; only split/shorten when a single paragraph exceeds maxWhole chars.
   const pickFromBlock = block => {
     const b = String(block || "").trim();
     if (!b || !isAsk(b)) return "";
     const plainB = plainAsk(b);
-    if (plainB.length <= 420) return plainB;
+    if (plainB.length <= maxWhole) return plainB;
     const sents = splitAskSentences(b);
     for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
       if (isAsk(sents[i].text)) {
         const raw = sents[i].text, picked = plainAsk(raw);
-        return picked.length <= 420 ? picked : plainAsk(clipProse(raw, 360).text);
+        return picked.length <= maxWhole ? picked : plainAsk(clipProse(raw, clipMax).text);
       }
     }
     const lastAsk = [...sents].reverse().find(seg => isAsk(seg.text));
     if (lastAsk) {
       const picked = plainAsk(lastAsk.text);
-      return picked.length <= 420 ? picked : plainAsk(clipProse(lastAsk.text, 360).text);
+      return picked.length <= maxWhole ? picked : plainAsk(clipProse(lastAsk.text, clipMax).text);
     }
     return "";
   };
@@ -7196,6 +7197,11 @@ function agentFullAsk(p){
       && (last.length > kt.length || (last.length === kt.length && last.replace(/\s+/g, " ") === kt.replace(/\s+/g, " ")))) return last;
   return kt || last;
 }  // full agent message for multi-line question cards, sheets, and queue rows
+function agentBriefAsk(p, limit = 200){
+  const raw = agentFullAsk(p) || agentAsk(p);
+  if (!raw) return "";
+  return closingAskOf(raw, p, limit) || clipProse(plainAsk(raw), limit).text;
+}  // concise closing question for single-line rows and Full send banners, never cutting mid-word
 const askKey = ({agent: a, _runHost}) => JSON.stringify([a.state, a.since, a.last, a.asking?.kind, a.asking?.text, a.asking?.cmd, a.menu_h, _runHost]);
 const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st && st.key === askKey(p) && st.resp && st.resp.kind === "trust") };  // known from the puck, or from the ask reply to this same wait
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
