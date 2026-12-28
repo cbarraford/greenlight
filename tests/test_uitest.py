@@ -602,22 +602,32 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
     n = ui.state()["chatMsgCount"]
     runs = (("stack", "stack", ()), ("record", "stack", (1, 2)), ("parallel", "strip", (4,)), ("strip", "strip", (3,)), ("reply", "", (3,)))
     # Phosphor has the first two looks only; "asked" and "count" are the reply to the run before them
-    new = (("think", "stack", ()), ("parallel", "line", (3, 4, 5)), ("screens", "screens", ()), ("ask", "screens", ()), ("asked", "", ()), ("ask", "screens", ()), ("count", "", ()))
+    new = (("think", "stack", ()), ("parallel", "line", (2, 3)), ("screens", "screens", ()), ("ask", "screens", ()), ("asked", "", ()), ("ask", "screens", ()), ("count", "", ()))
     for style, to, look, picks in [("default", *r) for r in (*new, *(r for r in runs if r[0] != "parallel"))] + [("phosphor", *r) for r in runs]:
         if to not in ("reply", "asked", "count"):  # a reply ends the run on show
             assert ui.action("runDemo", to="off", look=style)["ok"]
         assert ui.action("runDemo", to=to)["ok"]
         wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look, {style}")
         time.sleep(1.3 if look == "screens" else 0.5)  # the cards settle (drawer, 320 ms), the four windows come up 240 ms apart
-        if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two
-            press(ui, "click:id:runStrip@dashboard")
-            wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"the {to} strip's click picks one of {picks}")
+        if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two; the map's is between two stops
+            press(ui, f"click:id:{'runLine' if look == 'line' else 'runStrip'}@dashboard")
+            wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"a click on the {to} run picks one of {picks}")
         shot = shot_dir / f"chat-run-{to}{"" if style == "default" else "-" + style}.png"
         assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
         assert_png(shot)
     assert ui.action("runDemo", to="off", look="default")["ok"]
+    assert ui.action("runDemo", to="ask")["ok"]
+    wait_state(ui, lambda s: s["runLook"] == "screens", "the agents' screens again")
+    time.sleep(1.3)
+    press(ui, "click:id:runAsk@dashboard")  # the window of the agent that asks: down to its terminal
+    landed(ui, False, "down to the Basement from an agent's window")
+    ui.wait_for("terminal", f"window.term && term.focusInfo().path === {str(ui.root / 'worktrees' / 'fix-auth')!r}", timeout=10)
+    assert ui.action("floor", to="center")["ok"]
+    landed(ui, True, "Center, at rest")
+    assert ui.action("runDemo", to="off", look="default")["ok"]
     wait_state(ui, lambda s: s["chatMsgCount"] == n and not s["coreBusy"], "the chat as it was")
     print("ok  a run shows as a card stack, then a time strip whose bars open their step, and its reply keeps the strip")
+    print("ok  dots before a run's first step, a line map for steps at the same time, and an agent's window opens its terminal")
 
 
 def _wait_typed(ui1: uitest.UITestSession, ws: str, text: str, why: str) -> None:

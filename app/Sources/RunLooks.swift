@@ -366,8 +366,8 @@ struct DotField: View, Looked {
             for i in 0..<max(0, cols) {
                 for j in 0..<max(0, rows) {
                     let p = CGPoint(x: left + CGFloat(i) * step, y: top + CGFloat(j) * step)
-                    let far = hypot(p.x - size.width / 2, p.y - size.height / 2)
-                    let w = pow(max(0, cos(far / 34 - t.truncatingRemainder(dividingBy: 2 * .pi / 2.4) * 2.4)), 3)  // rings going out from the middle
+                    let far = hypot(p.x - size.width / 2, (p.y - size.height / 2) * 1.6)  // taller than round: the field is low and wide, and only the curve makes it a ring
+                    let w = pow(max(0, cos(far / 22 - t.truncatingRemainder(dividingBy: 2 * .pi / 2.4) * 2.4)), 3)  // rings going out from the middle
                     let r = 1.25 + 1.5 * w, dot = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
                     g.fill(dot, with: .color(rest))
                     if w > 0.05 { g.fill(dot, with: .color(lit.opacity(w))) }

@@ -2270,7 +2270,7 @@ final class Core: ObservableObject {
         }
         var st = staged(text)
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
-        let parts = st.parts, body = st.shown.isEmpty ? "(no reply)" : parts.shown, options = parts.options  // the transcript: the gist, then any [screen] detail
+        let parts = st.parts, body = st.shown.isEmpty ? (ok && !r.stopping ? st.count : nil) ?? "(no reply)" : parts.shown, options = parts.options  // the transcript: the gist, then any [screen] detail
         let gist = parts.detail == nil ? body : parts.gist
         let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
         if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
