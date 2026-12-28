@@ -265,3 +265,31 @@ def test_legacy_attention_record_without_origin_backfills_origin_on_supersede(ho
     host.ask(1)
     assert attention.check(NOW + 60) == []
     assert decisions.load()[1]["attention"]["origin"] == "q1"
+
+
+def test_in_place_reopen_clears_stale_attention_and_versions_origin(host):
+    now = time.time()
+    host.scan(row(1), row(2, "me", on=1))
+    q1 = decisions.asked("Agent stuck v1?\nOptions: Retry | Park", "ping", key="w1", ws=["ws1"], kind="agent-stalled")
+    assert attention.check(now) == ["blocking"]
+    # Supersede q1 with q2 (inherits q1's attention), then resolve and reopen q2 in place via match_ping
+    q2 = decisions.asked("Agent stuck v2?\nOptions: Retry | Park", "ping", key="w1", ws=["ws1"], kind="agent-stalled")
+    assert q2 != q1 and attention.check(now + 30) == []
+    decisions.resolve("w1", "cleared")
+    got = decisions.match_ping("Agent stuck v2?\nOptions: Retry | Park", key="w1", ws=["ws1"], kind="agent-stalled", now=now + 60)
+    assert got["deduped"] and got["reopened"] and got["id"] == q2
+    # Must NOT inherit q1's stale attention when nothing is stuck, and must interrupt fresh with versioned origin when stuck
+    host.scan(row(1))
+    assert attention.check(now + 90) == []
+    assert next(r for r in decisions.load() if r["id"] == q2)["attention"] is None
+    host.scan(row(1), row(2, "me", on=1))
+    assert attention.check(now + 120) == ["blocking"]
+    assert next(r for r in decisions.load() if r["id"] == q2)["attention"]["origin"] == f"{q2}#1"
+
+    # Manual reopen_record() also clears attention and increments attention_gen, and stops a superseding record from inheriting q1
+    decisions.resolve("w1", "cleared again")
+    assert decisions.reopen_record(q2)["ok"]
+    reopened = next(r for r in decisions.load() if r["id"] == q2)
+    assert reopened["attention"] is None and reopened["attention_gen"] == 2
+    q3 = decisions.asked("Agent stuck v3?\nOptions: Retry | Park", "ping", key="w1", ws=["ws1"], kind="agent-stalled")
+    assert q3 != q2 and attention.check(now + 180) == ["blocking"]

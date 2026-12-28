@@ -505,6 +505,8 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                 latest["closed"] = None
                 latest.pop("closed_ts", None)
                 latest.pop("user_reopened", None)
+                latest["attention"] = None
+                latest["attention_gen"] = int(latest.get("attention_gen") or 0) + 1
                 if deadline:
                     latest["deadline"] = deadline
                 else:
@@ -2089,6 +2091,8 @@ def reopen_record(record_id=None, *, key=None, text=None):
                 target["closed"] = None
                 target.pop("closed_ts", None)
                 target.pop("valid_while", None)
+                target["attention"] = None
+                target["attention_gen"] = int(target.get("attention_gen") or 0) + 1
                 target["user_reopened"] = True
                 target["last_ts"] = now_ts
                 return {"ok": True, "id": target["id"], "key": tkey}

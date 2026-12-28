@@ -129,13 +129,18 @@ def _same_question(a: Row, b: Row) -> bool:
     return all(a.get(f) == b.get(f) for f in ("kind", "step", "mr", "sha"))
 
 
+def _origin_id(rec: Row) -> str:
+    gen = rec.get("attention_gen")
+    return f"{rec['id']}#{gen}" if isinstance(gen, int) and not isinstance(gen, bool) and gen > 0 else str(rec["id"])
+
+
 def sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
     """What was sent about this question: on its record, or on the superseded chain it replaced when it was only asked again."""
     if rec.get("via") != "ping" or rec.get("deadline") or rec.get("kind") not in KNOWN_PING_KINDS:
         return None
-    att = rec.get("attention")
-    if isinstance(att, dict):
-        return att
+    if "attention" in rec:
+        att = rec["attention"]
+        return att if isinstance(att, dict) else None
     if not rec.get("key"):
         return None
     for i in range(idx - 1, -1, -1):
@@ -144,8 +149,9 @@ def sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
             continue
         if prev.get("closed") != "superseded" or not _same_question(prev, rec):
             return None
-        if isinstance(prev.get("attention"), dict):
-            return {"origin": prev["id"]} | prev["attention"]
+        if "attention" in prev:
+            att = prev["attention"]
+            return ({"origin": prev["id"]} | att) if isinstance(att, dict) else None
     return None
 
 
@@ -162,16 +168,16 @@ def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, li
         if prev_sent:
             rec["attention"] = prev_sent
             if not prev_sent.get("reminded") and set(stuck) - set(prev_sent.get("stuck") or ()):
-                rec["attention"] = prev_sent | {"reminded": int(now), "stuck": stuck}
+                rec["attention"] = {"origin": _origin_id(rec)} | prev_sent | {"reminded": int(now), "stuck": stuck}
                 out.append(rec)
             told = told or _stops_all(rec, mine, elsewhere, now)
         elif stuck:
-            rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck, "origin": rec["id"]}
+            rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck, "origin": _origin_id(rec)}
             out.append(rec)
         elif stopped is None and not told and not out and _stops_all(rec, mine, elsewhere, now):
             stopped = rec
     if stopped is not None and not told and not out:  # one says it: answer it and work moves again, or the next one is asked at the next tick
-        stopped["attention"] = {"why": "stopped", "ts": int(now), "stuck": [], "origin": stopped["id"]}
+        stopped["attention"] = {"why": "stopped", "ts": int(now), "stuck": [], "origin": _origin_id(stopped)}
         out.append(stopped)
     return out
 

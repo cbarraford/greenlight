@@ -381,3 +381,51 @@ def test_curl_gets_everything_on_stdin(tmp_path, monkeypatch):
     assert shutil.which("curl") == str(fake)
     assert phone_push._curl("https://example.com", {"authorization": "bearer hidden"}, '{"a":"b\\"c"}') == (410, '{"reason":"x"}')
     assert "hidden" not in (tmp_path / "argv").read_text() and "bearer hidden" in (tmp_path / "stdin").read_text()
+
+
+def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_ask_pushes(host, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    import attention
+    import fullsend
+    import peers
+
+    now = time.time()
+    row = lambda n, on=None: {  # noqa: E731
+        "id": f"w{n}", "name": f"ws{n}", "path": f"/w/{n}", "project": "acme/app", "forge": "github", "branch": f"b{n}", "goal": "",
+        "next": {"owner": "me", "step": "threads", "action": ""},
+        "mr": {"iid": n, "ref": f"#{n}", "state": "opened", "target_branch": f"b{on}" if on else "main"}}
+    (host.home / "last.json").write_text(json.dumps({"rows": [row(1), row(2, on=1)]}))
+    monkeypatch.setattr(fullsend, "members", dict)
+    monkeypatch.setattr(peers, "read_cache", lambda: {"peers": {}})
+
+    qid = decisions.asked("Build failed?\nOptions: Retry | Park", "ping", key="@t:reopen", ws=["ws1"], kind="agent-stalled")
+    assert attention.check(now) == ["blocking"]
+    tick(now)
+    assert [b["question"] for _, _, b in host.sent] == [qid]
+
+    # Fast resolve -> in-place reopen -> re-interrupt WITHOUT an intervening phone_push.tick()
+    decisions.resolve("@t:reopen", "fixed")
+    got = decisions.match_ping("Build failed?\nOptions: Retry | Park", key="@t:reopen", ws=["ws1"], kind="agent-stalled", now=now + 30)
+    assert got["reopened"] and got["id"] == qid
+    assert attention.check(now + 60) == ["blocking"]
+    tick(now + 60)
+    assert [b["question"] for _, _, b in host.sent] == [qid, qid]
+    assert all("closed" not in b for _, _, b in host.sent)
+
+    # Resolving after reopen retracts once, cleanly
+    decisions.resolve("@t:reopen", "fixed for good")
+    tick(now + 90)
+    assert host.sent[-1][2]["closed"] == [qid]
+
+    # ios_fixture.Control.ask() seeds attention so iOS push UI tests receive notifications
+    spec = importlib.util.spec_from_file_location("ios_fixture_push_test", Path(__file__).resolve().parent / "ios_fixture.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    (host.home / mod.OWNED_MARKER).write_text("1")
+    ctl = mod.Control(host.home, decisions, phone_api)
+    asked = ctl.ask("job")
+    before = len(host.sent)
+    tick(now + 120)
+    assert len(host.sent) == before + 1 and host.sent[-1][2]["question"] == asked["id"]
