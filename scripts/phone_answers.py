@@ -81,6 +81,7 @@ OPEN = re.compile(r"(?:so\s+)?(?:(?:what|which)\s+(?:titles?|names?|colou?rs?|wo
 WAITS = re.compile(r"\?|\b(?:say|reply|type|tell me|let me know|confirm|want me|shall|should I|if you|once you|when you|ready (?:to|for)|I(?:['’]ll| will| can)|"
                    r"your (?:go|ok|okay|approval|call|yes|word)|go-ahead|waiting)\b", re.I)
 ON_MAC = "This one is answered on your Mac."
+NEEDS_CHIEF = "Chief acts on this answer, and Chief can't take this one from the phone. Answer it on your Mac."
 MAX_TEXT = 4000
 SEEN_FIELDS = (
     "id", "question", "options", "shown", "acts", "key", "kind", "fs_generation",
@@ -129,6 +130,11 @@ def _waits_to_land(question: str) -> bool:
     return any(LANDS.search(s) for s in (asked, *waits))
 
 
+def _chief_held(rec: dict[str, Any]) -> str | None:
+    """Why Chief may not act on an answer to this question, or None: it reads the question too."""
+    return NEEDS_CHIEF if words_held(rec["question"]) else None
+
+
 def held(rec: dict[str, Any], answer: str | None, *, for_chief: bool = False) -> str | None:
     """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered. None: your own words.
     for_chief: no tick will carry it out, whatever the orchestrator's switch says now."""
@@ -136,7 +142,7 @@ def held(rec: dict[str, Any], answer: str | None, *, for_chief: bool = False) ->
         return ON_MAC
     if answer is None:  # a yes in words is the same yes
         offered = rec.get("shown") or rec.get("options") or ()
-        return words_held(rec["question"]) or next((why for o in offered if (why := held(rec, str(o)))), None)
+        return _chief_held(rec) or next((why for o in offered if (why := held(rec, str(o)))), None)
     picked = decisions._pick(dict(rec, picked=None), answer)
     act = decisions.chosen(picked)
     if act and not (act["id"] in PHONE_ACTS or re.fullmatch(r"o\d+", act["id"])):
@@ -163,7 +169,7 @@ def held(rec: dict[str, Any], answer: str | None, *, for_chief: bool = False) ->
         return None
     if not labels and (why := held(rec, None)):
         return why
-    return ON_MAC if told(answer) else words_held(rec["question"])  # Chief acts on it: it reads the question too
+    return ON_MAC if told(answer) else _chief_held(rec)
 
 
 def view(rec: dict[str, Any]) -> dict[str, Any]:

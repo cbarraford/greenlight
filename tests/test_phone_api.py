@@ -507,9 +507,11 @@ def act(aid, label, say="Go."):
     ("merge-held", act("tell", "Retry it")), ("signoff", act("tell", "Retry it")), ("promotion", act("o0", "Yes")), ("demotion", act("o0", "Yes")),
     ("trust", act("o0", "Yes")), ("trust-prompt", act("o0", "Yes")), ("brand-new-kind", act("tell", "Retry it")), (None, act("tell", "Retry it")),
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
-    ("agent-stuck", act("tell", "Land it")), ("asked", act("o0", "Push it to main")), ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
+    ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
+    ("agent-stuck", act("tell", "Land it")), ("asked", act("o0", "Push it to main")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
-    ("agent-stuck", act("tell", "Finish", "Push with --no-verify")), ("agent-stuck", act("tell", "Finish", "Push it to main")),
+    ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
+    ("agent-stuck", act("tell", "Finish", "Push it to main")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
     ("agent-stuck", act("tell", "Finish", 'Run gh pr review 1 --body "Looks good, thanks" --approve')),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 -a")),
@@ -565,14 +567,16 @@ def test_merge_step_stays_on_mac(srv):
         assert rec_of(q["id"])["answer"] is None
 
 
-def test_an_answer_chief_must_act_on_is_held_when_it_is_the_macs(srv, monkeypatch):
+def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
     """What Chief may act on goes to Chief (below). A question about money never does, however the answer would be carried out."""
     q, token = ask(question="Pay $10 for more runs, or try the job again?"), paired(srv)
     shown = listed(srv, token)[0]
-    assert shown["typed_held"] == phone_answers.ON_MAC
+    assert shown["typed_held"] == phone_answers.NEEDS_CHIEF
+    assert phone_answers.NEEDS_CHIEF != phone_answers.ON_MAC
     assert send(srv, token, shown, "Do something else").code == 403
+    assert send(srv, token, shown, "Do something else").doc["why"] == phone_answers.NEEDS_CHIEF
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
-    assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.ON_MAC
+    assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.NEEDS_CHIEF
     assert rec_of(q["id"])["answer"] is None
     # If orchestrator flips off between held() and land(), refuse without settling
     flips = iter([True, False])
@@ -580,11 +584,13 @@ def test_an_answer_chief_must_act_on_is_held_when_it_is_the_macs(srv, monkeypatc
     r_race = send(srv, token, shown, "Retry it")
     assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
     assert "chief" not in rec_of(q["id"])
+    assert r_race.doc["why"] == phone_answers.NEEDS_CHIEF
     # Nor when it's back on by the time land() asks again: no tick was promised this answer
     flips = iter([True, False])
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, True))
     again = send(srv, token, shown, "Retry it")
     assert (again.code, again.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
+    assert again.doc["why"] == phone_answers.NEEDS_CHIEF
 
 
 def test_an_answer_chief_must_act_on_is_recorded_for_chief(srv, monkeypatch):
