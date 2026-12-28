@@ -20,24 +20,37 @@ import XCTest
         if allow.waitForExistence(timeout: 5) { allow.tap() }
     }
 
+    private static var ready = false
+
     /// iOS 27.3 never gives a token to an app that ran before its notification service was up, 40 seconds after a boot, as the unit
-    /// tests do. Restarting SpringBoard clears that.
-    override class func setUp() {
+    /// tests do. Restarting SpringBoard clears that. Not in the class's `setUp`: a failure there skips every test and the run still passes.
+    override func setUp() {
         super.setUp()
-        MainActor.assumeIsolated { restartSpringBoard() }
+        let ready = MainActor.assumeIsolated {
+            if !Self.ready { Self.ready = Self.restartSpringBoard() }
+            return Self.ready
+        }
+        XCTAssertTrue(ready, "SpringBoard never came back")
     }
 
     override func tearDown() {
         continueAfterFailure = true
-        MainActor.assumeIsolated { Self.restartSpringBoard() }  // leaves Notification Center and the Lock Screen
+        let ready = MainActor.assumeIsolated {
+            Self.ready = Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
+            return Self.ready
+        }
+        XCTAssertTrue(ready, "SpringBoard never came back")
         super.tearDown()
     }
 
-    /// `activate` waits until it's back: an app launched before that can freeze XCTest for good.
-    private static func restartSpringBoard() {
+    /// An app launched before it's back can freeze XCTest for good. `activate` waits for that, but gives up after 30 seconds and
+    /// can't be retried, so it's called once SpringBoard runs again, which a busy Mac can take longer over.
+    private static func restartSpringBoard() -> Bool {
         let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         phone.terminate()
+        guard phone.wait(for: .runningForeground, timeout: 120) else { return false }
         phone.activate()
+        return true
     }
 
     func testAnswerFromTheLockScreen() throws {
