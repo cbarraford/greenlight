@@ -37,7 +37,10 @@ import XCTest
     override func tearDown() {
         continueAfterFailure = true
         let failures = testRun?.totalFailureCount
-        let back = MainActor.assumeIsolated { Self.restartSpringBoard() }  // leaves Notification Center and the Lock Screen
+        let back = MainActor.assumeIsolated {
+            Self.ready = false  // stays so if the restart throws
+            return Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
+        }
         let ready = back && testRun?.totalFailureCount == failures
         MainActor.assumeIsolated { Self.ready = ready }
         XCTAssertTrue(ready, "SpringBoard never came back")
