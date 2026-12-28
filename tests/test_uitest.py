@@ -3495,10 +3495,9 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                    "the interrupt's banner", timeout=20)
         b = ui1.action("lastBanner")["info"]
         assert b.get("subtitle") == "2 workspaces are stuck behind this", b
-        wait_state(ui1, lambda s: s.get("deskStatus", {}).get("state") == "banner" and s.get("menuBarMark") == "needs",
-                   "banner waiting desk status and needs-you menu bar mark", timeout=10)
-        st = ui1.state()
-        assert st["menuBarCount"] == 1 and st["deskStatus"]["line"] == "Needs you · 2 stuck behind it", st
+        st = wait_state(ui1, lambda s: s.get("deskStatus", {}).get("line") == "Needs you · 2 stuck behind it" and s.get("menuBarMark") == "needs",
+                        "the reason in the desk status, and the needs-you menu bar mark", timeout=10)
+        assert st["menuBarCount"] == 1 and st["deskStatus"]["state"] == "banner", st
         wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · 2 stuck behind it'")
         # Real user click on Center's top bar banner button opens Decision Queue with its reason visible
         assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
