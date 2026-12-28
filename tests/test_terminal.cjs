@@ -5747,7 +5747,7 @@ test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMU
   await page.clock.resume();
 });
 
-test("unified scrollback search (wrapped lines + XSS-safe tmux history), OSC 133 prompt jump, and keyboard copy mode", async page => {
+test("unified scrollback search (wrapped lines + XSS-safe tmux history), no prompt shortcuts, and keyboard copy mode", async page => {
   const id = (await posts(page, "open"))[0].id;
   const cols = await page.evaluate(() => cur.focus.t.cols);
   const pad = "x".repeat(Math.max(10, cols - 4));
@@ -5770,10 +5770,21 @@ test("unified scrollback search (wrapped lines + XSS-safe tmux history), OSC 133
   assert.equal((await posts(page, "copy")).pop().text, xssLine);
   await page.keyboard.press("Escape");
   assert.equal(await page.$eval("#fres", e => e.hidden), true);
-  // OSC 133 prompt navigation
+  // ⌘⇧↑ and ⌘⇧↓ jumped between prompts: gone, and nothing reaches the shell in their place
+  const keysBefore = (await posts(page, "in")).length;
+  await page.evaluate(() => { $("toast").hidden = true; cur.focus.t.focus() });
   await page.keyboard.press("Meta+Shift+ArrowUp");
-  const marks = await page.evaluate(() => ({prompts: cur.focus.prompts.length, at: cur.focus.promptAt}));
-  assert.ok(marks.prompts >= 2 && marks.at >= 0);
+  await page.keyboard.press("Meta+Shift+ArrowDown");
+  assert.equal((await posts(page, "in")).length, keysBefore, "the shell gets no keys");
+  assert.equal(await page.$eval("#toast", e => e.hidden), true, "no toast");
+  await page.keyboard.press("Meta+Shift+p");
+  await page.keyboard.type("copy mode");
+  assert.match(await page.textContent("#pal"), /Copy mode/);
+  await page.keyboard.press("Meta+a");
+  await page.keyboard.type("prompt");
+  assert.doesNotMatch(await page.textContent("#pal"), /(Previous|Next) prompt/);
+  await page.keyboard.press("Escape");  // clears the search, then closes
+  await page.keyboard.press("Escape");
   // Keyboard copy mode: visible cursor overlay, key swallowing (unmapped keys don't leak to PTY), word motion, line yank
   const inBefore = (await posts(page, "in")).length;
   await page.keyboard.press("Control+Shift+Space");
@@ -6242,14 +6253,13 @@ test("terminal review: history keeps bounded 1 MiB scrollback, anchors the reade
       t.scrollToLine(100);
       const mark = prev - 100, sm = t.selectionManager;
       sm.selectionStart = {absoluteRow: mark, col: 0}; sm.selectionEnd = {absoluteRow: mark, col: 3};
-      p.prompts = [0, mark]; p.promptAt = mark;
       p.osc8Rows = new Map([[0, []], [mark, []]]);
       const old = top(); lines(50);
       const now = t.getScrollbackLength();
       if (now < prev) {
         lost = prev + 50 - now;
-        return {length, first, next, lost, anchored: old === top(), marks: p.prompts, expected: mark - lost,
-          selected: t.getSelection(), prompt: p.promptAt, links: [...p.osc8Rows.keys()]};
+        return {length, first, next, lost, anchored: old === top(), expected: mark - lost,
+          selected: t.getSelection(), links: [...p.osc8Rows.keys()]};
       }
       t.scrollToBottom(); prev = now;
     }
@@ -6259,9 +6269,7 @@ test("terminal review: history keeps bounded 1 MiB scrollback, anchors the reade
   assert.equal(result.first, result.next);
   assert.ok(result.anchored);
   assert.equal(result.selected, "line");
-  assert.deepEqual(result.marks, [result.expected]);
   assert.deepEqual(result.links, [result.expected]);
-  assert.equal(result.prompt, result.expected);
   await page.keyboard.press("a");
   assert.equal(await page.evaluate(() => cur.focus.t.viewportY), 0, "typing follows the live grid");
 });
@@ -6291,6 +6299,89 @@ test("terminal review: OSC 8 spans distinguish identical labels and plain overwr
     return [...first, plain, hit(1)];
   });
   assert.deepEqual(urls, ["https://example.org/1", "https://example.org/2", null, "https://example.org/3"]);
+});
+
+test("OSC 8 links stay on their text when part of the screen scrolls", async page => {
+  // Rows 3, 6 and 9 link the same label to three URLs, row 12 is below the region: after each scroll, every row that still
+  // shows the label must open its own number's URL.
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, out = {}, enc = s => btoa(s);
+    const link = n => `\x1b[${n};1H\x1b]8;;https://example.org/${n}\x1b\\docs\x1b]8;;\x1b\\ ${n}.`;
+    const look = () => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength(), rows = [];
+      for (let y = 0; y < t.rows; y++) {
+        const text = t.buffer.active.getLine(sb + y).translateToString(true);
+        const url = cellLinkAt(p, {clientX: r.left + 1.5 * r.width / t.cols, clientY: r.top + (y + .5) * t.renderer.charHeight})?.url || "";
+        if (text.startsWith("docs") || url) rows.push(`${text.slice(5, -1)}=${url.split("/").pop()}@${y + 1}`);
+      }
+      return rows.join(" ");
+    };
+    const ops = {"line feeds": "\x1b[10;1H\n\n", "index": "\x1b[10;1H\x1bD", "reverse index": "\x1b[2;1H\x1bM\x1bM", "S": "\x1b[2S", "T": "\x1b[T",
+      "insert": "\x1b[5;1H\x1b[2L", "delete": "\x1b[5;1H\x1b[M", "delete over a link": "\x1b[6;1H\x1b[M",
+      "line feeds above the bottom": "\x1b[4;1H\n\n", "outside": "\x1b[12;1H\n"};
+    for (const [region, top] of [["\x1b[2;10r", ""], ["\x1b[1;10r", " from the top"]]) for (const [name, op] of Object.entries(ops)) for (const bytes of [false, true]) {
+      term.feed(p.id, enc("\x1b[r\x1b[2J" + [3, 6, 9, 12].map(link).join("")));
+      const s = region + op + "\x1b[r";
+      if (bytes) for (const c of s) term.feed(p.id, enc(c)); else term.feed(p.id, enc(s));
+      out[name + top + (bytes ? ", a byte at a time" : "")] = look();
+    }
+    return out;
+  });
+  const want = {"line feeds": "3=3@1 6=6@4 9=9@7 12=12@12", "index": "3=3@2 6=6@5 9=9@8 12=12@12", "reverse index": "3=3@5 6=6@8 12=12@12",
+    "S": "3=3@1 6=6@4 9=9@7 12=12@12", "T": "3=3@4 6=6@7 9=9@10 12=12@12", "insert": "3=3@3 6=6@8 12=12@12", "delete": "3=3@3 6=6@5 9=9@8 12=12@12",
+    "delete over a link": "3=3@3 9=9@8 12=12@12", "line feeds above the bottom": "3=3@3 6=6@6 9=9@9 12=12@12", "outside": "3=3@3 6=6@6 9=9@9 12=12@12"};
+  for (const [name, at] of Object.entries(got)) {
+    let w = want[name.replace(/ from the top|, a byte at a time/g, "")];
+    if (!name.includes("from the top")) w = w.replace("3=3@1 ", "");  // row 2 is the region's first: row 1 is outside it
+    if (name.includes("from the top") && name.startsWith("reverse index")) w = "3=3@4 6=6@7 9=9@10 12=12@12";  // the second one is at the top
+    assert.equal(at, w, name);
+  }
+});
+
+test("OSC 8 links stay on their text after a resize, a reset, an invalid scroll region and history eviction", async page => {
+  // docs 5 lands on row 3, where docs 3 was: a stale region would open 3's URL there.
+  const got = await page.evaluate(() => {
+    const p = cur.focus, t = p.t, out = {}, feed = s => term.feed(p.id, btoa(s));
+    const link = n => `\x1b[${n};1H\x1b]8;;https://example.org/${n}\x1b\\docs\x1b]8;;\x1b\\ ${n}.`;
+    const look = () => {
+      const r = host0(p).getBoundingClientRect(), sb = t.getScrollbackLength(), rows = [];
+      for (let y = 0; y < t.rows; y++) {
+        const text = t.buffer.active.getLine(sb + y).translateToString(true);
+        const url = cellLinkAt(p, {clientX: r.left + 1.5 * r.width / t.cols, clientY: r.top + (y + .5) * t.renderer.charHeight})?.url || "";
+        if (text.startsWith("docs") || url) rows.push(`${text.slice(5, -1)}=${url.split("/").pop()}@${y + 1}`);
+      }
+      return rows.join(" ");
+    };
+    const {cols, rows} = t, links = () => feed([3, 5, 9, 12].map(link).join("")), full = () => feed(`\x1b[${rows};1H\n\n`);
+    const cases = {
+      "narrower": () => { feed("\x1b[2;10r"); t.resize(cols - 10, rows); links(); full() },
+      "height there and back": () => { feed("\x1b[2;10r"); t.resize(cols, rows - 2); t.resize(cols, rows); links(); full() },
+      "ESC c": () => { feed("\x1b[2;10r\x1bc"); links(); full() },
+      "top at bottom": () => { links(); feed("\x1b[5;5r"); full() },
+      "top below bottom": () => { links(); feed("\x1b[10;5r"); full() },
+      "top off the screen": () => { links(); feed("\x1b[99r"); full() },
+      "invalid inside a valid one": () => { links(); feed("\x1b[2;10r\x1b[5;5r\x1b[10;1H\n\n") },
+      "more lines than the region": () => { links(); feed("\x1b[1;10r\x1b[99S") }
+    };
+    for (const [name, go] of Object.entries(cases)) { t.resize(cols, rows); feed("\x1b[r\x1b[2J"); go(); out[name] = look() }
+    // One line at a time through a region at the top, until the history drops a page: the rows below stay where they are.
+    t.resize(cols, rows); feed("\x1b[r\x1b[2J" + [11, 12].map(link).join("") + "\x1b[1;10r\x1b[10;1H");
+    let evicted = 0, last = t.getScrollbackLength();
+    out.wrong = [];
+    for (let i = 0; i < 30000 && evicted < 2; i++) {
+      feed("\n");
+      const now = t.getScrollbackLength();
+      if (now < last) { evicted++; out.wrong.push(look()) }
+      last = now;
+    }
+    feed("\n"); out.wrong.push(look());
+    return out;
+  });
+  const {wrong, ...cases} = got, scrolled = "3=3@1 5=5@3 9=9@7 12=12@10";
+  assert.deepEqual(wrong, Array(3).fill("11=11@11 12=12@12"), "two evictions, then one more line");
+  for (const [name, at] of Object.entries(cases)) {
+    assert.equal(at, {"invalid inside a valid one": "5=5@3 9=9@7 12=12@12", "more lines than the region": "12=12@12"}[name] || scrolled, name);
+  }
 });
 
 test("terminal review: Find selects exact wide, single, last-column and wrapped matches", async page => {
