@@ -458,14 +458,20 @@ def adopt(wait: float = 120.0) -> dict[str, Any]:
         return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
 
 
-def _git(src: Path, *args: str, out: bool = True) -> str:
+def _git_bytes(src: Path, *args: str) -> bytes:
     try:
-        p = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=120)
+        p = subprocess.run(["git", "-C", str(src), "-c", "log.showSignature=false", "-c", "log.diffMerges=separate", *args],
+                           capture_output=True, timeout=120)
     except subprocess.TimeoutExpired:
         raise UpdateError("git", f"git {args[0]} took over 2 minutes: check the network, or git {args[0]} by hand in {src}") from None
     if p.returncode:
-        raise UpdateError("git", p.stderr.strip()[-200:])
-    return p.stdout.strip() if out else ""
+        raise UpdateError("git", p.stderr.decode("utf-8", "replace").strip()[-200:])
+    return p.stdout
+
+
+def _git(src: Path, *args: str, out: bool = True) -> str:
+    raw = _git_bytes(src, *args)
+    return raw.decode("utf-8", "surrogateescape").strip() if out else ""
 
 
 def _self_update_config() -> tuple[Path, str] | None:
@@ -528,7 +534,7 @@ def _left_partial() -> bool:
 
 
 _Blob = tuple[bool, str]
-_BLOB_MODES = frozenset({"100644", "100755", "120000"})
+_BLOB_MODES = frozenset({b"100644", b"100755", b"120000"})
 
 
 def _git_blob_oid(data: bytes) -> str:
@@ -546,34 +552,38 @@ def _copy_entry_blob(base: Path, rel: Path) -> _Blob | None:
         if not at.is_file():
             return None
         return (False, _git_blob_oid(at.read_bytes()))
-    except (OSError, RuntimeError, ValueError):
+    except OSError:
         return None
 
 
 def _deleted_blobs(src: Path, sha: str, root: Path) -> dict[Path, set[_Blob]]:
     """Paths sha's history deleted that aren't in root, mapped to every historical (is_symlink, blob_oid) version they had
     (so skipped releases still clean up, while edited files and the user's own stay; emptied parent directories stay)."""
-    raw = _git(src, "log", "-m", "-z", "--no-renames", "--raw", "--no-abbrev", "--format=", sha)
+    raw = _git_bytes(src, "log", "-m", "-z", "--no-renames", "--raw", "--no-abbrev", "--format=", sha)
     blobs: dict[Path, set[_Blob]] = {}
     was_deleted: set[Path] = set()
-    skip_cache: dict[str, bool] = {}
-    for row in raw.split("\0:"):
-        meta, sep, rest = row.partition("\0")
-        name = rest.rstrip("\0")
-        if not sep or not name or skip_cache.get(name):
+    seen: dict[bytes, Path | None] = {}
+    for row in raw.split(b"\0:"):
+        meta, sep, rest = row.partition(b"\0")
+        name_b = rest.rstrip(b"\0")
+        if not sep or not name_b:
             continue
-        rel = Path(name)
-        if name not in skip_cache:
-            ignored = rel.is_absolute() or ".." in rel.parts or bool(SKIP & set(rel.parts)) or os.path.lexists(root / rel)
-            skip_cache[name] = ignored
-            if ignored:
+        if name_b in seen:
+            rel = seen[name_b]
+            if rel is None:
                 continue
-        old_mode, new_mode, old_oid, new_oid, status = meta.lstrip("\n:").split()
-        if status == "D":
+        else:
+            rel = Path(os.fsdecode(name_b))
+            if rel.is_absolute() or ".." in rel.parts or bool(SKIP & set(rel.parts)) or os.path.lexists(root / rel):
+                seen[name_b] = None
+                continue
+            seen[name_b] = rel
+        old_mode, new_mode, old_oid, new_oid, status = meta.lstrip(b"\n:").split()
+        if status == b"D":
             was_deleted.add(rel)
         for mode, oid in ((old_mode, old_oid), (new_mode, new_oid)):
             if mode in _BLOB_MODES:
-                blobs.setdefault(rel, set()).add((mode == "120000", oid))
+                blobs.setdefault(rel, set()).add((mode == b"120000", oid.decode("ascii")))
     return {rel: blobs[rel] for rel in was_deleted if rel in blobs}
 
 
@@ -604,8 +614,6 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             raise UpdateError("smoke", why)
         deleted = _deleted_blobs(src, sha, root)  # full-history walk stays outside drained(wait)
         with drained(wait):
-            base = skill_path().resolve()
-            dropped = [(rel, blobs) for rel, blobs in deleted.items() if _copy_entry_blob(base, rel) in blobs]
             # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
             # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
             _mark_copy(PARTIAL + sha)
@@ -616,8 +624,9 @@ def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
                             ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
                                                      or n == "VERSION" and Path(d) == root])
-            for rel, allowed in dropped:
-                if _copy_entry_blob(base, rel) in allowed:  # re-verify right before unlink so concurrent edits survive
+            base = skill_path()
+            for rel, blobs in deleted.items():
+                if _copy_entry_blob(base, rel) in blobs:  # checked right before unlink so concurrent edits survive
                     (base / rel).unlink(missing_ok=True)
             _mark_copy(sha)
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}

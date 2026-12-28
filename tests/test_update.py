@@ -458,6 +458,57 @@ def test_deploy_never_deletes_through_symlinks_or_overwrites_concurrent_edit(env
     assert (skill / "scripts" / "race.py").read_text() == "# saved mid-deploy\n"
 
 
+def test_deploy_handles_signed_commits_diff_merges_config_and_non_utf8_history(env):
+    src = _source_repo(env["tmp"] / "src")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    key = env["tmp"] / "sign_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "t", "-f", str(key)], check=True)
+    for k, v in (("gpg.format", "ssh"), ("user.signingkey", f"{key}.pub"),
+                 ("log.showSignature", "true"), ("log.diffMerges", "combined")):
+        _git_at(src, "config", k, v)
+    for name in ("scripts/signed_old.py", "scripts/signed_head.py", "scripts/merge_cfg.py"):
+        (src / name).write_text(f"# {name}\n")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "add files")
+    env["skill"].mkdir(parents=True)
+    assert update.deploy(wait=1)["did"] == "deployed"
+    # Commit a non-UTF-8 path into git history (without touching OS filenames) and remove it in the next commit
+    oid = subprocess.run(["git", "-C", str(src), "hash-object", "-w", "--stdin"], input=b"# bad\n",
+                         check=True, capture_output=True).stdout.strip()
+    subprocess.run(["git", "-C", str(src), "update-index", "-z", "--index-info"],
+                   input=b"100644 blob " + oid + b"\tscripts/bad\xff.py\0", check=True)
+    bad_tree = _git_at(src, "write-tree")
+    head = _git_at(src, "rev-parse", "HEAD")
+    bad_commit = _git_at(src, "commit-tree", bad_tree, "-p", head, "-m", "non-utf8 path")
+    _git_at(src, "update-ref", "HEAD", bad_commit)
+    subprocess.run(["git", "-C", str(src), "update-index", "--force-remove", "--stdin"],
+                   input=b"scripts/bad\xff.py\n", check=True)
+    _git_at(src, "commit", "-qm", "drop non-utf8 path")
+    # Signed older single-file deletion
+    _git_at(src, "rm", "-q", "scripts/signed_old.py")
+    _git_at(src, "commit", "-q", "-S", "-m", "signed drop older")
+    # Merge-only deletion under log.diffMerges=combined
+    default_branch = _git_at(src, "rev-parse", "--abbrev-ref", "HEAD")
+    _git_at(src, "checkout", "-qb", "side")
+    (src / "scripts" / "side_cfg.py").write_text("# side\n")
+    _git_at(src, "add", "-A")
+    _git_at(src, "commit", "-qm", "side commit")
+    _git_at(src, "checkout", "-q", default_branch)
+    (src / "SKILL.md").write_text("# skill v2\n")
+    _git_at(src, "commit", "-qam", "main commit")
+    _git_at(src, "merge", "--no-ff", "--no-commit", "-q", "side")
+    _git_at(src, "rm", "-q", "scripts/merge_cfg.py")
+    _git_at(src, "commit", "-qm", "merge drop")
+    # Signed HEAD deletion
+    _git_at(src, "rm", "-q", "scripts/signed_head.py")
+    _git_at(src, "commit", "-q", "-S", "-m", "signed drop head")
+    assert update.deploy(wait=1)["did"] == "deployed"
+    skill = env["skill"]
+    assert not (skill / "scripts" / "signed_old.py").exists()
+    assert not (skill / "scripts" / "signed_head.py").exists()
+    assert not (skill / "scripts" / "merge_cfg.py").exists()
+
+
 def test_deploy_refuses_a_source_that_fails_the_smoke_test(env):
     src = _source_repo(env["tmp"] / "src", broken=True)
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
