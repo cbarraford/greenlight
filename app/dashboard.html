@@ -4817,6 +4817,7 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
   }
   if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(wsKey(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
+  if (on && OFFER.on.size) offerSync(true);  // sent from its page or the Runway: it leaves Chief's card at once
   return sent;
 }
 function fsDrop(...ids){ for (const id of ids) { delete ui.fsRanges[id]; if (id && ui.fsSel === id) ui.fsSel = null } }  // back on the board: its log closes, its range goes
@@ -8887,7 +8888,7 @@ function sheetSpec(){
       return {key: "ans:" + wsKey(p), sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         askerOf(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
-        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), NEXT.k === wsKey(p), pingAsks(p), askedIn(p)?.id, p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
+        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), NEXT.k === wsKey(p), pingAsks(p), (q => q ? [q.id, q.ts, q.text, !!ui.pingAns[q.id]?.sending] : 0)(askedIn(p)),
         ui.fsWrite[p.name] || null])};
     }
   }
@@ -9748,7 +9749,7 @@ document.addEventListener("pointerdown", e => {
     if (!d) return;
     ui.drag = null; d.ghost.remove(); document.body.classList.remove("dragging", "dockhot", "parkhot", "striphot");
     addEventListener("click", eat, true); setTimeout(() => removeEventListener("click", eat, true), 0);
-    if (d.fshot) { renderDock(); renderPark(); return runwaySend(d.it.members || [d.it], {at: {x: d.x, y: d.y}, title: d.it.members && stackTitle(d.it)}) }  // one per workspace, a stack's each
+    if (d.fshot) { renderDock(); renderPark(); runwaySend(d.it.members || [d.it], {at: {x: d.x, y: d.y}, title: d.it.members && stackTitle(d.it)}); return stripSync() }  // one per workspace, a stack's each
     if (d.phot && !d.unpark && !d.auto) park(d.it.members || [d.it], true);
     else if (!d.phot && !d.hot && d.unpark) park([d.it], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
@@ -9961,7 +9962,7 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
     const held = new Set(asks.map(x => fsTwin(x.p)));
     const tws = new Set(free.map(fsTwin)), was = NEXT.k ? nextLive().filter(p => !tws.has(fsTwin(p))) : [];  // one send at a time: what an earlier one still holds goes along
     askNext([...was, ...free], {...(was.length && NEXT.o), ...o}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
-    return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks};
+    return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks, waits: !!NEXT.k};
   }
   const twins = new Set(), one = free.filter(p => !twins.has(fsTwin(p)) && twins.add(fsTwin(p)));  // a lane and an Undo per workspace, not per copy
   const seen = stripSeen(), up = document.body.classList.contains("stripon"), from = seen ? one.map(p => landFrom(p, o.at)) : [];
@@ -10039,7 +10040,8 @@ function sendNextDrop(){  // after each draw
   const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
   if (ui.answeringKey === k) {
     const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && !lost(all);
-    if (it && trustSheet(it)) { if (nextLive().some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)); else NEXT = {} }  // can't be answered there: the rest go on, and it's to be sent again
+    if (it && trustSheet(it)) { if (nextLive().some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)); else { NEXT = {}; if (arr(o.trust).length) queueMicrotask(() => note("Answer its trust prompt first", trustSay(o.trust))) } }  // can't be answered there: the rest go on, and it's to be sent again
+    else if (on.some(x => x.out && x.id && x.tok === was.tok)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // answered from the inbox: on to the next
     else if ((!up(all) || lost(all)) && !was.late) was.late = setTimeout(() => {  // closed somewhere else: on to the next. Not at once: an answer from the inbox closes it just before word that it's on its way
       was.late = 0; const now = nextOpen(was); if (NEXT === was && ui.answeringKey === k && (!up(now) || lost(now))) askNext(nextLive(), o);
     }, mine ? 0 : LAND.late);  // its agent's closes with word of the answer, never before
@@ -10047,7 +10049,7 @@ function sendNextDrop(){  // after each draw
   }
   if (on.some(x => x.out && x.tok === was.tok)) { was.wait = true; return }  // its answer is on the way
   if (was.wait || !it || !nextLive().some(p => fsTwin(p) === tw)) return queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // you didn't close it: something came up, or it left the board or went to Chief. Look again
-  const rest = nextLive().filter(p => fsTwin(p) !== tw && asksOf(p).every(x => x.out)); NEXT = {};  // closed unanswered, or gone: it stays, and so does what else asks
+  const live = nextLive(), rest = live.filter(p => fsTwin(p) !== tw && asksIn(live, fsTwin(p)).every(x => x.out)); NEXT = {};  // closed unanswered, or gone: it stays, and so does what else asks
   if (rest.length) queueMicrotask(() => askNext(rest, o, seen));
 }
 
@@ -10080,15 +10082,17 @@ function sendNamed(text){  // "send tile-cache and everything in review" → its
   const said = m[1].toLowerCase().replace(/\s+/g, " ").replace(/ please$/, "").replace(/ (on )?to the runway$/, "").replace(/ please$/, "");
   const flat = s => String(s).toLowerCase().replace(/\s+/g, " "), raw = flat(text);
   if (arr(ui.snap.pucks).some(p => /[\s,]|[.!]$/.test(p.name) && raw.includes(flat(p.name)))) return null;  // "red fox" can be one workspace or two
-  if (/(^|[ ,])(not|except|but|without)([ ,]|$)/.test(said)) return null;  // it leaves something out
+  if (/(^|[ ,])(not|except|but|without|skip)([ ,]|$)/.test(said)) return null;  // it leaves something out
   const pool = shown().filter(p => !gone(p) && !finished(p)), hit = new Set(), stageOf = w => SEND_PART.findIndex(re => re.test(w)); let staged = false;  // staged: the last part named a stage, so "and review" is another
-  for (const part of said.split(/ ?, ?(?:and )?| and /)) {
+  const parts = said.split(/ ?, ?(?:and )?| and /);
+  for (const part of parts) {
     const some = SEND_SOME.exec(part), taken = w => arr(ui.snap.pucks).some(p => p.name.toLowerCase() === w), named = taken(part);
     if (named && (some || stageOf(part) >= 0) || some?.[2] && taken(some[2])) return null;  // a workspace called "review" or "all"
     const st = some ? some[2] == null ? null : stageOf(some[2]) : staged ? stageOf(part) : -1;
     if (some ? st === -1 || st === null && !/^(everything|all|all .*(workspaces|changes))$/.test(part) : !(st >= 0)) {
       if (some) return null;
-      for (const w of part.split(" ")) {
+      const ws = part.split(" "); if (parts.length > 1 && ws.length > 1) return null;  // names are told apart one way: "a, later b" says something about b
+      for (const w of ws) {
         const ps = pool.filter(p => p.name.toLowerCase() === w || p.mr?.iid && [`#${p.mr.iid}`, `!${p.mr.iid}`].includes(w));
         if (!ps.length || stageOf(w) >= 0 || SEND_SOME.test(w) || new Set(ps.map(fsTwin)).size > 1) return null;  // not a name, or two repos' #42: which one isn't ours to guess
         ps.forEach(p => hit.add(p));
@@ -10101,9 +10105,10 @@ function sendNamed(text){  // "send tile-cache and everything in review" → its
   return hit.size ? [...hit] : null;
 }
 function sendReply(ps, o){  // sends, and what Chief says about it in the chat
-  const {sent, asks} = runwaySend(ps, o), names = xs => [...new Set(xs.map(x => x.p.name))], held = new Set(asks.filter(x => x.trust).map(x => fsTwin(x.p))), stuck = names(asks.filter(x => x.trust)), left = asks.filter(x => !held.has(fsTwin(x.p))), qs = names(left), one = qs.length === 1, more = qs.length > 3 ? ` and ${qs.length - 3} more` : "";
+  const {sent, asks, waits} = runwaySend(ps, o), names = xs => [...new Set(xs.map(x => x.p.name))], held = new Set(asks.filter(x => x.trust).map(x => fsTwin(x.p))), stuck = names(asks.filter(x => x.trust)), left = asks.filter(x => !held.has(fsTwin(x.p))), qs = names(left), one = qs.length === 1, more = qs.length > 3 ? ` and ${qs.length - 3} more` : "";
   const also = sent ? `, and the other${sent === 1 ? " one goes" : ` ${sent} go`} then too` : "", trust = stuck.length ? trustSay(stuck) : "", and = s => ({reply: [s, trust].filter(Boolean).join(" ")});
   if (qs.length && left.every(x => x.out)) return and(`${one ? "It goes" : "They go"} once your answer is in${also}.`);
+  if (!qs.length && sent && waits) return and(`${sent === 1 ? "It goes" : "They go"} once you’ve answered what’s open.`);  // behind what an earlier send asks
   if (qs.length) return and(`${qs.slice(0, 3).join(", ")}${more} ${one ? "asks" : "ask"} you something first. ${one ? "It goes" : "They go"} once you answer${also}.`);
   return and(!sent ? trust ? "" : "Already on the Runway." : sent === 1 ? "Sent. It comes back here if it needs you." : `Sent ${sent}. They come back here if they need you.`);
 }
