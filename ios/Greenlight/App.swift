@@ -116,10 +116,11 @@ struct Root: View {
 }
 
 private extension View {
-    /// The page ends at the tab bar: its glass would show the words under it, blurred and unreadable.
+    /// Stops each page above the floating tab bar so nothing scrolls behind its glass, while keeping `fill` behind and beside the bar.
     func endAtTabBar(_ fill: Color = .canvas) -> some View {
-        overlay(alignment: .bottom) {
-            fill.frame(height: 0).background(fill, ignoresSafeAreaEdges: .bottom).accessibilityHidden(true)
-        }
+        scrollEdgeEffectHidden(true, for: .bottom)
+            .clipped()
+            .padding(.bottom, 1)
+            .background(fill)
     }
 }

@@ -211,14 +211,13 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         let above = CGRect(x: 0, y: screen.height * 0.25, width: screen.width, height: max(20, bar.minY - screen.height * 0.25 - 4))
         // Skip the top 8 pt rim of the floating Liquid Glass pill, whose bevel refracts the edge just above the bar.
         let below = CGRect(x: 0, y: bar.minY + 8, width: screen.width, height: max(10, screen.maxY - bar.minY - 8))
-        let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.40 : 0.60))
-        let to = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: down ? 0.60 : 0.40))
+        // Drag in the right margin gutter (inside the 16 pt horizontal padding) so the gesture never lands on a button or left-edge back swipe.
+        let from = app.coordinate(withNormalizedOffset: .init(dx: 0.97, dy: down ? 0.40 : 0.60))
+        let to = app.coordinate(withNormalizedOffset: .init(dx: 0.97, dy: down ? 0.60 : 0.40))
         func drag() { from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.2); RunLoop.current.run(until: .now + 1.2) }
         if down { drag() }  // anchored at the bottom: pull earlier lines under the bar first
         let before = app.screenshot().image
-        drag()
-        let after = app.screenshot().image
-        shot("tabbar-" + name)
+        var after = before
         func changed(_ rect: CGRect) -> Double {
             let a = pixels(before, rect), b = pixels(after, rect)
             XCTAssertTrue(!a.isEmpty && a.count == b.count, "\(name): couldn't crop screenshot \(rect)", line: line)
@@ -232,6 +231,12 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             }
             return Double(diff) / Double(a.count / 4)
         }
+        for _ in 0..<2 {
+            drag()
+            after = app.screenshot().image
+            if changed(above) > 0.01 { break }
+        }
+        shot("tabbar-" + name)
         XCTAssertGreaterThan(changed(above), 0.01, "\(name): page didn't scroll, so nothing was proved", line: line)
         XCTAssertLessThan(changed(below), 0.002, "\(name): scrolled content showed through or beside the tab bar", line: line)
     }
