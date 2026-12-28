@@ -213,11 +213,21 @@ import XCTest
         app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
     }
 
+    private func focusField() -> XCUIElement {
+        let input = field()
+        see(input)
+        if !app.buttons["Hide keyboard"].exists { input.tap() }
+        if !app.buttons["Hide keyboard"].waitForExistence(timeout: 3) {
+            input.tap()
+            see(app.buttons["Hide keyboard"])
+        }
+        see(app.keyboards.firstMatch)
+        return input
+    }
+
     private func verifyKeyboardHides(_ page: String, send: XCUIElement, barTop: CGFloat) throws {
         let restingMaxY = send.frame.maxY
-        field().tap()
-        see(app.buttons["Hide keyboard"])
-        see(app.keyboards.firstMatch)
+        _ = focusField()
         try until("\(page): Send clears the keyboard") { send.frame.maxY <= self.app.keyboards.firstMatch.frame.minY + 1 }
         app.buttons["Hide keyboard"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "\(page): keyboard stayed up")
@@ -241,9 +251,7 @@ import XCTest
         app.tabBars.buttons["Chief"].tap()
         title("Chief")
         func sayToChief(_ words: String) {
-            let input = field()
-            see(input)
-            input.tap()
+            let input = focusField()
             input.typeText(words)
             app.buttons["Send"].tap()
         }
