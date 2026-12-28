@@ -262,6 +262,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         check("session: a click on a stop of the line map picks its step, and a second one lets go: \(live ?? -1)", live == 5 && c.run != nil && c.run?.picked == nil)
         for voice in [false, true] {  // so short that the step opens below the fold, in the chat and in voice mode's transcript
             c.run?.picked = nil
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))  // put away while the last window still shows it
             clickLast(height: 330, voice: voice)
             let at = inSight()
             check("session: the step picked on the line map scrolls into view\(voice ? " in voice mode too" : ""): \(at)", c.run?.picked == 5 && rows().count == 1 && at.ok)
