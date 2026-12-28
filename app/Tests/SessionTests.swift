@@ -572,11 +572,16 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         w2.orderOut(nil); w2.contentView = nil
 
         // Animated mode (reduceMotion: false) also renders blue right at the injected start dot
-        let (wAnim, hAnim, repAnim) = renderDots(dark: true, reduceMotion: false) { _ in 0 }
-        var animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds)
-        let animDeadline = Date().addingTimeInterval(DotFieldWave.period * 2)  // a slow Mac can miss the first wave there: the next one starts beside it
-        while animTlBlue <= 0.25 && Date() < animDeadline { animTlBlue = blueScore(snap(hAnim), in: topLeftZone, bounds: hAnim.bounds) }
-        wAnim.orderOut(nil); wAnim.contentView = nil
+        // Only a frame drawn in the first wave's opening proves it: later, a wave from anywhere reaches this corner. A Mac too slow for that starts over.
+        var animTlBlue = 0.0
+        for _ in 0..<8 {
+            let began = Date()
+            let (wAnim, hAnim, repAnim) = renderDots(dark: true, reduceMotion: false) { _ in 0 }
+            let inTime = Date().timeIntervalSince(began) < 0.8
+            if inTime { animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds) }
+            wAnim.orderOut(nil); wAnim.contentView = nil
+            if inTime { break }
+        }
 
         // Flip dark -> light on a live RunCard hosting DotField under Reduce Motion and verify it re-inks
         c.restyle { ud.set("dark", forKey: "appearance") }; NSApp.appearance = appAppearance
