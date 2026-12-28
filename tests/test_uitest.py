@@ -597,11 +597,11 @@ def _typed(ui1: uitest.UITestSession, ws: str) -> dict:
 
 
 def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
-    """A run's steps (RunLooks.swift): dots before the first, a card stack, a time strip once a step runs long, a line map for steps at
-    the same time, the agents' screens it read, and a slim strip kept on the reply; a real click on the strip shows the step under it."""
+    """A run's steps (RunLooks.swift): dots before the first, a card stack however long a step runs, a line map for steps at the same
+    time and the agents' screens it read; a real click on the map shows the step under it."""
     n = ui.state()["chatMsgCount"]
-    runs = (("stack", "stack", ()), ("record", "stack", (1, 2)), ("parallel", "strip", (4,)), ("strip", "strip", (3,)), ("reply", "", (3,)))
-    # Phosphor has the first two looks only; "asked" and "count" are the reply to the run before them
+    runs = (("stack", "stack", ()), ("parallel", "stack", ()), ("long", "stack", ()), ("reply", "", ()))
+    # Phosphor lists its steps whatever they are; "asked" and "count" are the reply to the run before them
     new = (("think", "stack", ()), ("parallel", "line", (2, 3)), ("screens", "screens", ()), ("ask", "screens", ()), ("asked", "", ()), ("ask", "screens", ()), ("count", "", ()))
     for style, to, look, picks in [("default", *r) for r in (*new, *(r for r in runs if r[0] != "parallel"))] + [("phosphor", *r) for r in runs]:
         if to not in ("reply", "asked", "count"):  # a reply ends the run on show
@@ -609,8 +609,8 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
         assert ui.action("runDemo", to=to)["ok"]
         wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look, {style}")
         time.sleep(1.3 if look == "screens" else 0.5)  # the cards settle (drawer, 320 ms), the four windows come up 240 ms apart
-        if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two; the map's is between two stops
-            press(ui, f"click:id:{'runLine' if look == 'line' else 'runStrip'}@dashboard")
+        if picks:  # the map's middle is between two stops
+            press(ui, "click:id:runLine@dashboard")
             wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"a click on the {to} run picks one of {picks}")
         shot = shot_dir / f"chat-run-{to}{"" if style == "default" else "-" + style}.png"
         assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
@@ -632,7 +632,7 @@ def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
     landed(ui, True, "Center, at rest")
     assert ui.action("runDemo", to="off", look="default")["ok"]
     wait_state(ui, lambda s: s["chatMsgCount"] == n and not s["coreBusy"], "the chat as it was")
-    print("ok  a run shows as a card stack, then a time strip whose bars open their step, and its reply keeps the strip")
+    print("ok  a run shows as a card stack, and stays one when a step runs long")
     print("ok  dots before a run's first step, a line map for steps at the same time, and an agent's window opens its terminal")
 
 

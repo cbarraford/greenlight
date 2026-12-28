@@ -129,7 +129,7 @@ final class Core: ObservableObject {
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
-    @Published var stepInView: String?  // the step just picked on a time strip (PickedStep.place): the transcript scrolls to it
+    @Published var stepInView: String?  // the step just picked on a line map (PickedStep.place): the transcript scrolls to it
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
