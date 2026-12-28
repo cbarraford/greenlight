@@ -1857,28 +1857,41 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
         os.utime(d, (ts, ts))
         return d
 
-    stale_dead_meta = _mk("gl-uitest-dead0001-a", 120.0, meta=True)
-    stale_dead_old = _mk("gl-uitest-dead0002-b", 7200.0, meta=False)
-    building_empty = _mk("gl-uitest-b0000003-c", 120.0, meta=False)  # < max_age_secs and no meta/ui.sock
-    fresh_meta = _mk("gl-uitest-f0000004-d", 5.0, meta=True)  # within 60s grace window
-    live_pid_dir = _mk("gl-uitest-10000005-e", 7200.0, meta=True)
-    ps_failed_dir = _mk("gl-uitest-a0000006-f", 7200.0, meta=True)
-    excluded_dir = _mk("gl-uitest-e0000007-g", 7200.0, meta=True)
+    stale_dead_meta = _mk("gl-uitest-dead0001-a1b2c3d4", 120.0, meta=True)
+    stale_dead_old = _mk("gl-uitest-dead0002-b2c3d4e5", 7200.0, meta=False)
+    building_empty = _mk("gl-uitest-b0000003-c3d4e5f6", 120.0, meta=False)  # < max_age_secs and no meta/ui.sock
+    fresh_meta = _mk("gl-uitest-f0000004-d4e5f6a7", 5.0, meta=True)  # within 60s grace window
+    live_pid_dir = _mk("gl-uitest-10000005-e5f6a7b8", 7200.0, meta=True)
+    ps_failed_dir = _mk("gl-uitest-a0000006-f6a7b8c9", 7200.0, meta=True)
+    excluded_dir = _mk("gl-uitest-e0000007-a7b8c9d0", 7200.0, meta=True)
     unrelated_dir = _mk("other-tempdir-999", 7200.0, meta=True)
     shots_dir = _mk("gl-uitest-shots-1234", 7200.0, meta=False)
     backup_dir = _mk("gl-uitest-backup", 7200.0, meta=False)
 
-    nonempty_markerless = _mk("gl-uitest-dead0003-c", 7200.0, meta=False)
+    nonempty_markerless = _mk("gl-uitest-dead0003-c1d2e3f4", 7200.0, meta=False)
     (nonempty_markerless / "notes.txt").write_text("keep me")
     os.utime(nonempty_markerless, (now - 7200.0, now - 7200.0))
 
-    bogus_meta_dir = _mk("gl-uitest-dead0004-d", 7200.0, meta=False)
+    bogus_meta_dir = _mk("gl-uitest-dead0004-d1e2f3a4", 7200.0, meta=False)
     (bogus_meta_dir / "meta.json").write_text(json.dumps({"hello": "world", "root": "/some/other/dir"}))
     os.utime(bogus_meta_dir, (now - 7200.0, now - 7200.0))
 
+    # Copied backup with matching tmux_socket but contradictory root (both non-8-char and 8-char suffix) must survive.
+    copied_long_backup = _mk("gl-uitest-deadbeef-original-backup", 7200.0, meta=False)
+    (copied_long_backup / "meta.json").write_text(
+        json.dumps({"pid": 999999, "root": str(tmp_path / "gl-uitest-deadbeef-11111111"), "tmux_socket": "gl-uitest-deadbeef"}),
+    )
+    os.utime(copied_long_backup, (now - 7200.0, now - 7200.0))
+
+    copied_short_backup = _mk("gl-uitest-deadbeef-backup01", 7200.0, meta=False)
+    (copied_short_backup / "meta.json").write_text(
+        json.dumps({"pid": 999999, "root": str(tmp_path / "gl-uitest-deadbeef-22222222"), "tmux_socket": "gl-uitest-deadbeef"}),
+    )
+    os.utime(copied_short_backup, (now - 7200.0, now - 7200.0))
+
     symlink_target = tmp_path / "real-target"
     symlink_target.mkdir()
-    symlink_dir = tmp_path / "gl-uitest-c0000008-h"
+    symlink_dir = tmp_path / "gl-uitest-c0000008-h8i9j0k1"
     symlink_dir.symlink_to(symlink_target)
 
     def fake_try_pids(root_dir: Path, spare=frozenset(), sockets=(), ps_lines=None):  # noqa: ARG001
@@ -1907,7 +1920,8 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
     assert not stale_dead_meta.exists() and not stale_dead_old.exists()
     for kept in (
         building_empty, fresh_meta, live_pid_dir, ps_failed_dir, excluded_dir, unrelated_dir,
-        shots_dir, backup_dir, nonempty_markerless, bogus_meta_dir, symlink_dir, symlink_target,
+        shots_dir, backup_dir, nonempty_markerless, bogus_meta_dir, copied_long_backup, copied_short_backup,
+        symlink_dir, symlink_target,
     ):
         assert kept.exists(), f"{kept.name} should have been preserved"
 
@@ -1915,7 +1929,7 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
     batch_root = tmp_path / "batch"
     batch_root.mkdir()
     for i in range(10):
-        d = batch_root / f"gl-uitest-ba000{i:03x}-x"
+        d = batch_root / f"gl-uitest-ba000{i:03x}-x00000{i:02d}"
         d.mkdir()
         (d / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(d)}))
         old_ts = now - 7200.0
@@ -1933,7 +1947,7 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
 
     # Active reachable AF_UNIX ui.sock is preserved; once closed/unreachable, the same stale dir is pruned.
     with tempfile.TemporaryDirectory(prefix="gl-sp-", dir="/tmp") as sdir:
-        sock_root = Path(sdir) / "gl-uitest-50cc0009-i"
+        sock_root = Path(sdir) / "gl-uitest-50cc0009-i0000009"
         sock_root.mkdir()
         sock_path = sock_root / "ui.sock"
         srv = _start_unix_echo_server(sock_path, lambda req: {"ok": True, "echo": req})
@@ -1946,7 +1960,12 @@ def test_prune_stale_uitest_roots_removes_only_dead_stale_dirs(tmp_path: Path) -
                 assert uitest.prune_stale_uitest_roots(tmp_root=Path(sdir), max_age_secs=3600.0, grace_secs=60.0) == []
                 assert sock_root.exists()
         finally:
+            with contextlib.suppress(OSError):
+                srv.shutdown(socket.SHUT_RDWR)
             srv.close()
+        deadline = time.monotonic() + 2.0
+        while uitest._socket_reachable(sock_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
         with mock.patch.object(uitest, "_ps_snapshot", return_value=self_ps), mock.patch.object(
             uitest, "_try_session_pids", return_value=set()
         ):

@@ -3261,6 +3261,8 @@ assert audit.summary({"ok": True}) == "passed"
 assert audit.summary({"ok": False}) == "blocked"
 assert "malformed" in audit.summary({}).lower()
 assert "malformed" in audit.summary({"ok": "yes", "failed": []}).lower()
+assert "malformed" in audit.summary({"ok": True, "failed": {}}).lower()
+assert "malformed" in audit.summary({"ok": True, "failed": ""}).lower()
 assert audit.fresh({"stamp": "abc", "blocked": ["NoScopeCreep"], "action": "push_status", "ts": _mal_ts})
 assert audit.fresh({"new_sha": "a" * 40, "project": "org/repo", "action": "push", "ts": _mal_ts})
 assert "inconclusive" in audit.summary({"inconclusive": True, "failed": ["bad", None, 7, {"check": "diff_matches_goal"}]}).lower()

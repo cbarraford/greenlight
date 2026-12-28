@@ -6001,12 +6001,13 @@ function fsPanel(all, old){  // the selected workspace's log, or every workspace
       h("button", {type: "button", id: "fs-term", class: "btn sm", onclick: () => toBasement(p)}, "Answer in its terminal")]) : null,  // the sheet, open on any workspace, is the one box: never two with the same ids
     ...fsTrail(p, all)], old);
 }
+const fsFlowSig = f => f ? [f.state || "", arr(f.windows), f.published || 0, f.unpublished_since || 0, f.attempts || 0, num(f.repeats)] : null;
 function fsPanelSig(all){
   const min = Math.floor(Date.now() / 60000);
   const p = ui.fsSel && fsFind(ui.fsSel, all);
   if (!p) {
     return JSON.stringify(["fleet", min, !!ui.fsLogOpen, ui.fsFWin || "", searching(), !!ui.answering, ui.snap?.max_concurrent_agents ?? null,
-      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0, x.full_send_flow || null,
+      all.map(x => [x.name, x.state, x.step || "", x.full_send_status || "", x.full_send_since || 0, fsFlowSig(x.full_send_flow),
         x.agent?.state || "", x.agent?.type || "", x.agent?.since || 0, x.agent?.run_since || 0, x.agent?.idle_h ?? null,
         x.asked?.id || "", x.asked?.ts || 0, asking(x), asking(x) ? agentAsk(x) : "", x.why || "", x.mr?.ref || "", onGithub(x),
         arr(x.steps), arr(x.activity)])]);
@@ -6014,7 +6015,7 @@ function fsPanelSig(all){
   const askSt = askOf(p), pa = p.asked ? ui.pingAns[p.asked.id] : null, fw = ui.fsWrite[p.name];
   const wpCopied = ui.copiedSid && ui.copiedSid.key === `wp:${p.name}` ? [ui.copiedSid.text, ui.copiedSid.kind] : null;
   return JSON.stringify(["ws", min, !!ui.fsLogOpen, !!ui.fsLegend, fsId(p), p.state, p.step || "", p.full_send_since || 0, p.full_send_status || "",
-    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? [agentAsk(p), askerOf(p)] : "", p.full_send_flow || null,
+    fsWhere(p), onGithub(p), fsNeeds(p), fsGlyph(p), p.asked || null, asking(p), asking(p) ? [agentAsk(p), askerOf(p)] : "", fsFlowSig(p.full_send_flow),
     !!ui.answering, !!ui.afull, ui.fsFilter, ui.fsWin || "", ui.fsRanges[fsId(p)] || null, ui.fsCardWin || null, wpCopied,
     askSt ? [!!askSt.loading, !!askSt.suggesting, !!askSt.sending, !!askSt.sent, !!askSt.failed, askSt.err || "", askSt.draft || "", askSt.resp || null, askSt.chat || null, askSt.b || null] : null,
     pa ? [!!pa.sending, pa.draft || ""] : null,
@@ -6453,7 +6454,7 @@ function runwaySig(s){
       open.ps.map(q => [rwyHostKey(q), goalTitle(q), q.mr?.iid || 0, q.mr?.ref || "", open.part.get(q)?.say || "", open.chief.includes(q)]),
       openP ? [openP.name, openP._runHost || "", openP.path || "", openP.resume || null, basementTip(openP)] : null,
       openOf ? [openOf._runHost || "", openOf.full_send_status || "", openOf.asked || null, openOf.why || "",
-        asksYou(openOf), asking(openOf) ? agentAsk(openOf) : "", openOf.full_send_flow || null, arr(openOf.activity)] : null,
+        asksYou(openOf), asking(openOf) ? agentAsk(openOf) : "", fsFlowSig(openOf.full_send_flow), arr(openOf.activity)] : null,
       openP ? trailAsks(openP, open).map(x => [x.own, x.it === (find ? null : ask), rwyAskSig(x.it, open, now)]) : null,
       fsPucks().map(x => [x.name, arr(x.activity).length])] : null,
     backEl ? [ui.rwyBack?.title, ui.rwyBack?.ks] : null,
@@ -6521,7 +6522,7 @@ function renderRunway(main, keep, liveRwy){  // returns where to leave the scrol
       undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
       tucked ? null : h("ul", {}, some.map(r => rwyMergedEl(r, merged))),
       merged.length > 10 && !find && !tucked ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: rwyToggle("rwy-all", () => { ui.rwyAll = !ui.rwyAll })}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null,
-      find && merged.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-merged", class: "btn quiet sm", "aria-label": allMergedMatches ? "Show fewer matching merged changes" : `Show all ${merged.length} matching merged changes`, "aria-expanded": String(allMergedMatches), onclick: rwyToggle("rwy-all-merged", () => { ui.rwyMatchAll.merged = !allMergedMatches })}, allMergedMatches ? "Show fewer matches" : `Show all ${merged.length} matches`) : null) : null,
+      find && merged.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-merged", class: "btn quiet sm", "aria-label": allMergedMatches ? "Show fewer matches in merged changes" : `Show all ${merged.length} matches in merged changes`, "aria-expanded": String(allMergedMatches), onclick: rwyToggle("rwy-all-merged", () => { ui.rwyMatchAll.merged = !allMergedMatches })}, allMergedMatches ? "Show fewer matches" : `Show all ${merged.length} matches`) : null) : null,
     rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: rwyToggle("rwy-goals", () => { if (!shut && /^g:/.test(ui.goal || "")) { ui.goal = ui.goalAway = null; scheduleDashSave() } ui.rwyGoals = shut })}, shut ? "Hand some over…" : "Hide"))) : null,
     rows.length && !shut ? h("table", {class: "rwyt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "rwyc-done"}, "Done"), h("th", {scope: "col", class: "rwyc-by"}, "Driven by"), h("th", {scope: "col", class: "rwyc-at"}, "Moved"))),
       h("tbody", {}, rows.flatMap(g => rwyGoalEl(g, now, find ? null : ask)))) : T || rows.length || find && hits ? null : runwayEmpty(),
@@ -6532,7 +6533,7 @@ function renderRunway(main, keep, liveRwy){  // returns where to leave the scrol
         h("button", {type: "button", id: "rwy-ch-" + i, class: "btn quiet sm", "aria-label": `Change… ${short(String(e.summary || ""), 80)}`, onclick: () => goalAsk(p, `Change this decision: ${e.summary}`,
           `I may want to change something you decided on your own for workspace ${p.name}. Tell me what the other choices were and what changing it would undo, then ask me which one I want. Don't change anything yet.`,
           `What you decided: "${e.summary}". ${e.detail || ""}`)}, "Change…")))) : null,
-      find && calls.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-calls", class: "btn quiet sm", "aria-label": allCallMatches ? "Show fewer matching decisions" : `Show all ${calls.length} matching decisions`, "aria-expanded": String(allCallMatches), onclick: rwyToggle("rwy-all-calls", () => { ui.rwyMatchAll.calls = !allCallMatches })}, allCallMatches ? "Show fewer matches" : `Show all ${calls.length} matches`) : null) : null);
+      find && calls.length > RWY_MATCH_CAP ? h("button", {type: "button", id: "rwy-all-calls", class: "btn quiet sm", "aria-label": allCallMatches ? "Show fewer matches in Chief's decisions" : `Show all ${calls.length} matches in Chief's decisions`, "aria-expanded": String(allCallMatches), onclick: rwyToggle("rwy-all-calls", () => { ui.rwyMatchAll.calls = !allCallMatches })}, allCallMatches ? "Show fewer matches" : `Show all ${calls.length} matches`) : null) : null);
   nextRwy._rwySig = rwySig;
   if (liveRwy) main.replaceChildren(nextRwy); else main.append(nextRwy);
   return open && away ? away.top : keep;

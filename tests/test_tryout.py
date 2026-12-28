@@ -1685,8 +1685,8 @@ def test_local_gc_prunes_stale_uitest_tempdirs(isolated_env, tmp_path):
 
     fake_tmp = tmp_path / "tmp"
     fake_tmp.mkdir()
-    stale = fake_tmp / "gl-uitest-deadbeef-1"
-    fresh = fake_tmp / "gl-uitest-cafebabe-2"
+    stale = fake_tmp / "gl-uitest-deadbeef-a1b2c3d4"
+    fresh = fake_tmp / "gl-uitest-cafebabe-e5f6a7b8"
     stale.mkdir()
     fresh.mkdir()
     (stale / "meta.json").write_text(json.dumps({"pid": 999999, "root": str(stale)}))

@@ -2703,7 +2703,9 @@ def summary(res):
         return f"the audit couldn't run ({res['error']})"
     if failed := _failures(res.get("failed")):
         return failed
-    if res.get("ok") is True and not res.get("failed"):
+    raw_failed = res.get("failed")
+    no_failed = "failed" not in res or (isinstance(raw_failed, list | tuple) and not raw_failed)
+    if res.get("ok") is True and no_failed:
         return "passed"
     if res.get("ok") is False:
         return "blocked"

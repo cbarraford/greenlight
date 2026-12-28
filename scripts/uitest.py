@@ -1633,7 +1633,7 @@ def _reap_session_processes(
 
 STALE_UITEST_GRACE_SECS = 60.0
 STALE_UITEST_MAX_AGE_SECS = 3600.0
-_UITEST_ROOT_RE = re.compile(r"^(gl-uitest-[0-9a-f]{8})-")
+_UITEST_ROOT_RE = re.compile(r"^(gl-uitest-[0-9a-f]{8})-[a-z0-9_]{8}$")
 
 
 def _socket_reachable(sock_path: Path) -> bool:
@@ -1671,13 +1671,18 @@ def _has_uitest_marker(entry: Path, sid_prefix: str) -> bool:
         with contextlib.suppress(OSError, ValueError):
             parsed = json.loads(meta_path.read_text())
             if isinstance(parsed, dict):
+                if "root" in parsed:
+                    raw_root = parsed["root"]
+                    if not isinstance(raw_root, str) or not raw_root:
+                        return False
+                    try:
+                        if Path(raw_root).resolve() != entry.resolve():
+                            return False
+                    except OSError:
+                        return False
+                    return True
                 if parsed.get("tmux_socket") == sid_prefix:
                     return True
-                raw_root = parsed.get("root")
-                if isinstance(raw_root, str) and raw_root:
-                    with contextlib.suppress(OSError):
-                        if Path(raw_root).resolve() == entry.resolve():
-                            return True
     sock_path = entry / "ui.sock"
     with contextlib.suppress(OSError):
         if stat.S_ISSOCK(os.lstat(sock_path).st_mode):

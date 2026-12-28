@@ -12777,21 +12777,21 @@ test("Runway search caps long lists, caches sayField, ellipsizes next question, 
     await p.click("#rwy-all-merged");
     assert.equal(await p.locator("#rwy-merged li.rwym").count(), 62);
     assert.equal(await p.evaluate(() => document.activeElement?.id), "rwy-all-merged");
-    assert.equal(await p.getAttribute("#rwy-all-merged", "aria-label"), "Show fewer matching merged changes");
+    assert.equal(await p.getAttribute("#rwy-all-merged", "aria-label"), "Show fewer matches in merged changes");
     assert.equal(await p.textContent("#rwy-all-merged"), "Show fewer matches");
     await p.click("#rwy-all-calls");
     assert.equal(await p.locator(".rwycalls li").count(), 62);
     assert.equal(await p.evaluate(() => document.activeElement?.id), "rwy-all-calls");
-    assert.equal(await p.getAttribute("#rwy-all-calls", "aria-label"), "Show fewer matching decisions");
+    assert.equal(await p.getAttribute("#rwy-all-calls", "aria-label"), "Show fewer matches in Chief's decisions");
     assert.equal(await p.textContent("#rwy-all-calls"), "Show fewer matches");
     await p.fill("#q", "zebra ");
     await p.fill("#q", "zebra");  // same trimmed query keeps expansion; new query resets it
     await p.fill("#q", "Merged zebra");
     assert.equal(await p.locator("#rwy-merged li.rwym").count(), 50, "new search query resets match-all expansion");
-    assert.equal(await p.getAttribute("#rwy-all-merged", "aria-label"), "Show all 62 matching merged changes");
+    assert.equal(await p.getAttribute("#rwy-all-merged", "aria-label"), "Show all 62 matches in merged changes");
     assert.equal(await p.textContent("#rwy-all-merged"), "Show all 62 matches");
     await p.fill("#q", "zebra");
-    assert.equal(await p.getAttribute("#rwy-all-calls", "aria-label"), "Show all 62 matching decisions");
+    assert.equal(await p.getAttribute("#rwy-all-calls", "aria-label"), "Show all 62 matches in Chief's decisions");
     assert.equal(await p.textContent("#rwy-all-calls"), "Show all 62 matches");
     // sayField caches per ui.snap without re-tokenizing on repeated queries.
     const cachedSameRef = await p.evaluate(() => sayField("Alpha zebra", true) === sayField("Alpha zebra", true));
