@@ -403,3 +403,48 @@ def test_peer_host_answer_over_ssh_loopback_broadcasts_outbox(git_repo):
         assert any(ev.get("resolve_record") == rid and ev.get("answered") == "Leave it" for ev in peer_outbox)
         # Peer's phone API also stops listing it immediately.
         assert json.loads(beta.py("import json, phone_answers; print(json.dumps(phone_answers.questions()))")) == []
+
+
+# (Chief's reply, the question's text as the app keeps and quotes it: StageProtocol.swift's takeCount and body(count:))
+_COUNTED = [
+    ("[count: 12 open PRs]\nOptions: Review them | Later\n[hexes:]", "12 open PRs"),
+    ("Options: Review them | Later\n[count: 12 open PRs]\n[hexes:]", "12 open PRs"),
+    ("[count: 1,204 tests]\nOptions: Run | Skip", "1,204 tests"),
+    ("[count: 3 spaces need you]\nWant me to open the first?\nOptions: Yes | Later\n[hexes: a]", "Want me to open the first?"),
+    ("Run it?\n```\n[count: 3 left]\n```\nOptions: Yes | No", "Run it?\n```\n[count: 3 left]\n```"),
+    ("[count: 12 open PRs]\nOptions: Review | Later\n[screen]\nTwo are red.", "Two are red."),
+    ("Which one?\n[screen]\n[count: 2 red]\nBoth on CI.\nOptions: a | b", "2 red\nBoth on CI.\n\nWhich one?"),
+    ("[count: 12 open PRs]\n[screen]\nOptions: Review | Later", "12 open PRs"),
+    ("[count: 1,204 tests]\nOptions: Run | Skip\n[screen]\nTwo failed.\n```stage\n{}\n```", "Two failed."),
+    ("[count: 1,204 tests]\nOptions: Run | Skip\n[screen]\nTwo failed.\n```stage\n{", "1,204 tests\n\nTwo failed."),
+    ("Run it?\nOptions: Yes | No\n[count: 12", "Run it?"),
+    ("Run it?\nOptions: Yes | No\n[hexes: a]\n[count: 3 left]\n[chat: reset]", "Run it?"),
+]
+
+
+@pytest.mark.parametrize(("reply", "shown"), _COUNTED)
+def test_a_counted_question_is_recorded_as_the_app_quotes_it(env, reply, shown):
+    """The count's marker isn't in the text the app quotes back, so it can't be in the record: the answer must settle and retire it."""
+    first = decisions.asked(chat.asked_question(reply), via="chat", infer_ws=False)
+    rid = decisions.asked(chat.asked_question(reply), via="chat", infer_ws=False)
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [rid], "the repeat supersedes the first"
+    heard = decisions.heard(f'(Replying to your chat question #1@{rid}: "{shown}")\nGo on')
+    assert heard and heard["id"] == rid and heard["answer"] == "Go on"
+    assert first != rid and any(e.get("resolve_record") == rid and e.get("answered") == "Go on" for e in _outbox(env))
+
+
+def test_a_reply_that_is_only_a_count_asks_nothing():
+    assert chat.asked_question("[count: 12 open PRs]\n[hexes:]") is None
+
+
+@pytest.mark.parametrize("after", ["\n", "\n[hexes: a]", "\n[screen]\nTwo are red."])
+def test_a_cut_count_with_a_line_after_it_hides_the_options_as_in_the_app(after):
+    assert decisions.split_options(chat.asked_question("Run it.\nOptions: Yes | No\n[count: 12" + after) or "")[1] == []
+
+
+@pytest.mark.parametrize("tail", [" " * 50_000 + "[hexes:]", " " * 50_000 + "[count: 2]", "```stage\n" + "stage " * 20_000, "[open: x]\n" * 200 + "[count: 2]"])
+def test_a_counted_reply_with_a_long_run_at_its_end_is_read_quickly(tail):
+    started = time.perf_counter()
+    assert chat.asked_question("[count: 2]\nReview?\nOptions: Yes | No\n" + tail) == "Review?\nOptions: Yes | No"
+    assert chat.asked_question("[open: x]\n" * 200 + "Go?") is not None
+    assert time.perf_counter() - started < 5

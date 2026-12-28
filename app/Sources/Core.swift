@@ -2264,6 +2264,7 @@ final class Core: ObservableObject {
                 r.steps[i].ok = j["ok"] as? Bool ?? true
                 r.steps[i].out = j["out"] as? String ?? ""
                 r.steps[i].end = Date()
+                r.steps[i].screens = (j["screens"] as? [[String: Any]])?.compactMap(AgentScreen.init)
                 let out = j["full"] as? String ?? r.steps[i].out, ok = r.steps[i].ok == true
                 log(.chief, name, ok ? .output : .failed, "\(ok ? "" : "failed · ")\(fmt(Date().timeIntervalSince(r.steps[i].start)))" + (out.isEmpty ? " · no output" : "\n" + out))
             }
@@ -2354,8 +2355,9 @@ final class Core: ObservableObject {
         }
         var st = staged(text)
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
-        let parts = st.parts, body = st.shown.isEmpty ? "(no reply)" : parts.shown, options = parts.options  // the transcript: the gist, then any [screen] detail
-        let gist = parts.detail == nil ? body : parts.gist
+        let parts = st.parts, options = parts.options, count = ok && !r.stopping ? st.count : nil
+        let body = st.body(count: count)  // the transcript: the gist, then any [screen] detail
+        let gist = parts.detail == nil ? body : parts.gist.isEmpty ? count ?? "" : parts.gist
         let spoken = st.questionExpired ? [gist, Staged.expiredQuestionNotice].filter { !$0.isEmpty }.joined(separator: "\n\n") : gist
         if !r.stopping && ok { voice.finished(st, spoken, detail: parts.detail) }
         else if !r.watch && !r.checkIn {  // a failure says the gist, never the detail
@@ -2364,6 +2366,7 @@ final class Core: ObservableObject {
         let onChat = sameHost(r.runHost, chatHost)
         let m = r.reply(body, ok: ok)
         m.options = options
+        m.count = count
         m.questionExpired = st.questionExpired
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
@@ -2409,7 +2412,7 @@ final class Core: ObservableObject {
                 if retired { onQuestionsChanged() }
             }
         }
-        if ok && !r.stopping && !parts.shown.isEmpty {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
+        if ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)
             picks += 1
             let n = picks
             light([], false)

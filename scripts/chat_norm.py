@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import shlex
 import sys
 import time
 from typing import Any
@@ -164,10 +165,137 @@ def clip(s, n=4000, tail=False):
     return "…" + s[-(n - 1):] if tail else s[: n - 1] + "…"
 
 
+SCREEN_TALK = {"grep", "rg", "git", "gh", "glab", "sed", "awk", "echo", "printf", "cat", "head", "tail", "ls", "find"}  # these only name a call
+HEREDOC = re.compile(r"(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)(\n.*?)^[ \t]*\3[ \t]*$", re.S | re.M)
+COMMENT = re.compile(r"""('[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?:^|(?<=\s))#[^\n]*""", re.S | re.M)
+JSON_ROW = re.compile(r'\A\s*\{\s*"error": |^[ \t]*"(?:terminal|handle|pane_id|tail|draft)": |^[ \t]*"text": ".*"\s*\}\s*\Z', re.M)  # a cut read's JSON, or its error
+RUN_BY_SHELL = re.compile(  # what comes before a heredoc of commands
+    r"""(?:^|[\s/'"])(?:sh|bash|zsh)(?:\s+-\S+)*['"]?\s*$|^\s*ssh(?:\s+-(?:[opilJF]\s*)?\S+)*\s+[^\s'"-]\S*\s*$""")
+JSON_START = re.compile(r"^[ \t]*(?=\{)", re.M)
+SCREEN_ID = re.compile(r"(?<![\w/])mc-\w+(?:-\w+)*(?!\w|\.[a-z])|(?<![\w%])%\d+\b")
+SCREEN_RULE = re.compile(r"[\s─━═╭╮╰╯│┃|]*(?:[❯›>][\s─━═╭╮╰╯│┃|]*)?")  # a box's edge, or an empty input row
+SCREENS_MAX, SCREEN_ROWS, SCREEN_COLS, SCREEN_TAIL = 6, 12, 200, 200
+
+
+def _heredoc(m):
+    """A heredoc without its body, unless a shell runs it."""
+    return m[1] + (m[4] if RUN_BY_SHELL.search(re.split(r"[;|&(]", m.string[:m.start()].rsplit("\n", 1)[-1])[-1]) else "")
+
+
+def _shell_text(cmd):
+    """A shell command without its comments and the heredocs it only passes on."""
+    return COMMENT.sub(lambda m: m[1] or "", HEREDOC.sub(_heredoc, cmd).replace("\\\n", " "))
+
+
+def _screen_calls(cmd):
+    """The calls in a shell command that read an agent's screen, each as its words. Quoted text and a heredoc only name one, except
+    what ssh or `bash -c` runs."""
+    lex = shlex.shlex(_shell_text(cmd), posix=True, punctuation_chars=";|&()\n")
+    lex.whitespace, lex.commenters, lex.whitespace_split = " \t\r", "", True
+    calls: list[list[str]] = [[]]
+    try:
+        for word in lex:
+            if word.strip(";|&()\n") and word not in ("do", "then", "else"):
+                calls[-1].append(word)
+            else:
+                calls.append([])
+    except ValueError:  # an open quote: not a command to read anything into
+        return []
+    found: list[list[str]] = []
+    shown = False
+    for words in filter(None, calls):
+        names, had = [os.path.basename(w) for w in words], len(found)
+        if names[0] in SHELLS | {"ssh"}:
+            found += _screen_calls(words[-1] if " " in words[-1] else " ".join(words[1:]))  # ssh joins its words too
+        elif names[0] not in SCREEN_TALK and ("capture-pane" in names and "tmux" in names or "capture" in names and {"pane.py", "pane"} & set(names)
+                                              or " ade terminal read " in f" {' '.join(words)} "):
+            found.append(words)
+        shown = shown or len(found) > had and not any(w.startswith((">", "1>")) for w in words)
+    return found if shown else []  # all sent to a file: what the command printed is something else
+
+
+def _screen_id(row):
+    ids = SCREEN_ID.findall(row)
+    return next((i for i in ids if i.startswith("mc-")), ids[0] if ids else "")
+
+
+def _json_screens(out):
+    """The screens in what `ade terminal read` and `pane.py capture --json` print, one JSON object each, whatever is printed around them."""
+    found, at, dec = [], 0, json.JSONDecoder()
+    while m := JSON_START.search(out, at):
+        try:
+            d, at = dec.raw_decode(out, m.end())
+        except ValueError:
+            at = m.end() + 1
+            continue
+        t = d["terminal"] if isinstance(d.get("terminal"), dict) else d
+        rows = t.get("tail") if t is not d else t.get("text")
+        sid = _screen_id(f"{t.get('session') or ''} {t.get('pane_id') or t.get('handle') or ''}")
+        if sid and isinstance(rows, (str, list)):
+            found.append((sid, rows.split("\n") if isinstance(rows, str) else [str(r) for r in rows]))
+    return found
+
+
+def _split_screens(cmd, out):
+    """What a call printed, as (session, rows) per screen: one screen when the command names one session, else a loop's
+    screens, each under the header it echoes (`== mc-1a2b3c4d`). A screen nothing names is left out."""
+    calls = _screen_calls(cmd)
+    as_json = {"capture-pane" not in c and ("read" in c or "--json" in c) for c in calls}
+    if as_json == {True, False}:
+        return []  # a plain screen may show such JSON itself: nothing says which is which
+    if as_json == {True} and ((found := _json_screens(out)) or JSON_ROW.search(out)):
+        return found  # none in what head or tail cut; jq may print its rows alone, though
+    if not calls:
+        return []
+    named = [SCREEN_ID.findall(" ".join(c)) for c in calls]
+    ids = {i for n in named for i in n} if all(named) else set(SCREEN_ID.findall(_shell_text(cmd)))  # those it reads, and a loop's list
+    rows = out.split("\n")
+    if len(ids) == 1:
+        return [(ids.pop(), rows)]
+    parts: list[tuple[str, list[str]]] = []
+    for row in rows:
+        sid = _screen_id(row) if row[:1] in ("=", "-", "#", "*", "[", ">") and len(row) <= 120 else ""
+        if sid and (not ids or sid in ids):
+            parts.append((sid, []))
+        elif parts and not parts[-1][1] and (sid := _screen_id(row)).startswith("mc-") and row.strip() == sid:
+            parts[-1] = (sid, [])  # `== %176`, then its session's name
+        elif parts:
+            parts[-1][1].append(row)
+    return parts
+
+
+def screens_read(cmd, out):
+    """The agents' screens a call read, for the app's windows (RunLooks.swift): [{id, text: its last rows, ask: what it asks the user}].
+    ponytail: only what the call itself printed; a screen it cut with grep or head may show no question."""
+    import ade_common  # noqa: PLC0415 - only a turn that reads a screen pays for the prompt parsers
+    seen: dict[str, dict[str, str]] = {}
+    for sid, raw in _split_screens(cmd, out):
+        # a capture with colours: a dim suggestion in the input box isn't typed text, so screen_line drops it
+        rows = [clip(ade_common.screen_line(r).rstrip(), SCREEN_COLS) for r in "\n".join(raw).rstrip().split("\n")[-SCREEN_TAIL:]]
+        state: dict[str, Any] = {}
+        with contextlib.suppress(Exception):  # another CLI's screen, cut anywhere: a window is never worth the turn
+            state = ade_common.screen_state(rows)
+        full = [r for r in rows if r.strip()]
+        body = [r for r in full[:ade_common.footer_start(full)] if not SCREEN_RULE.fullmatch(r)][-SCREEN_ROWS:]
+        if not body:
+            continue
+        ask = ""
+        if state.get("state") == "waiting_for_user":
+            ask = (state.get("ask") or {}).get("text") or next((r.strip(" ⏺●•│") for r in reversed(body) if r.rstrip(" │").endswith("?")), "") or "Waiting for an answer"
+        seen[sid] = {"id": sid, "text": "\n".join(body), "ask": short(ask, 200)}
+    kept = sorted(seen, key=lambda k: bool(seen[k]["ask"]))[-SCREENS_MAX:]  # over the limit, one that asks stays before a newer one that doesn't
+    return [s for k, s in seen.items() if k in kept]
+
+
+def shell_command(name, inp):
+    """The command a shell tool's call runs; "" for every other tool."""
+    return inp["command"] if name in ("Bash", "bash") and isinstance(inp.get("command"), str) else ""
+
+
 def full_input(name, inp):
     """A tool call's whole input for verbose activity."""
-    if name in ("Bash", "bash") and isinstance(inp.get("command"), str):
-        return clip(inp["command"])
+    if cmd := shell_command(name, inp):
+        return clip(cmd)
     return clip(json.dumps(inp, ensure_ascii=False)) if inp else ""
 
 
@@ -253,6 +381,7 @@ class Norm:
         self.text = ""
         self.reply = None
         self.cmds: dict[str, str] = {}
+        self.reads: dict[Any, str] = {}  # the steps going now that read agents' screens: id -> the command
         self.shells: dict[str, dict[str, Any]] = {}
         self.running: list[tuple[Any, str]] = []
         self.musing = None
@@ -272,7 +401,15 @@ class Norm:
         self.resumed = ""  # the session this run was asked to resume
         self.notice = ""  # agy's last error event: it may go on after one, so only a run that ends with no reply and no work done failed by it
 
-    def more(self, e, **kw):
+    def more(self, e, shell="", **kw):
+        """A step's event, with the agents' screens it read (`shell`: the command it runs), and verbose activity's `input` or `full`."""
+        if _screen_calls(shell):
+            self.reads[e["id"]] = shell
+        elif "full" in kw:
+            cmd, out = self.reads.pop(e["id"], ""), str(kw["full"] or "")
+            if cmd and e["ok"] and (screens := screens_read(cmd, out)):
+                e["screens"] = screens
+            kw["full"] = clip(out, tail=True)
         if self.verbose:
             e.update({k: v for k, v in kw.items() if v})
         return e
@@ -394,7 +531,7 @@ class Norm:
                 self.cmds[cid] = inp.get("command") or ""
                 title, detail = step_title(cname, inp)
                 out.append(self.more({"e": "step", "id": cid, "title": short(title, 80), "detail": short(detail), "call": call(cname, inp)},
-                                     input=full_input(cname, inp)))
+                                     shell=shell_command(cname, inp), input=full_input(cname, inp)))
                 if cname == "TodoWrite" and not d.get("parent_tool_use_id"):
                     out += self.todos(inp.get("todos"))
             elif c.get("type") == "text":
@@ -431,7 +568,7 @@ class Norm:
                     res = c.get("content")
                     if isinstance(res, list):
                         res = " ".join(x.get("text", "") for x in res if isinstance(x, dict))
-                    out.append(self.more({"e": "step_done", "id": c.get("tool_use_id"), "ok": not c.get("is_error"), "out": short(res or "", 120)}, full=clip(res, tail=True)))
+                    out.append(self.more({"e": "step_done", "id": c.get("tool_use_id"), "ok": not c.get("is_error"), "out": short(res or "", 120)}, full=res))
             return out
         if t == "result":
             return self._claude_result(d)
@@ -454,10 +591,10 @@ class Norm:
             if not it.get("command") or it.get("id") is None:
                 return []
             cmd = str(it["command"]).split(" -lc ", 1)[-1].strip("'")
-            return [self.more({"e": "step", "id": it["id"], "title": cmd_title(cmd), "detail": short(cmd), "call": f"Bash({short(cmd, 100)})"}, input=clip(cmd))]
+            return [self.more({"e": "step", "id": it["id"], "title": cmd_title(cmd), "detail": short(cmd), "call": f"Bash({short(cmd, 100)})"}, shell=str(it["command"]), input=clip(cmd))]
         if t == "item.completed" and itype == "command_execution":
             return [self.more({"e": "step_done", "id": it.get("id"), "ok": it.get("exit_code") == 0, "out": short(it.get("aggregated_output") or "", 120)},
-                              full=clip(it.get("aggregated_output"), tail=True))]
+                              full=it.get("aggregated_output"))]
         if t == "item.completed" and itype == "reasoning":
             return self.think(it.get("text") or "")
         if t == "item.completed" and itype == "agent_message":
@@ -516,8 +653,8 @@ class Norm:
             title, detail = step_title(pt.get("tool", "tool").capitalize(), st.get("input") or {})
             res = str(st.get("output") or st.get("error") or "")
             out += [self.more({"e": "step", "id": pt.get("id"), "title": short(st.get("title") or title, 80), "detail": short(detail)},
-                              input=full_input(pt.get("tool", ""), st.get("input") or {})),
-                    self.more({"e": "step_done", "id": pt.get("id"), "ok": st.get("status") == "completed", "out": short(res, 120)}, full=clip(res, tail=True))]
+                              shell=shell_command(pt.get("tool", ""), st.get("input") or {}), input=full_input(pt.get("tool", ""), st.get("input") or {})),
+                    self.more({"e": "step_done", "id": pt.get("id"), "ok": st.get("status") == "completed", "out": short(res, 120)}, full=res)]
             if pt.get("tool") == "todowrite":
                 out += self.todos((st.get("input") or {}).get("todos"))
         elif t == "text":
@@ -557,10 +694,10 @@ class Norm:
             name = GEMINI_TOOLS.get(name, name)
             title, detail = step_title(name, inp)
             out.append(self.more({"e": "step", "id": d.get("tool_id"), "title": short(title, 80), "detail": short(detail), "call": call(name, inp)},
-                                 input=full_input(name, inp)))
+                                 shell=shell_command(name, inp), input=full_input(name, inp)))
         elif t == "tool_result":
             r = str(d.get("output") or (d.get("error") or {}).get("message") or "")
-            out.append(self.more({"e": "step_done", "id": d.get("tool_id"), "ok": d.get("status") == "success", "out": short(r, 120)}, full=clip(r, tail=True)))
+            out.append(self.more({"e": "step_done", "id": d.get("tool_id"), "ok": d.get("status") == "success", "out": short(r, 120)}, full=r))
         elif t == "error" and d.get("severity") != "error":
             out.append({"e": "status", "text": short(d.get("message", ""), 80)})
         elif t == "error":
@@ -662,11 +799,12 @@ class Norm:
         ident = f"agy-{step.get('step_index')}"
         if step.get("state") == "ACTIVE":
             return [self.more({"e": "step", "id": ident, "title": short(title, 80), "detail": short(detail or json.dumps(args)),
-                               "call": call("Bash" if name == "run_command" else name, args)}, input=clip(json.dumps(args)))]
+                               "call": call("Bash" if name == "run_command" else name, args)},
+                              shell=str(args.get("command") or "") if name == "run_command" else "", input=clip(json.dumps(args)))]
         if step.get("state") in ("DONE", "ERROR"):
             result = str(info.get("output") or info.get("error") or "")
             ok = step.get("state") == "DONE" and not info.get("error") and (name != "run_command" or "exited with code 0" in result.lower())
-            return [self.more({"e": "step_done", "id": ident, "ok": ok, "out": short(result, 120)}, full=clip(result, tail=True))]
+            return [self.more({"e": "step_done", "id": ident, "ok": ok, "out": short(result, 120)}, full=result)]
         return []
 
     def agy(self, d):
@@ -735,11 +873,11 @@ class Norm:
         elif t == "tool_execution_start":
             title, detail = step_title(d.get("toolName", "tool").capitalize(), d.get("args") or {})
             out.append(self.more({"e": "step", "id": d.get("toolCallId"), "title": short(title, 80), "detail": short(detail)},
-                                 input=full_input(d.get("toolName", ""), d.get("args") or {})))
+                                 shell=shell_command(d.get("toolName", ""), d.get("args") or {}), input=full_input(d.get("toolName", ""), d.get("args") or {})))
         elif t == "tool_execution_end":
             r = d.get("result")
             r = " ".join(c.get("text", "") for c in r.get("content", []) if isinstance(c, dict)) if isinstance(r, dict) else str(r or "")
-            out.append(self.more({"e": "step_done", "id": d.get("toolCallId"), "ok": not d.get("isError"), "out": short(r, 120)}, full=clip(r, tail=True)))
+            out.append(self.more({"e": "step_done", "id": d.get("toolCallId"), "ok": not d.get("isError"), "out": short(r, 120)}, full=r))
         elif t == "agent_end":
             err = getattr(self, "error", None)
             out.append({"e": "done", "ok": not err, "text": err or self.text, "context": self.context, "window": None, "ms": None})

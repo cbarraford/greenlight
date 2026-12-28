@@ -285,13 +285,13 @@ def test_runner_helpers():
     ev3 = runner.clean_error_event(norm, "codex", {"type": "error", "message": "Reconnecting 1"}, chat_dir="/tmp", without_paths_fn=lambda *_: "Reconnecting 1")
     assert ev3["message"] == "Reconnecting 1"
 
-    raw = [{"e": "step", "id": "1"}, {"e": "step_done", "id": "1", "out": "secret", "full": "all"}]
+    raw = [{"e": "step", "id": "1"}, {"e": "step_done", "id": "1", "out": "secret", "full": "all", "screens": [{"id": "%1", "text": "secret", "ask": ""}]}]
     priv: set[str] = set()
     runner.mask_attachment_events(
         raw, True, [], priv,
         chat_dir="/tmp", mentions_fn=lambda *_: True, hide_fn=lambda *_: None, hidden_text="[HIDDEN]",
     )
-    assert raw[1]["out"] == "[HIDDEN]" and "full" not in raw[1]
+    assert raw[1]["out"] == "[HIDDEN]" and "full" not in raw[1] and "screens" not in raw[1]
 
     assert runner.agent_title({"prompt": "/goal <pasted_content>x</pasted_content>Fix bug\nmore"}, short_fn=lambda s, n: s[:n]) == "xFix bug"
     assert runner.event_ended('{"e": "start"}\n{"e": "done", "ok": true}\n') is True

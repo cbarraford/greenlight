@@ -37,6 +37,17 @@ func fallbackAfterPrimaryChange(from old: String, to new: String, fallback: Stri
     new != "local" && new == fallback ? (old == "local" ? "" : old) : fallback
 }
 
+/// An agent's screen as a step of Chief's read it (chat_norm.py's screens_read): its session, its last rows, what it asks the user.
+struct AgentScreen: Codable, Equatable, Identifiable {
+    let id: String, text: String, ask: String
+    var opens: Bool { !id.hasPrefix("%") }  // a bare tmux pane: no page knows it by its number, so there's nothing to open
+    init(id: String, text: String, ask: String = "") { self.id = id; self.text = text; self.ask = ask }
+    init?(_ j: [String: Any]) {
+        guard let id = j["id"] as? String, let text = j["text"] as? String else { return nil }
+        self.init(id: id, text: text, ask: j["ask"] as? String ?? "")
+    }
+}
+
 struct Step: Identifiable, Codable {
     let id: String
     var title: String, detail: String
@@ -44,6 +55,7 @@ struct Step: Identifiable, Codable {
     var ok: Bool? = nil
     var start = Date()
     var end: Date? = nil
+    var screens: [AgentScreen]? = nil  // the agents' screens it read; optional: transcripts saved before them still load
     /// The step once its run is over: one still going then never got its result, so it ends with the run and shares its outcome.
     func closed(ok run: Bool, at: Date) -> Step {
         guard ok == nil else { return self }
@@ -71,20 +83,21 @@ final class Msg: ObservableObject, Identifiable {
     @Published var expanded = false
     @Published var picked: Int?  // the step shown under its time strip
     var start: Date? = nil  // when its run began: the time strip's zero
+    var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host; start = s.start
+        host = s.host; start = s.start; count = s.count
     }
 }
 
@@ -704,6 +717,7 @@ final class Run: ObservableObject {
     @Published var call = ""  // the latest tool call, Claude Code style: Bash(git status)
     @Published var thinking = false  // the status is a thinking phrase (Mulling…), not something the agent did
     @Published var plan: Plan?  // the agent's own task list, when it keeps one (TodoWrite, codex's todo list)
+    var thinks: Bool { steps.isEmpty && live.isEmpty }  // nothing to show for it yet
     var approvals: [Approval] = []  // calls it was denied (chat.py's approval event), shown under its reply
     var pendingApproval: (card: Msg, decision: String)?
     var gotDone = false, checkIn = false, watch = false
