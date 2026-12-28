@@ -12588,6 +12588,10 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
       ["Should I keep `ok ? a : b` or switch to an explicit branch?", "Should I keep ok ? a : b or switch to an explicit branch?"],
       ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
       ["Checks passed. `deploy` or rollback?", "deploy or rollback?"],
+      ["Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", "Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+      ["Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?"],
+      ["Move to U.S. East region?", "Move to U.S. East region?"],
+      ['Should I rename "Are you sure? Yes" to "OK"?', 'Should I rename "Are you sure? Yes" to "OK"?'],
       ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
     ];
     for (const [askMd, expectedHead] of rwyCases) {
@@ -12652,7 +12656,9 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
 
   // Agent card starts at PARA_ONE_OPENING and Full question reveals all 5 paragraphs; agentCardSig updates if agent.last changes with same closing text
   const acText = await page.textContent(".acard[data-name='guard-verifier-rm'] .ask");
-  assert.ok(acText.startsWith("PARA_ONE_OPENING"), `Agent card must keep opening, got: ${acText.slice(0, 60)}`);
+  assert.ok(acText.startsWith("PARA_ONE_OPENING") && acText.length <= 111 && !/[A-Za-z]…$/.test(acText.replace(/\b\w+…$/, "")), `Agent card must keep opening on a clean boundary, got: ${acText}`);
+  assert.ok(fiveParas.startsWith(acText.replace(/…$/, "")), "Agent card preview prefix must match full message without mid-word truncation");
+  assert.equal(await page.locator(".acard[data-name='guard-verifier-rm'] .ask").evaluate(el => getComputedStyle(el).webkitLineClamp), "none", "Agent card preview clips on word boundary instead of mid-word CSS line-clamp");
   const updatedFive = {...fivePuck, agent: {...fivePuck.agent, last: "UPDATED_OPENING: New context.\n\n" + fiveParas}};
   await page.evaluate(s => window.mc.update(s), {ts: 201, scanned: 201, pucks: [updatedFive]});
   assert.ok((await page.textContent(".acard[data-name='guard-verifier-rm'] .ask")).startsWith("UPDATED_OPENING"), "agentCardSig redraws when agent.last changes");
@@ -12724,12 +12730,15 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Code containing ? must not become heading");
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), codeOptChain), "Fallback title");
   assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? I logged `foo? bar`.", "Fallback title", null)), "Should I switch?");
-  assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? Tests passed. Build succeeded.", "Fallback title", null)), "Fallback title");
+  assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nTests passed. Build succeeded. Ready.", "Fallback title", null)), "Fallback title");
 
-  // Rendered Answer Sheet preserves asks with inline code, "e.g.", bold, and full-width ？ without mid-sentence cuts, and ignores fenced code blocks
+  // Rendered Answer Sheet preserves asks with inline code, "e.g.", initialisms, quotes, numbered lists, bold, and full-width ？ without mid-sentence cuts, and ignores fenced code blocks
   for (const [askMd, expected] of [
     ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
     ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
+    ["Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", "Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick."],
+    ["Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?"],
+    ['Should I rename "Are you sure? Yes" to "OK"?', 'Should I rename "Are you sure? Yes" to "OK"?'],
     ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
   ]) {
     const body = "SHEET_EDGE_OPEN: " + "Detailed audit coverage before the final question. ".repeat(34) + "\n\n" + askMd;

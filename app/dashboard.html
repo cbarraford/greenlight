@@ -456,7 +456,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
 .segs i.done{width:100%}
 .segs i.cur{width:50%;background:var(--blue)} .acard.wait .segs i.cur{background:var(--orange)} .acard.crashed .segs i.cur{background:var(--red)}
 .acard .askrow{display:flex;flex-direction:column;align-items:flex-start;gap:var(--ds-space-2)}
-.acard .ask{width:100%;min-width:0;font:var(--ds-type-body-copy);color:var(--text);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.acard .ask{width:100%;min-width:0;font:var(--ds-type-body-copy);color:var(--text);overflow-wrap:anywhere}
 .acard .el{min-width:36px;text-align:right}
 .acard .ask.full{display:block;white-space:pre-wrap;max-height:40vh;overflow:auto}
 .acard .fullq{height:24px;flex-shrink:0;padding:0 var(--ds-space-8);margin-left:calc(-1 * var(--ds-space-8));border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--text2);font:var(--ds-type-label)} .acard .fullq:hover{background:var(--ds-element-rest);color:var(--text)}
@@ -3116,7 +3116,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
   const said = String(a.last || "").split("\n").filter(Boolean).pop() || "";
   const act = a.tool ? `${a.tool}${a.input ? ": " + a.input : ""}` : short(said || "Working", 160);
   const {n, i} = stepsOf(p), t0 = crash ? null : agentSince(p), title = String(mr.title || p.goal || p.name).replace(/^Draft:\s*/i, ""), steps = p.steps || [];
-  const q = agentFullAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 120 || q.includes("\n");  // Full question: blank runs folded to one
+  const q = agentFullAsk(p).replace(/\n{3,}/g, "\n\n"), full = wait && ui.fullAsk[p.name], long = q.length > 110 || q.includes("\n");  // Full question: blank runs folded to one
   const ci = CIWORD[mr.pipeline], cig = CI_GLYPH[mr.pipeline];
   const curKey = steps.length && i < n && p.state !== "done" ? steps[i] : null;
   const curName = curKey ? forgeSay(p, curKey === "ci_green" && showFixCI(p) ? "Fix CI" : STEP_GOALS[curKey] || STEP_NAMES[curKey] || String(curKey).replace(/_/g, " ")) : "";
@@ -3146,7 +3146,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
       h("div", {class:"segs", "aria-hidden":"true"}, steps.map((_, k) => h("span", {}, h("i", {class: k < i ? "done" : k === i ? "cur" : null})))),
       h("div", {class:"lbls", "aria-hidden":"true"}, steps.map((s, k) => h("span", {class: k < i ? "done" : k === i ? "cur" : null}, HEXSUB[s] || forgeSay(p, STEP_NAMES[s] || s)))),  // the stage list names them all: no title tips over it
       stageList(p, steps, i, n)) : null,
-    wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : clipProse(q || "Waiting on you", 240).text),  // two lines of the question, or all of it
+    wait ? h("div", {class:"askrow"}, h("div", {class:"ask" + (full ? " full" : ""), role:"status", title: full ? null : q}, full ? q : clipProse(q || "Waiting on you", 110).text),  // clean boundary preview, or all of it
         long ? h("button", {class:"fullq", id: "ac-fullq-" + cssId(hexKey(p)), "aria-expanded": String(!!full), onclick: () => { ui.fullAsk[p.name] = !full; renderMain() }}, full ? "Less" : "Full question") : null)
       : crash ? (said ? outLine(p, said, "err", icon("crashed", 12, "alic"), h("span", {class:"mono", title: said}, said)) : null)  // its last words, if any
       : outLine(p, act, "", icon("terminal", 12, "alic"),
@@ -6155,21 +6155,23 @@ function parseAskSections(parts, skipTitle = ""){
   return {facts, rest};
 }
 const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
-const ABBREV_END_RE = /(?:^|[\s(,])(?:e\.g|i\.e|etc|vs|cf|dr|mr|mrs|ms|jr|sr|st|no|fig|approx|incl)\.$/i;
+const ABBREV_END_RE = /(?:^|[\s(,])(?:(?:[a-z]\.){2,}|(?:etc|vs|cf|dr|mr|mrs|ms|jr|sr|st|no|fig|approx|incl)\.)$/i;
 const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
 function closingAskOf(text, p){
   const s = String(text || "").trim();
   if (!s) return "";
   const maskCode = x => x.replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
+  const maskForSplit = x => maskCode(x).replace(/"[^"\n]*"/g, m => "X".repeat(m.length));
   const isAsk = x => {
     const clean = maskCode(x).replace(/\?\./g, "").trim();
     return !!clean && (/[?？]/.test(clean) || ASK_DIRECTIVE_RE.test(clean));
   };
-  const pickSent = block => {
+  const pickSent = (block, wholeShort = false) => {
     const b = String(block || "").trim();
     if (!b || !isAsk(b)) return "";
-    // Mask fenced/inline code and URLs before finding sentence boundaries so `. ? !` in code never splits a question.
-    const masked = maskCode(b);
+    const plainB = plainAsk(b);
+    // Mask fenced/inline code, URLs, and quoted strings before finding sentence boundaries so `. ? !` inside them never splits a question.
+    const masked = maskForSplit(b);
     const sents = [];
     let start = 0;
     for (const m of masked.matchAll(/([.!?？])(\s+)/g)) {
@@ -6183,17 +6185,18 @@ function closingAskOf(text, p){
     }
     const tail = b.slice(start).trim();
     if (tail) sents.push(tail);
-    if (sents.length > 1) {
-      for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
-        if (isAsk(sents[i])) return plainAsk(sents[i]);
-      }
-      return "";
+    if (sents.length <= 1) return plainB;
+    // Question followed by a numbered/bulleted list in the same short paragraph stays whole.
+    if (plainB.length <= 420 && isAsk(sents[0]) && /\n\s*(?:\d+[.)]|[-*•])\s/.test(b)) return plainB;
+    for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
+      if (isAsk(sents[i])) return plainAsk(sents[i]);
     }
-    return plainAsk(b);
+    // Question followed by 2+ reasons in the same short paragraph stays whole instead of disappearing.
+    return (wholeShort || isAsk(sents[0])) && plainB.length <= 420 ? plainB : "";
   };
   const kt = String(p?.agent?.asking?.text || "").trim();
-  if (kt && kt !== s && (s.includes(kt) || plainAsk(s).includes(plainAsk(kt)))) {
-    const fromKt = pickSent(kt);
+  if (kt && (s.includes(kt) || plainAsk(s).includes(plainAsk(kt)))) {
+    const fromKt = pickSent(kt, true);
     if (fromKt && fromKt.length <= 500) return fromKt;
   }
   const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);

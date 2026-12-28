@@ -2133,14 +2133,18 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pLongClose, t0]);
   assert.equal(await page.textContent("#dq .dqsel .dqask"), "Should I switch?", "Long closing paragraph promotes only its asking sentence in Decision Queue");
 
-  // Inline code (`go test ./... -race`), "e.g.", bold, and full-width ？ keep whole ask cleanly in .dqask; fenced code block does not promote
-  for (const [tag, askMd, expected] of [
-    ["code", "Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
-    ["abbrev", "Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
-    ["boldfw", "**Should we switch to block layout？**", "Should we switch to block layout？"],
+  // Inline code (`go test ./... -race`), "e.g.", numbered list, reasons, initialisms, quotes, bold, and full-width ？ keep whole ask cleanly in .dqask (both with and without asking.text); fenced code block does not promote
+  for (const [tag, askMd, expected, withAskMeta] of [
+    ["code", "Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?", false],
+    ["abbrev", "Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?", false],
+    ["list", "Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", "Which should I do?\n1. Rebase onto main. It takes a while.\n2. Merge main in. It is quick.", true],
+    ["reasons", "Which should I do? Option A is fast. Option B is safe. Option C skips CI.", "Which should I do? Option A is fast. Option B is safe. Option C skips CI.", false],
+    ["pm", "Checks done. Deploy at 5 p.m. UTC or wait?", "Deploy at 5 p.m. UTC or wait?", false],
+    ["quoted", 'Checks done. Should I rename "Are you sure? Yes" to "OK"?', 'Should I rename "Are you sure? Yes" to "OK"?', false],
+    ["boldfw", "**Should we switch to block layout？**", "Should we switch to block layout？", false],
   ]) {
     const body = "DQ_EDGE_OPEN: " + "Checked every branch and verified test logs carefully. ".repeat(14) + "\n\n" + askMd;
-    const pEdge = {...guardPuck, name: `dq-edge-${tag}`, path: `/w/dq-edge-${tag}`, agent: {state: "waiting", type: "codex", last: body, since: t0 * 1000}};
+    const pEdge = {...guardPuck, name: `dq-edge-${tag}`, path: `/w/dq-edge-${tag}`, agent: {state: "waiting", type: "codex", last: body, ...(withAskMeta ? {asking: {kind: "reply", text: askMd}} : {}), since: t0 * 1000}};
     await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pEdge, t0]);
     assert.equal(await page.textContent("#dq .dqsel .dqask"), expected, `Decision Queue keeps whole ask for ${tag}`);
   }
