@@ -957,10 +957,20 @@ _NARROW_WORK_OPT_RE = re.compile(
 _DECLINE_OPT_RE = re.compile(
     r"(?:(?:no|nope|nah),?\s*)?(?:not now|later|never mind|cancel|wait|skip|neither|none|nothing|"
     r"leave (?:it|them|both|all)(?: (?:alone|be|for now))?)|(?:no|nope|nah)")
-_BARE_ELLIPTICAL_ASK_RE = re.compile(
-    r"(?:(?:do|would)\s+you\s+(?:want|like)\s+(?:me|us)\s+to|want\s+(?:me|us)\s+to|"
-    r"(?:should|shall|can|could)\s+(?:i|we)(?:\s+(?:go\s+ahead(?:\s+and\s+do\s+(?:it|that))?|do\s+(?:it|that)))?)"
-    r"(?:\s+(?:right\s+now|now|then|please|too|instead|first))*")
+# An ask with no action of its own takes it from the status prose head_bound skips ("#42 is ready to merge. Do you want to,
+# or watch #42?"). These read clauses _clause_free already calls filler, so an opener or a referent needs no wording list.
+_ELLIPTICAL_OPENER_RE = re.compile(
+    r"(?:(?:so|or|and|just|also|then|please|you|i|we)\s+)*"
+    r"(?:do|would|will|can|could|should|shall|may|might|want|wanna|like|i'd|i'll|we'd|we'll|let's|let (?:me|us))\b")
+_ASK_ASIDE_RE = re.compile(  # "if you want, …", "which would you like: …": they ask for nothing themselves
+    r"\b(?:if|when|whenever|where|wherever|while|until|till|once|unless|as)\s+(?:you|i|we|it|they)(?:'d)?"
+    r"(?:\s+(?:want|like|can|could|would|should))+\b(?!\s+(?:me|us|to)\b)|"
+    r"\b(?:what(?!\s+about\b)|which)\b(?:(?!\bor\b)[^,;?:—–])*")
+_ASK_PIECE_RE = re.compile(r"[,;|()\[\]—–&:…]+|\.{3}|\s-\s")
+_ASK_CONJ_RE = re.compile(r"\b(?:and|before|after|once|when|if|unless|until|till|while)\b")
+_REFERENT_WORDS = frozenset(("yes", "that", "this", "it", "them", "these", "those", "both", "all", "each", "either"))
+_TARGET_SET_WORDS = frozenset(("both", "all", "each", "either"))
+_DECLINE_WORDS = frozenset(("not", "no", "nothing", "neither", "leave"))
 _LEAD_WORDS = frozenset((
     "i", "we", "you", "me", "us", "it", "they", "them", "can", "could", "would", "will", "shall", "should", "may", "might",
     "also", "just", "only", "then", "now", "please", "want", "wanna", "like", "to", "does", "ok",
@@ -1241,12 +1251,43 @@ def _names_free_action(text):
     return bool(FREE_ACTION_RE.search(text) or _FREE_AGENT_HEAD_RE.search(text))
 
 
-def _has_bare_elliptical_ask(ask_sents):
-    """True when any ask clause is an elliptical confirmation ('Want me to?', 'Want me to now, or hold?', 'Or want me to?')."""
-    for sent in ask_sents:
-        for clause in re.split(r"[,;?—–]+|\bor\b", sent):
-            c = clause.strip(" .!?")
-            if c and _BARE_ELLIPTICAL_ASK_RE.fullmatch(c):
+def _refers_back(piece, seen_action, names_targets):
+    """True when a choice is only a word for something said earlier ("That, or …", "Yes, or …"). After a commit-free action
+    on two or more named targets, "or both" means those targets."""
+    words = set(_words(piece))
+    if not words & _REFERENT_WORDS or not words <= _LEAD_WORDS | {"that"} or words & _DECLINE_WORDS:
+        return False
+    return not (seen_action and names_targets and words & _REFERENT_WORDS <= _TARGET_SET_WORDS)
+
+
+def _is_filler(piece):
+    return all(_clause_free(c, "") == "filler" for c in _CLAUSE_SPLIT_RE.split(piece))
+
+
+def _is_elliptical_opener(part):
+    c = part.strip(" .!")
+    return bool(_ELLIPTICAL_OPENER_RE.match(c)) and not _DECLINE_WORDS & set(_words(c)) and _is_filler(c)
+
+
+def _has_elliptical_ask(ask_sents):
+    """True when an ask, or one choice in it, names no action of its own ("Want me to?", "Should I just, or hold?",
+    "Yes, or watch #42?"), so what it approves is in the prose before it."""
+    seen_action = False
+    for i, sent in enumerate(ask_sents):
+        chunks = re.split(r"\?|\bor\b", _ASK_ASIDE_RE.sub(" ", sent))
+        is_choice = bool(re.search(r"\bor\b", sent)) or (i + 1 < len(ask_sents) and ask_sents[i + 1].startswith("or "))
+        names_targets = len(_TARGET_RE.findall(sent)) > 1
+        for chunk in chunks:
+            pieces = [p.strip(" .!") for p in _ASK_PIECE_RE.split(chunk) if p.strip(" .!")]
+            if any(_is_elliptical_opener(c) for p in pieces for c in _ASK_CONJ_RE.split(p)):
+                return True
+            if (is_choice or "?" in sent and not seen_action) and any(
+                    _refers_back(p, seen_action, names_targets) for p in pieces):
+                return True
+            if not all(_is_filler(p) for p in pieces):
+                seen_action = True
+            elif is_choice and not seen_action and pieces and not (
+                    _DECLINE_WORDS & set(_words(chunk)) or _DECLINE_OPT_RE.fullmatch(chunk.strip(" .!,"))):
                 return True
     return False
 
@@ -1257,7 +1298,7 @@ def head_bound(text, options=()):
     opts = [_norm_ask_text(str(o)).strip() for o in options or () if str(o).strip()]
     ask_sents, inline_opts = _ask_sentences(text)
     all_opts = inline_opts + opts
-    if (not ask_sents and not all_opts) or _has_bare_elliptical_ask(ask_sents):
+    if (not ask_sents and not all_opts) or _has_elliptical_ask(ask_sents):
         return True
     has_agent_ask = bool(_FREE_AGENT_HEAD_RE.search(" ".join(ask_sents)))
     has_ask_action = has_agent_ask or any(FREE_ACTION_RE.search(a) for a in ask_sents)
@@ -2522,25 +2563,46 @@ def _mark_question_stale_unlocked(reason=None):
 
 _HEX_SHA_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])")
 _OLD_SHA_PREFIX_RE = re.compile(
-    r"(?:\b(?:from|was|before|replaced|replaces|replacing|old|previous|previously|prior|instead of|superseding|over)"
-    r"(?:\s+(?:the|its|their|a|at|to|head|commit|sha|tip|rev(?:ision)?)){0,3}"
-    r"[\s:(\[`'\"*_]*)$",
+    r"(?:(?:\b(?:from|was|before|replaced|replaces|replacing|old|previous|previously|prior|former|base|parent|instead of|"
+    r"superseding|over|on top of)"
+    r"(?:\s+(?:the|its|their|a|at|to|head|commit|sha|tip|rev(?:ision)?)){0,3})|<-+|←)"
+    r"[\s:(\[`'\"*_]*$",
     re.I,
 )
+# The left side of a move or a git range is the old commit: "bbbb999 -> aaaa111", "`bbbb999`..HEAD", "bbbb999 to aaaa111".
+_OLD_SHA_SUFFIX_RE = re.compile(
+    r"[`'\"*_)\]]*\s*(?:\([^()\n]{0,30}\)\s*)?(?:"
+    r"[-=]*>|[→⇒➜➔⟶]|(?:\.{2,3}|…)[`'\"*_(\[]*(?=\w)|(?:\.{2,3}|…)\s*[`'\"*_(\[]*(?=[0-9a-f]{7})|"
+    r"(?:to|became|is\s+now|(?:(?:is|was|got)\s+)?(?:replaced|superseded)\s+by)\s+"
+    r"(?:(?:the|its|new|head|commit|at)\s+){0,3}[`'\"*_(\[]*(?=[0-9a-f]{7})|"
+    r"[(\s]*(?:(?:is|was)\s+)?(?:the\s+)?(?:old|previous|prior|former|base)\b)",
+    re.I,
+)
+_REVIEW_NEG_PAT = (
+    r"(?:(?:have|has|had|did|do|does|was|were|is|are|could|can|wo)n'?t|cannot|not|never|nobody|no one|none|without|unable|yet to)")
+_REVIEW_GAP_PAT = (  # up to six words, never across a new clause or into "haven't seen any problems reviewing it"
+    r"(?:\s+(?!(?:any|and|but|so|or|when|while|after|during|since|because|find|found|problems?|issues?)\b)[\w'-]+){0,6}?\s+")
 _UNREVIEWED_SHA_RE = re.compile(
-    r"\b(?:haven't|have not|hasn't|has not|didn't|did not|not yet|never)"
-    r"(?:\s+(?:yet|even|actually|fully|been))*\s+"
-    r"(?:reviewed|looked(?:\s+at)?|inspected|verified|"
-    r"(?:checked|read|seen)\s+(?:it|that|this|them|[0-9a-f]{7,40}\b|"
-    r"the\s+(?:new|latest|updated|diff|commit|push|change|head|pr|mr|branch|code|patch))\b)|"
-    r"\bhave\s+yet\s+to\s+(?:review|look(?:\s+at)?|check|inspect|verify|read)\b|"
+    rf"\b{_REVIEW_NEG_PAT}{_REVIEW_GAP_PAT}(?:"
+    r"(?:re-?)?review(?:ed|ing)?\b|(?:inspect|audit|examin|verif)(?:y|e|ed|ied|ing|ying)?\b|"
+    r"look(?:ed|ing)?\s+(?:(?:closely|carefully|properly)\s+)?(?:at|over|into|through)\b|"
+    r"(?:look(?:ed)?|check(?:ed|ing)?|read(?:ing)?|see|seen|test(?:ed)?)(?:\s+yet)?\s*(?:$|[,.?!:)—–]|(?:and|but|so)\b)|"
+    r"(?:check(?:ed|ing)?|read(?:ing)?|see|seen|test(?:ed)?)\s+[`'\"*_(\[]*"
+    r"(?:(?:it|that|this|them|[0-9a-f]{7,40})\b|"
+    r"the\s+(?:new|latest|updated|diff|commit|push|change|head|pr|mr|branch|code|patch)\b))|"
+    r"\b(?:has|have|had|is|was|are|were)(?:n'?t|\s+not|\s+never)(?:\s+(?:yet|even|actually|fully|been))*\s+"
+    r"(?:checked|read|seen|tested)\s+(?:by|since)\b|"
+    r"\bno\s+review\b|\bneeds?\s+(?:to\s+be\s+|a\s+|another\s+|a\s+fresh\s+)?(?:re-?)?review(?:ed)?\b|"
+    r"\breviewed\s+(?:only\s+)?(?:the|its|an?)\s+(?:old|older|previous|prior|earlier)\s+"
+    r"(?:commit|head|push|version|diff|sha|revision|code|tip)\b(?!\W+[0-9a-f]{7})|"
     r"\bunreviewed\b",
     re.I,
 )
 _REVIEWED_SHA_RE = re.compile(
-    r"\b(?:(?:i|we)(?:'ve|\s+have)?)(?:\s+(?:already|just|only))?\s+"
+    r"\b(?:(?:i|we)(?:'ve|'d|\s+have|\s+had)?)(?:\s+(?:already|just|only|previously|also|fully|last))*\s+"
     r"(?:reviewed|checked|inspected|audited|verified|looked\s+at)\b|"
-    r"\b(?:my|our)\s+review\s+(?:was|is)\s+(?:of|on|for|at)\b",
+    r"\b(?:my|our|the)\s+review\s+(?:(?:was|is)\s+(?:of|on|for|at)|covered|covers)\b|"
+    r"\b(?:was|were|been|got)\s+(?:already\s+|only\s+)?reviewed\b|^\W*reviewed\b",
     re.I,
 )
 _QUOTED_TITLE_RE = re.compile(r'["“][^"\n”]{1,200}["”]')
@@ -2572,7 +2634,9 @@ def _sha_segments(plain):
             yield from _split_target_clauses(sent)
 
 
-def _segment_current_shas(seg, *, skip_quoted=True, skip_unreviewed=True):
+def _segment_current_shas(seg, *, skip_quoted=True, skip_unreviewed=True, reviewed_from=None):
+    """The SHAs `seg` cites as current. In a review claim, `reviewed_from` is where its object starts: the first SHA there is
+    the one reviewed, so "the old commit aaaa111" still counts, while the old side of a reviewed range doesn't."""
     if skip_unreviewed and _UNREVIEWED_SHA_RE.search(seg):
         return []
     quoted = (
@@ -2586,8 +2650,12 @@ def _segment_current_shas(seg, *, skip_quoted=True, skip_unreviewed=True):
             qi += 1
         if qi < nq and quoted[qi][0] <= m.start() and m.end() <= quoted[qi][1]:
             continue
-        before = seg[max(0, m.start() - 48):m.start()]
-        if _OLD_SHA_PREFIX_RE.search(before):
+        if _OLD_SHA_SUFFIX_RE.match(seg[m.end():m.end() + 64]):
+            continue
+        is_reviewed = reviewed_from is not None and m.start() >= reviewed_from
+        if is_reviewed:
+            reviewed_from = None
+        elif _OLD_SHA_PREFIX_RE.search(seg[max(0, m.start() - 48):m.start()]):
             continue
         out.append(m.group(0).lower())
     return out
@@ -2601,9 +2669,18 @@ def _targets_other_pr(seg, target_ref, target_label):
     return bool(other_refs) and not _mentions_target(seg, target_ref, target_label)
 
 
-def _sentence_cites_other_sha(sent, target, target_ref, target_label, *, skip_quoted=False):
+def _review_object_start(seg):
+    """Where a review claim's object starts: after the verb, or the whole segment when the SHA comes first or in another one."""
+    m = _REVIEWED_SHA_RE.search(seg)
+    return m.end() if m and _HEX_SHA_RE.search(seg, m.end()) else 0
+
+
+def _sentence_cites_other_sha(sent, target, target_ref, target_label, *, skip_quoted=False, review_claim=False):
     for seg in _split_target_clauses(sent):
-        shas = _segment_current_shas(seg, skip_quoted=skip_quoted, skip_unreviewed=False)
+        shas = _segment_current_shas(
+            seg, skip_quoted=skip_quoted, skip_unreviewed=False,
+            reviewed_from=_review_object_start(seg) if review_claim else None,
+        )
         if not shas or _targets_other_pr(seg, target_ref, target_label):
             continue
         if any(not target.startswith(tok) for tok in shas):
@@ -2621,7 +2698,7 @@ def _ask_cites_other_sha(reply_plain, question_plain, target, target_ref, target
             return True
     for sent in _SHA_SENT_SPLIT_RE.split(reply_plain):
         if sent.strip() and _REVIEWED_SHA_RE.search(sent) and _sentence_cites_other_sha(
-            sent, target, target_ref, target_label, skip_quoted=True,
+            sent, target, target_ref, target_label, skip_quoted=True, review_claim=True,
         ):
             return True
     return False

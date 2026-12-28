@@ -7032,9 +7032,88 @@ def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_h
         dict(reply_text="Approve #42 at aaaa111?\nOptions: Approve | Wait"),
         dict(reply_text="I reviewed aaaa111; bbbb999 just landed and I haven't looked at it. Approve #42 at aaaa111?\nOptions: Approve | Wait"),
         dict(reply_text="Previous head: **BBBB999**. Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="bbbb999 just landed and I didn't review it yet. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="I reviewed the old commit aaaa111. bbbb999 just landed. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="The head moved bbbb999 -> cccc333. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="The diff bbbb999..cccc333 passed. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="The PR #42 is ready to merge. Do you want to, or watch #42?\nOptions: Yes | Watch #42"),
         dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_sha=sha_c),
         dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_target="release"),
         dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", scan_sha=sha_a),
     ):
         _, events, _ = setup(**kw)
         assert events[-1]["question_status"] == "expired", kw
+
+
+def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
+    for ref in ("#42", "!42"):
+        lead = f"The PR {ref} is ready to merge. "
+        for ask in (
+            "Do you want to", "Would you like to", "Would you like me to", "Want to", "Should I just", "Should I only",
+            "Want me to just", "May I", "Shall we now", "You want me to", "I can now", "Yes", "Both", "That", "Just that",
+            "Now", "This one", "Should I when it's green", "Do you want me to, please", "What about that",
+            "If you want me to",
+        ):
+            for tail in (f", or watch {ref}?", f" or should I watch {ref}?", f"? Or watch {ref}?"):
+                q = f"{lead}{ask}{tail}\nOptions: Yes | Watch {ref}"
+                assert chat.head_bound(q), q
+        for q in (f"Watch {ref}, or do you want to?", f"Watch {ref}, or that?", f"Watch {ref}, or yes?",
+                  f"Watch {ref}, or both?", f"That, hold {ref}, or watch {ref}?", f"Do you want to, hold {ref}, or watch {ref}?",
+                  f"Watch {ref}? Or that?", f"I can watch {ref}. Or may I?"):
+            assert chat.head_bound(lead + q), q
+    # a choice that names its own action, declines, or picks among the action's targets stays free
+    for q in (
+        "Should I watch #42, or not?", "Do you want me to watch #42, or should I leave it?", "Watch #42, or hold it?",
+        "Turn full send on for #42, #43, or both?", "Watch #42 or #43?", "Turn full send on for #42 and #43, or just #42?",
+        "If you want, I can watch #42?", "Should I also watch #43?",
+        "Which would you like: watch #42 or hold #42?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
+        "Watch #42, ok?", "Watch #42 today or tomorrow?",
+    ):
+        assert not chat.head_bound("Your push landed. " + q), q
+
+
+def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas():
+    sha_a, sha_b = "aaaa111" + "a" * 33, "bbbb999" + "b" * 33
+    for claim in (
+        "I didn't review it yet", "I did not look at it", "I didn't inspect it", "I didn't verify it", "I didn't check it",
+        "I didn't see it", "it's not reviewed yet", "it hasn't been checked", "it wasn't reviewed", "it hasn't been seen yet",
+        "I haven't had a chance to review it", "I couldn't review it", "nobody has reviewed it", "it still needs review",
+        "it has yet to be reviewed", "there's no review of it",
+    ):
+        for q in (f"bbbb999 just landed and {claim}. Approve !42?", f"bbbb999 just landed. {claim}. Approve !42?"):
+            assert not chat._reply_reports_head(q, sha_b), q
+    for q in (
+        "I reviewed the old commit aaaa111. bbbb999 just landed. Approve !42?",
+        "I've reviewed the previous head `aaaa111`. bbbb999 just landed. Approve !42?",
+        "I previously reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "The old commit aaaa111 was reviewed. bbbb999 just landed. Approve !42?",
+        "I reviewed the old commit. bbbb999 just landed. Approve !42?",
+        "The head moved bbbb999 -> aaaa111. Approve !42?",
+        "The head moved `bbbb999` → `aaaa111`. Approve !42?",
+        "The diff bbbb999..aaaa111 passed. Approve !42?",
+        "The diff **bbbb999**...**aaaa111** passed. Approve !42?",
+        "The diff bbbb999..HEAD passed. Approve !42?",
+        "The head went bbbb999 to aaaa111. Approve !42?",
+        "bbbb999 was replaced by aaaa111. Approve !42?",
+        "bbbb999 (old) => aaaa111. Approve !42?",
+        "bbbb999 is the old head. Approve !42?",
+    ):
+        assert not chat._reply_reports_head(q, sha_b), q
+    for q in (
+        "The head moved aaaa111 -> bbbb999. Approve !42?",
+        "The diff aaaa111..bbbb999 passed. Approve !42?",
+        "Your push landed at bbbb999... Approve !42?",
+        "I reviewed aaaa111..bbbb999. Approve !42?",
+        "I reviewed the change from aaaa111 to bbbb999. Approve !42?",
+        "I reviewed bbbb999 (was aaaa111). Approve !42?",
+        "bbbb999 replaced the old head aaaa111. Approve !42?",
+        "I reviewed bbbb999 and didn't see any problems. Approve !42?",
+        "I didn't find problems when I reviewed bbbb999. Approve !42?",
+    ):
+        assert chat._reply_reports_head(q, sha_b), q
+    assert chat._reply_reports_head("The head moved bbbb999 -> aaaa111. Approve !42?", sha_a)
+    t0 = time.monotonic()
+    chat._reply_reports_head("not " * 8000 + "bbbb999 ->" * 4000 + " Approve !42?", sha_b)
+    chat.head_bound("do you want to, " * 4000 + "watch #42?")
+    chat.head_bound("watch #42 or " * 4000 + "#43?")
+    assert time.monotonic() - t0 < 2
