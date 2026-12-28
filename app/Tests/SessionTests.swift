@@ -573,12 +573,16 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
 
         // Animated mode (reduceMotion: false) also renders blue right at the injected start dot
         // Only a frame drawn in the first wave's opening proves it: later, a wave from anywhere reaches this corner. A Mac too slow for that starts over.
-        var animTlBlue = 0.0
+        // The opposite corner stays dark then; a wave from the middle would light both.
+        var animTlBlue = 0.0, animBrBlue = 1.0
         for _ in 0..<8 {
             let began = Date()
             let (wAnim, hAnim, repAnim) = renderDots(dark: true, reduceMotion: false) { _ in 0 }
             let inTime = Date().timeIntervalSince(began) < 0.8
-            if inTime { animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds) }
+            if inTime {
+                animTlBlue = blueScore(repAnim, in: topLeftZone, bounds: hAnim.bounds)
+                animBrBlue = blueScore(repAnim, in: bottomRightZone, bounds: hAnim.bounds)
+            }
             wAnim.orderOut(nil); wAnim.contentView = nil
             if inTime { break }
         }
@@ -614,7 +618,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
               stillDiff == 0 && originsDiff > 0
               && tlBlue1 > 0.25 && brBlue1 < 0.1
               && brBlue2 > 0.25 && tlBlue2 < 0.1
-              && animTlBlue > 0.25
+              && animTlBlue > 0.25 && animBrBlue < 0.1
               && diffPixels(darkCard, lightCard, in: dotsRect) > 0)
         check("session: a thinking card keeps its random dot when it refreshes, and each new run in its place picks its own",
               refreshSeen > 0 && refreshDiff == 0 && !nextDiffs.contains(-1) && Set(nextDiffs).count > 1)
