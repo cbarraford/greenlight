@@ -286,10 +286,29 @@ def test_in_place_reopen_clears_stale_attention_and_versions_origin(host):
     assert attention.check(now + 120) == ["blocking"]
     assert next(r for r in decisions.load() if r["id"] == q2)["attention"]["origin"] == f"{q2}#1"
 
-    # Manual reopen_record() also clears attention and increments attention_gen, and stops a superseding record from inheriting q1
+    # Manual reopen_record() also clears attention, increments attention_gen, re-interrupts directly with versioned origin,
+    # and stops a superseding record from inheriting q1
     decisions.resolve("w1", "cleared again")
     assert decisions.reopen_record(q2)["ok"]
     reopened = next(r for r in decisions.load() if r["id"] == q2)
     assert reopened["attention"] is None and reopened["attention_gen"] == 2
+    assert attention.check(now + 150) == ["blocking"]
+    assert next(r for r in decisions.load() if r["id"] == q2)["attention"]["origin"] == f"{q2}#2"
+
+    decisions.resolve("w1", "cleared third time")
+    assert decisions.reopen_record(q2)["ok"]
     q3 = decisions.asked("Agent stuck v3?\nOptions: Retry | Park", "ping", key="w1", ws=["ws1"], kind="agent-stalled")
     assert q3 != q2 and attention.check(now + 180) == ["blocking"]
+
+    # Malformed persisted attention_gen values never crash match_ping or reopen_record
+    for bad in ("invalid", {"a": 1}, -1, True):
+        decisions.resolve("w1", "reset")
+        with decisions.book() as recs:
+            next(r for r in recs if r["id"] == q3)["attention_gen"] = bad
+        got_bad = decisions.match_ping("Agent stuck v3?\nOptions: Retry | Park", key="w1", ws=["ws1"], kind="agent-stalled", now=now + 200)
+        assert got_bad["reopened"] and next(r for r in decisions.load() if r["id"] == q3)["attention_gen"] == 1
+        decisions.resolve("w1", "reset2")
+        with decisions.book() as recs:
+            next(r for r in recs if r["id"] == q3)["attention_gen"] = bad
+        assert decisions.reopen_record(q3)["ok"]
+        assert next(r for r in decisions.load() if r["id"] == q3)["attention_gen"] == 1

@@ -133,6 +133,48 @@ def payload(device: str, ids: list[str]) -> dict[str, Any]:
             "host": device, **({"question": ids[0]} if len(ids) == 1 else {"questions": ids})}
 
 
+def _stale_closures(told: list[str], ids: dict[str, list[str]], open_origins: set[str], active_rids: set[str]) -> tuple[list[str], list[str]]:
+    """(told entries fully closed, record ids to retract) excluding any record id that is still active."""
+    closed: list[str] = []
+    closed_ids: list[str] = []
+    seen: set[str] = set()
+    for i in told:
+        origin = i.rstrip("+")
+        if origin in open_origins:
+            continue
+        mapped = ids.get(origin) or [origin]
+        dead = [rid for rid in mapped if rid not in active_rids]
+        if not dead:
+            continue
+        extra = [rid for rid in dead if rid not in seen]
+        if closed_ids and len(closed_ids) + len(extra) > MAX_IDS:
+            break
+        if len(dead) == len(mapped):
+            closed.append(i)
+        for rid in extra:
+            seen.add(rid)
+            closed_ids.append(rid)
+        if len(closed_ids) >= MAX_IDS:
+            break
+    return closed, closed_ids[:MAX_IDS]
+
+
+def _retire_replaced(told: list[str], ids: dict[str, list[str]], new: list[tuple[str, str]]) -> list[str]:
+    """Drop initial tags replaced by a reminder `+` and older generations replaced by a reopened origin."""
+    replaced = {tag.rstrip("+") for tag, _ in new if tag.endswith("+")}
+    new_origin_by_rid = {rid: tag.rstrip("+") for tag, rid in new}
+    out = []
+    for i in told:
+        if i in replaced:
+            continue
+        origin = i.rstrip("+")
+        mapped = ids.get(origin) or [origin]
+        if mapped and all(new_origin_by_rid.get(rid) not in (None, origin) for rid in mapped):
+            continue
+        out.append(i)
+    return out
+
+
 def tick(devices: Any, now: float | None = None) -> None:
     """Tell each phone what's new since the last tick, and what closed. `devices`: phone_api's, which keeps each phone's
     `push` {"token", "topic", "sandbox", "told": [question ids]}."""
@@ -147,33 +189,36 @@ def tick(devices: Any, now: float | None = None) -> None:
     open_pings = [(idx, r) for idx, r in enumerate(all_recs) if r.get("via") == "ping" and decisions.is_open(r)]
     open_items = [(n, r["id"]) for idx, r in open_pings if (n := news(r, attention.sent(r, all_recs, idx)))]
     open_origins = {tag.rstrip("+") for tag, _ in open_items} | {r["id"] for _, r in open_pings}
+    active_rids = {rid for _, rid in open_items}
     due = [] if away.holds("", now, hours) else open_items
     for d in phones:
         told = list(d["push"].get("told") or ())
         ids = {k: list(v) for k, v in (d["push"].get("ids") or {}).items() if isinstance(v, list)}
         told_set = set(told)
         new = [(tag, rid) for tag, rid in due if tag not in told_set][:MAX_IDS]
-        closed = [i for i in told if i.rstrip("+") not in open_origins][:MAX_IDS]  # the rest at the next tick
-        if not new and not closed:
+        closed, closed_ids = _stale_closures(told, ids, open_origins, active_rids)
+        if not new and not closed_ids:
             continue
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
             try:
-                if closed:
-                    closed_ids = list(dict.fromkeys(rid for i in closed for rid in (ids.get(i.rstrip("+")) or [i.rstrip("+")])))
-                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed_ids}, f"closed {closed[0]}", now)
+                if closed_ids:
+                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed_ids}, f"closed {closed_ids[0]}", now)
+                    closed_set = set(closed_ids)
+                    for k, v in list(ids.items()):
+                        if k not in open_origins:
+                            ids[k] = [rid for rid in v if rid not in closed_set]
                     told = [i for i in told if i not in closed]
                     _note(devices, d, told, ids)
                 if new:
                     new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
                     send(cfg, d["push"], payload(d["id"], new_ids), new_tags[0] if len(new_tags) == 1 else f"several {new_tags[0]}", now)
-                    replaced = {tag.rstrip("+") for tag in new_tags if tag.endswith("+")}
                     for tag, rid in new:
                         origin = tag.rstrip("+")
                         pushed = list(ids.get(origin) or ([origin] if origin in told_set else []))
                         if rid not in pushed:
                             pushed.append(rid)
                         ids[origin] = pushed
-                    told = [i for i in told if i not in replaced] + new_tags
+                    told = _retire_replaced(told, ids, new) + new_tags
                     _note(devices, d, told, ids)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"

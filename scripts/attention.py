@@ -10,7 +10,9 @@ and once more (`reminder`) if another workspace gets stuck behind it before you 
 nobody knows included, is a mark in the menu bar and on the board. check() runs after every tick over all open questions, so a cheap one
 still reaches you once work piles up behind it, and one held by away hours goes out after they end.
 
-What was sent is kept on the question's own record in decisions.jsonl: `attention` {"why", "ts", "stuck": [workspace ids], "reminded"}.
+What was sent is kept on the question's own record in decisions.jsonl:
+`attention` {"why", "ts", "stuck": [workspace ids], "origin": first record id, "reminded"} (cleared to `None` with `attention_gen`
+bumped on in-place reopens so reopened questions re-evaluate fresh).
 The outbox gets {"interrupt": record id, "why", "stuck": how many}; the phone's push (phone_push.py) reads the record."""
 from __future__ import annotations
 

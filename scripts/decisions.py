@@ -474,13 +474,19 @@ def _update_matched_valid_while(latest, valid_while, *, still_open, reopened):
         latest["valid_while"] = dict(valid_while)
 
 
+def _next_attention_gen(rec):
+    gen = rec.get("attention_gen")
+    return (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen > 0 else 0) + 1
+
+
 def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, mute_dismissed=True, deadline=None, valid_while=None, infer_ws=True):
     """Match a ping against prior records by situation fingerprint.
 
     If the newest matching record is open or closed within `window` seconds without a user answer (and not
     superseded), update it in place (`asked` count, `last_ts`) and return {"deduped": True, ...}. A record
     auto-closed by `resolve` (not dismissed/cleared by the user) is re-opened in place so it stays answerable
-    without sending a new banner. When `mute_dismissed` is False, dismissed/cleared records are ignored so
+    and its stale `attention` is cleared (with `attention_gen` bumped) so `attention.check()` can re-interrupt
+    if it still blocks work. When `mute_dismissed` is False, dismissed/cleared records are ignored so
     callers waiting on an answer re-ask instead of stalling. Composed records (`acts`) keep their original `sha`
     so `asks.run_answers` catches stale head-specific buttons instead of executing them on a newer head.
     Otherwise return {"deduped": False, "repeat": <trailing user-answered streak>, "fp": <fingerprint>}."""
@@ -506,7 +512,7 @@ def match_ping(text, key=None, ws=(), kind=None, window=24 * 3600, now=None, *, 
                 latest.pop("closed_ts", None)
                 latest.pop("user_reopened", None)
                 latest["attention"] = None
-                latest["attention_gen"] = int(latest.get("attention_gen") or 0) + 1
+                latest["attention_gen"] = _next_attention_gen(latest)
                 if deadline:
                     latest["deadline"] = deadline
                 else:
@@ -2092,7 +2098,7 @@ def reopen_record(record_id=None, *, key=None, text=None):
                 target.pop("closed_ts", None)
                 target.pop("valid_while", None)
                 target["attention"] = None
-                target["attention_gen"] = int(target.get("attention_gen") or 0) + 1
+                target["attention_gen"] = _next_attention_gen(target)
                 target["user_reopened"] = True
                 target["last_ts"] = now_ts
                 return {"ok": True, "id": target["id"], "key": tkey}

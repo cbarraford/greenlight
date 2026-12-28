@@ -404,7 +404,7 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     tick(now)
     assert [b["question"] for _, _, b in host.sent] == [qid]
 
-    # Fast resolve -> in-place reopen -> re-interrupt WITHOUT an intervening phone_push.tick()
+    # Fast resolve -> in-place reopen #1 -> re-interrupt WITHOUT an intervening phone_push.tick()
     decisions.resolve("@t:reopen", "fixed")
     got = decisions.match_ping("Build failed?\nOptions: Retry | Park", key="@t:reopen", ws=["ws1"], kind="agent-stalled", now=now + 30)
     assert got["reopened"] and got["id"] == qid
@@ -413,7 +413,22 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     assert [b["question"] for _, _, b in host.sent] == [qid, qid]
     assert all("closed" not in b for _, _, b in host.sent)
 
-    # Resolving after reopen retracts once, cleanly
+    # Consecutive fast reopen #2 (q1#1 -> q1#2 without intervening poll) must NOT emit a racing closed push
+    decisions.resolve("@t:reopen", "fixed2")
+    got2 = decisions.match_ping("Build failed?\nOptions: Retry | Park", key="@t:reopen", ws=["ws1"], kind="agent-stalled", now=now + 70)
+    assert got2["reopened"] and got2["id"] == qid
+    assert attention.check(now + 75) == ["blocking"]
+    tick(now + 75)
+    assert [b["question"] for _, _, b in host.sent] == [qid, qid, qid]
+    assert all("closed" not in b for _, _, b in host.sent)
+
+    # Superseding a fast-reopened question must NOT emit a spurious close for the earlier bare generation
+    q_sup = decisions.asked("Build failed reworded?\nOptions: Retry | Park", "ping", key="@t:reopen", ws=["ws1"], kind="agent-stalled")
+    assert q_sup != qid
+    tick(now + 80)
+    assert len(host.sent) == 3  # no spurious close and no duplicate buzz
+
+    # Resolving after reopen + supersede retracts once, cleanly
     decisions.resolve("@t:reopen", "fixed for good")
     tick(now + 90)
     assert host.sent[-1][2]["closed"] == [qid]
@@ -425,7 +440,11 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     spec.loader.exec_module(mod)
     (host.home / mod.OWNED_MARKER).write_text("1")
     ctl = mod.Control(host.home, decisions, phone_api)
-    asked = ctl.ask("job")
+    try:
+        ctl.stop()  # stop background HTTP + _push threads before testing ask() synchronously
+        asked = ctl.ask("job")
+    finally:
+        ctl.stop()
     before = len(host.sent)
     tick(now + 120)
     assert len(host.sent) == before + 1 and host.sent[-1][2]["question"] == asked["id"]
