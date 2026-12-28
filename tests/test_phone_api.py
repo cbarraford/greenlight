@@ -564,6 +564,23 @@ def test_merge_step_stays_on_mac(srv):
         assert rec_of(q["id"])["answer"] is None
 
 
+def test_an_answer_chief_must_act_on_is_held_when_it_is_the_macs(srv, monkeypatch):
+    """What Chief may act on goes to Chief (below). A question about money never does, however the answer would be carried out."""
+    q, token = ask(question="Pay $10 for more runs, or try the job again?"), paired(srv)
+    shown = listed(srv, token)[0]
+    assert shown["typed_held"] == phone_answers.ON_MAC
+    assert send(srv, token, shown, "Do something else").code == 403
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.ON_MAC
+    assert rec_of(q["id"])["answer"] is None
+    # If orchestrator flips off between held() and land(), refuse without settling
+    flips = iter([True, False])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, False))
+    r_race = send(srv, token, shown, "Retry it")
+    assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
+    assert "chief" not in rec_of(q["id"])
+
+
 def test_an_answer_chief_must_act_on_is_recorded_for_chief(srv, monkeypatch):
     token = paired(srv)
 

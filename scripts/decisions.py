@@ -1010,6 +1010,8 @@ def _settle_open(r, answer, via, device, relay):
         tick = can_tick and enabled
     if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
         return {"did": "stale", "why": why}, None, False, False
+    if relay and r["answer"] is None and not tick and (why := relay(r, answer)):
+        return {"did": "held", "why": why}, None, False, False
     if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
         settle(r, answer, via, now=tick)
         if device:
@@ -1019,12 +1021,13 @@ def _settle_open(r, answer, via, device, relay):
     return None, chosen(r), tick, tick and enabled
 
 
-def land(find, via, device=None, *, relay=False):
+def land(find, via, device=None, *, relay=None):
     """Record an answer and say what became of it (deliver's results). find(records) -> (record, answer), or the result itself when
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
     late, not a retry, or both would have Chief act on them. relay: nobody sends this answer to a chat, so one for Chief is marked
-    `chief` for phone_chief.relay to hand over; and it never applies a promotion, which is answered on the Mac."""
+    `chief` for phone_chief.relay to hand over; and it never applies a promotion, which is answered on the Mac. It is a function,
+    relay(record, answer) -> why Chief may not have it, or None: the orchestrator can go off after find() took a tick for granted."""
     promo_done = None
     act, tick, drain = None, False, False
     reason = "answered on your phone" if device else "answered"

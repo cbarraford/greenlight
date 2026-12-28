@@ -129,8 +129,9 @@ def _waits_to_land(question: str) -> bool:
     return any(LANDS.search(s) for s in (asked, *waits))
 
 
-def held(rec: dict[str, Any], answer: str | None) -> str | None:
-    """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered. None: your own words."""
+def held(rec: dict[str, Any], answer: str | None, *, for_chief: bool = False) -> str | None:
+    """Why the phone may not give this answer, or None. Asked of every answer, whatever the app offered. None: your own words.
+    for_chief: no tick will carry it out, whatever the orchestrator's switch says now."""
     if rec.get("kind") not in PHONE_KINDS or _is_merge_step(rec):
         return ON_MAC
     if answer is None:  # a yes in words is the same yes
@@ -158,7 +159,7 @@ def held(rec: dict[str, Any], answer: str | None) -> str | None:
         return ON_MAC
     if any(told(text) for text in (*labels, (act or {}).get("say") or "")):
         return ON_MAC
-    if decisions.by_tick(picked) and microtick.orchestrator_enabled():
+    if not for_chief and decisions.by_tick(picked) and microtick.orchestrator_enabled():
         return None
     if not labels and (why := held(rec, None)):
         return why
@@ -206,4 +207,4 @@ def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:
             if why := held(r, text):
                 return {"did": "held", "why": why}
         return r, text
-    return decisions.land(find, "inbox", device, relay=True)  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() tells the other screens
+    return decisions.land(find, "inbox", device, relay=lambda r, a: held(r, a, for_chief=True))  # "inbox": the push gate and full send act on an answer you gave, and only on that; land() tells the other screens
