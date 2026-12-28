@@ -6061,7 +6061,7 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   const id = "td-" + cssId(it.id), open = () => window.mc.queue(true, it.id), can = it.actions.some(a => a.danger || a.disabled || a.keep) ? [] : it.actions;  // half a choice is worse than none: the queue shows it whole
   const land = it.tier === "land", q = it.asker && askParts(it.asker), best = can.length ? q?.best || "" : "", pick = best ? 0 : can.findIndex(a => a.suggested), s = Math.max(0, pick), sure = pick >= 0;  // best: why the first answer is the one to take (asks.py)
   const safe = s > 5 ? [...can.slice(0, 5), can[s]] : can.slice(0, 6), sug = Math.min(s, 5), left = can.length - safe.length;
-  const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; ui.rwyAsk = null };
+  const sent = label => { ui.rwySent = {id: it.id, label, at: Date.now()}; if (first) ui.rwyAsk = null };  // answered in an open row: the one you picked for the top stays there
   const run = a => { ui.runwayAt = Date.now(); if (!dqStill(it)) return; dqAnswered(it, a.label); if (a.run() === false) return dqUnanswer(it.id); if (!it.key.startsWith("a:")) { sent(a.label); dqTold(it, a.label) } dqResolve(it) };
   const keepAsk = () => { if (first) ui.rwyAsk = it.id; else ui.rwyIn = {id: it.id, goal: ui.goal} };  // the one you're answering stays where it is: on top, or in its open row
   const read = () => it.read?.();  // sendAnswer needs its question read, and only the first few are read ahead (reconcilePending)
@@ -6204,11 +6204,16 @@ function rwyTrackEl({p, g, t}, since, top){
     h("button", {type: "button", id: "tb-" + cssId(fsTwin(p)), class: "btn ico", "aria-label": `Return ${title} to Center`, title: "Return to Center. Chief stops driving it", onclick: e => { if (e.detail < 2) rwyReturn(p, g, title) }}, icon("hex", 16)),  // a double-click's second would send back the row that slid up
     on ? h("div", {class: "rwytrail"}, rwyTrail(p, g, top)) : null);
 }
+function trailAsks(p, g){  // the questions an open row shows: its own, from any workspace that has its PR open, and any about a part that merged, which has no row to show it
+  const on = (it, q) => g.every.some(c => (c === q || mrKey(q) && mrKey(c) === mrKey(q)) && askOn(it, c));
+  return g.items.filter(it => on(it, p) || !g.live.some(q => on(it, q))).map(it => ({it, own: on(it, p)}));
+}
+const shownPart = g => g.ps.find(q => fsTwin(q) === ui.rwyPicked) || g.live.find(q => g.part.get(q).kind === g.kind) || g.live[0];  // the part an open goal shows
 function rwyTrail(p, g, top, listed = false){  // an open row: what the change needs from you, then how it got here (Full send's lanes and log), and the ways on to its agent and its workspace
-  const of = chiefCopy(p), mine = g.chief.includes(p), title = goalTitle(p), on = (it, q) => g.every.some(c => (c === q || mrKey(q) && mrKey(c) === mrKey(q)) && askOn(it, c)), asks = g.items.filter(it => on(it, p) || !g.live.some(q => on(it, q)));  // its own, from any workspace that has its PR open, and any about a part that merged, which has no row to show it
+  const of = chiefCopy(p), mine = g.chief.includes(p), title = goalTitle(p), asks = trailAsks(p, g);
   return [mine && !listed && g.cur.unit === "parts" ? h("p", {class: "rwypart"}, `Part of ${g.title}: ${g.cur.n} of ${g.cur.of} parts merged`) : null,
-    asks.includes(top) ? h("div", {}, h("button", {type: "button", id: "rwy-up", class: "btn sm", onclick: () => { const c = document.querySelector("#main .rwycard"); c?.scrollIntoView({block: "nearest"}); c?.querySelector("button, input")?.focus({preventScroll: true}) }}, "Show its question")) : null,
-    ...asks.filter(it => it !== top).map(it => runwayDecision(it, g, false, on(it, p))),
+    asks.some(x => x.it === top) ? h("div", {}, h("button", {type: "button", id: "rwy-up", class: "btn sm", onclick: () => { const c = document.querySelector("#main .rwycard"); c?.scrollIntoView({block: "nearest"}); c?.querySelector("button, input")?.focus({preventScroll: true}) }}, "Show its question")) : null,
+    ...asks.filter(x => x.it !== top).map(x => runwayDecision(x.it, g, false, x.own)),
     h("h2", {}, "How it got here",
       p.path ? h("button", {type: "button", id: "tj-" + cssId(p.name), class: "btn sm", "aria-label": `Jump to ${title}`, title: basementTip(p), onclick: () => toBasement(p)}, icon("terminal", 12), "Jump") : null,
       h("button", {type: "button", id: "tp-" + cssId(p.name), class: "btn quiet sm", title: "Its changes, its agent and its PR", onclick: () => openPuck(p)}, "Open workspace")),
@@ -6217,7 +6222,7 @@ function rwyTrail(p, g, top, listed = false){  // an open row: what the change n
 }
 function rwyGoalEl(g, now, top){  // a goal Chief hasn't got all of: its row, and under it when open its parts and the lanes of the one you pick
   const name = "tg-" + cssId(g.id), on = g.every.some(p => ui.goal === "g:" + fsTwin(p)), flip = () => openGoal(on ? null : "g:" + g.id), many = g.cur.unit === "parts";
-  const p = g.ps.find(q => fsTwin(q) === ui.rwyPicked) || g.live.find(q => g.part.get(q).kind === g.kind) || g.live[0];
+  const p = shownPart(g);
   return [h("tr", {class: "rwyrow" + (on ? " open" : ""), onclick: e => { if (!e.target.closest("button, a")) flip() }},
     h("td", {}, h("div", {class: "rwyt0"}, g.ps.length === 1 ? prLink(g.ps[0].mr) : null, h("button", {type: "button", id: name, class: "rwyname", "aria-expanded": String(on), onclick: flip}, g.title), icon(on ? "chevron-down" : "chevron-right", 12)), h("div", {class: "rwysay"}, g.say)),
     h("td", {}, goalPill(g.kind)), h("td", {class: "rwyc-done"}, goalBar(g)), h("td", {class: "rwyc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "rwyc-at"}, g.at ? ago(Math.max(0, now - g.at) / 3600) : "")),
@@ -6253,7 +6258,7 @@ for (const type of ["pointerdown", "keydown", "wheel"]) window.addEventListener(
 const PROOF_SAY = {full: "checked", part: "partly checked", none: "not checked"};
 const mergedFinds = ({p}) => { const proof = rwyProof(p); return searchHit(p, goalTitle(p), ["Merged", false], [rwySum(proof), false], ...proof.filter(x => x.state !== "none" || x.note && x.note !== "Not checked").map(x => [`${x.name} ${PROOF_SAY[x.state]}\n${x.note}`, false])) };
 function renderRunway(main, keep){  // returns where to leave the scroll
-  const {all, goals, asks, more, reviews} = runwayGoals(), open = ui.goal && goals.some(g => /^g:/.test(ui.goal) ? g.chief.length < g.live.length && g.every.some(p => "g:" + fsTwin(p) === ui.goal) : g.chief.some(p => fsTwin(p) === ui.goal));  // its row is there to open: a workspace still listed another way (another host's copy, or just handed over) doesn't count
+  const {all, goals, asks, more, reviews} = runwayGoals(), open = ui.goal && goals.find(g => /^g:/.test(ui.goal) ? g.chief.length < g.live.length && g.every.some(p => "g:" + fsTwin(p) === ui.goal) : g.chief.some(p => fsTwin(p) === ui.goal));  // its row is there to open: a workspace still listed another way (another host's copy, or just handed over) doesn't count
   main.classList.add("rwymode");
   const away = ui.goalAway;
   ui.goalAway = !open && ui.goal ? away || {top: keep} : null;
@@ -6270,7 +6275,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
   const has = !free ? "" : free < T ? `Chief has the other ${free === 1 ? "change" : `${free} changes`}` : `Chief has ${T === 1 ? "the one change" : T === 2 ? "both changes" : `all ${T} changes`}`;
   const sub = find ? "" : [bad && `${say.replace(/[.\s]+$/, "")}.`, sent && `Sent: “${short(sent.label, 80)}”.`, has && `${has}${sent && !n ? ", and will ask if that changes" : ""}.`, !T && goals.length && "Chief isn't driving anything yet.",
     (landed || went) && `${[landed && `${landed} merged`, went && `${went} moved forward`].filter(Boolean).join(" and ")} since you last looked.`, look && T && `${look} goal${look > 1 ? "s" : ""} without Chief could use a look.`].filter(Boolean).join(" ");
-  const goalOf = it => goals.find(g => g.items.includes(it)), typed = open && ui.rwyIn?.goal === ui.goal ? asks.find(it => it.id === ui.rwyIn.id && dqDraft(it)) : null, ask = asks.find(it => it.id === ui.rwyAsk) || asks.find(it => it !== typed), next = find ? asks.filter(it => searchHit(null, it.title, it.text, it.note, it.meta, goalOf(it)?.title, ...it.actions.flatMap(a => [a.label, a.detail]))) : asks.filter(it => it !== ask);
+  const goalOf = it => goals.find(g => g.items.includes(it)), typed = open && ui.rwyIn?.goal === ui.goal ? trailAsks(open.chief.find(p => fsTwin(p) === ui.goal) || shownPart(open), open).find(({it}) => it.id === ui.rwyIn.id && dqDraft(it))?.it : null, ask = asks.find(it => it.id === ui.rwyAsk) || asks.find(it => it !== typed), next = find ? asks.filter(it => searchHit(null, it.title, it.text, it.note, it.meta, goalOf(it)?.title, ...it.actions.flatMap(a => [a.label, a.detail]))) : asks.filter(it => it !== ask);
   const hits = next.length + T + merged.length + rows.length + calls.length, here = new Set(find ? [...tracks.map(x => x.g), ...rows].flatMap(g => g.every.map(fsTwin)) : []), mrs = new Set(merged.map(r => r.k)), view = find ? wsKeys(inView) : null;
   const more1 = !find ? 0 : new Set(arr(ui.snap?.pucks).filter(p => view.has(fsTwin(p)) && !isActing(p) && !here.has(fsTwin(p)) && !mrs.has(mrKey(p)) && matches(p)).map(fsTwin)).size;  // Center's: reviews, parked work, what has no goal
   if (find) SEARCH.top = next.length ? "rwy-n-0" : T ? "tr-" + cssId(fsTwin(tracks[0].p)) : merged.length ? "rm-" + cssId(merged[0].k) : rows.length ? "tg-" + cssId(rows[0].id) : calls.length ? "rwy-ch-0" : null;
@@ -6297,7 +6302,7 @@ function renderRunway(main, keep){  // returns where to leave the scroll
       undo && !find ? h("div", {class: "rwyundo", role: "status"}, `Cleared ${undo.ks.length} merged change${undo.ks.length > 1 ? "s" : ""}.`, h("button", {type: "button", id: "rwy-undo", class: "btn quiet sm", onclick: rwyUndo}, "Undo")) : null,
       tucked ? null : h("ul", {}, some.map(r => rwyMergedEl(r, merged))),
       merged.length > 10 && !find && !tucked ? h("button", {type: "button", id: "rwy-all", class: "btn quiet sm", "aria-expanded": String(!!ui.rwyAll), onclick: () => { ui.rwyAll = !ui.rwyAll; renderMain() }}, ui.rwyAll ? "Show fewer" : `Show ${merged.length - 10} more`) : null) : null,
-    rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: () => { ui.rwyGoals = shut; renderMain() }}, shut ? "Hand some over…" : "Hide"))) : null,
+    rows.length && folds ? h("section", {class: "rwysec"}, h("h2", {}, `${rows.length} goal${rows.length > 1 ? "s aren't" : " isn't"} fully with Chief`, h("button", {type: "button", id: "rwy-goals", class: "btn quiet sm", "aria-expanded": String(!shut), onclick: () => { if (!shut && /^g:/.test(ui.goal || "")) { ui.goal = ui.goalAway = null; scheduleDashSave() } ui.rwyGoals = shut; renderMain() }}, shut ? "Hand some over…" : "Hide"))) : null,
     rows.length && !shut ? h("table", {class: "rwyt"}, h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Goal"), h("th", {scope: "col"}, "Status"), h("th", {scope: "col", class: "rwyc-done"}, "Done"), h("th", {scope: "col", class: "rwyc-by"}, "Driven by"), h("th", {scope: "col", class: "rwyc-at"}, "Moved"))),
       h("tbody", {}, rows.flatMap(g => rwyGoalEl(g, now, find ? null : ask)))) : T || rows.length || find && hits ? null : runwayEmpty(),
     reviews && !find ? h("p", {class: "rwyrest"}, `Also in Center: ${reviews} review${reviews > 1 ? "s" : ""}`, h("button", {type: "button", id: "rwy-center", class: "btn quiet sm", onclick: () => toView("overview")}, "Show in Center")) : null,

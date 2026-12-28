@@ -2487,6 +2487,38 @@ test("Runway: a reply typed in an open row stays there through a refresh, even w
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a half-typed answer keeps its question off the top only while its row shows it: not after another part is picked, nor once the goals are hidden", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const ping = (id, text, ws, ts) => ({id, text, options: ["Yes", "No"], ws: [ws], ts}), ask = pings => p.evaluate(pings => mc.decisions({pings}), pings);
+    const mr = runwaySnap().pucks.find(x => x.name === "base").mr, part = (n, iid, on) => ({...puck(n, "Part " + n, "idle"), mr: {...mr, iid, title: "Layer " + n, source_branch: "c-" + n, target_branch: on}});
+    await p.evaluate(s => mc.update(s), {ts: 1, scanned: 1, pucks: [{...puck("solo", "Solo goal", "working"), full_send: true}, part("m1", 21, "main"), part("m2", 22, "c-m1")]});
+    const solo = ping("q1", "Which store?", "solo", 1), other = ping("q3", "Which port?", "solo", 3), m2 = ping("q2", "Drop the table?", "m2", 2), top = () => p.locator("#main .rwy > .rwycard").allTextContents(), box = ".rwytrail .rwyreply input";
+    await ask([solo, m2, other]);
+    await pickAsk(p, "Which port?");
+    await p.click("#rwy-goals"); await p.click(".rwyt .rwyname");
+    await p.click(".rwyparts .rwyname:has-text('Layer m2')");
+    await p.click(box); await p.keyboard.type("Half a thought");
+    await ask([m2]);
+    assert.deepEqual([(await top()).length, await p.inputValue(box)], [0, "Half a thought"], "its row shows it: it stays there");
+    await p.click(".rwyparts .rwyname:has-text('Layer m1')");
+    assert.match((await top()).join(), /Drop the table/, "another part is picked: on top, or it's nowhere");
+    assert.equal(await p.inputValue("#main .rwy > .rwycard .rwyreply input"), "Half a thought");
+    await p.click(".rwyparts .rwyname:has-text('Layer m2')");
+    await ask([solo, m2, other]); await pickAsk(p, "Which port?");
+    await p.click(box); await p.keyboard.type("!"); await p.waitForTimeout(450); await p.keyboard.press("Enter");
+    await p.waitForFunction(() => window.__posts.some(m => m.cmd === "answerPing"));
+    assert.match((await top()).join(), /Which port/, "an answer in a row leaves the question you picked on top");
+    await p.click("#rwy-goals");
+    assert.deepEqual([await p.locator(".rwyt").count(), await p.evaluate(() => dashSnapState().goal)], [0, null], "Hide closes what was open in the list");
+    await ask([ping("q4", "Rename it?", "m2", 4), solo]); await pickAsk(p, "Which store?");
+    await p.click("#rwy-goals"); await p.click(".rwyt .rwyname"); await p.click(".rwyparts .rwyname:has-text('Layer m2')");
+    await p.click(box); await p.keyboard.type("Maybe");
+    await p.click("#rwy-goals"); await ask([ping("q4", "Rename it?", "m2", 4)]);
+    assert.match((await top()).join(), /Rename it/, "the list is hidden: its question is on top");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a number answers only the card that shows numbers, never one in an open row a search found", async page => {
   const p = await boot(page.context().browser(), {view: "runway"});
   try {
