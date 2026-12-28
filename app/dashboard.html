@@ -2399,9 +2399,9 @@ function cleanupSkipLabel(cs){
 const pingFor = (q, p) => askedHere(q, p) && !(p.state === "done" && q.kind === "cleanup");
 function lift(p, questions){
   const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
-  if (mine && !back && !(NEXT.k === wsKey(p) && asking(p) && PINGS.get(a.id)?.many)) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
+  if (mine && !back && !(NEXT.k === wsKey(p) && asking(p))) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
     answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
-  const qs = arr(questions.get(p.name)).filter(q => pingFor(q, p)), q = qs.find(q => !pingOut(q)) || qs[0] || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
+  const qs = arr(questions.get(p.name)).filter(q => pingFor(q, p)), q = qs.find(q => !pingOut(q)) || qs.length < 2 && qs[0] || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
   const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
   return back ? {...l, answerErr: a} : l;
 }
@@ -2417,16 +2417,18 @@ function ansSay(a){
     : a.state === "failed" ? `Didn't send ${t}: ${short(a.why || "", 160)}` : `Sent ${t}`;
 }
 const ansPuck = (n, a) => arr(ui.raw?.pucks).find(p => p.name === n && askedHere(a, p));  // this frame's, on the asking host: never its twin on another
-let NEXT = {};  // a send waiting on a question (askNext): {k, name, ps, said, o, ask}. k, name: the copy it's on. ps: the copies to send. said: opens'. ask: the id of Greenlight's question its sheet shows, when it's that and not its agent's
-/* the same by question: ui.ansd has one per workspace, and lets go of it as soon as that workspace has another question open */
-const PINGS = new Map();  // id: {state: "sending" | "sent", at, ts, many: it's about several workspaces, so it doesn't answer what one's own agent asks}
+let NEXT = {};  // a send waiting on a question (askNext): {k, name, ps, o, ask}. k, name: the copy it's on. ps: the copies to send. ask: the id of Greenlight's question its sheet shows, when it's that and not its agent's
+/* the same by question: ui.ansd has one per workspace, and lets go of it as soon as that workspace has another question open. The app takes
+   a question off the inbox at the click, so until its host has it this is the only word that it's still open */
+const PINGS = new Map();  // id: {id, ws, host, primary, state: "sending" | "sent", at, ts}
 const pingOut = q => { const x = PINGS.get(q.id); return x && Date.now() - x.at < ANS_HOLD && !(q.ts > x.ts) ? x.state : null };  // a later ts: it was asked again
-function pingHeard(id, ws, state){
-  if (ANS_BACK.includes(state)) return void PINGS.delete(id);
-  PINGS.set(id, {state: state === "sending" ? "sending" : "sent", at: Date.now(), ts: arr(ui.bell.asked).find(q => q.id === id)?.ts ?? PINGS.get(id)?.ts ?? 0, many: arr(ws).length > 1});
+function pingHeard(q, state){
+  if (ANS_BACK.includes(state)) return void PINGS.delete(q.id);
+  const was = PINGS.get(q.id);
+  PINGS.set(q.id, {id: q.id, ws: arr(q.ws).map(String), host: q.host, primary: q.primary, state: state === "sending" ? "sending" : "sent", at: Date.now(), ts: was?.state === "sending" ? was.ts : q.ts ?? arr(ui.bell.asked).find(x => x.id === q.id)?.ts ?? 0});  // the one it answers, not one asked again since
 }
 function ansStart(q, text){  // the click: within this frame, not after a round trip
-  pingHeard(q.id, q.ws, "sending");
+  pingHeard(q, "sending");
   for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
   relift(); render();
 }
@@ -2435,7 +2437,7 @@ function ansPost(q, text){ ansStart(q, text); post({cmd: "answerPing", id: q.id,
 function ansSettle(questions){  // before the rows lift: what the latest frame and bell say about each answer on its way
   for (const [n, a] of Object.entries(ui.ansd)) {
     const p = ansPuck(n, a), qs = questions.get(n) || [], inBell = qs.some(q => q.id === a.id);
-    if (!p || qs.some(q => q.id !== a.id) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
+    if (!p || qs.some(q => q.id !== a.id || q.ts > PINGS.get(a.id)?.ts) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
     if (a.state === "stale") continue;
     if (a.state === "failed") { if (inBell) a.inBell = true; else if (a.inBell) delete ui.ansd[n]; continue }  // dismissed or resolved since
     if (p.agent?.state === "working" && a.was !== "working" && a.state !== "sending") a.state = "working";
@@ -7107,7 +7109,7 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
   const sameHostSending = Object.entries(ui.ask).some(([ok, ost]) => ok !== k && ost?.sending && ost.name === name && (ost.host || "") === (st?.host || ""));
   if (!st || st.sending || sameHostSending || text == null || !String(text).trim()) return false;
   if (!stillAsked(() => askNow(p0), name) || !(st = ui.ask[k]) || st.sending) return false;  // the host can't tell: the next menu has a key 1 too
-  st.sending = true; st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
+  st.sending = true; st.told = askKey(ui.rawPuckByKey?.get(k) || p0); st.err = null; st.errAt = 0; st.failed = false; st.sentText = text; st.pick = !!pick; st.batch = batch || null; st.pend = said ? [...said, {who: "you", text}] : null;
   if (said && st.chat) st.chat.tried = true;  // even if it fails, the picker may be gone: the chat stays to try again
   const ap = !ui.page && answeringPuck(), p = ap && wsKey(ap) === k ? ap : null;  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
@@ -7391,7 +7393,7 @@ function fsNeedsBox(p){
 }
 // a Full send workspace's question from greenlight says it all, its agent's own included; not one about several workspaces while its agent
 // asks, nor on the board, where a ping can be about something else. A trust prompt is only ever the terminal's
-const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || NEXT.k === wsKey(p) && NEXT.said.has(askTok(p)) || fsOn(p) && arr(p.asked.ws).length < 2);
+const pingAsks = p => !!p.asked && !trustSheet(p) && (!asking(p) || NEXT.k === wsKey(p) && agentTold(p) || fsOn(p) && arr(p.asked.ws).length < 2);
 function answerSheet(){
   const p = answeringPuck();
   if (!p || ui.page) { ui.answering = ui.answeringKey = null; return null }
@@ -7407,7 +7409,7 @@ function answerSheet(){
         trustSheet(p) ? null : h("button", {class:"btn sm", onclick: () => { closeAnswer(); openPuck(p) }}, "Open workspace"),  // a trust sheet's body has it as its one action
         h("button", {class:"btn ico", "aria-label":"Close", onclick: closeAnswer}, icon("close", 14))),
       answerNoteEl(),
-      NEXT.k === wsKey(p) ? h("p", {class:"ast", id:"asend-next"}, "It goes to the Runway once you answer.") : null,
+      NEXT.k === wsKey(p) && !trustSheet(p) ? h("p", {class:"ast", id:"asend-next"}, "It goes to the Runway once you answer.") : null,
       ping ? pingBox(p.asked, p.name) : fsWrites(p) ? fsNeedsBox(p) : answerBox(p)));
 }
 function closeAnswer(){
@@ -8880,7 +8882,7 @@ function sheetSpec(){
       return {key: "ans:" + wsKey(p), sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         askerOf(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
-        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), NEXT.k === wsKey(p), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
+        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), NEXT.k === wsKey(p), pingAsks(p), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
         ui.fsWrite[p.name] || null])};
     }
   }
@@ -9919,13 +9921,13 @@ function land(ps, from, wasUp, keys){  // the motion alone: transform and opacit
 }
 const finished = p => ["merged", "closed"].includes(p.mr?.state) || p.step === "done";
 /* what's open on one copy, off the live frame: its agent's question, and each of Greenlight's. [{p, trust, id, out}]: trust: only its terminal
-   can answer; id: Greenlight's question; out: its answer is on its way, so nothing to ask, but it can still fail. said: agents' questions answered in this send (they read as asking until a scan) */
-const askTok = p => `${wsKey(p)}\n${askKey(p)}`;
-function opens(p, said){
-  const k = wsKey(p), up = ui.puckByKey?.get(k) || p, r = ui.rawPuckByKey?.get(k) || p, out = [];  // raw: an answer to a question about several hides what its own agent asks
+   can answer; id: Greenlight's question; out: its answer is on its way, so nothing to ask, but it can still fail */
+const agentTold = p => { const st = askOf(p); return !!st?.sent && !st.chat && !st.err && !st.sending && st.told === askKey(p) && Date.now() - st.sentAt < ANS_HOLD };  // answered: it reads as asking until a scan
+function opens(p){
+  const k = wsKey(p), up = ui.puckByKey?.get(k) || p, r = ui.rawPuckByKey?.get(k) || p, out = [];  // raw: off Chief's hands, an answer to Greenlight's question doesn't answer its agent's, only hides it
   if (trustSheet(r)) return [{p: up, trust: true}];
-  if (asking(r) && !said?.has(askTok(r)) && (asking(up) || !up.answering || PINGS.get(up.answering.id)?.many)) out.push({p: up, out: !!ui.ask[k]?.sending});
-  const qs = new Map([up.asked, ...arr(ui.bell.asked).filter(q => arr(q.ws).includes(p.name) && pingFor(q, r))].filter(Boolean).map(q => [q.id, q]));
+  if (asking(r) && !agentTold(r)) out.push({p: up, out: !!ui.ask[k]?.sending});
+  const about = q => arr(q.ws).includes(p.name) && pingFor(q, r), qs = new Map([...[...PINGS.values()].filter(q => pingOut(q) && about(q)), up.asked, ...arr(ui.bell.asked).filter(about)].filter(Boolean).map(q => [q.id, q]));
   for (const q of qs.values()) { const st = pingOut(q); if (st !== "sent") out.push({p: up, id: q.id, out: st === "sending"}) }
   return out;
 }
@@ -9934,13 +9936,13 @@ function copiesOf(p){  // its workspace, whole: the copy a send goes to, then th
   if (twinsOf.snap !== ui.snap) { twinsOf = {snap: ui.snap, by: new Map()}; for (const q of arr(ui.snap?.pucks)) { const k = fsTwin(q); if (!twinsOf.by.has(k)) twinsOf.by.set(k, []); twinsOf.by.get(k).push(q) } }
   const w = fsWorker(p); return [w, ...arr(twinsOf.by.get(fsTwin(p))).filter(q => wsKey(q) !== wsKey(w) && !isParked(q))];
 }
-const asksOf = (p, said) => copiesOf(p).flatMap(q => opens(q, said));  // a workspace goes, or is offered, only when none of its copies asks
+const asksOf = p => copiesOf(p).flatMap(opens);  // a workspace goes, or is offered, only when none of its copies asks
 const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
 const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
 function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a stack's name, id: the chat's message, offer, answered}. Returns {sent, asks}
   const free = ps.filter(p => !isFS(fsWorker(p)));
   if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
-  const asks = o.answered ? [] : free.flatMap(p => asksOf(p));
+  const asks = o.answered ? [] : free.flatMap(asksOf);
   if (asks.length) {
     const held = new Set(asks.map(x => fsTwin(x.p)));
     askNext(free, o); return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks};
@@ -9969,9 +9971,9 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
 
 /* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
    with it goes when the questions are done with; closing one unanswered leaves it on the board */
-function askNext(ps, o, said = new Set()){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
+function askNext(ps, o){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
   const was = NEXT.k, asks = new Map(), of = p => asks.get(fsTwin(p)), trust = []; hideCard();
-  for (const p of ps) if (!of(p)) { asks.set(fsTwin(p), asksOf(p, said)); for (const x of of(p)) if (x.trust) trust.push(x.p) }
+  for (const p of ps) if (!of(p)) { asks.set(fsTwin(p), asksOf(p)); for (const x of of(p)) if (x.trust) trust.push(x.p) }
   if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
   ps = ps.filter(p => !of(p).some(x => x.trust));
   const todo = ps.flatMap(of), x = todo.find(x => !x.out) || todo[0]; NEXT = {};
@@ -9981,7 +9983,7 @@ function askNext(ps, o, said = new Set()){  // ps: the copies to send. Read afre
     note("Answer its trust prompt first", `${trust[0].name} waits for it in its terminal. Send it again after.`);
     return openPuck(trust[0]);
   }
-  const p = x.p, next = {k: wsKey(p), name: p.name, ps, said, o, ask: x.id || null};
+  const p = x.p, next = {k: wsKey(p), name: p.name, ps, o, ask: x.id || null};
   if (x.out) { NEXT = next; return void note("It goes once your answer is in", `${p.name}: your answer is on its way.`) }
   ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();  // its draw drops a NEXT with no sheet up: set after it
   NEXT = next; relift();  // lift shows what its own agent asks
@@ -9990,13 +9992,21 @@ function askNext(ps, o, said = new Set()){  // ps: the copies to send. Read afre
 }
 const nextOut = () => NEXT.ask ? PINGS.get(NEXT.ask)?.state === "sending" && !!pingOut({id: NEXT.ask}) : !!ui.ask[NEXT.k]?.sending;  // its answer is on the way
 const nextLive = () => NEXT.ps.map(q => ui.puckByKey?.get(wsKey(q)) || q);
-function sendNextHeard(k, ok, key){  // an answer reached its agent (ok), or didn't. key: the agent's question it answered, or none: Greenlight's own
-  if (!NEXT.k || NEXT.k !== k || !ok) return;
-  askNext(nextLive(), {...NEXT.o, at: null}, key == null ? NEXT.said : new Set([...NEXT.said, `${k}\n${key}`]));
+function sendNextHeard(k, ok){  // an answer reached its agent (ok), or didn't
+  if (!NEXT.k || NEXT.k !== k) return;
+  const o = {...NEXT.o, at: null}, ps = nextLive(), it = ui.puckByKey?.get(k);
+  if (ok) return askNext(ps, o);
+  if (!NEXT.ask || ui.answering || !it) return;  // its agent's: the sheet is still up, and says so
+  if (pingAsks(it)) return openAnswer(it);  // back with why, and Retry
+  const rest = ps.filter(p => fsTwin(p) !== fsTwin(it)); NEXT = {}; if (rest.length) askNext(rest, o);  // that question is gone: its row says so
 }
 function sendNextDrop(){  // after each draw: its sheet was closed, or moved on, with no answer
-  if (!NEXT.k || ui.answeringKey === NEXT.k || nextOut()) return;
-  const {o, said} = NEXT, ready = nextLive().filter(p => !asksOf(p, said).length); NEXT = {};
+  if (!NEXT.k || nextOut()) return;
+  if (ui.answeringKey === NEXT.k) {  // still up. A trust prompt since can't be answered there: the rest go on
+    const was = NEXT, it = ui.puckByKey?.get(NEXT.k); if (it && trustSheet(it) && was.ps.some(p => fsTwin(p) !== fsTwin(it))) queueMicrotask(() => NEXT === was && askNext(nextLive(), {...was.o, at: null}));
+    return;
+  }
+  const {k, o} = NEXT, ps = nextLive(), it = ui.puckByKey?.get(k), ready = ps.filter(p => !(it && fsTwin(it) === fsTwin(p)) && !asksOf(p).length); NEXT = {};  // the one it's on stays, even if its question closed meanwhile
   if (ready.length) queueMicrotask(() => runwaySend(ready, {...o, at: null, answered: true}));
 }
 
@@ -10017,31 +10027,33 @@ function offerMarks(){  // the board's side of the chat: what Chief offers is ou
   const main = document.getElementById("main"), lit = OFFER.lit, on = lit ? new Set() : OFFER.on;
   main.classList.toggle("naming", !!lit);
   for (const el of main.querySelectorAll("[data-dock]")) {
-    const it = dkAt(el), ks = it ? (it.members || [it]).map(wsKey) : [];
+    const it = dkAt(el), ks = it ? (it.members || [it]).flatMap(copiesOf).map(wsKey) : [];
     el.classList.toggle("offered", ks.some(k => on.has(k))); el.classList.toggle("named", !!lit && ks.some(k => lit.has(k)));
   }
 }
-const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(wsKey(p)) && sendable(p)) };  // the card can be older than the board: one held or parked since stays
+const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(wsKey(p)) && sendable(p) && !isActing(p)) };  // the card can be older than the board: one held or parked since stays
 const SEND_FILL = new Set("the to runway and please my in on of up all everything them workspaces workspace changes ones that are is".split(" "));
 const SEND_PART = {build: 0, building: 0, review: 1, reviews: 1, check: 2, checks: 2, ci: 2, try: 3, trying: 3, testing: 3, merge: 4, merging: 4};
 function sendNamed(text){  // "send tile-cache and everything in review" → its workspaces, or null when any word is something else: that is Chief's to read
   const m = /^\s*send\s+(.+)$/is.exec(String(text)); if (!m || !ui.snap) return null;
-  const pool = shown().filter(p => !gone(p)), hit = new Set(), parts = new Set(); let all = false;
+  if (arr(ui.snap.pucks).some(p => /[\s,]/.test(p.name) && m[1].toLowerCase().includes(p.name.toLowerCase()))) return null;  // "red fox" can be one workspace or two
+  const pool = shown().filter(p => !gone(p)), hit = new Set(), parts = new Set(); let all = false, which = false;  // which: it has said "everything", "the ones", …
   for (const part of m[1].toLowerCase().replace(/\btry(ing)? it out\b/g, "try").split(/,|(?<!\S)and(?!\S)/)) {  // each names workspaces, or says "everything in" a stage: both in one ("ws-a to review") is a place to send it
-    let named = false, stage = false, to = false;
+    let named = false, stage = false, to = false, some = which;
     for (const raw of part.split(/\s+/)) {
-      const w = raw.replace(/[.!?]+$/, ""); if (!w) continue;
+      const w = raw.replace(/[.!]+$/, ""); if (!w) continue;
       const ps = pool.filter(p => p.name.toLowerCase() === w || p.mr?.iid && [`#${p.mr.iid}`, `!${p.mr.iid}`].includes(w)), isPart = Object.hasOwn(SEND_PART, w), every = w === "everything" || w === "all";
       if (ps.length && (SEND_FILL.has(w) || isPart || new Set(ps.map(fsTwin)).size > 1)) return null;  // a workspace called "review" or "all", or two repos' #42: which one isn't ours to guess
-      if (!ps.length && !isPart && !SEND_FILL.has(w) || isPart && to) return null;
+      if (every || ["ones", "workspaces", "changes"].includes(w)) some = true;
+      if (!ps.length && !isPart && !SEND_FILL.has(w) || isPart && (to || !some)) return null;
       if (ps.length) { named = true; ps.forEach(p => hit.add(p)) }
       if (isPart) { stage = true; parts.add(SEND_PART[w]) }
       if (every) { stage = true; all = true }
       if (w !== "the" && w !== "my") to = w === "to";
     }
     if (named && stage) return null;
+    if (!named) which = some;
   }
-  if (hit.size && parts.size && !all) return null;
   if (parts.size || all) for (const p of pool) if (sendable(p) && copiesOf(p).every(q => opens(q).length || !fsNeeds(q)) && (!parts.size || parts.has(rwyHere(p).stage))) hit.add(p);
   return hit.size ? [...hit] : null;
 }
@@ -11188,7 +11200,7 @@ window.mc = {
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
     if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
-    pingHeard(r.id, r.ws, String(r.state));
+    pingHeard(r, String(r.state));
     const next = r.state !== "sending" && NEXT.k && NEXT.ask === r.id ? NEXT.k : null;  // the question its sheet shows, not another one's answered meanwhile
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
@@ -11240,7 +11252,7 @@ window.mc = {
     const ap = answeringPuck(), pp = pagePuck(), fp = ui.view === "fullsend" && !ui.page && !ui.answering && ui.fsLogOpen && ui.fsSel ? fsFind(ui.fsSel) : null;
     for (const [k, st] of targets) {
       if (!queued && !r.error) dqWent(st.id);  // sent from its sheet, not the queue: an earlier failure of this copy is over
-      const went = !r.error && !st.pend, was = st.key; st.sending = false;
+      const went = !r.error && !st.pend; st.sending = false;
       const nt = ui.answerNote && ui.answerNote.wsKey === k ? ui.answerNote : null;
       if (nt) { nt.state = r.error ? "failed" : "sent"; nt.err = r.error || null }
       const shownInline = (ap && wsKey(ap) === k) || (pp && wsKey(pp) === k) || (!!nt && !!ui.answering)  // moved on: the sheet's top line says it
@@ -11253,8 +11265,8 @@ window.mc = {
         st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
         st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
       }
-      else { st.sent = true; st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
-      sendNextHeard(k, went, was);
+      else { st.sent = true; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
+      sendNextHeard(k, went);
     }
     render();
   },
