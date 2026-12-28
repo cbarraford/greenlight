@@ -78,15 +78,11 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.awayClock = { tMorning }
     let firedMorning = c.checkBrief(now: tMorning, calendar: cal)
     let repeatMorning = c.checkBrief(now: utc(2026, 12, 16, 8, 35), calendar: cal)
-    let morningBanner = c.lastBanner
+    let morningSilent = c.lastBanner == nil
     let morningChatOk = c.msgs.last?.text == "**Morning brief** — Nothing needs you; 4 merged overnight." && c.missed == 1
-    check("brief: morning brief fires at first round even when empty, appends to chat, posts one openChat banner, deduplicates, spends no budget",
+    check("brief: morning brief fires at first round even when empty, appends to chat, counts as missed, posts no banner, deduplicates",
           firedMorning == "morning" && repeatMorning == nil && runnerCalls.count == 1
-          && morningChatOk
-          && morningBanner?["pingKind"] as? String == "morning-brief"
-          && morningBanner?["text"] as? String == "Nothing needs you; 4 merged overnight"
-          && morningBanner?["openChat"] as? Bool == true
-          && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
+          && morningChatOk && morningSilent)
 
     // Mid-day round fires neither brief nor handoff
     c.lastBanner = nil
@@ -99,12 +95,10 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let tEod = utc(2026, 12, 17, 0, 30)
     c.awayClock = { tEod }
     let firedEod = c.checkBrief(now: tEod, calendar: cal)
-    let eodBanner = c.lastBanner
-    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat, posts eod-handoff banner",
+    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat, posts no banner",
           firedEod == "handoff" && runnerCalls.last?.2 == "08:00"
           && c.msgs.last?.text.contains("**End-of-day handoff**") == true
-          && eodBanner?["pingKind"] as? String == "eod-handoff"
-          && eodBanner?["openChat"] as? Bool == true)
+          && c.missed == 2 && c.lastBanner == nil)
 
     // 3. briefsEnabled = false and secondary windows suppress briefs; transient failure retries after backoff
     c.awayClock = { tMorning }

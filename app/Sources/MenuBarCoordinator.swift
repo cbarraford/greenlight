@@ -36,6 +36,8 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
 
     /// Updates the menu bar icon, length, and title only on change (any update pins a full-screen window's title bar).
     func updateStatusItem(chiefRunning: Bool, runStart: Date?, markState: MenuBarMarkState, badgeCount: Int) {
+        let dock = badgeCount > 0 ? "\(badgeCount)" : nil  // the Dock says the same count
+        if NSApp.dockTile.badgeLabel != dock { NSApp.dockTile.badgeLabel = dock }
         guard let b = item?.button else { return }
         let title = menuBarTitle(devName: devName, chiefElapsed: runStart.map { fmt(Date().timeIntervalSince($0)) }, bannerWaiting: badgeCount)
         let key = "\(markState.isWorking)|\(markState.needsYou)|\(chiefRunning)"

@@ -3317,15 +3317,14 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
 
-        # #688: a scheduled Desk round firing during away hours holds its banner and replays it with roundMeta intact
+        # #688: a scheduled Desk round fires silently; an older round banner still opens that round
         ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
         rs = ui1.action("deskRound", times=["04:00"], settled=2)
         pending = rs.get("pendingRound")
         assert rs["ok"] and pending and pending["slot"].endswith(" 04:00") and pending["settled"] == 2 and rs["lastBanner"] is None, rs
         st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
-        rb = st["lastBanner"]
-        assert st["flushed"] == 1 and rb and rb.get("pingKind") == "round", st
-        assert rb.get("round") == {"slot": pending["slot"], "settled": 2}, rb
+        assert st["flushed"] == 0 and st["lastBanner"] is None, f"a round posts no banner, then or later: {st}"
+        rb = {"pingKind": "round", "round": {"slot": pending["slot"], "settled": 2}}  # one still in Notification Center from before
         ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
         time.sleep(0.4)
         assert ui1.action("bannerClick", info=rb)["ok"]
@@ -3334,7 +3333,7 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
                      "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')",
                      timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        print("ok  away hours: a scheduled round held overnight replays at 08:05 with roundMeta; clicking it opens #dq on that round with settled=2")
+        print("ok  away hours: a scheduled round posts no banner; clicking an older one opens #dq on that round with settled=2")
     finally:
         for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
             try:
@@ -3354,8 +3353,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
 
 
 def verify_morning_brief(ui1: uitest.UITestSession) -> None:
-    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat, posts one openChat banner,
-    and clicking that banner opens Center's chat."""
+    """#645: First day round runs scripts/brief.py, appends Morning brief to Center's chat and posts no banner;
+    a click on an older brief's banner still opens Center's chat."""
     def main_chat() -> dict:
         return ui1.action("l1State")["l1"]["main"]["chat"]
 
@@ -3371,26 +3370,23 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
 
         deadline = time.monotonic() + 15
         chat_st: dict = {}
-        banner = None
         while time.monotonic() < deadline:
             chat_st = main_chat()
-            banner = ui1.action("lastBanner").get("info")
-            if "**Morning brief**" in (chat_st.get("lastMsg") or "") and isinstance(banner, dict) and banner.get("pingKind") == "morning-brief":
+            if "**Morning brief**" in (chat_st.get("lastMsg") or ""):
                 break
             time.sleep(0.25)
 
         assert "**Morning brief**" in (chat_st.get("lastMsg") or ""), f"Morning brief missing from Center chat: {chat_st}"
-        assert isinstance(banner, dict) and banner.get("pingKind") == "morning-brief", f"Expected morning-brief banner: {banner}"
-        assert banner.get("openChat") is True, f"Expected openChat=true on morning-brief banner: {banner}"
+        assert ui1.action("lastBanner").get("info") is None, "the morning brief must not post a banner"
         assert chat_st.get("hidden") is True and chat_st.get("missed", 0) >= 1, f"Expected missed count while chat hidden: {chat_st}"
 
-        assert ui1.action("bannerClick", info=banner)["ok"]
+        assert ui1.action("bannerClick", info={"pingKind": "morning-brief", "openChat": True})["ok"]
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and main_chat()["hidden"]:
             time.sleep(0.15)
         opened = main_chat()
         assert opened["hidden"] is False and "**Morning brief**" in (opened.get("lastMsg") or ""), opened
-        print("ok  morning brief: first day round runs brief.py, posts to Center chat + one morning-brief banner, click opens chat")
+        print("ok  morning brief: first day round runs brief.py, posts to Center chat with no banner; an older banner's click opens chat")
     finally:
         ui1.action("deskRound", reset=True)
         ui1.action("awayClock", reset=True, clearBanner=True)

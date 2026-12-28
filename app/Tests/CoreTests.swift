@@ -840,7 +840,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
-    // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
+    // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no banner; reworded repeat stays open
     mainC.lastBanner = nil
     let prevQuietMid = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
     let prevPopMid = mainC.popoverShown; mainC.popoverShown = { false }
@@ -848,20 +848,20 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                  text: exactVerText,
                  questionStatus: "saved", questionID: "ver-copy-3",
                  supersededQuestionIDs: ["ver-copy-2"])
-    let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    let midTurnNoReply = mainC.lastBanner == nil  // already answered: nothing to say
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
     mainC.finish(rVer3Reword, ok: true,
                  text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
                  questionStatus: "saved", questionID: "ver-copy-3b")
     let midTurnRewordKeptOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-3b"
     mainC.questions = []
-    // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
+    // Backend already_answered status also drops options without marking questionExpired and without a banner
     mainC.lastBanner = nil
     let rVer4 = Run("in-flight-backend", on: host)
     mainC.finish(rVer4, ok: true,
                  text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
                  questionStatus: "already_answered", questionID: nil)
-    let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
+    let backendNoReply = mainC.lastBanner == nil
     ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
     let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
     // Different options on the same prompt stay independently open (exact repeats only)
@@ -957,7 +957,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let l1ChatRetired = forwardedRIDs.contains("l1-dec-1")
         && l1C.questions.first { $0.decisionID == "l1-dec-1" }?.answer == "Yes, deploy L1" && l1C.waiting.isEmpty
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
-    check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
+    check("core: repeated chat questions supersede older copies, mid-turn repeats post no banner, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
           && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledKeptSeparate && delayedDidNotSuppressFresh && queuedFailedReopened
           && distinctKept && exactRepeatDeduped
