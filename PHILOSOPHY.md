@@ -3,9 +3,9 @@
 Read this before you design, add, remove or change how something behaves. It's for the choices no rule covers: when two
 options both work, pick the one this page favours.
 
-**What wins:** a person's direct request, then the rules in `AGENTS.md` and `brand/DESIGN.md`, then this page, then your
-own habits. If a request goes against a belief, do what was asked and say so in the PR, naming the belief. One of the two
-needs to change, and a person decides which.
+**What wins:** a person's direct request and the rules in `AGENTS.md` and `brand/DESIGN.md` both beat this page, and this
+page beats your own habits. If a request goes against a belief, do what was asked and say so in the PR, naming the
+belief. One of the two needs to change, and a person decides which.
 
 ## Why Greenlight exists
 
@@ -48,6 +48,6 @@ What a team agrees on lives in the repo; what one person prefers stays theirs. *
 
 ## Changing this page
 
-Change it when a person overrules a decision this page led to, or when a real choice comes up that it can't settle. Add a
-belief only if someone sensible could disagree with it, and it has decided something. Keep it to one page: to add one,
-look for one to remove.
+Propose a change when a person overrules a decision this page led to, or when a real choice comes up that it can't
+settle. Add a belief only if someone sensible could disagree with it, and it has decided something. Keep it to one page:
+to add one, look for one to remove.

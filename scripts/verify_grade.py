@@ -99,7 +99,7 @@ _MINOR_RE = re.compile(r"\W*(?:minor|nit(?:pick)?|low|cosmetic|trivial)\s*(?:[:)
 _NO_DEFECT_RE = re.compile(r"\W*(?:none|n/?a|no defects?(?: found)?)\W*\Z", re.I)
 PURE_DOCS_EXTS = frozenset({".md", ".txt", ".rst"})
 # Text an agent acts on, so a change to it is a change in behaviour: instruction files, prompts, skills, lifecycles, and hidden folders (CI).
-_AGENT_TEXT_RE = re.compile(r"(?:.*/)?(?:\.[^/]+/.*|(?:lifecycles|prompts|skills)/.*|\.?(?:agents|claude|gemini|skill)(?:\.[^/]+)?\.md)", re.I)
+_AGENT_TEXT_RE = re.compile(r"(?:.*/)?(?:\.[^/]+/.*|(?:lifecycles|prompts|skills)/.*|\.?(?:agents|claude|gemini|philosophy|skill)(?:\.[^/]+)?\.md)", re.I)
 # Tests the tier's own gates run: not the app-launching UI suites, which test-py leaves out, nor a nested Swift file, never compiled.
 _TEST_FILE_RE = re.compile(r"tests/(?:conftest\.py|test_(?!uitest(?!_unit\.py$))[^/]+\.(?:py|cjs))|app/Tests/[^/]+\.swift")
 _SAFE_IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
