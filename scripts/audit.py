@@ -452,7 +452,7 @@ def secrets(text, diff=False):
 
 TEST_FILE_RE = re.compile(r"(^|/)(tests?|spec|__tests__)/|(_test|_spec|\.test|\.spec)\.\w+$|(^|/)test_[^/]*$")
 WEAK_RE = re.compile(r"\b(skip|xfail|skipIf|skipUnless|pytest\.mark\.skip|t\.Skip|it\.skip|describe\.skip|xit|\.only\(|@Disabled|@Ignore)\b")
-AGENT_FLAG_RE = re.compile(r"--dangerously-skip-permissions(?![\w-])")  # Claude's own flag: the "skip" in it skips no test
+AGENT_FLAG_RE = re.compile(r"(?<![\w-])--dangerously-skip-permissions(?![\w-])")  # Claude's own flag: the "skip" in it skips no test
 ASSERT_RE = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal)\w*)\b")
 
 

@@ -395,6 +395,8 @@ assert audit.test_signals(flag) == "Test files: 0 assertion lines removed, 1 add
 assert "Skip/only added:" in audit.test_signals(flag.rstrip() + ' or pytest.skip("unavailable")\n')
 assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--skip"))
 assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--dangerously-skip-permissions-tests"))
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--custom--dangerously-skip-permissions"))
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "---dangerously-skip-permissions"))
 sql = "diff --git a/tests/q.sql b/tests/q.sql\n--- a/tests/q.sql\n+++ b/tests/q.sql\n@@ -1,2 +1,1 @@\n--- assert rows\n-select 1;\n"
 assert audit.test_signals(sql) == "Test files: 1 assertion lines removed, 0 added."  # a removed "-- ..." line isn't a header
 calls.clear()
