@@ -11,7 +11,7 @@ import XCTest
         launch()
         try pair()
         title("One answer needed")
-        see(text("Make sign-in faster"))
+        see(text("Remember who signed in"))
         app.tabBars.buttons["Center"].tap()
         see(text("receipts"))
         try host("stop")
@@ -19,6 +19,13 @@ import XCTest
         relaunch(["-tailscale", "off"])
         title("Can't reach your host")
         return id
+    }
+
+    /// From an open workspace, which has no tab bar, to Chief.
+    private func chief() {
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.tabBars.buttons["Chief"])
+        app.tabBars.buttons["Chief"].tap()
     }
 
     private func hold() {
@@ -95,7 +102,7 @@ import XCTest
         see(hex)
         hex.tap()
         see(text("Where should sessions be kept?"))
-        app.tabBars.buttons["Chief"].tap()
+        chief()
         let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
         see(field)
         field.tap()
@@ -122,7 +129,7 @@ import XCTest
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
         XCTAssertFalse(text("Can't reach").exists)
         try host("delay", ["secs": "8", "path": "/v1/host"])  // the voice service: the conversation doesn't wait for it
-        app.tabBars.buttons["Chief"].tap()
+        chief()
         see(text("Where are we?"), 8)
         XCTAssertTrue(text("Checking now").exists)
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
@@ -139,11 +146,11 @@ import XCTest
         see(text("Where are we?"))
         app.tabBars.buttons["Center"].tap()
         hex.tap()
-        title("Make sign-in faster")
+        title("Remember who signed in")
         try pair { XCUIDevice.shared.system.open($0) }  // iOS hands the link to the app as it stands; `app.open` would start it again
-        title("Make sign-in faster")  // still open: the app wasn't started again
+        title("Remember who signed in")  // still open: the app wasn't started again
         RunLoop.current.run(until: .now + 3)
-        app.tabBars.buttons["Chief"].tap()
+        chief()
         see(text("Where are we?"))
         RunLoop.current.run(until: .now + 3)
 
@@ -157,7 +164,7 @@ import XCTest
         app.tabBars.buttons["Center"].tap()
         see(hex)
         hex.tap()
-        title("Make sign-in faster")
+        title("Remember who signed in")
         see(text("Showing what it knew"))
         XCTAssertFalse(text("Where should sessions be kept?").exists, "what its agent asks is read off its terminal")
         shot("offline-workspace")
