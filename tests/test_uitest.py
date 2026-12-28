@@ -3570,9 +3570,8 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         before = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] in ("idle", "lit"), "nothing waiting to start", timeout=20)
         o = json.loads(orig)  # one of the fixture's workspaces is waiting on you: without it, nothing is
         scan.write_text(json.dumps(o | {"rows": [r for r in o["rows"] if (r.get("next") or {}).get("owner") != "me"]}))
-        had = len(ui1.action("glanceControls")["controls"])
         poke_stream(ui1)
-        wait_state(ui1, lambda _s: len(ui1.action("glanceControls")["controls"]) == had - 2, "no decision on the Desk, no round to open", timeout=20)
+        wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear", "no decision left", timeout=20)
         quiet = len(shoot("quiet"))
 
         b = ask(keys[0], "Drop the old orders table?", "Keep it | Drop it")
