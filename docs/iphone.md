@@ -83,6 +83,7 @@ phone fetches the words over Tailscale before it shows them. With Tailscale off,
 
 Touch and hold a notification to answer it. The phone asks you to unlock it first, and Greenlight doesn't ask for Face ID again: anyone holding your
 unlocked phone can use the buttons. A phone without a passcode can't answer this way. **Remind me in an hour** needs no unlocking.
+**Reply…** sends an answer in your own words to Chief, when the question takes one.
 
 Pushes need a key from your Apple developer account. Without the key, everything else works.
 
@@ -141,6 +142,13 @@ on the screen, and usually isn't read aloud.
 Away hours are the same everywhere: the Mac app, every host and the phone (the hosts button at the top right). The last change wins. A host
 you can't reach gets it the next time the app can. When no host can be reached, the phone says so and tries again while Greenlight is open;
 closing the app before then loses the change.
+
+## When a host can't be reached
+
+With Tailscale off, or the host down, the app shows what each host last said and how long ago that was. You can still answer a question. The
+answer waits on the phone, under "Not sent yet", and goes the next time the app reaches the host: when you open it, or when a push starts
+it. It goes only if its question is still open and still says the same. Otherwise it's dropped, and the app says so. **Take it back** drops it
+yourself. Messages to an agent or to Chief don't wait: the app says one didn't arrive, and you send it again.
 
 ## The widget
 
@@ -205,6 +213,8 @@ Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a 
 - A push carries no question text, no names and no paths. The push key stays on the host.
 - The voice service's key stays on the host too. In Live Chat the phone talks to your host, and the host opens the connection to the service and
   adds the key. The sound of a call goes to that service; the host stores none of it. Revoking the phone ends its call within seconds.
+- What a host last said is kept in the app's own files, which iOS encrypts and keeps locked until the phone's first unlock after a restart. They're
+  in no backup and go when you unpair the host or it revokes the phone. They never hold a token, a terminal's text or what an agent's menu asks.
 - The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.
 
 ## Test the app

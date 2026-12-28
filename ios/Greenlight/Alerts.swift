@@ -72,17 +72,28 @@ enum Alerts {
     }
 
     /// An answer given on a notification that didn't count.
-    static func notSent(_ about: About, why: String) async {
+    static func notSent(_ about: About, why: String) async { await tell("not sent \(about.device) \(about.id ?? "")", about, "Your answer wasn't recorded", why) }
+
+    /// One that's held because its host can't be reached. It stays up only while the answer waits (`clear`).
+    static func waiting(_ about: About, host: String) async {
+        await tell(waitingID(about.device, about.id ?? ""), about, "Your answer isn't sent yet", "Greenlight can't reach \(host). Open it when you're back, and the answer goes if the question is still open.")
+    }
+
+    static func waitingID(_ device: String, _ question: String) -> String { "waiting \(device) \(question)" }
+
+    private static func tell(_ identifier: String, _ about: About, _ title: String, _ body: String) async {
         let c = UNMutableNotificationContent()
         c.userInfo = ["host": about.device, "question": about.id ?? ""]
-        (c.title, c.body, c.sound) = ("Your answer wasn't recorded", why, .default)
-        try? await center.add(UNNotificationRequest(identifier: "not sent \(about.device) \(about.id ?? "")", content: c, trigger: nil))
+        (c.title, c.body, c.sound) = (title, body, .default)
+        try? await center.add(UNNotificationRequest(identifier: identifier, content: c, trigger: nil))
     }
 
     /// What a notification is about that still needs you, by its host's list, or by what it said has `closed` when that can't be had. None once its host isn't `paired`.
-    static func left(_ a: About, open: [String: [Question]], closed: [String: Set<String>], paired: Set<String>) -> Set<String> {
+    /// The one that says an answer waits is up for as long as its `waitingID` is in `held`, whatever else is known of its question.
+    static func left(_ a: About, in identifier: String = "", open: [String: [Question]], closed: [String: Set<String>] = [:], paired: Set<String>, held: Set<String> = []) -> Set<String> {
         guard paired.contains(a.device) else { return [] }
         let ids = a.id.map { [$0] } ?? a.several
+        if identifier.hasPrefix("waiting ") { return held.contains(identifier) ? ids : [] }
         return open[a.device].map { ids.intersection($0.map(\.id)) } ?? ids.subtracting(closed[a.device] ?? [])
     }
 
@@ -100,15 +111,15 @@ enum Alerts {
         return c
     }
 
-    /// Takes down what's settled. `open`: the questions still open on each host that answered, by this phone's id there.
-    static func clear(open: [String: [Question]], closed: [String: Set<String>] = [:], paired: Set<String>) async {
-        func left(_ about: About) -> Set<String> { Self.left(about, open: open, closed: closed, paired: paired) }
+    /// Takes down what's settled. `open`: the questions still open on each host that answered, by this phone's id there. `held`: the `waitingID` of each answer that still waits.
+    static func clear(open: [String: [Question]], closed: [String: Set<String>] = [:], paired: Set<String>, held: Set<String> = []) async {
+        func left(_ r: UNNotificationRequest) -> Set<String> { Self.left(About(r.content.userInfo), in: r.identifier, open: open, closed: closed, paired: paired, held: held) }
         for r in await center.deliveredNotifications().map(\.request) {
-            let about = About(r.content.userInfo), left = left(about)
+            let about = About(r.content.userInfo), left = left(r)
             if left.isEmpty {
                 center.removeDeliveredNotifications(withIdentifiers: [r.identifier])
             } else if let c = trimmed(r.content, to: left, open: open[about.device]) { try? await center.add(UNNotificationRequest(identifier: r.identifier, content: c, trigger: nil)) }
         }
-        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter { left(About($0.content.userInfo)).isEmpty }.map(\.identifier))
+        center.removePendingNotificationRequests(withIdentifiers: await center.pendingNotificationRequests().filter { left($0).isEmpty }.map(\.identifier))
     }
 }

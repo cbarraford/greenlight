@@ -14,16 +14,15 @@ struct Center: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 header(spots)
+                Troubles(from: \.boardPage.at, pair: pair)
                 ForEach(store.hosts) { h in
-                    if let t = h.trouble {
-                        TroubleRow(host: h, trouble: t, pair: pair)
-                    } else if h.boardPage.failed {
+                    if h.trouble == nil, h.boardPage.failed {
                         Text("The board on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
                     }
                 }
                 if !spots.isEmpty {
                     if list || size.isAccessibilitySize { rows(spots) } else { board(spots) }  // big words don't fit in a hex
-                    if let at = store.hosts.compactMap(\.boardPage.updated).min() { foot(at) }
+                    if let at = store.hosts.compactMap(\.boardPage.at).min() { foot(at) }
                 } else if store.loadingBoard {
                     ForEach(0..<3, id: \.self) { _ in Skeleton() }
                 } else if store.hosts.allSatisfy({ $0.trouble == nil && !$0.boardPage.failed }) {
@@ -73,8 +72,9 @@ struct Center: View {
 
     private func working(_ spots: [Store.Spot]) -> String {
         let busy = spots.filter { $0.space.agent == "working" }, on = Set(busy.map(\.host.name))
-        guard !busy.isEmpty else { return "No agent is working" }
-        return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")"
+        let was = store.oldest(store.hosts.filter { h in busy.isEmpty || busy.contains { $0.host == h.host } }.map(\.boardPage.at))  // what they knew then, not what is
+        guard !busy.isEmpty else { return was == nil ? "No agent is working" : "No agent was working" }
+        return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") \(was == nil ? "" : busy.count == 1 ? "was " : "were ")working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")\(was.map { " " + ago($0) } ?? "")"
     }
 
     private func board(_ spots: [Store.Spot]) -> some View {
@@ -104,7 +104,7 @@ struct Center: View {
     }
 
     @ViewBuilder private var connected: some View {
-        if store.hosts.allSatisfy({ $0.trouble == nil }) {
+        if store.hosts.allSatisfy({ $0.trouble == nil && $0.fresh }) {
             HStack(spacing: DS.Space.s8) { Icon("host"); Text("Connected over Tailscale").fixedSize() }
         }
     }

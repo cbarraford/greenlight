@@ -47,6 +47,7 @@ private struct Talk: View {
     let pair: () -> Void
     @State private var lines: [ChatLine]?
     @State private var etag: String?
+    @State private var updated: Date?      // when they were last known to be right
     @State private var note: String?
     @State private var going: Saying?       // on its way
     @State private var trouble: Trouble?    // why the conversation couldn't be read
@@ -89,6 +90,7 @@ private struct Talk: View {
         }
         .task(id: Beat(phase: phase, beat: beat)) {
             guard phase == .active else { return }
+            if lines == nil, let was = store.known.last([ChatLine].self, "chief", host.host) { (lines, updated) = was }
             if voice == nil { voice = try? await API.voice(host.host) }
             while !Task.isCancelled {
                 await refresh()
@@ -120,7 +122,11 @@ private struct Talk: View {
     private var chat: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if let t = host.trouble { TroubleRow(host: host, trouble: t, pair: pair) } else if lines == nil, let trouble { Problem(host: host, trouble: trouble, pair: pair) }
+                if let t = host.trouble {
+                    TroubleRow(host: host, trouble: t, from: updated, pair: pair)
+                } else if let trouble {
+                    if lines == nil { Problem(host: host, trouble: trouble, from: nil, pair: pair) }  // else the note over the message box says it
+                } else { Aged(at: updated) }
                 if let lines {
                     if lines.isEmpty { empty }
                     ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
@@ -374,6 +380,7 @@ private struct Talk: View {
         do throws(Trouble) {
             let new = try await API.chief(host.host, etag: etag)
             guard !Task.isCancelled else { return }
+            store.keep(new?.0.messages, "chief", host.host)
             if let new {
                 (lines, etag) = (new.0.messages, new.etag)
                 if let d = undecided, lines?.first(where: { $0.id == d.asked })?.decided != nil {  // it did arrive
@@ -381,7 +388,7 @@ private struct Talk: View {
                     if note?.hasSuffix(Self.unheard) == true { note = nil }
                 }
             }
-            trouble = nil
+            (trouble, updated) = (nil, .now)
         } catch {
             if !Task.isCancelled { trouble = error }
         }
@@ -397,7 +404,7 @@ private struct Talk: View {
             }
             guard let got, !Task.isCancelled, let i = lines?.lastIndex(where: { $0.reply?.turn == got.turn }) else { return }
             lines?[i].reply = got
-            etag = nil
+            (etag, updated) = (nil, .now)
         }
     }
 

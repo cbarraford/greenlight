@@ -84,6 +84,30 @@ import XCTest
         try until("the host knows where to push") { try host("state")["pushes"] as? Int == 1 }
     }
 
+    /// With the host out of reach the answer waits, and says so for as long as it does.
+    func testAnAnswerWaitsForItsHostAndSaysSo() throws {
+        try start()
+        lock()
+        try host.ask("job")
+        let n = notification("The nightly job failed twice")
+        see(n, 30)
+        try host("stop")
+        open(n)
+        phone.buttons["Retry it"].tap()
+        let waits = notification("Your answer isn't sent yet")
+        see(waits, 30)
+        attach("push-waiting")
+        app.activate()  // not by a tap on it: that alone takes it down
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        see(app.staticTexts["Not sent yet"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Take back your answer'")).firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Not sent yet"].waitForNonExistence(timeout: 15))
+        lock()
+        phone.swipeUp()  // the ones it has shown before are below
+        XCTAssertTrue(notification("Your answer isn't sent yet").waitForNonExistence(timeout: 30))
+        XCTAssertEqual(try host.answers, [])
+    }
+
     func testAnAnswerOnTheMacTakesItDown() throws {
         try start()
         lock()

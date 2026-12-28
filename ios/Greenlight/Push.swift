@@ -9,6 +9,7 @@ import WidgetKit
 
     func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        store.watched = { UIApplication.shared.applicationState == .active }
         #if DEBUG && targetEnvironment(simulator)
         if let from = GreenlightApp.argument("pushes").flatMap(URL.init) { Task { await collect(from) } }
         #endif
@@ -48,8 +49,9 @@ import WidgetKit
     func tidy(closed: [String: Set<String>] = [:]) async {
         // started by a push before the iPhone's first unlock, it can't read its pairings yet: that isn't having none
         guard Push.on, !store.hosts.isEmpty || UIApplication.shared.isProtectedDataAvailable else { return }
-        let known = store.hosts.filter { $0.trouble == nil && $0.updated != nil }
-        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, $0.questions) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)))
+        let known = store.hosts.filter { $0.trouble == nil && $0.fresh }
+        await Alerts.clear(open: Dictionary(known.map { ($0.host.device, $0.questions) }) { a, _ in a }, closed: closed, paired: Set(store.hosts.map(\.host.device)),
+                           held: Set(store.held.compactMap { h in store.hosts.first { $0.id == h.host }.map { Alerts.waitingID($0.host.device, h.q.id) } }))
         if let n = store.count { try? await UNUserNotificationCenter.current().setBadgeCount(n) }
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -123,6 +125,10 @@ import WidgetKit
         let a = Store.Asked(host: host, q: q)
         if !store.asked.contains(where: { $0.id == a.id }) { await store.refreshQuestions(host) }  // it came while the app was closed or asleep
         let settled = await store.answer(a, words)
+        if store.held.contains(where: { $0.id == a.id }) {
+            await Alerts.waiting(about, host: host.name)
+            return await tidy()
+        }
         guard settled else { return await Alerts.notSent(about, why: store.why(a)) }
         await store.refreshQuestions()  // what the app last knew may be hours old, and `tidy` goes by it
         await tidy(closed: [about.device: [q.id]])

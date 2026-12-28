@@ -8,6 +8,7 @@ struct Workspace: View {
     let pair: () -> Void
     @State private var page: SpacePage?
     @State private var etag: String?
+    @State private var updated: Date?          // when the page was last known to be right
     @State private var trouble: Trouble?
     @State private var screen = Screened()
     @State private var fetch = 0               // goes up on each refresh, so an older one ending last is dropped
@@ -23,7 +24,7 @@ struct Workspace: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 if let host {
-                    if let trouble { Problem(host: host, trouble: trouble, pair: pair) }
+                    if let trouble { Problem(host: host, trouble: trouble, from: updated, pair: pair) } else { Aged(at: updated) }
                     if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
                 } else {
                     Note(words: "This host is no longer paired.")
@@ -53,7 +54,8 @@ struct Workspace: View {
                 }
             }
         }
-        .task {
+        .task(id: host?.host) {
+            etag = nil  // paired again: what was stored went with the old pairing
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: store.every)
@@ -63,6 +65,7 @@ struct Workspace: View {
 
     private func refresh() async {
         guard let h = host?.host else { return trouble = .unpaired }
+        if page == nil, let was = store.known.last(SpacePage.self, "space " + place.id, h) { (page, updated) = was }
         fetch += 1
         let mine = fetch
         do throws(Trouble) {
@@ -70,7 +73,8 @@ struct Workspace: View {
             guard !Task.isCancelled, mine == fetch else { return }
             if page == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
-            trouble = nil
+            store.keep(new?.0.kept, "space " + place.id, h)
+            (trouble, updated) = (nil, .now)
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
         }
