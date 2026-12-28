@@ -7,6 +7,7 @@ from unittest import mock
 import audit
 import greenlight
 import intake
+import yolo
 rescans = []
 audit.rescan = lambda path=None: rescans.append(1)  # a gate's stale-scan refresh must never run a real scan (orca) from a test
 
@@ -1402,15 +1403,65 @@ v_pii, sc, guards = _run_merge_rejudge("rj-det-pii", _all_pass, diff=DIFF + "+co
 assert not v_pii["ok"] and v_pii["failed"][0]["provider"] == "scan" and "rejudged" not in v_pii and not guards, (v_pii, guards)
 assert not any(st.get("merge_rejudge") for st, _, _ in sc), sc
 
-# 6. Multiple contracts failing -> blocked, no second call
+# 6. Multiple contracts failing, each with evidence -> blocked, no second call
 def _two_fail(state, questions, **kwargs):
-    return {k: ({"value": False, "prob": 0.10, "provider": "jev"} if k in ("no_secrets_or_pii", "tests_not_weakened")
+    return {k: ({"value": False, "prob": 0.10, "provider": "jev", "evidence": "app.py:2 says why"} if k in ("no_secrets_or_pii", "tests_not_weakened")
                 else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
 
 
 v_two, sc, guards = _run_merge_rejudge("rj-two", _two_fail)
 assert not v_two["ok"] and len(v_two["failed"]) == 2 and "rejudged" not in v_two and not guards
 assert not any(st.get("merge_rejudge") for st, _, _ in sc), sc
+
+# 6b. Several contracts failing: each one a model blocked without evidence gets its own second read, whatever else failed
+def _each_fail(first, cleared=(), silent=()):
+    """first: {contract: its evidence} the first judge breaks; the second judge clears `cleared`, and no model answers for `silent`."""
+    def batch(state, questions, **kwargs):
+        if state.get("merge_rejudge"):
+            return {k: {"value": True, "prob": 0.95, "provider": "local"} if k in silent
+                    else {"value": k in cleared, "prob": 0.95 if k in cleared else 0.1, "provider": "jev"} for k in questions}
+        return {k: ({"value": False, "prob": 0.1, "provider": "jev", "evidence": first[k]} if k in first
+                    else {"value": True, "prob": 0.95, "provider": "jev"}) for k in questions}
+    return batch
+
+
+def _run_each(tag, batch, **kw):
+    v, calls, evs = _run_merge_rejudge(tag, batch, **kw)
+    return v, sorted(q for st, qs, _ in calls if st.get("merge_rejudge") for q in qs), evs
+
+
+_safe, _scope, _genuine = "no_secrets_or_pii", "diff_matches_goal", "tests_not_weakened"
+# the secrets objection has no reason and the scope one does: only secrets is asked again, and clearing it leaves only scope to answer for
+v_each, again, guards = _run_each("rj-each-safe", _each_fail({_safe: "", _scope: "app.py:2 is unrelated"}, cleared=(_safe,)))
+assert not v_each["ok"] and [f["check"] for f in v_each["failed"]] == [_scope] and again == [_safe], (v_each, again)
+assert v_each["rejudged_each"][_safe]["passed"] and not yolo.SECRET_RE.search(audit.summary(v_each)), v_each  # so YOLO has no secret to park for
+assert [(e["check"], e["result"]) for e in guards] == [(_safe, "pass")], guards
+# a second judge that agrees, or doesn't answer, leaves both blocks; only the missing answer is asked again after RETRY
+for _tag, _kw, _retry in (("holds", {}, False), ("silent", {"silent": (_safe,)}, True)):
+    v_each, again, _ = _run_each(f"rj-each-{_tag}", _each_fail({_safe: "", _scope: "app.py:2 is unrelated"}, **_kw))
+    assert not v_each["ok"] and {f["check"] for f in v_each["failed"]} == {_safe, _scope} and again == [_safe], (_tag, v_each, again)
+    assert audit._retryable_rejudge(v_each) is _retry and audit.fresh({**v_each, "ts": 1}) is not _retry, (_tag, v_each)
+# a reason, or a scan hit, on the secrets objection still blocks unread, and so does GenuineFix on a diff that touches tests
+v_each, again, _ = _run_each("rj-each-evidence", _each_fail({_safe: "app.py:2 leaks key", _scope: "app.py:2 is unrelated"}, cleared=(_safe, _scope)))
+assert {f["check"] for f in v_each["failed"]} == {_safe, _scope} and not again and "rejudged_each" not in v_each, (v_each, again)
+v_each, again, _ = _run_each("rj-each-scan", _each_fail({_scope: ""}, cleared=(_safe, _scope)), diff=DIFF + f"+secret = '{tok}'\n")
+assert not v_each["ok"] and [(f["check"], f["provider"]) for f in v_each["failed"]] == [(_safe, "scan")] and again == [_scope], (v_each, again)
+assert not v_each.get("inconclusive") and yolo.SECRET_RE.search(audit.summary(v_each)), v_each
+v_each, again, _ = _run_each("rj-each-genuine", _each_fail({_safe: "", _genuine: ""}, cleared=(_safe, _genuine)),
+                             diff=DIFF + "diff --git a/tests/test_app.py b/tests/test_app.py\n--- a/tests/test_app.py\n+++ b/tests/test_app.py\n@@ -1,2 +1 @@\n-assert x == 1\n")
+assert not v_each["ok"] and [f["check"] for f in v_each["failed"]] == [_genuine] and again == [_safe], (v_each, again)
+# every contract cleared: passes, and a sibling no model answered still holds it
+v_each, again, _ = _run_each("rj-each-all", _each_fail({_safe: "", _scope: ""}, cleared=(_safe, _scope)))
+assert v_each["ok"] and v_each["failed"] == [] and not v_each.get("inconclusive") and again == sorted((_safe, _scope)), (v_each, again)
+
+
+def _each_unverified(state, questions, **kwargs):
+    out = _each_fail({_safe: "", _scope: ""}, cleared=(_safe, _scope))(state, questions)
+    return {k: {"value": True, "prob": 0.5, "provider": "local"} if k == _genuine else r for k, r in out.items()}
+
+
+v_each, _, _ = _run_each("rj-each-unverified", _each_unverified)
+assert not v_each["ok"] and v_each["failed"] == [] and "no model answer" in v_each.get("error", ""), v_each
 
 # 7. Unverified sibling contract + require_model: re-judge pass still holds as error
 def _unverified_sibling(state, questions, **kwargs):
@@ -1486,7 +1537,8 @@ for _gf_tag, _gf_diff in (("add", _ma_test_add), ("rm", _ma_test_rm)):
 
 # 10. Scope blocks the first judge gave reasons for (a reason it couldn't tie to the diff is inconclusive): the push gate's second judge
 # reads them, for a Full send workspace only, and never past another failed contract.
-def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_iid=677, gen="g1", model="claude-opus-5-5", goal=None):
+def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_iid=677, gen="g1", model="claude-opus-5-5", goal=None, merge_second=0.1,
+                 objection="`elsewhere.py`: an unrelated cache"):
     seen, target_oid = [], g("rev-parse", "main")
     row = {"id": "w1", "path": wt, "goal": goal or f"Bump x ({tag})", "branch": "feat", "project": "octo/x", "forge": "github",
            "mr": {"iid": row_iid, "sha": sha, "target_branch": "main"}}
@@ -1494,7 +1546,9 @@ def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_i
         seen.append((dict(state), questions, kwargs))
         if state.get("scope_rejudge"):
             return {k: {"value": second >= 0.5, "prob": second, "provider": "haiku"} for k in questions}
-        return {k: ({"value": False, "prob": 0.2, "provider": "haiku", "evidence": "`elsewhere.py`: an unrelated cache"} if k == "diff_matches_goal"
+        if state.get("merge_rejudge"):
+            return {k: {"value": k in also and merge_second >= 0.5, "prob": merge_second if k in also else 0.1, "provider": "haiku"} for k in questions}
+        return {k: ({"value": False, "prob": 0.2, "provider": "haiku", "evidence": objection} if k == "diff_matches_goal"
                     else {"value": False, "prob": 0.1, "provider": "haiku"} if k in also
                     else {"value": True, "prob": 0.95, "provider": "haiku"}) for k in questions}
     with mock.patch.object(fake, "batch", side_effect=batch), mock.patch.object(audit, "row_for", return_value=row), \
@@ -1503,6 +1557,7 @@ def _scope_audit(tag, *, member=True, second=0.94, also=(), row_iid=677, audit_i
          mock.patch.object(fullsend, "is_member", return_value=member), mock.patch.object(fullsend, "generation", return_value=gen if member else ""), \
          mock.patch.object(fullsend, "model", return_value=model):
         verdict = audit.merge_audit(wt, sha=sha, target="main", goal=goal or f"Bump x ({tag})", project="octo/x", iid=audit_iid, forge="github", tag=tag)  # its own goal: the second verdict is reused for an identical case
+    _scope_audit.asked = len(seen)
     return verdict, [(q, kw) for st, q, kw in seen if st.get("scope_rejudge")]
 
 
@@ -1516,6 +1571,27 @@ got, second = _scope_audit("sc-secret", also=("no_secrets_or_pii",))
 assert not got["ok"] and not second and {f["contract"] for f in got["failed"]} == {"NoScopeCreep", "SafeToPublish"}, got
 got, second = _scope_audit("sc-tests", also=("tests_not_weakened",))
 assert not got["ok"] and not second and {f["contract"] for f in got["failed"]} == {"NoScopeCreep", "GenuineFix"}, got
+# the secrets block cleared, scope goes on to the judge it would have met alone
+got, second = _scope_audit("sc-secret-cleared", also=("no_secrets_or_pii",), merge_second=0.95)
+assert got["ok"] and got["scope_rejudged"]["passed"] and got["rejudged_each"]["no_secrets_or_pii"]["passed"] and len(second) == 1, got
+# a scope block its own second judge upheld beside a cleared one is settled: no third judge, and a repeat is read from the cache
+_held = {"also": ("no_secrets_or_pii",), "merge_second": 0.95, "objection": ""}
+got, second = _scope_audit("sc-scope-held", **_held)
+assert not got["ok"] and got["inconclusive"] and [f["check"] for f in got["failed"]] == ["diff_matches_goal"] and not second, got
+assert {k: r["passed"] for k, r in got["rejudged_each"].items()} == {"diff_matches_goal": False, "no_secrets_or_pii": True}, got
+got_again, _ = _scope_audit("sc-scope-held", **_held)
+assert got_again == got and _scope_audit.asked == 0, (got_again, _scope_audit.asked)
+# a block saved before each contract got its own second judge is audited again, once; one whose objections all have evidence isn't
+_old = {k: v for k, v in got.items() if k != "rejudged_each"}
+_old["failed"] = [{**got["failed"][0], "check": k, "evidence": ""} for k in ("diff_matches_goal", "no_secrets_or_pii")]
+audit.save(wt, sha, _old, "sc-scope-held")
+got, _ = _scope_audit("sc-scope-held", **_held)
+assert _scope_audit.asked and got["rejudged_each"]["no_secrets_or_pii"]["passed"], got
+_scope_audit("sc-scope-held", **_held)
+assert _scope_audit.asked == 0
+audit.save(wt, sha, {**_old, "failed": [{**f, "evidence": "app.py:2 says why"} for f in _old["failed"]]}, "sc-scope-held")
+got, _ = _scope_audit("sc-scope-held", **_held)
+assert _scope_audit.asked == 0 and len(got["failed"]) == 2, got
 got, second = _scope_audit("sc-outsider", member=False)
 assert not got["ok"] and got["inconclusive"] and not second, got
 got, second = _scope_audit("sc-wrong-mr", row_iid=999)
