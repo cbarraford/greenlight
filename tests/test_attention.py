@@ -184,3 +184,61 @@ def test_no_judgment_calls_stops_the_work(host):
     assert attention.check(NOW) == []
     host.full_send.add("w1")
     assert attention.check(NOW) == ["stopped"]
+
+
+def test_after_workspace_with_actionable_review_fixes_is_not_stuck(host):
+    host.scan(row(1), row(2, "agent", goal="Ship it (after #1)"))  # default step is "threads" (allowed by _after_allows)
+    host.ask(1)
+    assert attention.check(NOW) == []
+    host.scan(row(1), row(2, "dependency", goal="Ship it (after #1)"))
+    assert attention.check(NOW + 60) == ["blocking"]
+
+
+def test_dead_timer_and_host_outages_wait_while_another_host_moves(host):
+    (greenlight.STATE / "automations.json").write_text(json.dumps({"greenlight": {"kind": "orchestrator"}}))
+    host.scan(row(1, "agent"))
+    host.full_send.add("w1")
+    host.others["mini"] = {"rows": [{"full_send": "yes", "owner": "agent"}]}
+    host.ask(0, kind="automation-failed", key="@timer:mini")
+    assert attention.check(NOW) == []  # local host w1 is still moving
+    host.scan(row(1, "me"))
+    host.others["box2"] = {"rows": [{"full_send": "yes", "owner": "agent"}]}
+    assert attention.check(NOW + 60) == []  # another peer is still moving
+    host.others["box2"] = {"rows": [{"full_send": "yes", "owner": "me"}]}
+    assert attention.check(NOW + 120) == ["stopped"]
+
+    # Local auth-outage and orchestrator-down also wait while a peer moves
+    with decisions.book() as recs:
+        recs[0]["answer"] = "ok"
+    host.others["mini"] = {"rows": [{"full_send": "yes", "owner": "agent"}]}
+    host.ask(0, kind="auth-outage", key="@auth-outage:1")
+    assert attention.check(NOW + 180) == []
+    host.others["mini"] = {"rows": [{"full_send": "yes", "owner": "me"}]}
+    assert attention.check(NOW + 240) == ["stopped"]
+
+
+def test_superseded_chain_across_away_hours_and_clock_step_is_not_sent_again(host):
+    away.save(NEVER | {"start": 180, "end": 480, "at": 2})
+    night = NOW // 86400 * 86400 + 4 * 3600
+    host.scan(row(1), row(2, "me", on=1))
+    host.ask(1)
+    assert attention.check(night - 7200) == ["blocking"]
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+    host.ask(1)  # q2 during away hours (never seen by attention.check)
+    assert attention.check(night) == []
+    with decisions.book() as recs:
+        recs[1]["closed"] = "superseded"
+    host.ask(1, ts=int(night) - 7200)  # q3 after backward clock step
+    assert attention.check(night + 5 * 3600) == []
+    assert decisions.load()[2]["attention"]["origin"] == "q1"
+
+
+def test_a_different_question_on_the_same_key_still_interrupts(host):
+    host.scan(row(1), row(2, "me", on=1))
+    host.ask(1, step="reviewed", sha="aaa")
+    assert attention.check(NOW) == ["blocking"]
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+    host.ask(1, step="verified", sha="bbb")
+    assert attention.check(NOW + 60) == ["blocking"]

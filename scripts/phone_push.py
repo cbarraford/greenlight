@@ -118,9 +118,12 @@ def send(cfg: dict[str, str], to: dict[str, Any], payload: dict[str, Any], colla
 
 
 def news(rec: dict[str, Any]) -> str | None:
-    """What a phone is told of this open question: its id, `id+` for its reminder, None while it doesn't interrupt you."""
+    """What a phone is told of this open question: its origin id, `id+` for its reminder, None while it doesn't interrupt you."""
     sent = rec.get("attention")
-    return (rec["id"] + "+" if sent.get("reminded") else rec["id"]) if isinstance(sent, dict) else None
+    if not isinstance(sent, dict):
+        return None
+    origin = str(sent.get("origin") or rec["id"])
+    return f"{origin}+" if sent.get("reminded") else origin
 
 
 def payload(device: str, ids: list[str]) -> dict[str, Any]:
@@ -141,10 +144,14 @@ def tick(devices: Any, now: float | None = None) -> None:
         return
     hours = away.load()
     recs = {r["id"]: r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)}
-    due = [] if away.holds("", now, hours) else [n for r in recs.values() if (n := news(r))]
+    open_items = [(n, r["id"]) for r in recs.values() if (n := news(r))]
+    open_origins = {tag.rstrip("+") for tag, _ in open_items} | set(recs)
+    due = [] if away.holds("", now, hours) else open_items
     for d in phones:
         told = d["push"].get("told") or []
-        new, closed = [i for i in due if i not in told][:MAX_IDS], [i for i in told if i.rstrip("+") not in recs][:MAX_IDS]  # the rest at the next tick
+        told_set = set(told)
+        new = [(tag, rid) for tag, rid in due if tag not in told_set][:MAX_IDS]
+        closed = [i for i in told if i.rstrip("+") not in open_origins][:MAX_IDS]  # the rest at the next tick
         if not new and not closed:
             continue
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
@@ -153,8 +160,10 @@ def tick(devices: Any, now: float | None = None) -> None:
                     send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": list(dict.fromkeys(i.rstrip("+") for i in closed))}, f"closed {closed[0]}", now)
                     _note(devices, d, told := [i for i in told if i not in closed])
                 if new:
-                    send(cfg, d["push"], payload(d["id"], [i.rstrip("+") for i in new]), new[0] if len(new) == 1 else f"several {new[0]}", now)
-                    _note(devices, d, told + new)
+                    new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
+                    send(cfg, d["push"], payload(d["id"], new_ids), new_tags[0] if len(new_tags) == 1 else f"several {new_tags[0]}", now)
+                    replaced = {tag.rstrip("+") for tag in new_tags if tag.endswith("+")}
+                    _note(devices, d, [i for i in told if i not in replaced] + new_tags)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"
                 if e.gone:
@@ -188,7 +197,7 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
             was = d.pop("push", None) or {}
             if tok:
                 told = was["told"] if was.get("token") == tok else [n for r in decisions.load() if decisions.is_open(r) and (n := news(r))
-                                                                      and max(r["attention"]["ts"], r["attention"].get("reminded") or 0) < time.time() - FRESH_SECS]
+                                                                      and max(r["attention"].get("ts") or 0, r["attention"].get("reminded") or 0) < time.time() - FRESH_SECS]
                 d["push"] = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told}
     return True
 

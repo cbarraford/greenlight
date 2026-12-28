@@ -51,6 +51,16 @@ def _waits_on(child: Row, base: Row) -> bool:
     return iid in after or iid in ((child.get("mr") or {}).get("_blocked_by") or ())
 
 
+def _blocked_now(child: Row, base: Row) -> bool:
+    if _owner(child) == "working":
+        return False
+    if _owner(child) in ("agent", "greenlight") and not conflict_radar._stacked_on(child, base):
+        iid = (base.get("mr") or {}).get("iid")
+        if iid not in ((child.get("mr") or {}).get("_blocked_by") or ()) and greenlight._after_allows(child, child.get("next") or {}):
+            return False
+    return True
+
+
 def stuck_behind(ids: set[str], rows: list[Row]) -> list[str]:
     """The workspaces that wait on any of `ids`, directly or through one another. One whose agent is still at work isn't stuck yet.
     ponytail: this host's workspaces only; peers' listings don't carry target branches or goals."""
@@ -62,7 +72,7 @@ def stuck_behind(ids: set[str], rows: list[Row]) -> list[str]:
             if r["id"] not in seen and _waits_on(r, base):
                 seen.add(r["id"])
                 todo.append(r)
-                if _owner(r) != "working":
+                if _blocked_now(r, base):
                     out.append(r["id"])
     return sorted(out)
 
@@ -102,37 +112,53 @@ def _stops_all(rec: Row, mine: list[Row], elsewhere: dict[str, list[str]], now: 
     """Whether this question is why full-send work stands still. mine: this host's open full-send workspaces."""
     kind, key = rec.get("kind"), str(rec.get("key") or "")
     if key.startswith("@timer:"):
-        return bool(elsewhere.get(key.partition(":")[2]))
+        peer = key.partition(":")[2]
+        return (bool(elsewhere.get(peer))
+                and all(_owner(r) in WAITING or _login_expired(r) for r in mine)
+                and not any(o not in WAITING for p, owners in elsewhere.items() if p != peer for o in owners))
+    if any(o not in WAITING for owners in elsewhere.values() for o in owners):
+        return False
     if kind == "automation-failed":
         return bool(mine) and _orchestrator_down(key, now)
     if kind == "auth-outage":  # no judgment calls: every review, verdict and push gate waits for you
         return bool(mine)
-    if any(o not in WAITING for owners in elsewhere.values() for o in owners):
-        return False
     if kind == "forge-outage":
         return bool(mine) and all(_login_expired(r) for r in mine)
     return (any(_owner(r) == "me" and r["id"] in _ids(rec) for r in mine)
             and all(_owner(r) in WAITING or _login_expired(r) for r in mine))
 
 
-def _was_sent(rec: Row, recs: list[Row]) -> Row | None:
-    """What was sent about this question: on its record, or on the one it replaced when it was only asked again."""
-    if rec.get("attention") or not rec.get("key"):
-        return rec.get("attention")
-    last: Row = next((r for r in reversed(recs) if r is not rec and r.get("key") == rec["key"] and r["ts"] <= rec["ts"]), {})
-    return last.get("attention") if last.get("closed") == "superseded" else None
+def _same_question(a: Row, b: Row) -> bool:
+    return all(a.get(f) == b.get(f) for f in ("kind", "step", "mr", "sha"))
+
+
+def _was_sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
+    """What was sent about this question: on its record, or on the superseded chain it replaced when it was only asked again."""
+    att = rec.get("attention")
+    if isinstance(att, dict):
+        return att
+    if not rec.get("key"):
+        return None
+    for prev in reversed(recs[:idx]):
+        if prev.get("key") != rec["key"]:
+            continue
+        if prev.get("closed") != "superseded" or not _same_question(prev, rec):
+            return None
+        if isinstance(prev.get("attention"), dict):
+            return prev["attention"]
+    return None
 
 
 def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, list[str]], now: float) -> list[Row]:
     """Mark the questions that interrupt now, and return them."""
     mine = [r for r in rows if r.get("id") and _open(r) and fullsend.entry(r, snapshot=members)]
     out: list[Row] = []
-    stopped: list[Row] = []
+    stopped: Row | None = None
     told = False  # you already know of a question that holds everything
-    for rec in recs:
+    for idx, rec in enumerate(recs):
         if not decisions.is_open(rec) or rec.get("via") != "ping" or rec.get("deadline") or rec.get("kind") not in KNOWN_PING_KINDS:
             continue
-        stuck, sent = stuck_behind(_ids(rec), rows), _was_sent(rec, recs)
+        stuck, sent = stuck_behind(_ids(rec), rows), _was_sent(rec, recs, idx)
         if sent:
             rec["attention"] = sent
             if not sent.get("reminded") and set(stuck) - set(sent.get("stuck") or ()):
@@ -140,13 +166,13 @@ def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, li
                 out.append(rec)
             told = told or _stops_all(rec, mine, elsewhere, now)
         elif stuck:
-            rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck}
+            rec["attention"] = {"why": "blocking", "ts": int(now), "stuck": stuck, "origin": rec["id"]}
             out.append(rec)
-        elif _stops_all(rec, mine, elsewhere, now):
-            stopped.append(rec)
-    if stopped and not told and not out:  # one says it: answer it and work moves again, or the next one is asked at the next tick
-        stopped[0]["attention"] = {"why": "stopped", "ts": int(now), "stuck": []}
-        out.append(stopped[0])
+        elif stopped is None and not told and not out and _stops_all(rec, mine, elsewhere, now):
+            stopped = rec
+    if stopped is not None and not told and not out:  # one says it: answer it and work moves again, or the next one is asked at the next tick
+        stopped["attention"] = {"why": "stopped", "ts": int(now), "stuck": [], "origin": stopped["id"]}
+        out.append(stopped)
     return out
 
 
@@ -159,12 +185,13 @@ def check(now: float | None = None, worked: bool = False) -> list[str]:
     if away.holds("", now) or not any(decisions.is_open(r) for r in decisions.load()):  # "": no kind is exempt
         return []
     rows, members, elsewhere = decisions.rows(), fullsend.members(), _peer_owners()
+    whys: list[str] = []
     with decisions.book() as recs:
         due = _due(recs, rows, members, elsewhere, now)
-    whys = []
-    for rec in due:
-        sent = rec["attention"]
-        whys.append("reminder" if sent.get("reminded") else sent["why"])
-        greenlight.outbox({"interrupt": rec["id"], "why": whys[-1], "stuck": len(sent["stuck"])})
-        diag.event("attention", why=whys[-1], ping_kind=rec["kind"], n=len(sent["stuck"]))
+        for rec in due:
+            sent = rec["attention"]
+            why = "reminder" if sent.get("reminded") else sent["why"]
+            greenlight.outbox({"interrupt": rec["id"], "why": why, "stuck": len(sent["stuck"])})
+            whys.append(why)
+            diag.event("attention", why=why, ping_kind=rec["kind"], n=len(sent["stuck"]))
     return whys
