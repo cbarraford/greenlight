@@ -20,7 +20,7 @@ FIX_SHA = "1111111111111111111111111111111111111111"
 FIX_SHA_2 = "2222222222222222222222222222222222222222"
 TARGET_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OLD_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-FAKE_EMAIL = "dev" + "@" + "corp.test"
+ISSUES = f"https://github.com/{diag.REPO}/issues"
 
 
 class FakeGitHub:
@@ -73,7 +73,7 @@ def env(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FakeGitHub, Pat
     monkeypatch.setattr(diag, "_ver", OLD_SHA[:7])
     monkeypatch.setattr(diag, "find_gh", lambda: "gh")
     monkeypatch.setattr(bn, "ROOT", gl_home / "no-git-root")
-    monkeypatch.setattr(bn, "make_fetcher", lambda: gh.fetch)
+    monkeypatch.setattr(bn, "make_fetcher", lambda budget=None: gh.fetch)
     monkeypatch.setattr(subprocess, "run", gh.gh_run)
     monkeypatch.setattr(er.time, "time", lambda: NOW)
     er.run({"op": "status"})
@@ -246,7 +246,7 @@ def test_closed_without_fix_never_announced_and_duplicates_follow_canonical(env:
     bn.record_bug(store, title="Canonical bug", url=f"https://github.com/{diag.REPO}/issues/13", hit_v=OLD_SHA[:7], now=NOW)
     gh.set(f"repos/{diag.REPO}/issues/12", {"number": 12, "state": "closed", "state_reason": "duplicate", "title": "Dup bug"})
     gh.set(f"repos/{diag.REPO}/issues/12/timeline?per_page=100", [
-        {"event": "commented", "body": "Duplicate of #13"},
+        {"event": "commented", "body": "Duplicate of #13", "author_association": "OWNER"},
         {"event": "closed", "commit_id": None},
     ])
     gh.set(f"repos/{diag.REPO}/issues/13", {"number": 13, "state": "closed", "state_reason": "completed", "title": "Canonical bug",
@@ -257,9 +257,9 @@ def test_closed_without_fix_never_announced_and_duplicates_follow_canonical(env:
     # 4. Duplicate cycle (#14 <-> #15) -> safely closed_unfixed, no infinite recursion
     bn.record_bug(store, title="Cycle", url=f"https://github.com/{diag.REPO}/issues/14", hit_v=OLD_SHA[:7], now=NOW)
     gh.set(f"repos/{diag.REPO}/issues/14", {"number": 14, "state": "closed", "state_reason": "duplicate"})
-    gh.set(f"repos/{diag.REPO}/issues/14/timeline?per_page=100", [{"event": "marked_as_duplicate", "canonical_issue": {"number": 15}}])
+    gh.set(f"repos/{diag.REPO}/issues/14/timeline?per_page=100", [{"event": "commented", "body": "Duplicate of #15", "author_association": "MEMBER"}])
     gh.set(f"repos/{diag.REPO}/issues/15", {"number": 15, "state": "closed", "state_reason": "duplicate"})
-    gh.set(f"repos/{diag.REPO}/issues/15/timeline?per_page=100", [{"event": "marked_as_duplicate", "canonical_issue": {"number": 14}}])
+    gh.set(f"repos/{diag.REPO}/issues/15/timeline?per_page=100", [{"event": "commented", "body": "Duplicate of #14", "author_association": "MEMBER"}])
 
     gh.set(f"repos/{diag.REPO}/compare/{FIX_SHA_2}...{TARGET_SHA}", {"status": "ahead"})
     gh.set(f"repos/{diag.REPO}/compare/{FIX_SHA_2}...{OLD_SHA[:7]}", {"status": "behind"})
@@ -387,18 +387,25 @@ def test_reopen_skip_and_notices_op_and_cli(env: tuple[FakeGitHub, Path], monkey
     # Recur -> reopen_skip suppresses for this version
     _write_crash(NOW + 100, TARGET_SHA[:7])
     assert er.run({"op": "notices"})["reopen"] is not None
-    assert er.run({"op": "reopen_skip", "id": sig, "version": TARGET_SHA[:7]})["ok"] is True
+    assert er.run({"op": "reopen_skip", "id": sig, "current_version": "0.9.0"})["ok"] is True  # what the app sends
     assert er.run({"op": "notices"})["reopen"] is None
 
-    # CLI diag.py bug supports tracked & fixes_for_update
-    monkeypatch.setattr(er.sys, "stdin", io.StringIO('{"op": "tracked"}'))
+    # The update prompt's question, through the CLI as the app asks it
+    bn_store = bn.load_store(NOW)
+    bn_store["records"][0].update(announced_at=None, announced_commit=None, last_hit_at=NOW)
+    bn.save_store(bn_store)
+    monkeypatch.setattr(diag, "_ver", OLD_SHA[:7])
+    gh.set(f"repos/{diag.REPO}/compare/{FIX_SHA}...{TARGET_SHA}", {"status": "ahead"})
+    ask = {"op": "fixes_for_update", "target_version": "0.3.0", "target_commit": TARGET_SHA, "target_build": 1234}
+    monkeypatch.setattr(er.sys, "stdin", io.StringIO(json.dumps(ask)))
     diag.main(["bug"])
     cli = json.loads(capsys.readouterr().out)
-    assert cli["ok"] is True and len(cli["records"]) == 1
+    assert cli["ok"] is True and [f["issue_number"] for f in cli["fixes"]] == [42]
+    assert bn.load_store(NOW)["records"][0]["fixed_in_build"] == 1234
 
 
 def test_real_local_git_ancestor_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """When running from a git checkout, commit_in_ref uses local git merge-base --is-ancestor with zero network calls."""
+    """When running from a git checkout, the check uses local git merge-base --is-ancestor with zero network calls."""
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -418,14 +425,15 @@ def test_real_local_git_ancestor_check(tmp_path: Path, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(bn, "ROOT", repo)
     called: list[str] = []
-    assert bn.commit_in_ref(diag.REPO, c1, c2, fetch=lambda ep: called.append(ep)) is True
-    assert bn.commit_in_ref(diag.REPO, c2, c1, fetch=lambda ep: called.append(ep)) is False
+    assert bn._check_commit_in_ref(diag.REPO, c1, c2, fetch=lambda ep: called.append(ep)) is True
+    assert bn._check_commit_in_ref(diag.REPO, c2, c1, fetch=lambda ep: called.append(ep)) is False
     assert bn.current_ref() == c2.lower()
     assert called == []
 
 
 def test_urllib_fallback_fetcher_when_gh_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(diag, "find_gh", lambda: None)
+    monkeypatch.setattr(bn.diag, "event", lambda *a, **k: None)
 
     class Resp:
         status = 200
@@ -448,3 +456,311 @@ def test_urllib_fallback_fetcher_when_gh_missing(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(bn.urllib.request, "urlopen", boom)
     assert fetch("repos/x/y/issues/1") is None
+
+
+# ---- what the reviews of #1224 found
+
+def _fixed(gh: FakeGitHub, num: int, sha: str = FIX_SHA, pr: int = 55, merged: str = "2026-12-28T17:26:28Z", **issue: Any) -> None:
+    """GitHub's side of an issue a merged PR closed, included in TARGET_SHA and not in OLD_SHA."""
+    gh.set(f"repos/{diag.REPO}/issues/{num}", {"number": num, "state": "closed", "state_reason": "completed", "title": f"Bug {num}",
+                                               "html_url": f"{ISSUES}/{num}", **issue})
+    gh.set(f"repos/{diag.REPO}/issues/{num}/timeline?per_page=100", [
+        {"event": "cross-referenced", "source": {"issue": {"number": pr, "body": f"Closes #{num}", "pull_request": {"merged_at": merged},
+                                                           "repository": {"full_name": diag.REPO}}}},
+        {"event": "closed", "created_at": merged, "commit_id": None}])
+    gh.set(f"repos/{diag.REPO}/pulls/{pr}", {"number": pr, "merged": True, "merge_commit_sha": sha, "merged_at": merged})
+    for at, st in ((TARGET_SHA, "ahead"), (TARGET_SHA[:7], "ahead"), (OLD_SHA[:7], "behind")):
+        gh.set(f"repos/{diag.REPO}/compare/{sha}...{at}", {"status": st})
+
+
+def _tracked(num: int, **kw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    store = bn.load_store(NOW)
+    return store, bn.record_bug(store, title=f"Bug {num}", url=f"{ISSUES}/{num}", hit_v=OLD_SHA[:7], now=NOW, **kw)
+
+
+def _page_error(ts: float, build: str) -> dict[str, Any]:
+    return {"ts": ts, "v": build, "comp": "app", "kind": "js_error", "page": "dashboard", "name": "TypeError", "line": 7}
+
+
+def test_an_unanswered_request_decides_nothing_and_is_asked_again(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, rec = _tracked(42)
+    _fixed(gh, 42)
+    pull = gh.routes.pop(f"repos/{diag.REPO}/pulls/55")
+    bn.sync_records(store, now=NOW, ttl=0, fetch=gh.fetch)
+    assert rec["status"] == "open" and rec["checked_at"] == NOW
+    asked = len(gh.calls)
+    bn.sync_records(store, now=NOW + 5, fetch=gh.fetch)
+    assert len(gh.calls) == asked, "not on every poll"
+    gh.set(f"repos/{diag.REPO}/pulls/55", pull)
+    bn.sync_records(store, now=NOW + bn.SYNC_TTL, fetch=gh.fetch)
+    assert rec["status"] == "fixed" and rec["fix_commit"] == FIX_SHA
+
+
+def test_a_long_timeline_is_read_to_its_end(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, rec = _tracked(42)
+    _fixed(gh, 42)
+    first = f"repos/{diag.REPO}/issues/42/timeline?per_page=100"
+    gh.set(first + "&page=2", gh.routes[first])
+    gh.set(first, [{"event": "commented", "body": "same here"}] * 100)
+    bn.sync_records(store, now=NOW, ttl=0, fetch=gh.fetch)
+    assert rec["status"] == "fixed"
+
+
+@pytest.mark.parametrize("reason,body,who,links,status,dup", [
+    ("not_planned", "Duplicate of #13", "NONE", None, "closed_unfixed", None),
+    ("not_planned", "Duplicate of #13", "OWNER", None, "fixed", 13),
+    ("completed", "Duplicate of #99", "OWNER", None, "fixed", None),  # its own fix wins
+    ("duplicate", "Closing as duplicate of [#13](https://github.com/cbarraford/greenlight/issues/13)", "MEMBER", None, "fixed", 13),
+    ("duplicate", "/duplicate https://github.com/cbarraford/greenlight/issues/13", "MEMBER", None, "fixed", 13),
+    ("duplicate", "Duplicate of https://github.com/other/repo/issues/13", "OWNER", None, "closed_unfixed", None),
+    ("duplicate", "Duplicate of [#13](https://github.com/other/repo/issues/13)", "OWNER", None, "closed_unfixed", None),
+    ("duplicate", "Duplicate of #" + "9" * 5000, "OWNER", None, "open", None),  # int() refuses it; so: of what?
+    ("duplicate", "thanks", "OWNER", None, "open", None),
+    ("duplicate", "thanks", "OWNER", {"duplicate": (diag.REPO, 13)}, "fixed", 13),
+    ("duplicate", "thanks", "OWNER", {"duplicate": ("other/repo", 13)}, "closed_unfixed", None),
+])
+def test_what_counts_as_a_duplicate(env: tuple[FakeGitHub, Path], reason: str, body: str, who: str, links: Any, status: str, dup: int | None) -> None:
+    gh, _ = env
+    store, rec = _tracked(12)
+    _fixed(gh, 13, sha=FIX_SHA_2, pr=56)
+    _fixed(gh, 12, state_reason=reason)
+    gh.routes[f"repos/{diag.REPO}/issues/12/timeline?per_page=100"].insert(0, {"event": "commented", "body": body, "author_association": who})
+    gh.set(f"graphql:{diag.REPO}#12", links)
+    bn.sync_records(store, now=NOW, ttl=0, fetch=gh.fetch)
+    assert (rec["status"], rec["duplicate_of"]) == (status, dup)
+
+
+def test_only_a_pr_that_closes_the_issue_is_its_fix(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, rec = _tracked(42)
+    _fixed(gh, 42)
+    events = gh.routes[f"repos/{diag.REPO}/issues/42/timeline?per_page=100"]
+    events[0]["source"]["issue"]["body"] = "Known limitation: #42 remains"
+    bn.sync_records(store, now=NOW, ttl=0, fetch=gh.fetch)
+    assert rec["status"] == "closed_unfixed"
+    gh.set(f"graphql:{diag.REPO}#42", {"pr": (diag.REPO, 55)})  # GitHub itself says so
+    bn.sync_records(store, now=NOW + bn.RECHECK_TTL, fetch=gh.fetch)
+    assert rec["status"] == "fixed"
+
+
+def test_a_fix_from_before_a_reopening_is_not_the_fix(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, rec = _tracked(42)
+    _fixed(gh, 42)
+    gh.routes[f"repos/{diag.REPO}/issues/42/timeline?per_page=100"] += [
+        {"event": "reopened", "created_at": "2026-12-29T00:00:00Z"}, {"event": "closed", "created_at": "2026-12-30T00:00:00Z", "commit_id": None}]
+    bn.sync_records(store, now=NOW, ttl=0, fetch=gh.fetch)
+    assert rec["status"] == "closed_unfixed"
+
+
+def test_an_undone_fix_is_not_announced_and_the_real_one_is(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, rec = _tracked(42)
+    _fixed(gh, 42)
+    ask = {"target_version": "0.3.0", "target_commit": TARGET_SHA, "current_version": OLD_SHA[:7], "fetch": gh.fetch}
+    fixes, _ = bn.fixes_for_update(store, now=NOW + 100, **ask)
+    assert len(fixes) == 1
+    bn.ack_fixes(store, fixes[0]["record_ids"], now=NOW + 101)
+    gh.set(f"repos/{diag.REPO}/issues/42", {"number": 42, "state": "open", "title": "Bug 42"})
+    assert bn.fixes_for_update(store, now=NOW + 2 * 86400, **ask)[0] == [] and rec["status"] == "open"
+    _fixed(gh, 42)  # closed again by the same PR: already told
+    assert bn.fixes_for_update(store, now=NOW + 4 * 86400, **ask)[0] == [] and rec["status"] == "fixed"
+    gh.set(f"repos/{diag.REPO}/issues/42", {"number": 42, "state": "open", "title": "Bug 42"})
+    bn.sync_records(store, now=NOW + 6 * 86400, fetch=gh.fetch)
+    _fixed(gh, 42, sha=FIX_SHA_2, pr=57)
+    assert len(bn.fixes_for_update(store, now=NOW + 8 * 86400, **ask)[0]) == 1, "another fix is news"
+
+
+def test_filing_again_follows_the_new_issue(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, rec = _tracked(42, sig="gle-abcdefghijkl")
+    rec.update(status="closed_unfixed", canonical_number=42, announced_at=NOW)
+    again = bn.record_bug(store, title="Bug", url=f"{ISSUES}/43", sig="gle-abcdefghijkl", hit_v=OLD_SHA[:7], now=NOW + 5)
+    assert again is rec and (rec["status"], rec["issue_number"], rec["canonical_number"], rec["announced_at"]) == ("open", 43, None, None)
+    _fixed(gh, 43)
+    fixes, _ = bn.fixes_for_update(store, target_version="0.3.0", target_commit=TARGET_SHA, current_version=OLD_SHA[:7], now=NOW + 100, fetch=gh.fetch)
+    assert [f["issue_number"] for f in fixes] == [43]
+    # through GitHub's form: the new issue is the one with the higher number
+    bn.record_form(store, title="Bug", sig="gle-abcdefghijkl", hit_v=OLD_SHA[:7], now=NOW + 200)
+    assert rec["status"] == "pending_form" and rec["issue_number"] is None
+    q = f"%22gle-abcdefghijkl%22%20repo%3A{diag.REPO.replace('/', '%2F')}%20is%3Aissue"
+    gh.set(f"search/issues?q={q}&per_page=5", {"items": [{"number": n, "body": "gle-abcdefghijkl"} for n in (43, 60, 42)]})
+    bn.sync_records(store, now=NOW + 200, fetch=gh.fetch)
+    assert rec["issue_number"] == 60
+    # another error that led to the same issue keeps its own record
+    other = bn.record_bug(store, title="Other", url=f"{ISSUES}/60", sig="gle-otherotherot", now=NOW)
+    assert other is not rec and rec["sig"] == "gle-abcdefghijkl"
+
+
+def test_a_duplicate_found_after_the_acknowledgment_is_not_announced_again(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    store, _rec = _tracked(13)
+    bn.record_bug(store, title="Dup", url=f"{ISSUES}/12", hit_v=OLD_SHA[:7], now=NOW)
+    _fixed(gh, 13)
+    gh.set(f"repos/{diag.REPO}/issues/12", {"number": 12, "state": "open", "title": "Dup"})
+    first, _ = bn.installed_fixes(store, current_version=TARGET_SHA, now=NOW + 4000, fetch=gh.fetch)
+    bn.ack_fixes(store, first[0]["record_ids"], now=NOW + 4000)
+    gh.set(f"repos/{diag.REPO}/issues/12", {"number": 12, "state": "closed", "state_reason": "duplicate"})
+    gh.set(f"repos/{diag.REPO}/issues/12/timeline?per_page=100", [{"event": "commented", "body": "Duplicate of #13", "author_association": "OWNER"}])
+    assert bn.installed_fixes(store, current_version=TARGET_SHA, now=NOW + 9000, fetch=gh.fetch)[0] == []
+    dup = bn.find_record(store, issue_number=12)
+    assert dup is not None and dup["status"] == "fixed" and dup["canonical_number"] == 13
+
+
+def test_an_error_that_is_only_seen_or_skipped_is_followed_too(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    gh, _ = env
+    _write_crash(NOW + 10, OLD_SHA[:7])
+    p = er.run({"op": "status"})["pending"]
+    er.run({"op": "skip", "id": p["id"], "upto": p["upto"]})
+    q = f"%22{p['id']}%22%20repo%3A{diag.REPO.replace('/', '%2F')}%20is%3Aissue"
+    gh.set(f"search/issues?q={q}&per_page=5", {"items": [{"number": 42, "body": p["id"]}]})
+    _fixed(gh, 42)
+    monkeypatch.setattr(diag, "_ver", TARGET_SHA[:7])
+    monkeypatch.setattr(er.time, "time", lambda: NOW + 4000)
+    assert [f["issue_number"] for f in er.run({"op": "status"})["fixed_notices"]] == [42]
+    # named in the update prompt, its acknowledgment still on the way: the footer keeps quiet
+    assert "fixed_notices" not in er.run({"op": "status", "held_ids": [p["id"]]})
+
+
+def _recur(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> tuple[FakeGitHub, str]:
+    """A crash filed as #42, fixed, not announced yet, and back two days later on a build with the fix."""
+    gh, _ = env
+    _write_crash(NOW + 10, OLD_SHA[:7])
+    p = er.run({"op": "status"})["pending"]
+    er.run({"op": "file", "id": p["id"], "upto": p["upto"]})
+    _fixed(gh, 42)
+    monkeypatch.setattr(diag, "_ver", TARGET_SHA[:7])
+    monkeypatch.setattr(er.time, "time", lambda: NOW + 2 * 86400)
+    _write_crash(NOW + 2 * 86400 - 5, TARGET_SHA[:7])
+    return gh, p["id"]
+
+
+def test_a_bug_that_came_back_is_never_called_fixed(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    _, sig = _recur(env, monkeypatch)
+    st = er.run({"op": "status"})
+    assert st["reopen"]["id"] == sig and st["pending"] is None and "fixed_notices" not in st
+    monkeypatch.setattr(diag, "_ver", "abc1234")  # the checkout moved on before the click
+    er.run({"op": "reopen_skip", "id": sig, "upto": st["reopen"]["upto"], "current_version": "0.9.0"})
+    after = er.run({"op": "status"})
+    assert "reopen" not in after and "fixed_notices" not in after and after["pending"] is None
+
+
+@pytest.mark.parametrize("reopens", [True, False])
+def test_reopening_comments_once_and_the_error_is_not_offered_as_new(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch, reopens: bool) -> None:
+    gh, sig = _recur(env, monkeypatch)
+    r = er.run({"op": "status"})["reopen"]
+    assert er.run({"op": "reopen", "id": sig, "upto": r["upto"]})["ok"] is False, "nothing was shown, so nothing is posted"
+    gh.reopen_rc = 0 if reopens else 1
+    if reopens:
+        gh.set(f"repos/{diag.REPO}/issues/42", {"number": 42, "state": "open", "title": "Bug 42"})
+    out = er.run({"op": "reopen", "id": sig, "upto": r["upto"], "shown": r["comment"]})
+    assert out["ok"] is True and out["reopened"] is reopens and out["commented"] is not reopens
+    posts = [(argv, text) for argv, text in gh.gh_calls if argv[:1] == ["issue"] and argv[1] in ("comment", "reopen")]
+    assert [a[1] for a, _ in posts] == ["comment", "reopen"] and posts[0][1] == r["comment"] and "--comment" not in posts[1][0]
+    st = er.run({"op": "status", "auto_since": NOW - 1})
+    assert st["pending"] is None and "reopen" not in st and "fixed_notices" not in st
+
+
+def test_a_failed_comment_changes_nothing(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    gh, sig = _recur(env, monkeypatch)
+    r = er.run({"op": "status"})["reopen"]
+    gh.comment_rc, gh.comment_err = 1, "HTTP 502"
+    assert er.run({"op": "reopen", "id": sig, "upto": r["upto"], "shown": r["comment"]})["ok"] is False
+    assert not any(a[:2] == ["issue", "reopen"] for a, _ in gh.gh_calls)
+    assert er.run({"op": "status"})["reopen"]["id"] == sig
+
+
+def test_a_page_errors_build_number_is_only_this_apps_version(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    gh, _ = env
+    old, new = {"current_version": "main-1000-bbbbbbb", "current_build": 1000}, {"current_version": "main-1100-aaaaaaa", "current_build": 1100}
+    first = _page_error(NOW + 10, "1000")
+    p = er.run({"op": "status", "app_events": [first], **old})["pending"]
+    er.run({"op": "file", "id": p["id"], "upto": p["upto"], "app_events": [first], **old})
+    assert bn.load_store(NOW)["records"][0]["hit_v"] == old["current_version"]
+    _fixed(gh, 42)
+    monkeypatch.setattr(er.time, "time", lambda: NOW + 2 * 86400)
+    late = _page_error(NOW + 86400, "1000")  # after the merge, still on the old build
+    st = er.run({"op": "status", "app_events": [first, late], **new})
+    assert "reopen" not in st and st["pending"] is None and [f["issue_number"] for f in st["fixed_notices"]] == [42]
+    back = _page_error(NOW + 86400 + 60, "1100")
+    ask = {"app_events": [first, late, back], **new}
+    st = er.run({"op": "status", **ask})
+    assert st["reopen"]["id"] == p["id"] and "fixed_notices" not in st
+    er.run({"op": "reopen_skip", "id": p["id"], "upto": st["reopen"]["upto"], **ask})
+    assert "reopen" not in er.run({"op": "status", **ask})
+
+
+def test_github_is_asked_with_no_lock_held_and_a_click_meanwhile_wins(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    gh, _ = env
+    store, rec = _tracked(42)
+    _fixed(gh, 42)
+    bn.save_store(store)
+    monkeypatch.setattr(diag, "_ver", TARGET_SHA[:7])
+    clicked: list[int] = []
+
+    def fetch(ep: str) -> Any:
+        if not clicked:
+            clicked.append(0)
+            with bn.state_io.file_lock(bn.lock_path(), nonblock=True), bn.state_io.file_lock(er.state_path().with_suffix(".lock"), nonblock=True):
+                mine = bn.load_store(NOW)
+                bn.record_form(mine, title="Another", now=NOW)
+                mine["records"][0]["hit_count"] = 9
+                bn.save_store(mine)
+        return gh.fetch(ep)
+
+    monkeypatch.setattr(bn, "make_fetcher", lambda budget=None: fetch)
+    assert er.run({"op": "notices"})["fixed_notices"] == [], "what was worked out is out of date"
+    after = bn.load_store(NOW)["records"]
+    assert clicked and len(after) == 2 and after[0]["hit_count"] == 9 and after[0]["status"] == "open"
+    assert [f["id"] for f in er.run({"op": "notices"})["fixed_notices"]] == [rec["id"]]
+
+
+def test_the_fetcher_signs_in_lazily_and_stops_at_its_budget(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    gh, _ = env
+    clock = [0.0]
+    monkeypatch.setattr(bn, "make_fetcher", bn.Fetcher)
+    monkeypatch.setattr(bn.time, "monotonic", lambda: clock[0])
+    er.run({"op": "status"})
+    assert gh.gh_calls == [], "nothing tracked, nothing asked"
+    store = bn.load_store(NOW)
+    for n in range(1, 6):
+        bn.record_bug(store, title=f"Bug {n}", url=f"{ISSUES}/{n}", now=NOW)
+
+    class Slow(bn.Fetcher):
+        def __call__(self, ep: str) -> Any:
+            clock[0] += 3
+            return super().__call__(ep)
+
+    api = Slow(budget=8)
+    bn.sync_records(store, now=NOW, ttl=0, fetch=api)
+    assert [bool(r["checked_at"]) for r in store["records"]] == [True, True, True, False, False]
+    assert api("repos/x/y") is None and sum(a[:2] == ["auth", "status"] for a, _ in gh.gh_calls) == 1
+    bn.sync_records(store, now=NOW + 1, ttl=1, fetch=gh.fetch)
+    assert all(r["checked_at"] for r in store["records"]), "the rest get their turn"
+
+
+def test_issue_links_come_from_graphql_when_signed_in(env: tuple[FakeGitHub, Path]) -> None:
+    gh, _ = env
+    repo = {"nameWithOwner": diag.REPO}
+    data = {"data": {"repository": {"issue": {"duplicateOf": {"number": 13, "repository": repo},
+                                              "timelineItems": {"nodes": [{"closer": {"number": 55, "repository": repo}}]}}}}}
+    gh.set("graphql", data)
+    assert bn.Fetcher()(f"graphql:{diag.REPO}#12") == {"duplicate": (diag.REPO, 13), "pr": (diag.REPO, 55)}
+    argv = gh.gh_calls[-1][0]
+    assert argv[:2] == ["api", "graphql"] and f"o={diag.REPO.split('/')[0]}" in argv and "i=12" in argv
+    data["data"]["repository"]["issue"].update(duplicateOf=None, timelineItems={"nodes": [{"closer": {"oid": FIX_SHA}}]})
+    assert bn.Fetcher()(f"graphql:{diag.REPO}#12") == {"commit": FIX_SHA}
+    data["data"]["repository"]["issue"] = None
+    assert bn.Fetcher()(f"graphql:{diag.REPO}#12") is None
+    gh.signed_in = False
+    assert bn.Fetcher()(f"graphql:{diag.REPO}#12") is None
+
+
+def test_a_report_with_no_gh_leaves_one_form_record(env: tuple[FakeGitHub, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(diag, "find_gh", lambda: None)
+    assert diag.report("Sidebar goes blank", "Steps", execute=True, diagnostics=False)["filed"] is False
+    er.run({"op": "record_form", "title": "Sidebar goes blank"})  # the app's own, as it opens the form
+    recs = bn.load_store(NOW)["records"]
+    assert [(r["title"], r["status"], r["source"]) for r in recs] == [("Sidebar goes blank", "pending_form", "manual_form")]

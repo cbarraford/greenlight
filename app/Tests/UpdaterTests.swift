@@ -203,26 +203,37 @@ private func checkRestart(_ dir: URL, check: (String, Bool) -> Void) {
     publish(10, sha: sha); u.check(); settled(u)
     check("update: the one after it is", u.stage == .ready && shown == 2)
 
-    // Fixed-bug notices (#1159): fetched before prompt, acked on cameUp, NOT acked on rollback
-    var acked: [(ids: [String], ver: String, via: String)] = []
-    let sampleFix = FixedBug(id: "gle-fix1", recordIDs: ["gle-fix1", "issue:x/y#42"], title: "KeyError in adopt.py:rows",
-                             issueNumber: 42, issueURL: URL(string: "https://github.com/x/y/issues/42"), prNumber: 55, prURL: nil)
-    u = updater(5)
-    u.fetchFixes = { _, _, done in done([sampleFix]) }
-    u.ackFixes = { ids, ver, via in acked.append((ids, ver, via)) }
+    // Fixed-bug notices (#1159): asked of every host before the prompt, told to every host once the new build is up, never after a rollback
+    let row: (String) -> String = { #"{"id": "\#($0)", "record_ids": ["\#($0)"], "title": "KeyError in adopt.py:rows", "issue_number": 42, "issue_url": "https://github.com/x/y/issues/42"}"# }
+    var acks = "{\"ok\": true}"
+    let bugs = MockExecutor { cmd, h, stdin in
+        if stdin.contains("fixes_for_update") { return RPCResult(stdout: "{\"ok\": true, \"fixes\": [\(row(h == "box" ? "gle-box" : "gle-mac"))]}", exitCode: 0) }
+        if stdin.contains("ack_fixes") { return RPCResult(stdout: h == "box" ? acks : "{\"ok\": true}", exitCode: 0) }
+        return RPCResult(stdout: cmd.contains("update.py swap") ? "" : stdin.isEmpty ? old : "{\"ok\": true}", exitCode: 0)
+    }
+    func asking(_ mine: Int) -> Updater { let u = updater(mine); u.executor = bugs; u.hosts = ["box", "local"]; u.asksFixes = true; return u }
+    func sent(_ op: String) -> [(on: String, ask: [String: Any])] {
+        bugs.calls.compactMap { c in
+            guard c.remote.hasSuffix("/diag.py bug"), let j = (try? JSONSerialization.jsonObject(with: Data(c.stdin.utf8))) as? [String: Any], j["op"] as? String == op else { return nil }
+            return (c.host, j)
+        }
+    }
+    u = asking(5); u.version = "0.2.0"
     publish(11, sha: sha); u.check(); settled(u)
-    check("update: fixes included in the offered build are loaded before asking", u.stage == .ready && u.fixedBugs == [sampleFix])
-    u.restart(); spin { quits > 1 }
-    check("update: announced fix IDs are saved across the restart", ud.stringArray(forKey: "updateAnnouncedFixes") == ["gle-fix1", "issue:x/y#42"])
+    check("update: both hosts say which of your bugs the offered build fixes, and one bug is one row", u.stage == .ready && u.fixedBugs.count == 1
+          && Set(u.fixedBugs[0].recordIDs) == ["gle-box", "gle-mac"] && Set(sent("fixes_for_update").map(\.on)) == ["box", "local"]
+          && sent("fixes_for_update").allSatisfy { $0.ask["target_version"] as? String == "0.3.0" && $0.ask["target_build"] as? Int == 11 && $0.ask["current_version"] as? String == "0.2.0" })
+    quits = 0; u.restart(); spin { quits > 0 }
+    check("update: announced fix IDs are saved across the restart", Set(u.unackedFixes) == ["gle-box", "gle-mac"] && sent("ack_fixes").isEmpty)
     Updater.launchctl("bootout", "gui/\(getuid())/\(Bundle.main.bundleIdentifier ?? "greenlight").update.\(getpid())")
-    // Rollback clears announced IDs without acking
     try? "11\n".write(to: u.dir.appendingPathComponent("failed"), atomically: true, encoding: .utf8)
-    u = updater(5); u.ackFixes = { ids, ver, via in acked.append((ids, ver, via)) }; u.reckon()
-    check("update: rollback does not mark fixes announced", acked.isEmpty && ud.stringArray(forKey: "updateAnnouncedFixes") == nil)
-    // Successful cameUp acks them once
-    ud.set(11, forKey: "updateTried"); ud.set(["gle-fix1", "issue:x/y#42"], forKey: "updateAnnouncedFixes")
-    u = updater(11); u.version = "0.3.0"; u.ackFixes = { ids, ver, via in acked.append((ids, ver, via)) }; u.reckon()
-    spin { ud.integer(forKey: "updateTried") == 0 }
-    check("update: successful relaunch acknowledges fixes once", acked.count == 1 && acked[0].ids == ["gle-fix1", "issue:x/y#42"]
-          && acked[0].ver == "0.3.0" && acked[0].via == "update_prompt" && ud.stringArray(forKey: "updateAnnouncedFixes") == nil)
+    u = asking(5); u.reckon()
+    check("update: rollback does not mark fixes announced", sent("ack_fixes").isEmpty && u.unackedFixes.isEmpty)
+    ud.set(11, forKey: "updateTried"); ud.set(["gle-box", "gle-mac"], forKey: "updateAnnouncedFixes"); acks = ""
+    u = asking(11); u.version = "0.3.0"; u.reckon()
+    spin { ud.integer(forKey: "updateTried") == 0 }; RunLoop.main.run(until: Date() + 0.05)
+    check("update: a host that didn't answer is told again later", sent("ack_fixes").count == 2 && u.unackedFixes == ["gle-box", "gle-mac"])
+    bugs.reset(); acks = "{\"ok\": true}"; u.auto = false; u.begin(); spin { u.unackedFixes.isEmpty }
+    check("update: the next launch tells it, once", sent("ack_fixes").count == 2 && u.unackedFixes.isEmpty
+          && sent("ack_fixes").allSatisfy { $0.ask["ids"] as? [String] == ["gle-box", "gle-mac"] && $0.ask["version"] as? String == "0.3.0" && $0.ask["via"] as? String == "update_prompt" })
 }

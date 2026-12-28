@@ -229,6 +229,12 @@ test("already-installed fixes announce once in the footer and acknowledge on ope
   assert.equal((await last(page)).op, "notices");
   await send(page, {op: "notices", ok: true, fixed_notices: [fix1], reopen: null});
   assert.equal(await label(page), "Bug you hit is fixed");
+  await send(page, {op: "status", ok: true, mode: "manual", host: "devbox"});  // the next poll
+  assert.equal((await asks(page)).filter(m => m.op === "notices").length, 2, "asked with every poll");
+  assert.equal(await label(page), "Bug you hit is fixed", "and it stays up until that answer");
+  await send(page, {op: "notices", ok: true, fixed_notices: [{...fix1, title: "x".repeat(200)}], reopen: null});
+  await page.click("#bug-btn");
+  assert.ok(await page.$eval("#bugpop", p => p.querySelector(".buglist a").getBoundingClientRect().right <= p.getBoundingClientRect().right), "a long title wraps beside its link");
 });
 
 test("reopen prompt shows exact public comment first and posts only on confirmation", async page => {

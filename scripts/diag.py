@@ -6,7 +6,7 @@
     diag.py summary [--since 24h]                           version, environment, config shape, span timings, recent automations
     diag.py bundle [--since 7d] [--out F|-]                 a bug-report bundle (summary, errors, recent events), re-checked for leaks
     diag.py report --title T [--body-file F|-] [--execute]  preview the GitHub issue for a bug; --execute files it (gh)
-    diag.py bug                                             the app's error reports: JSON on stdin, status | file | skip (error_reports.py)
+    diag.py bug                                             the app's error reports: JSON on stdin, error_reports.py's status, file, skip…, and bug_notices.py's
     diag.py doctor                                          setup checks, each failure with its fix: forge auth, agent CLIs and sign-in, disk, the automations timer
     diag.py doctor --quick                                  the same without network checks (update.py's smoke test)
     diag.py version                                         {version, protocol, serves, schema, compat, state}: what the app checks it against

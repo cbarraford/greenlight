@@ -219,7 +219,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 /* usage-meters:end */
 #umpop{z-index:40} .foot .ums{margin-left:auto} .foot.tightest .ums{flex-shrink:1;min-width:0;overflow-x:auto;scrollbar-width:none}  /* the meters end the footer (issue 393), on a workspace page too (no spacer there) */
 /* bug-report (issue 777): the footer button (§10.11) and its popover (§10.13), on the usage popover's recipe */
-.bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap;cursor:default;flex-shrink:0}
+.bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);font-variant-numeric:tabular-nums;white-space:nowrap;cursor:default;flex-shrink:0}
 .bugb:hover,.bugb[aria-expanded="true"]{background:var(--ds-element-hover);color:var(--ds-fg-default)} .bugb:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} @media (prefers-contrast: more){.bugb:focus-visible{outline-width:3px;outline-offset:-3px}}
 .bugb.new,.bugb.reopen{color:var(--ds-fg-default)} .bugb.new .ic,.bugb.reopen .ic,#bugpop .s-crashed{color:var(--ds-status-crashed-fg)}
 .bugb.fixed{color:var(--ds-fg-default)} .bugb.fixed .ic,#bugpop .s-done{color:var(--ds-status-done-fg)}
@@ -230,6 +230,7 @@ body.hasdock main{padding-right:var(--dock-w)}
 #bugpop dl{display:grid;grid-template-columns:56px minmax(0,1fr);gap:var(--ds-space-4) var(--ds-space-8);font:var(--ds-type-body)} #bugpop dt{color:var(--ds-fg-muted)} #bugpop dd{overflow-wrap:anywhere}
 #bugpop .buglist{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--ds-space-8)}
 #bugpop .buglist li{display:flex;align-items:baseline;justify-content:space-between;gap:var(--ds-space-8);font:var(--ds-type-body);color:var(--ds-fg-default)}
+#bugpop .buglist li span{min-width:0;overflow-wrap:anywhere}
 #bugpop .buglist a,#bugpop dd a{color:var(--ds-accent-fg);text-decoration:none;display:inline-flex;align-items:center;gap:var(--ds-space-2);white-space:nowrap;flex-shrink:0}
 #bugpop .buglist a:hover,#bugpop dd a:hover{text-decoration:underline}
 #bugpop code{font:var(--ds-type-code)} #bugpop .bugtext{max-height:240px;overflow:auto;padding:var(--ds-space-12);border-radius:var(--ds-radius-sm);background:var(--ds-bg-sunken);font:var(--ds-type-code);white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text} #bugpop .bugtext:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -3604,7 +3605,7 @@ UM.clear = () => {  // the meters end the footer (issue 393): while the orb show
   return orb ? (parseFloat(s.getPropertyValue("--dock-w")) || 0) + orb + 8 : 0 };
 /* bug-report (issues 777, 1159): the footer's Report a bug. A crash turns it into Report a new error; an already-installed fix
    turns it into Bug you hit is fixed (once); a fixed bug recurring on a fixed build asks to reopen with the exact comment shown first. */
-const BUG = {st: null, at: 0, noticesAt: 0, pop: null, kind: "", r: null, fixes: null, res: null, busy: "", auto: false, never: false, open: false, copied: false, tried: new Set(), seen: localGet("bugSeen")};
+const BUG = {st: null, at: 0, pop: null, kind: "", r: null, fixes: null, res: null, busy: "", auto: false, never: false, open: false, copied: false, tried: new Set(), seen: localGet("bugSeen")};
 const bugBtn = () => document.getElementById("bug-btn");
 const bugAsk = (op, r, more) => post({cmd: "bug", op, ...(r ? {id: r.id, upto: r.upto} : {}), ...more});
 function bugPoll(){ if (ui.snap && Date.now() - BUG.at >= 5 * 60e3) { BUG.at = Date.now(); bugAsk("status") } }
@@ -3678,7 +3679,7 @@ function bugOutcome(x){  // [title, text, buttons, bad, extraNode?]
   const n = x.issue_number || /\/(\d+)$/.exec(x.url || "")?.[1], no = n ? `#${n}` : "an issue";
   if (x.op === "reopen") {
     if (x.reopened) return [`Reopened ${no}`, "Your comment was posted and the issue is open again.", [issue]];
-    if (x.commented) return [`Commented on ${no}`, `GitHub didn't let your account reopen ${no} directly, so your comment was posted on the issue instead.`, [issue]];
+    if (x.commented) return [`Commented on ${no}`, `Your comment was posted, but GitHub didn't reopen ${no}. Someone who can write to the repo has to.`, [issue]];
     if (x.form && safeHttpUrl(x.url)) {
       const copy = go(BUG.copied ? "Copied" : "Copy comment", () => { post({cmd: "copyText", text: x.comment || BUG.r?.comment || ""}); BUG.copied = true; bugFill() });
       const openLink = h("a", {class: "ubtn pri", href: x.url, onclick: () => { bugAsk("reopen_skip", BUG.r); if (BUG.st) BUG.st.reopen = null; setTimeout(() => bugClose(), 0) }}, `Open ${no}`, icon("external", 12));
@@ -3756,10 +3757,11 @@ function bugFill(){
 }
 function gotBug(x){  // the app's answer: {op, auto?, mode, host, …diag.py bug's result}
   if (!x || typeof x !== "object") return;
-  if (x.op === "mode") { BUG.at = 0; BUG.noticesAt = 0; return bugPoll() }  // the setting changed
+  if (x.op === "mode") { BUG.at = 0; return bugPoll() }  // the setting changed
   if (x.op === "status") {
-    if (x.ok) BUG.st = x;
-    if (x.ok && x.mode === "manual" && Date.now() - BUG.noticesAt >= 5 * 60e3) { BUG.noticesAt = Date.now(); bugAsk("notices") }
+    const manual = x.ok && x.mode === "manual";  // no look at new errors there: the notices are asked for on their own, and stay up until that answer
+    if (x.ok) BUG.st = manual ? {...x, fixed_notices: BUG.st?.fixed_notices, reopen: BUG.st?.reopen} : x;
+    if (manual) bugAsk("notices");
     if (x.ok && x.mode === "auto" && x.pending && !x.pending.waiting && !x.capped && !BUG.auto && !BUG.pop && !BUG.tried.has(x.pending.id)) { BUG.auto = true; BUG.tried.add(x.pending.id); bugAsk("file", x.pending, {auto: true}) }  // the setting is the yes; past the day's cap, or when it can't file, it asks
   } else if (x.op === "notices") {
     if (x.ok) BUG.st = {...(BUG.st || {}), fixed_notices: x.fixed_notices || [], reopen: x.reopen || null};

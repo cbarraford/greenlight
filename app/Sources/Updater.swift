@@ -14,7 +14,6 @@ struct FixedBug: Equatable, Identifiable {
     let issueNumber: Int?
     let issueURL: URL?
     let prNumber: Int?
-    let prURL: URL?
 
     var label: String { issueNumber.map { "#\($0)" } ?? prNumber.map { "#\($0)" } ?? "Issue" }
 
@@ -25,10 +24,18 @@ struct FixedBug: Equatable, Identifiable {
                   let title = d["title"] as? String, !title.isEmpty else { return nil }
             let ids = (d["record_ids"] as? [String]).flatMap { $0.isEmpty ? nil : $0 } ?? [id]
             let issueURL = (d["issue_url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
-            let prURL = (d["pr_url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
             return FixedBug(id: id, recordIDs: ids, title: title,
                             issueNumber: d["issue_number"] as? Int, issueURL: issueURL,
-                            prNumber: d["pr_number"] as? Int, prURL: prURL)
+                            prNumber: d["pr_number"] as? Int)
+        }
+    }
+    /// Two hosts can each have a record of one bug: it's one row, and both records are told.
+    static func merge(_ all: [FixedBug]) -> [FixedBug] {
+        all.reduce(into: []) { out, f in
+            guard let url = f.issueURL, let i = out.firstIndex(where: { $0.issueURL == url }) else { return out.append(f) }
+            let o = out[i]
+            out[i] = FixedBug(id: o.id, recordIDs: o.recordIDs + f.recordIDs.filter { !o.recordIDs.contains($0) }, title: o.title,
+                              issueNumber: o.issueNumber, issueURL: o.issueURL, prNumber: o.prNumber)
         }
     }
 }
@@ -141,8 +148,7 @@ final class Updater: ObservableObject {
     var close: () -> Void = {}
     var quit: () -> Void = { NSApp.terminate(nil) }
     var openURL: (URL) -> Void = { u in if !uitest { NSWorkspace.shared.open(u) } }
-    var fetchFixes: ((_ release: Release, _ currentVersion: String, _ done: @escaping ([FixedBug]) -> Void) -> Void)?
-    var ackFixes: ((_ ids: [String], _ version: String, _ via: String) -> Void)?
+    var asksFixes = !unittest  // the bugs you hit, on every host (issue 1159)
     var every: TimeInterval = 1, healthy: TimeInterval = 10
 
     private var staged: URL?, turn = 0, timer: Timer?
@@ -169,6 +175,7 @@ final class Updater: ObservableObject {
     func begin() {
         guard here == .works else { return }
         reckon()
+        if ud.integer(forKey: "updateTried") == 0 { ackFixes() }  // one that didn't get through last time
         if auto { check() }
         timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in if self?.auto == true { self?.check() } }
     }
@@ -194,10 +201,7 @@ final class Updater: ObservableObject {
         guard tried > 0, mine >= tried else { return }
         try? "\(tried)\n".write(to: dir.appendingPathComponent("launched"), atomically: true, encoding: .utf8)
         ud.removeObject(forKey: "updateTried"); ud.removeObject(forKey: "updateUndo")
-        if let ids = ud.stringArray(forKey: "updateAnnouncedFixes"), !ids.isEmpty {
-            ud.removeObject(forKey: "updateAnnouncedFixes")
-            ackAnnouncedFixes(ids, version: version, via: "update_prompt")
-        }
+        ackFixes()
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("dl"))
         event("update_apply", "ok")
     }
@@ -311,23 +315,32 @@ final class Updater: ObservableObject {
         next(hosts[...])
     }
     private func loadFixes(for r: Release, _ done: @escaping ([FixedBug]) -> Void) {
-        if let custom = fetchFixes { return custom(r, version, done) }
-        guard !unittest, let h = hosts.first else { return done([]) }
         var ask: [String: Any] = ["op": "fixes_for_update", "target_version": r.version, "target_build": r.build]
         if !r.commit.isEmpty { ask["target_commit"] = r.commit }
         if !version.isEmpty { ask["current_version"] = version }
-        guard let data = try? JSONSerialization.data(withJSONObject: ask) else { return done([]) }
-        executor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: data, as: UTF8.self), mux: false) { res in
-            let j = (try? JSONSerialization.jsonObject(with: Data(res.stdout.utf8))) as? [String: Any]
-            done(FixedBug.parse(j?["fixes"]))
+        askHosts(ask) { done(FixedBug.merge($0.flatMap { FixedBug.parse($0?["fixes"]) })) }
+    }
+    /// The fixes the last update prompt named, until every host has noted that you were told. Their footers stay quiet meanwhile.
+    var unackedFixes: [String] { ud.stringArray(forKey: "updateAnnouncedFixes") ?? [] }
+    private func ackFixes() {
+        let ids = unackedFixes
+        guard !ids.isEmpty else { return }
+        askHosts(["op": "ack_fixes", "ids": ids, "version": version, "via": "update_prompt"]) { [weak self] got in
+            guard !got.isEmpty, got.allSatisfy({ $0?["ok"] as? Bool == true }), self?.unackedFixes == ids else { return }
+            ud.removeObject(forKey: "updateAnnouncedFixes")
         }
     }
-    private func ackAnnouncedFixes(_ ids: [String], version: String, via: String) {
-        if let custom = ackFixes { return custom(ids, version, via) }
-        guard !unittest, let h = hosts.first else { return }
-        let ask: [String: Any] = ["op": "ack_fixes", "ids": ids, "version": version, "via": via]
-        guard let data = try? JSONSerialization.data(withJSONObject: ask) else { return }
-        executor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: data, as: UTF8.self), mux: false) { _ in }
+    /// diag.py bug on every host at once, as the bugs are kept where they were hit; nil for one that didn't answer.
+    private func askHosts(_ ask: [String: Any], _ done: @escaping ([[String: Any]?]) -> Void) {
+        guard asksFixes, let data = try? JSONSerialization.data(withJSONObject: ask), !hosts.isEmpty else { return done([]) }
+        var got = [[String: Any]?](), left = hosts.count
+        for h in hosts {
+            executor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: data, as: UTF8.self), mux: false) { res in
+                got.append((try? JSONSerialization.jsonObject(with: Data(res.stdout.utf8))) as? [String: Any])
+                left -= 1
+                if left == 0 { done(got) }
+            }
+        }
     }
     private func probe(_ h: String, _ then: @escaping (SetupFacts?) -> Void) {
         let p = hostPaths(for: h)
@@ -595,7 +608,7 @@ struct UpdateView: View {
     private var fixedSection: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             Text(ui.fixedBugs.count == 1 ? "This update fixes a problem you ran into" : "This update fixes \(ui.fixedBugs.count) problems you ran into")
-                .font(ds(DS.TypeRole.label)).foregroundColor(fg)
+                .font(ds(DS.TypeRole.label)).monospacedDigit().foregroundColor(fg)
             Group {
                 if ui.fixedBugs.count > 3 {
                     ScrollView { fixedRows.padding(DS.Space.s12) }.frame(maxHeight: 112)
@@ -621,10 +634,11 @@ struct UpdateView: View {
                     if let url = fix.issueURL {
                         Button { ui.openURL(url) } label: {
                             HStack(spacing: DS.Space.s2) {
-                                Text(fix.label)
+                                Text(fix.label).monospacedDigit()
                                 Image(ds: "external", size: iconSize(DS.TypeRole.caption.size))
                             }.font(ds(DS.TypeRole.caption)).foregroundColor(Color(accentSet.fg, dark: isDark))
-                        }.buttonStyle(.plain).accessibilityLabel("Open \(fix.label) on GitHub")
+                                .frame(minHeight: DS.Space.s24).contentShape(Rectangle())
+                        }.buttonStyle(.plain).padding(.vertical, -DS.Space.s4).accessibilityLabel("Open \(fix.label) on GitHub")
                     }
                 }
             }

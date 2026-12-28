@@ -23,7 +23,7 @@ extension App {
             from?.dashboardJS.bug(r.merging(["op": op, "mode": mode, "host": hostDisplayName(h)]) { $1 }.merging(op == "file" && auto ? ["auto": true] : [:]) { $1 })
         }
         guard bugAllowed(op, auto: auto, mode: mode) else { return reply(["ok": op == "status"]) }
-        let curVer = Updater.shared.here == .works && !Updater.shared.version.isEmpty ? Updater.shared.version : ""
+        let ui = Updater.shared, curVer = ui.here == .works ? ui.version : "", curBuild = ui.mine, held = ui.unackedFixes
         Diag.q.async {
             let app = Diag.recentJsErrorsOnQueue()
             var ask: [String: Any] = ["op": op, "id": id, "upto": upto, "auto": auto, "app_events": app]
@@ -31,7 +31,8 @@ extension App {
             if form { ask["form"] = true }
             if !ids.isEmpty { ask["ids"] = ids }
             if !shown.isEmpty { ask["shown"] = shown }
-            if !curVer.isEmpty { ask["current_version"] = curVer }
+            if !curVer.isEmpty { ask["current_version"] = curVer; ask["current_build"] = curBuild }  // the build: what its page errors carry
+            if !held.isEmpty { ask["held_ids"] = held }
             let input = (try? JSONSerialization.data(withJSONObject: ask)) ?? Data("{}".utf8)
             DispatchQueue.main.async {
                 _ = defaultExecutor.run("\(pyCmd(on: h))/diag.py bug", on: h, stdin: String(decoding: input, as: UTF8.self), onFinish: { result in

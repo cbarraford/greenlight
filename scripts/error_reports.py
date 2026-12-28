@@ -108,16 +108,21 @@ def found(s, app_events, now, upto=None):
                   key=lambda g: -g["last"])
 
 
-def _reopen_groups(s, store, app_events, now, upto=None):
+def event_version(e, j):
+    """The version an error happened on. A released app's page errors carry only its build number: this app's own is known, another isn't."""
+    v = str(e.get("v") or "")
+    if e["kind"] == "js_error" and v.isdigit() and len(v) < 7:  # 7 and up: a commit's short hash
+        return j["current_version"] if v == str(j.get("current_build") or "") and isinstance(j.get("current_version"), str) else "unknown"
+    return v
+
+
+def _reopen_groups(s, store, app_events, now, j, upto=None):
     """Recent error occurrences after the fix for tracked fixed signatures."""
-    floors: dict[str, float] = {}
-    for rec in store["records"]:
-        sig = rec.get("sig")
-        if sig and rec.get("status") == "fixed" and rec.get("fix_commit"):
-            floors[sig] = max(float(rec.get("hit_at") or 0), float(rec.get("fixed_at") or 0), float(rec.get("reopened_at") or 0))
-    if not floors:
-        return {}
-    return _collect_groups(s, app_events, now, upto=upto, after_by_sig=floors, skip_done=False)
+    floors = {r["sig"]: bug_notices.recurrence_floor(r) for r in store["records"] if r["sig"] and r["status"] == "fixed" and r["fix_commit"]}
+    groups = _collect_groups(s, app_events, now, upto=upto, after_by_sig=floors, skip_done=False) if floors else {}
+    for g in groups.values():
+        g["v"] = event_version(g["e"], j)
+    return groups
 
 
 def render(g):
@@ -147,24 +152,40 @@ def waiting(g, j, now):
     return g["first"] <= (since if isinstance(since, int | float) and since > 0 else now)
 
 
+def _track(store, g, j, now, source):
+    """Remember an error whose issue, if it has one, isn't known yet."""
+    r = render(g)
+    bug_notices.record_form(
+        store, title=r["title"], repo=diag.REPO, sig=g["id"], source=source, hit_v=event_version(g["e"], j), now=now,
+        err=r["err"], where=r["where"], comp=g["e"].get("comp"), kind=g["e"].get("kind"),
+    )
+
+
 def _check_notices(s, j, app_events, now):
-    """Sync tracked bug records and return (fixed_notices, reopen_candidate, suppressed_sigs)."""
+    """Sync tracked bug records and return (fixed_notices, reopen_candidate, suppressed_sigs). Asks GitHub: call it with no lock held."""
     cur_v = j.get("current_version") if isinstance(j.get("current_version"), str) else None
+    held = set(j["held_ids"]) if isinstance(j.get("held_ids"), list) else set()  # shown in the update prompt; its acknowledgment is on its way
+
+    def work(store, api):
+        if j.get("op") == "status":  # not in manual mode, which looks for no errors
+            for g in found(s, app_events, now):
+                if not bug_notices.find_record(store, sig=g["id"]):
+                    _track(store, g, j, now, "detected")
+        bug_notices.sync_records(store, now=now, fetch=api)
+        reopen, suppressed, _ = bug_notices.find_reopen_candidate(store, _reopen_groups(s, store, app_events, now, j), now=now, fetch=api)
+        fixes, _ = bug_notices.installed_fixes(store, current_version=cur_v, now=now, fetch=api, sync=False)
+        return fixes, reopen, suppressed
+
     try:
-        with state_io.file_lock(bug_notices.lock_path()):
-            store = bug_notices.load_store(now)
-            fixed_notices, ch1 = bug_notices.installed_fixes(store, current_version=cur_v, now=now)
-            reopen_g = _reopen_groups(s, store, app_events, now)
-            reopen, suppressed, ch2 = bug_notices.find_reopen_candidate(store, reopen_g, current_version=cur_v)
-            if ch1 or ch2:
-                bug_notices.save_store(store)
-            return fixed_notices, reopen, suppressed
+        (fixes, reopen, suppressed), moved = bug_notices.refresh(work, budget=bug_notices.STATUS_BUDGET, now=now)
     except OSError:
         return [], None, set()
+    fixes = [f for f in fixes if not (moved | held) & set(f["record_ids"])]
+    return fixes, None if reopen and reopen["id"] in moved else reopen, suppressed
 
 
-def status(s, j, app_events, now):
-    fixed_notices, reopen, suppressed = _check_notices(s, j, app_events, now)
+def status(s, j, app_events, now, notices):
+    fixed_notices, reopen, suppressed = notices
     gs = [g for g in found(s, app_events, now) if g["id"] not in suppressed]
     if "auto_since" in j:  # automatic: one that can file itself isn't held up behind one that waits for a click
         gs.sort(key=lambda g: waiting(g, j, now))
@@ -234,7 +255,7 @@ def file(s, j, app_events, now):
         bug_notices.record_bug(
             store, title=r["title"], url=url, repo=diag.REPO, sig=sig,
             source="detected_known" if known else "detected_filed",
-            hit_v=g["e"].get("v"), now=now,
+            hit_v=event_version(g["e"], j), now=now,
             err=r["err"], where=r["where"], comp=g["e"].get("comp"), kind=g["e"].get("kind"),
             checked_at=now,
         )
@@ -242,26 +263,25 @@ def file(s, j, app_events, now):
     return {"ok": True, "filed": not known, "known": bool(known), "url": url}
 
 
+def _update_fixes(j, now):
+    text = lambda k: j[k] if isinstance(j.get(k), str) else None  # noqa: E731
+    build = j.get("target_build")
+
+    def work(store, api):
+        return bug_notices.fixes_for_update(
+            store, target_version=text("target_version"), target_commit=text("target_commit"),
+            target_build=build if isinstance(build, int) and not isinstance(build, bool) else None,
+            current_version=text("current_version"), now=now, fetch=api,
+        )[0]
+
+    fixes, moved = bug_notices.refresh(work, budget=bug_notices.UPDATE_BUDGET, now=now)
+    return {"ok": True, "fixes": [f for f in fixes if not moved & set(f["record_ids"])]}
+
+
 def _run_notice_op(op, s, j, app, now):
-    """Handle bug-fix notice and reopen operations (issue #1159)."""
-    if op == "notices":
-        fixed_notices, reopen, _ = _check_notices(s, j, app, now)
-        return {"ok": True, "fixed_notices": fixed_notices, "reopen": reopen}
+    """The answers to a notice or a reopen prompt (issue #1159)."""
     with state_io.file_lock(bug_notices.lock_path()):
         store = bug_notices.load_store(now)
-        if op == "fixes_for_update":
-            tb = j.get("target_build")
-            fixes, changed = bug_notices.fixes_for_update(
-                store,
-                target_version=j.get("target_version") if isinstance(j.get("target_version"), str) else None,
-                target_commit=j.get("target_commit") if isinstance(j.get("target_commit"), str) else None,
-                target_build=tb if isinstance(tb, int) and not isinstance(tb, bool) else None,
-                current_version=j.get("current_version") if isinstance(j.get("current_version"), str) else None,
-                now=now,
-            )
-            if changed:
-                bug_notices.save_store(store)
-            return {"ok": True, "fixes": fixes}
         if op == "ack_fixes":
             ids = j.get("ids") if isinstance(j.get("ids"), list) else []
             ver = j.get("version") if isinstance(j.get("version"), str) else None
@@ -283,36 +303,49 @@ def _run_notice_op(op, s, j, app, now):
             sig = str(j.get("id") or "")
             upto = j.get("upto") if isinstance(j.get("upto"), int | float) else None
             shown = j.get("shown") if isinstance(j.get("shown"), str) else None
-            groups = _reopen_groups(s, store, app, now, upto=upto)
+            groups = _reopen_groups(s, store, app, now, j, upto=upto)
             try:
                 res = bug_notices.reopen_issue(store, sig, groups.get(sig), shown=shown, now=now)
             except (ValueError, subprocess.SubprocessError):
                 return {"ok": False, "reason": "GitHub didn't answer. Try again."}
-            if res.get("ok") and (res.get("reopened") or res.get("commented")):
+            if res.get("reopened") or res.get("commented"):
                 bug_notices.save_store(store)
             return res
         if op == "reopen_skip":
             sig = str(j.get("id") or "")
-            ver = j.get("version") if isinstance(j.get("version"), str) else None
-            res = bug_notices.reopen_skip(store, sig, version=ver)
+            upto = j.get("upto") if isinstance(j.get("upto"), int | float) else None
+            g = _reopen_groups(s, store, app, now, j, upto=upto).get(sig)
+            res = bug_notices.reopen_skip(store, sig, version=str(g["e"].get("v")) if g else None)
             bug_notices.save_store(store)
             return res
-        if op == "tracked":
-            return {"ok": True, "records": store["records"]}
     return {"ok": False}
 
 
-NOTICE_OPS = frozenset({"notices", "fixes_for_update", "ack_fixes", "record_form", "reopen", "reopen_skip", "tracked"})
+NOTICE_OPS = frozenset({"ack_fixes", "record_form", "reopen", "reopen_skip"})
+
+
+def _asking(op, j, app, now):
+    """The ops that ask GitHub about every tracked bug: with no lock held, so a slow answer doesn't hold up a click."""
+    if op == "fixes_for_update":
+        return _update_fixes(j, now)
+    lock = state_path().with_suffix(".lock")
+    with state_io.file_lock(lock):
+        s = load(now)
+    fixed_notices, reopen, suppressed = _check_notices(s, j, app, now)
+    if op == "notices":
+        return {"ok": True, "fixed_notices": fixed_notices, "reopen": reopen}
+    with state_io.file_lock(lock):
+        return status(load(now), j, app, now, (fixed_notices, reopen, suppressed))
 
 
 def run(j):
     app = j.get("app_events") if isinstance(j.get("app_events"), list) else []
     now, op = time.time(), j.get("op")
     try:
+        if op in ("status", "notices", "fixes_for_update"):
+            return _asking(op, j, app, now)
         with state_io.file_lock(state_path().with_suffix(".lock")):  # two windows, or two Macs, never file one error twice
             s = load(now)
-            if op == "status":
-                return status(s, j, app, now)
             if op == "file":
                 try:
                     return file(s, j, app, now)
@@ -325,14 +358,9 @@ def run(j):
                 s["done"][g["id"]] = {"v": g["e"].get("v"), "at": now}
                 save(s)
                 if j.get("form") is True:
-                    r = render(g)
                     with contextlib.suppress(OSError), state_io.file_lock(bug_notices.lock_path()):
                         store = bug_notices.load_store(now)
-                        bug_notices.record_form(
-                            store, title=r["title"], repo=diag.REPO, sig=g["id"],
-                            hit_v=g["e"].get("v"), now=now,
-                            err=r["err"], where=r["where"], comp=g["e"].get("comp"), kind=g["e"].get("kind"),
-                        )
+                        _track(store, g, j, now, "detected_form")
                         bug_notices.save_store(store)
             return {"ok": op == "skip"}
     except OSError as e:
