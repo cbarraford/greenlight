@@ -33,24 +33,23 @@ import XCTest
         XCTAssertTrue(ready, "SpringBoard never came back")
     }
 
+    /// A failed step doesn't end the test here, so a restart that recorded one isn't ready either, and the next `setUp` tries again.
     override func tearDown() {
         continueAfterFailure = true
-        let ready = MainActor.assumeIsolated {
-            Self.ready = Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
-            return Self.ready
-        }
+        let failures = testRun?.totalFailureCount
+        let back = MainActor.assumeIsolated { Self.restartSpringBoard() }  // leaves Notification Center and the Lock Screen
+        let ready = back && testRun?.totalFailureCount == failures
+        MainActor.assumeIsolated { Self.ready = ready }
         XCTAssertTrue(ready, "SpringBoard never came back")
         super.tearDown()
     }
 
-    /// An app launched before it's back can freeze XCTest for good. `activate` waits for that, but gives up after 30 seconds and
-    /// can't be retried, so it's called once SpringBoard runs again, which a busy Mac can take longer over.
+    /// An app launched before it's back can freeze XCTest for good, and it counts as running well before then, so this waits for the Home
+    /// Screen's icons. Not with `activate`: that fails the test after 30 seconds, which a busy Mac can take, and can't be retried.
     private static func restartSpringBoard() -> Bool {
         let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         phone.terminate()
-        guard phone.wait(for: .runningForeground, timeout: 120) else { return false }
-        phone.activate()
-        return true
+        return phone.wait(for: .runningForeground, timeout: 120) && phone.icons.firstMatch.waitForExistence(timeout: 120)
     }
 
     func testAnswerFromTheLockScreen() throws {
