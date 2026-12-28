@@ -1170,33 +1170,49 @@ CHAT_MARK_RE = re.compile(r"^[ \t]*`?\[question:([^\]\n]*)(\]`?[ \t]*(?:\n|\Z)|\
 _CHAT_ID_RE = re.compile(r"[0-9a-f]+-[0-9a-f]+")
 
 
+_STAGE_OPEN_RE = re.compile(r"(?<!`)```[ \t]*stage[ \t]*(?=$|\{)", re.I)
+
+
 def _outside_code(text):
-    """The text without its fenced code blocks. One line that opens and closes its own backticks is no block, and a stage block
-    may close at the end of its last line."""
-    out, fence, stage = [], "", False
-    for line in text.split("\n"):
+    """The text without its fenced code blocks and stage blocks. A stage block may start and end inside a line, as in the app
+    (StageProtocol.swift staged): it ends at the first ``` that isn't in a string. A ```stage that starts no block is only words,
+    and so is one line that opens and closes its own backticks."""
+    out, fence, before, rest = [], "", "", text.split("\n")[::-1]
+    while rest:
+        line = rest.pop()
         m = re.match(r"[ \t]*(`{3,}|~{3,})(.*)", line)
-        if not fence:
-            if m and not (m[1][0] == "`" and "`" in m[2]):
-                fence, stage = m[1], bool(re.match(r"[ \t]*stage(?![A-Za-z0-9])", m[2], re.I))
-            else:
-                out.append(line)
-        elif (m and m[1].startswith(fence) and not m[2].strip()) or (stage and line.rstrip().endswith(fence)):
-            fence = ""
+        if fence == "stage":
+            end = next((e.end() for e in re.finditer("```", line) if line.count('"', 0, e.start()) % 2 == 0), None)
+            if end is not None:
+                fence = ""
+                rest.append(before + line[end:])
+        elif fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+        elif stage := _STAGE_OPEN_RE.search(line):
+            fence, before = "stage", line[:stage.start()]
+            rest.append(line[stage.end():])
+        elif m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        else:
+            out.append(line)
     return "\n".join(out)
 
 
 def _mark_ids(mark, what):
-    """The ids after `what` in one mark, say `answered 1a-1, 2b-2 and replaced 3c-3`. None of them if it says anything else ("not answered 1a-1")."""
-    word, ids = "", set()
-    for part in re.split(r"[\s,;:&#]+", mark.lower().strip(" \t,;:&#")):
-        if part in ("answered", "replaced"):
+    """The ids after `what` in one mark, say `answered 1a-1, 2b-2 and replaced 3c-3`. None of them if it says anything else, say
+    "not answered 1a-1" or "answered 1a-1, replaced"."""
+    named: dict[str, set[str]] = {}
+    word = ""
+    for part in re.split(r"[\s,;:&#]+", mark.lower()):
+        if part in ("answered", "replaced") and (not word or named[word]):
             word = part
+            named.setdefault(word, set())
         elif word and _CHAT_ID_RE.fullmatch(part):
-            ids |= {part} if word == what else set()
-        elif part != "and":
+            named[word].add(part)
+        elif part not in ("", "and"):
             return set()
-    return ids
+    return named.get(what, set()) if word and named[word] else set()
 
 
 def _marked(reply, what):

@@ -2592,16 +2592,21 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
             pending_denials = TURN.pop("pending_denials", None)
-            _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason)
+            _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason,
+                                    text=text)
 
 
-def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials=None, stale_reason=None):
+def _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials=None, stale_reason=None, text=""):
+    """Close a turn: emit how it ended, and keep a stale question's notice for the next one when this one can't have answered it
+    (it failed, or its text was a button's or the app's own)."""
     if terminal and terminal.get("ok") and not owned:
         terminal = {"e": "done", "ok": False, "text": "Stopped",
                     "context": 0, "window": None, "ms": None}
     stale_rearm = (had_stale and not os.path.exists(os.path.join(DIR, RESETTING))
                    and generation_unlocked() == reserved_gen)
-    if stale_rearm and (not terminal or not terminal.get("ok")) and not os.path.exists(delivery):
+    if (stale_rearm and not os.path.exists(delivery)
+            and (not terminal or not terminal.get("ok")
+                 or (terminal.get("question_status") != "saved" and (decisions.turn_kind(text) or decisions.button_prompt(text))))):
         _mark_question_stale_unlocked(stale_reason)
     if terminal:
         items = (save_denials_unlocked(pending_denials, TURN.get("harness", "claude"), TURN.get("subscription") or "default")

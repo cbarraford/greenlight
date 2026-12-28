@@ -147,7 +147,8 @@ def test_one_message_can_answer_two_questions_and_the_next_card_still_works(chie
 def test_a_mark_names_only_the_ids_after_its_own_word():
     both = "[question: answered 1a-1, replaced 2b-2]"
     assert (decisions._marked(both, "answered"), decisions._marked(both, "replaced")) == ({"1a-1"}, {"2b-2"})
-    for loose in ("not answered 1a-1", "answered 2b-2, still open 1a-1", "2b-2 answered, 1a-1 still open", "not replaced 1a-1", "answered"):
+    for loose in ("not answered 1a-1", "answered 2b-2, still open 1a-1", "2b-2 answered, 1a-1 still open", "not replaced 1a-1", "answered",
+                  "answered 1a-1 and replaced", "answered and replaced 1a-1"):
         assert decisions._marked(f"Sure.\n[question: {loose}]", "answered") == decisions._marked(f"[question: {loose}]", "replaced") == set()
     slow = "[question: " + "answered 1a-1, " * 2000 + "!]"  # a line that goes on and on is read once, not over and over
     t0 = time.process_time()
@@ -160,7 +161,10 @@ def test_a_mark_names_only_the_ids_after_its_own_word():
     ('```stage {"title": "Shed"}```\n', "", True), ("```echo hi``` ran.\n", "", True), ("```\nls\n```\n", "", True), ("~~~\n```\n~~~\n", "", True),
     ("```\n```text\n", "\n```\n```", False), ("````\n```\n", "\n````", False), ("```\n", "", False),
     ('```stage\n{"title": "Shed"}```\n', "", True), ('```stage\n{"title": "a ```b"}\n```\n', "", True), ("Use a ```stage block.\n", "", True),
-    ('```python\ns = "```stage"\n```\n', "", True), ("A ```stage block draws.\n```text\n", "\n```", False), ("````stage\n{}\n```\n", "\n````", False)])
+    ('```python\ns = "```stage"\n```\n', "", True), ("A ```stage block draws.\n```text\n", "\n```", False), ("````stage\n{}\n```\n", "\n````", False),
+    ("Here it is: ```stage\n{}\n```\n", "", True), ("```stage\n{}\n``` Done.\n", "", True), ("```stage\n{}``` [hexes: lamp]\n", "", True),
+    ("```stage {\"title\": \"Use `foo`\"}\n```\n", "", True), ("Here is the note: ```stage\n", "\n```", False),
+    ("~~~stage\nexample ~~~\n", "\n~~~", False)])
 def test_a_mark_counts_after_code_but_not_inside_it(before, after, counts):
     assert decisions._marked(f"{before}[question: answered 1a-1]{after}", "answered") == ({"1a-1"} if counts else set())
 
@@ -211,6 +215,37 @@ def test_an_option_typed_as_another_question_expires_is_left_for_chief_to_mark(c
     sent, _ = chief(VOICE + "Leave it", lambda text: f"On it.\n[question: answered {rid}]")  # which one? Chief hears of both
     assert "STALE QUESTION (" in sent and f"- {rid}: Paint the shed?" in sent
     assert record("Paint")["answer"] == "Leave it" and still_open() == []
+
+
+@pytest.mark.parametrize("between", [BUTTON + "Why is lamp stuck?", "(Greenlight's watch, not typed by the user: anything to ask?)"])
+def test_a_turn_not_yours_after_a_question_expired_does_not_use_up_its_notice(chief, monkeypatch, between):
+    chief("hello", PAINT)
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_check_live_merge", lambda targets: False)
+        chief("what about the fence?", "Mend the fence?\nOptions: Today | Leave it")
+    chief(between, "(nothing)")
+    sent, _ = chief("Leave it")  # still the expired one's, as far as anyone knows
+    assert "STALE QUESTION (" in sent and still_open() == ["Paint the shed"]
+    chief("Leave it")  # said again, there is only one it can be for
+    assert record("Paint")["answer"] == "Leave it"
+
+
+def test_a_button_whose_reply_asks_leaves_the_new_question_to_answer(chief, monkeypatch):
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_check_live_merge", lambda targets: False)
+        chief("what about the fence?", FENCE)
+    chief(BUTTON + "Why is lamp stuck?", PAINT)
+    chief("Leave it")
+    assert record("Paint")["answer"] == "Leave it"
+
+
+def test_an_option_typed_once_a_plain_question_is_over_answers_the_older_card(chief):
+    chief("hello", PAINT)
+    chief("and the gate?", "Want me to look at the gate?")
+    chief("Leave it")  # for the gate, so it closes that one only
+    assert record("Paint")["answer"] is None and still_open() == ["Paint the shed"]
+    chief("Leave it")
+    assert record("Paint")["answer"] == "Leave it"
 
 
 def bind(start, **target):

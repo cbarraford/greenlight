@@ -1168,7 +1168,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.send(buttonNote + "Why is twin stuck?", shown: "Why is twin stuck?")  // it answers nothing, nor does a turn that failed
         replyMode = "failed"
         xh.input = "today"; xh.submit()
-        let othersLeft = xhSends.count == 2 && asked?.asksPlainly == true
+        let othersLeft = xhSends.count == 2 && xh.questions[0].answer == nil
         xh.input = ""
         replyMode = "plain"; xhSends.removeAll()
         xh.input = "today"; xh.submit()
@@ -1176,9 +1176,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               othersLeft && asked?.text.hasSuffix("It squeaks.") == true && savedAsk?.asksPlainly == true && xhSends.count == 1
               && xhSends[0].stdin.hasSuffix("today") && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
 
-        xh.input = "today"; xh.submit()  // the plain one is done with, so this is the card's again
-        check("core: once the question without a card is over, a typed option answers the older card",
-              xhSends.count == 2 && xhSends[1].stdin.contains("Replying to") && xh.questions[0].answer == "Today")
+        // Another card came and went since: the one without a card may still wait, and only chat.py knows
+        replyMode = "options"
+        xh.input = "what else?"; xh.submit()
+        replyMode = "plain"
+        xh.input = "merge"; xh.submit()
+        let newerClosed = xh.questions.count == 2 && xh.questions[1].answer == "merge"
+        xh.input = "ok"; xh.submit()
+        xhSends.removeAll()
+        xh.input = "today"; xh.submit()
+        check("core: a newer card, once closed, doesn't hide the question without a card before it",
+              newerClosed && xhSends.count == 1 && !xhSends[0].stdin.contains("Replying to") && xh.questions[0].answer == nil)
 
         xh.questions = [Question(text: "Mend the fence?", options: ["Today", "Next week"], ping: false)]
         replyMode = "expired"
@@ -1212,11 +1220,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         xh.input = "hold it"; xh.submit()
         check("core: what looks like a board command right after a question without a card goes to Chief",
               dwims == 1 && xhSends.count == 1 && xhSends[0].stdin.hasSuffix("hold it"))
-        xh.questions = [Question(text: "Merge #42?", options: ["merge", "hold"], ping: false)]
+        replyMode = "options"
+        xh.input = "what next?"; xh.submit()
+        replyMode = "plain"
         xh.input = "is it green?"; xh.submit()
         xh.input = "hold"; xh.submit()
         check("core: a card's option that is also a board command answers the card",
-              dwims == 1 && xh.questions[0].answer == "hold")
+              dwims == 1 && xh.questions.last?.answer == "hold")
         sshOverride = sshBefore
         xh.questions = []
 

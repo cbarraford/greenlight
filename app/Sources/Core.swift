@@ -1725,16 +1725,16 @@ final class Core: ObservableObject {
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
         let q = t.isEmpty ? nil : openChatQuestion
-        // Chief's newest question has no card (Msg.asksPlainly): what you type may answer it, so it is no older card's answer
+        let option = q.flatMap { pickedOption($0.options, t) }
         let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
-        let noCard = replies.last { $0.asksPlainly || !$0.options.isEmpty }?.asksPlainly == true
-        let justAsked = noCard || q != nil && replies.last?.options.isEmpty == false
-        let pick = noCard ? nil : q.flatMap { pickedOption($0.options, t) }
-        if !justAsked && pick == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
+        let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
+        if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        // Typing one of its options answers it now. Anything else goes as it is: Chief says whether it was the answer (decisions.py chat_marked)
-        if let q, let pick, fs.isEmpty { answer(q, pick) } else { send(t, files: fs) }
+        // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
+        // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
+        let newest = replies.last { $0.asksPlainly || $0.questionExpired || question(for: $0).map { $0.answer == nil } ?? false }
+        if let q, let option, fs.isEmpty, newest?.options.isEmpty != true { answer(q, option) } else { send(t, files: fs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -1850,7 +1850,7 @@ final class Core: ObservableObject {
             payload = "(Greenlight, not typed by the user: they were last in \(focus). \"This\", \"here\" or \"it\" likely means that.)\n" + payload
             focusSent = focus
         }
-        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering; r.button = text.hasPrefix(buttonNote); return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
+        if fs.isEmpty { let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering; return start(r, chatSend(on: h), stdin: payload) }  // spoken: began() draws its instant card
         // chat.py send --attach: the message and the files as one JSON object (attach.py)
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
         let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call
@@ -2374,10 +2374,7 @@ final class Core: ObservableObject {
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired
-        if ok && !r.stopping && !r.checkIn && !r.watch && !r.button {  // your message was heard: chat.py closes a question without a card then
-            for old in msgs where old.asksPlainly && sameHost(old.host ?? chatHost, r.runHost) { old.asksPlainly = false }
-        }
-        m.asksPlainly = st.questionExpired || questionStatus == "saved" && options.isEmpty
+        m.asksPlainly = questionStatus == "saved" && options.isEmpty
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
