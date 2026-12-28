@@ -539,7 +539,7 @@ def test_the_real_lookup_finds_a_working_agent_by_its_scan_id_and_never_another_
 
 @pytest.mark.parametrize("target_len", [4000, 4001, 22_000])
 def test_menu_over_long_last_message_shows_menu_lead_and_holds_only_real_merge_offers(agent, target_len):
-    """When pane_ask falls back to keep_said(lastAssistantMessage) over an on-screen menu at 4000, 4001, or >20000 chars,
+    """When pane_ask falls back to lastAssistantMessage over an on-screen menu at 4000, 4001, or >20000 chars,
     phone_center._ask still shows the menu lead, lets harmless choices send even if the report mentions someone merging a PR,
     and still holds when the report offers to merge."""
     menu_tail = ["Pick the storage for the menu", "❯ 1. SQLite", "  2. JSON file", "  Enter to select"]

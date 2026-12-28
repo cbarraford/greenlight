@@ -2001,6 +2001,24 @@ test("Runway: with same-named cards, an answer never moves the focus onto the ot
   assert.equal((await posts(page, "steward")).length, 1, "a second Enter doesn't answer the other one");
 });
 
+test("Decision Queue: a message over 20,000 characters opens whole, as the agent's own row and as a written question", async page => {
+  const releaseSaid = ["RELEASE_OPENING: " + "All staging checks completed successfully. ".repeat(550).trim(), "BLOCK RELEASE until backup is verified.",
+    "More checks passed. ".repeat(300).trim(), "Should we release this build?"].join("\n\n");
+  assert.ok(releaseSaid.length > 29000);
+  const p = {name: "release-ws", path: "/w/release-ws", project: "acme/widgets", goal: "Ship the build", state: "needs", owner: "me", step: "reviewed",
+    steps: ["mr_open", "reviewed", "merge"], step_index: 1, why: "agent is waiting on your answer",
+    agent: {state: "waiting", type: "codex", last: releaseSaid, since: 1798411740000, asking: {agent: "codex", kind: "reply", text: "Should we release this build?", cmd: ""}}};
+  const squash = s => s.replace(/\s+/g, " ").trim();
+  await page.evaluate(p => { mc.update({ts: 1798411740, scanned: 1798411740, pucks: [p]}); mc.decisions({pings: [], approvals: []}); mc.queue(true) }, p);
+  await page.click("#dq .dqsel .rwyexp");
+  assert.equal(squash(await page.textContent("#dq .dqsel .dqx")), squash(releaseSaid), "the agent's row shows every word");
+  await page.evaluate(q => mc.decisions({pings: [q], approvals: []}), {id: "q-release", kind: "agent-waiting", ws: ["release-ws"], ts: 1798411800,
+    text: `Release the build?\n\nGoal: Ship the build\nStage: reviewed (stage 2 of 3)\n\n${releaseSaid}`, options: ["Release it", "Wait"]});
+  assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-release"]);
+  await page.click("#dq .dqsel .rwyexp");
+  assert.ok(squash(await page.textContent("#dq .dqsel .dqx")).includes(squash(releaseSaid)), "the written question shows every word");
+});
+
 test("Decision Queue: shows workspace context, switches to composed ping when it arrives, and expands long text in place", async page => {
   const closingQ = "QUEUE_TAIL_MARKER: Should we add the reviewed label now?";
   const longBody = "OPENING_QUEUE_CONTEXT: Reviewed every rm guard path carefully. " + "Detailed finding notes and test coverage. ".repeat(45) + "\n\n" + closingQ;

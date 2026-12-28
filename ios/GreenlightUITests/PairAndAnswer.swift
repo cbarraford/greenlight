@@ -317,6 +317,31 @@ import XCTest
 
     // ---- looks
 
+    /// `underBars` may excuse words the audit calls hard to read only when a picture shows they aren't, whatever the page did meanwhile.
+    func testWordsThatChangedPlaceAreExcusedOnlyWhenAPictureProvesThem() {
+        let below = CGRect(x: 20, y: 950, width: 200, height: 24), open = CGRect(x: 20, y: 240, width: 200, height: 24)
+        func screen(_ ink: UIColor, at frame: CGRect) -> UIImage {
+            UIGraphicsImageRenderer(size: CGSize(width: 390, height: 844)).image { c in
+                UIColor.white.setFill()
+                c.fill(CGRect(x: 0, y: 0, width: 390, height: 844))
+                ink.setFill()
+                c.fill(CGRect(x: frame.minX, y: frame.minY, width: 60, height: frame.height))
+            }
+        }
+        let clear = screen(.black, at: open), faint = screen(UIColor.black.withAlphaComponent(0.15), at: open), empty = screen(.white, at: open)
+        // Below the screen before the audit, in the open now: with a still or missing anchor (`moved` false) too, the picture decides
+        for moved in [false, true] {
+            XCTAssertFalse(readsWell(was: below, in: empty, now: open, in: faint, hittable: true, moved: moved), "faint words in view are the audit's to report, moved: \(moved)")
+            XCTAssertTrue(readsWell(was: below, in: empty, now: open, in: clear, hittable: true, moved: moved), "clear words in view read well, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: below, in: empty, now: below, in: empty, hittable: false, moved: moved), "words in neither picture prove nothing, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: open, in: faint, now: below, in: empty, hittable: false, moved: moved), "faint before, moved: \(moved)")
+            XCTAssertFalse(readsWell(was: open, in: faint, now: open, in: clear, hittable: true, moved: moved), "faint before and clear now, moved: \(moved)")
+        }
+        // Scrolled out of view by the audit: the picture from before stands in, if the page is known to have moved
+        XCTAssertTrue(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, moved: true))
+        XCTAssertFalse(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, moved: false), "another element's frame can't stand in")
+    }
+
     /// Every screen in dark and light, at the default and an accessibility text size, with Apple's accessibility audit.
     func testEveryScreenReadsWell() throws {
         try host.ask("long")

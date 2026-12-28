@@ -122,8 +122,7 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done",
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "x" * 5000}, "t1", {"tail": ["❯"]})):
     assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 5000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "OPENING " + "x" * 25000 + " CLOSING_TAIL?"}, "t1", {"tail": ["❯"]})):
-    got_long = dash.ask_user("ws")["question"]
-    assert len(got_long) <= 20000 and got_long.startswith("OPENING ") and got_long.endswith("CLOSING_TAIL?")  # over cap keeps both opening and closing question
+    assert dash.ask_user("ws")["question"] == "OPENING " + "x" * 25000 + " CLOSING_TAIL?"  # however long, whole
 # a chat's reply ends the agent's turn at its prompt ("done"): only a chat message may go to it, never a plain answer
 DONE = {"w1": ({"displayName": "ws", "worktreeId": "w1"}, {"state": "done"})}
 TERMS = {"terminals": [{"worktreeId": "w1", "agentIdentity": "claude", "handle": "t1"}]}

@@ -262,10 +262,10 @@ def _ask_user_menu(
     chat = key if ag.get("stateStartedAt") and "lastAssistantMessage" in ag else None
     return {
         "name": name,
-        "question": ade_common.keep_said(ask_q if plan or hooks else pq or ask_q or fallback or q),
+        "question": ask_q if plan or hooks else pq or ask_q or fallback or q,
         "kind": "menu",
         "chat": chat,
-        "said": ade_common.keep_said(q) if chat else "",
+        "said": q if chat else "",
         "questions": qs,
         "options": [{"key": k, "label": label[:200], "detail": det.get(k, "")[:400]} for k, label in opts if not TYPE_RE.fullmatch(label) and k != key],
     }
@@ -290,7 +290,7 @@ def _ask_user_suggest(
             return c["out"]
     except (OSError, ValueError):
         pass
-    out: dict[str, Any] = {"name": name, "question": ade_common.keep_said(q or ask_q), "kind": "prompt", "options": []}
+    out: dict[str, Any] = {"name": name, "question": q or ask_q, "kind": "prompt", "options": []}
     if not suggest:
         return {**out, "suggest": bool(q)}
     try:
@@ -332,11 +332,11 @@ def ask_user(
     asking = _live_ask(ag, tail)
     ask_q = ade_common.format_prompt_text(asking)
     if isinstance(asking, dict) and asking.get("kind") == "trust":
-        return {"name": name, "question": ade_common.keep_said(ask_q or q), "kind": "trust", "options": []}
+        return {"name": name, "question": ask_q or q, "kind": "trust", "options": []}
     if sheet := _agy_sheet(name, w, ag, tail, source=source):
         return sheet
     if ag.get("state") == "done":
-        return {"name": name, "question": ade_common.keep_said(q), "kind": "prompt", "options": []}
+        return {"name": name, "question": q, "kind": "prompt", "options": []}
     plan = isinstance(asking, dict) and asking.get("kind") == "plan"
     hooks = isinstance(asking, dict) and asking.get("kind") == "hooks" and asking.get("options") == list(ade_common.HOOK_OPTIONS)
     if plan:
@@ -353,9 +353,9 @@ def ask_user(
     if opts:
         return _ask_user_menu(name, ag, tail, opts, qs, plan=plan, hooks=hooks, ask_q=ask_q, fallback=fallback, q=q)
     if qs:
-        return {"name": name, "question": ade_common.keep_said(fallback), "questions": qs, "kind": "prompt", "options": []}
+        return {"name": name, "question": fallback, "questions": qs, "kind": "prompt", "options": []}
     if ask_q or not q:
-        return {"name": name, "question": ade_common.keep_said(ask_q or q or fallback), "kind": "prompt", "options": []}
+        return {"name": name, "question": ask_q or q or fallback, "kind": "prompt", "options": []}
     return _ask_user_suggest(name, q, ask_q, model, effort, fallbacks, suggest, source=source)
 
 
@@ -540,7 +540,7 @@ def _agy_sheet(
         return None
     return {
         "name": name,
-        "question": ade_common.keep_said(ade_common.clean_prompt_str(agy["question"])),
+        "question": ade_common.clean_prompt_str(agy["question"]),
         "kind": "menu" if agy["options"] else "prompt",
         "chat": None,
         "said": "",

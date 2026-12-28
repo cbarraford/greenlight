@@ -1143,11 +1143,11 @@ def test_remember_ask_keeps_long_closing_paragraph_without_600_char_cut(gl_home)
     assert orchestrate.open_question(row) == para
     brief_tail = orchestrate._lost_question(row)
     assert "OPENING_LAYOUT_SUMMARY:" in brief_tail and "Should I use the append layout?" in brief_tail
-    # Over MAX_SAID_CHARS (20k), keep_said still preserves both the opening and closing question
+    # However long the question is, it's saved whole
     huge = "HUGE_OPENING: " + ("context detail sentence. " * 1000) + "Should I use the append layout?"
     greenlight.remember_ask("ws-huge", huge, 1_700_000_000_000)
     saved_huge = greenlight.asked()["ws-huge"]["q"]
-    assert saved_huge.startswith("HUGE_OPENING:") and saved_huge.endswith("Should I use the append layout?")
+    assert saved_huge == huge and saved_huge.startswith("HUGE_OPENING:") and saved_huge.endswith("Should I use the append layout?")
 
 
 def test_waiting_action_closing_question_never_splits_abbrevs_dates_quotes_or_code():

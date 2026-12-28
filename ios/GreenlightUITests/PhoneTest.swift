@@ -194,7 +194,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
     /// On Xcode 27.2, `performAccessibilityAudit` can scroll a scrolled `ScrollView` back to the top
     /// mid-audit (or report pre-scroll frames against scrolled pixels); when an element's frame shifts
-    /// from its pre-audit snapshot, verify real pixel contrast on both the pre-audit and live frames.
+    /// from its pre-audit snapshot, `readsWell` measures it in the pictures. Nothing is excused unmeasured there.
     func underBars(top: CGFloat) throws -> (XCUIAccessibilityAuditIssue) -> Bool {
         let preShot = app.screenshot().image
         let screen = CGRect(origin: .zero, size: preShot.size)
@@ -208,32 +208,41 @@ struct Refused: Error, CustomStringConvertible { let description: String }
             .first
             .map { (String($0.key.dropFirst(staticPrefix.count)), $0.value[0].minY) }
         var liveShot: UIImage?
+        func live() -> UIImage {
+            let shot = liveShot ?? self.app.screenshot().image
+            liveShot = shot
+            return shot
+        }
         return { i in
             guard i.auditType == .contrast, let e = i.element, !own.contains(e.label) else { return false }
             let liveFrame = e.frame
             let candidates = preFrames["\(e.elementType.rawValue)|\(e.label)"] ?? []
             let unchanged = candidates.contains { abs($0.minY - liveFrame.minY) <= 1 && abs($0.minX - liveFrame.minX) <= 1 }
             if unchanged || candidates.isEmpty {
-                let visible = liveFrame.intersection(screen)
-                guard !e.isHittable || (!visible.isEmpty && self.contrast(preShot, visible) >= 4.5) else { return false }
+                let visible = liveFrame.intersection(screen)  // words that weren't there before the audit are only in a new picture
+                guard !e.isHittable || (!visible.isEmpty && self.contrast(unchanged ? preShot : live(), visible) >= 4.5) else { return false }
                 return liveFrame.minY < top || liveFrame.intersects(bar)
             }
-            let delta = anchor.map { self.app.staticTexts[$0.label].firstMatch.frame.minY - $0.y } ?? 0
+            let delta = anchor.map { a in
+                let e = self.app.staticTexts[a.label].firstMatch
+                return e.exists ? e.frame.minY - a.y : 0
+            } ?? 0
             let moved = abs(delta) > 1
             guard let preFrame = candidates.first(where: { c in
                 abs(c.minX - liveFrame.minX) <= 2 && abs(c.width - liveFrame.width) <= 2 && abs(c.height - liveFrame.height) <= 2
                     && (!moved || abs((c.minY + delta) - liveFrame.minY) <= 2)
             }) else { return false }
-            let preVisible = preFrame.intersection(screen)
-            guard preVisible.isEmpty || self.contrast(preShot, preVisible) >= 4.5 else { return false }
-            if moved {
-                let shot = liveShot ?? self.app.screenshot().image
-                liveShot = shot
-                let liveVisible = liveFrame.intersection(screen)
-                guard !e.isHittable || (!liveVisible.isEmpty && self.contrast(shot, liveVisible) >= 4.5) else { return false }
-            }
-            return true
+            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: live(), hittable: e.isHittable, moved: moved)
         }
+    }
+
+    /// Whether the pictures prove that words which changed place read well: 4.5 or more wherever they can be seen, now and before.
+    /// Words that can't be touched now (off the screen or under a bar) count by where they were, and only if the page is known to have
+    /// `moved`: without that, the frame before may be another element's with the same label. No measurement is no proof.
+    func readsWell(was: CGRect, in before: UIImage, now: CGRect, in after: UIImage, hittable: Bool, moved: Bool) -> Bool {
+        let wasSeen = was.intersection(CGRect(origin: .zero, size: before.size)), seen = now.intersection(CGRect(origin: .zero, size: after.size))
+        guard hittable ? !seen.isEmpty : moved && !wasSeen.isEmpty else { return false }
+        return (!hittable || contrast(after, seen) >= 4.5) && (wasSeen.isEmpty || contrast(before, wasSeen) >= 4.5)
     }
 
     /// This part of the picture, four bytes a pixel: red, green, blue and nothing.

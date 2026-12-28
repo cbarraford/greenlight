@@ -6299,6 +6299,33 @@ test("full send: a reply being sent or a chat keeps its own box once its agent s
   assert.equal((await posts(page, "ask")).filter(m => m.name === "plan-c").length, 1, "a question was written over the chat");
   assert.deepEqual(page._errs || [], []);
 });
+test("a message over 20,000 characters opens whole on Runway, the Overview card and the Answer Sheet", async page => {
+  const releaseSaid = ["RELEASE_OPENING: " + "All staging checks completed successfully. ".repeat(550).trim(), "BLOCK RELEASE until backup is verified.",
+    "More checks passed. ".repeat(300).trim(), "Should we release this build?"].join("\n\n");
+  assert.ok(releaseSaid.length > 29000);
+  const p = {name: "release-ws", path: "/w/release-ws", project: "acme/widgets", goal: "Ship the build", state: "needs", owner: "me", step: "reviewed",
+    steps: ["mr_open", "reviewed", "merge"], step_index: 1, why: "agent is waiting on your answer",
+    agent: {state: "waiting", type: "codex", last: releaseSaid, since: Date.now() - 60000, asking: {agent: "codex", kind: "reply", text: "Should we release this build?", cmd: ""}}};
+  const whole = (text, where) => assert.equal(text.replace(/\s+/g, " ").trim(), releaseSaid.replace(/\s+/g, " "), `${where} shows every word`);
+
+  const rp = await boot(page.context().browser(), {view: "runway"});
+  try {
+    await rp.evaluate(s => { mc.update(s); mc.decisions({pings: []}) }, {ts: 200, scanned: 200, pucks: [p]});
+    assert.equal(await rp.textContent(".rwycard h2"), "Should we release this build?");
+    await rp.click(".rwycard .rwyexp");
+    whole(await rp.textContent(".rwycard .rwybody"), "Runway");
+  } finally { await rp.close() }
+
+  await page.evaluate(s => { ui.view = "overview"; ui.agentsFolded = false; mc.update(s) }, {ts: 200, scanned: 200, pucks: [p]});
+  await page.click(".acard[data-name='release-ws'] .fullq");
+  whole(await page.textContent(".acard[data-name='release-ws'] .ask"), "the Overview card");
+
+  await page.evaluate(() => answerFor("release-ws"));
+  await page.evaluate(q => mc.asked({name: "release-ws", kind: "prompt", question: q, options: []}), releaseSaid);
+  await page.click(".sheet #afull");
+  assert.equal(await page.textContent(".sheet #aq"), releaseSaid, "the Answer Sheet shows every word");
+});
+
 test("answer: a long reply keeps its opening in view (Full send and the workspace page); Full message shows the rest", async page => {
   const s = fsSnap(), ask = "Which units do you choose for queue latency metrics: milliseconds or seconds?";
   const said = "Seconds are the Prometheus base unit. " + "Milliseconds read better at the point of authoring. ".repeat(80) + "\n\n" + ask;  // the real run: one 4000-char paragraph, then the ask

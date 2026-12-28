@@ -2213,7 +2213,7 @@ def remember_ask(ws_id, text, created=None, *, kind=None, finished=False):
         # asked no earlier than its session started (clocks: the pane's start can lead this host's by a moment)
         born = created if isinstance(created, (int, float)) else None
         ts = max(int(time.time()), -(-int(born) // 1000) if born else 0)
-        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": ade_common.keep_said(text), "ts": ts, **({"by": born} if born else {})}})
+        cur.pop(ws_id, None) if text is None else cur.update({ws_id: {"q": text, "ts": ts, **({"by": born} if born else {})}})
         tmp = STATE / f"asked.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(cur, indent=1))
         os.replace(tmp, STATE / "asked.json")
@@ -2243,7 +2243,7 @@ def _keeps(rec, text, created, kind):
     """The saved question stays: the same question again (from a later session it's that one's now), or a session's own
     prompt (trust, a tool approval, an update) from a session started after it: the question it was handed stays the one
     to answer, and the prompt is on its screen anyway."""
-    if rec.get("q") == ade_common.keep_said(text):
+    if rec.get("q") == text:
         return not _later(rec, created)
     return bool(kind) and _later(rec, created)
 
@@ -2356,7 +2356,7 @@ def reply_asking(ag, q):
     t = ade_common.clean_prompt_str(q)
     said = str(ag.get("said") or "")
     if said and len(said) > len(str(ag.get("last") or "")):
-        ag["last"] = ade_common.keep_said(said)
+        ag["last"] = said
     ag.update(state="waiting", asking={"agent": ag.get("type") or "claude", "kind": "reply", "text": t,
                                        "cmd": "", "said_h": ade_common.said_hash(ag.get("said"))})
 
@@ -2580,8 +2580,7 @@ def agent_overlay(ws, terminals):
             and not seen.get("ask") and not ag.get("asking") and not ag.get("said")):
         # Inventory can call the same Codex reply waiting or done. Recover it so a
         # push question in it is a reply's, and your "Push it" hands the step back like a structured reply's (issue 665)
-        kept = ade_common.keep_said(seen["reply"])
-        ag.update(state="done", said=kept, last=kept)
+        ag.update(state="done", said=seen["reply"], last=seen["reply"])
     if ag["state"] == "waiting" and _waiting_agent(ws, state):
         return
     at_prompt = bool(seen and seen.get("idle_prompt") and not seen.get("ask"))
@@ -3243,8 +3242,8 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"sid": sid} if (sid := ade_common.own_session(ag, w.get("agents") or [])) else {}),
                   **({"state_since": ag["stateStartedAt"]} if isinstance(ag.get("stateStartedAt"), int) else {}),
                   **({"created": ag["createdAt"]} if isinstance(ag.get("createdAt"), int) else {}),  # its session's start (ms)
-                  "last": ade_common.keep_said(raw_l) if ag.get("state") == "waiting" else raw_l[-400:],
-                  **({"said": ade_common.keep_said(ag["said"])} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask and full context
+                  "last": raw_l if ag.get("state") == "waiting" else raw_l[-400:],
+                  **({"said": ag["said"]} if ag.get("said") else {}),  # the native engine's last reply, for reply_ask and full context
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
                   # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)

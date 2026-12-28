@@ -316,7 +316,7 @@ def update_agent(r, w, ag, now, full):
         )
         # Keep the full opening of any waiting agent's message so no surface cuts mid-sentence or drops context.
         keep_full = full or state == "waiting" or waiting_reply
-        last_text = ade_common.keep_said(raw_last) if keep_full else raw_last[-400:]
+        last_text = raw_last if keep_full else raw_last[-400:]
         agent.update(state=state, type=greenlight.canonical_agent(ag.get("agentType")) or agent["type"],
                      last=last_text,
                      task=(ag.get("taskTitle") or ag.get("prompt") or "")[:160], tool=ag.get("toolName") or "",

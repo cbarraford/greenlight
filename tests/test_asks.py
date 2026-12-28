@@ -2432,11 +2432,12 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     ev = greenlight.outbox_events()[-1]
     assert ev.get("suggest", {}).get("choice") == "Mark ready" and ev["suggest"]["index"] == 0
 
-    # 4. Over-20k replies keep both opening and closing tail so said_hash and closing questions survive
+    # 4. Over-20k replies stay whole, and said_hash and the closing question come from their end
     huge = "OPENING_HUGE: start. " + ("x" * 24000) + "\n\nShould we ship A or B?"
-    kept = ade_common.keep_said(huge)
-    assert len(kept) <= ade_common.MAX_SAID_CHARS
-    assert kept.startswith("OPENING_HUGE: start.") and kept.endswith("Should we ship A or B?")
+    waiting = {"type": "claude", "said": huge, "last": huge[-400:]}
+    greenlight.reply_asking(waiting, "Should we ship A or B?")
+    kept = waiting["last"]
+    assert kept == huge and kept.startswith("OPENING_HUGE: start.") and kept.endswith("Should we ship A or B?")
     assert ade_common.said_hash(kept) == ade_common.said_hash(huge)
     assert greenlight.ask_para(kept) == "Should we ship A or B?"
     assert greenlight._closing_question("Long preamble. " + ("detail. " * 80) + "Should we merge now?", 120) == "Should we merge now?"
@@ -2611,19 +2612,23 @@ def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member
     q_md_end = after_md[-1]["question"]
     assert q_md_end.count(plain_ask) == 1 and q_md_end.count("OPENING_REAL_TRANSCRIPT:") == 1, q_md_end
 
-    # 6. ade_common.keep_said snaps >20k cuts to clean sentence/whitespace boundaries while keeping said_hash identical
-    import ade_common
-    huge_text = "OPENING_CLEAN: " + ("Sentence body covering one check completely. " * 600) + "FINAL_SENTENCE: Should we ship?"
-    kept_huge = ade_common.keep_said(huge_text)
-    head_part, tail_part = kept_huge.split("\n\n…\n\n", 1)
-    assert head_part.endswith(".") and tail_part.startswith("Sentence body"), (head_part[-30:], tail_part[:30])
-    assert ade_common.said_hash(kept_huge) == ade_common.said_hash(huge_text)
-    # Newline- and tab-separated long text (no spaces or blank paragraphs) also snaps cleanly on whitespace and keeps said_hash
-    tab_text = "OPENING_TAB\n" + "\n".join(f"row_{i}\tvalue_{i}" for i in range(1800)) + "\nFINAL_TAB?"
-    kept_tab = ade_common.keep_said(tab_text)
-    th, tt = kept_tab.split("\n\n…\n\n", 1)
-    assert th.splitlines()[-1].startswith("row_") and not tt.startswith("_") and tt.startswith(("row_", "value_"))
-    assert ade_common.said_hash(kept_tab) == ade_common.said_hash(tab_text)
+    # 6. A >20k reply in a real transcript reaches the question and the phone whole: a warning in its middle is what you decide on
+    import phone_answers
+    warning = "BLOCK RELEASE until backup is verified."
+    ask = "Should we release this build?"
+    prose = "\n\n".join(["OPENING_RELEASE: " + ("All staging checks completed successfully. " * 550).strip(), warning, ("More checks passed. " * 300).strip(), ask])
+    rows = "OPENING_RELEASE\n" + "\n".join(f"row_{i}\tvalue_{i}" for i in range(1800)) + f"\n{warning}\n" + "\n".join(f"row_{i}\tvalue_{i}" for i in range(500)) + f"\n\n{ask}"
+    for i, reply in enumerate((prose, rows)):
+        assert len(reply) > 29_000
+        tr_file.write_text(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}) + "\n")
+        ag = {"type": "claude", "last": reply[-400:], "said": reply}
+        greenlight.reply_asking(ag, ask)
+        assert ag["last"] == reply
+        (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [dict(row, agent=ag)]}))
+        greenlight.ping(f"{row['name']}: {ask}", f"@release:{i}", [row["id"]], "agent-waiting", ask=True, dedupe=False)
+        rec = decisions.load()[-1]
+        assert rec["key"] == f"@release:{i}" and reply in rec["question"]
+        assert next(q for q in phone_answers.questions() if q["id"] == rec["id"])["question"] == rec["question"]
 
     # 7. _norm_said runs in linear time on adversarial repeated brackets and whitespace
     t0 = time.monotonic()

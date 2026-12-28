@@ -166,7 +166,6 @@ def _read_whole_said(path):
     """Return the newest assistant message in full without truncating the opening."""
     if not isinstance(path, str) or not path:
         return ""
-    import ade_common  # noqa: PLC0415
     import dash  # noqa: PLC0415
     raw = ""
     try:
@@ -176,7 +175,7 @@ def _read_whole_said(path):
             raw = dash.last_said(path) or ""
     except Exception:  # noqa: BLE001
         return ""
-    return ade_common.keep_said(raw).strip() if raw else ""
+    return raw.strip()
 
 
 def facts(row, card, raw, *, local=None):
@@ -598,10 +597,9 @@ def diagnostic_ask(row=None, card=None, raw="", *, loop=None, ws=()):
     ]
     stage = _stages(row)[0] if row.get("project") else step
     ag = row.get("agent") if isinstance(row.get("agent"), dict) else {}
-    import ade_common  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     whole_agent = (_read_whole_said(row.get("path"))
-                   or ade_common.keep_said(greenlight.prompt_text(ag) or str(ag.get("said") or ag.get("last") or "")).strip())
+                   or (greenlight.prompt_text(ag) or str(ag.get("said") or ag.get("last") or "")).strip())
     f = {"goal": row.get("goal") or "", "stage": stage or step, "pr_state": pr_state(row),
          **({"agent": {"last_message": whole_agent}} if whole_agent else {})}
     step_label = step or "this step"
