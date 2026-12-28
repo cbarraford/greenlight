@@ -334,6 +334,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             }
             escCore.light = { _, _ in }
             escCore.vim = false
+            escCore.voice.look = lookNamed("default")  // the loop above ends on Phosphor, which has no line map
             let app = App()
             let escCenter = CenterWindowController(id: 91, core: escCore)
             app.centers[91] = escCenter
@@ -367,6 +368,10 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             escCore.run?.steps[0].screens = [AgentScreen(id: "%7", text: "CI is green")]
             let hiddenLetsEscapeBy = !app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
             escCore.run?.steps[0].screens = nil
+            escCore.run?.picked = 2
+            escCore.voice.look = lookNamed("phosphor")  // nor is it in Phosphor's list
+            let phosphorLetsEscapeBy = !app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
+            escCore.voice.look = lookNamed("default")
 
             // Vim mode: Escape must not hijack vim
             escCore.run?.picked = 1
@@ -429,7 +434,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
             let clearedAfterResign = app.handleChatEscape(in: escWin) && escCore.run?.picked == nil
 
             check("session: Escape closes picked step while composer NSTextView has focus without hijacking vim, history, or external text views",
-                  focusedComposer && isComposerTV && clearedRun && hiddenLetsEscapeBy
+                  focusedComposer && isComposerTV && clearedRun && hiddenLetsEscapeBy && phosphorLetsEscapeBy
                   && keptInVim && keptInHistory && keptInSearch && isOutsideTV && keptOutside
                   && webFocused && keptForWeb && otherUnchanged && targetResigned && webResigned && clearedAfterResign)
         }

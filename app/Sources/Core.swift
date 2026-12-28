@@ -133,9 +133,9 @@ final class Core: ObservableObject {
     /// Puts away the step picked on the active run's line map; true if it was in view (another look may have taken the map's place).
     @discardableResult
     func clearPickedStep() -> Bool {
-        guard let r = run, r.picked != nil else { return false }
+        guard let r = run, let i = r.picked else { return false }
         r.picked = nil; stepInView = nil
-        return RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
+        return r.steps.indices.contains(i) && RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
     }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
