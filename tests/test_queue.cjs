@@ -2110,6 +2110,19 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     window.mc.decisions({pings: [q], approvals: []});
   }, [boardPuck, replyPing, t0 + 90]);
   assert.deepEqual((await rows(page)).map(r => r.key), ["q:q-ag-reply"], "agent-waiting ping replaces raw reply wait on board");
+
+  // 5. One-paragraph replies (>550 chars) ending in a question or "Please confirm…" directive keep their ask visible in collapsed Decision Queue
+  for (const [label, ending] of [["question", "Which layout should I keep, append or block?"], ["directive", "Please confirm which layout you want."]]) {
+    const onePara = "ONE_PARA_QUEUE: " + "Checked all multi-host edge cases and snapshot serialization rules. ".repeat(10) + ending;
+    assert.ok(onePara.length > 550 && !onePara.includes("\n"));
+    const pOne = {...guardPuck, name: `one-para-${label}`, path: `/w/one-para-${label}`, agent: {state: "waiting", type: "codex", last: onePara, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pOne, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), ending, `collapsed Decision Queue keeps 1-paragraph ${label} ask visible`);
+    assert.ok((await page.textContent("#dq .dqsel .dqx")).startsWith("ONE_PARA_QUEUE:"));
+    await page.click("#dq .dqsel .rwyexp");
+    assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Show more drops duplicate 1-paragraph ask heading");
+    assert.equal(await page.textContent("#dq .dqsel .dqx"), onePara);
+  }
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {

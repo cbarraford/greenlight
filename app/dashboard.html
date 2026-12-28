@@ -1216,7 +1216,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
 .aqhead{margin:0;font:var(--ds-type-body-strong);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
 .actx,.dqctx{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-default)} .actx{margin-top:var(--ds-space-4)} .ctxl{color:var(--ds-fg-muted);font-weight:400} .ctxv{color:var(--ds-fg-default);font-weight:500}
-.sayexp{display:inline-flex;align-items:center;min-height:24px;padding:0 var(--ds-space-8);margin-top:var(--ds-space-2);margin-left:calc(-1 * var(--ds-space-8));border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .sayexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .sayexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
+.sayexp{display:inline-flex;align-items:center;min-height:24px;padding:0 var(--ds-space-8);margin-top:var(--ds-space-2);margin-left:var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .sayexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .sayexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
 .afull summary{display:flex;align-items:center;gap:var(--sp-1);list-style:none;font-size:var(--fs-2);color:var(--text2)}.afull summary::-webkit-details-marker{display:none}.afull[open] summary .ic{transform:rotate(90deg)} .afull .aq{margin-top:var(--sp-2);font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
 .sheet:has(.askwhy){width:min(720px,100%)} .sheet .abox:has(.askwhy){min-height:0} .sheet .abox:has(.askwhy)>*{flex-shrink:0} .sheet .abox>.askwhy{flex-shrink:1;min-height:120px;max-height:none;max-width:none}  /* what led to it scrolls; the answers stay in view */
@@ -6163,9 +6163,15 @@ function closingAskOf(text, p){
   const kt = String(p?.agent?.asking?.text || "").trim();
   if (kt && kt !== s && s.includes(kt) && isAsk(kt)) return kt;
   const paras = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean);
-  if (paras.length < 2) return "";
-  for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
-    if (isAsk(paras[i])) return paras[i];
+  if (paras.length >= 2) {
+    for (let i = paras.length - 1; i >= Math.max(0, paras.length - 2); i--) {
+      if (isAsk(paras[i])) return paras[i];
+    }
+    return "";
+  }
+  const sentences = s.split(/(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
+  for (let i = sentences.length - 1; i >= Math.max(0, sentences.length - 2); i--) {
+    if (isAsk(sentences[i])) return sentences[i];
   }
   return "";
 }
@@ -6180,10 +6186,7 @@ function agentHeadline(text, fallback, p){
     const picked = [...sentences].reverse().find(x => x.replace(/https?:\/\/\S+/gi, "").includes("?") || ASK_DIRECTIVE_RE.test(x));
     return picked || ask;
   }
-  const lastPara = s.split(/\n\s*\n/).map(x => x.trim()).filter(Boolean).pop() || "";
-  const sentences = lastPara.split(/(?<=[.!?])\s+/).map(x => x.trim()).filter(Boolean);
-  const lastQ = [...sentences].reverse().find(x => x.replace(/https?:\/\/\S+/gi, "").endsWith("?"));
-  return lastQ || fallback;
+  return fallback;
 }
 function collapsibleNodes(text, key, limit, onToggle, cls = "rwybody"){
   const full = !!ui.fullAsk[key], clipped = clipProse(text, limit);
@@ -6241,7 +6244,7 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
       : [...safe.map((a, i) => h("button", {type: "button", id: `${id}-${i}`, class: "rwyopt" + (first && sure && i === sug ? " pri" : ""), title: a.detail || null, onclick: () => run(a)}, first ? KBD(String(i + 1)) : h("span"),
           h("span", {}, h("b", {}, a.label + (sure && i === sug ? " (recommended)" : "")), q?.does[a.label] || a.detail ? h("span", {}, q?.does[a.label] || a.detail) : null))),
         it.reply && !(it.actions.length && !can.length) ? h("form", {class: "rwyreply", onsubmit: e => { e.preventDefault(); say() }}, h("input", {type: "text", id: say0, autocomplete: "off", placeholder: safe.length ? "Or tell Chief something else" : "Write your answer", "aria-label": `Your answer: ${short(it.title, 80)}`,
-          value: dqDraft(it), oninput: e => { keepAsk(); read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
+          value: dqDraft(it), oninput: e => { if (e.target.value.trim()) keepAsk(); read(); dqDrafted(it, e.target.value) }}), h("button", {type: "submit", id: id + "-send", class: "btn"}, "Send")) : null,
         h("div", {class: "rwyacts"}, h("button", safe.length ? {type: "button", id: id + "-more", class: "btn quiet sm", onclick: open} : {type: "button", id: id + "-open", class: "btn sm" + (first ? " primary" : ""), onclick: open},
             safe.length ? left ? `${left} more choice${left > 1 ? "s" : ""}…` : "Details…" : land ? "Review…" : "Answer…"),
           it.key.startsWith("a:") ? null  // a new message to Chief expires the call it's waiting to run (Core.send)
@@ -9075,6 +9078,7 @@ function hoverCard(p, tab = "overview"){
     const clip = clipProse(raw, 180);
     return h("div", {class: "say", style: `color:${ink(st.color)}`},
       clip.text,
+      clip.cut ? " " : null,
       clip.cut ? h("button", {type: "button", class: "sayexp", onclick: e => {
         e.stopPropagation(); hideCard(); if ((asking(p) && !trustAsking(p)) || p.asked) openAnswer(p.name); else openPuck(p);
       }}, "Read full…") : null);
@@ -10100,7 +10104,10 @@ const dqDraft = it => isAsk(ui.dq.draftOf[it.id], it) ? String(ui.dq.drafts[it.i
 function dqDrafted(it, text){
   const was = String(ui.dq.drafts[it.id] || "").trim(), now = String(text || "").trim();
   ui.dq.drafts[it.id] = text; ui.dq.draftOf[it.id] = askSame(it);
-  if (was && !now && ui.dq.open && it.tier === "agent") syncQueue();
+  if (was && !now && it.tier === "agent") {
+    if (ui.dq.open) syncQueue();
+    else if (ui.view === "runway") { if (ui.rwyAsk === it.id) ui.rwyAsk = null; if (ui.rwyIn?.id === it.id) ui.rwyIn = null; renderMain(); }
+  }
 }
 const dqTold = (it, label) => { ui.dq.told[it.id] = {ask: askSame(it), label} };  // once it's on its way: one refused leaves the last one's record
 function dqWent(id, bad, why, ask, label){  // where an answer went: one that didn't isn't "Sent" on Runway, and its question says why there. ask, label: a ping's, which the app sends back

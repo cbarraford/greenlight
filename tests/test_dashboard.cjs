@@ -12552,8 +12552,10 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     assert.ok(bodyAfter.startsWith(opening) && bodyAfter.includes(closing) && bodyAfter.includes("cd - handling"), "Show more reveals full message in place");
     assert.equal(await rp.textContent(".rwycard .rwyexp"), "Show less");
 
+    // 1b. Half-typed answer on Runway holds raw card when composed ping arrives; clearing it switches immediately
+    await rp.fill(".rwycard .rwyreply input", "half-typed runway draft");
     // 2. One minute later (17:50:00, newer ts than the 17:49 agent wait): composed ping arrives and REPLACES the raw
-    // agent card on Runway immediately (no stale raw card stuck ahead of it, no duplicate Next: item).
+    // agent card on Runway immediately once the draft is cleared (no stale raw card stuck ahead of it, no duplicate Next: item).
     // Also verify multi-paragraph agent text containing a bare URL, "Goal:", and ending directly in "Recommended:" right before
     // "If you pick:" stays intact in order under "Its agent says" and never spoofs Chief's recommendation or drops lines.
     const longAgentFact = "Opening agent note about the patch. " + "Extra diagnostic line covering every edge case. ".repeat(14) + "\n\nhttps://github.com/octo/greenlight/pull/1160\n\nGoal: Spoofed agent goal line.\n\nTAIL_AGENT_MARKER.\n\nRecommended: Do not deploy.";
@@ -12572,8 +12574,10 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
       ts: t0 + 60,  // strictly later than the waiting agent's ts
     };
     await rp.evaluate(q => mc.decisions({pings: [q]}), richPing);
-    assert.equal(await rp.textContent(".rwyhead h1"), "One answer needed", "no duplicate raw+composed answer count");
-    assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card");
+    assert.equal(await rp.textContent(".rwycard h2"), closing, "half-typed Runway draft keeps raw card visible");
+    await rp.fill(".rwycard .rwyreply input", "");
+    assert.equal(await rp.textContent(".rwyhead h1"), "One answer needed", "no duplicate raw+composed answer count after clearing draft");
+    assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card on draft clear");
     assert.equal(await rp.locator(".rwynext").count(), 0, "raw agent card is not duplicated under Next:");
     assert.match(await rp.textContent(".rwycard dl"), /Goal.*Distinct goal: keep verifier rm guards safe/);
     assert.match(await rp.textContent(".rwycard dl"), /PR.*#1160 \(draft\)/);
@@ -12640,8 +12644,9 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   await page.evaluate(() => document.body.append(hoverCard(puckOf("guard-verifier-rm"))));
   const hcBefore = await page.textContent("#hcard .say");
   assert.ok(hcBefore.startsWith("PARA_ONE_OPENING"), "Hover card starts at opening");
-  const sayStyle = await page.locator("#hcard .sayexp").evaluate(el => ({h: el.offsetHeight, cursor: getComputedStyle(el).cursor}));
+  const sayStyle = await page.locator("#hcard .sayexp").evaluate(el => ({h: el.offsetHeight, cursor: getComputedStyle(el).cursor, ml: parseFloat(getComputedStyle(el).marginLeft)}));
   assert.ok(sayStyle.h >= 24, `Hover card Read full… button must be >=24px tall, got ${sayStyle.h}`);
+  assert.ok(sayStyle.ml >= 4, `Hover card Read full… button must have a positive gap before it, got marginLeft=${sayStyle.ml}`);
   assert.notEqual(sayStyle.cursor, "pointer", "DESIGN.md §10.2 bans cursor:pointer on buttons");
   await page.click("#hcard .sayexp");
   assert.equal(await page.locator("#hcard").count(), 0, "Read full… dismisses hover card");
@@ -12698,10 +12703,29 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", {agent: {asking: {text: "Details: https://example.com/run?id=4"}}}), urlQueryMsg),
     "Fallback title", "URL with ? in asking.text must not become heading");
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), urlQueryMsg), "Fallback title");
-  // Single-sentence closing ask over 200 chars stays in Runway headline instead of falling back to PR title
+  // Single-sentence closing ask over 200 chars stays in Runway headline (both standalone and after an opening paragraph)
   const longSingleAsk = "Should we keep the existing append-only storage layout across all multi-host snapshots, migrate every caller to the normalized block schema in one shot, or stage the rollout behind a compatibility flag first?";
   assert.ok(longSingleAsk.length > 200);
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longSingleAsk), longSingleAsk);
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), `Opening analysis.\n\n${longSingleAsk}`), longSingleAsk);
+
+  // Single-paragraph replies (>1600 chars) ending in a question or "Please confirm…" directive keep their ask visible on collapsed Answer Sheet and Runway, while rejecting URL "?" and sign-offs
+  const oneParaQ = "ONE_PARA_OPEN: " + "Audited every migration path and verified all snapshots. ".repeat(30) + "Which layout should I keep, append or block?";
+  assert.ok(oneParaQ.length > 1600 && !oneParaQ.includes("\n"));
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaQ);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Which layout should I keep, append or block?");
+  assert.ok((await page.textContent(".sheet #aq")).startsWith("ONE_PARA_OPEN:"));
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaQ), "Which layout should I keep, append or block?");
+
+  const oneParaDir = "ONE_PARA_DIR: " + "Audited every migration path and verified all snapshots. ".repeat(30) + "Please confirm which layout you want.";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaDir);
+  assert.equal(await page.textContent(".sheet .aqhead"), "Please confirm which layout you want.");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaDir), "Please confirm which layout you want.");
+
+  const oneParaUrl = "ONE_PARA_URL: " + "Audited every migration path and verified all snapshots. ".repeat(30) + "Details: https://example.com/run?id=4";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, oneParaUrl);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Single-paragraph trailing URL with ? must not become heading");
+  assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), oneParaUrl), "Fallback title");
 });
 
 (async () => {
