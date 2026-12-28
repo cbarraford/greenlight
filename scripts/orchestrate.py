@@ -4342,6 +4342,17 @@ def _stop_merged_agents(rows, *, force_attached=False):
     )
 
 
+def _stop_outdated_verifiers(rows, cards):
+    """End verifiers still judging a head that now conflicts: they'd hold the conflict fix until they finish."""
+    import ade_basement  # noqa: PLC0415
+    import session_reaper  # noqa: PLC0415
+    return _orch_exec.stop_outdated_verifiers(
+        rows, cards, is_local_fn=greenlight.is_local, canonical_fn=harness.canonical,
+        tmux_fn=ade_basement.tmux, launched_session_re=session_reaper.LAUNCHED_SESSION_RE,
+        log_fn=log,
+    )
+
+
 def _phase_promotions():
     """Apply answered promotion desk items, demote slipping promoted kinds, and propose weekly promotion cases."""
     import autonomy  # noqa: PLC0415
@@ -4431,6 +4442,9 @@ def tick(workspace=None, generation=None):
     with contextlib.suppress(Exception):
         if stopped := _stop_merged_agents(rows):
             out["phases"]["stop_merged"] = {"ok": True, "stopped": stopped}
+    with contextlib.suppress(Exception):
+        if stopped := _stop_outdated_verifiers(mine, cards):
+            out["phases"]["stop_outdated"] = {"ok": True, "stopped": stopped}
     merged_now = any(r.get("_merged_now") for r in rows)
     _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards)
     code = 0
