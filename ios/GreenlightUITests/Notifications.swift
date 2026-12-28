@@ -26,8 +26,9 @@ import XCTest
     /// tests do. Restarting SpringBoard clears that. Not in the class's `setUp`: a failure there skips every test and the run still passes.
     override func setUp() {
         super.setUp()
+        let test = self
         let ready = MainActor.assumeIsolated {
-            if !Self.ready { Self.ready = Self.restartSpringBoard() }
+            if !Self.ready { Self.ready = test.restartSpringBoard() }
             return Self.ready
         }
         XCTAssertTrue(ready, "SpringBoard never came back")
@@ -37,9 +38,10 @@ import XCTest
     override func tearDown() {
         continueAfterFailure = true
         let failures = testRun?.totalFailureCount
+        let test = self
         let back = MainActor.assumeIsolated {
-            Self.ready = false  // stays so if the restart throws
-            return Self.restartSpringBoard()  // leaves Notification Center and the Lock Screen
+            Self.ready = false  // stays so if the restart ends early
+            return test.restartSpringBoard()  // leaves Notification Center and the Lock Screen
         }
         let ready = back && testRun?.totalFailureCount == failures
         MainActor.assumeIsolated { Self.ready = ready }
@@ -49,10 +51,21 @@ import XCTest
 
     /// An app launched before it's back can freeze XCTest for good, and it counts as running well before then, so this waits for the Home
     /// Screen's icons. Not with `activate`: that fails the test after 30 seconds, which a busy Mac can take, and can't be retried.
-    private static func restartSpringBoard() -> Bool {
-        let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    /// One look at the icons can time out too, after a minute or two, and that would end the test: here it only means looking again.
+    private func restartSpringBoard() -> Bool {
         phone.terminate()
-        return phone.wait(for: .runningForeground, timeout: 120) && phone.icons.firstMatch.waitForExistence(timeout: 120)
+        guard phone.wait(for: .runningForeground, timeout: 120) else { return false }
+        let stops = continueAfterFailure
+        continueAfterFailure = true  // or a look that times out ends the test, expected or not
+        defer { continueAfterFailure = stops }
+        let mayFail = XCTExpectedFailure.Options()
+        mayFail.isStrict = false
+        let end = Date.now + 240
+        var back = false
+        while !back && Date.now < end {
+            XCTExpectFailure("a busy SpringBoard", options: mayFail) { back = phone.icons.firstMatch.waitForExistence(timeout: 20) }
+        }
+        return back
     }
 
     func testAnswerFromTheLockScreen() throws {
