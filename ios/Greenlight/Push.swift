@@ -59,7 +59,7 @@ import WidgetKit
     /// A silent push: questions this phone was told about have closed.
     func application(_: UIApplication, didReceiveRemoteNotification info: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
         let closed = [info["host"] as? String ?? "": Set(info["closed"] as? [String] ?? [])]
-        await store.refresh()
+        await store.refreshQuestions()
         await tidy(closed: closed)
         return .newData
     }
@@ -114,16 +114,16 @@ import WidgetKit
         guard let host = store.hosts.first(where: { $0.host.device == about.device })?.host else { return }
         if action == Alerts.remind { return await Alerts.remindLater(about, after: GreenlightApp.argument("remind").flatMap(TimeInterval.init) ?? 3600) }
         guard action.hasPrefix(Alerts.answer), let q = about.question else {
-            await store.refresh()
+            await store.refreshQuestions(host)
             store.opened = about.id.map { Store.Asked.id(host, $0) }
             return
         }
         if let why = Lock.refusal { return await Alerts.notSent(about, why: why) }
         let a = Store.Asked(host: host, q: q)
-        if !store.asked.contains(where: { $0.id == a.id }) { await store.refresh(host) }  // it came while the app was closed or asleep
+        if !store.asked.contains(where: { $0.id == a.id }) { await store.refreshQuestions(host) }  // it came while the app was closed or asleep
         let settled = await store.answer(a, String(action.dropFirst(Alerts.answer.count)))
         guard settled else { return await Alerts.notSent(about, why: store.why(a)) }
-        await store.refresh()  // what the app last knew may be hours old, and `tidy` goes by it
+        await store.refreshQuestions()  // what the app last knew may be hours old, and `tidy` goes by it
         await tidy(closed: [about.device: [q.id]])
     }
 }

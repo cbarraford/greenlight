@@ -94,7 +94,7 @@ import Testing
         await store.refresh()
         #expect(store.count == nil && store.reached == ["a"], "b could have more")
         let alone = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
-        await alone.refresh(host(a, "a"))
+        await alone.refreshQuestions(host(a, "a"))
         #expect(alone.count == 1)
     }
 
@@ -113,7 +113,7 @@ import Testing
         let srv = try LocalHTTP { _ in .json(200, "{}") }
         let a = host(srv, "studio"), store = Store(vault: StubVault(.success([a])), every: .seconds(600))
         srv.stop()
-        await store.refresh(a)
+        await store.refreshQuestions(a)
         let asked = Store.Asked(host: a, q: try question("q-1"))
         #expect(await store.answer(asked, "Retry it") == false)
         #expect(store.why(asked).hasPrefix("studio couldn't be reached"))
