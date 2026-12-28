@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import math
 import re
 import threading
 import time
@@ -66,17 +67,35 @@ def _short(t: str, n: int) -> str:
     return s[: n - 1] + "…" if len(s) > n else s
 
 
+def num(v: Any) -> float:
+    """Finite float coercion (matching JS num() in app/dashboard.html), rejecting booleans."""
+    if isinstance(v, bool) or v is None:
+        return 0.0
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return n if math.isfinite(n) else 0.0
+
+
+def opt_int(v: Any) -> int | None:
+    """Integer coercion accepting signed ASCII digit strings, rejecting booleans and oversized strings."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and (s := v.strip()).isascii() and (s.isdigit() or s.startswith("-") and s[1:].isdigit()):
+        try:
+            return int(s)
+        except ValueError:
+            return None
+    return None
+
+
 def mr_iid(mr: dict[str, Any]) -> int | None:
     """Positive integer PR/MR number, accepting ASCII digit strings and rejecting booleans."""
-    iid = mr.get("iid")
-    if isinstance(iid, bool) or iid is None:
-        return None
-    if isinstance(iid, int):
-        return iid if iid > 0 else None
-    if isinstance(iid, str) and (s := iid.strip()).isascii() and s.isdigit():
-        n = int(s)
-        return n if n > 0 else None
-    return None
+    n = opt_int(mr.get("iid"))
+    return n if n is not None and n > 0 else None
 
 
 def mr_ref(mr: dict[str, Any]) -> str:
@@ -175,7 +194,7 @@ def _part_info(p: dict[str, Any], asked: bool) -> Part:
 
 
 def _moved(p: dict[str, Any]) -> float:
-    return max((float(e.get("ts") or 0) for e in p.get("activity") or []), default=0) or _when((p.get("mr") or {}).get("updated_at"))
+    return max((num(e.get("ts")) for e in p.get("activity") or [] if isinstance(e, dict)), default=0.0) or _when((p.get("mr") or {}).get("updated_at"))
 
 
 def _when(iso: Any) -> float:
@@ -192,7 +211,7 @@ def merged_ts(p: dict[str, Any]) -> float:
     if ts:
         return ts
     acts = raw_a if isinstance(raw_a := p.get("activity"), list) else []
-    return max((float(e.get("ts") or 0) for e in acts if isinstance(e, dict) and e.get("kind") == "merge" and e.get("ok") is not False), default=0.0)
+    return max((num(e.get("ts")) for e in acts if isinstance(e, dict) and e.get("kind") == "merge" and e.get("ok") is not False), default=0.0)
 
 
 def _progress(ps: list[dict[str, Any]]) -> dict[str, Any]:
@@ -211,11 +230,15 @@ def _stand(copies: list[dict[str, Any]], asked: set[int]) -> Standing:
          or next((c for c in copies if c.get("full_send")), None)
          or next((c for c in copies if not gone(c)), copies[0]))
     says = [(c, _part_info(c, id(c) in asked)) for c in copies]
-    eligible = (
-        x for x in says
-        if x[0] is p or not x[1].parked and (not p.get("full_send") or x[1].kind == "needs" or x[1].kind == "move" and not x[0].get("hidden"))
-    )
-    opens, info = min(eligible, key=lambda x: (KINDS.index(x[1].kind), x[1].parked, x[0] is not p))
+
+    def can_speak(c: dict[str, Any], info: Part) -> bool:
+        if c is p:
+            return True
+        if info.parked:
+            return False
+        return not p.get("full_send") or info.kind == "needs" or (info.kind == "move" and not c.get("hidden"))
+
+    opens, info = min(((c, info) for c, info in says if can_speak(c, info)), key=lambda x: (KINDS.index(x[1].kind), x[1].parked, x[0] is not p))
     return Standing(copies, p, opens, info)
 
 
@@ -259,7 +282,7 @@ def groups_of(snap: dict[str, Any], questions: list[dict[str, Any]]) -> list[Goa
 
 def _goal(group: GoalGroup) -> dict[str, Any]:
     ps = [s.puck for s in group.stand]
-    parts = sorted(group.stand, key=lambda s: (KINDS.index(s.part.kind), s.part.parked))
+    parts = sorted(group.stand, key=lambda s: KINDS.index(s.part.kind))
     top = parts[0].part
     onto = {id(p): (p.get("mr") or {}).get("target_branch") or "" for p in ps}
     heads = {(p.get("mr") or {}).get("source_branch") for p in ps}

@@ -165,14 +165,26 @@ def test_incomplete_merged_record_retains_all_merges_and_activity_fallback():
     assert len(out["tracks"]) == 1
     assert [(m["id"], m["pr"], m["title"]) for m in out["merged"]] == [("acme/shop !42", 42, "!42")]
 
-    # Without mr.merged_at, merged_ts falls back to successful merge activity and ignores ok=False
+    # Without mr.merged_at, merged_ts falls back to successful merge activity and ignores ok=False or malformed/non-finite ts
     act_merged = puck(
         "by-act", "done",
         mr={"iid": 44, "ref": "#44", "state": "merged", "title": "By activity"},
-        activity=[{"kind": "merge", "ts": NOW - 200}, {"kind": "merge", "ts": NOW - 50, "ok": False}],
+        activity=[
+            {"kind": "merge", "ts": NOW - 200},
+            {"kind": "merge", "ts": NOW - 50, "ok": False},
+            {"kind": "merge", "ts": "bad"},
+            {"kind": "merge", "ts": float("inf")},
+            {"kind": "merge", "ts": float("nan")},
+        ],
     )
-    [m_act] = phone_runway.runway({"pucks": [act_merged]}, [])["merged"]
-    assert m_act["at"] == NOW - 200
+    # When both mr.merged_at and a merge activity exist, mr.merged_at wins (matching Mac mergedTs)
+    both_ts = puck(
+        "both-ts", "done",
+        mr={"iid": 45, "ref": "#45", "state": "merged", "title": "Both times", "merged_at": "2026-12-28T10:00:00Z"},
+        activity=[{"kind": "merge", "ts": NOW - 10}],
+    )
+    by_pr = {m["pr"]: m["at"] for m in phone_runway.runway({"pucks": [act_merged, both_ts]}, [])["merged"]}
+    assert by_pr == {44: NOW - 200, 45: int(phone_loft._when("2026-12-28T10:00:00Z"))}
 
     # 200 archived merges + 1 newer live merged puck keeps all 201 (matching Mac's runwayMerged)
     archived = [
@@ -193,18 +205,22 @@ def test_proof_summary_single_unchecked_and_partly_checked_branches():
     assert phone_runway.proof_summary(phone_runway.proof({"mr": {"verify": {"phase": "pass", "quality": one_none}}})) == "Security not checked"
     assert phone_runway.proof_summary(phone_runway.proof({"mr": {"verify": {"phase": "pass", "quality": one_none_one_part}}})) == "Security not checked, 1 partly"
     assert phone_runway.proof_summary(phone_runway.proof({"mr": {"verify": {"phase": "pass", "quality": two_part}}})) == "2 partly checked"
-    # Empty verify dict without phase="pass" still caps full scores (matching JS Boolean({}) === true)
-    capped = phone_runway.proof({"mr": {"pipeline": "success", "approvals": 1, "verify": {}}})
-    assert {x["name"]: x["state"] for x in capped}["Bugs"] == "full"  # bugs from CI+approvals stand without try-out
+    # Bugs from CI+approvals stand without a try-out; a non-pass verify dict caps recorded full qualities to "part"
+    bugs_only = phone_runway.proof({"mr": {"pipeline": "success", "approvals": 1, "verify": {}}})
+    assert {x["name"]: x["state"] for x in bugs_only}["Bugs"] == "full"
+    non_pass = phone_runway.proof({"mr": {"verify": {"quality": {"goal": {"state": "full", "note": "ok"}}}}})
+    assert {x["name"]: x["state"] for x in non_pass}["Does the job"] == "part"
 
 
 def test_numeric_string_step_index_and_iid_coercion():
     str_step = puck("s_idx", step="plan", steps=["mr_open", "merge"], step_index="1", progress=0, mr={"ref": "#42", "iid": "42"})
     int_low = puck("i_low", step="plan", steps=["mr_open", "merge"], step_index=1, progress=0, mr={"ref": "#7", "iid": 7})
     bool_iid = puck("b_iid", step="plan", steps=["mr_open", "merge"], step_index=True, progress=0, mr={"ref": "#9", "iid": True})
-    tracks = phone_runway.runway({"pucks": [int_low, str_step, bool_iid]}, [])["tracks"]
+    huge_str = puck("h_str", step="plan", steps=["mr_open", "merge"], step_index="9" * 5000, progress=0, mr={"ref": "#11", "iid": "9" * 5000})
+    tracks = phone_runway.runway({"pucks": [int_low, str_step, bool_iid, huge_str]}, [])["tracks"]
     assert [(t["title"], t["pr"], t["stage"]) for t in tracks] == [
         ("Do b_iid", None, "Build"),
+        ("Do h_str", None, "Build"),
         ("Do s_idx", 42, "Merge"),
         ("Do i_low", 7, "Merge"),
     ]

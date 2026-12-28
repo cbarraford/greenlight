@@ -41,26 +41,6 @@ def _list(v: Any) -> list[Any]:
     return v if isinstance(v, list) else []
 
 
-def _num(v: Any) -> float:
-    if isinstance(v, bool) or v is None:
-        return 0.0
-    try:
-        n = float(v)
-    except (TypeError, ValueError):
-        return 0.0
-    return n if math.isfinite(n) else 0.0
-
-
-def _opt_int(v: Any) -> int | None:
-    if isinstance(v, bool) or v is None:
-        return None
-    if isinstance(v, int):
-        return v
-    if isinstance(v, str) and (s := v.strip()).isascii() and (s.isdigit() or s.startswith("-") and s[1:].isdigit()):
-        return int(s)
-    return None
-
-
 def pos(p: dict[str, Any], step: Any) -> tuple[int, float] | None:
     """(stage index 0..4, position 0..1 along the track), or None when `step` isn't in this repo's order."""
     steps = _list(p.get("steps"))
@@ -87,15 +67,15 @@ def _cur_step(p: dict[str, Any]) -> Any:
     n = len(steps)
     if not n or p.get("state") == "done":
         return None
-    idx = _opt_int(p.get("step_index"))
-    cur = min(idx, n - 1) if idx is not None else min(math.floor(_num(p.get("progress")) * n + 0.5), n - 1)
+    idx = phone_loft.opt_int(p.get("step_index"))
+    cur = min(idx, n - 1) if idx is not None else min(math.floor(phone_loft.num(p.get("progress")) * n + 0.5), n - 1)
     return steps[cur] if 0 <= cur < n else None
 
 
 def _moves(p: dict[str, Any]) -> list[dict[str, Any]]:
     """Recent step changes, oldest first, as {at, from, to} positions along the track."""
     acts = [e for e in reversed(_list(p.get("activity"))) if isinstance(e, dict)]
-    acts.sort(key=lambda e: _num(e.get("ts")))
+    acts.sort(key=lambda e: phone_loft.num(e.get("ts")))
     out: list[dict[str, Any]] = []
     for e in acts:
         if e.get("kind") != "stage":
@@ -109,12 +89,12 @@ def _moves(p: dict[str, Any]) -> list[dict[str, Any]]:
         else:
             frm = 0.0
         tp = pos(p, m[4])
-        out.append({"at": int(_num(e.get("ts"))), "from": frm, "to": tp[1] if tp else None})
+        out.append({"at": int(phone_loft.num(e.get("ts"))), "from": frm, "to": tp[1] if tp else None})
     return out
 
 
 def _sent_back(moves: list[dict[str, Any]], now_pos: float, kind: str, waiting: bool) -> bool:
-    """Stateless send-back flag: True when the latest step change moved backwards (and the change isn't waiting on a dependency).
+    """Stateless send-back flag: True when either end of the latest step change sits ahead of `now_pos` (and the change isn't waiting on a dependency).
     A phone that tracks its own 'since you last looked' timestamp should compute send-back over `moves` relative to that time."""
     if kind != "track" or waiting or not moves:
         return False
@@ -131,22 +111,22 @@ def _derived_proof(mr: dict[str, Any], v: dict[str, Any] | None) -> dict[str, st
     scores = _dict(v.get("scores")) if v is not None else {}
     gap = len(_list(v.get("unproven"))) if v is not None else 0
     gates = [str(g.get("name")) for g in (_list(v.get("gates")) if v is not None else []) if isinstance(g, dict) and g.get("ok")]
-    ci, ok = mr.get("pipeline") == "success", _num(mr.get("approvals"))
+    ci, ok = mr.get("pipeline") == "success", phone_loft.num(mr.get("approvals"))
 
     def by(n: float) -> str:
         return "full" if n >= 4 else "part" if n >= 3 else "none"
 
     out: dict[str, str] = {}
     if isinstance(g_sc := scores.get("goal_fit"), dict):
-        out["goal"] = by(_num(g_sc.get("score")))
+        out["goal"] = by(phone_loft.num(g_sc.get("score")))
     if ci or ok > 0:
         out["bugs"] = "full" if ci and ok > 0 else "part"
     if isinstance(r_sc := scores.get("surface_realism"), dict):
-        out["reliability"] = "part" if gap else by(_num(r_sc.get("score")))
+        out["reliability"] = "part" if gap else by(phone_loft.num(r_sc.get("score")))
     if any("perf" in g for g in gates):
         out["speed"] = "part"
     if isinstance(u_sc := scores.get("ux_craft"), dict):
-        out["ux"] = by(_num(u_sc.get("score")))
+        out["ux"] = by(phone_loft.num(u_sc.get("score")))
     return out
 
 
@@ -219,7 +199,7 @@ def _merged(snap: dict[str, Any]) -> list[dict[str, Any]]:
 def _asked_at(qs: list[dict[str, Any]], part: phone_loft.Part) -> int:
     if part.kind != "needs" or part.parked:
         return 0
-    times = [ts for q in qs if (ts := _num(q.get("ts"))) > 0]
+    times = [ts for q in qs if (ts := phone_loft.num(q.get("ts"))) > 0]
     return int(min(times)) if times else 0
 
 
@@ -229,7 +209,7 @@ def _track_row(p: dict[str, Any], opens: dict[str, Any], part: phone_loft.Part, 
     at = mvs[-1]["at"] if mvs else 0
     mr = _dict(p.get("mr"))
     pr_num = phone_loft.mr_iid(mr)
-    since = int(_num(p.get("full_send_since")))
+    since = int(phone_loft.num(p.get("full_send_since")))
     kind = "parked" if part.parked else part.kind
     back = _sent_back(mvs, now_pos, kind, part.wait)
     twin = f"{p.get('project') or p.get('repo') or ''}\n{p['name']}"
@@ -258,7 +238,7 @@ def runway(snap: dict[str, Any], questions: list[dict[str, Any]]) -> dict[str, A
     """Chief's tracks over five stages and recent merges, from one board snapshot and open decision records."""
     tracks: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for group in phone_loft.groups_of(snap, questions):
-        goal_part = min((s.part for s in group.stand), key=lambda x: (phone_loft.KINDS.index(x.kind), x.parked))
+        goal_part = min((s.part for s in group.stand), key=lambda x: phone_loft.KINDS.index(x.kind))
         live = [s for s in group.stand if not phone_loft.gone(s.puck)]
         inherit_goal = goal_part.kind in URGENT and not any(s.part.kind in URGENT for s in live)
         goal_qs = [q for qs in group.asks.values() for q in qs]

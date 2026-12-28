@@ -170,8 +170,14 @@ def test_a_week_of_merges_and_none_that_failed():
     def iso(at):
         return datetime.datetime.fromtimestamp(at, datetime.UTC).isoformat().replace("+00:00", "Z")
     out = loft(merged("a", mr={"merged_at": iso(NOW - 6 * 86400)}), merged("bb", activity=[{"kind": "merge", "ts": NOW - 8 * 86400}]),
-               merged("ccc", activity=[{"kind": "merge", "ts": NOW - 60, "ok": False}]), merged("dddd", activity=[{"kind": "merge", "ts": NOW - 60}]))
-    assert [(s["title"], s["at"]) for s in out["shipped"]] == [("Do dddd", NOW - 60), ("Do a", NOW - 6 * 86400)]
+               merged("ccc", activity=[{"kind": "merge", "ts": NOW - 60, "ok": False}]), merged("dddd", activity=[{"kind": "merge", "ts": NOW - 60}]),
+               merged("eeeee", mr={"merged_at": iso(NOW - 300), "ref": "", "iid": 55}, activity=[{"kind": "merge", "ts": NOW - 10}]),
+               merged("ffffff", activity=[{"kind": "merge", "ts": "bad"}, {"kind": "merge", "ts": float("inf")}]))
+    assert [(s["id"], s["title"], s["at"]) for s in out["shipped"]] == [
+        ("acme/shop #4", "Do dddd", NOW - 60),
+        ("acme/shop !55", "Do eeeee", NOW - 300),  # mr.merged_at wins over merge activity, matching Mac mergedTs
+        ("acme/shop #1", "Do a", NOW - 6 * 86400),
+    ]
 
 
 def test_reviews_and_automations_are_no_goals_and_a_step_that_runs_itself_needs_nobody():
