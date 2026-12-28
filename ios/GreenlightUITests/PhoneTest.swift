@@ -139,16 +139,19 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     /// `wide`: one line may grow in width alone, as in a button with a fixed height, and a navigation bar's title keeps its size.
     func audit(_ screen: String, _ look: String, wide: Bool = false, known: @escaping (XCUIAccessibilityAuditIssue) -> Bool = { _ in false }) throws -> [String] {
         var found: [String] = []
-        try app.performAccessibilityAudit(for: [.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .textClipped, .trait]) { issue in
-            let e = issue.element
-            let fine = switch issue.auditType {
-            case .contrast: e?.isEnabled == false || e?.label == "Cancel"  // a control that's off, and the system's own glass button
-            case .textClipped: e?.elementType == .textField  // one line that scrolls
-            case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
-            default: false
+        // Clipped text goes last, on its own: that check changes the text size, which scrolls the page to its top, and contrast is measured where the words were
+        for kinds: XCUIAccessibilityAuditType in [[.contrast, .elementDetection, .hitRegion, .sufficientElementDescription, .trait], .textClipped] {
+            try app.performAccessibilityAudit(for: kinds) { issue in
+                let e = issue.element
+                let fine = switch issue.auditType {
+                case .contrast: e?.isEnabled == false || e?.label == "Cancel"  // a control that's off, and the system's own glass button
+                case .textClipped: e?.elementType == .textField  // one line that scrolls
+                case .sufficientElementDescription: e?.label == "127.0.0.1"  // the test host's address
+                default: false
+                }
+                if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
+                return true
             }
-            if !fine && !known(issue) { found.append("\(screen)-\(look): \(issue.compactDescription) \(e.map { "[\($0.label)] \($0.frame)" } ?? "")") }
-            return true
         }
         // Apple's own check calls every scaled token size "partially unsupported", so whether the words grow is measured
         let bars = wide ? Set(app.navigationBars.staticTexts.allElementsBoundByIndex.map(\.label)) : [], sizes = texts(try app.snapshot()).filter { !bars.contains($0.key) }
