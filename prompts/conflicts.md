@@ -11,7 +11,7 @@ Repo standing rules:
 
 4. Generated files and lockfiles: regenerate them, don't hand-merge (for iOS repos with `project.yml` or `Project.swift`, regenerate `.xcodeproj` with `ios.py bootstrap --force` instead of hand-merging `project.pbxproj`).
 
-5. Build, run the targeted tests for what the conflicts touched (in parallel with lint/checks when independent), and self-review your conflict resolution diff before pushing.
+5. Build, run the targeted tests for what the conflicts touched (in parallel with lint/checks when independent), and self-review your conflict resolution diff before pushing. Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` (for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).
 
 6. Show me each resolution: the file, what each side wanted, what you kept.
 

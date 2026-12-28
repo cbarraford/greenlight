@@ -59,6 +59,21 @@ LOST_STEP_QUESTION = (
     "lifecycle step."
 )
 
+TEST_RIG_SAFETY_RULE = (
+    "Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, "
+    "scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built "
+    "path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` "
+    '(for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).'
+)
+
+
+def with_test_rig_safety(text: str) -> str:
+    """Append `TEST_RIG_SAFETY_RULE` once if `text` does not already carry the full canonical rule."""
+    if not text or TEST_RIG_SAFETY_RULE in text:
+        return text
+    return f"{text.rstrip()}\n\n{TEST_RIG_SAFETY_RULE}"
+
+
 NO_PUSH_LINES: tuple[tuple[str, str], ...] = (
     (
         "Don't push, post, resolve or retry anything until I say so.",
@@ -97,6 +112,7 @@ def brief_rules(doc: dict[str, Any], full_send: bool = False, yolo: bool = False
         "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — "
         "never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh "
         "worker when new events arrive).",
+        f"- {TEST_RIG_SAFETY_RULE}",
     ]
     return "\n".join(lines)
 
@@ -253,7 +269,7 @@ def publish_brief(
         + steps +
         "List other findings in your final report and don't start another review round. "
         "Stop without pushing only when someone else moved the PR head, on a hold, someone else's changes or a failure you can't "
-        "resolve. Report any refusal and stop. Do not merge." + lost_question
+        f"resolve. Report any refusal and stop. Do not merge.\n{TEST_RIG_SAFETY_RULE}" + lost_question
     )
 
 
@@ -309,6 +325,7 @@ __all__ = [
     "FIX_KIND",
     "FULL_SEND_RULE",
     "LOST_STEP_QUESTION",
+    "TEST_RIG_SAFETY_RULE",
     "YOLO_RULE",
     "YOLO_VERIFIER_RULE",
     "NO_PUSH_LINES",
@@ -322,4 +339,5 @@ __all__ = [
     "publish_brief",
     "tryout_prebake_context",
     "verify_fix_extra",
+    "with_test_rig_safety",
 ]

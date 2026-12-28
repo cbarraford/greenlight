@@ -340,7 +340,9 @@ with tempfile.TemporaryDirectory() as td:
     assert check_diff_quality.main(["--path", str(merge_repo), "--staged", "--skip-mypy"]) == 1
 
 # 11. agent_hook: bypasses, zero auto-approve, zero false positives, relative paths, termination reasons, configs
-assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "rm -rf /"}}}) == {"decision": "ask"}
+_rm_root = agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "rm -rf /"}}})
+assert _rm_root["decision"] == "deny" and "Refusing recursive rm" in _rm_root["reason"]
+assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "ls -la"}}}) == {"decision": "ask"}
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": "git commit -m 'fix: block --no-verify'"}}}) == {"decision": "ask"}
 assert agent_hook.handle_agy_pre_tool({"toolCall": {"args": {"CommandLine": 'echo "git commit --no-verify"'}}}) == {"decision": "ask"}
 for bad_cmd in (
