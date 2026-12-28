@@ -117,6 +117,9 @@ import Testing
         let asked = Store.Asked(host: a, q: try question("q-1"))
         #expect(await store.answer(asked, "Retry it") && store.held.map(\.answer) == ["Retry it"], "it waits for its host")
         #expect(store.why(asked).hasPrefix("studio couldn't be reached"))
+        let unpaired = testStore(StubVault(.success([])))
+        #expect(await unpaired.answer(asked, "Retry it") == false)
+        #expect(unpaired.held.isEmpty, "nothing waits for a host this phone isn't paired with")
     }
 
     /// A Lock Screen answer can start the app: its list is empty because nothing was loaded, not because the question is settled.
@@ -171,9 +174,8 @@ import Testing
         defer { gate.openAll(); srv.stop(); slow.stop() }
         #expect(try await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
         #expect(try await push(.success([host(slow, "a")]), expire: gate).bodies == ["Something needs your answer."])
-        let locked = try await push(.failure(.unavailable))
-        #expect(locked.bodies == ["Something needs your answer."])
-        #expect(locked.badges == [nil], "no badge from a count nobody gave")
+        #expect(try await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
+        #expect(try await push(.failure(.unavailable)).badges == [nil], "no badge from a count nobody gave")
     }
 
     // ---- away hours
