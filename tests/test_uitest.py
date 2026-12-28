@@ -2951,6 +2951,8 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         ui.wait_for("dashboard", f"Boolean(document.querySelector('#main .lrow[data-dock={json.dumps(one)}]')) && !document.body.classList.contains('stripon') && !({toast})", timeout=20)
         ui.eval("dashboard", "(__det.length = 0, true)")
         assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
+        ui.wait_for("dashboard", toast, timeout=5)
+        toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min-sliding", toast)
         fs_wait(home, one, True, "a native double ⌘-click with the board sliding")
         time.sleep(1)
         clicks = ui.eval("dashboard", "__det")["result"]
@@ -2959,7 +2961,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         print("ok  and with the board sliding down for the landing strip under it")
         give([one])
         fs_wait(home, one, False, "giving it back again")
-        ui.wait_for("dashboard", f"!document.body.classList.contains('stripon') && !({toast})", timeout=20)  # its toast gone, for the checks below
+        ui.wait_for("dashboard", f"Boolean(document.querySelector('#main .lrow[data-dock={json.dumps(one)}]')) && !document.body.classList.contains('stripon') && !({toast})", timeout=20)  # its row back, and its toast gone for the checks below
         assert ui.native_click("dashboard", "#bar .seg button[data-view=overview]")["ok"]  # the ? sheet's shots over the overview
         ui.wait_for("dashboard", "ui.view === 'overview'", timeout=5)
 

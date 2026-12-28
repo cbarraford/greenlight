@@ -3840,6 +3840,52 @@ test("landing strip: a workspace whose copies on two hosts both ask gets each qu
   }
   assert.deepEqual((await posts(page, "fullsend")).map(m => m.host).sort(), ["one", "two"]);
 });
+test("landing strip: with only one of a workspace's two copies asking, the other waits for the answer and goes with it", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), twinWs({st: "waiting"}, {}));
+  await page.evaluate(() => mc.sendSay("send same", "m1", Date.now() + 2000));
+  await page.waitForSelector(".sheet .abox textarea:enabled"); assert.deepEqual(await posts(page, "fullsend"), [], "a copy went before the answer");
+  await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "same", host: "one", ok: true}));
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host]).sort(), [["on", "one"], ["on", "two"]]);
+});
+test("landing strip: both copies ask; one answered and the other's question closed sends neither, and the rest still go", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...twinWs({st: "waiting"}, {st: "waiting"}), threeWs[0]]);
+  await page.evaluate(() => mc.sendSay("send same ws-a", "m1", Date.now() + 2000));
+  await page.waitForFunction(() => answeringPuck()?._runHost === "one" && document.querySelector(".sheet .abox textarea:enabled"));
+  await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter"); await page.evaluate(() => mc.answered({name: "same", host: "one", ok: true}));
+  await page.waitForFunction(() => answeringPuck()?._runHost === "two" && document.querySelector(".sheet .abox"));
+  await page.keyboard.press("Escape"); await page.waitForSelector(".sheet .abox", {state: "detached"});
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend")); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
+test("landing strip: a copy whose other one is at a trust prompt stays when another workspace's answer sends the rest", async page => {
+  const trust = puck("same", "Same", "waiting").agent;
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...twinWs({st: "waiting", agent: {...trust, asking: {kind: "trust", text: "Trust this folder?"}}}, {}), puck("plan-a", "Alpha", "waiting")]);
+  await page.evaluate(() => mc.sendSay("send same plan-a", "m1", Date.now() + 2000));
+  await page.waitForFunction(() => ui.answering === "plan-a" && document.querySelector(".sheet .abox textarea:enabled"));
+  await page.fill(".sheet .abox textarea", "Go"); await page.keyboard.press("Meta+Enter"); await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
+  assert.deepEqual(await fsOps(page), ["on plan-a"]);
+});
+for (const kind of ["question", "trust"]) test(`landing strip: Greenlight's question gives way to its agent's own (${kind}): an answer to the first, given elsewhere, doesn't send it`, async page => {
+  const up = (a, ts) => page.evaluate(s => mc.update(s), {ts, scanned: ts, pucks: [a, threeWs[1]]}), a = puck("ws-a", "A", "working"), w = puck("ws-a", "A", "waiting");
+  await up(a, 2);
+  await page.evaluate(() => mc.bell(1, false, [{id: "q1", text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["ws-a", "ws-b"]}]));
+  await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]}); await page.waitForSelector(".sheet[aria-label^='Answer greenlight']");
+  await up(kind === "trust" ? {...w, agent: {...w.agent, asking: {kind: "trust", text: "Trust this folder?"}}} : w, 3);
+  await page.waitForSelector(`.sheet[aria-label^='${kind === "trust" ? "Trust prompt" : "Answer the agent"}']`);
+  await page.evaluate(() => { for (const state of ["sending", "sent"]) mc.answerState({id: "q1", state, text: "Redis", ws: ["ws-a", "ws-b"]}) });
+  await page.waitForTimeout(50); assert.deepEqual(await posts(page, "fullsend"), [], "it went with its agent's question open");
+  assert.equal(await page.locator(".sheet").count(), 1, "the open question was taken away");
+});
+test("landing strip: told to send one whose question from Greenlight is already open, it says so in the sheet and goes once answered", async page => {
+  await page.evaluate(() => mc.bell(1, false, [{id: "q1", text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["plan-b"]}]));
+  await page.evaluate(() => openAnswer(puckOf("plan-b"))); await page.waitForSelector(".sheet .abox"); assert.equal(await page.locator("#asend-next").count(), 0);
+  assert.match(await page.evaluate(() => mc.sendSay("send plan-b", "m1", Date.now() + 2000).reply), /goes once you answer/);
+  assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
+  await page.waitForTimeout(450); await page.click(".sheet .pchips button >> text=Redis");
+  await page.evaluate(() => { for (const state of ["sending", "sent"]) mc.answerState({id: "q1", state, text: "Redis", ws: ["plan-b"]}) });
+  assert.deepEqual(await fsOps(page), ["on plan-b"]);
+});
 test("landing strip: a parked copy whose working one is at a trust prompt says only that", async page => {
   const trust = puck("same", "Same", "waiting").agent;
   await page.evaluate(ps => { ui.showParked = true; mc.update({ts: 2, scanned: 2, pucks: ps}) }, twinWs({hidden: true, goal: "Same (parked)"}, {st: "waiting", agent: {...trust, asking: {kind: "trust", text: "Trust this folder?"}}}));

@@ -7386,7 +7386,7 @@ function answerSheet(){
   const p = answeringPuck();
   if (!p || ui.page) { ui.answering = ui.answeringKey = null; return null }
   const nx = nextWaiting(p), waiting = waitingQueue().length, ping = pingAsks(p);
-  if (ping && NEXT.k === wsKey(p)) NEXT.ask = p.asked.id;
+  if (NEXT.k === wsKey(p) && (ping || asking(p))) NEXT.ask = ping ? p.asked.id : null;  // its agent's own question can take the sheet over
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
     h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
@@ -8870,7 +8870,7 @@ function sheetSpec(){
       return {key: "ans:" + wsKey(p), sig: JSON.stringify([mrTitle(p), p.state, p.action || "", p.why || "",
         askerOf(p), a.state, a.last || "", mins, !!st.loading, !!st.sending, !!st.sent, st.sentText || "",
         st.err || "", !!st.failed, st.resp || null, chat, !!ui.afull, st.b || null, !!st.suggesting,
-        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
+        ui.answerNote ? [ui.answerNote.wsKey, ui.answerNote.state, ui.answerNote.err || ""] : null, waitingQueue().map(wsKey), NEXT.k === wsKey(p), p.asked ? [p.asked.id, p.asked.text, !!ui.pingAns[p.asked.id]?.sending] : 0,
         ui.fsWrite[p.name] || null])};
     }
   }
@@ -9915,8 +9915,9 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
   const asks = o.answered ? [] : [...new Map(free.map(fsWorker).filter(askFirst).map(p => [wsKey(p), p])).values()];  // each copy that asks, once
   if (asks.length) {
-    const held = new Set(asks.map(fsTwin)), ready = free.filter(p => !held.has(fsTwin(p)));  // a workspace's other copies don't go without its answer
-    askNext(asks, ready, o); return {sent: new Set(ready.map(fsTwin)).size, asks};
+    const held = new Set(asks.map(fsTwin)), ready = free.filter(p => !held.has(fsTwin(p)));
+    const wait = [...new Map(free.map(fsWorker).filter(p => held.has(fsTwin(p)) && !asks.includes(p)).map(p => [wsKey(p), p])).values()];  // a workspace's other copies go with its answer, never without
+    askNext(asks, ready, wait, o); return {sent: new Set(ready.map(fsTwin)).size, asks};
   }
   const twins = new Set(), one = free.filter(p => !twins.has(fsTwin(p)) && twins.add(fsTwin(p)));  // a lane and an Undo per workspace, not per copy
   const seen = stripSeen(), up = document.body.classList.contains("stripon"), from = seen ? one.map(p => landFrom(p, o.at)) : [];
@@ -9942,11 +9943,11 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
 
 /* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
    with it goes when the questions are done with; closing one unanswered leaves it on the board */
-let NEXT = {};  // {k, name, p, todo, ready, o, ask}. ask: the id of Chief's question its sheet shows, when it's that and not its agent's
-function askNext(todo, ready, o){
+let NEXT = {};  // {k, name, p, todo, ready, wait, o, ask}. wait: copies held until every question on their workspace is answered. ask: the id of Chief's question its sheet shows, when it's that and not its agent's
+function askNext(todo, ready, wait, o){
   const trust = todo.filter(trustAsking); todo = todo.filter(p => !trustAsking(p)); hideCard();
   if (trust.length) o = {...o, trust: [...arr(o.trust), ...trust.map(p => p.name)]};  // only its terminal can answer that: it stays, and the rest go on
-  const p = todo[0];
+  const p = todo[0], stuck = new Set(trust.map(fsTwin)); wait = wait.filter(q => !stuck.has(fsTwin(q)));
   if (!p) {
     NEXT = {};
     if (ready.length) return void runwaySend(ready, {...o, answered: true});
@@ -9954,15 +9955,16 @@ function askNext(todo, ready, o){
     return openPuck(trust[0]);
   }
   ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();  // its draw drops a NEXT with no sheet up: set after it
-  NEXT = {k: wsKey(p), name: p.name, p, todo: todo.slice(1), ready, o};
+  NEXT = {k: wsKey(p), name: p.name, p, todo: todo.slice(1), ready, wait, o};
   openAnswer(p);
 }
 const nextOut = () => ui.ask[NEXT.k]?.sending || !!NEXT.ask && ui.ansd[NEXT.name]?.id === NEXT.ask && ui.ansd[NEXT.name].state === "sending";  // its answer is on the way
 function sendNextHeard(k, ok){  // an answer reached its agent (ok), or didn't
   if (!NEXT.k || NEXT.k !== k || !ok) return;
-  const {p, ready, o} = NEXT, now = NEXT.todo.map(q => ui.puckByKey?.get(wsKey(q)) || q), todo = now.filter(askFirst); NEXT = {};
-  ready.push(p, ...now.filter(q => !askFirst(q)));  // one question can be about several: they're answered too
-  if (todo.length) return askNext(todo, ready, o);
+  const {p, ready, wait, o} = NEXT, now = NEXT.todo.map(q => ui.puckByKey?.get(wsKey(q)) || q), todo = now.filter(askFirst); NEXT = {};
+  const open = new Set(todo.map(fsTwin)), held = [];
+  for (const q of [...wait, p, ...now.filter(q => !askFirst(q))]) (open.has(fsTwin(q)) ? held : ready).push(q);  // one question can be about several: they're answered too
+  if (todo.length) return askNext(todo, ready, held, o);
   if (ui.answering === p.name) closeAnswer();
   runwaySend(ready, {...o, at: null, answered: true});
 }
