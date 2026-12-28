@@ -149,7 +149,7 @@ final class Updater: ObservableObject {
     var quit: () -> Void = { NSApp.terminate(nil) }
     var openURL: (URL) -> Void = { u in if !uitest { NSWorkspace.shared.open(u) } }
     var asksFixes = !unittest  // the bugs you hit, on every host (issue 1159)
-    var every: TimeInterval = 1, healthy: TimeInterval = 10
+    var every: TimeInterval = 1, healthy: TimeInterval = 10, period: TimeInterval = 6 * 3600
 
     private var staged: URL?, turn = 0, timer: Timer?
     private var again = false  // a check from the window that said it failed, which says how this one went too
@@ -177,7 +177,7 @@ final class Updater: ObservableObject {
         reckon()
         ackOwed()
         if auto { check() }
-        timer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in self?.ackOwed(); if self?.auto == true { self?.check() } }
+        timer = Timer.scheduledTimer(withTimeInterval: period, repeats: true) { [weak self] _ in self?.ackOwed(); if self?.auto == true { self?.check() } }
     }
 
     /// `updateTried` is there when a restart was for an update. This build, or a later one: up, once it has run a while. An older

@@ -233,7 +233,12 @@ private func checkRestart(_ dir: URL, check: (String, Bool) -> Void) {
     u = asking(11); u.version = "0.3.0"; u.reckon()
     spin { ud.integer(forKey: "updateTried") == 0 }; RunLoop.main.run(until: Date() + 0.05)
     check("update: a host that didn't answer is told again later", sent("ack_fixes").count == 2 && u.unackedFixes == ["gle-box", "gle-mac"])
-    bugs.reset(); acks = "{\"ok\": true}"; u.auto = false; u.begin(); spin { u.unackedFixes.isEmpty }
+    bugs.reset(); u.auto = false; u.period = 0.05; ud.set(12, forKey: "updateTried"); u.begin(); RunLoop.main.run(until: Date() + 0.2)
+    check("update: nothing is told while a restart is still being judged", sent("ack_fixes").isEmpty && u.unackedFixes.count == 2)
+    ud.removeObject(forKey: "updateTried"); ud.set(["gle-box", "gle-mac"], forKey: "updateAnnouncedFixes"); spin { sent("ack_fixes").count >= 2 }
+    check("update: the timer tells it again, automatic checks or not", sent("ack_fixes").count >= 2 && u.unackedFixes.count == 2)
+    acks = "{\"ok\": true}"; spin { u.unackedFixes.isEmpty }
+    u = asking(11); u.version = "0.3.0"; u.auto = false; ud.set(["gle-box", "gle-mac"], forKey: "updateAnnouncedFixes"); bugs.reset(); u.begin()
     check("update: the next launch tells it, once", sent("ack_fixes").count == 2 && u.unackedFixes.isEmpty
           && sent("ack_fixes").allSatisfy { $0.ask["ids"] as? [String] == ["gle-box", "gle-mac"] && $0.ask["version"] as? String == "0.3.0" && $0.ask["via"] as? String == "update_prompt" })
 }

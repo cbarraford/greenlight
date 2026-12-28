@@ -1079,8 +1079,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
     if case .bug(let op, let id, _, _, _, _, let ids, let shown)? = DashboardCommand.decode(["cmd": "bug", "op": "reopen", "id": "gle-a", "shown": "exact"]) {
         check("bridge: reopen carries id and shown text", op == "reopen" && id == "gle-a" && ids.isEmpty && shown == "exact")
     } else { check("bridge: reopen decodes", false) }
-    if case .bug(let op, _, _, _, _, _, let ids, _)? = DashboardCommand.decode(["cmd": "bug", "op": "ack_fixes", "ids": ["gle-a", "issue:x/y#1"]]) {
-        check("bridge: ack_fixes carries ids", op == "ack_fixes" && ids == ["gle-a", "issue:x/y#1"])
+    let named = "issue:cbarraford/greenlight#1159@" + String(repeating: "a", count: 40)
+    if case .bug(let op, _, _, _, _, _, let ids, _)? = DashboardCommand.decode(["cmd": "bug", "op": "ack_fixes", "ids": ["gle-a", "issue:x/y#1", named, String(repeating: "x", count: 129)]]) {
+        check("bridge: ack_fixes carries ids, each with its fix's commit", op == "ack_fixes" && ids == ["gle-a", "issue:x/y#1", named])
     } else { check("bridge: ack_fixes decodes", false) }
     check("bridge: a bug report with no error, or an unknown op, is dropped",
           DashboardCommand.decode(["cmd": "bug", "op": "file"]) == nil && DashboardCommand.decode(["cmd": "bug", "op": "reopen"]) == nil
