@@ -149,20 +149,30 @@ def test_reworded_options_repeat_supersedes_by_prompt_similarity(env):
 
 
 def test_mid_turn_answered_repeat_is_not_reopened(env, monkeypatch):
-    """If the user answers a chat question while another turn is in flight, a reply repeating it does not reopen it."""
+    """Exact mid-turn repeat is suppressed as already_answered; a reworded repeat is NOT suppressed by an earlier answer."""
     monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({})))
-    q1 = decisions.said(
+    q_exact = (
         "Should I also dispatch a fix so every Greenlight verifier gets it?\n"
         "Options: Yes, fix the verifiers | No"
     )
-
-    def fake_run(cmd, engine, text, norm, **kw):
-        # User answered q1 on another surface while this turn was running.
-        decisions.heard(f'(Replying to your chat question #1@{q1}: "Should I also dispatch a fix so every Greenlight verifier gets it?")\nYes, fix the verifiers')
-        norm.reply = (
+    q1 = decisions.said(q_exact)
+    replies = iter([
+        q_exact,
+        (
             "One thing still open: should I dispatch a fix so every Greenlight verifier gets the safety rule?\n"
             "Options: Yes, fix the verifiers | No"
-        )
+        ),
+    ])
+    answer_first = [True]
+
+    def fake_run(cmd, engine, text, norm, **kw):
+        if answer_first[0]:
+            answer_first[0] = False
+            decisions.heard(
+                f'(Replying to your chat question #1@{q1}: "Should I also dispatch a fix so every Greenlight verifier gets it?")\n'
+                "Yes, fix the verifiers"
+            )
+        norm.reply = next(replies)
         norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
         return "sid-2", None
 
@@ -174,6 +184,27 @@ def test_mid_turn_answered_repeat_is_not_reopened(env, monkeypatch):
     assert events[-1]["question_status"] == "already_answered"
     assert "question_id" not in events[-1]
     assert [r for r in decisions.load() if decisions.is_open(r)] == []
+
+    # Reworded follow-up after an answer must NOT carry over the prior answer.
+    q2 = decisions.said(q_exact)
+    answer_reword = [True]
+
+    def fake_run_reword(cmd, engine, text, norm, **kw):
+        if answer_reword[0]:
+            answer_reword[0] = False
+            decisions.heard(
+                f'(Replying to your chat question #1@{q2}: "Should I also dispatch a fix so every Greenlight verifier gets it?")\n'
+                "Yes, fix the verifiers"
+            )
+        norm.reply = next(replies)
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+        return "sid-2b", None
+
+    monkeypatch.setattr(chat, "run", fake_run_reword)
+    chat.turn("Reworded follow-up", "claude-haiku-5-5", None)
+    assert events[-1]["question_status"] == "saved"
+    assert events[-1].get("question_id")
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [events[-1]["question_id"]]
 
 
 def test_short_named_question_repeat_and_mid_turn_through_chat_turn(env, monkeypatch):
@@ -209,6 +240,48 @@ def test_short_named_question_repeat_and_mid_turn_through_chat_turn(env, monkeyp
     assert events[-1]["question_status"] == "already_answered"
     assert "question_id" not in events[-1]
     assert [r for r in decisions.load() if decisions.is_open(r)] == []
+
+
+_CONSENT_PAIRS = [
+    ("hedwig is at 95% disk. Want me to delete old build caches?\nOptions: Yes | No",
+     "Every CI host is at 95% disk. Want me to delete old build caches?\nOptions: Yes | No"),
+    ("host-a is drained. Should I force wipe old data disks?\nOptions: Yes | No",
+     "host-b is drained. Should I force wipe old data disks?\nOptions: Yes | No"),
+    ("fix-auth merged. Should I delete your old remote branch?\nOptions: Yes | No",
+     "fix-billing merged. Should I delete your old remote branch?\nOptions: Yes | No"),
+    ("Service api is wedged. Restart staging?\nOptions: Yes | No",
+     "Service db is wedged. Restart staging?\nOptions: Yes | No"),
+    ("Delete branch fix-auth?\nOptions: Yes | No",
+     "Delete branch fix-auth*?\nOptions: Yes | No"),
+    ("host-a only. Should I restart all services?\nOptions: Yes | No",
+     "Reminder: Should I restart all services?\nOptions: Yes | No"),
+    ("Service api is down. Should I restart its workers?\nOptions: Restart workers | No",
+     "Reminder: Service db is down. Should I restart the service?\nOptions: Restart workers | No"),
+    ("Service api is down. Should I bounce it?\nOptions: Restart workers | No",
+     "Reminder: Service db is down. Should I restart the workers?\nOptions: Restart workers | No"),
+    ("All hosts are ready. Restart staging?\nOptions: Yes | No",
+     "This host is ready. Restart staging?\nOptions: Yes | No"),
+    ("Staging only. Should I restart services?\nOptions: Yes | No",
+     "Production too. Should I restart services?\nOptions: Yes | No"),
+    ("Reminder: should I restart all services?\nOptions: Yes | No",
+     "Should I restart all services, not only this host?\nOptions: Yes | No"),
+    ("host-a is drained. Should I wipe the data disk?\nOptions: Yes | No",
+     "host-b is drained. Should I wipe the data disk?\nOptions: Yes | No"),
+    ("Staging only. Should I restart the web services?\nOptions: Yes | No",
+     "Production too. Should I restart the web services?\nOptions: Yes | No"),
+    ("`fix-auth` merged. Should I delete its old workspace?\nOptions: Yes | No",
+     "`fix-billing` merged. Should I delete its old workspace?\nOptions: Yes | No"),
+    ("auth branch stale. Should I force delete the branch?\nOptions: Yes | No",
+     "billing branch stale. Should I force delete the branch?\nOptions: Yes | No"),
+    ("Should I restart the services?\nOptions: Yes | No",
+     "Reminder: should I restart the services, not only this host?\nOptions: Yes | No"),
+    ("Staging is offline. Should I delete its old workspace?\nOptions: Yes, delete workspace | No",
+     "Reminder: should I delete the old production workspace?\nOptions: Yes, delete workspace | No"),
+    ("host-a is drained. Should I wipe the data-disk volume?\nOptions: Yes | No",
+     "host-b is drained. Should I wipe the data-disk volume?\nOptions: Yes | No"),
+    ("host-a is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No",
+     "host-b is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No"),
+]
 
 
 def test_distinct_chat_questions_stay_independently_open(env):
@@ -317,27 +390,7 @@ def test_distinct_chat_questions_stay_independently_open(env):
          "The staging deploy and production migration are ready. Proceed?\nOptions: Yes | No"),
         ("Ready for staging. Should I deploy it?\nOptions: Yes | No",
          "Ready for staging and production. Should I deploy it?\nOptions: Yes | No"),
-        ("Staging only.\n\nShould I restart services?\nOptions: Yes | No",
-         "Production too.\n\nShould I restart services?\nOptions: Yes | No"),
-        ("Reminder: should I restart all services?\nOptions: Yes | No",
-         "Should I restart all services, not only this host?\nOptions: Yes | No"),
-        # 3+ content word prompts with definite-article objects or possessive 'its'/'their' must respect surrounding subject context.
-        ("host-a is drained. Should I wipe the data disk?\nOptions: Yes | No",
-         "host-b is drained. Should I wipe the data disk?\nOptions: Yes | No"),
-        ("Staging only. Should I restart the web services?\nOptions: Yes | No",
-         "Production too. Should I restart the web services?\nOptions: Yes | No"),
-        ("`fix-auth` merged. Should I delete its old workspace?\nOptions: Yes | No",
-         "`fix-billing` merged. Should I delete its old workspace?\nOptions: Yes | No"),
-        ("auth branch stale. Should I force delete the branch?\nOptions: Yes | No",
-         "billing branch stale. Should I force delete the branch?\nOptions: Yes | No"),
-        ("Should I restart the services?\nOptions: Yes | No",
-         "Reminder: should I restart the services, not only this host?\nOptions: Yes | No"),
-        ("Staging is offline. Should I delete its old workspace?\nOptions: Yes, delete workspace | No",
-         "Reminder: should I delete the old production workspace?\nOptions: Yes, delete workspace | No"),
-        ("host-a is drained. Should I wipe the data-disk volume?\nOptions: Yes | No",
-         "host-b is drained. Should I wipe the data-disk volume?\nOptions: Yes | No"),
-        ("host-a is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No",
-         "host-b is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No"),
+        *_CONSENT_PAIRS,
     ]
     for q_a, q_b in pairs:
         rec_a, rec_b = decisions.record(q_a, "chat"), decisions.record(q_b, "chat")
@@ -359,16 +412,16 @@ def test_short_reminder_with_matching_target_supersedes(env):
         ("Ready to merge #10?\nOptions: Yes | No", "Still open: ready to merge #10?\nOptions: Yes | No"),
         ("Should I merge #10?\nOptions: Yes | No", "Still open: want me to merge #10?\nOptions: Yes | No"),
         ("PR #10 is ready. Should I merge it?\nOptions: Yes | No", "Still open: should I merge PR #10?\nOptions: Yes | No"),
-        ("Rebased #42. Should I restart the runner on host-a?\nOptions: Yes | No",
+        ("Rebased #42.\n\nShould I restart the runner on host-a?\nOptions: Yes | No",
          "Still open: should I restart the runner on host-a?\nOptions: Yes | No"),
-        ("Rebased #42. Should I merge #10?\nOptions: Yes | No",
+        ("Rebased #42.\n\nShould I merge #10?\nOptions: Yes | No",
          "Still open: should I merge #10?\nOptions: Yes | No"),
-        ("Tests pass. Deploy the website?\nOptions: Yes | No",
+        ("Tests pass.\n\nDeploy the website?\nOptions: Yes | No",
          "Still open: deploy the website?\nOptions: Yes | No"),
-        ("Rebased the branch. Should I restart the runner?\nOptions: Yes | No",
+        ("Rebased the branch.\n\nShould I restart the runner?\nOptions: Yes | No",
          "Still open: should I restart the runner?\nOptions: Yes | No"),
         ("The auth branch is rebased. Should I push it?\nOptions: Yes | No",
-         "Still open: should I push it?\nOptions: Yes | No"),
+         "The auth branch is rebased. Still open: should I push it?\nOptions: Yes | No"),
         ("Should I restart the runner on host-a?\nOptions: Yes | No",
          "Still open: do you want me to restart the runner on host-a?\nOptions: Yes | No"),
         ("The agent finished.\n\nShould I restart staging?\nOptions: Yes | No",
@@ -407,7 +460,7 @@ def test_short_reminder_with_matching_target_supersedes(env):
 
 
 def test_relabelled_options_on_identical_question_supersede_without_chaining_incompatible_queued_answer(env):
-    """'Merge #10?' (Yes | No) -> 'Merge #10?' (Merge | Hold) supersedes & blocks mid-turn reopen, without blindly chaining 'Yes'."""
+    """'Merge #10?' (Yes | No) -> 'Merge #10?' (Merge | Hold) supersedes the open card, without chaining 'Yes' or carrying over mid-turn answers."""
     q1 = decisions.said("Merge #10?\nOptions: Yes | No")
     q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
     q2 = decisions.said("Merge #10?\nOptions: Merge | Hold")
@@ -416,10 +469,11 @@ def test_relabelled_options_on_identical_question_supersede_without_chaining_inc
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
     # A queued reply to q1 ('Yes') must NOT be chained onto q2 whose options changed to 'Merge | Hold'.
     assert decisions.chat_reply_target(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes') is None
-    # Answering q2 mid-turn still suppresses a re-ask of 'Merge #10?' with relabeled options.
+    # Answering q2 mid-turn suppresses only an exact repeat with identical options, not a different option set.
     started = time.time() - 1.0
     decisions.heard(f'(Replying to your chat question #1@{q2}: "{q1_text}")\nMerge')
-    assert decisions.chat_already_answered("Merge #10?\nOptions: Yes | No", since=started) is True
+    assert decisions.chat_already_answered("Merge #10?\nOptions: Merge | Hold", since=started) is True
+    assert decisions.chat_already_answered("Merge #10?\nOptions: Yes | No", since=started) is False
 
 
 def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env):
@@ -447,28 +501,7 @@ def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env)
     settled3 = decisions.heard(f'(Replying to your chat question #1@{q5}: "{q5_text}")\nYes')
     assert settled3 is not None and settled3["id"] == q5
     assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q6]
-    for first_q, wider_q in [
-        ("Staging only.\n\nShould I restart services?\nOptions: Yes | No",
-         "Production too.\n\nShould I restart services?\nOptions: Yes | No"),
-        ("Reminder: should I restart all services?\nOptions: Yes | No",
-         "Should I restart all services, not only this host?\nOptions: Yes | No"),
-        ("host-a is drained. Should I wipe the data disk?\nOptions: Yes | No",
-         "host-b is drained. Should I wipe the data disk?\nOptions: Yes | No"),
-        ("Staging only. Should I restart the web services?\nOptions: Yes | No",
-         "Production too. Should I restart the web services?\nOptions: Yes | No"),
-        ("`fix-auth` merged. Should I delete its old workspace?\nOptions: Yes | No",
-         "`fix-billing` merged. Should I delete its old workspace?\nOptions: Yes | No"),
-        ("auth branch stale. Should I force delete the branch?\nOptions: Yes | No",
-         "billing branch stale. Should I force delete the branch?\nOptions: Yes | No"),
-        ("Should I restart the services?\nOptions: Yes | No",
-         "Reminder: should I restart the services, not only this host?\nOptions: Yes | No"),
-        ("Staging is offline. Should I delete its old workspace?\nOptions: Yes, delete workspace | No",
-         "Reminder: should I delete the old production workspace?\nOptions: Yes, delete workspace | No"),
-        ("host-a is drained. Should I wipe the data-disk volume?\nOptions: Yes | No",
-         "host-b is drained. Should I wipe the data-disk volume?\nOptions: Yes | No"),
-        ("host-a is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No",
-         "host-b is drained. Should I wipe the SSD-1 disk?\nOptions: Yes | No"),
-    ]:
+    for first_q, wider_q in _CONSENT_PAIRS:
         decisions.forget_chat()
         qa_id = decisions.said(first_q)
         qa_text = next(r["question"] for r in decisions.load() if r["id"] == qa_id)
@@ -480,24 +513,76 @@ def test_widened_followup_never_supersedes_or_consumes_queued_narrow_answer(env)
         assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [qb_id]
         # Answering first_q mid-turn must never suppress wider_q as already_answered.
         assert decisions.chat_already_answered(wider_q, since=started) is False
+    # Even when earlier paragraphs differ across a blank line, a queued or mid-turn answer never carries over.
+    decisions.forget_chat()
+    q_s1 = decisions.said("Staging only.\n\nShould I restart services?\nOptions: Yes | No")
+    q_s1_text = next(r["question"] for r in decisions.load() if r["id"] == q_s1)
+    q_s2 = decisions.said("Production too.\n\nShould I restart services?\nOptions: Yes | No")
+    assert decisions.chat_reply_target(f'(Replying to your chat question #1@{q_s1}: "{q_s1_text}")\nYes') is None
+    assert decisions.heard(f'(Replying to your chat question #1@{q_s1}: "{q_s1_text}")\nYes') is None
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q_s2]
+    decisions.forget_chat()
+    q_m1 = decisions.said("Staging only.\n\nShould I restart services?\nOptions: Yes | No")
+    q_m1_text = next(r["question"] for r in decisions.load() if r["id"] == q_m1)
+    started_m = time.time() - 1.0
+    decisions.heard(f'(Replying to your chat question #1@{q_m1}: "{q_m1_text}")\nYes')
+    assert decisions.chat_already_answered("Production too.\n\nShould I restart services?\nOptions: Yes | No", since=started_m) is False
 
 
 def test_queued_answer_follows_superseded_by_chain_to_open_successor(env):
-    """If an in-flight turn supersedes Q1 with Q2 before the app's queued reply for Q1 arrives, heard() settles Q2."""
-    q1 = decisions.said(
-        "Should I also dispatch a fix so every Greenlight verifier gets it?\n"
-        "Options: Yes, fix the verifiers | No"
-    )
+    """Queued answers follow superseded_by ONLY to an exact repeat (same text, asking paragraph, and options); reworded matches only dedupe open cards."""
+    q_exact = "hedwig is at 95% disk. Want me to delete old build caches?\nOptions: Yes | No"
+    q1 = decisions.said(q_exact)
     q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
-    q2 = decisions.said(
-        "One thing still open: should I dispatch a fix so every Greenlight verifier gets the rm -rf safety rule?\n"
+    q2 = decisions.said(q_exact)
+    recs = {r["id"]: r for r in decisions.load()}
+    assert recs[q1]["closed"] == "superseded" and recs[q1]["superseded_by"] == q2
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
+    # Queued reply for q1 settles its exact repeat q2.
+    settled = decisions.heard(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes')
+    assert settled is not None and settled["id"] == q2 and settled["answer"] == "Yes"
+    assert [r for r in decisions.load() if decisions.is_open(r)] == []
+    assert any(ev.get("resolve_record") == q2 and ev.get("answered") == "Yes" for ev in _outbox(env))
+
+    # Reworded repeat supersedes the older open card, but a queued answer to the older card NEVER settles the reworded successor.
+    decisions.forget_chat()
+    qr1 = decisions.said(
+        "That safety rule only covers this agent. Should I also dispatch a fix so every Greenlight verifier gets it?\n"
         "Options: Yes, fix the verifiers | No"
     )
-    # Queued reply from the app still names q1 (which the host superseded with q2 before the reply arrived).
-    settled = decisions.heard(f'(Replying to your chat question #1@{q1}: "{q1_text}")\nYes, fix the verifiers')
-    assert settled is not None and settled["id"] == q2 and settled["answer"] == "Yes, fix the verifiers"
-    assert [r for r in decisions.load() if decisions.is_open(r)] == []
-    assert any(ev.get("resolve_record") == q2 and ev.get("answered") == "Yes, fix the verifiers" for ev in _outbox(env))
+    qr1_text = next(r["question"] for r in decisions.load() if r["id"] == qr1)
+    qr2 = decisions.said(
+        "One thing still open: should I dispatch a fix so every Greenlight verifier gets the safety rule, not only this agent?\n"
+        "Options: Yes, fix the verifiers | No"
+    )
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [qr2]
+    assert decisions.chat_reply_target(f'(Replying to your chat question #1@{qr1}: "{qr1_text}")\nYes, fix the verifiers') is None
+    assert decisions.heard(f'(Replying to your chat question #1@{qr1}: "{qr1_text}")\nYes, fix the verifiers') is None
+    assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [qr2]
+
+
+def test_four_verification_pairs_mid_turn_through_chat_turn(env, monkeypatch):
+    """In real chat.turn() runs, answering any of the 4 verification first questions mid-turn never suppresses the second."""
+    monkeypatch.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow({})))
+    for first_q, second_q in _CONSENT_PAIRS[:7]:
+        decisions.forget_chat()
+        q1 = decisions.said(first_q)
+        q1_text = next(r["question"] for r in decisions.load() if r["id"] == q1)
+        events: list[dict] = []
+
+        def fake_run(cmd, engine, text, norm, *, _q1=q1, _q1_text=q1_text, _second=second_q, **kw):
+            decisions.heard(f'(Replying to your chat question #1@{_q1}: "{_q1_text}")\nYes')
+            norm.reply = _second
+            norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+            return "sid-pair", None
+
+        monkeypatch.setattr(chat, "run", fake_run)
+        monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+        chat.turn("Next check", "claude-haiku-5-5", None)
+        assert events[-1]["question_status"] == "saved", (first_q, second_q)
+        q2 = events[-1]["question_id"]
+        assert q2 and q2 != q1
+        assert [r["id"] for r in decisions.load() if decisions.is_open(r)] == [q2]
 
 
 def test_markdown_link_regex_is_linear_on_unmatched_brackets():

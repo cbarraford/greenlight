@@ -1303,6 +1303,28 @@ final class Core: ObservableObject {
         options.map(normChatText).filter { !$0.isEmpty }
     }
 
+    private static func collapseSpaces(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func chatAskingParagraph(_ text: String) -> String {
+        let normalized = text.replacingOccurrences(of: #"\n[ \t]*\n+"#, with: "\n\n", options: .regularExpression)
+        let paras = normalized.components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return collapseSpaces(paras.last(where: { $0.contains("?") }) ?? paras.last ?? text)
+    }
+
+    /// Verbatim full text, asking paragraph, and options match (whitespace-collapsed only, preserving wildcards/punctuation) for carrying over mid-turn answers.
+    static func sameVerbatimChatQuestion(_ a: Question, _ b: Question) -> Bool {
+        let fullA = collapseSpaces(a.text), fullB = collapseSpaces(b.text)
+        guard !fullA.isEmpty, fullA == fullB else { return false }
+        let paraA = chatAskingParagraph(a.text), paraB = chatAskingParagraph(b.text)
+        let optsA = a.options.map(collapseSpaces).filter { !$0.isEmpty }
+        let optsB = b.options.map(collapseSpaces).filter { !$0.isEmpty }
+        return !paraA.isEmpty && paraA == paraB && optsA == optsB
+    }
+
     /// Exact normalized text + compatible options match for legacy/offline chat duplicates; reworded matching uses the host's authoritative `superseded_question_ids`.
     static func sameExactChatQuestion(_ a: Question, _ b: Question) -> Bool {
         let fullA = normChatText(a.text), fullB = normChatText(b.text)
@@ -2409,13 +2431,11 @@ final class Core: ObservableObject {
             q.kind = turnKind
             if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
             let supersededSet = Set(supersededQuestionIDs)
-            let incomingOpts = Self.normChatOptions(options)
             let answeredMidTurn = questions.contains {
                 !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
                     && ($0.answeredAt ?? .distantPast) >= r.start
                     && sameHost(askedOn($0), r.runHost)
-                    && Self.normChatOptions($0.options) == incomingOpts
-                    && ($0.decisionID.map { supersededSet.contains($0) } == true || Self.sameExactChatQuestion($0, q))
+                    && Self.sameVerbatimChatQuestion($0, q)
             }
             if answeredMidTurn {
                 m.options = []

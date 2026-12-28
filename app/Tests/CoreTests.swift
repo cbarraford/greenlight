@@ -836,18 +836,25 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     ud.set(prevQuietRetire, forKey: "quiet"); mainC.popoverShown = prevPopoverShown
     let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-2"
     let rVer3 = Run("in-flight", on: host)  // started before qVer2 was answered
+    let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
-    // Mid-turn answered repeat (supersededQuestionIDs names qVer2, answered after rVer3.start): creates no new open question and disables notification reply
+    // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
     mainC.lastBanner = nil
     let prevQuietMid = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
     let prevPopMid = mainC.popoverShown; mainC.popoverShown = { false }
     mainC.finish(rVer3, ok: true,
-                 text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
+                 text: "Got it, no recovery.\n\nOne thing still open: should I dispatch a fix so every verifier gets the safety rule, not only this agent?\nOptions: Yes, fix the verifiers | No",
                  questionStatus: "saved", questionID: "ver-copy-3",
                  supersededQuestionIDs: ["ver-copy-2"])
     let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
+    mainC.finish(rVer3Reword, ok: true,
+                 text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
+                 questionStatus: "saved", questionID: "ver-copy-3b",
+                 supersededQuestionIDs: ["ver-copy-2"])
+    let midTurnRewordKeptOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-3b"
+    mainC.questions = []
     // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
     mainC.lastBanner = nil
     let rVer4 = Run("in-flight-backend", on: host)
@@ -869,7 +876,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.ping(#"{"ts": 1798406000, "resolve_record": "dl-1", "reason": "answered", "answered": "Yes"}"#)
     mainC.finish(rDelay2, ok: true, text: "Deploy canary?\nOptions: Yes | No", questionStatus: "saved", questionID: "dl-2")
     let delayedDidNotSuppressFresh = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "dl-2" && mainC.msgs.last?.options == ["Yes", "No"]
-    // Failed queued chat answer after resolve_record(superseded: true): answerBack must reopen Q2 so user can retry onto Q3
+    // Failed queued chat answer after resolve_record(superseded: true) on an exact repeat: answerBack must reopen Q2 so user can retry onto Q3
     mainC.questions = []; mainC.queue = []
     mainC.finish(Run("qfail-0", on: host), ok: true, text: "Fix verifiers?\nOptions: Yes, fix | No", questionStatus: "saved", questionID: "qf-2")
     let qf2 = mainC.waiting.first!
@@ -878,7 +885,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     responder = { _, _, _ in (["{\"e\":\"done\",\"ok\":false,\"text\":\"usage limit\"}"], 0) }
     mainC.answer(qf2, "Yes, fix", send: true)  // queued because mainC.run != nil
     mainC.ping(#"{"ts": 1798406200, "resolve_record": "qf-2", "reason": "superseded", "superseded": true, "superseded_by": "qf-3"}"#)
-    mainC.finish(rInFlight, ok: true, text: "Still open: fix verifiers?\nOptions: Yes, fix | No",
+    mainC.finish(rInFlight, ok: true, text: "Fix verifiers?\nOptions: Yes, fix | No",
                  questionStatus: "saved", questionID: "qf-3", supersededQuestionIDs: ["qf-2"])
     let queuedFailedReopened = mainC.waiting.contains { $0.id == qf2.id } && mainC.questions.first { $0.id == qf2.id }?.answer == nil
     // Failed queued chat answer when successor has RELABELLED options (Q3 stays open): Q2 must stay closed "(superseded)" instead of reopening beside Q3
@@ -946,7 +953,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
     check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
-          && midTurnSuppressed && backendAlreadyHandled && relabelledDeduped && delayedDidNotSuppressFresh && queuedFailedReopened && relabelledFailedKeptSingleOpen
+          && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledDeduped && delayedDidNotSuppressFresh && queuedFailedReopened && relabelledFailedKeptSingleOpen
           && distinctKept && recoveryDeduped
           && viewsOk && inboxSectionsOk && pingRetiredWithAnswer && l1ChatRetired && changedHits > 0)
     let msgWithOpts = Msg(.greenlight, "Pick one"); msgWithOpts.options = ["a", "b"]
