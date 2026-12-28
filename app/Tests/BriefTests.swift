@@ -80,9 +80,9 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let repeatMorning = c.checkBrief(now: utc(2026, 12, 16, 8, 35), calendar: cal)
     let morningSilent = c.lastBanner == nil
     let morningChatOk = c.msgs.last?.text == "**Morning brief** — Nothing needs you; 4 merged overnight." && c.missed == 1
-    check("brief: morning brief fires at first round even when empty, appends to chat, counts as missed, posts no banner, deduplicates",
+    check("brief: morning brief fires at first round even when empty, appends to chat, counts as missed, posts no banner, deduplicates, spends no budget",
           firedMorning == "morning" && repeatMorning == nil && runnerCalls.count == 1
-          && morningChatOk && morningSilent)
+          && morningChatOk && morningSilent && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
 
     // Mid-day round fires neither brief nor handoff
     c.lastBanner = nil
@@ -128,24 +128,24 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
                               spoken: "Good morning. Nothing needs you; four merged overnight.", empty: true)
     c.voice.on = true; c.voice.hush(); c.voice.lastSpoken = ""  // a reply you cut off earlier doesn't silence the brief
     c.speakBriefs = false
-    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    c.deliverBrief(sample, now: tMorning, calendar: cal)
     let silentWhenSettingOff = c.voice.lastSpoken.isEmpty
     c.speakBriefs = true
-    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    c.deliverBrief(sample, now: tMorning, calendar: cal)
     let spokeWhenSettingOn = c.voice.lastSpoken.contains("four merged overnight")
     let chiefDrewReset = !c.voice.chiefDrew  // next watch/checkIn turn must still draw on stage
     // While voice holds the floor (queued speech from above), a second brief does not cut in
     c.voice.lastSpoken = ""
-    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    c.deliverBrief(sample, now: tMorning, calendar: cal)
     let silentWhenHoldingFloor = c.voice.lastSpoken.isEmpty
     c.voice.hush()  // release floor so Quiet is tested on its own
     c.voice.lastSpoken = ""
     ud.set(true, forKey: "quiet")
-    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    c.deliverBrief(sample, now: tMorning, calendar: cal)
     let silentWhenQuiet = c.voice.lastSpoken.isEmpty
     ud.set(false, forKey: "quiet")
     c.voice.on = false; c.voice.lastSpoken = ""
-    c.deliverBrief(sample, slot: "2026-12-16 08:30", now: tMorning, calendar: cal)
+    c.deliverBrief(sample, now: tMorning, calendar: cal)
     let silentWhenVoiceOff = c.voice.lastSpoken.isEmpty
     c.speakBriefs = false
     check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; resets chiefDrew",

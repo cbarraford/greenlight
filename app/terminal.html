@@ -2338,7 +2338,14 @@ function sniff(p, s, deferRender = false){
       }
     }
   }
-  if (hasBel && (hasOsc ? s.replace(OSC, "") : s).includes("\x07") && !(p === cur?.focus && document.hasFocus())) { p.told &&= p.bell; p.bell = true; if (hasStatus(p)) ping(p, scriptsOn(p.tab.ws) ? "says" : "needs you", paneTitle(p)) }  // codex rings at a turn's end too: where greenlight reads the screen, that reading says which
+  if (hasBel && (hasOsc ? s.replace(OSC, "") : s).includes("\x07") && !(p === cur?.focus && document.hasFocus())) {
+    p.told &&= p.bell; p.bell = true;
+    if (hasStatus(p)) {
+      const read = scriptsOn(p.tab.ws);
+      ping(p, read ? "says" : "needs you", paneTitle(p));
+      if (read && !p.tab.auto && !p.told && p.st !== "work" && !p.endT && !p.askT) { p.st = "idle"; turnEnded(p) }
+    }
+  }  // codex rings at a turn's end too: where greenlight reads the screen, that reading says which
   if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);  // at most twice a second, and once after the last chunk
   else if (!hasStatus(p)) { p.st = ""; p.wait = false; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
   // ponytail: OSC 9/777 only arrive when tmux passes them through (allow-passthrough); the bell and the title always do
@@ -6112,10 +6119,11 @@ var pinged = new Map();
 function ping(p, what, text, why){
   if (p.tab.auto || (p === cur?.focus && document.hasFocus())) return;
   const done = / finished$/.test(what), news = done || what === "says";
-  p.told = !news || (p.bell && p.told);
+  p.told = !!(p.bell && p.told);
   p.bell = true; p.why = why || (done ? "Finished" : "Asking");
   if (news) return;  // before the 10 s limit, so a question right after it still gets through
   if (Date.now() - (pinged.get(p.id) || 0) < 10e3) return;
+  p.told = true;
   pinged.set(p.id, Date.now());
   const ws = wsName(p.tab.ws);
   if (document.hasFocus()) return toast(why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`, {sub: String(text).slice(0, 120), act: ["Show", () => focusPane(p)]});
