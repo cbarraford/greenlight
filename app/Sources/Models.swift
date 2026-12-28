@@ -123,6 +123,7 @@ struct Question: Codable, Identifiable {
     let ping: Bool
     var ts = Date()
     var answer: String? = nil
+    var answeredAt: Date? = nil  // when the user answered this question (for mid-turn repeat checks); optional so old questions.json decodes
     var decisionID: String? = nil  // the backend record for this chat card; optional for older saved questions
     var key: String? = nil  // the workspace a ping is about; greenlight sends {"resolve": key} when it goes stale
     var ws: [String]? = nil  // workspaces it names (`greenlight.py ping --ws`): the dashboard lifts their hexes while it waits. Optional so old questions.json decodes

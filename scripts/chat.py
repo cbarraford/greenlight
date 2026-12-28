@@ -180,6 +180,7 @@ PROMPT = (
     "When you ask a question with a few likely answers, end with one final line: `Options: first | second | third`. "
     "When the whole answer is one count (\"how many PRs are open?\"), add a line `[count: 12 open PRs]`, the number then a few words: "
     "the app hides the line and draws the number large. "
+    "Never repeat an `Options:` line for a question that is already open in this chat; remind in plain prose without `Options:` unless the choices changed. "
     "When the user asks you to reset, clear the context or start over, say a short ok and add a line `[chat: reset]`: the app clears "
     "the conversation after your reply. "
     "Your internal TODO: whenever you accept a request the user hands you (work to drive, a follow-up, a reminder) or make a promise "
@@ -1444,7 +1445,7 @@ def has_request_question():
 
 def clear_stale_question_unlocked():
     """Close a stale or undelivered chat question and drop `asked`, keeping the chat session intact."""
-    decisions.forget_chat(chat=chat_identity())
+    decisions.forget_chat(chat=chat_identity(), reason="stale")
     with contextlib.suppress(OSError):
         os.remove(asked_path())
     TURN["stale_cleared"] = True
@@ -2894,6 +2895,22 @@ def _recorded_worktrees(record_id):
     return {target.get("worktree_id") for target in [rec] + (rec.get("workspaces") or []) if target.get("worktree_id")}
 
 
+def _stale_after_save_reason(forge_current, pending_is_stale, request_snapshot, bound):
+    """Log and describe why a just-saved question failed post-save freshness checks."""
+    if not forge_current:
+        _log_question_stale("save", "forge", "unverified", bound=bound)
+        return "live forge state changed or could not be verified while the previous question was composed"
+    if pending_is_stale:
+        if detail := _stale_pending_detail(request_snapshot):
+            p_label, p_field, p_wid, p_mr, p_bound = detail
+            _log_question_stale("save", "pending", p_field, bound=p_bound, target=p_wid, mr=p_mr)
+            return f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} while the previous question was composed"
+        _log_question_stale("save", "pending", "unknown", bound=bound)
+        return "a pending target changed while the previous question was composed"
+    _log_question_stale("save", "recorded", "missing", bound=bound)
+    return "a merge target could not be recorded while the previous question was composed"
+
+
 def _snapshot_with_shas(snapshot, accepted_shas):
     """Copy `snapshot`, updating head SHA only for targets whose new head the reply itself reported."""
     if not accepted_shas or snapshot is None:
@@ -2934,8 +2951,9 @@ def _check_save_targets(targets, fresh_pool, bound, reply_text, live_shas, quest
 
 
 def _save_reply_question_unlocked(question, request_snapshot, reservation, kind, forge_current, live_worktrees,
-                                  *, reply=None, live_shas=None):
-    """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session."""
+                                  *, reply=None, live_shas=None, superseded_out=None, turn_started=None, answered_id=None):
+    """Persist a fresh pending question if its named targets haven't moved; never wipe the chat session.
+    Returns record_id on save, 'already_answered' if a matching question was answered mid-turn, or False on stale/error."""
     asked = asked_path()
     if request_snapshot is None:
         with contextlib.suppress(OSError):
@@ -2961,32 +2979,27 @@ def _save_reply_question_unlocked(question, request_snapshot, reservation, kind,
             return False
         with contextlib.suppress(OSError):
             os.remove(_stale_reason_path())
-        _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
-        _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         target_ids = [identity[6] if isinstance(identity, tuple) and len(identity) > 6 and identity[6] else name
                       for name, identity in targets.items()]
+        if turn_started and decisions.chat_already_answered(
+            question, chat=chat_identity(), since=turn_started, exclude_id=answered_id, ws=target_ids
+        ):
+            with contextlib.suppress(OSError):
+                os.remove(asked)
+            return "already_answered"
+        _write_private(os.path.join(DIR, QUESTION_DELIVERY + scope_suffix()), reservation[0] if reservation else "pending")
+        _write_private(asked, (os.environ.get("GREENLIGHT_REQUEST", "") + ASKED + question)[-16384:])
         record_id = decisions.asked(question, via="chat", chat=chat_identity(), kind=kind, ws=target_ids, infer_ws=False)
         verify_snapshot = _snapshot_with_shas(request_snapshot, accepted_shas)
         pending_is_stale = stale_pending_question(verify_snapshot)
         unrecorded = bool(live_worktrees and not live_worktrees <= _recorded_worktrees(record_id))
         if not forge_current or pending_is_stale or unrecorded:
-            if not forge_current:
-                _log_question_stale("save", "forge", "unverified", bound=bound)
-                reason = "live forge state changed or could not be verified while the previous question was composed"
-            elif pending_is_stale:
-                if detail := _stale_pending_detail(verify_snapshot):
-                    p_label, p_field, p_wid, p_mr, p_bound = detail
-                    _log_question_stale("save", "pending", p_field, bound=p_bound, target=p_wid, mr=p_mr)
-                    reason = f"target {p_label}'s {_STALE_FIELD_LABEL.get(p_field, p_field)} while the previous question was composed"
-                else:
-                    _log_question_stale("save", "pending", "unknown", bound=bound)
-                    reason = "a pending target changed while the previous question was composed"
-            else:
-                _log_question_stale("save", "recorded", "missing", bound=bound)
-                reason = "a merge target could not be recorded while the previous question was composed"
+            reason = _stale_after_save_reason(forge_current, pending_is_stale, verify_snapshot, bound)
             clear_stale_question_unlocked()
             _mark_question_stale_unlocked(reason)
             return False
+        if record_id and superseded_out is not None:
+            superseded_out.extend(r["id"] for r in decisions.load() if r.get("superseded_by") == record_id)
         return record_id
     except Exception as e:
         with contextlib.suppress(OSError):
@@ -3213,6 +3226,7 @@ class _ChatRequest:
     stale_note: str
     kind: str | None
     reservation: tuple[str, str] | None
+    started_at: float = 0.0
 
     def message(self, engine, sid, key, seen, handoff, image_marker):
         if self.compact:
@@ -3663,12 +3677,22 @@ def _record_reply_unlocked(request, result, question, forge_current, live_target
         answered = decisions.quiet("heard", request.text, chat=chat_identity())
     saved = None
     status = "none"
+    superseded_ids: list[str] = []
     if question:
         live_shas = {wid: ident[3] for wid, ident in live_targets.items() if isinstance(ident, tuple) and len(ident) > 3}
-        saved = _save_reply_question_unlocked(question, request.snapshot, request.reservation, request.kind,
-                                             forge_current, live_targets.keys(),
-                                             reply=result.norm.reply, live_shas=live_shas)
-        status = "saved" if saved else "expired"
+        result_id = _save_reply_question_unlocked(
+            question, request.snapshot, request.reservation, request.kind, forge_current, live_targets.keys(),
+            reply=result.norm.reply, live_shas=live_shas, superseded_out=superseded_ids,
+            turn_started=request.started_at or None,
+            answered_id=answered.get("id") if isinstance(answered, dict) else None,
+        )
+        if result_id == "already_answered":
+            status = "already_answered"
+        elif result_id is not False:
+            saved = result_id
+            status = "saved"
+        else:
+            status = "expired"
     elif os.path.exists(asked_path()):
         os.remove(asked_path())
     norm = result.norm
@@ -3676,6 +3700,8 @@ def _record_reply_unlocked(request, result, question, forge_current, live_target
         norm.pending_done["question_status"] = status
         if saved:
             norm.pending_done["question_id"] = saved
+        if superseded_ids:
+            norm.pending_done["superseded_question_ids"] = superseded_ids
     try:
         remember_exchange(result.engine, session(result.engine), request.prompt, request.text, norm.reply or "", request.kind, saved, answered)
     except OSError:  # Keep the reply, but never compact from the previous turn's stale cache.
@@ -3717,8 +3743,11 @@ def _commit_turn(request, result):
 def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, files=None, reservation=None):
     """Prepare the reserved turn, run the providers and commit only while we still own the chat."""
     stale_note = str(TURN.pop("stale_note", "") or "")
-    if not compact and not files and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values())) and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
+    is_reply = not compact and decisions.reply_of(text).startswith(tuple(decisions.REPLY.values()))
+    if is_reply and not files and (said := decisions.quiet("tick_answer", text)):  # needs no model, so a spent one can't hold it up
         return {"e": "done", "ok": True, "text": said, "context": 0, "window": None, "ms": None}
+    if is_reply:
+        decisions.quiet("retire_delivered_ping", text)  # deliver() succeeded before this turn started: retire on other clients even if this turn later fails
     try:
         ordered, proactive = _chat_candidates(model, effort, compact)
     except subscriptions.ConfigError as exc:
@@ -3740,7 +3769,7 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
             snapshot, stale_note = _prepare_answer(snapshot, text, kind, stale_note)
         request = _ChatRequest(text=text, prompt=prompt, compact=compact, verbose=verbose, stored=stored,
                                guard=watch_for_attachments(), snapshot=snapshot, stale_note=stale_note,
-                               kind=kind, reservation=reservation)
+                               kind=kind, reservation=reservation, started_at=time.time())
         return _commit_turn(request, _run_chat_candidates(ordered, proactive, request))
     except _TurnRejected as exc:
         return _turn_failure(str(exc))

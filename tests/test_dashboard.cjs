@@ -1533,6 +1533,36 @@ test("Runway: what Chief drives is a track, every other goal is one row: stacked
     assert.deepEqual(p._errs, []);
   } finally { await p.close() }
 });
+test("Runway: a question Chief is about to answer is Chief's, in the queue and in Full send too, until it's yours", async page => {
+  const p = await boot(page.context().browser(), {view: "runway"});
+  try {
+    const wait = {...puck("base", "Base", "waiting"), full_send: true, mr: {iid: 1, state: "opened", title: "Part 1", source_branch: "b", target_branch: "main", role: "author"}};
+    const deciding = {...wait, state: "queued", why: "Chief is deciding", full_send_status: "Chief is deciding", deciding: true, sig: "d"};
+    const show = q => p.evaluate(q => { mc.update({ts: 1, scanned: 1, pucks: [q]}) }, q), queued = () => p.evaluate(() => dqAll().length);
+    await show(deciding);
+    assert.equal(await p.textContent(".rwyhead h1"), "Nothing needs you");
+    assert.match(await p.textContent("#main"), /Chief is deciding/);
+    assert.doesNotMatch(await p.textContent("#main"), /Waiting on your answer/);
+    assert.equal(await queued(), 0);
+    assert.deepEqual(await p.evaluate(() => { const q = ui.snap.pucks[0]; return [fsNeeds(q), fsGlyph(q)[2], fsNow(q)] }), [false, "Queued", "Chief is deciding"]);
+    await p.evaluate(() => { ui.view = "fullsend"; render() });
+    await p.click("#fs-base");
+    await p.waitForSelector(".fsans");
+    assert.match(await p.textContent(".fsans"), /Answer in its terminal/, "the question can still be read, and answered in its terminal");
+    assert.equal(await p.locator(".fsans textarea, .fsans input, .needs.fsans").count(), 0, "no answer box while Chief is deciding");
+    await show(wait);
+    await p.waitForSelector(".needs.fsans textarea");
+    await show(deciding);
+    await p.evaluate(() => { ui.view = "runway"; render() });
+    await show(wait);  // half an hour on, parked, or with YOLO off: the snapshot stops saying so
+    assert.equal(await p.textContent(".rwyhead h1"), "One answer needed");
+    assert.equal(await queued(), 1);
+    await show(deciding);
+    await p.evaluate(() => mc.decisions({pings: [{id: "q1", text: "Which one?", options: ["A", "B"], ws: ["base"], ts: 1}]}));
+    assert.equal(await p.textContent(".rwyhead h1"), "One answer needed", "a question that did reach you is yours");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
 test("Runway: a question shows its context and what each answer does, and answering it there, by click, key or in words, calms the page", async page => {
   const text = "Where should a refund go?\n\nStage: Review\nTried: The sandbox took 5 days.\nWhy you: It's a promise to buyers.\n\nIf you pick:\n- To the card: Nothing for the buyer to do.\n- Store credit: Instant, but can't be taken out.\n\nRecommended: it's what buyers expect";
   const ping = {id: "q1", text, options: ["To the card", "Store credit"], ws: ["base"], ts: 1, suggest: {choice: "To the card", count: 0, agree: 0}};
@@ -4563,7 +4593,7 @@ test("full send tips: an agent's bar says who started it, model, handoff, try, w
   assert.deepEqual([old.title, old.status, old.took, old.rows["Started by"]], ["Antigravity on Conflicts", "Finished", "14m", "Auto-run, automatically"], "an attempt names its agent only in its words");
   const hold = await hoverTip(page, laneBar("chief", "Waiting on sibling"));
   assert.deepEqual([hold.title, hold.status, hold.took, hold.text, hold.rows.During, hold.rows.Then], ["Waiting on sibling", "Ended", "12m", "hunk conflict with #566 (verifying)", "Verify", "Verify → Conflicts"]);
-  const mark = await hoverTip(page, ".fsl[data-lane=chief] .fsmk");
+  const mark = await hoverTip(page, ".fsl[data-lane=chief] .fssure");
   assert.deepEqual([mark.title, mark.status, mark.took, mark.rows.Confidence, mark.rows["Decided by"], mark.rows.Model], ["Chief answered for you: dispatch again", "Chief's call", "1h ago", "82%", "Chief, automatically", "Opus 5.5"]);
   const bare = await page.evaluate(() => fsTipOff({title: "Back to Conflicts 2× in 6h", at: 1.8e9, ev: "why"}, {now: 1.8e9}));
   assert.deepEqual([bare.status[2], bare.text], ["Looks off", "why"], "a pin with no bar of its own");
@@ -4698,7 +4728,7 @@ test("full send tips: each lane is one Tab stop, the arrows move along and acros
   await swimTips(page);
   const at = () => page.evaluate(() => [document.activeElement.closest(".fsl")?.dataset.lane, document.activeElement.id]);
   for (const lane of ["stage", "chief", "agents", "ci"]) assert.equal(await page.locator(`.fsl[data-lane=${lane}] [data-tip][tabindex="0"], .fsl[data-lane=${lane}] button:not([tabindex])`).count(), 1, lane + " isn't one Tab stop");
-  await page.focus("#fsw-all"); await page.keyboard.press("Tab");
+  await page.focus("#fsw-all"); await page.keyboard.press("Tab"); assert.equal((await at())[1], "fs-legend"); await page.keyboard.press("Tab");
   const first = await at(); assert.equal(first[0], "stage", "Tab from the zoom didn't reach the first lane");
   let t = await tipOf(page); assert.ok(t && t.inside, "focus didn't open it");
   await page.keyboard.press("ArrowLeft");
@@ -4710,6 +4740,42 @@ test("full send tips: each lane is one Tab stop, the arrows move along and acros
   assert.equal(await tipOf(page), null); assert.deepEqual(await at(), el, "Escape dropped the keys");
   const box = await page.evaluate(() => [document.activeElement.getAttribute("role"), document.activeElement.getAttribute("aria-label"), getComputedStyle(document.activeElement).boxShadow]);
   assert.ok(box[1] && box[0] === "group" && box[2] !== "none", "a focused bar has no name or ring: " + box);
+});
+test("full send lanes: colour says whose turn, which try, what was checked, how sure Chief was and how busy an agent was; the legend is there when asked for", async page => {
+  const m = 60, log = now => { const L = [], st = (t, a, b) => L.push({ts: now - t * m, kind: "stage", summary: `${a} → ${b}`, sha: "a1", ok: true}), ev = (t, x) => L.push({ts: now - t * m, ok: true, sha: "a1", ...x});
+    st(200, "(new)", "3.4 verified/agent"); ev(199, {kind: "dispatch", step: "verified", agent: "claude", summary: "Dispatched claude for verified"});
+    ev(161, {kind: "verify", step: "verified", verdict: "fail", score: 2, ok: false, summary: "Verify fail", detail: "drawer empty", checks: "goal=x,bugs=p,ux=f"});
+    ev(160, {kind: "agent_done", step: "verified", agent: "claude", summary: "claude finished verified", busy: "0123456789"}); st(160, "3.4 verified/agent", "3.1 ci_green/ci");
+    ev(150, {kind: "decided", summary: "Chief answered for you: go on", prob: .88}); ev(120, {kind: "decided", summary: "Chief answered for you: try again", prob: .41});
+    st(130, "3.1 ci_green/ci", "3.4 verified/agent"); st(100, "3.4 verified/agent", "3.4 verified/me"); st(40, "3.4 verified/me", "3.4 verified/reviewers"); return L.reverse().sort((a, b) => b.ts - a.ts) };
+  await swimTips(page, {edit: (p, now) => { p.activity = log(now); p.full_send_since = now - 200 * m; p.agent = {state: "idle"} }});
+  await page.click("#fsw-all");
+  const stage = await page.$$eval(".fsl[data-lane=stage] .fsbar", es => es.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).map(e => [e.className.match(/t-\w+ n\d/)?.[0], e.textContent]));
+  assert.deepEqual(stage.map(x => x[0]), ["t-agents n1", "t-tests n1", "t-agents n2", "t-you n2", "t-wait n2"], "whose turn each part was, and the second try after CI");
+  assert.match(stage[3][1], / 2$/, "the widest part of a second try has its number"); assert.equal(stage[4][1], "Waiting · 40m");
+  assert.equal(await page.$eval(".fsl[data-lane=stage] .t-wait", e => getComputedStyle(e).outlineStyle), "dashed");
+  assert.deepEqual(await page.$$eval(".fscks", es => es.map(e => [...e.children].map(i => i.className).join(""))), ["xpnnnnnf"], "one report, so one set of bars, in the fixed order");
+  const ck = await hoverTip(page, ".fscks");
+  assert.equal(Object.keys(ck.rows).length, 8);
+  assert.deepEqual([ck.rows["Does the job"], ck.rows.Bugs, ck.rows.Security, ck.rows["Look and feel"]], ["Found a problem", "Partly checked", "Not checked by any step yet", "Passed"]);
+  assert.deepEqual(await page.$$eval(".fssure", es => es.map(e => [e.textContent, e.classList.contains("low")])), [["88%", false], ["41%", true]]);
+  const run = await hoverTip(page, ".fsl[data-lane=agents] .fsbar");
+  assert.match(run.rows.Moved, /^Back to .+: /); assert.equal(await page.locator(".fsl[data-lane=agents] .fsbar .fsgo").count(), 1);
+  assert.match(await page.$eval(".fsl[data-lane=agents] .fsfill", e => e.style.background), /linear-gradient/);
+  assert.equal(await page.textContent(".fsl[data-lane=ci] > span"), "Tests");
+  assert.deepEqual(await page.$$eval(".fstotk", es => es.map(e => e.textContent)), ["Agents 1h 10m", "Tests 30m", "You 1h", "Waiting 40m"]);
+  assert.deepEqual(await page.locator(".fsl[data-lane=you] .fsbar").allTextContents(), ["Your turn · 1h"], "Stage and the totals say it was your turn, so the You lane does too");
+  assert.equal(await page.locator(".fsleg").count(), 0, "the legend is hidden until asked for");
+  await page.click("#fs-legend");
+  assert.deepEqual([await page.locator(".fsleg").count(), await page.getAttribute("#fs-legend", "aria-expanded"), await page.evaluate(() => document.activeElement.id)], [1, "true", "fs-legend"]);
+  assert.notEqual(await page.$eval(".fsleg i.t-wait", e => getComputedStyle(e).backgroundColor), "rgba(0, 0, 0, 0)", "legend wait swatch must keep its fill");
+  await page.evaluate(() => renderMain()); assert.equal(await page.locator(".fsleg").count(), 1, "a refresh hides it again");
+  await page.click("#fs-legend"); assert.equal(await page.locator(".fsleg").count(), 0);
+});
+test("full send lanes: a wait for a test machine is Busy, and a run with no record of it is plain blue", async page => {
+  await swimTips(page, {edit: (p, now) => p.activity.unshift({ts: now - 500, kind: "verify", ok: true, summary: "Waiting for test Mac · GUI slot busy"})});
+  const t = await hoverTip(page, laneBar("ci", "Busy") + ":not(.off)"); assert.equal(t.title, "Busy"); assert.match(t.text, /GUI slot busy/);
+  assert.deepEqual([await page.locator(".fsfill.busy").count(), await page.locator(".fsfill").count() > 0, await page.locator(".fscks").count()], [0, true, 0]);
 });
 test("full send tips: whole on a narrow window and at its edges, over the bar when there's no room under it (issue 767)", async page => {
   for (const [width, height] of [[480, 800], [900, 700], [1300, 620]]) {
@@ -4755,7 +4821,7 @@ test("full send: with no workspace picked, every workspace is a lane on one cloc
   assert.equal(await page.textContent(".fsfl[data-fs='plan-e'] .fsfnow"), "Asked you");
   assert.equal(await page.textContent(".fsfl[data-fs='plan-c'] .fsfnow"), "Claude Code · 5m", "Now doesn't say who works on it and for how long");
   assert.match(await page.textContent(".fsfask"), / · \+1 more waiting/);
-  assert.match(await page.textContent("#fs-fsum"), /^2 need you · 5 off in 1 workspace · 1 agent working · 0 waiting for the test Mac · \d+ moves in 6h$/);
+  assert.match(await page.textContent("#fs-fsum"), /^2 need you · 5 off in 1 workspace · 1 agent working · 0 waiting to test · \d+ moves in 6h$/);
   assert.equal(await page.getAttribute("#fsfw-6h", "aria-pressed"), "true", "the window isn't 6h by default");
   assert.deepEqual(await page.$$eval(".fsoff b", es => es.map(e => e.textContent)), ["Sent Claude Code, not Antigravity", "Sent Claude Code, not Antigravity",
     "Back to Conflicts 2× in 6h", "CI pending took 1h 15m, usually 10m", "Waiting for test Mac flipped 4 times in 3m"], "the fleet's cards aren't the workspace's own, worst first");

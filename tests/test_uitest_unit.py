@@ -1333,7 +1333,10 @@ def test_dual_host_seed_writes_decisions_every_reader_can_open(tmp_path):
     out = subprocess.run([sys.executable, "-c", check], cwd=ROOT / "scripts", env={**os.environ, "GREENLIGHT_HOME": str(tmp_path)},
                          capture_output=True, text=True, timeout=30)
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr
-    assert json.loads((tmp_path / "outbox.jsonl").read_text())["key"] == "@dual-host-sync"
+    # decisions.dismiss() in `check` above now broadcasts a 2nd JSONL line (resolve_record) on outbox.jsonl.
+    outbox = [json.loads(ln) for ln in (tmp_path / "outbox.jsonl").read_text().splitlines() if ln.strip()]
+    assert len(outbox) == 2 and outbox[0]["key"] == "@dual-host-sync"
+    assert outbox[1]["dismissed"] is True and outbox[1]["reason"] == "dismissed" and outbox[1]["resolve_record"]
 
 
 def _proc_alive(pid: int) -> bool:

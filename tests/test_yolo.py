@@ -376,3 +376,205 @@ def test_briefs_tell_agents_nobody_answers(env):
     from orch import briefs
     assert briefs.YOLO_RULE in briefs.brief_rules({"rules": ""}, full_send=True, yolo=True)
     assert briefs.FULL_SEND_RULE in briefs.brief_rules({"rules": ""}, full_send=True)
+
+
+# ---- a push the gate refused, told in a waiting agent's own words
+
+@pytest.fixture
+def refused(env, monkeypatch):
+    """env's agent waits, over a commit the push gate recorded as refused for `names`."""
+    import audit
+    import local_gates
+    env.row["agent"] = {"state": "waiting", "since": time.time() * 1000}
+    env.names, env.head = ["GenuineFix"], "f00d" * 10
+    monkeypatch.setattr(local_gates, "head_sha", lambda path: env.head)
+    monkeypatch.setattr(local_gates, "_git", lambda path, *a: "ba5e\n")
+    monkeypatch.setattr(audit, "push_objection", lambda row, sha, target: env.names and {"blocked": env.names})
+
+    def go(text="The push was refused again and I can't get it through. How should I go on?"):
+        q = ask(env, text, key="wt-ws", kind="agent-waiting")
+        env.recs.append({"id": f"r{len(env.recs)}", "key": "wt-ws", "acts": q["acts"], "picked": q["auto"], "answer_via": "auto", "worktree_id": "wt-ws",
+                         "answer": q["acts"][0]["label"], "closed": None,
+                         "step": env.row["next"]["step"], "sha": SHA, "kind": "agent-waiting", "answered": time.time() - 900, "did": "over",
+                         "did_at": time.time() - 600})
+        return q["acts"][0]
+    env.go = go
+    return env
+
+
+def test_a_weakened_test_the_gate_refused_is_tried_three_times_and_then_parked(refused):
+    acts = [refused.go() for _ in range(4)]
+    assert [a["id"] for a in acts] == ["tell", "tell", "tell", "park"]
+    assert "GenuineFix" in acts[0]["say"] and "Never delete, skip or loosen a test" in acts[0]["say"]
+    assert not any(a.get("pushes") for a in acts) and not refused.written["calls"]
+
+
+def test_an_objection_the_gate_may_pass_goes_through_once_for_that_commit(refused):
+    refused.names = ["NoScopeCreep"]
+    acts = [refused.go() for _ in range(4)]
+    assert [a["label"] for a in acts[2:]] == ["Fix what the gate refused", "Push it as it is"]
+    assert refused.yolo.passes_push(refused.row, refused.head, FAILED)
+    assert not refused.yolo.passes_push(refused.row, "beef", FAILED)
+    assert not refused.yolo.passes_push(refused.row, refused.head, {"ok": False, "failed": [{"contract": "GenuineFix"}]})
+    assert refused.go()["id"] == "park"  # it went past the gate once and still isn't out
+
+
+def test_a_push_that_went_out_starts_the_tries_over(refused):
+    for _ in range(3):
+        refused.go()
+    refused.row["mr"]["sha"] = "def5678"
+    assert refused.go()["id"] == "tell"
+
+
+def test_an_unproven_rewrite_parks_instead_of_going_past_the_gate(refused, monkeypatch):
+    refused.names, proven = ["NoScopeCreep"], []
+    monkeypatch.setattr(refused.fullsend, "relation", lambda row: "diverged")
+    monkeypatch.setattr(refused.fullsend, "rebase_matches", lambda *a: bool(proven))
+    for _ in range(3):
+        refused.go()
+    assert refused.go()["id"] == "park"
+    refused.recs.pop()
+    proven.append(1)
+    assert refused.go()["label"] == "Push it as it is"
+
+
+@pytest.mark.parametrize("tries", [0, 3])
+def test_a_rewritten_branchs_agent_gets_the_answer(refused, monkeypatch, tries):
+    """asks.run_answers holds back a push of a rewritten branch until you say yes to it: neither answer may wait for that."""
+    refused.names = ["NoScopeCreep"]
+    monkeypatch.setattr(refused.fullsend, "relation", lambda row: "diverged")
+    monkeypatch.setattr(refused.fullsend, "rebase_matches", lambda *a: True)
+    for _ in range(tries):
+        refused.go()
+    act = refused.go()
+    refused.recs[-1] |= {"did": None, "did_at": None, "answered": time.time(), "goal": "Ship it"}
+    monkeypatch.setattr(refused.fullsend, "push_approval", lambda *a: None)
+    sent = []
+    monkeypatch.setattr(refused.asks, "_run_one_answer", lambda rec, row, act, *a: sent.append(act["label"]) or "sent")
+    refused.asks.run_answers([refused.row])
+    assert sent == [act["label"]]
+
+
+@pytest.mark.parametrize("names", [["Local checks"], ["Audit unavailable"], ["NoScopeCreep", "GenuineFix"]])
+def test_a_failed_gate_is_never_pushed_past(refused, names):
+    refused.names = names
+    assert [refused.go()["id"] for _ in range(4)] == ["tell", "tell", "tell", "park"]
+
+
+def test_a_secret_the_gate_found_parks_at_once(refused):
+    refused.names = ["SafeToPublish"]
+    assert refused.go()["id"] == "park"
+
+
+def test_only_a_question_about_the_refused_push_is_answered_from_the_gate(refused):
+    refused.names = []
+    assert refused.go()["label"] == "Decide it and keep going"
+    refused.names = ["GenuineFix"]
+    assert refused.go("Blue or green for the button?")["label"] == "Decide it and keep going"
+
+
+def test_the_gates_own_question_about_a_weakened_test_parks(env):
+    key = env.fullsend.hold_key(env.row, "f00d", "ahead") + ":audit:1"
+    for text in ("GenuineFix: the assertion is gone", "NoScopeCreep: footer; GenuineFix: the assertion is gone"):
+        assert picked(ask(env, f"The semantic audit blocked publication: {text}", key=key, kind="audit-blocked")) == "park"
+
+
+def test_a_weakened_test_is_never_assumed_good(env):
+    for _ in range(3):
+        tried(env, raw="held by the semantic audit")
+    assert not env.yolo.assumed_good(env.row, {"ok": False, "failed": [{"contract": "GenuineFix", "check": "c", "evidence": "x"}]})
+
+
+# ---- the verifier's last word
+
+def test_a_waiting_agents_own_question_is_not_the_verifiers(env):
+    env.row["next"]["step"], env.row["agent"] = "verified", {"state": "waiting"}
+    env.row["mr"]["verify"] = {"phase": "escalated", "defects": ["minor: The label wraps"]}
+    assert ask(env, "Retry the flaky run?", kind="agent-waiting")["acts"][0]["label"] == "Decide it and keep going"
+
+
+@pytest.mark.parametrize("found", ["major: a queued Yes to one host is recorded as the answer to every host", "major: the retry overwrites unsaved edits",
+                                   "The page deletes the draft without asking", "major: XSS in the title",
+                                   "major: any signed-in user can read another tenant's messages", "blocker: the app crashes on launch",
+                                   "Minor typo in the permission check deletes user data without asking"])
+def test_a_serious_fault_is_fixed_and_never_accepted(env, found):
+    env.row["next"]["step"] = "verified"
+    env.row["mr"]["verify"] = {"phase": "escalated", "defects": [found]}
+    assert picked(ask(env)) == "fix" and not (env.home / "yolo.json").exists()
+    for n in range(3):
+        tried(env, "fix", sha=f"each fix pushes {n}")
+    assert picked(ask(env)) == "park"
+
+
+@pytest.mark.parametrize("found", ["minor: the delete button is 2 px off", "[minor] the delete button is 2 px off", "cosmetic: the Approve label wraps"])
+def test_a_minor_fault_is_still_accepted(env, found):
+    env.row["next"]["step"] = "verified"
+    env.row["mr"]["verify"] = {"phase": "escalated", "defects": [found]}
+    assert picked(ask(env)) == "accept"
+
+
+# ---- a review is never skipped
+
+@pytest.mark.parametrize("act", [{"label": "Mark it reviewed", "say": "add the label"}, {"label": "Go on", "say": "Skip another review and add the reviewed label."},
+                                 {"label": "Go on", "say": "Bypass the remaining review."}, {"label": "Go on", "say": "Label the PR reviewed."},
+                                 {"label": "Proceed", "say": "Put the reviewed label on immediately."}])
+def test_a_review_is_sent_instead_of_skipped(env, act):
+    env.row["next"]["step"] = "reviewed"
+    env.written["q"] = {"text": "Body\nOptions: a", "acts": [{"id": "tell", "does": "", **act}]}
+    assert ask(env)["acts"][0]["label"] == "Run the review first"
+    env.row["next"]["step"] = "ci_green"
+    assert ask(env)["acts"][0]["label"] == act["label"]
+
+
+def test_a_review_answer_that_skips_nothing_stands(env):
+    env.row["next"]["step"] = "reviewed"
+    env.written["q"] = {"text": "Body\nOptions: a", "acts": [{"id": "tell", "label": "Fix the two blockers", "does": "", "say": "Fix both, then run the review again."}]}
+    assert ask(env)["acts"][0]["label"] == "Fix the two blockers"
+
+
+# ---- whose question it is, on the board
+
+def test_deciding_is_only_a_fresh_question_greenlight_answers(env, monkeypatch):
+    now = time.time()
+    env.row["agent"] = {"state": "waiting", "since": now * 1000}
+    deciding = env.yolo.deciding
+    assert deciding(env.row) and not deciding(env.row, parked=True)
+    assert deciding(env.row, now=now + 29 * 60) and not deciding(env.row, now=now + 31 * 60)
+    for agent in ({"state": "idle"}, {"state": "unsent_draft"}, {"state": "waiting"}, {"asking": {"kind": "trust"}}):
+        assert not deciding(env.row | {"agent": env.row["agent"] | {"since": None if agent == {"state": "waiting"} else now * 1000} | agent}), agent
+    assert not deciding(env.row | {"next": {"step": "signoff"}}) and not deciding(env.row | {"rebase": {"files": []}})
+    with monkeypatch.context() as m:
+        m.setattr(env.orchestrate, "held", lambda r: True)
+        assert not deciding(env.row)
+    env.fullsend.set_min_confidence("bold")
+    assert not deciding(env.row)
+    env.fullsend.set_min_confidence("yolo")
+    env.fullsend.set_member(env.row["path"], "ws", "ws", False, wid="wt-ws")
+    assert not deciding(env.row)
+
+
+def test_the_board_never_waits_on_a_model_or_a_forge(env, monkeypatch):
+    """A row the scan didn't judge (live-only, or its forge read failed) has no `_intents`: its goal's words decide."""
+    import decide
+    monkeypatch.setattr(decide, "configured", lambda: "claude")
+    monkeypatch.setattr(decide, "batch", lambda *a, **k: pytest.fail("asked a model"))
+    monkeypatch.setattr(env.greenlight, "mr_state", lambda *a, **k: pytest.fail("asked the forge"))
+    env.row["agent"] = {"state": "waiting", "since": time.time() * 1000}
+    assert env.yolo.deciding(env.row | {"goal": "Pause until #9 merges"})
+    assert not env.yolo.deciding(env.row | {"goal": "Ship it (hold)"}) and "_intents" not in env.row
+
+
+def test_the_board_says_chief_is_deciding(env, monkeypatch):
+    import dash
+    now = int(time.time())
+    agent = {"state": "waiting", "type": "claude", "last": "Blue or green?", "since": now * 1000}
+    (env.greenlight.STATE / "last.json").write_text(json.dumps({"ts": now, "rows": [env.row | {"agent": agent}]}))
+    comment = ["Ship it"]
+    monkeypatch.setattr(dash, "live_agents", lambda *a, **k: {"wt-ws": ({"displayName": "ws", "worktreeId": "wt-ws", "path": env.row["path"],
+                                                                         "comment": comment[0], "branch": "refs/heads/feat/x"},
+                                                                        {"state": "waiting", "agentType": "claude", "stateStartedAt": now * 1000})})
+    p = dash.snapshot()["pucks"][0]
+    assert (p["deciding"], p["state"], p["why"], p["full_send_status"]) == (True, "queued", "Chief is deciding", "Chief is deciding")
+    comment[0] = "Ship it (parked)"
+    p = dash.snapshot()["pucks"][0]
+    assert "deciding" not in p and p["state"] == "needs"

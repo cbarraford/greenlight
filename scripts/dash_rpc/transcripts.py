@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -247,6 +249,33 @@ def transcript_files(path: str) -> list[tuple[Path, str]]:
                 fs.append((st.st_mtime, ep, "codex"))
     fs.extend(_agy_transcript_files(path, cutoff))
     return [(f, kind) for _, f, kind in sorted(fs, key=lambda x: x[0], reverse=True)[:40]]
+
+
+_STAMP = re.compile(rb'"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)[\d.]*(?:Z|\+00:00)"')
+
+
+def busy_string(path: str, t0: float, t1: float) -> str:
+    """How busy an agent's run in ``path`` was: ten digits from its start to its end, 9 its busiest tenth and 0 a silent one.
+
+    Counted from the times its transcript lines carry; "" when they say too little to tell.
+    """
+    if t1 - t0 < 60 or not Path(path).is_dir():
+        return ""
+    bins = [0] * 10
+    try:
+        for f, _ in transcript_files(path):
+            st = f.stat()
+            if st.st_mtime < t0:
+                break  # newest first
+            with f.open("rb") as fh:
+                fh.seek(max(0, st.st_size - (8 << 20)))  # ponytail: the last 8 MB; a run that writes more reads quiet at its start
+                for m in _STAMP.finditer(fh.read()):
+                    t = calendar.timegm(time.strptime(m[1].decode(), "%Y-%m-%dT%H:%M:%S"))
+                    if t0 <= t < t1:
+                        bins[min(9, int((t - t0) / (t1 - t0) * 10))] += 1
+    except (OSError, ValueError):
+        return ""
+    return "" if sum(bins) < 10 else "".join(str(math.ceil(9 * n / max(bins))) for n in bins)
 
 
 def last_said(path: str, limit: int = 700, *, source: DashDataSource | None = None) -> str:

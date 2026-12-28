@@ -515,6 +515,8 @@ def _awaits_push_yes(rec, row, act):
         return False
     if (rec.get("sha"), rec.get("goal")) != ((row.get("mr") or {}).get("sha"), row.get("goal")):
         return False  # stale: _run_one_answer says so
+    if act.get("past_head"):
+        return False  # yolo._refusal checked the rewrite is one the gate takes, and no publish question comes while its refusal stands
     with contextlib.suppress(Exception):  # a checkout that can't be read holds up no other workspace's answer: this one goes out, to the gate
         return fullsend.relation(row) == "diverged" and not fullsend.push_approval(row, local_gates.head_sha(row["path"]))
     return False
