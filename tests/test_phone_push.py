@@ -152,10 +152,13 @@ def test_superseded_question_does_not_rebuzz_phone_and_reminder_pushes_current_i
     tick(now)
     assert [b["question"] for _, _, b in host.sent] == ["q1"]
 
-    # Supersede q1 with q2 (same question re-asked): neither Mac nor phone should re-interrupt
+    # Supersede q1 with q2 (same question re-asked): even if phone_push ticks BEFORE attention.check()
+    # (normal 5s race or during away hours), neither a spurious close nor a duplicate buzz is sent.
     with decisions.book() as recs:
         recs[0]["closed"] = "superseded"
         recs.append(decisions.record("SECRET q1 reworded?", "ping", "w1", ["ws1"], "agent-stalled") | {"id": "q2", "worktree_id": "w1"})
+    tick(now + 30)  # before attention.check() runs
+    assert len(host.sent) == 1
     assert attention.check(now + 60) == []
     tick(now + 60)
     assert len(host.sent) == 1  # no closure and no duplicate buzz
@@ -170,10 +173,26 @@ def test_superseded_question_does_not_rebuzz_phone_and_reminder_pushes_current_i
     with phone_api._devices() as doc:
         assert doc["devices"][0]["push"]["told"] == ["q1+"]
 
-    # Closing q2 takes the notification down once
+    # Closing q2 takes down BOTH q1 (initial push) and q2 (reminder push)
     settle(2)
     tick(now + 180)
-    assert [b["closed"] for _, _, b in host.sent[2:]] == [["q1"]]
+    assert [b["closed"] for _, _, b in host.sent[2:]] == [["q1", "q2"]]
+    with phone_api._devices() as doc:
+        assert "ids" not in doc["devices"][0]["push"]
+
+
+def test_superseded_before_first_push_closes_pushed_id(host):
+    now = time.time()
+    ask(1, key="w1", attention={"why": "blocking", "ts": int(now), "stuck": ["w2"], "origin": "q1"})
+    with decisions.book() as recs:
+        recs[0]["closed"] = "superseded"
+        recs.append(decisions.record("SECRET q1 reworded?", "ping", "w1", [], "agent-stuck") | {"id": "q2"})
+    # q1 was never pushed before being superseded; phone receives q2 and closes q2
+    tick(now + 10)
+    assert [b["question"] for _, _, b in host.sent] == ["q2"]
+    settle(2)
+    tick(now + 20)
+    assert [b["closed"] for _, _, b in host.sent[1:]] == [["q2"]]
 
 
 def test_away_hours_hold_it_until_they_end_and_only_if_it_is_still_open(host):

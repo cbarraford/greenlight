@@ -40,40 +40,37 @@ def _open(row: Row) -> bool:
     return _owner(row) not in OVER and (row.get("mr") or {}).get("state") not in ("merged", "closed")
 
 
-def _waits_on(child: Row, base: Row) -> bool:
-    """child's PR is stacked on base's, or marked as depending on it: its goal says "(after #N)", or GitLab lists it as a blocker."""
+def _dep(child: Row, base: Row) -> str:
+    """How child waits on base: 'hard' (stacked PR or GitLab blocker), 'soft' (goal says '(after #N)'), or ''."""
     if conflict_radar._stacked_on(child, base):
-        return True
+        return "hard"
     iid = (base.get("mr") or {}).get("iid")
     if iid is None or not child.get("project") or child.get("project") != base.get("project"):
-        return False
+        return ""
+    if iid in ((child.get("mr") or {}).get("_blocked_by") or ()):
+        return "hard"
     after = {int(next(g for g in m.groups() if g)) for m in greenlight.AFTER_RE.finditer(child.get("goal") or "")}
-    return iid in after or iid in ((child.get("mr") or {}).get("_blocked_by") or ())
-
-
-def _blocked_now(child: Row, base: Row) -> bool:
-    if _owner(child) == "working":
-        return False
-    if _owner(child) in ("agent", "greenlight") and not conflict_radar._stacked_on(child, base):
-        iid = (base.get("mr") or {}).get("iid")
-        if iid not in ((child.get("mr") or {}).get("_blocked_by") or ()) and greenlight._after_allows(child, child.get("next") or {}):
-            return False
-    return True
+    return "soft" if iid in after else ""
 
 
 def stuck_behind(ids: set[str], rows: list[Row]) -> list[str]:
     """The workspaces that wait on any of `ids`, directly or through one another. One whose agent is still at work isn't stuck yet.
     ponytail: this host's workspaces only; peers' listings don't carry target branches or goals."""
     live = [r for r in rows if r.get("id") and _open(r)]
-    seen, todo, out = set(ids), [r for r in live if r["id"] in ids], []
+    seen, todo, out = set(ids), [r for r in live if r["id"] in ids], set()
     while todo:
         base = todo.pop()
         for r in live:
-            if r["id"] not in seen and _waits_on(r, base):
-                seen.add(r["id"])
+            rid = r["id"]
+            if rid in ids or not (dep := _dep(r, base)):
+                continue
+            if rid not in seen:
+                seen.add(rid)
                 todo.append(r)
-                if _blocked_now(r, base):
-                    out.append(r["id"])
+            if rid not in out and _owner(r) != "working" and (
+                dep == "hard" or _owner(r) not in ("agent", "greenlight") or not greenlight._after_allows(r, r.get("next") or {})
+            ):
+                out.add(rid)
     return sorted(out)
 
 
@@ -132,20 +129,21 @@ def _same_question(a: Row, b: Row) -> bool:
     return all(a.get(f) == b.get(f) for f in ("kind", "step", "mr", "sha"))
 
 
-def _was_sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
+def sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
     """What was sent about this question: on its record, or on the superseded chain it replaced when it was only asked again."""
     att = rec.get("attention")
     if isinstance(att, dict):
         return att
     if not rec.get("key"):
         return None
-    for prev in reversed(recs[:idx]):
+    for i in range(idx - 1, -1, -1):
+        prev = recs[i]
         if prev.get("key") != rec["key"]:
             continue
         if prev.get("closed") != "superseded" or not _same_question(prev, rec):
             return None
         if isinstance(prev.get("attention"), dict):
-            return prev["attention"]
+            return {"origin": prev["id"]} | prev["attention"]
     return None
 
 
@@ -158,11 +156,11 @@ def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, li
     for idx, rec in enumerate(recs):
         if not decisions.is_open(rec) or rec.get("via") != "ping" or rec.get("deadline") or rec.get("kind") not in KNOWN_PING_KINDS:
             continue
-        stuck, sent = stuck_behind(_ids(rec), rows), _was_sent(rec, recs, idx)
-        if sent:
-            rec["attention"] = sent
-            if not sent.get("reminded") and set(stuck) - set(sent.get("stuck") or ()):
-                rec["attention"] = sent | {"reminded": int(now), "stuck": stuck}
+        stuck, prev_sent = stuck_behind(_ids(rec), rows), sent(rec, recs, idx)
+        if prev_sent:
+            rec["attention"] = prev_sent
+            if not prev_sent.get("reminded") and set(stuck) - set(prev_sent.get("stuck") or ()):
+                rec["attention"] = prev_sent | {"reminded": int(now), "stuck": stuck}
                 out.append(rec)
             told = told or _stops_all(rec, mine, elsewhere, now)
         elif stuck:

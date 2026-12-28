@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import attention
 import away
 import decisions
 import diag
@@ -117,9 +118,9 @@ def send(cfg: dict[str, str], to: dict[str, Any], payload: dict[str, Any], colla
     raise NotSent(why, gone=why in GONE)
 
 
-def news(rec: dict[str, Any]) -> str | None:
+def news(rec: dict[str, Any], att: dict[str, Any] | None = None) -> str | None:
     """What a phone is told of this open question: its origin id, `id+` for its reminder, None while it doesn't interrupt you."""
-    sent = rec.get("attention")
+    sent = rec.get("attention") if att is None else att
     if not isinstance(sent, dict):
         return None
     origin = str(sent.get("origin") or rec["id"])
@@ -143,12 +144,14 @@ def tick(devices: Any, now: float | None = None) -> None:
     if not phones or now < _quiet_until or (cfg := settings()) is None:
         return
     hours = away.load()
-    recs = {r["id"]: r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)}
-    open_items = [(n, r["id"]) for r in recs.values() if (n := news(r))]
-    open_origins = {tag.rstrip("+") for tag, _ in open_items} | set(recs)
+    all_recs = decisions.load()
+    open_pings = [(idx, r) for idx, r in enumerate(all_recs) if r.get("via") == "ping" and decisions.is_open(r)]
+    open_items = [(n, r["id"]) for idx, r in open_pings if (n := news(r, attention.sent(r, all_recs, idx)))]
+    open_origins = {tag.rstrip("+") for tag, _ in open_items} | {r["id"] for _, r in open_pings}
     due = [] if away.holds("", now, hours) else open_items
     for d in phones:
-        told = d["push"].get("told") or []
+        told = list(d["push"].get("told") or ())
+        ids = {k: list(v) for k, v in (d["push"].get("ids") or {}).items() if isinstance(v, list)}
         told_set = set(told)
         new = [(tag, rid) for tag, rid in due if tag not in told_set][:MAX_IDS]
         closed = [i for i in told if i.rstrip("+") not in open_origins][:MAX_IDS]  # the rest at the next tick
@@ -157,13 +160,25 @@ def tick(devices: Any, now: float | None = None) -> None:
         with diag.span("phone", op="push", outcome="new" if new else "closed", name_h=diag.h(d["id"])) as sp:
             try:
                 if closed:
-                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": list(dict.fromkeys(i.rstrip("+") for i in closed))}, f"closed {closed[0]}", now)
-                    _note(devices, d, told := [i for i in told if i not in closed])
+                    closed_ids = list(dict.fromkeys(rid for i in closed for rid in (ids.get(i.rstrip("+")) or [i.rstrip("+")])))
+                    send(cfg, d["push"], {"aps": {"content-available": 1}, "host": d["id"], "closed": closed_ids}, f"closed {closed[0]}", now)
+                    told = [i for i in told if i not in closed]
+                    for i in closed:
+                        ids.pop(i.rstrip("+"), None)
+                    _note(devices, d, told, ids)
                 if new:
                     new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
                     send(cfg, d["push"], payload(d["id"], new_ids), new_tags[0] if len(new_tags) == 1 else f"several {new_tags[0]}", now)
                     replaced = {tag.rstrip("+") for tag in new_tags if tag.endswith("+")}
-                    _note(devices, d, [i for i in told if i not in replaced] + new_tags)
+                    for tag, rid in new:
+                        origin = tag.rstrip("+")
+                        pushed = list(ids.get(origin) or ([origin] if origin in told_set else []))
+                        if rid not in pushed:
+                            pushed.append(rid)
+                        if pushed != [origin]:
+                            ids[origin] = pushed
+                    told = [i for i in told if i not in replaced] + new_tags
+                    _note(devices, d, told, ids)
             except NotSent as e:
                 sp["did"] = "gone" if e.gone else "retry"
                 if e.gone:
@@ -172,7 +187,7 @@ def tick(devices: Any, now: float | None = None) -> None:
                     _quiet_until = now + RETRY_SECS
 
 
-def _note(devices: Any, phone: dict[str, Any], told: list[str] | None) -> None:
+def _note(devices: Any, phone: dict[str, Any], told: list[str] | None, ids: dict[str, list[str]] | None = None) -> None:
     """Remember what this phone was told; None: its push token is dead. Left alone if the phone sent a new token meanwhile."""
     with devices(write=True) as doc:
         for d in doc["devices"]:
@@ -181,6 +196,13 @@ def _note(devices: Any, phone: dict[str, Any], told: list[str] | None) -> None:
                     d.pop("push")
                 else:
                     d["push"]["told"] = told
+                    if ids is not None:
+                        live = {t.rstrip("+") for t in told}
+                        kept = {k: v for k, v in ids.items() if k in live and v != [k]}
+                        if kept:
+                            d["push"]["ids"] = kept
+                        else:
+                            d["push"].pop("ids", None)
 
 
 def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
@@ -196,9 +218,23 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
                 continue
             was = d.pop("push", None) or {}
             if tok:
-                told = was["told"] if was.get("token") == tok else [n for r in decisions.load() if decisions.is_open(r) and (n := news(r))
-                                                                      and max(r["attention"].get("ts") or 0, r["attention"].get("reminded") or 0) < time.time() - FRESH_SECS]
-                d["push"] = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told}
+                if was.get("token") == tok:
+                    push: dict[str, Any] = {"token": tok, "topic": topic, "sandbox": sandbox, "told": was["told"]}
+                    if was.get("ids"):
+                        push["ids"] = was["ids"]
+                else:
+                    all_recs = decisions.load()
+                    told, ids, cutoff = [], {}, time.time() - FRESH_SECS
+                    for idx, r in enumerate(all_recs):
+                        if not decisions.is_open(r):
+                            continue
+                        att = attention.sent(r, all_recs, idx)
+                        if att and (n := news(r, att)) and max(att.get("ts") or 0, att.get("reminded") or 0) < cutoff:
+                            told.append(n)
+                            if r["id"] != (origin := n.rstrip("+")):
+                                ids[origin] = [r["id"]]
+                    push = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told} | ({"ids": ids} if ids else {})
+                d["push"] = push
     return True
 
 

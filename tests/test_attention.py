@@ -242,3 +242,26 @@ def test_a_different_question_on_the_same_key_still_interrupts(host):
         recs[0]["closed"] = "superseded"
     host.ask(1, step="verified", sha="bbb")
     assert attention.check(NOW + 60) == ["blocking"]
+
+
+def test_stuck_behind_is_order_independent_when_soft_and_hard_edges_meet():
+    # w3 has actionable review fixes (soft "(after #1)" allowed) AND is hard-stacked on w2 (which waits on w1).
+    # Regardless of row order, w3 is blocked by w2.
+    w1 = row(1, "me")
+    w2 = row(2, "working", on=1)
+    w3 = row(3, "agent", on=2, goal="Ship it (after #1)")
+    assert attention.stuck_behind({"w1"}, [w1, w2, w3]) == ["w3"]
+    assert attention.stuck_behind({"w1"}, [w3, w2, w1]) == ["w3"]
+    assert attention.stuck_behind({"w1", "w2"}, [w2, w1, w3]) == ["w3"]
+    assert attention.stuck_behind({"w1", "w2"}, [w1, w2, w3]) == ["w3"]
+
+
+def test_legacy_attention_record_without_origin_backfills_origin_on_supersede(host):
+    host.scan(row(1), row(2, "me", on=1))
+    host.ask(1)
+    with decisions.book() as recs:
+        recs[0]["attention"] = {"why": "blocking", "ts": int(NOW), "stuck": ["w2"]}  # pre-upgrade shape
+        recs[0]["closed"] = "superseded"
+    host.ask(1)
+    assert attention.check(NOW + 60) == []
+    assert decisions.load()[1]["attention"]["origin"] == "q1"
