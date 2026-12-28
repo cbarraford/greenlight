@@ -618,9 +618,21 @@ def check(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], milestone: d
     return None
 
 
-def step_result(proj: str, step: str, hit: tuple[str, str, Any], name: str, *, gl: Any) -> dict[str, Any]:
+def step_result(
+    proj: str,
+    step: str,
+    hit: tuple[str, str, Any],
+    name: str,
+    *,
+    gl: Any,
+    mr: dict[str, Any] | None = None,
+    ws: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     owner, action, cmd = hit
     out: dict[str, Any] = {"step": step, "owner": owner, "action": action, "cmd": cmd, "lifecycle": name}
+    if step == "merge" and owner == "dependency" and isinstance(mr, dict) and mr.get("_base_mr"):
+        forge = (ws.get("forge") if isinstance(ws, dict) else None) or mr.get("_forge") or mr.get("forge")
+        out["waiting_on"] = {"kind": "merge", "ref": gl.ref(forge, mr["_base_mr"])}
     if step not in BUILTIN:
         stage = next((s for s in gl.lifecycle_doc(proj)["stages"] if s["key"] == step), None)
         if stage and stage.get("phase"):
@@ -634,7 +646,14 @@ def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: Any) -> di
     if PLAN_RE.match(ws["goal"]):
         return {"step": "plan", "owner": "parked", "action": "being planned in the Plan view", "hidden": True}
     if (pause := goal.get("paused_on")) and pause[1] not in ("merged", "closed"):
-        return {"step": "parked", "owner": "parked", "action": f"parked until {gl.ref(ws.get('forge'), pause[0])} merges", "auto": True}
+        dep_ref = gl.ref(ws.get("forge"), pause[0])
+        return {
+            "step": "parked",
+            "owner": "parked",
+            "action": f"parked until {dep_ref} merges",
+            "auto": True,
+            "waiting_on": {"kind": "merge", "ref": dep_ref},
+        }
     if mr and mr["state"] in ("merged", "closed"):
         return None
     if goal["is_parked"]:
@@ -643,7 +662,13 @@ def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: Any) -> di
         snooze and snooze > time.strftime("%Y-%m-%d")
         and (ws.get("_revisit", {}).get("resumes_work") or REVISIT_RE.search(said(ws, mr or {})))
     ):
-        return {"step": "parked", "owner": "parked", "action": f"parked until {snooze}", "auto": True}
+        return {
+            "step": "parked",
+            "owner": "parked",
+            "action": f"parked until {snooze}",
+            "auto": True,
+            "waiting_on": {"kind": "date", "until": snooze},
+        }
     return None
 
 
@@ -700,7 +725,7 @@ def evaluate(ws: dict[str, Any], mr: dict[str, Any] | None, milestone: dict[str,
         return step_result(ws["project"], "no_conflicts", hit, name, gl=gl) | {"cascade": mr["_cascade"]["phase"]}
     for step in pre:
         if hit := gl.check(step, mr, ws, milestone):
-            return step_result(ws["project"], step, hit, name, gl=gl)
+            return step_result(ws["project"], step, hit, name, gl=gl, mr=mr, ws=ws)
     return {
         "step": "merge",
         "owner": "ci",
