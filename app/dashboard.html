@@ -775,7 +775,7 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwyt td{padding:var(--ds-space-8);vertical-align:middle;border-bottom:1px solid var(--ds-border-subtle);color:var(--ds-fg-muted)} .rwyt tbody tr:last-child td{border-bottom:0}
 .rwyt th:nth-child(2){width:120px} .rwyt th.rwyc-done{width:172px} .rwyt th.rwyc-by{width:136px} .rwyt .rwyc-at{width:64px;text-align:right;font-variant-numeric:tabular-nums}
 .rwyparts li:hover{background:var(--ds-element-rest)} .rwyparts li{display:flex;align-items:center;gap:var(--ds-space-8);min-height:28px;padding:0 var(--ds-space-8);border-radius:var(--ds-radius-sm)} .rwyparts li:has([aria-current]){background:var(--ds-element-active)} .rwyparts .rwyname{flex:0 1 auto} .rwyparts .rwyname:not([aria-current]){font:var(--ds-type-body)} .rwyparts .rwysay{flex:1 0 40%;min-width:0} .rwypart{font:var(--ds-type-body);color:var(--ds-fg-muted)}
-.rwyrow.open td{border-bottom:0} .rwyrow.open td,.rwyunder>td{background:var(--ds-bg-surface)} .rwyunder>td{padding-bottom:var(--ds-space-16)}
+.rwyrow.open td{border-bottom:0} .rwyrow.open td,.rwyunder .rwytrail{background:var(--ds-bg-surface)} .rwyunder>td{padding:0;border-bottom:0} .rwyunder .rwytrail{box-sizing:border-box;width:100cqw;padding:var(--ds-space-8) var(--ds-space-8) var(--ds-space-16)} .rwyunder:not(:last-child) .rwytrail{border-bottom:1px solid var(--ds-border-subtle)}  /* in the first cell, and as wide as the table whichever columns it shows */
 .rwyhand{display:none}
 .rwyrow:not(.open):hover td{background:var(--ds-element-rest)}
 .rwyname{display:block;max-width:100%;padding:0;border:0;background:none;font:var(--ds-type-strong);color:var(--ds-fg-default);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border-radius:var(--ds-radius-xs)} .rwyname:focus-visible{outline:none;box-shadow:var(--ds-ring)}
@@ -789,13 +789,12 @@ main.rwymode{background:var(--ds-bg-canvas)}
 .rwytrail{display:flex;flex-direction:column;gap:var(--ds-space-12)} .rwytrail>h2 .btn:first-of-type{margin-left:auto} .rwytrack>.rwytrail{grid-column:1/-1;min-width:0;padding:var(--ds-space-8) 0 var(--ds-space-16)} .rwytrail>h2{display:flex;flex-wrap:wrap;align-items:center;gap:var(--ds-space-8);font:var(--ds-type-label);color:var(--ds-fg-muted)} .open .rwyname{white-space:normal;overflow-wrap:anywhere} .rwytrail>.rwycard{margin-top:0} .rwytrail .fsstripc{margin-bottom:var(--ds-space-8)} .rwytrail .fsnoff{margin-top:var(--ds-space-8)} .rwytrail>.rwyrest{padding-inline:0!important}
 .rwycalls li{display:flex;align-items:center;justify-content:space-between;gap:var(--ds-space-16);padding:var(--ds-space-8) 0;border-bottom:1px solid var(--ds-border-subtle)} .rwycalls li:last-child{border-bottom:0} .rwycalls div{min-width:0} .rwycalls b{display:block;font:var(--ds-type-body);overflow-wrap:anywhere} .rwycalls span{font:var(--ds-type-label);overflow-wrap:anywhere} .rwycalls .btn{flex-shrink:0}
 .rwynone{display:flex;flex-direction:column;align-items:center;gap:var(--ds-space-8);padding:var(--ds-space-48) 0;text-align:center} .rwynone .ic{color:var(--ds-fg-faint)} .rwynone h2{font:var(--ds-type-title-sm)} .rwynone p{font:var(--ds-type-body-copy);color:var(--ds-fg-muted)}
-/* a column with no room folds to nothing but stays a column: an open row spans all five */
-@container (max-width:860px){.rwyt .rwyc-done{width:0!important;padding:0;font-size:0;visibility:hidden} .rwyc-done>*{display:none}}
+@container (max-width:860px){.rwyt .rwyc-done{display:none}}
 @container (max-width:760px){.rwytrack{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 56px 28px;padding-block:var(--ds-space-4)} .rwytrack .rwyline{grid-column:1/-1;grid-row:2;height:20px;margin:0 var(--ds-space-8)} .rwytrack .rwyline i,.rwytrack .rwyline::after{top:8px} .rwytrack .rwyline .d{top:4px} .rwystages{display:none}
   .rwymrow{grid-template-columns:minmax(0,1fr) auto 28px} .rwymrow{padding-block:var(--ds-space-4)} .rwymrow .rwysum{grid-column:1/-1;grid-row:2} .rwymrow time{display:none}}
-@container (max-width:640px){.rwyt .rwyc-at{width:0!important;padding:0;font-size:0;visibility:hidden} .rwytrack .rwyt0{grid-column:1/3} .rwytrack .rwysay{grid-column:1/-1;grid-row:3} .rwytrack.hd>:nth-child(3){visibility:hidden}}  /* names keep their room: the status goes under the line */
+@container (max-width:640px){.rwyt .rwyc-at{display:none} .rwytrack.open .rwyt0{grid-column:1/3} .rwytrack.open .rwysay{grid-column:1/-1;grid-row:3}}  /* an open row says its whole name: its status goes under the line */
 @media (prefers-reduced-motion:reduce){.rwyline .c{transition:none}}
-@container (max-width:520px){.rwyt .rwyc-by{width:0!important;padding:0;font-size:0;visibility:hidden} .rwyc-by>*{display:none} .rwyhand{display:block}}
+@container (max-width:520px){.rwyt .rwyc-by{display:none} .rwyhand{display:block}}
 .fsnone{margin:0;padding:var(--sp-3) 0;font:var(--ds-type-body);color:var(--ds-fg-muted)}
 .fsempty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-2);text-align:center;padding:var(--sp-5)}
 .fsempty .ehx{color:var(--ds-fg-faint)}
@@ -5655,7 +5654,7 @@ function fsCommitRange(ws, b0, mode, nextW0, nextW1, force = false){
   fsApplyRange(ws);
   return true;
 }
-const fsDragOn = d => !!d && d.view === ui.view && !ui.page && (ui.view !== "fullsend" || ui.fsLogOpen) && !!fsLane(d.ws);
+const fsDragOn = d => !!d && d.view === ui.view && !ui.page && (ui.view !== "fullsend" || ui.fsLogOpen) && !!fsLane(d.ws);  // a drag lasts while the lanes it began on are drawn, in the panel or in an open row
 function fsStripDrag(e, ws, mode){  // drag the strip selection or either edge: tracked on window so a mid-drag refresh never drops it
   if (e.button !== 0) return;
   e.preventDefault(); e.stopPropagation();
@@ -6222,7 +6221,7 @@ function rwyGoalEl(g, now, top){  // a goal Chief hasn't got all of: its row, an
   return [h("tr", {class: "rwyrow" + (on ? " open" : ""), onclick: e => { if (!e.target.closest("button, a")) flip() }},
     h("td", {}, h("div", {class: "rwyt0"}, g.ps.length === 1 ? prLink(g.ps[0].mr) : null, h("button", {type: "button", id: name, class: "rwyname", "aria-expanded": String(on), onclick: flip}, g.title), icon(on ? "chevron-down" : "chevron-right", 12)), h("div", {class: "rwysay"}, g.say)),
     h("td", {}, goalPill(g.kind)), h("td", {class: "rwyc-done"}, goalBar(g)), h("td", {class: "rwyc-by"}, goalDrive(g, "th-" + cssId(g.id))), h("td", {class: "rwyc-at"}, g.at ? ago(Math.max(0, now - g.at) / 3600) : "")),
-    on ? h("tr", {class: "rwyunder"}, h("td", {colspan: "5"}, h("div", {class: "rwytrail"}, h("div", {class: "rwyhand"}, goalDrive(g, "to-" + cssId(g.id))),
+    on ? h("tr", {class: "rwyunder"}, h("td", {}, h("div", {class: "rwytrail"}, h("div", {class: "rwyhand"}, goalDrive(g, "to-" + cssId(g.id))),
       many ? h("ul", {class: "rwyparts", "aria-label": "Parts"}, g.ps.map(q => { const pick = () => { ui.rwyPicked = fsTwin(q); renderMain() }; return h("li", {onclick: e => { if (!e.target.closest("a, button")) pick() }}, prSlot(q.mr), h("button", {type: "button", id: "tl-" + cssId(fsTwin(q)), class: "rwyname", "aria-current": q === p ? "true" : null, title: "Show how it got here", onclick: pick}, goalTitle(q)),
         h("span", {class: "rwysay"}, g.part.get(q).say, g.chief.includes(q) ? ", with Chief" : null)) })) : null,
       rwyTrail(p, g, top, true)))) : null];

@@ -2514,6 +2514,9 @@ test("Runway: in a narrow window an open goal still has Hand to Chief, and each 
       assert.deepEqual(await hands(), [id], `one of them at ${width}`);
       assert.deepEqual(await p.$$eval(".rwyparts .rwysay", es => es.map(e => e.scrollWidth <= e.clientWidth)), [true, true], `where each part is, at ${width}`);
       assert.equal(await p.evaluate(() => { const m = document.getElementById("main"); return m.scrollWidth <= m.clientWidth }), true, `no sideways scroll at ${width}`);
+      const [table, trail, name, shown] = await p.evaluate(() => { const w = q => document.querySelector(q).getBoundingClientRect().width; return [w(".rwyt"), w(".rwyunder .rwytrail"), w(".rwyt th"), [...document.querySelectorAll(".rwyt th")].slice(1).reduce((n, e) => n + e.getBoundingClientRect().width, 0)] });
+      assert.ok(Math.abs(table - trail) <= 1, `what a row opened is as wide as the table at ${width}: ${trail} of ${table}`);
+      assert.ok(Math.abs(table - shown - name) <= 1, `the name has all the room the other columns leave at ${width}: ${name} of ${table - shown}`);
     }
     await p.locator(".rwyparts .rwysay").nth(1).click();
     assert.match(await p.textContent(".rwyparts [aria-current=true]"), /m2$/, "anywhere on a part picks it");
@@ -3185,6 +3188,7 @@ test("Runway: at 480px a long answer, title or name wraps inside its card and ro
       await p.click("li.rwytrack .rwyname:has-text('LongGoal')");
       assert.equal(await p.locator(".rwytrail").count(), 1);
       assert.deepEqual(await over(), [], `a goal, ${colorScheme}`);
+      assert.ok(await p.evaluate(() => { const w = q => document.querySelector("li.rwytrack.open " + q).getBoundingClientRect(), line = w(".rwyline"), say = w(".rwysay"); return w(".rwyt0").width > line.width / 2 && say.top >= line.bottom - 1 }), `an open row's whole name has the width, its status is under the line, ${colorScheme}`);
       await p.keyboard.press("Escape");
     }
     await p.click(`.rwycard button:has-text('${long.slice(0, 30)}')`);
