@@ -12736,6 +12736,24 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     const rwyFullText = await rp.textContent(".rwycard");
     assert.ok(rwyFullText.includes(longGoal370), "Runway expanded Goal carries entire >300-char goal");
     for (const f of findings8) assert.ok(rwyFullText.includes(f), `Runway expanded findings include full finding: ${f.slice(0, 40)}`);
+    // Workspace with NO PR and a 180-char goal: Goal row stays visible and whole (never clipped away because title === goal) at 1280 and 900 px
+    const noPrGoal = "NO_PR_GOAL_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. NO_PR_GOAL_END.";
+    assert.ok(noPrGoal.length > 170);
+    const noPrPuck = {...guardPuck, name: "no-pr-ws", path: "/w/no-pr-ws", mr: null, pr_state: "", goal: noPrGoal,
+      agent: {state: "waiting", type: "codex", last: "Audited the scanner.\n\nShould I migrate worker A first?", since: (t0 + 109) * 1000}};
+    const noPrPing = {
+      id: "q-nopr", key: "@ask:no-pr-ws", kind: "agent-waiting", ws: ["no-pr-ws"], ts: t0 + 110,
+      text: `no-pr-ws: Migrate worker A first?\n\nGoal: ${noPrGoal}\nStage: Working (stage 1 of 5)\n\nIts agent says: Should I migrate worker A first?`,
+      options: ["Migrate A first", "Leave it"],
+    };
+    for (const width of [1280, 900]) {
+      await rp.setViewportSize({width, height: 900});
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [noPrPuck, t0 + 109]);
+      assert.ok((await rp.textContent(".rwycard dl")).includes(noPrGoal), `Runway raw card without PR shows whole 180-char Goal at ${width}px`);
+      await rp.evaluate(([p, q, t]) => { mc.update({ts: t, scanned: t, pucks: [p]}); mc.decisions({pings: [q]}) }, [noPrPuck, noPrPing, t0 + 110]);
+      assert.ok((await rp.textContent(".rwycard dl")).includes(noPrGoal), `Runway ping card without PR shows whole 180-char Goal at ${width}px`);
+    }
+    await rp.setViewportSize({width: 1280, height: 900});
     const fencedOnly = "FENCED_OPEN: " + "Detailed audit summary with no question. ".repeat(12) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
     const pFence = {...guardPuck, agent: {...guardPuck.agent, last: fencedOnly, asking: undefined}};
     await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pFence, t0 + 110]);
@@ -12924,6 +12942,19 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   const ovFull = await page.textContent(".acard .ask.full");
   assert.equal(ovFull, list602, "Overview Full question preserves line breaks of a 1-paragraph numbered list");
   await page.click(".acard .open.ans");
+  // Workspace with NO PR and a 180-char goal: Answer Sheet keeps the entire goal in .actx at 1280 and 900 px
+  const sheetNoPrGoal = "SHEET_NO_PR_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. SHEET_NO_PR_END.";
+  assert.ok(sheetNoPrGoal.length > 170);
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 900});
+    await page.evaluate(([p, g]) => {
+      mc.update({ts: 505, scanned: 505, pucks: [{...p, mr: null, pr_state: "", goal: g, agent: {state: "waiting", type: "codex", last: "Should I migrate worker A first?", since: 500_000}}]});
+      mc.asked({name: p.name, kind: "prompt", question: "Should I migrate worker A first?", options: []});
+    }, [guardPuck, sheetNoPrGoal]);
+    assert.ok((await page.textContent(".sheet .actx")).includes(sheetNoPrGoal), `Answer Sheet without PR keeps whole 180-char Goal in .actx at ${width}px`);
+  }
+  await page.setViewportSize({width: 1280, height: 900});
+  await page.evaluate(p => mc.update({ts: 506, scanned: 506, pucks: [p]}), guardPuck);
   // Long single paragraph (>420 chars) ending in inline code question splits cleanly without consuming leading inline code
   const longCodeTail = "LONG_CODE_INTRO: " + "Checked all multi-host snapshots and branch states carefully. ".repeat(8) + "Checks passed. `deploy` or rollback?";
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), longCodeTail), "deploy or rollback?");

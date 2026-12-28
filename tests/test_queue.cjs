@@ -2210,10 +2210,31 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
     options: ["Fix them", "Leave it"],
   };
   await page.evaluate(([p, q, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [q], approvals: []}); window.mc.queue(true) }, [{...guardPuck, agent: {state: "done", type: "codex", last: ""}}, vPingQ, t0 + 120]);
-  await page.click("#dq .dqsel .rwyexp");
+  // Keyboard focus stays on Decision Queue Show more / Show less button across Enter toggles
+  const expBtn = page.locator("#dq .dqsel .rwyexp");
+  const expId = await expBtn.getAttribute("id");
+  await expBtn.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), expId, "Enter on Show more keeps keyboard focus on the button");
+  assert.equal(await expBtn.getAttribute("aria-expanded"), "true");
   const dqxFull = await page.textContent("#dq .dqsel .dqx");
   assert.ok(dqxFull.includes(longGoalQ), "Decision Queue expanded ping carries entire >300-char goal");
   for (const f of findingsQ) assert.ok(dqxFull.includes(f), `Decision Queue expanded ping carries full finding: ${f.slice(0, 40)}`);
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), expId, "Second Enter on Show less collapses and keeps keyboard focus on the button");
+  assert.equal(await expBtn.getAttribute("aria-expanded"), "false");
+
+  // Workspace with NO PR and a 180-char goal keeps the entire goal in Decision Queue .dqctx at 900 and 1280 px
+  const noPrGoalQ = "DQ_NO_PR_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. DQ_NO_PR_END.";
+  assert.ok(noPrGoalQ.length > 170);
+  const noPrPuckQ = {...guardPuck, name: "dq-nopr", path: "/w/dq-nopr", mr: null, pr_state: "", goal: noPrGoalQ,
+    agent: {state: "waiting", type: "codex", last: "Should I migrate worker A first?", since: (t0 + 130) * 1000}};
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 900});
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [noPrPuckQ, t0 + 130]);
+    assert.ok((await page.textContent("#dq .dqsel .dqctx")).includes(noPrGoalQ), `Decision Queue without PR shows whole 180-char Goal at ${width}px`);
+  }
+  await page.setViewportSize({width: 1280, height: 900});
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {

@@ -1242,7 +1242,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .abox .shd .afull,.achat .afull{display:flex;align-items:center;gap:var(--sp-1);padding:0;border:0;background:none;font:inherit;font-size:var(--fs-2);color:var(--text2)} .abox .shd .afull[aria-expanded=true] .ic{transform:rotate(90deg)}
 .abox .afq{font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
 .aqhead{margin:0;font:var(--ds-type-title-sm);letter-spacing:var(--ds-type-title-sm-track);color:var(--ds-fg-default);white-space:pre-wrap;overflow-wrap:anywhere;max-width:68ch}
-.actx,.dqctx{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-default)} .actx{margin-top:var(--ds-space-4)} .ctxl{color:var(--ds-fg-muted);font-weight:400} .ctxv{color:var(--ds-fg-default);font-weight:500}
+.actx,.dqctx{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-12);font:var(--ds-type-caption);color:var(--ds-fg-default);overflow-wrap:anywhere} .actx{margin-top:var(--ds-space-4)} .ctxl{color:var(--ds-fg-muted);font-weight:400} .ctxv{color:var(--ds-fg-default);font-weight:500}
 .sayexp{display:inline-flex;align-items:center;min-height:24px;padding:0 var(--ds-space-8);margin-top:var(--ds-space-2);margin-left:var(--ds-space-4);border:0;border-radius:var(--ds-radius-sm);background:none;color:var(--ds-fg-muted);font:var(--ds-type-label)} .sayexp:hover{background:var(--ds-element-rest);color:var(--ds-fg-default)} .sayexp:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 .aq{margin:0;font-size:var(--fs-4);line-height:var(--lh-4);font-weight:600;white-space:pre-wrap;max-height:40vh;overflow:auto;max-width:68ch}
 .afull summary{display:flex;align-items:center;gap:var(--sp-1);list-style:none;font-size:var(--fs-2);color:var(--text2)}.afull summary::-webkit-details-marker{display:none}.afull[open] summary .ic{transform:rotate(90deg)} .afull .aq{margin-top:var(--sp-2);font-size:var(--fs-3);line-height:var(--lh-3);font-weight:400;color:var(--text2)}
@@ -6264,10 +6264,12 @@ function stageLine(p){
   const label = p.step === "ci_green" && showFixCI(p) ? "CI failed" : forgeSay(p, STEP_NAMES[p.step] || cap(String(p.step).replace(/_/g, " ")));
   return steps.length && i >= 0 && i < steps.length ? `${label} (stage ${i + 1} of ${steps.length})` : label;
 }
+const SHORT_TITLE_MAX = 24;  // only skip repeating Goal when a short title is guaranteed to fit whole on one line
 function wsContextFacts(p, {skipGoal = false, title = ""} = {}){
   if (!p) return [];
   const out = [], goal = String(p.goal || "").trim(), stg = stageLine(p), pr = prStateLine(p);
-  if (!skipGoal && goal && goal.toLowerCase() !== String(title || "").trim().toLowerCase()) out.push(["Goal", goal]);
+  const sameShort = goal.length <= SHORT_TITLE_MAX && goal.toLowerCase() === String(title || "").trim().toLowerCase();
+  if (!skipGoal && goal && !sameShort) out.push(["Goal", goal]);
   if (stg) out.push(["Stage", stg]);
   if (pr) out.push(["PR", pr]);
   return out;
@@ -6297,7 +6299,7 @@ function parseAskSections(parts, skipTitle = ""){
     const flush = () => {
       if (!curKey) return;
       const val = curLines.join("\n").trim();
-      if (normTitle && curKey === "Goal" && val.toLowerCase() === normTitle) return;
+      if (normTitle && curKey === "Goal" && val.length <= SHORT_TITLE_MAX && val.toLowerCase() === normTitle) return;
       if (val) facts.push([curKey, val]);
     };
     for (const l of lines) {
@@ -10562,6 +10564,7 @@ function syncQueue(){
   if (!ui.dq.open) { clearInterval(ui.dqDlTimer); ui.dqDlTimer = null; if (old) old.remove(); return }
   dqRoundSettle();
   const ae = document.activeElement, typing = ae && ae.id === "dq-reply", sel = typing && [ae.selectionStart, ae.selectionEnd];
+  const keepId = ae && ae.id && ae.id.startsWith("dq-more-") && old && old.contains(ae) ? ae.id : "";
   const list = old && old.querySelector(".dqlist"), top = list ? list.scrollTop : 0;
   const fresh = queueEl();
   if (old) { fresh.querySelector(".dqp").style.animation = "none"; old.replaceWith(fresh) } else document.body.append(fresh);
@@ -10575,6 +10578,7 @@ function syncQueue(){
     if (!ui.dqSeen.has(pid)) { ui.dqSeen.add(pid); post({cmd: "pingOpen", id: pid, via: "queue"}) }
   }
   if (typing) keysHere(() => { const i = document.getElementById("dq-reply"); if (i) { i.focus(); try { i.setSelectionRange(sel[0], sel[1]) } catch {} } });
+  else if (keepId) keysHere(() => { const b = document.getElementById(keepId); if (b) b.focus(); else dqFocus() });
   else if (old && old.contains(ae)) keysHere(dqFocus);  // with the keys in the composer, never now: focus() takes them back natively
 }
 function dqKeys(e){
