@@ -2296,6 +2296,18 @@ def test_non_full_send_plain_fallback_includes_goal_stage_pr_and_whole_agent_mes
     assert f"Its agent says: {whole_msg}" in rec["question"]
     assert opening in rec["question"] and closing in rec["question"]
 
+    # Even when raw contained whole_msg, if the model replaces raw with a short question/summary, whole_msg must still appear in rendered text.
+    say["out"] = _reply(
+        question="Proceed?",
+        now="Short summary.",
+        agent="Ready.",
+        answers=[{"id": "leave", "label": "Leave it", "does": "Does nothing."}],
+        confidence=0.9,
+    )
+    sent_model_raw = greenlight.ping(f"{r['name']}: {whole_msg}", key="@model-raw-has-agent", ws=[r["id"]], kind="agent-waiting", dedupe=False)
+    assert sent_model_raw and sent_model_raw.get("asked")
+    assert whole_msg in decisions.load()[-1]["question"], "model summary must not suppress whole_msg just because caller raw included it"
+
     # When _ask_model raises an exception, compose() still falls back to _plain() (never bare raw text without Goal/Stage/PR).
     monkeypatch.setattr(asks, "_ask_model", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("writer crashed")))
     sent_err = greenlight.ping(raw_excerpt, key="@fallback-exc", ws=[r["id"]], kind="agent-waiting", dedupe=False)
@@ -2386,6 +2398,11 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     monkeypatch.setattr(asks, "_do", lambda *a, **kw: did_calls.append(a))
     asks.run_answers([r])
     assert not did_calls and decisions.is_open(decisions.load()[-1]), "fire_deadlines must not settle or run synthesized deadline outside Full send"
+    # Defense-in-depth: even if already settled with answer_via="deadline" and picked=0, run_answers must refuse to run _do
+    with decisions.book() as recs:
+        recs[-1].update(answer="Continue", answer_via="deadline", answered=int(time.time()) - 5, picked=0)
+    asks.run_answers([r])
+    assert not did_calls, "run_answers must refuse to execute a settled synthesized deadline outside Full send"
 
     # Model putting synthesized `leave` first on a non-Full-send ping whose native options are Retry | Split it must also get no deadline
     say["out"] = _reply(
@@ -2421,6 +2438,7 @@ def test_non_full_send_blocks_synthesized_deadlines_and_keeps_tier2_suggest_and_
     assert greenlight.ask_para(kept) == "Should we ship A or B?"
     assert greenlight._closing_question("Long preamble. " + ("detail. " * 80) + "Should we merge now?", 120) == "Should we merge now?"
     assert greenlight._closing_question("Should I use A? " + ("detail. " * 40) + "Tell me which database to delete.", 120) == "Tell me which database to delete."
+    assert greenlight._closing_question("Should I deploy? " + ("detail. " * 40) + "Tests confirm the fix.", 120) == "Should I deploy?"
 
 
 def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(tmp_path, monkeypatch):
