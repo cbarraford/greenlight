@@ -52,23 +52,23 @@ extension Core {
     /// It's one of the open question's own choices, so it answers that. Any other "send …" does what the lit board shows.
     func answersOpen(_ t: String) -> Bool { openChatQuestion?.options.contains { $0.caseInsensitiveCompare(t) == .orderedSame } == true }
     /// Return on "send …": the page sends what it names, with no Chief turn. True: it has the message, and hands it to Chief if it can't.
-    func sendSaid(_ t: String) -> Bool {
+    func sendSaid(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard sendWords(t), files.isEmpty, !answersOpen(t), attached.allSatisfy(\.sent), let b = board?() else { return false }
-        guard !sendAsking else { return true }  // a second Return while the page reads the first
-        sendAsking = true
-        let id = UUID().uuidString
-        var open = true
-        let settle: (String?) -> Void = { [weak self] said in
-            guard let self, open else { return }
-            open = false; self.sendAsking = false
-            guard let said else { return self.submitNow() }
-            self.sent = [Sent(t: t, at: Date())] + self.sent.filter { $0.t != t }.prefix(499)
-            if self.input.trimmingCharacters(in: .whitespacesAndNewlines) == t { self.input = "" }
-            self.msgs.append(Msg(.you, t)); self.msgs.append(Msg(.greenlight, said))
-        }
-        b.sendSay(t, id: id, done: settle)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { settle(nil) }  // a page that hangs doesn't hold the message
+        guard sendAsking == nil else { return true }  // a second Return while the page reads the first
+        let id = UUID().uuidString, by = Date().addingTimeInterval(2)
+        sendAsking = id
+        b.sendSay(t, id: id, by: by) { [weak self] in self?.sendRead(raw, id, $0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.sendRead(raw, id, nil) }  // a page that hangs doesn't hold the message, and won't send it late
         return true
+    }
+    /// The page's answer to it, once: what Chief says, or nil and it's Chief's to read. It goes as it was at Return, whatever the composer has now.
+    func sendRead(_ raw: String, _ id: String, _ said: String?) {
+        guard sendAsking == id else { return }
+        sendAsking = nil
+        guard let said else { return submitNow(raw, []) }
+        took(raw)
+        msgs.append(Msg(.you, raw.trimmingCharacters(in: .whitespacesAndNewlines))); msgs.append(Msg(.greenlight, said))
     }
 }
 

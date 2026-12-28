@@ -309,8 +309,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("runway: nothing ticked sends nothing", calls.isEmpty)
         core.input = "send a"; core.input = "send a now"; core.input = "hello"; core.input = "hello there"
         check("runway: the page hears “send …” as it's typed, and once that it stopped", calls.filter { $0.contains("sendMatch") }.count == 3 && calls.last?.contains("[\"\"]") == true)
-        core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []  // no text left for a late hand-over to Chief
-        let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []
+        core.questions = [Question(text: "Send both?", options: ["Send both", "Hold"], ping: false)]; core.input = ""; calls = []
+        let choice = core.sendSaid("send both"), named = core.sendSaid("send a"); core.questions = []; core.sendAsking = nil  // no late hand-over to Chief
         check("runway: with a question open, its own choice answers it and any other “send …” still goes to the page", !choice && named && calls.filter { $0.contains("sendSay") }.count == 1)
         core.msgs = []; let m = Msg(.greenlight, "Sent 2."); core.msgs = [m]; core.offerSaid = ["o": m.id]
         core.sentBack("o"); let offerGone = core.msgs.isEmpty

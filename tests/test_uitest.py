@@ -2879,7 +2879,7 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         # back at Center's minimum the page can be ~574 wide, an overview (CI run 48039026555)
         assert ui.native_click("dashboard", "#bar .seg button[data-view=list]")["ok"]
         ui.wait_for("dashboard", "document.querySelectorAll('#main .lrow[data-dock]').length >= 2", timeout=10)
-        # Two adjacent rows in the 4-row Queued section: removing `one` keeps the section and its .lsum chip intact, so `below` always slides right under click 2
+        # Two adjacent rows in the 4-row Queued section: removing `one` keeps the section and its .lsum chip intact, so `below` slides up under the pointer
         one, below = ui.eval("dashboard", f"[...document.querySelectorAll('#main .lrow[data-dock]')].map(e => e.dataset.dock).filter(n => {json.dumps(members)}.includes(n)).slice(0, 2)")["result"]
         assert ui.eval("dashboard", "(() => { window.__det = []; addEventListener('click', e => __det.push([e.detail, e.target.closest && e.target.closest('[data-dock]')?.dataset.dock || null]), true); return true })()")["result"]
         assert ui.native_click("dashboard", f'#main .lrow[data-dock="{one}"] .lmain', mods=("cmd",), count=2)["ok"]
@@ -2887,8 +2887,10 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
         fs_wait(home, one, True, "a native double ⌘-click on a List row")
         time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
-        assert ui.eval("dashboard", "__det")["result"] == [[1, one], [2, below]], "click 2 never reached the slid-up row as detail 2"
-        assert fs_members(home) == [one], f"a double ⌘-click sent more than the row aimed at ({below} slid up): {fs_members(home)}"
+        first, *rest = ui.eval("dashboard", "__det")["result"]
+        # click 2 lands on whatever is under the pointer by then: `below`, or what's above it once the board has slid down for the landing strip
+        assert first == [1, one] and len(rest) == 1 and rest[0][0] == 2 and rest[0][1] != one, f"click 2 never reached another spot as detail 2: {[first, *rest]}, {below=}"
+        assert fs_members(home) == [one], f"a double ⌘-click sent more than the row aimed at ({rest[0][1]} was under click 2): {fs_members(home)}"
         print("ok  native double ⌘-click on a List row (Center's narrowest) sends only that row, not the one that slides up")
         give([one])
         fs_wait(home, one, False, "giving it back")

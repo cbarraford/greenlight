@@ -564,6 +564,14 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let submitDrops = mainC.pointed == nil && sshLog.filter { $0.remote.contains("chat.py send") }.count == chatSends
     snap("working")
     let submitNoFire = carryOns == 1
+    // "send …" the page can't read is Chief's as it was at Return: what you typed meanwhile stays a draft, and a late word from the page does nothing
+    mainC.input = "a draft"; mainC.sendAsking = "s1"
+    mainC.sendRead("send the report to Bob", "s1", nil)
+    let sentRaw = sshLog.last { $0.remote.contains("chat.py send") }?.stdin.contains("send the report to Bob") == true && mainC.input == "a draft"
+    let msgsWas = mainC.msgs.count; mainC.sendRead("send the report to Bob", "s1", "Sent.")
+    check("runway: an unread “send …” goes to Chief as it was at Return, and the draft typed since stays", sentRaw && mainC.msgs.count == msgsWas)
+    mainC.input = " send ws-q"; mainC.sendAsking = "s2"; mainC.sendRead(" send ws-q", "s2", "Sent.")
+    check("runway: a “send …” with a leading space stays out of the history, as any message does", mainC.input.isEmpty && mainC.sent.first?.t != "send ws-q" && mainC.msgs.last?.text == "Sent.")
     // a board command dwim does alone while the pointing reply still runs: that reply opens its console but arms nothing (#350 review)
     let unparked = sshOverride
     var pointing: ((String) -> Void)?

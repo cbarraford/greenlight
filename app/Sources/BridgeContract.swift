@@ -699,8 +699,8 @@ struct DashboardJS {
     func dock(_ name: String) { web.callJS("window.mc && mc.dock", [name]) }
     func undock(_ key: String) { web.callJS("window.mc && mc.undock", [key]) }
     func sendMatch(_ text: String) { web.callJS("window.mc && mc.sendMatch", [text]) }
-    func sendSay(_ text: String, id: String, done: @escaping (String?) -> Void) {  // what Chief says about it; nil: not one the page can read
-        web.callJS("window.mc && mc.sendSay", [text, id]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
+    func sendSay(_ text: String, id: String, by: Date, done: @escaping (String?) -> Void) {  // what Chief says about it; nil: not one the page can read, or it got there after `by`
+        web.callJS("window.mc && mc.sendSay", [text, id, by.timeIntervalSince1970 * 1000]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
     }
     func offerPick(_ keys: [String]) { web.callJS("window.mc && mc.offerPick", [keys]) }
     func offerNo() { web.callJS("window.mc && mc.offerNo") }

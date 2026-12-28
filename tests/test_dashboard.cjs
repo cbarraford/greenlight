@@ -3190,6 +3190,23 @@ test("landing strip: one that asks you something shows its question first, and g
   await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
   assert.deepEqual(await fsOps(page), ["on plan-a"]);
 });
+test("landing strip: one with a question from Greenlight goes once that answer is recorded, and stays when it isn't", async page => {
+  const bell = id => page.evaluate(id => mc.bell(1, false, [{id, text: "Redis or Postgres?", options: ["Redis", "Postgres"], ts: 1, ws: ["plan-b"]}]), id);
+  const heard = (id, state) => page.evaluate(([id, state]) => mc.answerState({id, state, ws: ["plan-b"], text: "Redis", why: state === "failed" ? "no host" : null}), [id, state]);
+  const send = async () => {
+    await page.click("#main .cell[data-name='plan-b']", {modifiers: ["Meta"]}); await page.waitForSelector(".sheet .abox");
+    assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
+    await page.waitForTimeout(450); await page.click(".sheet .pchips button >> text=Redis");
+  };
+  await bell("q1"); await send();
+  assert.deepEqual((await posts(page, "answerPing")).map(m => m.id), ["q1"]);
+  await heard("q1", "sending"); await heard("q1", "failed");
+  assert.deepEqual(await fsOps(page), [], "it went though its answer never arrived");
+  await bell("q2"); await send(); await heard("q2", "sending");
+  assert.deepEqual(await fsOps(page), [], "it went before its answer arrived");
+  await heard("q2", "sent");
+  assert.deepEqual(await fsOps(page), ["on plan-b"]);
+});
 test("landing strip: dragging one that asks you something onto it opens its question, and R does too; neither sends it", async page => {
   await fsDrag(page, "#main .cell[data-name='plan-a']"); await page.mouse.up();
   await page.waitForSelector(".sheet .abox"); assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
@@ -3202,6 +3219,45 @@ test("landing strip: R lands the focused hexagon as a ⌘-click does", async pag
   await page.waitForSelector("#strip:not([hidden])"); assert.deepEqual(await fsOps(page), ["on plan-b"]);
   assert.match(await page.textContent(".toast"), /Sent to the Runway/);
 });
+test("landing strip: R on a workspace's own page asks its question first too, and it still goes once answered", async page => {
+  await page.evaluate(() => openPage("plan-a")); await page.waitForSelector("#wp-fullsend");
+  await page.keyboard.press("r"); await page.waitForSelector(".sheet .abox");
+  assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
+  await page.fill(".sheet .abox textarea", "The second one"); await page.keyboard.press("Meta+Enter");
+  await page.evaluate(() => mc.answered({name: "plan-a", ok: true}));
+  await page.waitForFunction(() => __posts.some(m => m.cmd === "fullsend"));
+  assert.deepEqual(await fsOps(page), ["on plan-a"]);
+});
+test("landing strip: R sends the copy the ring is on, not the first of that name", async page => {
+  const twins = ["one", "two"].map((h, i) => ({...puck("same", "Same " + h, "working"), step: "s" + i, project: "acme/" + h, path: "/w/" + h, _runHost: h}));
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), twins);
+  await page.focus("#main .cell[data-name='same'][data-host='two']"); await page.keyboard.press("r");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name, m.host]), [["on", "same", "two"]]);
+});
+test("landing strip: a parked row whose working copy asks opens that copy's question", async page => {
+  const at = (h, x) => ({...puck("same", "Same", "working"), _runHost: h, path: "/w/" + h, ...x});
+  await page.evaluate(ps => { ui.showParked = true; mc.update({ts: 2, scanned: 2, pucks: ps}) }, [at("one", {hidden: true, goal: "Same (parked)"}), {...puck("same", "Same", "waiting"), _runHost: "two", path: "/w/two"}]);
+  await page.evaluate(() => runwaySend([ui.snap.pucks.find(p => p._runHost === "one")]));
+  await page.waitForSelector(".sheet .abox"); assert.match(await page.textContent("#asend-next"), /goes to the Runway once you answer/);
+  assert.equal(await page.evaluate(() => answeringPuck()._runHost), "two");
+});
+test("landing strip: R held down sends one workspace, not the next ones too", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
+  await page.focus("#main .cell[data-name='ws-a']");
+  await page.keyboard.down("r"); await page.keyboard.down("r"); await page.keyboard.down("r"); await page.keyboard.up("r");
+  assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
+test("landing strip: letting go anywhere else sends nothing and the board slides back", async page => {
+  const c = await page.locator("#main .cell[data-name='plan-b']").boundingBox();
+  for (const to of [[c.x + 160, c.y + 260], await page.locator("#dock").boundingBox().then(b => [b.x + b.width / 2, b.y + 200])]) {
+    await page.mouse.move(c.x + c.width / 2, c.y + c.height / 2); await page.mouse.down();
+    await page.mouse.move(to[0] - 20, to[1]); await page.mouse.move(to[0], to[1], {steps: 4});
+    assert.ok(await page.isVisible("#strip")); await page.mouse.up();
+    await page.waitForSelector("#strip", {state: "hidden", timeout: 3000});
+    assert.equal(await page.evaluate(() => document.body.classList.contains("stripon")), false);
+  }
+  assert.deepEqual(await fsOps(page), []);
+});
 test("Tell Chief: “send …” lights what it names and sends it; anything it can't read whole is Chief's", async page => {
   await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [...threeWs, puck("plan-a", "Alpha", "waiting")]);
   const n = t => page.evaluate(t => mc.sendMatch(t), t);
@@ -3213,6 +3269,22 @@ test("Tell Chief: “send …” lights what it names and sends it; anything it 
   assert.match((await page.evaluate(() => mc.sendSay("send ws-a and ws-b", "m1"))).reply, /^Sent 2\./);
   assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
   await page.click("#toast-act"); assert.deepEqual((await posts(page, "sendBack")).map(m => m.id), ["m1"], "the chat never heard of the Undo");
+});
+test("Tell Chief: a word that could mean two things is Chief's to read, never a wider send", async page => {
+  const at = (n, x = {}) => ({...puck(n, n, "working"), step: "s-" + n, ...x});
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), [at("review"), at("all"), at("ws-a", {mr: {iid: 42, state: "opened"}}), at("ws-b", {project: "acme/other", mr: {iid: 42, state: "opened"}})]);
+  for (const t of ["send everything in review", "send all", "send #42"]) assert.equal(await page.evaluate(t => mc.sendSay(t, "m0"), t), null, t);
+  assert.equal(await page.evaluate(() => mc.sendSay("send ws-a", "m0", Date.now() - 1)), null, "one the chat gave up on still went");
+  assert.deepEqual(await fsOps(page), []);
+  assert.match((await page.evaluate(() => mc.sendSay("send ws-a", "m1", Date.now() + 2000))).reply, /^Sent\./);
+});
+test("Chief offers: one that stopped being ready while its page hid the board doesn't go with the rest", async page => {
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), threeWs);
+  const keys = (await posts(page, "offer")).pop().items.map(x => x.key);
+  await page.evaluate(() => openPage("ws-c"));
+  await page.evaluate(ps => mc.update({ts: 3, scanned: 3, pucks: ps}), threeWs.map(p => p.name === "ws-b" ? {...p, goal: "ws-b (parked)", hidden: true} : p));
+  await page.evaluate(k => mc.offerSend(k, "o1"), keys);
+  assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-c"]);
 });
 test("Chief offers: only what needs nothing from you, once; Not now is quiet until something new is ready", async page => {
   const up = (ps, ts) => page.evaluate(s => mc.update(s), {ts, scanned: ts, pucks: ps}), last = async () => (await posts(page, "offer")).pop().items.map(x => [x.name, x.on]), ask = puck("plan-a", "Alpha", "waiting"), count = async () => (await posts(page, "offer")).length;

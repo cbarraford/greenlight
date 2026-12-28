@@ -719,7 +719,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - ⌘-click, R, a drop, "send …" in the chat and Chief's offer all play the same landing: the hex flies to its lane, touches down and rolls to its stage. Several leave one after the other.
   - One that asks you something opens its question instead, and lands once you answer.
   - No hover card opens on a hex that slid under a still pointer.
-  - Reduced motion: nothing flies or slides; the lanes fade in and out (150ms).
+  - Reduced motion: nothing flies or slides; the lanes fade in (150ms).
 - **Offered and named:** a hex Chief offers (§10.17), or one "send …" names, has a 2px `accent.solid` outline just outside its body, drawn once in 260ms. While you type a "send …", the rest dim to 40%. It is its own line; the hover, focus and picked outline is 4px over it, so it still shows.
 - **Dock and park rail:**
   - A workspace is on the floor, in the park rail or in Full send, never in two. Its copies on every host count as one: with one in Full send it is only there, also when it needs you; else with one on the floor it isn't in the rail. "Show parked" moves the rail's hexes to the floor.

@@ -9481,7 +9481,7 @@ document.addEventListener("pointerdown", e => {
     else if (!d.phot && !d.hot && d.unpark) park([d.it], false);  // onto the context dock: it joins the chat, still parked
     if (d.hot && !d.out && !ui.dock.some(x => x.key === d.it.name)) ui.dock.push({key: d.it.name, item: d.it});
     else if (!d.hot && d.out) ui.dock = ui.dock.filter(x => x.key !== d.out);
-    dockSync(); renderPark();  // the drag's sockets go
+    dockSync(); renderPark(); stripSync();  // the drag's sockets go, and the strip
   };
   addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", cancelDrag); addEventListener("blur", cancelDrag); addEventListener("keydown", esc, true);
 });
@@ -9657,7 +9657,7 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   const free = ps.filter(p => !isFS(fsWorker(p)));
   if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
   const asks = o.answered ? [] : free.filter(p => askFirst(fsWorker(p)));
-  if (asks.length) { const ready = free.filter(p => !asks.includes(p)); askNext(asks, ready, o); return {sent: ready.length, asks} }
+  if (asks.length) { const ready = free.filter(p => !asks.includes(p)); askNext(asks.map(fsWorker), ready, o); return {sent: ready.length, asks} }
   const seen = stripSeen(), from = seen ? free.map(p => landFrom(p, o.at)) : [];
   if (seen) { free.forEach(p => LAND.away.add(hexKey(p))); LAND.at = hcPt }
   const sent = fullSend(free.map(p => p.name), true, free), stop = seen ? land(free, from) : () => {};
@@ -9671,8 +9671,8 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
 }
 function runwayFor(name){  // R: the hex, row or page the keys are on. The ring moves on to its neighbour
   const p = puckOf(name); if (!p) return;
-  if (ui.page) return runwaySend([p]);
-  const el = document.activeElement?.closest?.("[data-dock]"), it = el && dkAt(el), ps = it?.members || [p]; hideCard();
+  if (ui.page) return runwaySend([pagePuck() || p]);
+  const el = document.activeElement?.closest?.("[data-dock]"), it = el && dkAt(el), ps = it?.members || [it || p]; hideCard();
   if (!ps.some(q => askFirst(fsWorker(q)))) { if (navMove(1) && el && document.activeElement === el) navMove(-1) }
   runwaySend(ps, {title: it?.members && stackTitle(it)});
 }
@@ -9688,8 +9688,8 @@ function askNext(todo, ready, o){
     if (ready.length) runwaySend(ready, {...o, answered: true});
     return;
   }
+  ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();  // its draw drops a NEXT with no sheet up: set after it
   NEXT = {k: wsKey(p), name: p.name, p, todo: todo.slice(1), ready, o};
-  ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();
   openAnswer(p);
 }
 const nextOut = () => ui.ask[NEXT.k]?.sending || ui.ansd[NEXT.name]?.state === "sending";  // its answer is on the way
@@ -9710,7 +9710,8 @@ function sendNextDrop(){  // after each draw: its sheet was closed, or moved on,
 const OFFER = {no: new Set(), on: new Set(), sent: "[]", lit: null};
 try { OFFER.no = new Set(arr(JSON.parse(localGet("offerNo") || "[]"))) } catch {}
 const offerKeep = () => { OFFER.no = new Set([...OFFER.no].slice(-400)); localSet("offerNo", JSON.stringify([...OFFER.no])) };  // what you kept back, or took back: not offered again
-const offerable = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!pageGoal(p) && !HOLD_RE.test(pageGoal(p)) && !gone(p) && !isParked(p) && !askFirst(p) && !fsNeeds(p);  // yours, with a goal, and nothing on it needs you
+const sendable = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!pageGoal(p) && !HOLD_RE.test(pageGoal(p)) && !gone(p) && !isParked(p);  // yours, with a goal, not held or parked
+const offerable = p => sendable(p) && !askFirst(p) && !fsNeeds(p);  // and nothing on it needs you
 function offerSync(){  // one card while something new is ready; quiet after "Not now" until there is
   if (!ui.snap || ui.page || !shows("hex") || !onBoard()) return;
   const seen = new Set(), ps = shown().filter(p => offerable(p) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))), up = ps.some(p => !OFFER.no.has(wsKey(p)));
@@ -9726,7 +9727,7 @@ function offerMarks(){  // the board's side of the chat: what Chief offers is ou
     el.classList.toggle("offered", ks.some(k => on.has(k))); el.classList.toggle("named", !!lit && ks.some(k => lit.has(k)));
   }
 }
-const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(wsKey(p))) };
+const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(wsKey(p)) && sendable(p)) };  // the card can be older than the board: one held or parked since stays
 const SEND_FILL = new Set("the to runway and please my in on of up all everything them workspaces workspace changes ones that are is".split(" "));
 const SEND_PART = {build: 0, building: 0, review: 1, reviews: 1, check: 2, checks: 2, ci: 2, try: 3, trying: 3, testing: 3, merge: 4, merging: 4};
 function sendNamed(text){  // "send tile-cache and everything in review" → its workspaces, or null when any word is something else: that is Chief's to read
@@ -9735,6 +9736,7 @@ function sendNamed(text){  // "send tile-cache and everything in review" → its
   for (const raw of m[1].toLowerCase().replace(/\btry(ing)? it out\b/g, "try").split(/[\s,]+/)) {
     const w = raw.replace(/[.!?]+$/, ""); if (!w) continue;
     const ps = pool.filter(p => p.name.toLowerCase() === w || p.mr?.iid && [`#${p.mr.iid}`, `!${p.mr.iid}`].includes(w));
+    if (ps.length && (SEND_FILL.has(w) || Object.hasOwn(SEND_PART, w) || new Set(ps.map(fsTwin)).size > 1)) return null;  // a workspace called "review" or "all", or two repos' #42: which one isn't ours to guess
     if (ps.length) ps.forEach(p => hit.add(p));
     else if (Object.hasOwn(SEND_PART, w)) parts.add(SEND_PART[w]);
     else if (!SEND_FILL.has(w)) return null;
@@ -10452,7 +10454,8 @@ function centerKeys(e){  // true: handled
   if (!name || e.shiftKey) return false;
   const act = {b: () => toBasement(name), a: () => answerFor(name), g: () => goalSheet(name), r: () => runwayFor(name)}[k];
   if (!act) return false;
-  e.preventDefault(); act(); return true;
+  e.preventDefault(); if (k !== "r" || !e.repeat) act();  // R moves the ring on: held down, it would send the next ones too
+  return true;
 }
 
 addEventListener("keydown", e => {
@@ -10882,7 +10885,7 @@ window.mc = {
   answerState(r){  // Core.answer: an answer's sending/sent/done (no agent work)/failed/stale, for each workspace it's about
     if (!r || typeof r !== "object" || typeof r.id !== "string") return;
     if (r.state !== "sending") dqWent("q:" + r.id, ANS_BACK.includes(r.state), r.why, r.id, String(r.text || ""));
-    if (r.state !== "sending" && NEXT.id === r.id) sendNextHeard(NEXT.k, !ANS_BACK.includes(r.state));
+    if (r.state !== "sending" && NEXT.k && ui.ansd[NEXT.name]?.id === r.id) sendNextHeard(NEXT.k, !ANS_BACK.includes(r.state));
     if (r.state === "failed") { delete ui.dq.done["q:" + r.id]; dqFailed("q:" + r.id, r.why) }  // it waits again: back in the Decision Queue, not only after a reload
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
@@ -10951,7 +10954,7 @@ window.mc = {
     render();
   },
   sendMatch(text){ const ps = sendNamed(text); OFFER.lit = ps && new Set(ps.map(wsKey)); offerMarks(); return ps ? ps.length : 0 },  // as it's typed in the chat
-  sendSay(text, id){ const ps = sendNamed(text); OFFER.lit = null; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
+  sendSay(text, id, by){ const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
   offerPick(keys){ OFFER.on = new Set(arr(keys)); offerMarks() },
   offerNo(){ for (const x of JSON.parse(OFFER.sent)) OFFER.no.add(x.key); offerKeep(); render() },
   offerSend(keys, id){  // the ones left unticked stay, and aren't offered again

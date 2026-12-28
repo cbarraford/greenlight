@@ -133,7 +133,7 @@ final class Core: ObservableObject {
     @Published var attached: [Attached] = []
     @Published var offer: [RunwayOffer] = []  // what Chief offers to take to the Runway (RunwayOffer.swift), and what you unticked
     @Published var offerOff: Set<String> = []
-    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking = false
+    var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking: String?  // sendAsking: the "send …" the page is reading now
     var board: (() -> DashboardJS?)?  // this window's page
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
     @Published var msgs: [Msg] = [Msg(.note, "Ask me anything about your workspaces.")] {  // init reads the transcript
@@ -1640,15 +1640,21 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
-        if !sendSaid(t) { submitNow() }
+        if !sendSaid(input) { submitNow(input, fs) }
     }
-    func submitNow() {
-        let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
-        guard !t.isEmpty || !fs.isEmpty else { return }
-        newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
-        if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
-        input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
+    /// What Return took goes into the history and out of the composer. Anything typed since stays there, unsent.
+    func took(_ raw: String) {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty && raw.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
+        guard input == raw else { return }
+        input = ""
         if vim { vimKeys.mode = vimStart }
+    }
+    func submitNow(_ raw: String, _ fs: [ChatFile]) {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        newerMessage()  // a newer message, even one dwim answers itself or sends a moment later
+        took(raw)
+        if files.count == fs.count { files = []; fileNote = ""; refused = [] }  // the composer showed them; ones added since stay for the next message
         let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
         if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
