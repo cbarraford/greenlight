@@ -612,6 +612,8 @@ final class UITestServer {
                     "lastKeyWindow": app.lastKeyWindowId ?? "",
                     "dashPuckCount": app.greenlight.pucks.count,
                     "coreBusy": app.greenlight.run != nil,
+                    "runLook": app.greenlight.run.map { RunLook.of($0.steps, now: Date()).rawValue } ?? "",
+                    "runPicked": app.greenlight.run?.picked ?? app.greenlight.msgs.last?.picked ?? -1,
                     "clearing": app.greenlight.clearing,
                     "chatMsgCount": app.greenlight.msgs.count,
                     "lastChatText": app.greenlight.msgs.last?.text ?? "",
@@ -979,6 +981,11 @@ final class UITestServer {
                 if v.on && req["board"] as? Bool == true { v.listening() }
                 if let t = req["text"] as? String { let p = t.components(separatedBy: "\n"); v.heard = p[0]; v.caption = p.count > 1 ? p[1] : "" }
                 done(["ok": true, "on": v.on, "transcript": v.transcript, "captions": v.captions])
+            case "runDemo":  // --to stack|record|strip|parallel|reply|off: the chat as such a run shows it (RunLooks.swift), its steps
+                // backdated, nothing sent; "reply" leaves the run's reply in its place. --look default|phosphor: the chat's look
+                if let l = req["look"] as? String { app.greenlight.voice.look = lookNamed(l) }
+                Self.runDemo(app.greenlight, req["to"] as? String ?? "stack")
+                done(["ok": true])
             case "agePointed":  // --secs N: Chief pointed at its agent N s ago (Core.pointed: the 10-minute cutoff)
                 app.greenlight.pointed?.at = Date(timeIntervalSinceNow: -(req["secs"] as? Double ?? 0))
                 done(["ok": true, "pointed": app.greenlight.pointed != nil])
@@ -1586,6 +1593,36 @@ final class UITestServer {
 extension UITestServer {
     /// One way between floors as the user takes it: ⌘⇧T and ⌘⇧G through the main menu's key equivalents,
     /// a floor bar's go (Center's main window down, the Basement's up), the glance's rows and the palette's actions.
+    static func runDemo(_ c: Core, _ to: String) {
+        if to == "off" { c.run = nil; c.msgs.removeAll { $0.text.hasPrefix("Demo: ") }; return }
+        if to == "reply" {
+            guard let r = c.run else { return }
+            c.msgs.append(r.reply("Demo: they pass, 84 passed and 1 was skipped.", ok: true)); c.run = nil
+            return
+        }
+        if c.run == nil { c.msgs.append(Msg(.you, "Demo: run the UI tests and tell me if they pass")) }
+        // title, command, output, seconds it took (nil: still going), seconds after the last one started
+        let quick: [(String, String, String, Double?, Double)] = [
+            ("Find the branch", "git branch --list 'tab-*'", "tab-bar", 2, 1), ("Look up the PR", "gh pr view 1166", "open, 12 checks", 3, 2.5),
+            ("Read its checks", "gh pr checks 1166", "1 failing", 2, 3.5), ("Check its open questions", "decisions.py list", "", nil, 2.5)]
+        let long = quick.prefix(3) + [("Run the UI tests on the test Mac", "tryout.py run --gates test-ui", "", nil, 2.5)]
+        let (steps, secs): ([(String, String, String, Double?, Double)], Double) = switch to {
+        case "strip": (Array(long), 85)
+        case "parallel": (Array(long) + [("Watch CI", "gh run watch", "", nil, 5), ("Read the log", "tail -n 50 test.log", "no such file", 9, 4)], 60)
+        case "record": (quick.map { ($0.0, $0.1, $0.2, $0.3.map { $0 * 4 }, $0.4 * 4) }, 42)
+        default: (quick, 11)
+        }
+        let r = Run("demo", on: c.chatHost)
+        r.start = Date(timeIntervalSinceNow: -secs)
+        var at = r.start
+        for (i, s) in steps.enumerated() {
+            at += s.4
+            r.steps.append(Step(id: "demo\(i)", title: s.0, detail: s.1, out: s.2, ok: s.3.map { _ in s.2 != "no such file" }, start: at, end: s.3.map { at + $0 }))
+        }
+        r.status = steps.last { $0.3 == nil }?.0 ?? ""
+        c.now = Date(); c.run = r
+    }
+
     func press(_ step: String, app: App) -> String? {
         func key(_ c: String, _ code: UInt16, _ mods: NSEvent.ModifierFlags = [.command, .shift]) {
             guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0, windowNumber: 0,
