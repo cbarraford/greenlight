@@ -182,13 +182,57 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         }
     }
 
+    private func elementFrames(_ e: XCUIElementSnapshot) -> [String: [CGRect]] {
+        var out: [String: [CGRect]] = e.label.isEmpty ? [:] : ["\(e.elementType.rawValue)|\(e.label)": [e.frame]]
+        for child in e.children {
+            out.merge(elementFrames(child), uniquingKeysWith: +)
+        }
+        return out
+    }
+
     /// `readable`, and only for what the top chrome or the bottom tab bar clips after scrolling.
     /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
-    func underBars(top: CGFloat) -> (XCUIAccessibilityAuditIssue) -> Bool {
-        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+    /// On Xcode 27.2, `performAccessibilityAudit` can scroll a scrolled `ScrollView` back to the top
+    /// mid-audit (or report pre-scroll frames against scrolled pixels); when an element's frame shifts
+    /// from its pre-audit snapshot, verify real pixel contrast on both the pre-audit and live frames.
+    func underBars(top: CGFloat) throws -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let preShot = app.screenshot().image
+        let screen = CGRect(origin: .zero, size: preShot.size)
+        let bar = app.tabBars.firstMatch.frame
+        let own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        let preFrames = elementFrames(try app.snapshot())
+        let staticPrefix = "\(XCUIElement.ElementType.staticText.rawValue)|"
+        let anchor: (label: String, y: CGFloat)? = preFrames
+            .filter { $0.key.hasPrefix(staticPrefix) && $0.value.count == 1 && $0.value[0].minY >= top && $0.value[0].maxY <= bar.minY }
+            .sorted { $0.key < $1.key }
+            .first
+            .map { (String($0.key.dropFirst(staticPrefix.count)), $0.value[0].minY) }
+        var liveShot: UIImage?
         return { i in
-            guard fine(i), let e = i.element, !own.contains(e.label) else { return false }
-            return e.frame.minY < top || e.frame.intersects(bar)
+            guard i.auditType == .contrast, let e = i.element, !own.contains(e.label) else { return false }
+            let liveFrame = e.frame
+            let candidates = preFrames["\(e.elementType.rawValue)|\(e.label)"] ?? []
+            let unchanged = candidates.contains { abs($0.minY - liveFrame.minY) <= 1 && abs($0.minX - liveFrame.minX) <= 1 }
+            if unchanged || candidates.isEmpty {
+                let visible = liveFrame.intersection(screen)
+                guard !e.isHittable || (!visible.isEmpty && self.contrast(preShot, visible) >= 4.5) else { return false }
+                return liveFrame.minY < top || liveFrame.intersects(bar)
+            }
+            let delta = anchor.map { self.app.staticTexts[$0.label].firstMatch.frame.minY - $0.y } ?? 0
+            let moved = abs(delta) > 1
+            guard let preFrame = candidates.first(where: { c in
+                abs(c.minX - liveFrame.minX) <= 2 && abs(c.width - liveFrame.width) <= 2 && abs(c.height - liveFrame.height) <= 2
+                    && (!moved || abs((c.minY + delta) - liveFrame.minY) <= 2)
+            }) else { return false }
+            let preVisible = preFrame.intersection(screen)
+            guard preVisible.isEmpty || self.contrast(preShot, preVisible) >= 4.5 else { return false }
+            if moved {
+                let shot = liveShot ?? self.app.screenshot().image
+                liveShot = shot
+                let liveVisible = liveFrame.intersection(screen)
+                guard !e.isHittable || (!liveVisible.isEmpty && self.contrast(shot, liveVisible) >= 4.5) else { return false }
+            }
+            return true
         }
     }
 
