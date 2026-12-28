@@ -23,22 +23,17 @@ struct Loft: View {
         }
         .background(Color.canvas)
         .refreshable { await store.refresh() }
-        .toolbar {
-            if !store.hosts.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink) }
-                        .accessibilityLabel("Hosts")
-                }
-            }
-        }
         .toolbarTitleDisplayMode(.inline)
     }
 
     @ViewBuilder private var content: some View {
         let asked = store.asked
-        Text(title(asked.count)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
-            .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
-            .padding(.bottom, DS.Space.s4)
+        HStack(alignment: .top, spacing: DS.Space.s8) {
+            heading.frame(maxWidth: .infinity, alignment: .leading)
+            Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink).frame(width: 44, height: 44).contentShape(.rect) }
+                .buttonStyle(.plain).accessibilityLabel("Hosts").padding(.trailing, -DS.Space.s12).padding(.top, -DS.Space.s8)
+        }
+        .padding(.bottom, DS.Space.s4)
         if let done = store.done { Done(notice: done) }
         ForEach(store.hosts) { h in
             if let t = h.trouble { TroubleRow(host: h, trouble: t, pair: pair) }
@@ -47,12 +42,35 @@ struct Loft: View {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
         ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
+        Goals { path.append(.goal($0.id)) }
     }
 
-    private func title(_ n: Int) -> String {
-        if n > 0 { return Question.count(n) }
+    private var heading: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s2) {
+            Text(Loft.title(store)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
+                .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+            if let driving { Text(driving).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
+        }
+    }
+
+    private var driving: String? {
+        let goals = store.goals, n = goals.count { $0.driven > 0 }
+        guard n > 0 else { return nil }
+        let zones = Set(store.hosts.compactMap { $0.loft?.confidence })
+        let zone = zones.count == 1 ? zones.first.map { ", " + ($0 == "yolo" ? "YOLO" : $0.capitalized) } ?? "" : ""  // set on the Mac
+        return (n == goals.count ? "Chief is driving \(n == 1 ? "your goal" : "all \(n) goals")" : "Chief is driving \(n) of \(goals.count) goals") + zone
+    }
+
+    /// What the page comes to (DESIGN.md §10.19a). It never says less than a goal under it does, so a host in trouble comes after them.
+    static func title(_ store: Store) -> String {
+        if !store.asked.isEmpty { return Question.count(store.asked.count) }
         if store.loading { return "Checking your hosts" }
-        return store.hosts.contains { $0.trouble != nil } ? "No questions that it knows of" : "Nothing needs you"
+        let goals = store.goals, move = goals.count { $0.kind == .move }, off = goals.count { $0.kind == .off }, needs = goals.count { $0.kind == .needs }
+        if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
+        if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
+        if needs > 0 { return needs == 1 ? "One goal needs you" : "\(needs) goals need you" }  // with no question here: its agent waits, say
+        if store.awaitingGoals { return "Checking your hosts" }  // one could need you with no question sent
+        return store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
     }
 }
 
@@ -98,7 +116,7 @@ private struct VaultTrouble: View {
     }
 }
 
-private struct Done: View {
+struct Done: View {
     @Environment(Store.self) private var store
     let notice: Store.Notice
     var body: some View {
@@ -177,6 +195,7 @@ struct QuestionCard: View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
+            if let s = q.offered { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
             if let note = store.notes[asked.id] { Note(words: note) }
             if open.isEmpty {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
@@ -217,17 +236,18 @@ struct QuestionCard: View {
 /// The amber line above a question: what it holds up, and where.
 struct About: View {
     @Environment(Store.self) private var store
+    @Environment(\.dynamicTypeSize) private var textSize
     let asked: Store.Asked
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Icon("needs-fill", 12)
-            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(2)
+            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(textSize.isAccessibilitySize ? nil : 2)  // a goal's name can be long
         }
         .foregroundStyle(Color.needs)
         .accessibilityElement(children: .combine)
     }
     private var words: String {
-        store.hosts.count > 1 ? "\(asked.q.headline), on \(asked.host.name)" : asked.q.headline
+        store.hosts.count > 1 ? "\(store.headline(asked)), on \(asked.host.name)" : store.headline(asked)
     }
 }
 

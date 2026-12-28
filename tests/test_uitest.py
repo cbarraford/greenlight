@@ -243,6 +243,7 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     r_shot = ui1.screenshot(s_chat, window="dashboard")
     assert r_shot["ok"], r_shot
     assert_png(s_chat)
+    verify_run_looks(ui1, shot_dir)
     # the chat canvas (issue 208 phase 7): no canvas for prose; a typed reply with a table draws it above the transcript and says
     # so under the reply; the header collapses it, and the choice is kept
     st = ui1.state()
@@ -593,6 +594,28 @@ def _typed(ui1: uitest.UITestSession, ws: str) -> dict:
     rows = subprocess.run([*tm, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_path}"], capture_output=True, text=True).stdout
     ids = [i for i, _, d in (r.partition("\t") for r in rows.splitlines()) if os.path.realpath(d) == ws]
     return {i: subprocess.run([*tm, "capture-pane", "-pJ", "-t", i], capture_output=True, text=True).stdout for i in ids}
+
+
+def verify_run_looks(ui: uitest.UITestSession, shot_dir: Path) -> None:
+    """A run's steps (RunLooks.swift): a card stack, a time strip once a step runs long, and a slim strip kept on the reply; a real
+    click on the strip shows the step under it."""
+    n = ui.state()["chatMsgCount"]
+    runs = (("stack", "stack", ()), ("record", "stack", (1, 2)), ("parallel", "strip", (4,)), ("strip", "strip", (3,)), ("reply", "", (3,)))
+    for style, to, look, picks in [("default", *r) for r in runs] + [("phosphor", *r) for r in runs]:
+        if to != "reply":  # a reply ends the run on show
+            assert ui.action("runDemo", to="off", look=style)["ok"]
+        assert ui.action("runDemo", to=to)["ok"]
+        wait_state(ui, lambda s, look=look: s["runLook"] == look and s["runPicked"] == -1, f"the {to} look, {style}")
+        time.sleep(0.5)  # the cards settle (drawer, 320 ms)
+        if picks:  # the strip's middle: on "record" its bars move with the clock, so either of two
+            press(ui, "click:id:runStrip@dashboard")
+            wait_state(ui, lambda s, picks=picks: s["runPicked"] in picks, f"the {to} strip's click picks one of {picks}")
+        shot = shot_dir / f"chat-run-{to}{"" if style == "default" else "-" + style}.png"
+        assert ui.screenshot(shot, window="dashboard")["ok"], shot.name
+        assert_png(shot)
+    assert ui.action("runDemo", to="off", look="default")["ok"]
+    wait_state(ui, lambda s: s["chatMsgCount"] == n and not s["coreBusy"], "the chat as it was")
+    print("ok  a run shows as a card stack, then a time strip whose bars open their step, and its reply keeps the strip")
 
 
 def _wait_typed(ui1: uitest.UITestSession, ws: str, text: str, why: str) -> None:
