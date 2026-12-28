@@ -56,6 +56,26 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           keptBad && reopenedClean && fixedGood && c.roundTimes == [] && c.roundTimesError == nil)
     c.roundTimes = Core.defaultRoundTimes
 
+    let savedKinds = c.alwaysInterrupt
+    c.alwaysInterrupt = ["ci-outage"]; c.alwaysInterruptDraft = "ci-outage, ci outage"; c.commitAlwaysInterrupt()
+    let kindKept = c.alwaysInterrupt == ["ci-outage"] && c.alwaysInterruptDraft == "ci-outage, ci outage"
+        && (c.alwaysInterruptError ?? "").hasPrefix("ci outage isn’t a ping kind") && (c.alwaysInterruptError ?? "").contains("Kept ci-outage")
+    c.syncDeskDrafts(); let kindReopened = c.alwaysInterruptDraft == "ci-outage" && c.alwaysInterruptError == nil
+    c.alwaysInterruptDraft = "Goal, ci-outage"; c.commitAlwaysInterrupt()
+    check("desk settings: an entry that can't be a ping kind is named and nothing is dropped; a valid edit saves",
+          kindKept && kindReopened && c.alwaysInterrupt == ["goal", "ci-outage"] && c.alwaysInterruptError == nil)
+    c.alwaysInterrupt = savedKinds
+    let speech = [appleSpeechProblem(.denied, made: true, available: true), appleSpeechProblem(.authorized, made: false, available: false),
+                  appleSpeechProblem(.authorized, made: true, available: false)]
+    check("dictation: only a refused permission sends you to Privacy & Security; an unknown language and a passing outage say so",
+          appleSpeechProblem(.authorized, made: true, available: true) == nil && speech.map { $0?.contains("Privacy & Security") } == [true, false, false]
+          && speech[1]?.contains("language") == true && speech[1]?.contains("Settings → Chat & voice") == true && speech[2]?.contains("right now") == true)
+    let whisperWas = (ud.string(forKey: "whisperBin"), ud.string(forKey: "whisperModel"))
+    ud.set("/bin/echo", forKey: "whisperBin"); ud.set("/nonexistent/ggml.bin", forKey: "whisperModel")
+    var noModel: String?; transcribe(URL(fileURLWithPath: "/nonexistent/voice.wav"), engine: "whisper") { _, why in noModel = why }
+    ud.set(whisperWas.0, forKey: "whisperBin"); ud.set(whisperWas.1, forKey: "whisperModel")
+    check("dictation: a missing Whisper model is named, not reported as whisper-cli's exit code", noModel?.contains("no Whisper model at /nonexistent/ggml.bin") == true)
+
     // 1. Parsing round times and always-interrupt lists
     check("desk: parseRoundTimes sorts, deduplicates, zero-pads, and ignores invalid entries",
           Core.parseRoundTimesCSV("16:30, 8:30, 00:30, 12:30, 8:30, 25:00, bad, 12:99") == ["00:30", "08:30", "12:30", "16:30"]

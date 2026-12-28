@@ -74,10 +74,13 @@ def fake_gl(path):
     return [{"iid": PRS[head]}] if head in PRS else []
 
 
+EXTRA = {}  # number -> more of its details
+
+
 def fake_details(project, iid, forge="gitlab"):
     state, sha = PRS[iid]
     return {"iid": iid, "state": state, "sha": sha, "target_branch": "main", "_default_branch": "main",
-            "author": {"username": "octo"}}
+            "author": {"username": "octo"}, **EXTRA.get(iid, {})}
 
 
 greenlight.gh, greenlight.gl, greenlight.mr_details = fake_gh, fake_gl, fake_details
@@ -401,3 +404,46 @@ commit(w, "follow-up")
 assert scanner().find_mr(row("updbranch", w))["iid"] == 37
 calls.clear()
 print("ok")
+
+# 14. A name reused after its PR ended, by a branch with no upstream (Greenlight's own worktrees): not that PR's work,
+# commits or not. The same PR merged after the branch was made still is, pushed without an upstream.
+for n, commits in (("again-fresh", 0), ("again-work", 1)):
+    p = workspace(n, commits)
+    git(p, "config", "--unset", f"branch.{n}.merge")
+    PRS.update({n: 40, 40: ("merged", "d" * 40)})
+    EXTRA[40] = {"merged_at": "2024-01-02T03:04:05Z"}
+    assert scanner().find_mr(row(n, p)) is None, n
+    EXTRA[40] = {"closed_at": "2024-01-02T03:04:05Z"}
+    assert scanner().find_mr(row(n, p)) is None, n
+    EXTRA[40] = {"merged_at": "2099-01-02T03:04:05Z"}
+    assert scanner().find_mr(row(n, p))["iid"] == 40, n
+    git(p, "config", f"branch.{n}.merge", f"refs/heads/{n}")  # a merged PR's branch checked out later pushes to it
+    EXTRA[40] = {"merged_at": "2024-01-02T03:04:05Z"}
+    assert scanner().find_mr(row(n, p))["iid"] == 40, n
+
+# 15. A stranger's PR from their fork that shares the branch's name isn't this workspace's; checked out here, it is.
+p = workspace("fix-typo")
+git(p, "config", "--unset", "branch.fix-typo.merge")
+PRS.update({"fix-typo": 41, 41: ("opened", "c" * 40)})
+EXTRA[41] = {"fork": True, "author": {"username": "stranger"}}
+assert scanner().find_mr(row("fix-typo", p)) is None
+PRS[41] = ("opened", git(p, "rev-parse", "HEAD"))
+assert scanner().find_mr(row("fix-typo", p))["iid"] == 41
+EXTRA[41] = {"fork": True}
+PRS[41] = ("opened", "c" * 40)
+assert scanner().find_mr(row("fix-typo", p))["iid"] == 41  # my own fork's
+
+greenlight.gh_open_prs = lambda proj: [
+    {"number": 51, "headRefName": "mine", "isCrossRepository": True, "author": {"login": "octo"}},
+    {"number": 52, "headRefName": "theirs", "isCrossRepository": True, "author": {"login": "stranger"}},
+    {"number": 53, "headRefName": "team", "isCrossRepository": False, "author": {"login": "mate"}}]
+assert greenlight._list_one_project(("github", "octo/app"))[1] == {("octo/app", "mine"): 51, ("octo/app", "team"): 53}
+greenlight.gl_all = lambda path: [
+    {"iid": 61, "source_branch": "theirs", "source_project_id": 9, "target_project_id": 1, "author": {"username": "stranger"}},
+    {"iid": 62, "source_branch": "team", "source_project_id": 1, "target_project_id": 1, "author": {"username": "mate"}}]
+assert greenlight._list_one_project(("gitlab", "octo/app"))[1] == {("octo/app", "team"): 62}
+
+# 16. A branch cut from origin/develop, tracking it: the open develop -> main PR isn't its own.
+p = workspace("feature", track="develop")
+assert greenlight.lookup_branch(row("feature", p)) == ("feature", False)
+assert scanner({("octo/app", "develop"): 50}).find_mr(row("feature", p)) is None

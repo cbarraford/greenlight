@@ -43,7 +43,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import ios  # noqa: E402
-from _gl import repo_config  # noqa: E402
+from _gl import repo_config, state_io  # noqa: E402
 import verify_grade  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -462,9 +462,7 @@ def write_env_file(ws_path: str | Path, extra: dict[str, str] | None = None) -> 
         return {"ok": False, "written": False, "path": str(target), "error": f"{ENV_FILE} exists and isn't Greenlight's: left alone"}
     env = _server_env(cfg, rec, extra)
     body = ENV_MARKER + "\n" + "".join(f"{k}={_env_quote(v)}\n" for k, v in sorted(env.items()))
-    tmp = target.with_name(f".{ENV_FILE}.{os.getpid()}.tmp")
-    tmp.write_text(body)
-    os.replace(tmp, target)
+    state_io.write_private_atomic(target, body)  # the repo's web.env may hold a secret
     return {"ok": True, "written": True, "path": str(target), "env": env, "excluded": _exclude_env_file(root)}
 
 
@@ -514,6 +512,24 @@ def wait_healthy(url: str, timeout: float, interval: float = 0.5, alive: Callabl
         if time.monotonic() - t0 >= timeout:
             return {**last, "ok": False, "tries": tries, "secs": round(time.monotonic() - t0, 2), "error": "timeout"}
         sleep(interval)
+
+
+def explain(health: dict[str, Any], root: str, url: str) -> dict[str, Any]:
+    """Say what a bare "timeout" means: the answer the server gave, or the other port it listens on."""
+    if health.get("error") != "timeout":
+        return health
+    why = f"no healthy answer from {url} after {health.get('secs') or 0:g} s"
+    if health.get("status"):
+        return {**health, "error": f"{why}: it answers HTTP {health['status']}"}
+    found: list[int] = []
+    with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):  # no lsof or tmux: say what we know
+        from dash import ports  # noqa: PLC0415
+
+        found = sorted({port for port, _ in ports(root)})
+    if found:
+        why += (f"; this folder's terminals listen on {', '.join(map(str, found))} instead. Make the server use $PORT, "
+                "or put {port} in web.start in .greenlight.json")
+    return {**health, "error": why}
 
 
 # ---- Dev-server lifecycle (Basement panes via pane.py)
@@ -689,6 +705,7 @@ def start(ws_path: str | Path = ".", timeout: float | None = None, wait: bool = 
             rc_val = _read_rc(rc_path)
             if not health["ok"] and rc_val is not None:
                 health["exit_code"] = rc_val
+            health = explain(health, root, url)
             out["health"], out["ok"] = health, bool(health["ok"])
             sp["healthy"] = bool(health["ok"])
             if not health["ok"]:

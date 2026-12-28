@@ -17,7 +17,7 @@ import phone_api
 import phone_push
 
 TOKEN = "ab" * 32
-NOON = {"enabled": True, "start": 0, "end": 1, "tz": "UTC", "interrupt": [], "at": 1}
+NOON = {"enabled": True, "start": 0, "end": 0, "tz": "UTC", "interrupt": [], "at": 1}  # holds nothing
 
 
 @pytest.fixture
@@ -43,7 +43,7 @@ def host(tmp_path, monkeypatch, key):
         return h.says
     monkeypatch.setattr(phone_push, "_curl", curl)
     with phone_api._devices(write=True) as doc:
-        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": 1, "seen": 1}]
+        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": time.time(), "seen": time.time()}]
     assert phone_push.register(phone_api._devices, "phone1", {"token": TOKEN, "topic": "com.example.app", "sandbox": True})
     return h
 
@@ -86,6 +86,27 @@ def test_several_at_once_are_one_push(host):
     tick()
     [(_, _, body)] = host.sent
     assert body["aps"]["alert"]["body"] == "2 things need your answer." and "question" not in body
+    assert body["questions"] == ["q1", "q2"]  # so the phone can take it down once these are settled
+
+
+def test_every_question_is_in_a_push_and_no_push_takes_anothers_place(host):
+    for n in range(phone_push.MAX_IDS + 5):
+        ask(n)
+    for _ in range(3):
+        tick()
+    batches = [b["questions"] for _, _, b in host.sent]
+    assert [len(b) for b in batches] == [phone_push.MAX_IDS, 5] and len({i for b in batches for i in b}) == phone_push.MAX_IDS + 5
+    assert len({h["apns-collapse-id"] for _, h, _ in host.sent}) == 2
+
+
+def test_closures_past_what_one_push_holds_go_in_the_next(host):
+    ids = [f"q{n}" for n in range(phone_push.MAX_IDS + 10)]
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0]["push"]["told"] = ids
+    for _ in range(3):
+        tick()
+    assert [b["closed"] for _, _, b in host.sent] == [ids[:phone_push.MAX_IDS], ids[phone_push.MAX_IDS:]]
+    assert len({h["apns-collapse-id"] for _, h, _ in host.sent}) == 2  # or Apple drops the first for a phone that's off
 
 
 def test_only_what_blocks_you(host):
@@ -133,15 +154,16 @@ def test_registering(host):
     assert reg()  # the same token: what it was told stays, so q1 is still news
     tick()
     assert len(host.sent) == 1 and host.sent[0][0].startswith("https://api.push.apple.com/")
-    ask(2)
-    assert reg(token="cd" * 32)  # a new one: what's open now is on its screen
+    ask(2, ts=int(time.time()) - 60)
+    ask(4)
+    assert reg(token="cd" * 32)  # a new one: what's open now is on its screen, but what came a moment ago may not be
     tick()
-    assert len(host.sent) == 1
+    assert len(host.sent) == 2 and host.sent[1][2]["questions"] == ["q1", "q4"]
     assert not any([reg(token="../x"), reg(token=None), reg(topic='a"b'), reg(sandbox="no")])
     assert reg(token="")
     ask(3)
     tick()
-    assert len(host.sent) == 1
+    assert len(host.sent) == 2
 
 
 def test_the_signature_is_one_apple_can_check(host, key, tmp_path):
@@ -169,6 +191,12 @@ def test_short_integers_in_a_signature_are_padded():
     assert phone_push._raw_signature(der) == b"\0" + b"\x01" * 31 + b"\xff" * 32
 
 
+@pytest.mark.parametrize("der", [b"", b"\x30\x02", bytes([0x30, 0, 2, 255]) + b"\x01" * 252, b"\xff" * 256])
+def test_another_kind_of_key_is_named_as_the_trouble(der):
+    with pytest.raises(ValueError, match="P-256"):
+        phone_push._raw_signature(der)
+
+
 def test_settings_that_are_missing_or_wrong(host, key):
     def put(push):
         (host.home / "config.json").write_text(json.dumps({"phone": {"enabled": True} | ({"push": push} if push is not None else {})}))
@@ -191,6 +219,21 @@ def test_the_test_push(host, capsys):
     host.says = (403, '{"reason": "InvalidProviderToken"}')
     assert phone_push.test(phone_api._devices) == 1
     assert "InvalidProviderToken" in capsys.readouterr().out
+
+
+def test_a_phone_whose_pairing_ended_gets_no_push(host):
+    ask(1)
+    with phone_api._devices(write=True) as doc:
+        doc["devices"][0]["paired"] -= phone_api.PAIRED_SECS + 1
+    tick()
+    assert host.sent == []
+
+
+def test_a_phone_nobody_allowed_gets_no_push_and_is_named_as_such(host, capsys):
+    got = phone_api.redeem(phone_api.new_code(), "New phone")
+    assert got["pending"]
+    assert phone_push.test(phone_api._devices) == 1
+    assert f"New phone: not sent, it isn't allowed yet; run phone_api.py allow {got['device']}" in capsys.readouterr().out
 
 
 def test_curl_gets_everything_on_stdin(tmp_path, monkeypatch):

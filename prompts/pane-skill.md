@@ -24,6 +24,9 @@ gl_pane run --direction down --wait --timeout 180 --json -- make test
 # Send input to a sibling pane
 gl_pane send <session_or_pane_id> --text "rs" --enter --json
 
+# Press keys in a sibling pane (tmux key names)
+gl_pane key <session_or_pane_id> Down Enter --json
+
 # Read unwrapped scrollback from a sibling pane
 gl_pane capture <session_or_pane_id> --lines 300 --unwrap --json
 
@@ -35,6 +38,10 @@ gl_pane status --state working --app claude
 gl_pane status --state blocked --kind question --app claude --msg "Need API key to continue"
 gl_pane status --state done --app claude --msg "Tests passing"
 ```
+
+## Chief only
+
+`pane app …` (list, show, open, split, close and rename tabs on the user's screen) and `pane on HOST …` (terminals on another host) go through the Mac app and work only inside a Chief reply. From any other agent they fail.
 
 ## Guidelines
 

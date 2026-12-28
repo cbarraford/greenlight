@@ -3,17 +3,6 @@ import Combine
 import Foundation
 import WebKit
 
-func floatPanel(_ size: NSSize) -> NSPanel {
-    let w = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    w.isOpaque = false
-    w.backgroundColor = .clear
-    w.hasShadow = true
-    w.isReleasedWhenClosed = false
-    w.hidesOnDeactivate = false
-    return w
-}
-
-
 /// Once, on the first launch where the main Center keeps its own pick (centerOnly): it starts on the one it shared with its Basement
 /// (termOnly0). Saved as an array, [] for all projects, so a key never written stays tellable from All.
 func seedCenterPick(_ d: UserDefaults) {
@@ -341,7 +330,7 @@ extension App {
         return out
     }
 
-    /// Canonical relaunch ID for any tracked window, or `nil` for transient panels (palette, orb, hover tooltip, ride).
+    /// Canonical relaunch ID for any tracked window, or `nil` for transient panels (palette, hover tooltip, ride).
     func sessionWinId(for w: NSWindow?) -> String? {
         guard let w else { return nil }
         return trackedWindows().first { $0.w === w }?.id
@@ -768,22 +757,30 @@ extension App {
         var fsHosts = [NSWindow]()
         var toMinimize = [NSWindow]()
         var prevWin: NSWindow? = nil
+        /// macOS pulls a window that hangs off the screen onto it as it first shows: put it back where it was left.
+        func show(_ w: NSWindow, _ order: () -> Void) {
+            let f = w.frame
+            order()
+            if w.frame != f { w.setFrame(f, display: false) }
+        }
 
         for id in frontToBack.reversed() {
             guard let w = liveWindows[id], let ws = byId[id] else { continue }
             if uitest { w.ignoresMouseEvents = true }
             if ws.miniaturized {
-                w.orderBack(nil)
+                show(w) { w.orderBack(nil) }
                 if ws.zoomed && !w.isZoomed { w.zoom(nil) }
                 toMinimize.append(w)
                 continue
             }
-            if let prev = prevWin {
-                w.order(.above, relativeTo: prev.windowNumber)
-            } else if uitest {
-                w.orderBack(nil)
-            } else {
-                w.orderFront(nil)
+            show(w) {
+                if let prev = prevWin {
+                    w.order(.above, relativeTo: prev.windowNumber)
+                } else if uitest {
+                    w.orderBack(nil)
+                } else {
+                    w.orderFront(nil)
+                }
             }
             prevWin = w
             if ws.fullScreen {
@@ -847,7 +844,6 @@ extension App {
                             cur.guest.setFrame(cur.frame, display: true)
                             self.presentWindow(cur.guest)
                         }
-                        self.syncOrbs()
                     }
                     self.pendingFSHosts.removeAll()
                     self.pendingMinimize.removeAll()
@@ -863,7 +859,6 @@ extension App {
         if !uitest && !selftest && devDir == nil && !windowLoaded && snap.mainVisible && !upstairs {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in _ = self?.window }
         }
-        syncOrbs()
         tick()
 
         // Allow saving once the initial launch layout has settled (full-screen restores clear this in didEnterFullScreenNotification)

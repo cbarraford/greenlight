@@ -337,6 +337,8 @@ try:
     greenlight.orca = orca_two
     wt_b = dash.waiting_term("fix-ci", wid="/repo-b/fix-ci")
     assert not isinstance(wt_b, str) and wt_b[0]["worktreeId"] == "/repo-b/fix-ci" and wt_b[2] == "%2", wt_b
+    # by its name alone neither is picked: an answer must not reach the other repo's agent
+    assert "more than one workspace here is named fix-ci" in dash.waiting_term("fix-ci")
 finally:
     dash.live_agents = orig_live
 

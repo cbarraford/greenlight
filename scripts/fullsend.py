@@ -6,7 +6,7 @@ you held, a forge or repo that requires a human approval, a call Chief isn't sur
     fullsend.py on <workspace>             hand a workspace to Chief (name, card key or worktree path)
     fullsend.py off <workspace>            give it back: Chief stops driving it; its agent and work stay
     fullsend.py list [--json]              the workspaces in full send
-    fullsend.py integrate --full-send-generation G --head SHA   update a repeatedly conflicting branch under forge policy
+    fullsend.py integrate --full-send-generation G --head SHA   update a conflicting branch under forge policy
     fullsend.py config [--model M] [--effort E] [--min-confidence V]   print (or change) the full-send model and confidence threshold, as JSON
 
 $GREENLIGHT_HOME/fullsend.json: {"members": {<worktree path>: {"name", "card", "since", "prev_steward"}}}.
@@ -320,27 +320,28 @@ def _rebase_done(record, row):
     return bool(orig and mr_sha != orig)
 
 
+def is_over(key, entry, row):
+    """A member whose work is over, given the scan row at its path (None when the scan has none). See prune()."""
+    import greenlight  # noqa: PLC0415
+
+    if row is not None:
+        return (
+            (row.get("mr") or {}).get("state") in ("merged", "closed")
+            or bool(greenlight.PARKED_RE.search(row.get("goal") or row.get("comment") or ""))
+            or not _same(entry, row.get("id"), _branch(row))
+        )
+    return bool(entry.get("local", True)) and not os.path.exists(key)
+
+
 def prune(rows):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
-    import greenlight  # noqa: PLC0415
-
     by_path = {norm(r.get("path")): r for r in rows if r.get("path")}
-
-    def over(k, v):
-        r = by_path.get(k)
-        if r is not None:
-            return (
-                (r.get("mr") or {}).get("state") in ("merged", "closed")
-                or bool(greenlight.PARKED_RE.search(r.get("goal") or r.get("comment") or ""))
-                or not _same(v, r.get("id"), _branch(r))
-            )
-        return bool(v.get("local", True)) and not os.path.exists(k)
 
     with _lock():
         data = load()
-        gone = [k for k, v in data["members"].items() if over(k, v)]
+        gone = [k for k, v in data["members"].items() if is_over(k, v, by_path.get(k))]
         removed = [data["members"].pop(k) for k in gone]
         cleaned = False
         for k, v in data["members"].items():
@@ -368,15 +369,22 @@ def interrupted(path, wid=None, snapshot=None, *, include_merge=False):
         return None
     if include_merge and (Path(gitdir.strip()) / "MERGE_HEAD").exists():
         return {"merge": True}  # a resolved merge can have an empty index
-    for backend in ("rebase-merge", "rebase-apply"):
-        folder = Path(gitdir.strip()) / backend
+    found = rebasing(path, gitdir)
+    return found if found and found["branch"] == m["branch"] else None
+
+
+def rebasing(path, gitdir=None):
+    """The branch a stopped rebase in this checkout will come back to, and its conflicted files; None without one."""
+    import local_gates  # noqa: PLC0415
+    gitdir = gitdir or (local_gates._git(path, "rev-parse", "--absolute-git-dir") if path else None)
+    for backend in ("rebase-merge", "rebase-apply") if gitdir else ():
         try:
-            ref = (folder / "head-name").read_text().strip()
-        except OSError:
+            ref = (Path(gitdir.strip()) / backend / "head-name").read_text().strip()
+        except (OSError, ValueError):
             continue
-        if ref == "refs/heads/" + m["branch"]:
+        if ref.startswith("refs/heads/"):  # else it started on a detached HEAD
             files = local_gates._git(path, "diff", "--name-only", "--diff-filter=U", "-z")
-            return {"branch": m["branch"], "files": [f for f in (files or "").split("\0") if f]}
+            return {"branch": ref.removeprefix("refs/heads/"), "files": [f for f in (files or "").split("\0") if f]}
     return None
 
 
@@ -391,7 +399,7 @@ def relation(row):
     counts = (local_gates._git(path, "rev-list", "--left-right", "--count", f"{sha}...HEAD") or "").split()
     if len(counts) != 2:
         return "unknown"
-    if local_gates._git(path, "status", "--porcelain") != "":
+    if local_gates._git(path, "status", "--porcelain", "--untracked-files=normal") != "":
         return "dirty"
     behind, ahead = map(int, counts)
     if behind:
@@ -432,7 +440,32 @@ def _patch_ids(path, rng):
     return [patches.get(c, "empty") for c in commits]
 
 
-def _trace_branch(path, branch, sha, base, target=None):
+def _merged_parent(row):
+    """The head of the PR this one was stacked on, once that one merged and this one moved to its target, else None: its
+    commits are in the target already (squashed, maybe), so the rebase the cascade asks for leaves them out."""
+    import stacks  # noqa: PLC0415
+    mr = row.get("mr") or {}
+    edge = stacks.load()["edges"].get(stacks.key(row.get("forge"), row.get("project"), mr.get("iid"))) or {}
+    c = edge.get("cascade")
+    if not isinstance(c, dict) or not c.get("target") or c["target"] != mr.get("target_branch") or c.get("sha") not in (None, "", mr.get("sha")):
+        return None
+    parent = c.get("parent_sha")
+    return parent if isinstance(parent, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", parent) else None
+
+
+def _same_commits(path, onto, previous, tip, parent):
+    """Whether a rebase of `previous` onto `onto` kept every commit, or left out only those of its merged `parent`."""
+    import local_gates  # noqa: PLC0415
+    after = _patch_ids(path, f"{onto}..{tip}")
+    if not after:
+        return False
+    if after == _patch_ids(path, f"{onto}..{previous}"):
+        return True
+    return bool(parent and local_gates._git(path, "merge-base", "--is-ancestor", parent, previous) is not None
+                and after == _patch_ids(path, f"{parent}..{previous}"))
+
+
+def _trace_branch(path, branch, sha, base, target=None, parent=None):
     """Require ordinary commits back to a receipt, or completed rebases onto target history back to the PR tip."""
     import local_gates  # noqa: PLC0415
     git = local_gates._git
@@ -450,8 +483,7 @@ def _trace_branch(path, branch, sha, base, target=None):
                     or git(path, "merge-base", "--is-ancestor", onto, target) is None
                     or git(path, "merge-base", "--is-ancestor", onto, tip) is None):
                 return False
-            before = _patch_ids(path, f"{onto}..{previous}")
-            if not before or before != _patch_ids(path, f"{onto}..{tip}"):
+            if not _same_commits(path, onto, previous, tip, parent):
                 return False  # a rebase can finish after dropping, swapping or editing commits (a resolution that edits a commit's own lines too)
             rebased = True
         elif not action.startswith("commit: ") or (git(path, "rev-parse", f"{tip}^") or "").strip() != previous:
@@ -473,7 +505,7 @@ def _git_rebase_matches(row, sha, target_oid):
     return ((git(path, "branch", "--show-current") or "").strip() == branch
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{branch}") or "").strip() == remote
             and (git(path, "rev-parse", "--verify", f"refs/remotes/origin/{target}") or "").strip() == target_oid
-            and _trace_branch(path, branch, sha, remote, target_oid))
+            and _trace_branch(path, branch, sha, remote, target_oid, _merged_parent(row)))
 
 
 def rebase_matches(row, sha, target_oid):
@@ -514,15 +546,19 @@ def hold_key(row, head, status):
     return f"@stuck:{row.get('card')}:publish@{head}:{(row.get('mr') or {}).get('sha')}:{status}"
 
 
+def publication_identity_matches(row, rec):
+    """Non-handoff identity of a publication question (worktree, goal, repo, forge, branch, MR, PR head, target)."""
+    mr = row.get("mr") or {}
+    return ((rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) == (
+            row.get("id"), row.get("goal"), mr.get("target_branch"))
+            and (rec.get("repo"), rec.get("forge"), rec.get("branch"), rec.get("mr"), rec.get("sha")) ==
+            (row.get("project"), row.get("forge"), row.get("branch"), mr.get("ref"), mr.get("sha")))
+
+
 def publication_current(row, rec):
     """The key binds both heads. A new handoff in the same second must also invalidate the old question."""
-    mr = row.get("mr") or {}
-    if (rec.get("worktree_id"), rec.get("goal"), rec.get("target_branch")) != (
-            row.get("id"), row.get("goal"), mr.get("target_branch")):
-        return False
-    return bool(rec.get("fs_generation") and rec["fs_generation"] == generation(row) and
-                (rec.get("repo"), rec.get("forge"), rec.get("branch"), rec.get("mr"), rec.get("sha")) ==
-                (row.get("project"), row.get("forge"), row.get("branch"), mr.get("ref"), mr.get("sha")))
+    return bool(rec.get("fs_generation") and rec["fs_generation"] == generation(row)
+                and publication_identity_matches(row, rec))
 
 
 def push_approval(row, sha):
@@ -562,17 +598,91 @@ def publication_undo(row, sha, status):
     return None
 
 
-def left_local(row, sha, status):
-    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
-    doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
-    target moves (a new commit, PR head or state asks afresh). Only your reply counts: a model answering for you never
-    stops the work for good."""
+_PUBLISH_REST_RE = re.compile(r"([0-9a-f]+):([0-9a-f]+):([a-z]+)(?::(\d+))?")
+
+
+def parse_publish_key(key, card):
+    """Parse `@stuck:<card>:publish@<head>:<pr_sha>:<status>[:<n>]` into `(head, pr_sha, status)`,
+    or None for non-publish keys or audit-refusal holds (`:audit:...`)."""
+    if not card or not isinstance(key, str):
+        return None
+    prefix = f"@stuck:{card}:publish@"
+    if not key.startswith(prefix):
+        return None
+    m = _PUBLISH_REST_RE.fullmatch(key[len(prefix):])
+    return (m[1], m[2], m[3]) if m else None
+
+
+def publish_answer_covers(row, rec, head, status, *, act=None, allow_same_override=False):
+    """Whether an answered `publish@` record applies to `(head, status)` for `row`: exact match on the same commit and
+    state, or a fast-forward follow-up commit on top of the answered head (`ahead`, or `diverged` for a `tell` answer)
+    with the same PR head, target, goal, branch, and hand-off. Never carries across a rewrite, a changed PR head or
+    target, an audit refusal, or an answer that overrides a block, accepts a failed check, or discards work."""
     import asks  # noqa: PLC0415
-    m, prefix = entry(row), hold_key(row, sha, status)
-    if not m or not sha:
+    import local_gates  # noqa: PLC0415
+    if not rec or rec.get("answer") is None or rec.get("undone") or rec.get("did") == "undone":
         return False
-    rec = next((d for d in reversed(decisions.load()) if d.get("answer") is not None and d.get("did") != "undone" and not d.get("undone")
-                and str(d.get("key") or "").startswith(prefix)), None)
+    m, mr = entry(row), row.get("mr") or {}
+    if not m or not head or not status:
+        return False
+    parsed = parse_publish_key(rec.get("key"), row.get("card"))
+    if not parsed or not publication_current(row, rec):
+        return False
+    ans_head, ans_pr_sha, ans_status = parsed
+    if ans_pr_sha != mr.get("sha") or (rec.get("answered") or 0) < (m.get("since") or 0):
+        return False
+    chosen_act = act if act is not None else asks.chosen(rec)
+    same = head == ans_head and status == ans_status
+    if not same:
+        if ans_status != status or status not in ("ahead", "diverged") or not row.get("path"):
+            return False
+        if status == "diverged" and (not chosen_act or chosen_act.get("id") != "tell"):
+            return False
+        if local_gates._git(row["path"], "merge-base", "--is-ancestor", ans_head, head) is None:
+            return False
+    return bool((same and allow_same_override) or not asks.is_override_answer(rec, act=chosen_act))
+
+
+_STOP_PUBLISH_DIDS = frozenset({"unconfirmed", "expired"})
+_DEAD_PUBLISH_DIDS = frozenset({"undone", "stale", "failed", "late"}) | _STOP_PUBLISH_DIDS
+
+
+def newest_publish_record(row, *, recs=None, fs_generation=None):
+    """The newest effective publish answer for this workspace, PR head, and hand-off, or None if none, withdrawn,
+    or blocked by an unconfirmed/expired claim. Pass `fs_generation` to match records from a specific handoff."""
+    card = row.get("card")
+    if not card:
+        return None
+    prefix = f"@stuck:{card}:publish@"
+    for d in reversed(recs if recs is not None else decisions.load()):
+        if not str(d.get("key") or "").startswith(prefix):
+            continue
+        if d.get("undone") or d.get("did") == "undone":
+            continue
+        if fs_generation is not None:
+            if d.get("fs_generation") != fs_generation or not publication_identity_matches(row, d):
+                continue
+        elif not publication_current(row, d):
+            continue
+        if (d.get("undo_of") and d.get("answer") is None) or d.get("did") in _STOP_PUBLISH_DIDS:
+            return None
+        if d.get("answer") is None or d.get("did") in _DEAD_PUBLISH_DIDS:
+            continue
+        return d
+    return None
+
+
+def publish_carried_answer(row, head, status, *, recs=None):
+    """The newest effective publish answer covering `(head, status)` for an `ahead` branch (including fast-forward
+    follow-up commits on top of the answered head), or None."""
+    if status != "ahead" or not head:
+        return None
+    rec = newest_publish_record(row, recs=recs)
+    return rec if rec and publish_answer_covers(row, rec, head, status) else None
+
+
+def _is_non_pushing_user_reply(row, rec, m):
+    import asks  # noqa: PLC0415
     said = " ".join(str((rec or {}).get("answer") or "").split()).lower()
     pushes = bool(rec and (said == PUSH_IT.lower()
                            or rec.get("choice") == 0 and (rec.get("options") or [""])[0] == PUSH_IT
@@ -580,6 +690,30 @@ def left_local(row, sha, status):
     return bool(rec and said and not pushes and rec.get("answer_via") in decisions.REPLY
                 and (rec.get("answered") or 0) >= (m.get("since") or 0) and rec.get("worktree_id") in (None, row.get("id"))
                 and ("fs_generation" not in rec or publication_current(row, rec)))
+
+
+def left_local(row, sha, status):
+    """Your newest answer about this commit over this PR head, in this state, during this hand-off, was anything that
+    doesn't push ("Leave it", "I'll push them myself", or a non-pushing reply): no automatic retry takes it back when the
+    target moves, and on an `ahead` branch a leave-it-local choice carries over to fast-forward follow-up commits over
+    the same PR head and target (never across a rewrite, a changed PR head or target, a `tell` instruction, or an
+    override). Only your reply counts: a model answering for you never stops the work for good."""
+    import asks  # noqa: PLC0415
+    m, prefix = entry(row), hold_key(row, sha, status)
+    if not m or not sha:
+        return False
+    recs = decisions.load()
+    rec = next((d for d in reversed(recs) if d.get("answer") is not None and not d.get("undone")
+                and d.get("did") not in _DEAD_PUBLISH_DIDS
+                and str(d.get("key") or "").startswith(prefix)), None)
+    if rec is not None:
+        return _is_non_pushing_user_reply(row, rec, m)
+    if status != "ahead":
+        return False
+    carried = publish_carried_answer(row, sha, status, recs=recs)
+    if carried is not None and (asks.chosen(carried) or {}).get("id") in asks.OWN:
+        return False  # a non-pushing `tell` sends an agent; never strand its follow-up commits as "left local"
+    return _is_non_pushing_user_reply(row, carried, m)
 
 
 WAITING = "Its agent is waiting on you, or its workspace waits on your answer, so Full send doesn't push it by itself."
@@ -611,6 +745,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
     answers that do something. `blocked`: a hold or an Auto-run setting that stops Greenlight pushing even with your yes.
     waiting: Full send would push it, but its agent waits on you (or its workspace on your answer), so it asks first."""
     import dash  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     git = lambda *a: [x for x in (local_gates._git(row["path"], *a) or "").splitlines() if x.strip()]  # noqa: E731
     mr, name = row.get("mr") or {}, row["name"]
@@ -636,16 +771,16 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
                  f"Git still has a merge open for {ref}. Inspect the resolution, run the checks and commit the merge before publishing."]
         options = f"I'll finish it | {LEAVE_IT}"
     elif status == "dirty":
-        files = [x[3:] for x in git("status", "--porcelain")]
+        files = [x[3:] for x in git("-c", "core.quotepath=false", "status", "--porcelain", "--untracked-files=normal")]
         parts = [f"{name}: commit or undo the changes left in its worktree?",
                  f"{ref} can't move: Greenlight won't push, or send another agent, over uncommitted changes.{_listed(files)}"]
         options = f"I'll commit or undo them | {LEAVE_IT}"
     else:
-        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref} can't move until the rebase in its worktree is finished or aborted."]
+        parts = [f"{name}: finish or abort the rebase left halfway?", f"{ref if mr else 'Its PR'} can't move until the rebase in its worktree is finished or aborted."]
         options = f"I'll finish it | {LEAVE_IT}"
-    said = ""
+    said = greenlight.prompt_text(row.get("agent")) or (row.get("rebase") or {}).get("question") or ""
     with contextlib.suppress(Exception):  # an unreadable transcript costs the quote, never the question
-        said = dash.last_said(row["path"])
+        said = said or dash.last_said(row["path"])
     parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
@@ -687,7 +822,7 @@ def _github_integration_policy(project, target):
     owner, _, name = project.partition("/")
     query = ("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){"
              "viewerPermission mergeCommitAllowed squashMergeAllowed defaultBranchRef{name branchProtectionRule{requiresLinearHistory}}}}")
-    data = greenlight.gh("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
+    data = greenlight.gh("api", *greenlight._gh_host_flags(project), "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}")
     repo = (data.get("data") or {}).get("repository") or {}
     ref = repo.get("defaultBranchRef") or {}
     if data.get("errors") or not ref.get("name"):
@@ -732,7 +867,7 @@ def _integration_method(row):
 
 
 def integrate(expected, head):
-    """A repeated conflict can retain both parents. This command only updates the local PR checkout."""
+    """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
     import dash  # noqa: PLC0415
@@ -743,9 +878,8 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)
-            or conflict_history(row, ws_state.load(row["card"]))["attempts"] < 2):
-        raise ValueError("Need a current, unheld Full send assignment with a recurring conflict")
+            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+        raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)
@@ -868,7 +1002,7 @@ def route(c=None):
 
 
 def _model_identity(agent, model):
-    """Compare the underlying model across harnesses, effort settings and Claude's short aliases."""
+    """The underlying model, whatever the harness and effort setting; `_same_model` compares two."""
     import harness  # noqa: PLC0415
     slug = (harness.effective_model(agent, model) or "").strip().casefold()
     prefix, sep, rest = slug.partition(":")
@@ -876,10 +1010,14 @@ def _model_identity(agent, model):
         slug = rest.strip()
     if slug != "gpt-5.1-codex-max":  # Max is part of this model's name
         slug = harness.EFFORT_SUFFIX.sub("", slug)
-    for model_id, _ in harness.CLAUDE_MODELS:  # current version first
-        if slug == model_id.split("-")[1]:
-            return model_id
     return slug
+
+
+def _same_model(a, b):
+    """Two `_model_identity` results that are, or could be, one model. Which version a bare Claude alias (`opus`) runs
+    depends on the installed CLI, so an alias counts as every version of its family."""
+    families = [m.split("-")[1] if m.startswith("claude-") else m for m in (a, b)]
+    return a == b or (families[0] == families[1] and families[0] in (a, b))
 
 
 def allow_same_harness_review():
@@ -904,7 +1042,7 @@ def verifier_candidates(row, candidates):
         model = _model_identity(name, candidate[1])
         if not blocked or not model:
             return name != agent  # an unknown default on the same harness could be the builder
-        return model != blocked
+        return not _same_model(model, blocked)
 
     filtered = [candidate for candidate in candidates if independent(candidate)]
     if not filtered and allow_same_harness_review():
@@ -932,7 +1070,7 @@ def verifier_fallback(row, candidates):
         if not isinstance(entry, dict) or harness.canonical(entry.get("harness")) != agent:
             continue
         mid = str(entry.get("id") or "").strip()
-        if mid and (ident := _model_identity(agent, mid)) and ident != blocked:
+        if mid and (ident := _model_identity(agent, mid)) and not _same_model(ident, blocked):
             return (agent, mid)
     return None
 

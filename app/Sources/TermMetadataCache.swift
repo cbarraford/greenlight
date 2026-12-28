@@ -4,7 +4,7 @@ import os
 
 /// Off-main-thread pre-warmed cache for `loadTerm` / `termTheme` metadata: Ghostty config (+ its resolved
 /// theme file, validated by cheap `stat()` keys so unchanged reads skip file I/O and theme-directory scans)
-/// and the installed editor bundle (`NSWorkspace.urlForApplication`, 60s TTL refreshed off MainActor).
+/// and the installed editors (`NSWorkspace.urlForApplication`, 60s TTL refreshed off MainActor).
 final class TermMetadataCache: Sendable {
     struct EditorInfo: Equatable, Sendable {
         let bid: String
@@ -32,7 +32,7 @@ final class TermMetadataCache: Sendable {
 
         var editorLoaded = false
         var editorAt: Date = .distantPast
-        var editorVal: EditorInfo?
+        var editorVal: [EditorInfo] = []
         var editorRefreshing = false
     }
 
@@ -83,7 +83,9 @@ final class TermMetadataCache: Sendable {
             ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { l in
                 let l = l.trimmingCharacters(in: .whitespaces)
                 guard !l.hasPrefix("#"), let eq = l.firstIndex(of: "=") else { return nil }
-                return (l[..<eq].trimmingCharacters(in: .whitespaces), l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces))
+                var v = l[l.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                if v.count > 1, v.hasPrefix("\""), v.hasSuffix("\"") { v = String(v.dropFirst().dropLast()) }  // Ghostty takes values quoted or not
+                return (l[..<eq].trimmingCharacters(in: .whitespaces), v)
             }
         }
         let cfg = paths.flatMap(lines)
@@ -126,11 +128,16 @@ final class TermMetadataCache: Sendable {
         return (sig, resolvedThemeName, resolvedThemePath, themeStat, themeDirStats, out)
     }
 
-    static func resolveEditorApp() -> EditorInfo? {
-        [("dev.zed.Zed", "Zed"), ("com.todesktop.230313mzl4w4u92", "Cursor"), ("com.microsoft.VSCode", "VS Code")].lazy
+    /// The editors on this Mac, in Automatic's order.
+    static func resolveEditors() -> [EditorInfo] {
+        [("dev.zed.Zed", "Zed"), ("com.todesktop.230313mzl4w4u92", "Cursor"), ("com.microsoft.VSCode", "VS Code")]
             .compactMap { bid, name in
                 NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid).map { EditorInfo(bid: bid, url: $0, name: name) }
-            }.first
+            }
+    }
+    /// Settings › General › Editor's pick (a bundle id), else Automatic: the first installed.
+    static func pickEditor(_ installed: [EditorInfo], _ pick: String) -> EditorInfo? {
+        installed.first { $0.bid == pick } ?? installed.first
     }
 
     private static func storeGhostty(_ s: inout State, home: String, parsed: (sig: String, themeName: String?, themePath: String?, themeStat: StatTuple?, themeDirStats: [StatTuple?], val: [String: String])) {
@@ -188,18 +195,18 @@ final class TermMetadataCache: Sendable {
         }
     }
 
-    /// Returns cached editor app without LaunchServices IPC on the calling thread once warmed;
+    /// Returns the installed editors without LaunchServices IPC on the calling thread once warmed;
     /// triggers a background refresh when the 60s TTL elapses.
-    func cachedEditorApp() -> EditorInfo? {
-        let cached: (hit: EditorInfo?, stale: Bool)? = state.withLock { s in
+    func cachedEditors() -> [EditorInfo] {
+        let cached: (hit: [EditorInfo], stale: Bool)? = state.withLock { s in
             guard s.editorLoaded else { return nil }
             return (s.editorVal, Date().timeIntervalSince(s.editorAt) >= Self.editorTTL)
         }
         if let cached {
-            if cached.stale { refreshEditorAppAsync() }
+            if cached.stale { refreshEditorsAsync() }
             return cached.hit
         }
-        let found = Self.resolveEditorApp()
+        let found = Self.resolveEditors()
         state.withLock { s in
             s.editorLoaded = true
             s.editorAt = Date()
@@ -208,8 +215,8 @@ final class TermMetadataCache: Sendable {
         return found
     }
 
-    /// Resolves the installed editor off the main thread when uncached or past TTL.
-    func refreshEditorAppAsync() {
+    /// Resolves the installed editors off the main thread when uncached or past TTL.
+    func refreshEditorsAsync() {
         let shouldStart = state.withLock { s -> Bool in
             if s.editorRefreshing || (s.editorLoaded && Date().timeIntervalSince(s.editorAt) < Self.editorTTL) {
                 return false
@@ -220,7 +227,7 @@ final class TermMetadataCache: Sendable {
         guard shouldStart else { return }
         q.async { [weak self] in
             guard let self else { return }
-            let found = Self.resolveEditorApp()
+            let found = Self.resolveEditors()
             self.state.withLock { s in
                 s.editorLoaded = true
                 s.editorAt = Date()

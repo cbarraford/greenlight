@@ -129,6 +129,15 @@ def clear_cache():
         _LOAD_CACHE = (None, [])
 
 
+_BLANK = {"id": "", "ts": -1, "via": "", "workspace": None, "key": None, "kind": "", "question": "", "answer": None, "closed": None}  # what every reader expects; -1: no real time
+
+
+def _whole(rec):
+    """A record a hand edit left without a field or a real time, filled in; any other as it is (book() compares them)."""
+    odd = {k: v for k, v in _BLANK.items() if v is not None and not isinstance(rec.get(k), int | float if k == "ts" else str)}
+    return _BLANK | rec | odd if odd or not _BLANK.keys() <= rec.keys() else rec
+
+
 def _load_uncached_with_raw(f):
     if not f.exists():
         return [], []
@@ -136,8 +145,9 @@ def _load_uncached_with_raw(f):
     for line in f.read_text().splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
-                if isinstance(rec := json.loads(line), dict):  # nor a stray scalar or list line
-                    records.append(rec)
+                rec = json.loads(line)
+                if isinstance(rec, dict) and (rec.get("id") or rec.get("key") or rec.get("question")):  # nor a stray scalar, list or empty line
+                    records.append(_whole(rec))
                     raw_lines.append(line)
     return records, raw_lines
 
@@ -248,36 +258,102 @@ def split_options(text):
     return "\n".join(lines[:-1]).strip(), [o.strip() for o in last[8:].split("|") if o.strip()]
 
 
-def rows():
+_ROW_STRS = ("id", "name", "path", "project", "forge", "branch", "goal", "card", "comment", "_stale_class")
+_SUB_STRS = {
+    "next": ("step", "owner", "action", "phase", "asked", "quota_agent"),
+    "mr": ("ref", "state", "sha", "title", "role", "source_branch", "target_branch", "web_url", "threads_fingerprint"),
+    "agent": ("state", "type"),
+}
+_NESTED_DICTS = {"mr": ("verify", ("phase", "verdict", "summary", "sha")), "agent": ("asking", ("kind",))}
+
+
+def _finite_num(v):
+    return not isinstance(v, bool) and (isinstance(v, int) or (isinstance(v, float) and math.isfinite(v)))
+
+
+def _clean_sub(d, strs):
+    if d is None:
+        return None
+    if not isinstance(d, dict):
+        return {}
+    return {k: (v if isinstance(v, str) else None) if k in strs else v for k, v in d.items()}
+
+
+def clean_row(r):
+    """Return a shallow copy of scan row `r` with wrong-typed fields in `_ROW_STRS`/`_SUB_STRS`/`_NESTED_DICTS`
+    (plus `mr.threads`, `mr.verify.ts`, and `mr.verify.checked`) blanked so scan-row readers never crash on them."""
+    if not isinstance(r, dict):
+        return {}
+    out = {k: (v if isinstance(v, str) else None) if k in _ROW_STRS else v for k, v in r.items()}
+    for sec, strs in _SUB_STRS.items():
+        if sec in out:
+            sub = _clean_sub(out[sec], strs)
+            if isinstance(sub, dict):
+                if sec in _NESTED_DICTS and _NESTED_DICTS[sec][0] in sub:
+                    nk, nstrs = _NESTED_DICTS[sec]
+                    sub[nk] = _clean_sub(sub[nk], nstrs)
+                if sec == "mr":
+                    if "threads" in sub:
+                        sub["threads"] = sub["threads"] if _finite_num(sub["threads"]) else None
+                    if isinstance(ver := sub.get("verify"), dict):
+                        if "ts" in ver:
+                            ver["ts"] = ver["ts"] if _finite_num(ver["ts"]) else None
+                        if "checked" in ver:
+                            chk = ver["checked"]
+                            ver["checked"] = (
+                                [p for p in chk if isinstance(p, list | tuple) and len(p) == 2
+                                 and isinstance(p[0], str) and (p[1] is None or _finite_num(p[1]))]
+                                if isinstance(chk, list) else None
+                            )
+            out[sec] = sub
+    return out
+
+
+def scan():
+    """(rows, whole) of the last scan. whole is False when some of it can't be read or an id repeats,
+    so a workspace not in rows may still be there."""
     f = _state() / "last.json"
     try:
-        return json.loads(f.read_text()).get("rows", []) if f.exists() else []
-    except ValueError:
-        return []
+        raw = json.loads(f.read_text()) if f.exists() else {"rows": []}
+    except (OSError, ValueError, RecursionError):
+        return [], False
+    raw_rows = raw.get("rows") if isinstance(raw, dict) else None
+    if not isinstance(raw_rows, list):
+        return [], False
+    cleaned = [clean_row(r) for r in raw_rows if isinstance(r, dict)]
+    ids = {r["id"] for r in cleaned if r.get("id") and r.get("name")}
+    return cleaned, len(ids) == len(raw_rows)
+
+
+def rows():
+    return scan()[0]
 
 
 def situation(r):
     """A scan row as the situation a question was asked in."""
+    r = clean_row(r)
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
     try:
-        host = urllib.parse.urlsplit(str(mr.get("web_url") or "").strip()).hostname or ""
+        host = urllib.parse.urlsplit((mr.get("web_url") or "").strip()).hostname or ""
     except ValueError:
         host = ""
     return {"_stale_forge": bool(r.get("_stale_forge")), "mr_host": host,
-            "workspace": r["name"], "worktree_id": r["id"], "repo": r.get("project"), "role": mr.get("role"), "step": nxt.get("step"),
-            "owner": nxt.get("owner"), "mr": mr.get("ref"), "goal": r.get("goal"), "sha": mr.get("sha"),
-            "target_branch": mr.get("target_branch"), "forge": r.get("forge"), "branch": r.get("branch")}
+            "workspace": r.get("name"), "worktree_id": r.get("id"), "repo": r.get("project"), "role": mr.get("role"),
+            "step": nxt.get("step"), "owner": nxt.get("owner"), "mr": mr.get("ref"), "goal": r.get("goal"),
+            "sha": mr.get("sha"), "target_branch": mr.get("target_branch"), "forge": r.get("forge"),
+            "branch": r.get("branch")}
 
 
 def situations(names=(), text="", infer_ws=True):
     """The scanned workspaces a question is about: the ones named (name or id), else the ones its text names."""
-    scanned = rows()
-    by = {r["id"]: r for r in scanned} | {r["name"]: r for r in scanned}
-    hit = [by[n] for n in names if n in by]
-    if not hit and infer_ws and text:
+    scanned, whole = scan()
+    by = {r["id"]: r for r in scanned if r.get("id")} | {r["name"]: r for r in scanned if r.get("name")}
+    hit = [by[n] for n in names if isinstance(n, str) and n in by]
+    if not hit and infer_ws and text and whole:  # a damaged scan may have lost the one meant and kept another repo's of its name
         # ponytail: a name counts when it stands alone in the text; a 3-letter workspace called "fix" would over-match
-        hit = [r for r in scanned if len(r["name"]) > 3 and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
-    return [situation(r) for r in {r["id"]: r for r in hit}.values()]
+        hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
+               and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
+    return [situation(r) for r in {(r.get("id") or id(r)): r for r in hit}.values()]
 
 
 def slug(s):
@@ -313,6 +389,11 @@ def norm_options(options):
 
 
 PUBLISH_KEY = re.compile(r":publish@[^:]+:[^:]+:")
+
+
+def is_publish_key(key):
+    """Whether `key` is a Full send publication hold key (`@stuck:<card>:publish@...`)."""
+    return ":publish@" in str(key or "")
 
 
 def situation_fingerprint(rec, ws=()):
@@ -452,7 +533,7 @@ def record(text, via, key=None, ws=(), kind=None, also="", infer_ws=True):
            "question": question, "options": options}
     # one workspace: its situation. Several: what they share (the repo, the step), and each one's own under "workspaces"
     rec |= {f: (v.pop() if len(v := {s[f] for s in sits}) == 1 else None) for f in FIELDS}
-    if ":publish@" in (key or "") and rec.get("worktree_id"):
+    if is_publish_key(key) and rec.get("worktree_id"):
         gen_fn = _hook("fullsend_generation", "fullsend", "generation")
         rec["fs_generation"] = gen_fn({"id": rec["worktree_id"], "branch": rec.get("branch")})
     if len(sits) > 1:
@@ -529,8 +610,9 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
     if via != "ping" and not rec.get("loop_breaker"):
         _append_records([rec])
         return rec["id"]
-    held = (next(((r.get("next") or {}).get("asked") for r in rows() if r.get("id") == rec.get("worktree_id")), None)
-            if via == "ping" and rec.get("loop_snapshot") else None)
+    wid = rec.get("worktree_id")
+    held = (next((_dict(r.get("next")).get("asked") for r in rows() if r.get("id") == wid), None)
+            if via == "ping" and rec.get("loop_snapshot") and wid else None)
     with book() as recs:
         for r in recs:
             if via == "ping" and rec.get("loop_snapshot") and r["via"] == via and _pending_loop(r, rec, held=held):
@@ -599,6 +681,18 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
     r.pop("chief", None)
     _pick(r, text)
+    if r.get("via") == "ping" and not is_publish_key(r.get("key")) and not r.get("answered_head") and by_tick(r):
+        pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
+        if pred.get("local_head_sha"):
+            r["answered_head"] = pred["local_head_sha"]
+        elif r.get("worktree_id"):
+            row = next((x for x in rows() if x.get("id") == r["worktree_id"]), None)
+            path = (row or {}).get("path")
+            if path and (Path(path) / ".git").exists():
+                with contextlib.suppress(Exception):
+                    import ping_validity  # noqa: PLC0415
+                    if sha := ping_validity.local_head_sha(path):
+                        r["answered_head"] = sha
     if not enqueue:
         return
     with contextlib.suppress(Exception):  # an answer moves its workspace within a minute, not at the next scheduled tick
@@ -666,75 +760,6 @@ def _stale_diagnostic(rec):
             return str(exc)
         raise
     return None
-
-
-_REVIEW_RUNNING_TTL = 60  # reclaim a crashed/SIGKILLed fleet-review running claim after 60 s
-
-
-def _match_review_proposal(rec, answer):
-    """Match a one-tap answer against a fleet-review Desk item's review_proposals list."""
-    props = rec.get("review_proposals")
-    if rec.get("kind") != "fleet-review" or not isinstance(props, list):
-        return None
-    norm = " ".join(str(answer or "").lower().split())
-    return next((p for p in props if isinstance(p, dict) and " ".join(str(p.get("label") or "").lower().split()) == norm), None)
-
-
-def _reset_review_claim(r):
-    """Release a fleet-review Desk item's answer and running claim fields."""
-    r["answer"] = r["answered"] = r["answered_ns"] = r["answer_via"] = r["choice"] = None
-    r.pop("did", None)
-    r.pop("did_at", None)
-    r.pop("did_token", None)
-
-
-def _clear_stale_review_claim(r):
-    """Release an abandoned fleet-review 'running' claim left behind by a crash/SIGKILL."""
-    if r.get("kind") != "fleet-review" or r.get("did") != "running":
-        return
-    did_at = r.get("did_at")
-    if isinstance(did_at, (int, float)) and time.time() - did_at < _REVIEW_RUNNING_TTL:
-        return
-    _reset_review_claim(r)
-
-
-def _deliver_fleet_review(rec_id, review_act, token):
-    """Execute one tapped weekly fleet-review proposal synchronously and record the result if still claim owner."""
-    try:
-        import fleet_review  # noqa: PLC0415
-        prop_arg = review_act.get("proposal") if isinstance(review_act.get("proposal"), dict) else str(review_act.get("proposal_id") or "")
-        res = fleet_review.apply_proposal(prop_arg, state=_state())
-    except Exception as exc:  # noqa: BLE001 - release claim so user can retry on transient failure
-        res = {"ok": False, "error": str(exc)[:200]}
-    ok = bool(res.get("ok"))
-    said = str(res.get("summary") or "Applied.") if ok else str(res.get("error") or "could not apply proposal")
-    with book() as recs:
-        target = next((x for x in recs if x["id"] == rec_id), None)
-        if target is not None and target.get("did") == "running" and target.get("did_token") == token:
-            if ok:
-                target.update(did="done", did_at=int(time.time()), did_said=said, action_id=res.get("action_id"))
-                target.pop("did_token", None)
-            else:
-                _reset_review_claim(target)
-    return {"did": "tick", "id": rec_id, "said": said, "agent": False} if ok else {"did": "failed", "id": rec_id, "why": said}
-
-
-def _claim_review_act(r, answer, via):
-    """If `r` is a fleet-review Desk item and `answer` matches a proposal button, claim it or return an early response."""
-    review_act = _match_review_proposal(r, answer)
-    if review_act is None:
-        return None, None
-    if r.get("did") == "done":
-        return None, {"did": "tick", "id": r["id"], "said": str(r.get("did_said") or "Done."), "agent": False}
-    if r.get("did") == "running":
-        return None, {"did": "tick", "id": r["id"], "said": "Already applying.", "agent": False}
-    settle(r, answer, via)
-    if review_act.get("action") == "dismiss":
-        r.update(did="done", did_at=int(time.time()), did_said="Dismissed.")
-        return None, {"did": "tick", "id": r["id"], "said": "Dismissed.", "agent": False}
-    token = secrets.token_hex(8)
-    r.update(did="running", did_at=int(time.time()), did_token=token)
-    return (r["id"], review_act, token), None
 
 
 def _apply_promotion_reply(r, answer, via):
@@ -823,8 +848,7 @@ def land(find, via, device=None, *, relay=False):
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
     late, not a retry, or both would have Chief act on them. relay: nobody sends this answer to a chat, so one for Chief is marked
-    `chief` for phone_chief.relay to hand over; and it never applies a promotion or a fleet review, which are answered on the Mac."""
-    claimed_review = None
+    `chief` for phone_chief.relay to hand over; and it never applies a promotion, which is answered on the Mac."""
     promo_done = None
     act, tick, drain = None, False, False
     with book() as recs:
@@ -832,22 +856,14 @@ def land(find, via, device=None, *, relay=False):
         if isinstance(found, dict):
             return found
         r, answer = found
-        if not relay:
-            _clear_stale_review_claim(r)
         if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        if not relay:
-            claimed_review, early = _claim_review_act(r, answer, via)
-            if early is not None:
-                return early
-            if claimed_review is None and (promo := _apply_promotion_reply(r, answer, via)) is not None:
-                promo_done = (r["id"], promo[0], promo[1])
-        if claimed_review is None and promo_done is None:
+        if not relay and (promo := _apply_promotion_reply(r, answer, via)) is not None:
+            promo_done = (r["id"], promo[0], promo[1])
+        if promo_done is None:
             early, act, tick, drain = _settle_open(r, answer, via, device, relay)
             if early is not None:
                 return early
-    if claimed_review is not None:
-        return _deliver_fleet_review(*claimed_review)
     if promo_done is not None:
         rid, said = _finish_promotion(promo_done)
         return {"did": "tick", "id": rid, "said": said, "agent": False}
@@ -1086,7 +1102,7 @@ def _carried_out_at(r):
 
 def _targets(r):
     """The workspaces a decision is about, each with its names hashed once for the diag trail."""
-    keys = ("workspace", "worktree_id", "repo", "branch", "step", "mr", "role", "key", "forge", "kind")
+    keys = ("workspace", "worktree_id", "repo", "branch", "step", "mr", "role", "key", "forge", "kind", "sha")
     raw = r.get("workspaces")
     if isinstance(raw, list) and raw:
         ts = [{k: t.get(k) if t.get(k) is not None else r.get(k) for k in keys} for t in raw if isinstance(t, dict)]
@@ -1468,9 +1484,6 @@ def _classify(rec_id, t, t0, until, ev, row, rows):
     mr = _dict((row or {}).get("mr"))
     if mr.get("state") == "reverted" or any(_is_revert_entry(e) for e in logs) or any(e.get("to") == "reverted" for e in events):
         return "reverted"
-    for ots, ot, oid in asks:
-        if oid != rec_id and t0 < ots <= until and _same_target(t, ot["workspace"], ot["wid_raw"], ot["repo"], ot["mr_id"], ot["branch"], ot["forge"]):
-            return "restuck"
     # the scan credits a merge only by the forge's own time, inside the window, of an MR it names (a row's bare
     # {"state": "merged"} could be anyone's): an untimed snapshot taken later can't say the merge came in time
     merged_at = _ts_secs(mr.get("merged_at")) if mr.get("state") == "merged" else None
@@ -1481,6 +1494,10 @@ def _classify(rec_id, t, t0, until, ev, row, rows):
             timed or any(_cleanup_merged(e) and _named(t, e) and _in_window(e.get("merged_at"), t0, until) for e in logs)
             or any(_merge_log(t, e) for e in logs)):
         return "merged"
+    for ots, ot, oid in asks:  # asked over another PR head, it's about what came after this answer, not the answer
+        if oid != rec_id and t0 < ots <= until and not (t["sha"] and ot["sha"] and t["sha"] != ot["sha"]) \
+                and _same_target(t, ot["workspace"], ot["wid_raw"], ot["repo"], ot["mr_id"], ot["branch"], ot["forge"]):
+            return "restuck"
     if t["mr"] and t["step"] == "review" and not t["cleanup"] and any(e.get("removed") is True and _APPROVED_RE.search(str(e.get("reason") or ""))
                                               for e in logs):
         return "advanced"  # cleanup took a review you approved ("MR !7 approved by me")
@@ -1929,4 +1946,5 @@ def main():
 
 
 if __name__ == "__main__":
+    diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
     main()

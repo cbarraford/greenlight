@@ -22,7 +22,7 @@ ENGINES = ("claude", "codex")  # whose safe mode is known to hold: Claude runs w
 # adopt.py, autonomy.py, decisions.py, fullsend.py or ws_state.py steward: each can merge, sign off, promote, or lift what stops a merge.
 # `dash.py park` too, except to park: a parked goal isn't merged.
 SCRIPTS = frozenset({
-    "brief.py show", "campaigns.py status", "ci_intel.py summary", "dash.py ask", "dash.py board", "dash.py forge",
+    "brief.py show", "ci_intel.py summary", "dash.py ask", "dash.py board", "dash.py forge",
     "dash.py run", "dash.py transcript", "dash.py trees", "diag.py bench", "diag.py doctor", "diag.py errors", "diag.py summary",
     "diag.py tail", "greenlight.py history", "greenlight.py note", "greenlight.py scan", "greenlight.py report", "peers.py boards",
     "peers.py locate", "placement.py list", "stacks.py list", "tasks.py add", "tasks.py close", "tasks.py drop", "tasks.py list",

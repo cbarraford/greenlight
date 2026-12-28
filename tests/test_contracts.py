@@ -1,6 +1,9 @@
 """Cross-layer contract tests between Swift, HTML/JS, and Python backends."""
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from conftest import ROOT
@@ -431,6 +434,21 @@ def test_shared_web_blocks_and_gl_layering_invariants():
     assert check_safety.check_stage_web_isolated(ROOT) == []
 
 
+def test_eval_js_check_looks_past_a_commented_out_call(tmp_path):
+    src = tmp_path / "app/Sources/Probe.swift"
+    src.parent.mkdir(parents=True)
+    src.write_text('// web.evaluateJavaScript("old(\\(name))")\nweb.evaluateJavaScript("go(\\(name))")\n')
+    assert check_safety.check_swift_eval_js(tmp_path) == [
+        "app/Sources/Probe.swift:2: raw interpolation in evaluateJavaScript (use callJS/callJSRawJSON)"]
+
+
+def test_swift_raw_strings_end_at_their_own_quote():
+    nested = r'"\(#"x"y)"#)"'  # a raw string inside an interpolation, holding a quote and a paren
+    backslash = r'#"a\"#'  # a raw string's backslash doesn't escape its closing quote
+    for literal in (nested, backslash):
+        assert check_safety._skip_swift_string(literal + ' + "tail"', 0) == len(literal), literal
+
+
 def test_ws_state_activity_cap_used_consistently():
     import ws_state
 
@@ -504,6 +522,7 @@ def test_every_harness_list_names_every_harness():
                         ("external.AGENTS", external.AGENTS), ("osc.RESUME_ALLOWLIST", osc.RESUME_ALLOWLIST),
                         ("diag._AGENT_CLIS", diag._AGENT_CLIS), ("usage.NAMES", usage.NAMES), ("usage.SOURCES", usage.SOURCES)]:
         missing += [f"{label}: {h}" for h in sorted(names - set(have))]
+    assert set(harness.LOGIN_CHECKED) == set(diag._LOGIN), (harness.LOGIN_CHECKED, diag._LOGIN)
     missing += [f"ade_basement.agent_type: {h}" for h in sorted(names) if ade_basement.agent_type("", h) != h]
     for label, rx in [("harness_limits.AUTH_ERR_RE", harness_limits.AUTH_ERR_RE), ("ade_common.DEAD_RE", ade_common.DEAD_RE)]:
         missing += [f"{label} (`Run {h} login`): {h}" for h in sorted(names) if not rx.search(f"Run `{h} login`")]
@@ -560,3 +579,18 @@ def test_settings_keychain_accounts_have_readers():
     assert "Spoof" not in p_asked
     p2_asked, p2_read = _keychain_accounts(src + "\n" + probe + '_ = keychain("Orphan.Key")\n')
     assert p2_asked - p2_read == set()
+
+
+def test_every_script_starts_with_pythonsafepath():
+    """PYTHONSAFEPATH=1 in a shell profile leaves a script's own folder off sys.path: each one adds it before its first import from there."""
+    probe = ("import runpy, sys\n"
+             "for f in sys.argv[1:]:\n"
+             "    path, mods = list(sys.path), set(sys.modules)\n"
+             "    try: runpy.run_path(f, run_name='probe')\n"
+             "    except ModuleNotFoundError as e: print(f, e)\n"
+             "    sys.path[:] = path\n"
+             "    for m in set(sys.modules) - mods:\n"
+             "        if (getattr(sys.modules[m], '__file__', '') or '').startswith(sys.argv[1].rpartition('/')[0]): del sys.modules[m]\n")
+    scripts = [str(p) for p in sorted((ROOT / "scripts").glob("*.py")) if "__main__" in p.read_text()]
+    p = subprocess.run([sys.executable, "-c", probe, *scripts], capture_output=True, text=True, env=os.environ | {"PYTHONSAFEPATH": "1"}, timeout=120)
+    assert len(scripts) > 50 and (p.returncode, p.stdout) == (0, ""), p.stdout + p.stderr[-1500:]

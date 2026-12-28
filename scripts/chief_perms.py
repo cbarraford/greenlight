@@ -24,6 +24,7 @@ import uuid
 import phone_origin
 import subscriptions
 from _gl import paths as _gl_paths
+from _gl import state_io
 from window_scope import in_window, window_only
 
 SCRIPTS = os.path.dirname(os.path.realpath(__file__))
@@ -42,8 +43,11 @@ FORGE_READS = (("gh", "pr", ("view", "list", "diff", "checks", "status")), ("gh"
 GIT_READS = ("log", "status", "diff", "show", "branch", "rev-parse")
 SCRIPT_READS = ("dash.py board", "dash.py forge", "ws_state.py show", "ws_state.py brief", "ws_state.py top",
                 "diag.py summary", "diag.py errors", "diag.py tail", "diag.py doctor", "diag.py bench", "diag.py version",
-                "placement.py list", "greenlight.py scan", "peers.py boards", "peers.py locate",
+                "placement.py list", "greenlight.py scan", "greenlight.py ade --help", "peers.py boards", "peers.py locate",
                 "tasks.py list", "tasks.py show", "brief.py show")
+# These read every workspace on the host, panes included: a window scoped to some of them has to ask
+HOST_READS = ("greenlight.py ade repo list", "greenlight.py ade worktree list", "greenlight.py ade worktree ps",
+              "greenlight.py ade terminal list", "greenlight.py ade terminal read")
 FILTERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "sort", "uniq", "jq", "cut", "tr", "column", "cat"})
 READ_ONLY_ONE = frozenset({"ls", "pwd", "date", "whoami", "uname", "df", "du", "stat", "file", "which", "realpath", "basename", "dirname"})
 WRAPPERS = frozenset({"bash", "sh", "zsh", "fish", "dash", "env", "xargs", "sudo", "doas", "eval", "exec", "time", "nohup", "nice",
@@ -103,7 +107,16 @@ def _read_rules(wts):
     # a prefix rule lets through every flag: --output writes a file and branch -D deletes, so from a phone those reads are asked about
     git = ("status", "rev-parse") if phone_origin.here() else GIT_READS
     allow += [f"Bash(git -C {wt} {verb}:*)" for wt in wts for verb in git]
-    allow += [f"Bash(python3 {SCRIPTS}/{s}:*)" for s in SCRIPT_READS] if _safe_dir(SCRIPTS) else []
+    # claude matches a rule on the command as typed: SKILL.md writes these paths with ~, and SCRIPTS is what they resolve to
+    dirs = []
+    if _safe_dir(SCRIPTS):
+        dirs = [SCRIPTS]
+        skill_tilde = "~/.claude/skills/greenlight/scripts"
+        skill_exp = os.path.expanduser(skill_tilde)
+        if os.path.realpath(skill_exp) == SCRIPTS:
+            dirs += [d for d in (skill_tilde, skill_exp) if not PATH_UNSAFE.search(d)]
+    allow += [f"Bash(python3 {d}/{s}:*)" for d in dict.fromkeys(dirs)
+              for s in (*SCRIPT_READS, *(HOST_READS if window_only() is None else ()))]
     return allow
 
 
@@ -289,6 +302,7 @@ def _read_store():
 
 def _write_store(rules):
     path = _store_path()
+    state_io.set_aside(path, lambda d: isinstance(d, dict) and isinstance(d.get("rules"), list))
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:

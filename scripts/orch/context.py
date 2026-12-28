@@ -1,11 +1,10 @@
-"""TickContext state container, orchestrator constants, and pure path/logging helpers.
+"""Orchestrator constants and pure path/logging helpers.
 
 Stdlib-only: never imports top-level `scripts/*.py` modules directly.
 """
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import json
 import os
 import re
@@ -42,7 +41,6 @@ AGENT_TOKENS: frozenset[str] = frozenset({"claude", "codex", "opencode", "pi", "
 
 MERGE: tuple[list[str], list[str]] = (["pr", "merge"], ["mr", "merge"])
 STEP_WENT: tuple[str, ...] = ("ran ", "re-reviewed ", "confirmed drift ")
-STALE_RE = re.compile(r"(changed|opened) (since (the )?scan|during final check)")
 STARTED_RE = re.compile(r"Started .+ \((\S+) via \S+\)(?: · \S+)?$")
 STARTED_KIND_RE = re.compile(r"Started (\S+) \(")
 BUSY_LAUNCH_RE = re.compile(r"already working|no second agent beside it", re.I)
@@ -73,43 +71,6 @@ MERGE_VAL_FLAGS: frozenset[str] = frozenset({
     "-R", "--repo", "--match-head-commit", "--sha", "-t", "--subject", "-b", "--body",
     "-F", "--body-file", "--author-email", "-m", "--message", "--squash-message",
 })
-
-
-@dataclasses.dataclass
-class TickContext:
-    """Mutable per-tick orchestrator state, replacing module-level globals."""
-
-    opts: dict[str, Any] = dataclasses.field(default_factory=lambda: dict(DEFAULT_OPTS))
-    log_path: Path | None = None
-    tick_lock_fd: int | None = None
-    gate_deadline: float | None = None
-    tick_gate_budget: int = TICK_GATE_BUDGET
-    rejudge_every: int = REJUDGE_EVERY
-    started_as: str = ""
-    last_launch: dict[str, str] = dataclasses.field(default_factory=dict)
-    tick_records: list[dict[str, Any]] = dataclasses.field(default_factory=list)
-    replan_cap: list[tuple[int, str]] = dataclasses.field(default_factory=list)
-    commit_trailers: dict[tuple[str, str], tuple[int, list[str]]] = dataclasses.field(default_factory=dict)
-
-    @classmethod
-    def from_opts(cls, overrides: dict[str, Any] | None = None, **kwargs: Any) -> TickContext:
-        merged = dict(DEFAULT_OPTS)
-        if overrides:
-            merged.update(overrides)
-        return cls(opts=merged, **kwargs)
-
-    def reset_tick(self) -> None:
-        """Clear transient per-tick accumulators at the start of a tick."""
-        self.gate_deadline = None
-        self.tick_records.clear()
-        self.replan_cap.clear()
-
-    def ensure_gate_deadline(self, now: float | None = None) -> float:
-        """Initialize and return the per-tick local gate deadline."""
-        if self.gate_deadline is None:
-            ts = time.monotonic() if now is None else now
-            self.gate_deadline = ts + self.tick_gate_budget
-        return self.gate_deadline
 
 
 def merge_ref_from_cmd(ref: str, cmd: Any, *, format_ref: Any = None) -> str:

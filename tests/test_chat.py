@@ -2,7 +2,7 @@
 """Tests for chat.py: python3 -m pytest test_chat.py"""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo")  # before greenlight: never the real ~/.greenlight or glab
-import io, json, os, stat, subprocess, sys, time
+import contextlib, io, json, os, stat, subprocess, sys, time
 import chat
 import pytest
 from chat import Norm, step_title
@@ -1236,6 +1236,46 @@ def test_done_note_a_workspace_with_no_worktree_needs_no_scan(tmp_path, monkeypa
     assert gone_note in note and _scans_first(note, kept) and gone not in note, note
     note = chat.done_note("- park on old (#1): done")  # no worktree, but not a delete: the note sends that one to the full rescan
     assert gone_note in note and chat.SCAN_ONE not in note, note
+
+
+def test_done_note_truncation_keeps_newest_and_requests_full_rescan(tmp_path, monkeypatch):
+    a, = _done_rows(tmp_path, monkeypatch, ("alpha", "a", "octo/app", "main", True))
+    # Multi-line overflow: drops oldest lines, keeps whole newest lines in order, prepends DONE_MORE once, and asks for RESCAN
+    # even when every surviving line touches the one known workspace.
+    old_lines = [f"- park on old-{i} (#{i}): {'x' * 950}: done" for i in range(10)]
+    newest = "- merge on alpha (#1): done"
+    raw = "\n".join([chat.DONE_MORE, *old_lines, newest])
+    note = chat.done_note(raw)
+    body = note.split(")\n", 1)[1].rstrip("\n")
+    assert len(body) <= chat.DONE_MAX_CHARS, len(body)
+    assert body.startswith(chat.DONE_MORE + "\n") and body.count(chat.DONE_MORE) == 1, body
+    assert body.endswith(newest) and "old-0" not in body and "old-9" in body, body
+    assert _full_first(note) and chat.SCAN_ONE not in note, note
+    # Exact 8000-character boundary is kept untouched (and single-workspace refresh still applies).
+    exact_prefix = "- park on alpha (#1): "
+    exact_line = exact_prefix + "z" * (chat.DONE_MAX_CHARS - len(exact_prefix) - len(": done")) + ": done"
+    assert len(exact_line) == chat.DONE_MAX_CHARS
+    exact_note = chat.done_note(exact_line)
+    assert exact_note.split(")\n", 1)[1].rstrip("\n") == exact_line
+    assert _scans_first(exact_note, a), exact_note
+    # Single line over 8000 characters keeps the newest tail with a leading ellipsis and falls back to RESCAN
+    # even if the surviving tail contains text matching a workspace name.
+    huge_single = "OLD_START " + "y" * chat.DONE_MAX_CHARS + " on alpha (#1): done NEW_END"
+    single_note = chat.done_note(huge_single)
+    single_body = single_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(single_body) == chat.DONE_MAX_CHARS and single_body.startswith("…"), len(single_body)
+    assert "NEW_END" in single_body and "OLD_START" not in single_body
+    assert _full_first(single_note) and chat.SCAN_ONE not in single_note, single_note
+    # An oversized newest line following an older line keeps DONE_MORE and the newest tail within DONE_MAX_CHARS.
+    after_old = "- park on old-one: done\n" + "OLD_NEWEST " + "q" * chat.DONE_MAX_CHARS + " TAIL_MARK"
+    after_note = chat.done_note(after_old)
+    after_body = after_note.split(")\n", 1)[1].rstrip("\n")
+    assert len(after_body) == chat.DONE_MAX_CHARS
+    assert after_body.startswith(chat.DONE_MORE + "\n…") and after_body.endswith("TAIL_MARK") and "OLD_NEWEST" not in after_body
+    assert _full_first(after_note), after_note
+    # Repeated DONE_MORE lines over the limit collapse cleanly to one marker.
+    only_more = chat.done_note("\n".join([chat.DONE_MORE] * 250))
+    assert only_more.split(")\n", 1)[1].rstrip("\n") == chat.DONE_MORE and _full_first(only_more)
 
 
 def test_board_context_uses_current_card_identity(tmp_path, monkeypatch):
@@ -2824,7 +2864,9 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
     monkeypatch.setattr(chat, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("run should not be called")))
     (tmp_path / chat.RESETTING).write_text("resetting")
-    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "rotate_generation_unlocked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid,))
     assert events[-1]["ok"] is False and "Clear" in events[-1]["text"]
     (tmp_path / chat.RESETTING).unlink()
     my_birth = chat.auto.process_start(os.getpid())
@@ -2847,6 +2889,11 @@ def test_send_approve_atomic_reservation_and_guards(tmp_path, monkeypatch, capsy
     assert events[-1]["ok"] is False and "Claude" in events[-1]["text"]
     assert [r["rule"] for r in chat.take_approvals([aid])] == ["WebSearch"]
     assert chat.take_approvals([aid]) == []
+    # When finishing an interrupted Clear succeeds, stale approvals are cleared and never run.
+    aid2 = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q2"}}])[0]["id"]
+    (tmp_path / chat.RESETTING).write_text("")
+    chat.turn("Approved", "claude-haiku-5-5", None, approve_ids=(aid2,))
+    assert events[-1]["ok"] is False and not (tmp_path / chat.RESETTING).exists() and chat.take_approvals([aid2]) == []
 
 
 # A fake `claude -p`: denied a compound command, and fine once Greenlight hands it the approved run's output.
@@ -3171,8 +3218,9 @@ def test_board_note_stamps_last_full_scan_time_not_current_time(monkeypatch):
     assert note_old.startswith("BOARD (greenlight's latest scan, 2026-12-01 14:30):\n"), note_old
 
     # 3) Missing or invalid timestamp omits the time instead of stamping current time.
+    from chat_core import context as chat_context
     for bad in (None, 0, -1, True, float("inf")):
-        assert chat._format_scan_time(bad) == ""
+        assert chat_context.format_scan_time(bad) == ""
     seen_plain = {"key": "claude:s3", "board": None, "lines": {}, "context": {}}
     note_plain = chat.board_note("status", "claude:s3", seen_plain, (line, {}))
     assert note_plain.startswith("BOARD (greenlight's latest scan):\n"), note_plain
@@ -3550,23 +3598,23 @@ def test_stop_interrupts_live_merge_check(gl_home, monkeypatch):
 def test_identity_moved_ignores_head_only_for_commit_free_questions():
     old = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "review/me")
     pushed = ("github", "octo/app", "#42", "B", "", "main", "id-qa", "feature", "ci/agent")
-    assert chat._identity_moved(pushed, old, True) and not chat._identity_moved(pushed, old, False)
+    assert chat._identity_change(pushed, old, True) == "sha" and chat._identity_change(pushed, old, False) is None
     retargeted = old[:5] + ("release",) + old[6:]
-    assert chat._identity_moved(retargeted, old, True) and not chat._identity_moved(retargeted, old, False)
-    assert chat._identity_moved(pushed[:7] + ("other",) + pushed[8:], old, False)  # branch changed
-    assert chat._identity_moved(pushed[:8] + ("done/done",), old, False)  # finished meanwhile
-    assert chat._identity_moved(old[:8] + ("done/done",), old, True)
-    assert chat._identity_moved(None, old, False)
+    assert chat._identity_change(retargeted, old, True) == "target_branch" and chat._identity_change(retargeted, old, False) is None
+    assert chat._identity_change(pushed[:7] + ("other",) + pushed[8:], old, False) == "branch"  # branch changed
+    assert chat._identity_change(pushed[:8] + ("done/done",), old, False) == "done"  # finished meanwhile
+    assert chat._identity_change(old[:8] + ("done/done",), old, True) == "done"
+    assert chat._identity_change(None, old, False) == "missing"
 
 
 def test_only_ready_to_merge_can_change_stage_for_commit_confirmation():
     ready = ("github", "octo/app", "#42", "A", "", "main", "id-qa", "feature", "draft ready/me")
     merge = ready[:8] + ("reviewed merge/me",)
     deploy = ready[:8] + ("merged deploy/me",)
-    assert not chat._identity_moved(merge, ready, True)
-    assert chat._identity_moved(ready, merge, True)
-    assert chat._identity_moved(deploy, merge, True)
-    assert chat._identity_moved(merge[:5] + ("release",) + merge[6:], ready, True)
+    assert chat._identity_change(merge, ready, True) is None
+    assert chat._identity_change(ready, merge, True) == "stage"
+    assert chat._identity_change(deploy, merge, True) == "stage"
+    assert chat._identity_change(merge[:5] + ("release",) + merge[6:], ready, True) == "target_branch"
 
 
 def test_answer_to_commit_free_question_after_push_is_heard(tmp_path, monkeypatch):
@@ -5252,6 +5300,27 @@ def test_chat_same_login_model_cap_emits_one_fallback(gl_home, monkeypatch):
     assert events[0]["e"] == "fallback" and events[0]["model"] == "sonnet"
 
 
+def test_both_failures_are_named_when_the_fallback_fails_too(gl_home, monkeypatch):
+    from types import SimpleNamespace
+
+    def attempt(engine, *_):
+        said = {"claude": "Not logged in · Please run /login", "codex": "Not logged in. Run codex login"}[engine]
+        norm = SimpleNamespace(images=[], denials=[], shells=[], running=[], plan_keys=None, text="", error=None,
+                               pending_done={"text": said} if engine == "claude" else None)
+        return SimpleNamespace(engine=engine, norm=norm, err="model failed" if engine == "claude" else said, missing_bin=False, unusable=False)
+
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setattr(chat, "_run_chat_attempt", attempt)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    request = SimpleNamespace(reservation=None)
+    both = chat._run_chat_candidates([("claude", "opus", None), ("codex", None, None)], False, request)
+    assert both.err == "claude: Not logged in · Please run /login\n\ncodex: Not logged in. Run codex login"
+    reversed_both = chat._run_chat_candidates([("codex", None, None), ("claude", "opus", None)], False, request)
+    assert reversed_both.norm.pending_done["text"] == "codex: Not logged in. Run codex login\n\nclaude: Not logged in · Please run /login"
+    alone = chat._run_chat_candidates([("claude", "opus", None)], False, request)
+    assert alone.norm.pending_done["text"] == "Not logged in · Please run /login"
+
+
 def test_approval_requires_issuing_login_even_without_session(gl_home, monkeypatch):
     import greenlight
 
@@ -5619,16 +5688,13 @@ def test_issue_632_status_mentions_and_substep_or_owner_changes_keep_question():
 
     # Sub-step and owner changes on the same step do not invalidate the question
     for after in ("4.4 review/me", "4.2 review/working", "4.4 review/working"):
-        assert not chat._identity_moved(ident(2, after), pool["mr-2"], bound)
-        assert not chat._identity_moved(ident(1, after), pool["mr-1"], bound)
+        assert chat._identity_change(ident(2, after), pool["mr-2"], bound) is None
+        assert chat._identity_change(ident(1, after), pool["mr-1"], bound) is None
 
     # Head, target branch, goal, done, and lifecycle step changes still invalidate it
     assert chat._identity_change(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound) == "sha"
-    assert chat._identity_moved(ident(1, "4.2 review/me", sha="b" * 40), pool["mr-1"], bound)
     assert chat._identity_change(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound) == "target_branch"
-    assert chat._identity_moved(ident(1, "4.2 review/me", target="release"), pool["mr-1"], bound)
     assert chat._identity_change(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound) == "goal"
-    assert chat._identity_moved(ident(1, "4.2 review/me", goal="other goal"), pool["mr-1"], bound)
     assert chat._identity_change(ident(1, "4.2 review/done"), pool["mr-1"], bound) == "done"
     assert chat._identity_change(ident(1, "3.1 ci/agent"), pool["mr-1"], bound) == "stage"
 
@@ -5726,3 +5792,1385 @@ def test_status_reply_survives_unrelated_stage_move_and_logs_exact_expiry_reason
     chat.turn("Go with option 1", "claude-haiku-5-5", None)
     assert captured and "STALE QUESTION" in captured[0]["text"]
     assert "mr-1" in captured[0]["text"] and "head commit changed" in captured[0]["text"] and "composed" in captured[0]["text"]
+
+
+def test_chat_falls_back_when_claude_never_ran(gl_home, tmp_path, monkeypatch):
+    """Chief moves on to Codex when claude fails with empty stdout, and stops on started failures or signals."""
+    claude = tmp_path / "claude"
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                     "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+                     "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'codex reply'}}))\n"
+                     "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n")
+    codex.chmod(0o755)
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(tmp_path / "bg.json"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {
+        "claude": {"bin": str(claude), "bypass": True},
+        "codex": {"bin": str(codex), "bypass": True},
+    })
+
+    def run_case(body, *, with_sid=False):
+        claude.write_text("#!/bin/sh\n" + body + "\n")
+        claude.chmod(0o755)
+        chat.session("claude", "old-sid") if with_sid else pathlib.Path(chat.session_path("claude")).unlink(missing_ok=True)
+        pathlib.Path(chat.session_path("codex")).unlink(missing_ok=True)
+        events = []
+        monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+        chat.turn("hello", "claude-haiku-5-5", None)
+        return events
+
+    for body, want_reason in (
+        ('echo "error: unknown option \'--include-partial-messages\'" >&2; exit 1', "unavailable"),
+        ("echo 'TypeError: undefined is not a function' >&2; exit 1", "unavailable"),
+        ("echo 'env: node: No such file or directory' >&2; exit 127", "missing"),
+    ):
+        evs = run_case(body)
+        fb = [e for e in evs if e.get("e") == "fallback"]
+        assert evs[-1]["ok"] is True and evs[-1]["text"] == "codex reply", evs
+        assert len(fb) == 1 and fb[0]["engine"] == "codex" and fb[0]["reason"] == want_reason, fb
+
+    # Stale claude session on disk: exit 127 skips session-lost retry; exit 1 retries once then still falls back cleanly
+    evs127 = run_case("echo 'env: node: No such file or directory' >&2; exit 127", with_sid=True)
+    assert evs127[-1]["ok"] is True and not any("Session lost" in str(e.get("text", "")) for e in evs127)
+    evs1 = run_case("echo 'TypeError: undefined is not a function' >&2; exit 1", with_sid=True)
+    assert evs1[-1]["ok"] is True and evs1[-1]["text"] == "codex reply"
+
+    # Resumed attempt that produced stdout or was killed must NOT fall back even if its session-lost retry has empty stdout
+    evs_retry = run_case('case "$*" in *--resume*) echo "No conversation found with session ID: old-sid"; exit 1;; *) echo "boom" >&2; exit 1;; esac',
+                         with_sid=True)
+    assert any("Session lost" in str(e.get("text", "")) for e in evs_retry), evs_retry  # the new session did run
+    assert evs_retry[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs_retry), evs_retry
+    evs_kill_retry = run_case('case "$*" in *--resume*) kill -KILL $$;; *) echo "boom" >&2; exit 1;; esac', with_sid=True)
+    assert any("Session lost" in str(e.get("text", "")) for e in evs_kill_retry), evs_kill_retry
+    assert evs_kill_retry[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs_kill_retry), evs_kill_retry
+
+    # Image rejection exiting 1 with empty stdout must NOT fall back to Codex (neither directly nor via resumed retry)
+    claude.write_text("#!/bin/sh\necho 'Could not process image' >&2\nexit 1\n")
+    claude.chmod(0o755)
+    pathlib.Path(chat.session_path("claude")).unlink(missing_ok=True)
+    img_evs = []
+    monkeypatch.setattr(chat, "emit", lambda **e: img_evs.append(e))
+    chat.turn("describe", "claude-haiku-5-5", None, files=[{"name": "pair.png", "data": PAIR}], fallbacks=["codex"])
+    assert img_evs[-1]["ok"] is False and img_evs[-1]["text"].startswith(attach.IMAGE_ERROR), img_evs
+    assert not any(e.get("e") == "fallback" for e in img_evs), img_evs
+    attach.clear(str(tmp_path))
+
+    claude.write_text('#!/bin/sh\ncase "$*" in *--resume*) echo "Could not process image" >&2; exit 1;; *) echo "boom" >&2; exit 1;; esac\n')
+    claude.chmod(0o755)
+    chat.session("claude", "old-sid")
+    img_retry_evs = []
+    monkeypatch.setattr(chat, "emit", lambda **e: img_retry_evs.append(e))
+    chat.turn("describe", "claude-haiku-5-5", None, files=[{"name": "pair.png", "data": PAIR}], fallbacks=["codex"])
+    assert img_retry_evs[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in img_retry_evs), img_retry_evs
+    attach.clear(str(tmp_path))
+
+    for body in ("echo 'API Error: 500'; exit 1", "kill -TERM $$", "kill -KILL $$"):
+        evs = run_case(body)
+        assert evs[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs), (body, evs)
+
+
+@contextlib.contextmanager
+def _warm_mode(tmp_path, monkeypatch, warm):
+    monkeypatch.delenv("GREENLIGHT_REQUEST_FILE", raising=False)  # set when a warm Chief's own shell runs the tests
+    if not warm:
+        monkeypatch.setattr(chat._cc_warm, "enabled", lambda *a, **k: False)
+        yield
+        return
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "1")
+    daemon = subprocess.Popen(
+        [sys.executable, os.path.realpath(chat.__file__), "_warm", str(tmp_path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 5.0
+    try:
+        while time.monotonic() < deadline:
+            if probe := chat._cc_warm._connect(str(tmp_path), timeout=0.05):
+                probe.close()
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("warm worker failed to start")
+        yield
+    finally:
+        chat._cc_warm.reset(str(tmp_path))
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            with contextlib.suppress(subprocess.SubprocessError):
+                daemon.wait(timeout=5)
+
+
+def cli_turn(tmp_path, monkeypatch, engine, script, *, session="mine", read_stdin=True, message="tell fix-login to rebase", warm=False, fallbacks=(), compact=False, files=None):
+    """One real turn against a fake CLI: `script` is its body, `text` its prompt. Returns the events and how often it ran."""
+    binary = tmp_path / engine
+    stdin_line = ("text = sys.stdin.readline()\n" if warm else "text = sys.stdin.read()\n") if read_stdin else "text = ''\n"
+    binary.write_text("#!/usr/bin/env python3\nimport json, os, signal, sys\nif '--help' in sys.argv:\n    sys.exit()\n" + stdin_line +
+                      f"with open({str(binary)!r} + '.runs', 'a') as log:\n"
+                      "    log.write(('warm ' if 'GREENLIGHT_REQUEST_FILE' in os.environ else 'cold '))\n"
+                      "resumed = '--resume' in sys.argv or 'resume' in sys.argv or '--conversation' in sys.argv or '-s' in sys.argv\n"
+                      "def emit(**d):\n    print(json.dumps(d), flush=True)\n" + script)
+    binary.chmod(0o755)
+    events = []
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(binary))
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))  # a limit it records stays out of later tests
+    monkeypatch.setattr(chat, "TURN", {})  # an earlier test's login would save `session` where this turn doesn't look
+    with _warm_mode(tmp_path, monkeypatch, warm):
+        if session:
+            chat.session(engine, session)
+        chat.turn(message, engine, None, fallbacks=list(fallbacks), compact=compact, files=files)
+    modes = (tmp_path / f"{engine}.runs").read_text().split()
+    assert modes and all(m == ("warm" if warm else "cold") for m in modes), modes
+    return events, len(modes)
+
+
+LOST = "No conversation found with session ID: mine"
+AGY_LOST = 'conversation "mine" not found'
+
+
+@pytest.mark.parametrize(("engine", "warm", "gone", "answer"), [
+    ("claude", False, f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)",
+     "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("claude", True, f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)",
+     "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("codex", False, "sys.exit('Error: thread/resume: thread/resume failed: no rollout found for thread id mine (code -32600)')",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    ("codex", False, "emit(type='error', message='thread/resume failed: no rollout found for thread id mine (code -32600)')\n    sys.exit(1)",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    ("agy", False, f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\n    sys.exit(1)",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", True, f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\n    sys.exit(1)",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", False, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("agy", True, f"emit(event='ping')\n    print({AGY_LOST!r}, file=sys.stderr)\n    sys.exit()",
+     "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    *((engine, warm, f"emit({event})\n    print({lost!r})\n    sys.exit({rc})", answer)  # said on stdout, after an event
+      for engine, event, lost, answer in (
+          ("claude", "type='system', subtype='status'", LOST, "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+          ("agy", "event='ping'", AGY_LOST, "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"))
+      for warm in (False, True) for rc in (0, 1)),
+    *(("agy", warm, f"emit(event='error', {key}={AGY_LOST!r})\n    sys.exit({rc})",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))")
+      for key in ("message", "error") for warm in (False, True) for rc in (0, 1)),
+    *(("agy", warm, f"emit(event='error', message={first!r})\n    print({last!r}, file=sys.{out})\n    sys.exit(1)",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))")
+      for first, last, out in (("rate limit reached, retrying", AGY_LOST, "stderr"), ("rate limit reached, retrying", AGY_LOST, "stdout"),
+                               (AGY_LOST, "DeprecationWarning", "stderr")) for warm in (False, True)),
+    *(("codex", False, f"emit(type='turn.started')\n    print('no rollout found for thread id mine')\n    sys.exit({rc})",
+       "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})")
+      for rc in (0, 1)),
+    # it printed so much after that the words kept to show no longer reach back to it
+    *((engine, warm, f"{event}print({lost!r})\n    print('x' * 2100)\n    sys.exit({rc})", answer)
+      for engine, modes, events, lost, answer in (
+          ("claude", (False, True), ("", "emit(type='system', subtype='status')\n    "), LOST, "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+          ("agy", (False, True), ("", "emit(event='ping')\n    "), AGY_LOST, "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+          ("codex", (False,), ("", "emit(type='turn.started')\n    "), "no rollout found for thread id mine",
+           "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"))
+      for warm in modes for event in events for rc in (0, 1)),
+    # words about another session hide neither the one that's gone nor what the run ended on
+    *(("agy", warm, f"print('conversation \"other\" not found')\n    print('x' * {n})\n    emit(event='error', message={AGY_LOST!r})\n    sys.exit(1)",
+       "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))") for warm in (False, True) for n in (1, 2100)),
+    *(("claude", warm, f"print({LOST!r})\n    print('x' * 2100)\n    print('No conversation found with session ID: {other}')\n    sys.exit(1)",
+       "emit(type='result', result='Told it.', is_error=False, session_id='new')") for warm in (False, True) for other in ("other", "mine2")),
+    ("claude", True, f"print({LOST!r})\n    print(' ' * 2100)\n    sys.exit(1)", "emit(type='result', result='Told it.', is_error=False, session_id='new')"),
+    ("agy", True, f"print({AGY_LOST!r})\n    sys.exit(1)",
+     "emit(event='init', init=dict(conversation_id='new'))\nemit(event='step_update', step_update=dict(step_type='agent_response', text_delta='Told it.'))"),
+    # a passing limit it warned about first isn't why it ended
+    *(("claude", warm, f"{event}print('rate limit reached, retrying', file=sys.{out})\n    sys.exit({LOST!r})",
+       "emit(type='result', result='Told it.', is_error=False, session_id='new')")
+      for warm in (False, True) for event in ("", "emit(type='system', subtype='status')\n    ") for out in ("stdout", "stderr")
+      if event or out == "stdout" or not warm),
+    ("codex", False, "emit(type='turn.started')\n    print('rate limit reached, retrying')\n    sys.exit('no rollout found for thread id mine')",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+    # no known words for these: any failure before a reply, whatever they printed or sent, may be a lost session
+    ("opencode", False, "emit(type='step_start')\n    print('Error: session mine not found')\n    sys.exit(1)",
+     "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
+    ("gemini", False, "emit(type='error', message='Session not found: mine')\n    sys.exit(1)",
+     "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
+    ("opencode", False, "print('Error: session mine not found')\n    sys.exit(1)",
+     "emit(type='text', sessionID='new', part=dict(type='text', text='Told it.'))"),
+    ("gemini", False, "print('Loaded cached credentials.')\n    sys.exit('Session not found: mine')",
+     "emit(type='init', session_id='new')\nemit(type='message', role='assistant', content='Told it.')\nemit(type='result', status='success')"),
+])
+def test_a_session_the_cli_lost_starts_a_new_one(tmp_path, monkeypatch, engine, warm, gone, answer):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"if resumed:\n    {gone}\n{answer}\n", warm=warm)
+    assert runs == 2 and any(e.get("text", "").startswith("Session lost") for e in events), events
+    assert events[-1]["e"] == "done" and events[-1]["ok"] and events[-1]["text"] == "Told it." and chat.session(engine) == "new", events
+    assert not chat.TURN["norm"].plain_exit
+
+
+@pytest.mark.parametrize(("engine", "body", "answer"), [
+    ("agy", f"emit(event='error', message={AGY_LOST!r})", "emit(event='result', result=dict(conversation_id='new', status='SUCCESS', response='Told it.'))"),
+    ("codex", "emit(type='turn.started')\n    print('no rollout found for thread id mine', flush=True)",
+     "emit(type='thread.started', thread_id='new')\nemit(type='item.completed', item=dict(type='agent_message', text='Told it.'))\nemit(type='turn.completed', usage={})"),
+])
+def test_a_lost_session_said_before_a_long_prompt_is_read_starts_a_new_one(tmp_path, monkeypatch, engine, body, answer):
+    script = f"if resumed:\n    {body}\n    sys.exit()\nsys.stdin.read()\n{answer}\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, script, read_stdin=False, message="x" * 200_000)
+    assert runs == 2 and events[-1]["ok"] and events[-1]["text"] == "Told it." and chat.session(engine) == "new", events
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_words_about_another_session_do_not_hide_agys_error(tmp_path, monkeypatch, warm):
+    body = "print('conversation \"other\" not found')\nprint('x' * 2100)\nemit(event='error', message='stream closed')\nsys.exit(1)\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", body, warm=warm)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"].startswith("stream closed") and chat.session("agy") == "mine", events
+
+
+def test_a_real_limit_is_not_a_lost_session(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", "emit(type='system', subtype='status')\nsys.exit('rate limit reached')\n")
+    assert runs == 1 and not events[-1]["ok"] and "rate limit" in events[-1]["text"] and chat.session("claude") == "mine", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+
+
+@pytest.mark.parametrize(("body", "expect"), [  # cold: a warm run drops stderr once it has a result
+    (f"print({LOST!r}, file=sys.stderr)\nemit(type='result', is_error=True, session_id='mine', result='usage_limit_reached')\n", "usage_limit_reached"),
+    (f"emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}, 'usage_limit_reached'])\n", "usage_limit_reached"),
+    (f"print({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
+    (f"print('rate limit reached, retrying', file=sys.stderr)\nprint({LOST!r}, file=sys.stderr)\nprint('Invalid API key', file=sys.stderr)\n", "Invalid API key"),
+])
+def test_a_run_that_ends_on_a_limit_or_a_bad_key_is_not_a_lost_session(tmp_path, monkeypatch, body, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"{body}sys.exit(1)\n")
+    assert runs == 1 and not events[-1]["ok"] and expect in events[-1]["text"] and chat.session("claude") == "mine", events
+
+
+def test_codex_ending_on_a_limit_after_an_error_event_is_not_a_lost_session(tmp_path, monkeypatch):
+    body = ("print('rate limit reached, retrying', file=sys.stderr)\nemit(type='error', message='no rollout found for thread id mine')\n"
+            "emit(type='turn.failed', error=dict(message='usage_limit_reached'))\nsys.exit(1)\n")
+    events, runs = cli_turn(tmp_path, monkeypatch, "codex", body)
+    assert runs == 1 and not events[-1]["ok"] and chat.session("codex") == "mine", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+
+
+def test_an_images_name_is_not_the_limit_a_lost_session_ended_on(tmp_path, monkeypatch):
+    gone = f"print('rate limit reached, retrying', file=sys.stderr)\n    print({LOST!r}, file=sys.stderr)\n    emit(type='result', is_error=True, session_id='mine', result='Could not read rate limit reached.png')\n    sys.exit(1)"
+    script = f"if resumed:\n    {gone}\nemit(type='result', result='Told it.', is_error=False, session_id='new')\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", script, files=[{"name": "rate limit reached.png", "data": b64(PNG)}])
+    assert runs == 2 and events[-1]["ok"] and chat.session("claude") == "new", events
+
+
+def test_a_limit_warning_does_not_hide_a_final_event_that_says_the_session_is_lost(tmp_path, monkeypatch):
+    gone = f"print('rate limit reached, retrying', file=sys.stderr)\n    emit(type='result', is_error=True, session_id='mine', errors=[{LOST!r}])\n    sys.exit(1)"
+    script = f"if resumed:\n    {gone}\nemit(type='result', result='Told it.', is_error=False, session_id='new')\n"
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", script)
+    assert runs == 2 and events[-1]["ok"] and chat.session("claude") == "new", events
+
+
+def test_opencode_ending_cleanly_with_no_text_is_not_a_failure(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "opencode", "emit(type='step_start', sessionID='mine')\n")  # it has no final event
+    assert runs == 1 and events[-1]["e"] == "done" and events[-1]["ok"], events
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_compacting_a_lost_session_says_so_once(tmp_path, monkeypatch, warm):
+    events, runs = cli_turn(tmp_path, monkeypatch, "claude", f"print({LOST!r})\nsys.exit(1)\n", message="/compact", warm=warm, compact=True)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == LOST, events
+
+
+def test_a_lost_sessions_words_are_not_the_new_runs_failure(tmp_path, monkeypatch):
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", f"if resumed:\n    emit(event='error', message={AGY_LOST!r})\n    sys.exit(1)\nemit(event='ping')\nsys.exit('disk full')\n")
+    assert runs == 2 and not events[-1]["ok"] and events[-1]["text"] == "disk full", events
+
+
+def test_claude_error_result_uses_errors_list_without_stderr(tmp_path, monkeypatch):
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['  ', 'bad config'])\nsys.exit(1)\n",
+    )
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "bad config", events
+    (tmp_path / "claude.runs").unlink()
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='text', text='partial reply')]))\n"
+        "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['  ', '\\n'])\nsys.exit(1)\n",
+    )
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == "partial reply", events
+
+
+@pytest.mark.parametrize(("engine", "warm", "did", "tail", "expect"), [
+    ("claude", False, "emit(type='system', subtype='init', session_id='mine')",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("claude", True, "emit(type='system', subtype='init', session_id='mine')",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("claude", False, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("claude", False, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     f"emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=[{LOST!r}])\nsys.exit(1)", LOST),
+    ("claude", False, "emit(type='system', subtype='init', session_id='mine')",
+     "emit(type='result', subtype='error_during_execution', is_error=True, session_id='mine', errors=['No conversation found with session ID: other'])\nsys.exit(1)",
+     "session ID: other"),
+    ("claude", False, "emit(type='assistant', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+     "sys.exit('API Error: Connection closed mid-response')", "Connection closed"),
+    ("codex", False, "", "sys.exit('Error: thread/resume failed: no rollout found for thread id other (code -32600)')", "thread id other"),
+    *(("claude", warm, "emit(type='assistant', session_id='mine', message=dict(id='m', content=[dict(type='tool_use', id='t', name='Bash', input=dict(command='dash.py run'))]))",
+       f"print({said!r}, file=sys.{out})\nsys.exit(1)", expect) for warm in (False, True) for said, out, expect in (
+           ("retry", "stderr", "claude failed: retry"), ("retry", "stdout", "exit 1"), ("Invalid API key", "stdout", "exit 1"))),
+    # agy may go on after an error event: once work was done, its words start nothing again
+    *(("agy", warm, "emit(event='error', message='rate limit reached, retrying')\n"
+       "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='ACTIVE', tool_info=dict(parameters=dict(CommandLine='echo ran'))))\n"
+       "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='DONE', tool_info=dict(output='exited with code 0')))",
+       "sys.exit(1)", "exit 1") for warm in (False, True)),
+    ("agy", True, "emit(event='init', init=dict(conversation_id='mine'))",
+     "emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error='conversation \"other\" not found'))\nsys.exit(1)",
+     'conversation "other" not found'),
+    ("agy", True, "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='ACTIVE', tool_info=dict(parameters=dict(CommandLine='echo ran'))))\n"
+     "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='DONE', tool_info=dict(output='exited with code 0')))",
+     f"emit(event='result', result=dict(conversation_id='mine', status='ERROR', response='', error={AGY_LOST!r}))\nsys.exit(1)", AGY_LOST),
+])
+def test_a_reply_cut_off_partway_never_runs_twice(tmp_path, monkeypatch, engine, warm, did, tail, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, f"{did}\n{tail}\n", warm=warm, fallbacks=["codex"] if engine != "codex" else ())
+    assert runs == 1 and sum(e["e"] == "start" for e in events) == 1 and not events[-1]["ok"] and expect in events[-1]["text"], events
+    assert chat.session(engine) == "mine"
+
+
+CLAUDE_INIT = "emit(type='system', subtype='init', session_id='mine')\n"
+AGY_INIT = "emit(event='init', init=dict(conversation_id='mine'))\n"
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize(("engine", "body", "expect"), [
+    ("claude", CLAUDE_INIT, chat.NO_REPLY_ERR),
+    ("claude", CLAUDE_INIT + "print('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
+    ("claude", CLAUDE_INIT + "emit(type='assistant', message=dict(id='m', content=[dict(type='text', text=' ')]))\n", chat.NO_REPLY_ERR),
+    ("agy", AGY_INIT, chat.NO_REPLY_ERR),
+    # events that don't name the session: still no proof it was lost
+    ("claude", "emit(type='system', subtype='status')\n", chat.NO_REPLY_ERR),
+    ("claude", "emit(type='system', subtype='status')\nprint('API Error: Connection closed', file=sys.stderr)\n", "API Error: Connection closed"),
+    ("agy", "emit(event='ping')\n", chat.NO_REPLY_ERR),
+    ("agy", "emit(event='ping')\nprint('stream closed', file=sys.stderr)\n", "stream closed"),
+    ("claude", "emit(type='system', subtype='status')\nprint('Please update Claude Code')\n", "Please update Claude Code"),
+    # the same, exiting with an error
+    ("claude", "emit(type='system', subtype='status')\nprint('Please update Claude Code')\nsys.exit(1)\n", "Please update Claude Code"),
+    ("claude", "emit(type='system', subtype='status')\nsys.exit('API Error: Connection closed')\n", "API Error: Connection closed"),
+    ("agy", "emit(event='step_update', step_update=dict(step_type='planner', state='ACTIVE'))\nsys.exit('stream closed')\n", "stream closed"),
+    ("agy", "emit(event='error', message='stream closed')\nsys.exit(1)\n", "stream closed"),
+    ("agy", "emit(event='error', message='stream closed')\n", "stream closed"),
+    ("agy", "emit(event='error', message='stream closed')\nemit(event='error')\n", "stream closed"),
+    ("agy", "emit(event='error', message=' ', error=dict(message='stream closed'))\nsys.exit(1)\n", "stream closed"),
+    ("agy", "emit(event='error', message=' ')\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error={})\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error=dict(message=''))\nsys.exit(1)\n", "exit 1"),
+    ("agy", "emit(event='error', error=dict(code=5, detail='quota page broke'))\nsys.exit(1)\n", "quota page broke"),
+    ("agy", "emit(event='error', message=' ')\n", chat.NO_REPLY_ERR),
+])
+def test_an_exit_with_no_reply_is_a_failure_and_runs_once(tmp_path, monkeypatch, engine, body, expect, warm):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, body, warm=warm)
+    assert runs == 1 and events[-1]["e"] == "done" and not events[-1]["ok"] and events[-1]["text"] == expect, events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events) and chat.session(engine) == "mine", events
+
+
+@pytest.mark.parametrize(("tail", "expect"), [
+    ("", chat.NO_REPLY_ERR),
+    ("print('Please update Codex')\n", "Please update Codex"),
+    ("print('Please update Codex', file=sys.stderr)\n", "Please update Codex"),
+])
+def test_codex_ending_cleanly_with_no_reply_is_a_failure(tmp_path, monkeypatch, tail, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, "codex", f"emit(type='thread.started', thread_id='mine')\n{tail}")
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == expect and chat.session("codex") == "mine", events
+
+
+@pytest.mark.parametrize("session", [None, "mine"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_agy_cut_off_after_finished_tool_never_runs_twice(tmp_path, monkeypatch, session, warm):
+    marker = tmp_path / "marker"
+    script = (
+        "emit(event='init', init=dict(conversation_id='mine'))\n"
+        "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='ACTIVE', tool_info=dict(parameters=dict(CommandLine='echo ran >> marker'))))\n"
+        f"with open({str(marker)!r}, 'a') as mf:\n    mf.write('ran\\n')\n"
+        "emit(event='step_update', step_update=dict(step_type='tool', tool_name='run_command', step_index=0, state='DONE', tool_info=dict(output='exited with code 0')))\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    events, runs = cli_turn(tmp_path, monkeypatch, "agy", script, session=session, warm=warm)
+    assert runs == 1 and marker.read_text().splitlines() == ["ran"], (runs, events)
+    assert sum(1 for e in events if e.get("e") == "step_done") == 1, events
+    assert not events[-1]["ok"] and events[-1]["text"] == "exit -9", events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+    if session:
+        assert chat.session("agy") == session
+
+
+@pytest.mark.parametrize(("engine", "warm", "session", "read_stdin", "message", "body", "expect"), [
+    ("claude", False, None, True, "tell fix-login to rebase", "print('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
+    ("claude", True, None, True, "tell fix-login to rebase", "print('Please update Claude Code to continue')\n", "Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print('Please update Claude Code to continue')\nsys.exit(1)\n", "Please update Claude Code to continue"),
+    ("claude", True, "mine", True, "hi", "print('Please update Claude Code to continue')\nsys.exit(1)\n", "Please update Claude Code to continue"),
+    ("agy", True, "mine", True, "hi", "print('Please update agy to continue')\nsys.exit(1)\n", "Please update agy to continue"),
+    ("claude", False, "mine", False, "x" * 200_000, "print('Please update Claude Code to continue', flush=True)\n", "Please update Claude Code to continue"),
+    ("claude", False, "mine", False, "x" * 200_000, "", chat.INPUT_CLOSED_ERR),
+    ("claude", False, "mine", True, "hi", "print('DeprecationWarning', file=sys.stderr)\nprint('Please update Claude Code to continue')\n",
+     "DeprecationWarning Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print('Please update Claude Code to continue', file=sys.stderr)\n", "Please update Claude Code to continue"),
+    ("claude", False, "mine", True, "hi", "print(json.dumps('Please update Claude Code to continue'))\n", '"Please update Claude Code to continue"'),
+])
+def test_a_cli_that_only_prints_words_fails_with_them(tmp_path, monkeypatch, engine, warm, session, read_stdin, message, body, expect):
+    events, runs = cli_turn(tmp_path, monkeypatch, engine, body, session=session, read_stdin=read_stdin, message=message, warm=warm)
+    assert runs == 1 and not events[-1]["ok"] and events[-1]["text"] == expect, events
+    assert not any(e.get("text", "").startswith("Session lost") for e in events), events
+    if session:
+        assert chat.session(engine) == session
+
+
+@pytest.mark.parametrize(("engine", "warm"), [("codex", False), ("claude", True)])
+def test_a_cli_that_isnt_installed_is_named(tmp_path, monkeypatch, engine, warm):
+    events, warm_calls = [], []
+    orig_warm = chat._run_warm
+
+    def spy_warm(*a, **k):
+        warm_calls.append(a[1])
+        return orig_warm(*a, **k)
+
+    monkeypatch.setattr(chat, "_run_warm", spy_warm)
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    monkeypatch.setattr(chat.harness, "binary", lambda n: str(tmp_path / "nowhere"))
+    with _warm_mode(tmp_path, monkeypatch, warm):
+        chat.turn("hi", engine, None, fallbacks=[])
+    assert bool(warm_calls) is warm
+    assert not events[-1]["ok"] and events[-1]["text"].startswith(f"{engine} isn't installed") and "Errno" not in events[-1]["text"], events
+
+
+def test_an_approved_command_with_odd_bytes_or_its_own_signal_is_not_a_stop(tmp_path, monkeypatch):
+    _isolate_approvals(tmp_path, monkeypatch)
+    monkeypatch.setattr(chat, "emit", lambda **e: None)
+    rc, out = chat.run_approved(r"printf 'caf\351 done'")
+    assert rc == 0 and out == "caf\ufffd done"
+    for sig, expect_rc in (("KILL", -9), ("TERM", -15), ("HUP", -1)):
+        rc, out = chat.run_approved(f"echo before; kill -{sig} $$")
+        assert rc == expect_rc and "before" in out, (sig, rc, out)
+
+
+def test_standing_instructions_in_another_encoding_still_reach_the_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    (tmp_path / "instructions.md").write_bytes(b"\xef\xbb\xbfAlways say caf\xe9.\r\nSecond line.")
+    prompt = chat._turn_prompt(None)
+    assert "Always say caf\ufffd.\nSecond line." in prompt and "\ufeff" not in prompt and "\r" not in prompt
+    (tmp_path / "instructions.md").write_bytes("Always say café.".encode("utf-16"))
+    prompt = chat._turn_prompt(None)
+    assert "Always say café." in prompt and "\x00" not in prompt
+    events, runs = cli_turn(
+        tmp_path, monkeypatch, "claude",
+        "emit(type='result', result='ok', is_error=False, session_id='new')\n",
+        session=None,
+    )
+    assert runs == 1 and events[-1]["ok"] and events[-1]["text"] == "ok", events
+    (tmp_path / "instructions.md").write_bytes("Always say hi.".encode("utf-16-le"))
+    prompt = chat._turn_prompt(None)
+    assert "Always say hi." in prompt and "\x00" not in prompt
+
+
+def _reset_chat(tmp_path, monkeypatch):
+    """A chat dir with a live session and the real decision journal; returns (dir, events, what each turn that ran saw)."""
+    d = tmp_path / "chat"
+    (d / chat.TURNS).mkdir(parents=True)
+    monkeypatch.setattr(chat, "DIR", str(d))
+    monkeypatch.setattr(chat, "CHAT", None)
+    monkeypatch.setattr(chat, "PIDFILE", str(d / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(d / "bg.json"))
+    monkeypatch.setattr(chat, "SCOPE_EXPECTED", None)
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(chat.decisions, "file", lambda: tmp_path / "decisions.jsonl")
+    chat.decisions.clear_cache()
+    for k in ("GREENLIGHT_ONLY", chat.TURN_GEN, chat._cc_fast.TURN_STOP):
+        monkeypatch.delenv(k, raising=False)
+    (d / "session").write_text("live-session")
+    events, ran = [], []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+
+    def owned(text, *a, **kw):
+        ran.append((text, chat.session("claude"), chat.TURN.get("stale_note", "")))
+        return {"e": "done", "ok": True, "text": "reply", "context": 0, "window": None, "ms": None}
+
+    monkeypatch.setattr(chat, "_turn_owned", owned)
+    return d, events, ran
+
+
+def _disk_full(*a, **kw):
+    import errno
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _open_questions():
+    return [r["question"] for r in chat.decisions.load() if chat.decisions.is_open(r)]
+
+
+def _fail_clear(monkeypatch):
+    import pytest
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_write_private", _disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            chat.clear_chat()
+
+
+def test_send_on_a_full_disk_fails_with_a_disk_full_traceback(tmp_path):
+    """What the app reads: nothing on stdout, exit 1, and stderr that classifies as a full disk."""
+    import diag
+    d = tmp_path / "chat"
+    d.mkdir()
+    code = ("import errno, os, sys\n"
+            f"sys.path.insert(0, {os.path.dirname(chat.__file__)!r})\n"
+            "from chat_core import fast_entry\n"
+            "real = os.open\n"
+            "def full(path, *a, **k):\n"
+            "    if str(path).endswith('.in'): raise OSError(errno.ENOSPC, 'No space left on device', path)\n"
+            "    return real(path, *a, **k)\n"
+            "os.open = full\n"
+            f"sys.exit(fast_entry.maybe_run_fast({chat.__file__!r}, ['send']))\n")
+    p = subprocess.run([sys.executable, "-c", code], input="hello", capture_output=True, text=True, timeout=60,
+                       env=os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(d)})
+    assert p.returncode == 1 and p.stdout == "" and "Traceback" in p.stderr and diag.classify(p.stderr) == "disk_full", p
+
+
+def test_next_send_finishes_a_clear_a_full_disk_interrupted(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    chat.decisions.asked("Merge #1?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+    (d / "asked").write_text("Merge #1?")
+    _fail_clear(monkeypatch)
+    assert (d / chat.RESETTING).read_text() == "" and (d / "session").exists()
+    mine, other = "a" * 32, "b" * 32
+    for tid in (mine, other):  # both past TURN_GRACE with no runner on file: only `keep` saves the one that is running
+        (d / chat.TURNS / f"{tid}.jsonl").write_text("")
+        os.utime(d / chat.TURNS / f"{tid}.jsonl", (1, 1))
+    monkeypatch.setattr(chat, "RUN_TID", mine)
+    monkeypatch.setenv(chat.TURN_GEN, chat._turn_markers()[0])
+    chat.turn("hello", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is True and ran == [("hello", None, "")], events
+    assert not (d / chat.RESETTING).exists() and not (d / "asked").exists() and _open_questions() == []
+    assert (d / chat.TURNS / f"{mine}.jsonl").exists() and not (d / chat.TURNS / f"{other}.jsonl").exists()
+
+
+def test_message_sent_before_an_interrupted_clear_never_runs(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    before = chat._turn_markers()[0]
+    _fail_clear(monkeypatch)
+    monkeypatch.setenv(chat.TURN_GEN, before)
+    chat.turn("old message", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] is False and events[-1]["text"] == "Cleared before it started." and ran == []
+    monkeypatch.setenv(chat.TURN_GEN, chat._turn_markers()[0])
+    chat.turn("new message", "claude-haiku-5-5", None)
+    assert ran == [("new message", None, "")]
+
+
+def test_interrupted_clear_still_failing_says_why(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    (d / chat.RESETTING).write_text("")
+    for err, said in ((_disk_full, "The disk is full where Greenlight runs, so this chat's Clear couldn't be finished. Free some space and send again."),
+                      (lambda **kw: (_ for _ in ()).throw(OSError("busy")), "This chat's Clear was interrupted; clear it again before sending.")):
+        with monkeypatch.context() as mp:
+            mp.setattr(chat.decisions, "forget_chat", err)
+            chat.turn("hi", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is False and events[-1]["text"] == said
+        assert ran == [] and (d / chat.RESETTING).exists() and (d / "session").exists()
+
+
+def test_compact_after_an_interrupted_clear_has_nothing_to_compact(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    (d / chat.RESETTING).write_text("")
+    chat.turn("/compact", "claude-haiku-5-5", None, compact=True)
+    assert events[-1]["ok"] is True and events[-1]["text"] == "Nothing to compact yet." and ran == []
+    assert not (d / chat.RESETTING).exists() and not (d / "session").exists()
+
+
+def _fail_question_save(monkeypatch, marker_fails=False):
+    """The real save, with the journal's writes (and, on a really full disk, the marker's) failing."""
+    import dash
+    write = chat._write_private
+    with monkeypatch.context() as mp:
+        mp.setattr(dash, "board", lambda **kw: ("", dash.BoardAllow()))
+        mp.setattr(chat.decisions, "asked", _disk_full)
+        mp.setattr(chat.decisions, "forget_chat", _disk_full)
+        if marker_fails:
+            mp.setattr(chat, "_write_private", lambda path, text: _disk_full() if path.endswith(chat.RESETTING) else write(path, text))
+        with chat.scope_lock():
+            assert chat._save_reply_question_unlocked("Approve?", ("", dash.BoardAllow()), ("tok", "gen"), None, True, set()) is False
+
+
+def test_question_a_full_disk_lost_never_clears_the_chat(tmp_path, monkeypatch):
+    """Nobody pressed Clear: the next send closes the old question, says so, and keeps the conversation."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    for marker_fails in (False, True):
+        chat.decisions.asked("Old?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+        _fail_question_save(monkeypatch, marker_fails)
+        assert (d / chat.RESETTING).exists() is not marker_fails and _open_questions() == ["Old?"]
+        if not marker_fails:
+            with monkeypatch.context() as mp:
+                mp.setattr(chat.decisions, "forget_chat", _disk_full)
+                chat.turn("yes", "claude-haiku-5-5", None)
+            assert events[-1]["text"].startswith("The disk is full") and "last question couldn't be closed" in events[-1]["text"]
+            assert ran == [] and (d / chat.RESETTING).exists()
+        chat.turn("yes", "claude-haiku-5-5", None)
+        text, session, note = ran.pop()
+        assert (text, session) == ("yes", "live-session") and note.startswith("STALE QUESTION")
+        assert not (d / chat.RESETTING).exists() and _open_questions() == [] and (d / "session").read_text() == "live-session"
+
+
+def test_lost_question_recovery_waits_for_the_running_turn(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    _fail_question_save(monkeypatch)
+    active = json.dumps({"id": "other", "pid": os.getpid(), "birth": chat.auto.process_start(os.getpid())})
+    (d / chat.ACTIVE_TURN).write_text(active)
+    chat.turn("yes", "claude-haiku-5-5", None)
+    assert events[-1]["text"] == "Another message is still running in this chat." and ran == []
+    assert (d / chat.ACTIVE_TURN).read_text() == active and (d / chat.RESETTING).exists()
+
+
+def test_lost_question_is_closed_in_the_scope_that_asked_it(tmp_path, monkeypatch):
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps({"paths": ["/w/a"], "repos": ["octo/app"]}))
+    chat.decisions.asked("Old?", via="chat", chat=chat.chat_identity(), infer_ws=False)
+    _fail_question_save(monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    delivery.unlink()  # its own write failed too
+    monkeypatch.delenv("GREENLIGHT_ONLY")
+    chat.turn("hi", "claude-haiku-5-5", None)
+    assert ran == [("hi", "live-session", "")] and _open_questions() == [] and delivery.read_text() == "stale"
+
+
+def test_enospc_on_turn_active_preserves_delivery_marker_and_stale_reason(tmp_path, monkeypatch):
+    """#1129: deferring question.delivery removal until after turn.active is written keeps STALE QUESTION across ENOSPC."""
+    import pytest
+    for state, saved_reason, want in (
+        ("stale", "head moved while composing", "head moved while composing"),
+        ("pending", "", "interrupted before its question reached the user"),
+    ):
+        case_dir = tmp_path / state
+        case_dir.mkdir()
+        d, events, ran = _reset_chat(case_dir, monkeypatch)
+        delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+        reason_file = d / os.path.basename(chat._stale_reason_path())
+        delivery.write_text(state)
+        if saved_reason:
+            reason_file.write_text(saved_reason)
+        real_write = chat._write_private
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                chat,
+                "_write_private",
+                lambda path, text, _w=real_write: _disk_full() if os.path.basename(path) == chat.ACTIVE_TURN else _w(path, text),
+            )
+            with pytest.raises(OSError, match="No space left"):
+                chat.turn("yes", "claude-haiku-5-5", None)
+        assert ran == [] and delivery.read_text() == state
+        if saved_reason:
+            assert reason_file.read_text() == saved_reason
+        # Once space returns, the next turn still injects STALE QUESTION with the original reason and then clears the marker.
+        chat.turn("yes", "claude-haiku-5-5", None)
+        assert events[-1]["ok"] is True and len(ran) == 1
+        assert ran[0][0] == "yes" and "STALE QUESTION" in ran[0][2] and want in ran[0][2]
+        assert not delivery.exists() and not reason_file.exists()
+
+
+def test_delivery_removal_error_cleans_up_turn_active_and_refusal_preserves_reason(tmp_path, monkeypatch):
+    """#1129: an approval refusal leaves delivery + reason untouched; os.remove(delivery) failure rolls back turn.active and keeps approvals."""
+    d, events, ran = _reset_chat(tmp_path, monkeypatch)
+    delivery = d / (chat.QUESTION_DELIVERY + chat.scope_suffix())
+    reason_file = d / os.path.basename(chat._stale_reason_path())
+    delivery.write_text("stale")
+    reason_file.write_text("target branch changed")
+    # Approval refusal before turn.active must leave both marker and saved reason intact.
+    chat.turn("yes", "codex", None, approve_ids=("a1",), always=True)
+    assert events[-1]["ok"] is False and "Always allow requires Claude" in events[-1]["text"]
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed" and ran == []
+    # Failing os.remove(delivery) after turn.active is written must remove turn.active and leave valid approvals unconsumed.
+    aid = chat.save_denials([{"tool_name": "WebSearch", "tool_input": {"query": "q"}}])[0]["id"]
+    real_remove = os.remove
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os,
+            "remove",
+            lambda p, _r=real_remove: (_ for _ in ()).throw(OSError("unlink denied")) if p == str(delivery) else _r(p),
+        )
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is False and "interrupted question" in events[-1]["text"]
+    assert not any(e.get("e") == "approval_accepted" for e in events)
+    assert not (d / chat.ACTIVE_TURN).exists() and delivery.read_text() == "stale" and ran == []
+    # Failing approval commit (e.g. ENOSPC on approvals.json) must roll back turn.active and leave delivery + saved reason
+    # untouched on disk without removing or rewriting them.
+    delivery_ino, reason_ino = delivery.stat().st_ino, reason_file.stat().st_ino
+    with monkeypatch.context() as mp:
+        mp.setattr(chat, "_write_approvals", _disk_full)
+        mp.setattr(chat, "_mark_question_stale_unlocked", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not rewrite delivery")))
+        chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is False and not (d / chat.ACTIVE_TURN).exists() and ran == []
+    assert delivery.read_text() == "stale" and reason_file.read_text() == "target branch changed"
+    assert (delivery.stat().st_ino, reason_file.stat().st_ino) == (delivery_ino, reason_ino)
+    # Retry with the same approval ID succeeds once both writes and unlink work, preserving the stale reason.
+    chat.turn("yes", "claude-haiku-5-5", None, approve_ids=(aid,))
+    assert events[-1]["ok"] is True and any(e.get("e") == "approval_accepted" for e in events)
+    assert len(ran) == 1 and "target branch changed" in ran[0][2]
+    assert chat.take_approvals([aid]) == []
+
+
+# 2026-12-27 incident (#1161): status prose mentions "push" and "merges cleanly", while the ask only directs the agent.
+_INCIDENT_1161_EXACT = (
+    "Your push landed ... should I have it take the change through review and fix the audit separately? "
+    "Options: Yes, both | Just finish this change | Leave it"
+)
+_INCIDENT_1161_FULL = (
+    "Your push landed on runway-merged-fold and merges cleanly. "
+    "Should I have it take the change through review and fix the audit separately?\n"
+    "Options: Yes, both | Just finish this change | Leave it"
+)
+
+
+def test_head_bound_ignores_status_prose_and_allows_agent_next_steps():
+    import decisions
+
+    # Exact 2026-12-27 incident reply in inline, multiline, split (saved record), em-dash, and voice [screen] shapes
+    assert not chat.head_bound(_INCIDENT_1161_EXACT)
+    assert not chat.head_bound(_INCIDENT_1161_FULL)
+    q_body, q_opts = decisions.split_options(_INCIDENT_1161_FULL)
+    assert not chat.head_bound(q_body, q_opts)
+    assert not chat.head_bound(
+        "Your push landed on runway-merged-fold and it merges cleanly — "
+        "should I have it take the change through review and fix the audit separately?",
+        ["Yes, both", "Just finish this change", "Leave it"],
+    )
+    voice_reply = (
+        "Your push landed on runway-merged-fold and merges cleanly. "
+        "Should I have it take the change through review and fix the audit separately?\n"
+        "[screen]\n"
+        "runway-merged-fold (#1145): your push landed and it merges cleanly.\n"
+        "Options: Yes, both | Just finish this change | Leave it"
+    )
+    assert not chat.head_bound(chat.asked_question(voice_reply))
+
+    # Other status-prose + commit-free asks (push/merge words only in status text, not in what is being approved)
+    for free_q in (
+        "Your push landed on #42 and it merges cleanly.\n\nTurn full send on for #42?\nOptions: Yes | No",
+        "PR #1145 merges cleanly after your push. Should I tell the agent to address the review comments?",
+        "runway-merged-fold's push landed and it merges cleanly. Should I have the agent run the tests and fix the audit?",
+        "The merge on #41 landed cleanly. Start a space to fix the flaky test?",
+        "CI passed on your push and it merges cleanly. Should I have it keep working on the fix?",
+        "Merged #41. Want me to watch #42?",
+        "Pushed the fix to #42. Should I have it work on the audit?",
+        "The agent pushed 3 commits. Should I have it keep working on the fix?",
+        "3 commits landed on #42. Should I watch #42?",
+        "3 commits passed. Watch #42?",
+        "All 3 checks passed. Should I watch #42?",
+        "All 3 commits passed. Watch #42?",
+        "All commits are pushed. Should I watch #42?",
+        "All three PRs merged. Should I watch #42?",
+        "Green across the board. Watch #42?",
+        "Your push landed: clean merge, CI green. Should I watch #42?",
+        "CI is green and deploy finished. Should I watch #42?",
+        "Tests passed and release notes are up. Should I watch #42?",
+        "I'm done merging #41. Watch #42?",
+        "I'm not merging #41. Watch #42?",
+        "The PR has two commits. Should I watch #42?",
+        "Your last two pushes landed. Want me to watch #42?",
+        "There are no updates yet. Should I watch #42?",
+        "Your push landed — all checks passed. Should I watch #42?",
+        "We're green and #41 merged. Want me to watch #42?",
+        "Your push landed, commit bbbb999 is green. Should I watch #42?",
+        "Tests passed, ready for review. Should I watch #42?",
+        "The PR is green, ready for review. Watch #42?",
+        "CI is green, shipped #41. Want me to watch #42?",
+        "Should I have it find the flaky test on #42?",
+        "CI failed on #42. Should I have it fix the pipeline?",
+        "Should I have it investigate the failing pipeline on #42?",
+        # Option-only commit-free asks and punctuated Options lines
+        "#42?\nOptions: Watch #42 | Hold #42",
+        "What next for #42?\nOptions: Watch #42 | Hold #42",
+        "What next for #42?\nOptions: Watch #42 | Not now",
+        "What next for #42?\nOptions: Watch #42 | Later",
+        "What next?\nOptions: Watch #42 | No, leave it.",
+        "What next?\nOptions: Watch #42 | Never mind",
+        "#42 is green. What next?\nOptions: Full send #42 | Hold #42",
+        "#42 is green. What next?\nOptions: Full send #42 | Not now",
+        "Your push landed on #42. What next?\nOptions: Watch #42 | Leave it",
+        "Should I watch #42?\nOptions: Yes, watch it. | No, leave it.",
+    ):
+        assert not chat.head_bound(free_q), free_q
+    assert not chat.head_bound("#42?", ["Watch #42", "Hold #42"])
+
+
+def test_head_bound_keeps_commit_bound_asks_and_options_protected():
+    # Status prose never weakens protection for commit-bound asks, agent directions, or options
+    for bound_q in (
+        "Your push landed on runway-merged-fold and merges cleanly. Merge #1145 into main?\nOptions: Merge now | Wait",
+        "Your push landed. Should I approve #1145?",
+        "Your push landed. Should I push to main?",
+        "Your push landed. Should I delete runway-merged-fold?",
+        "Your push landed. Should I rebase #1145 onto main?",
+        "Your push landed. Should I mark #1145 ready?",
+        "Your push landed. Should I have it merge #1145?",
+        "Your push landed. Should I have it approve #1145?",
+        "Your push landed. Should I have it push the branch?",
+        "Your push landed. Should I have it delete the workspace?",
+        "Your push landed. Should I have it fast-forward main?",
+        "Your push landed. Should I have it request changes?",
+        "Your push landed. Should I have it post the review?",
+        "Your push landed. Should I have it resolve the threads?",
+        "Your push landed. Should I have it take #1145 into main?",
+        "Your push landed. Should I have it take the change through to merge?",
+        "Your push landed. Should I have it do it?",
+        "Your push landed. Should I have it keep going in?",
+        "Your push landed. Should I have it finish #1145 when green?",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Merge it now",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Push it",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Approve #1145",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Fast-forward main",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Finish it when green",
+        "Your push landed ... should I have it take the change through review?\n"
+        "Options: Yes | Just finish this change and merge it",
+        # "Just finish this change" only narrows a commit-free agent-work ask, never "Watch", "Investigate", or "this PR"
+        "Watch #42?\nOptions: Yes | Just finish this change",
+        "Should I investigate #42?\nOptions: Investigate | Just finish this PR",
+        "Start a space for the flaky test?\nOptions: Start space | Just finish this PR",
+        "Your push landed ... should I have it take the change through review?\nOptions: Yes | Just finish this PR",
+        "#42?\nOptions: Just finish this change",
+        # Elliptical merge ask with affirmative filler option must stay bound even beside a free option or alternative
+        "#42 is ready to merge. Want me to?\nOptions: Yes | Hold",
+        "#42 is ready to merge. Want me to, or hold?\nOptions: Yes | Hold",
+        "#42 is ready to merge. Want me to now, or hold?\nOptions: Yes | Hold",
+        "#42 is ready to merge. Should I now, or hold?\nOptions: Yes | Hold",
+        "#42 is ready to merge. Want me to? Or I can keep watching it.\nOptions: Yes | Hold",
+        "#42 is ready to merge. I can keep watching it. Or want me to?\nOptions: Yes | Hold",
+        # Vague/anaphoric/lifecycle/landing agent directions stay bound
+        "#42 is ready to merge. Should I have it handle that?",
+        "PR #42 is ready to merge. Should I have it handle it?",
+        "Should I have it handle the fast-forward of #42?",
+        "Should I have it work on the fast-forward of #42?",
+        "Should I have it work on the fast forward of #42?",
+        "Should I have it work on the rollout of #42?",
+        "Should I have it work on the roll-out of #42?",
+        "Should I have it take #1145 through the lifecycle?",
+        "Should I have it take #1145 through the pipeline?",
+        "Should I have it take the change through review and the lifecycle?",
+        "Should I have it run the tests and then the fast-forward?",
+        "Should I have it run the tests and then the fast forward?",
+        "Should I have it make #42 live?",
+        "Should I have it make it go in?",
+        "Should I have it sort out #42?",
+        "#42 is ready to merge. Should I have it fix that?",
+        "#42 is ready to merge. Should I have it fix it?",
+        "Should I have it find that?",
+        "#42 is ready to merge. Should I have it take the change through review and handle that?",
+        "Should I have it take the change through review and handle the fast-forward of #42?",
+        "Should I have it take the change through review and make #42 live?",
+        # Commit-bound proposals hidden beside status prose, as plans, or after the ask still bind
+        "Your push landed; merge #42 — should I watch #43?",
+        "Your push landed; merge #42. Should I watch #42?",
+        "Your push landed — merge #42. Should I watch #42?",
+        "Your push landed: merge #42. Should I watch #42?",
+        "Your push landed - merge #42. Should I watch #43?",
+        "The PR is green; approve #42. Should I watch #42?",
+        "Merged #41; merge #42. Want me to watch #43?",
+        "Merged #41, merge #42 next. Want me to watch #43?",
+        "Merged #41 and merge #42 next. Want me to watch #43?",
+        "Merged #41, rm feature-one. Should I watch #43?",
+        "#42 is green, rm the branch. Should I watch #42?",
+        "#42 passed, draft it. Watch #42?",
+        "#42 is red, draft it. Should I watch #43?",
+        "CI is green, commit everything. Watch #42?",
+        "CI is green, merging #42 now. Should I watch #43?",
+        "#42 is green, landing it now. Should I watch #43?",
+        "CI is green, go merge it. Should I watch #43?",
+        "#42 is green, fast-forward main. Should I watch #42?",
+        "#42 is green, merge it. Should I watch #43?",
+        "#42 is green, please approve it. Should I watch #43?",
+        "#42 is green, let's merge it. Should I watch #43?",
+        "The PR is green, so approve #42. Should I watch #42?",
+        "The PR is green so approve #42. Should I watch #42?",
+        "I will merge #42: the checks passed. Watch #42?",
+        "I'll merge #42: CI is green. Watch #42?",
+        "The plan is to merge #42 when green. Want me to watch it?",
+        "My recommendation is to merge #42 now. Should I also watch #43?",
+        "All that's left is to merge #42. Should I watch #42?",
+        "Green light #42 for merge. Should I watch #42?",
+        "I intend to merge #42. Should I watch #42?",
+        "I want to merge #42. Should I watch #42?",
+        "I'm gonna merge #42. Should I watch #43?",
+        "I'm done with review and merging #42 now. Should I watch #43?",
+        "I'm merging #42. Should I watch #42?",
+        "I'm also merging #42. Should I watch #42?",
+        "I'm force pushing #42. Watch #42?",
+        "I'm rolling it back. Watch #42?",
+        "I'm rolling back #42. Should I watch #42?",
+        "I'm tearing down feature-one. Should I watch #42?",
+        "I'm cleaning up feature-one. Should I watch #42?",
+        "I'm ready to merge #42. Should I watch #42?",
+        "#42 merges into main on your yes. Should I also watch #42?",
+        "The PR merges into main. Should I watch #42?",
+        "PR 42 merges into main. Should I watch #42?",
+        "That all lands on main. Should I watch #42?",
+        "That merges #42 into main. Turn full send on for #42?",
+        "That rolls back #42 on main. Should I watch #42?",
+        "That cherry-picks #42. Should I watch #42?",
+        "That cleans up feature-one. Should I watch #42?",
+        "That tears down feature-one. Should I watch #42?",
+        "That accepts #42. Should I watch #42?",
+        "PR #42 lands on main once you say yes. Should I watch #43?",
+        "Let's merge #42. Should I watch #43?",
+        "#42: merge it.\nShould I watch #43?",
+        "Turn full send on for #42?\n\nThat merges #42 into main.",
+        "Your push landed. I'm about to merge #42. Should I also watch #43?",
+        "runway-merged-fold (#1145): merge it now.\n\nShould I watch #1146?",
+    ):
+        assert chat.head_bound(bound_q), bound_q
+    for blocked_msg in (
+        "Your push landed; merge #42. Watch #42",
+        "#42 merges into main. Watch #42 please.",
+        "I intend to merge #42. Watch #42",
+    ):
+        assert not chat.new_instruction(blocked_msg), blocked_msg
+    # Deep colon/status prefixes must not hit RecursionError
+    assert not chat.head_bound("a: " * 1000 + "watch #42")
+    assert chat.new_instruction("a: " * 1000 + "watch #42")
+    assert not chat.head_bound("a: " * 1000 + "should I watch #42?")
+    assert chat.head_bound("foo (#1): " * 1000 + "done. Watch #42?")
+    assert not chat.head_bound("foo (#1): " * 1000 + "it is done. Watch #42?")
+    t0 = time.monotonic()
+    assert not chat.head_bound("I'm here " * 4000 + ". Watch #42?")
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_incident_1161_reply_survives_head_move_during_compose_and_answer(gl_home, monkeypatch):
+    import dash, decisions, greenlight
+
+    old_sha, new_sha, later_sha = "1" * 40, "2" * 40, "3" * 40
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+    state = {"sha": old_sha, "step": "ci_green", "owner": "agent", "mr_state": "opened", "branch": "runway-merged-fold"}
+
+    def write_scan():
+        row = {
+            "id": "id-rmf", "name": "runway-merged-fold", "project": "octo/app", "forge": "github",
+            "branch": state["branch"], "goal": "fold merged",
+            "mr": {"ref": "#1145", "sha": state["sha"], "target_branch": "main"},
+            "next": {"step": state["step"], "owner": state["owner"]},
+        }
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    def board(**kwargs):
+        ident = ("github", "octo/app", "#1145", state["sha"], "fold merged", "main",
+                 "id-rmf", state["branch"], f"{state['step']}/{state['owner']}")
+        return "- runway-merged-fold (#1145)", dash.BoardAllow({"runway-merged-fold": ident})
+
+    write_scan()
+    monkeypatch.setattr(dash, "board", board)
+    monkeypatch.setattr(greenlight, "mr_details",
+                        lambda *a: {"sha": state["sha"], "target_branch": "main", "state": state["mr_state"]})
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [
+        {"worktreeId": "id-rmf", "branch": state["branch"], "comment": "fold merged", "linkedPR": 1145},
+    ]})
+
+    def push_while_composing(cmd, engine, text, norm, **kw):
+        state["sha"] = new_sha  # the very push being reported lands while Chief writes
+        write_scan()
+        norm.reply = _INCIDENT_1161_FULL
+        norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+        return None, None
+
+    monkeypatch.setattr(chat, "run", push_while_composing)
+    events: list[dict] = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    chat.turn("did my push land?", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] and events[-1]["question_status"] == "saved", events
+    assert os.path.exists(chat.asked_path()) and len([r for r in decisions.load() if decisions.is_open(r)]) == 1
+
+    # Another push before the user answers still keeps the commit-free question valid
+    state["sha"] = later_sha
+    write_scan()
+    captured: list[dict] = []
+    _stub_run(monkeypatch, captured)
+    chat.turn("Yes, both", "claude-haiku-5-5", None)
+    assert events[-1]["ok"] and captured and "STALE QUESTION" not in captured[0]["text"]
+    assert decisions.load()[0]["answer"] == "Yes, both"
+
+    # Re-ask, then merge the PR elsewhere -> even commit-free questions still expire when closed/merged
+    monkeypatch.setattr(chat, "run", push_while_composing)
+    chat.turn("what next?", "claude-haiku-5-5", None)
+    assert events[-1]["question_status"] == "saved"
+    state["mr_state"] = "merged"
+    captured.clear()
+    _stub_run(monkeypatch, captured)
+    chat.turn("Just finish this change", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" in captured[0]["text"]
+
+
+def test_reply_reports_head_matches_only_visible_current_sha_prefix():
+    sha_a = "aaaa111" + "a" * 33
+    sha_b = "bbbb999" + "b" * 33
+    sha_c = "cccc333" + "c" * 33
+    assert chat._reply_reports_head("Your push landed at bbbb999. Merge #42?", sha_b)
+    assert chat._reply_reports_head(f"Now at `{sha_b}`. Approve #42?", sha_b)
+    assert chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_b)
+    assert chat._reply_reports_head("I reviewed bbbb999 and haven't seen any problems. Approve #42?", sha_b)
+    assert chat._reply_reports_head("I reviewed #42 at bbbb999. CI passed. I haven't checked the logs. Approve #42?", sha_b)
+    quoted_review = 'I reviewed "fix aaaa111" at bbbb999.\n\nCI passed.\n\nApprove #42?'
+    assert chat._reply_reports_head(quoted_review, sha_b, question=chat.asked_question(quoted_review))
+    assert not chat._reply_reports_head("Moved from aaaa111 to bbbb999. Approve #42?", sha_a)
+    assert not chat._reply_reports_head("Pushed bbbb999 (was aaaa111). Approve #42?", sha_a)
+    assert not chat._reply_reports_head("Previous head: **BBBB999**. Approve #42 at aaaa111?", sha_b)
+    assert not chat._reply_reports_head("Previous head: bbbb999. Approve #42 at aaaa111?", sha_b)
+    assert not chat._reply_reports_head("Moved from **bbbb999** to **aaaa111**. Approve #42?", sha_b)
+    assert not chat._reply_reports_head("Was at bbbb999. Approve #42 at aaaa111?", sha_b)
+    assert not chat._reply_reports_head(
+        "I reviewed aaaa111; bbbb999 just landed and I haven't looked at it. Approve #42 at aaaa111?", sha_b
+    )
+    assert not chat._reply_reports_head("bbbb999 just landed and I haven't looked at it. Approve #42?", sha_b)
+    assert not chat._reply_reports_head(
+        "I reviewed aaaa111. bbbb999 just landed. I haven't looked at it. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "I've reviewed aaaa111. Your push landed at bbbb999. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "bbbb999 just landed. Approve #42 at aaaa111, since I haven't reviewed the new push?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "Your push landed at bbbb999. I reviewed aaaa111 but haven't read the new diff. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "bbbb999 just landed. CI is green. I haven't looked at it. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head(
+        "bbbb999 just landed. I haven\u2019t looked at it. Approve #42?", sha_b
+    )
+    assert not chat._reply_reports_head("I haven't seen bbbb999. Merge #42?", sha_b)
+    assert not chat._reply_reports_head("bbbb999 just landed and hasn't been reviewed. Approve #42?", sha_b)
+    assert not chat._reply_reports_head("I haven't reviewed the latest push. Your push landed at bbbb999. Approve #42?", sha_b)
+    assert not chat._reply_reports_head("My review was of aaaa111. Your push landed at bbbb999. Approve #42?", sha_b)
+    long_reply = "I reviewed aaaa111.\n\nOther status.\n\nYour push landed at bbbb999.\n\nApprove #42?"
+    assert not chat._reply_reports_head(long_reply, sha_b, question=chat.asked_question(long_reply))
+    assert not chat._reply_reports_head('PR #42 ("bump to bbbb999") is ready. Approve #42?', sha_b)
+    assert not chat._reply_reports_head('PR #42 is at BBBB999. Approve #42 at "commit aaaa111"?', sha_b)
+    assert not chat._reply_reports_head("var dead_beef = 1. Approve #42?", "deadbeef" + "1" * 32)
+    assert not chat._reply_reports_head("Your push landed. Merge #42?", sha_b)
+    assert not chat._reply_reports_head("Short sha bbbb99 doesn't count.", sha_b)
+    assert not chat._reply_reports_head(f"Hidden in [link](https://example.com/{sha_b}). Merge #42?", sha_b)
+    assert not chat._reply_reports_head(f'See [CI](https://example.org/{sha_b} "build"). Merge #42?', sha_b)
+    assert not chat._reply_reports_head(f"See [link](https://example.org/(foo/{sha_b})). Merge #42?", sha_b)
+    assert not chat._reply_reports_head(f"See [login.tsx](https://github.com/org/repo/blob/{sha_b}/app/(auth)/login.tsx). Merge #42?", sha_b)
+    assert not chat._reply_reports_head("Merge #42 at B?", "B")
+    # Target attribution: cross-PR and multi-target scoping + conflicting first-target SHA + target-scoped disclaimer
+    assert not chat._reply_reports_head("Pushed bbbb999 on #99. Approve #42?", sha_b, target_ref="#42", target_label="qa")
+    assert not chat._reply_reports_head(
+        "Pushed bbbb999. Approve #42 and #43?", sha_b, target_ref="#42", target_label="qa", multi_target=True
+    )
+    assert not chat._reply_reports_head(
+        "Pushed bbbb999 on #43. Approve #42 and #43?", sha_b, target_ref="#42", target_label="qa", multi_target=True
+    )
+    assert chat._reply_reports_head(
+        "Pushed bbbb999 on #43. Approve #42 and #43?", sha_b, target_ref="#43", target_label="other", multi_target=True
+    )
+    assert chat._reply_reports_head(
+        "#42 at bbbb999. I haven't reviewed #43. Merge #42 and #43?",
+        sha_b, target_ref="#42", target_label="qa", multi_target=True,
+    )
+    multi = "#42 is at bbbb999 and #43 is at cccc333. Approve #42 and #43?"
+    assert chat._reply_reports_head(multi, sha_b, target_ref="#42", target_label="qa", multi_target=True)
+    assert chat._reply_reports_head(multi, sha_c, target_ref="#43", target_label="other", multi_target=True)
+    assert not chat._reply_reports_head(multi, sha_c, target_ref="#42", target_label="qa", multi_target=True)
+    assert not chat._reply_reports_head(
+        "#42 at BBBB999 and #43 at CCCC333. #42 at AAAA111 and #43 at CCCC333?",
+        sha_b, target_ref="#42", target_label="qa", multi_target=True,
+    )
+    # Linear-time link stripping, quoted-span scanning, and disclaimer scanning on pathological inputs
+    for sample, expected in (
+        ("[" * 16000 + " Pushed bbbb999. Approve #42?", True),
+        ("[](" * 8000 + " Pushed bbbb999. Approve #42?", True),
+        (('"foo bar" abcdef0 ' * 2000) + "Pushed bbbb999. Approve #42?", True),
+        (("bbbb999. " * 4000) + "I haven't reviewed it. Approve #42?", False),
+    ):
+        t0 = time.monotonic()
+        assert chat._reply_reports_head(sample, sha_b) is expected
+        assert time.monotonic() - t0 < 0.5
+
+
+def test_head_bound_question_accepts_new_head_reported_in_reply_and_pins_it(gl_home, monkeypatch):
+    import dash, decisions, greenlight
+
+    sha_a = "aaaa111" + "a" * 33
+    sha_b = "bbbb999" + "b" * 33
+    sha_c = "cccc333" + "c" * 33
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+
+    def setup(reply_text, *, fresh_sha=sha_b, fresh_target="main", scan_sha=None,
+              step_before="review", step_after="review", forge_sha=None):
+        decisions.forget_chat(chat=chat.chat_identity())
+        if os.path.exists(chat.asked_path()):
+            os.remove(chat.asked_path())
+        state = {"sha": sha_a, "target": "main", "step": step_before}
+
+        def write_scan(s_sha=None):
+            row = {
+                "id": "id-qa", "name": "qa", "project": "octo/app", "forge": "github",
+                "branch": "feature", "goal": "ship it",
+                "mr": {"ref": "#42", "sha": s_sha or state["sha"], "target_branch": state["target"]},
+                "next": {"step": state["step"], "owner": "me"},
+            }
+            (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+
+        def board(**kwargs):
+            ident = ("github", "octo/app", "#42", state["sha"], "ship it", state["target"],
+                     "id-qa", "feature", f"{state['step']}/me")
+            return "- qa (#42)", dash.BoardAllow({"qa": ident})
+
+        write_scan()
+        monkeypatch.setattr(dash, "board", board)
+        monkeypatch.setattr(chat, "_check_live_merge", chat._live_merge_matches)
+        monkeypatch.setattr(greenlight, "mr_state",
+                            lambda *a: {"sha": forge_sha or state["sha"], "target": state["target"], "state": "opened"})
+        monkeypatch.setattr(greenlight, "mr_details",
+                            lambda *a: {"sha": forge_sha or state["sha"], "target_branch": state["target"], "state": "opened"})
+        monkeypatch.setattr(greenlight, "orca", lambda *a: {"worktrees": [
+            {"worktreeId": "id-qa", "branch": "feature", "comment": "ship it", "linkedPR": 42},
+        ]})
+
+        def compose(cmd, engine, text, norm, **kw):
+            state["sha"] = fresh_sha
+            state["target"] = fresh_target
+            state["step"] = step_after
+            write_scan(scan_sha)
+            norm.reply = reply_text
+            norm.pending_done = {"e": "done", "ok": True, "text": norm.reply}
+            return None, None
+
+        monkeypatch.setattr(chat, "run", compose)
+        events: list[dict] = []
+        monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+        chat.turn("check #42", "claude-haiku-5-5", None)
+        return state, events, write_scan
+
+    # 1. Head-bound approval question citing the new head sha_b survives save and is pinned to sha_b
+    state, events, write_scan = setup("Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait")
+    assert events[-1]["question_status"] == "saved"
+    rec = [r for r in decisions.load() if decisions.is_open(r)][-1]
+    assert rec["sha"] == sha_b
+
+    # Answer at sha_b succeeds; another push to sha_c expires it
+    captured: list[dict] = []
+    _stub_run(monkeypatch, captured)
+    chat.turn("Approve", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" not in captured[0]["text"]
+
+    state, events, write_scan = setup("Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait")
+    assert events[-1]["question_status"] == "saved"
+    state["sha"] = sha_c
+    write_scan()
+    captured.clear()
+    _stub_run(monkeypatch, captured)
+    chat.turn("Approve", "claude-haiku-5-5", None)
+    assert captured and "STALE QUESTION" in captured[0]["text"]
+
+    # 2. Merge confirmation (ready -> merge) citing sha_b verifies sha_b on the live forge
+    _, events, _ = setup("Pushed bbbb999 and marked ready. Merge #42 at bbbb999 into main?\nOptions: Merge #42 now | Wait",
+                         step_before="ready", step_after="merge", forge_sha=sha_b)
+    assert events[-1]["question_status"] == "saved"
+    assert [r for r in decisions.load() if decisions.is_open(r)][-1]["sha"] == sha_b
+
+    # Live forge drift to sha_c rejects the merge confirmation even though reply cited sha_b
+    _, events, _ = setup("Pushed bbbb999 and marked ready. Merge #42 at bbbb999 into main?\nOptions: Merge #42 now | Wait",
+                         step_before="ready", step_after="merge", forge_sha=sha_c)
+    assert events[-1]["question_status"] == "expired"
+
+    # Board drift after live forge verified sha_b still rejects even if the new sha also appears in the reply
+    decisions.forget_chat(chat=chat.chat_identity())
+    if os.path.exists(chat.asked_path()):
+        os.remove(chat.asked_path())
+    snap_a = ("- qa", dash.BoardAllow({"qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me")}))
+    snap_c = ("- qa", dash.BoardAllow({"qa": ("github", "octo/app", "#42", sha_c, "ship it", "main", "id-qa", "feature", "merge/me")}))
+    monkeypatch.setattr(dash, "board", lambda **kw: snap_c)
+    assert chat._save_reply_question_unlocked(
+        "Pushed bbbb999 and cccc333. Merge #42?\nOptions: Merge #42 now | Wait",
+        snap_a, None, None, True, {"id-qa"},
+        reply="Pushed bbbb999 and cccc333. Merge #42?\nOptions: Merge #42 now | Wait",
+        live_shas={"id-qa": sha_b},
+    ) is False
+
+    # Missing target reports "missing" even when live_shas is populated
+    _, failure = chat._check_save_targets(
+        {"qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me")},
+        {}, True, "Pushed bbbb999. Merge #42?", {"id-qa": sha_a}, question_text="Merge #42?",
+    )
+    assert failure is not None and failure[0] == "missing"
+
+    # _merge_question_targets: fast-path skips extra board read on unchanged single-target SHA, fetches when multi-target
+    # shares a snapshot head across PRs, and logs dash_error (failing closed to snapshot SHA) on board failure
+    import diag
+    board_calls = [0]
+    snap_single = ("- qa", dash.BoardAllow({"qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me")}))
+    monkeypatch.setattr(dash, "board", lambda **kw: (board_calls.__setitem__(0, board_calls[0] + 1) or snap_single))
+    res = chat._merge_question_targets("Merge #42 at aaaa111?", snap_single, reply="PR #42 is at aaaa111. Merge #42 at aaaa111?")
+    assert board_calls[0] == 0 and res["id-qa"][3] == sha_a
+
+    snap_multi = ("- qa\n- other", dash.BoardAllow({
+        "qa": ("github", "octo/app", "#42", sha_a, "ship it", "main", "id-qa", "feature", "merge/me"),
+        "other": ("github", "octo/app", "#43", sha_b, "other", "main", "id-other", "other", "merge/me"),
+    }))
+    fresh_multi = ("- qa\n- other", dash.BoardAllow({
+        "qa": ("github", "octo/app", "#42", sha_b, "ship it", "main", "id-qa", "feature", "merge/me"),
+        "other": ("github", "octo/app", "#43", sha_b, "other", "main", "id-other", "other", "merge/me"),
+    }))
+    monkeypatch.setattr(dash, "board", lambda **kw: fresh_multi)
+    res_multi = chat._merge_question_targets(
+        "Merge #42 and #43?", snap_multi, reply="#42 is at bbbb999 and #43 is at bbbb999. Merge #42 and #43?",
+    )
+    assert res_multi["id-qa"][3] == sha_b and res_multi["id-other"][3] == sha_b
+
+    diag_events: list[tuple] = []
+    monkeypatch.setattr(diag, "event", lambda kind, **kw: diag_events.append((kind, kw)))
+    monkeypatch.setattr(dash, "board", lambda **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    res_err = chat._merge_question_targets("Merge #42?", snap_single, reply="Pushed bbbb999. Merge #42?")
+    assert res_err["id-qa"][3] == sha_a and any(k == "dash_error" for k, _ in diag_events)
+
+    # 3. Fail-closed cases: no SHA cited, old SHA cited, unreviewed/conflicting SHA, third push sha_c, target branch changed, or stale last.json
+    for kw in (
+        dict(reply_text="Your push landed. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="I reviewed aaaa111; bbbb999 just landed and I haven't looked at it. Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="Previous head: **BBBB999**. Approve #42 at aaaa111?\nOptions: Approve | Wait"),
+        dict(reply_text="bbbb999 just landed and I didn't review it yet. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="I reviewed the old commit aaaa111. bbbb999 just landed. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="The head moved bbbb999 -> cccc333. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="The diff bbbb999..cccc333 passed. Approve #42?\nOptions: Approve | Wait"),
+        dict(reply_text="The PR #42 is ready to merge. Do you want to, or watch #42?\nOptions: Yes | Watch #42"),
+        dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_sha=sha_c),
+        dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", fresh_target="release"),
+        dict(reply_text="Your push landed at bbbb999. Approve #42?\nOptions: Approve | Wait", scan_sha=sha_a),
+    ):
+        _, events, _ = setup(**kw)
+        assert events[-1]["question_status"] == "expired", kw
+
+
+def test_head_bound_binds_every_elliptical_choice_beside_a_free_alternative():
+    for ref in ("#42", "!42"):
+        lead = f"The PR {ref} is ready to merge. "
+        for ask in (
+            "Do you want to", "Would you like to", "Would you like me to", "Want to", "Should I just", "Should I only",
+            "Want me to just", "May I", "Shall we now", "You want me to", "I can now", "Yes", "Both", "That", "Just that",
+            "Now", "This one", "Should I when it's green", "Do you want me to, please", "What about that",
+            "If you want me to",
+        ):
+            for tail in (f", or watch {ref}?", f" or should I watch {ref}?", f"? Or watch {ref}?"):
+                q = f"{lead}{ask}{tail}\nOptions: Yes | Watch {ref}"
+                assert chat.head_bound(q), q
+        for q in (f"Watch {ref}, or do you want to?", f"Watch {ref}, or that?", f"Watch {ref}, or yes?",
+                  f"Watch {ref}, or both?", f"That, hold {ref}, or watch {ref}?", f"Do you want to, hold {ref}, or watch {ref}?",
+                  f"Watch {ref}? Or that?", f"I can watch {ref}. Or may I?",
+                  f"Watch {ref} and should I?", f"Watch {ref}, or I can now?",
+                  f"Watch {ref}, or this one?", f"Watch {ref}, or what about that?", f"Watch {ref}, or that too?",
+                  f"Which do you want, or watch {ref}?", f"If you want, or watch {ref}?", f"Which one, or watch {ref}?",
+                  "I'll hold it unless you want me to.", "I'll hold it until you want me to.",
+                  "Should I hold it unless you want me to?", f"Tell me if you want me to, or I can watch {ref}.",
+                  "Should I hold it (or do you want me to)?", f"Should I keep watching {ref} (or would you like me to)?"):
+            assert chat.head_bound(lead + q), q
+    # a choice that names its own action, declines, or picks among the action's targets stays free
+    for q in (
+        "Should I watch #42, or not?", "Do you want me to watch #42, or should I leave it?", "Watch #42, or hold it?",
+        "Turn full send on for #42, #43, or both?", "Watch #42 or #43?", "Turn full send on for #42 and #43, or just #42?",
+        "If you want, I can watch #42?", "Should I also watch #43?",
+        "Which would you like: watch #42 or hold #42?", "Which should I watch: #42 or #43?",
+        "Which should I watch, #42 or #43?",
+        "Would you like me to:\n- watch #42, or\n- hold #42?", "Should I (for now) watch #42?", "I can, if you want, watch #42.",
+        "I can watch #42 if you want me to.", "Should I watch #42 if you want me to?", "Watch #42 or #43? Or both?",
+        "Turn full send on for #42 and #43, or just one of them?", "Turn full send on for #42 and #43, or all of them?", "OK, watch #42 or hold it?", "Watch #42 until it passes or fails?",
+        "Watch #42, ok?", "Watch #42 today or tomorrow?",
+        "Turn full send on for #42 and #43? Both, or just one?", "Do you want me to: watch #42, or hold it?",
+    ):
+        assert not chat.head_bound("Your push landed. " + q), q
+
+
+def test_reply_reports_head_rejects_unreviewed_old_reviewed_and_range_base_shas():
+    sha_a, sha_b = "aaaa111" + "a" * 33, "bbbb999" + "b" * 33
+    for claim in (
+        "I didn't review it yet", "I did not look at it", "I didn't inspect it", "I didn't verify it", "I didn't check it",
+        "I didn't see it", "it's not reviewed yet", "it hasn't been checked", "it wasn't reviewed", "it hasn't been seen yet",
+        "I haven't had a chance to review it", "I couldn't review it", "nobody has reviewed it", "it still needs review",
+        "it has yet to be reviewed", "there's no review of it", "I skipped reviewing it", "it's awaiting review",
+        "it's pending review", "I still need to review it", "I haven't looked since the push",
+        "it hasn't been checked by anyone", "I haven't looked closely at it", "I didn't look carefully at it",
+        "I haven't gotten around to checking it yet", "I haven't had a chance to take a look", "I haven't finished reading the diff",
+        "I haven't manually tested it", "nobody else has checked it", "it hasn't been thoroughly tested yet",
+        "I haven't had any time to check it", "I haven't re-checked it",
+    ):
+        for q in (f"bbbb999 just landed and {claim}. Approve !42?", f"bbbb999 just landed. {claim}. Approve !42?"):
+            assert not chat._reply_reports_head(q, sha_b), q
+    for q in (
+        "I reviewed the old commit aaaa111. bbbb999 just landed. Approve !42?",
+        "I've reviewed the previous head `aaaa111`. bbbb999 just landed. Approve !42?",
+        "I previously reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "The old commit aaaa111 was reviewed. bbbb999 just landed. Approve !42?",
+        "I reviewed the old commit. bbbb999 just landed. Approve !42?",
+        "The head moved bbbb999 -> aaaa111. Approve !42?",
+        "The head moved `bbbb999` → `aaaa111`. Approve !42?",
+        "The diff bbbb999..aaaa111 passed. Approve !42?",
+        "The diff **bbbb999**...**aaaa111** passed. Approve !42?",
+        "The diff bbbb999..HEAD passed. Approve !42?",
+        "The head went bbbb999 to aaaa111. Approve !42?",
+        "bbbb999 was replaced by aaaa111. Approve !42?",
+        "bbbb999 (old) => aaaa111. Approve !42?",
+        "bbbb999 is the old head. Approve !42?",
+        "bbbb999 is no longer the head. Approve !42?",
+        "The head moved bbbb999 -> new HEAD. Approve !42?",
+        "The head changed: bbbb999 is now aaaa111. Approve !42?",
+        "bbbb999 became aaaa111. Approve !42?",
+        "The head moved bbbb999 > aaaa111. Approve !42?",
+        "CI passed on bbbb999 (previous head of !42). Approve !42?",
+        "bbbb999 just landed. No code review yet. Approve !42?",
+        "The base bbbb999 is behind. Approve !42?",
+        "It sits on top of bbbb999. Approve !42?",
+        "aaaa111 <- bbbb999. Approve !42?",
+        "I reviewed aaaa111 (the previous head). bbbb999 just landed. Approve !42?",
+        "I reviewed aaaa111, and then bbbb999 landed. Approve !42?",
+        "The old commit aaaa111 was reviewed, and bbbb999 just landed. Approve !42?",
+        "bbbb999 just landed and I haven't **reviewed** it yet. Approve !42?",
+        "I reviewed only _the old commit_. bbbb999 just landed. Approve !42?",
+        "The diff bbbb999 .. HEAD passed. Approve !42?",
+        "The review covered aaaa111. bbbb999 just landed. Approve !42?",
+        "Reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "bbbb999 landed on top of aaaa111, which I reviewed. Approve !42?",
+        "I'd reviewed aaaa111. bbbb999 just landed. Approve !42?",
+        "The head moved bbbb999 -> new head aaaa111. Approve !42?",
+        "The head moved bbbb999 ->\naaaa111. Approve !42?",
+    ):
+        assert not chat._reply_reports_head(q, sha_b), q
+    for q in (
+        "The head moved aaaa111 -> bbbb999. Approve !42?",
+        "The diff aaaa111..bbbb999 passed. Approve !42?",
+        "Your push landed at bbbb999... Approve !42?",
+        "I reviewed aaaa111..bbbb999. Approve !42?",
+        "I reviewed the change from aaaa111 to bbbb999. Approve !42?",
+        "I reviewed bbbb999 (was aaaa111). Approve !42?",
+        "The old head was aaaa111 and I reviewed bbbb999. Approve !42?",
+        "New head: bbbb999 (old: aaaa111). Approve !42?",
+        "The new head is bbbb999 (previous head aaaa111). Approve !42?",
+        "The new head is bbbb999 (base: main). Approve !42?",
+        "Your push landed at bbbb999. It didn't fail the lint check. Approve !42?",
+        "Your push landed at bbbb999. It didn't break the test. Approve !42?",
+        "Your push landed at bbbb999 -> CI green. Approve !42?",
+        "Your push landed at <bbbb999>. Approve !42?",
+        "I reviewed bbbb999. No review comments left. Approve !42?",
+        "Your push landed: bbbb999 -> main. Approve !42?",
+        "aaaa111 -> bbbb999 -> main. Approve !42?",
+        "Your push landed at bbbb999. No review threads are open. Approve !42?",
+        "Your push landed at bbbb999. It's not blocked by review. Approve !42?",
+        "bbbb999 replaced the old head aaaa111. Approve !42?",
+        "I reviewed bbbb999 and didn't see any problems. Approve !42?",
+        "I didn't find problems when I reviewed bbbb999. Approve !42?",
+    ):
+        assert chat._reply_reports_head(q, sha_b), q
+    assert chat._reply_reports_head("The head moved bbbb999 -> aaaa111. Approve !42?", sha_a)
+    assert chat._reply_reports_head(
+        "I reviewed #43 at cccc333, and #42 replaced aaaa111 with bbbb999. Approve #42?", sha_b, target_ref="#42")
+    for q in ("I reviewed #42, which is stacked on #41, at the previous head aaaa111. Your push landed at bbbb999. Approve #42?",
+              "I reviewed #42 after #41 merged, at the previous head aaaa111. Your push landed at bbbb999. Approve #42?"):
+        assert not chat._reply_reports_head(q, sha_b, target_ref="#42"), q
+    t0 = time.monotonic()
+    chat._reply_reports_head("not " * 8000 + "bbbb999 ->" * 4000 + " Approve !42?", sha_b)
+    chat.head_bound("do you want to, " * 4000 + "watch #42?")
+    chat.head_bound("watch #42 or " * 4000 + "#43?")
+    chat.head_bound("Want me to watch #42" + " " * 32000 + "now?")
+    assert time.monotonic() - t0 < 2

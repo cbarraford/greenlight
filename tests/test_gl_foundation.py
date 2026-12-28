@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -34,7 +35,6 @@ def test_paths_home_and_state_path(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_dynamic_greenlight_home_across_migrated_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import campaigns
     import stacks
     import trust
 
@@ -46,13 +46,11 @@ def test_dynamic_greenlight_home_across_migrated_modules(tmp_path: Path, monkeyp
     monkeypatch.setenv("GREENLIGHT_HOME", str(h1))
     assert h1 == stacks.STATE
     assert h1 / "stacks.json" == stacks.FILE
-    assert h1 / "campaigns.json" == campaigns.FILE
     assert h1 / "trusted_playbooks.json" == trust.STORE
 
     monkeypatch.setenv("GREENLIGHT_HOME", str(h2))
     assert h2 == stacks.STATE
     assert h2 / "stacks.json" == stacks.FILE
-    assert h2 / "campaigns.json" == campaigns.FILE
     assert h2 / "trusted_playbooks.json" == trust.STORE
 
 
@@ -69,18 +67,12 @@ def test_write_private_atomic_permissions_and_replace(tmp_path: Path) -> None:
     assert dest.read_text(encoding="utf-8") == '{"k": 2}\n'
 
 
-def test_read_jsonl_and_append_jsonl_locked(tmp_path: Path) -> None:
+def test_append_jsonl_locked(tmp_path: Path) -> None:
     jl = tmp_path / "events.jsonl"
-    assert state_io.read_jsonl(jl) == []
-
     state_io.append_jsonl_locked(jl, {"a": 1})
     state_io.append_jsonl_locked(jl, {"b": 2}, lock_path=tmp_path / "events.lock")
     assert stat.S_IMODE(jl.stat().st_mode) == 0o600
-    assert state_io.read_jsonl(jl) == [{"a": 1}, {"b": 2}]
-
-    with open(jl, "a", encoding="utf-8") as fh:
-        fh.write("\nnot-json\n{\"c\":3}\n")
-    assert state_io.read_jsonl(jl) == [{"a": 1}, {"b": 2}, {"c": 3}]
+    assert [json.loads(line) for line in jl.read_text(encoding="utf-8").splitlines()] == [{"a": 1}, {"b": 2}]
 
 
 def test_append_jsonl_locked_refuses_symlink(tmp_path: Path) -> None:
@@ -124,7 +116,7 @@ def test_append_jsonl_locked_retries_after_concurrent_rotation(tmp_path: Path) -
         fcntl.flock(old_fh, fcntl.LOCK_UN)
     t.join(timeout=5.0)
     assert not t.is_alive() and not errors
-    assert state_io.read_jsonl(jl) == [{"rotated": True}, {"after": 2}]
+    assert [json.loads(line) for line in jl.read_text(encoding="utf-8").splitlines()] == [{"rotated": True}, {"after": 2}]
 
     # Persistent rotation/mismatch raises OSError after bounded retries instead of looping forever.
     with mock.patch("os.lstat", side_effect=FileNotFoundError("vanished")), pytest.raises(OSError, match="rotated repeatedly"):
@@ -273,6 +265,50 @@ def test_config_store_validate_config() -> None:
     assert any("mr_cache_full_every" in w for w in warns)
     assert any("auto_merge" in w for w in warns)
     assert any("non-string" in w for w in warns)
+
+    assert config_store.validate_config({"agents": ["codex", "claude-code"], "harnesses": {"codex": {"model": "x"}}}) == []
+    warns = config_store.validate_config({"agents": ["codx"], "harnesses": {"codex": True}})
+    assert len(warns) == 2 and "'codx'" in warns[0] and "'codex' must hold an object" in warns[1]
+
+    assert config_store.validate_config({"microticks": {"poll": False}, "conflict_radar": {"buffer": 3}, "context_k": 5,
+                                         "by_branch_cache_ttl": 60, "stale_forge_max_secs": 900.5}) == []  # each is read somewhere
+
+    warns = config_store.validate_config({"peers": ["buildbox", "192.0.2.10", "dev@buildbox", 3]})
+    assert len(warns) == 2 and "'dev@buildbox' isn't an ssh host alias" in warns[0]
+
+
+def test_doctor_names_the_misspelled_setting_on_stderr_only(gl_home: Path) -> None:
+    (gl_home / "config.json").write_text(json.dumps({"auto_merg": True}), encoding="utf-8")
+    p = subprocess.run([sys.executable, str(Path(config_store.__file__).parents[1] / "diag.py"), "doctor", "--quick"],
+                       env={**os.environ, "GREENLIGHT_HOME": str(gl_home)}, capture_output=True, text=True, check=False)
+    assert "config.json: unknown key 'auto_merg'" in p.stderr
+    assert "auto_merg" not in p.stdout and '"config_schema"' in p.stdout
+
+
+def test_a_harness_entry_that_is_no_object_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    import harness
+
+    monkeypatch.setitem(harness.CONFIG, "harnesses", {"codex": True})
+    assert harness.conf("codex") == {} and harness.binary("codex")
+
+
+def test_launching_an_agent_whose_harness_entry_is_no_object_says_so(gl_home: Path) -> None:
+    (gl_home / "config.json").write_text(json.dumps({"harnesses": {"codex": "gpt-5"}}), encoding="utf-8")
+    p = subprocess.run([sys.executable, str(Path(config_store.__file__).parents[1] / "greenlight.py"), "ade", "agent", "launch", "--agent", "codex",
+                        "--worktree", f"path:{gl_home}", "--prompt", "hi"], stdin=subprocess.DEVNULL,
+                       env={**os.environ, "GREENLIGHT_HOME": str(gl_home), "GREENLIGHT_TMUX_SOCKET": "gl-test-odd-harness"},
+                       capture_output=True, text=True, check=False)
+    assert p.returncode != 0 and "Traceback" not in p.stderr
+    assert "harnesses must hold an object for each agent" in p.stderr
+
+
+def test_an_odd_harness_entry_gives_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import greenlight
+    import harness_limits
+
+    monkeypatch.setitem(greenlight.CONFIG, "harnesses", {"codex": "gpt-5"})
+    assert greenlight.orca_agent(["--agent", "codex"]) == ["--agent", "codex"]
+    assert harness_limits.effective_model("codex") is None
 
 
 def test_diag_doctor_config_schema_check(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -62,6 +62,9 @@ import greenlight  # noqa: E402
 ACTIVE_MINUTES = 30
 FRESH_HOURS = 48
 SEED_MAX_AGE = 120  # seconds: reuse fresh last.json / mr_cache.json state before redundant forge lookups
+# Used when orchestrate.py sets GREENLIGHT_CLEANUP_TICK=1: a one-workspace tick leaves the other rows' scan time old,
+# so the 120 s limit made cleanup ask the forge about all of them. A reused fact only ever keeps a workspace, never deletes one.
+TICK_SEED_AGE = 3600
 ME = greenlight.ME
 from _gl import paths as _paths
 
@@ -100,6 +103,13 @@ GH_COMMIT_QUERY = (
     "repository(owner:$owner,name:$name){object(oid:$oid){__typename oid}}}"
 )
 
+GH_BRANCH_PR_FIELDS = ("number state headRefOid headRefName author{login} mergedAt closedAt isCrossRepository "
+                       "headRepository{name nameWithOwner} headRepositoryOwner{login} baseRefName title url")
+GH_BRANCH_PRS = (f"pullRequests(first:30,headRefName:$%s,orderBy:{{field:CREATED_AT,direction:DESC}}){{"
+                 f"pageInfo{{hasNextPage}} nodes{{{GH_BRANCH_PR_FIELDS}}}}}")
+PR_HISTORY, PR_HISTORY_MAX = "pr_history.json", 500  # merged GitHub PRs' commit ids, the newest 500 PRs
+GH_BRANCHES_PER_QUERY = 50  # a query costs one point per 100 lists in it, rounded up
+
 _CACHE_LOCK = threading.Lock()
 _GH_ME_LOCK = threading.Lock()
 _TURN_MS_CACHE: dict[tuple[str, int, int, int, int], float] = {}
@@ -128,7 +138,7 @@ def run(cmd, cwd=None, timeout=60, check=True):
                 raise RuntimeError(f"{' '.join(cmd)}: {err[:300]}") from None
             return subprocess.CompletedProcess(cmd, getattr(e, "_gl_rc", None) or 1, "", err)
         return subprocess.CompletedProcess(cmd, 0, out, "")
-    p = subprocess.run(bins.argv(cmd), cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(bins.argv(cmd), cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}: {(p.stderr or p.stdout).strip()[:300]}")
     return p
@@ -152,23 +162,36 @@ class Repo:
     def __init__(self, path):
         self.path = path
         self.error = None
+        self.remote = "origin"
+        self.head_repo = ""
         try:
-            url = git(path, "remote", "get-url", "origin")
+            origin_url = git(path, "remote", "get-url", "origin")
+            base_name, url = greenlight.ade_common.base_remote(path)
+            if not base_name or base_name == "origin":
+                base_name, url = "origin", origin_url
+            self.remote = base_name
             run(["git", "-C", path, "fetch", "--quiet", "--prune", "origin"], timeout=180)
-            head = git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+            if base_name != "origin":
+                run(["git", "-C", path, "fetch", "--quiet", "--prune", base_name], timeout=180)
+            head = git(path, "symbolic-ref", "--short", f"refs/remotes/{base_name}/HEAD", check=False)
             if not head:
-                run(["git", "-C", path, "remote", "set-head", "origin", "--auto"], check=False)
-                head = git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-            self.base = head  # e.g. origin/develop
+                run(["git", "-C", path, "remote", "set-head", base_name, "--auto"], check=False)
+                head = git(path, "symbolic-ref", "--short", f"refs/remotes/{base_name}/HEAD")
+            self.base = head  # e.g. origin/develop or upstream/main
             self.default = head.split("/", 1)[1]
         except Exception as e:  # no origin, offline, ...
-            self.error = str(e)
+            self.error = greenlight.no_origin(path) or str(e)
             return
         host, proj = greenlight.ade_common.parse_remote_url(url)
         self.host, self.project, self._gh_me = host or "", proj or "", None
         self._forge = greenlight.forge_for_host(self.host)
         if not self._forge:
             self.error = f"unsupported forge {self.host}"
+            return
+        if self._forge == "github" and base_name != "origin":
+            ohost, oproj = greenlight.ade_common.parse_remote_url(origin_url)
+            if ohost and oproj and ohost.lower() == self.host.lower() and oproj.lower() != self.project.lower():
+                self.head_repo = oproj
 
     @property
     def forge(self):
@@ -186,10 +209,72 @@ class Repo:
 
     def _gh_api_cmd(self, *args):
         cmd = ["gh", "api"]
-        if self.host and self.host != "github.com":
+        if self.host and (self.host != "github.com" or os.environ.get("GH_HOST")):
             cmd += ["--hostname", self.host]
         cmd.extend(args)
         return cmd
+
+    def prefetch(self, branches):
+        """Read every PR of these branches in one query per 50, for mrs() to answer from. One `gh pr list` and one `gh pr
+        view` per workspace, each pass, was the most of this host's GraphQL use. A query that fails leaves mrs() to ask."""
+        if self.error or self.forge != "github":
+            return
+        found: dict[str, list] = {}
+        truncated: set[str] = set()
+        names = sorted(set(filter(None, branches)))
+        for i in range(0, len(names), GH_BRANCHES_PER_QUERY):
+            part = {f"b{n}": b for n, b in enumerate(names[i:i + GH_BRANCHES_PER_QUERY])}
+            query = (f"query($owner:String!,$name:String!,{','.join(f'${k}:String!' for k in part)}){{"
+                     f"repository(owner:$owner,name:$name){{{' '.join(f'{k}:{GH_BRANCH_PRS % k}' for k in part)}}}}}")
+            repo = (self._gh_graphql(query, raw=list(part.items())) or {}).get("repository") or {}
+            for k, b in part.items():
+                conn = repo.get(k) or {}
+                nodes = conn.get("nodes")
+                if not (isinstance(nodes, list) and all(isinstance(p, dict) for p in nodes)):
+                    continue
+                if (conn.get("pageInfo") or {}).get("hasNextPage"):
+                    truncated.add(b)
+                    if getattr(self, "head_repo", ""):
+                        continue  # truncated fork page: let _gh_prs paginate so an older open PR isn't hidden by a newer closed one
+                found[b] = nodes
+        self._gh_found = found
+        self._gh_truncated = truncated
+
+    def _gh_prs(self, branch, iids):
+        """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
+        fields = ("number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,"
+                  "isCrossRepository,headRepository,headRepositoryOwner,baseRefName,title,url")
+        found = getattr(self, "_gh_found", None) or {}
+        truncated = getattr(self, "_gh_truncated", None) or ()
+        by_number = {p["number"]: p for ps in found.values() for p in ps}
+
+        def view(n):
+            return json.loads(run(["gh", "pr", "view", str(n), "-R", self._gh_repo(), "--json", fields]).stdout)
+
+        ps = [by_number.get(n) or view(n) for n in iids]
+        by_branch: list = []
+        head_repo = getattr(self, "head_repo", "")
+        if branch in found and not (head_repo and branch in truncated):
+            by_branch = greenlight._forge.gh_fork_candidates(found[branch], head_repo) if head_repo else found[branch]
+        elif branch and head_repo:
+            by_branch, truncated = greenlight._forge.gh_find_fork_prs(
+                self.project, branch, head_repo, fields=GH_BRANCH_PR_FIELDS, first_only=False, gl=greenlight._SELF,
+            )
+            if truncated:
+                raise RuntimeError(f"fork PR lookup truncated for {self.project}:{branch}")
+        elif branch:
+            by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
+                                        "--json", fields]).stdout)
+        ps += by_branch
+        me = None
+        if any(p["state"] == "OPEN" for p in ps):
+            with _GH_ME_LOCK:
+                if getattr(self, "_gh_me", None) is None:
+                    self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
+                me = self._gh_me
+        # prefetch() leaves out the reviews: they matter only on someone else's open PR, which my approval finishes
+        return [view(p["number"]) if "latestReviews" not in p and p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
+                else p for p in ps], me
 
     def mrs(self, branch, iids=()):
         """[{label, iid, state, sha}] for the given MR/PR numbers plus every MR/PR whose source branch is
@@ -223,24 +308,22 @@ class Repo:
                     elif not ap.get("user_can_approve", True) and m["source_branch"] != branch:
                         state = "not mine to approve"  # review checkout, my commits are in it: nothing left for me
                 out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
-                                 "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch")}
+                                 "title": m.get("title"), "web_url": m.get("web_url"),
+                                 "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
+                                 "ended_at": _ms(m.get("merged_at") or m.get("closed_at")),
+                                 "strangers": greenlight.strangers_fork(m)}
             return sorted(out.values(), key=lambda m: -m["iid"])
-        fields = "number,state,headRefOid,headRefName,author,latestReviews,mergedAt,baseRefName"
-        repo_ref = self._gh_repo()
-        ps = [json.loads(run(["gh", "pr", "view", str(n), "-R", repo_ref, "--json", fields]).stdout) for n in iids]
-        if branch:
-            ps += json.loads(run(["gh", "pr", "list", "-R", repo_ref, "--head", branch, "--state", "all",
-                                  "--json", fields]).stdout)
-        me = None
-        if any(p["state"] == "OPEN" for p in ps):
-            with _GH_ME_LOCK:
-                if getattr(self, "_gh_me", None) is None:
-                    self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
-                me = self._gh_me
+        ps, me = self._gh_prs(branch, iids)
+        head_repo = getattr(self, "head_repo", "")
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
-                             "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"), "state":
+                             "title": p.get("title"), "web_url": p.get("url"),
+                             "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
+                             "ended_at": _ms(p.get("mergedAt") or p.get("closedAt")),
+                             "strangers": (False if greenlight._forge.gh_matches_head_repo(p, head_repo)
+                                           else True if greenlight._forge.gh_deleted_fork_owner_match(p, head_repo)
+                                           else greenlight.strangers_fork(p)), "state":
                              "approved by me" if p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                              and any((r.get("author") or {}).get("login") == me and r.get("state") == "APPROVED" for r in p["latestReviews"])
                              else p["state"].lower()} for p in reversed(ps)}
@@ -265,61 +348,46 @@ class Repo:
         data = payload.get("data")
         return data if isinstance(data, dict) else None
 
-    def _gh_pushed_heads(self, iid):
-        """Paginate a GitHub PR's force-push timeline; fail closed ([]) on missing or incomplete evidence."""
-        heads: list[str] = []
-        seen: set[str] = set()
+    def _gh_oids(self, query, field, iid, extract):
+        """Every commit id `extract` finds in a paginated list of a GitHub PR, or None on missing or incomplete evidence."""
+        oids: list[str] = []
         seen_cursors: set[str] = set()
         after: str | None = None
         while True:
             raw = [("after", after)] if after is not None else []
-            data = self._gh_graphql(GH_FORCE_PUSH_QUERY, fields=[("n", iid)], raw=raw)
-            timeline = (((data or {}).get("repository") or {}).get("pullRequest") or {}).get("timelineItems")
-            if not isinstance(timeline, dict) or not isinstance(timeline.get("nodes"), list):
-                return []
-            for oid in _force_push_oids(timeline["nodes"]):
-                if oid not in seen:
-                    seen.add(oid)
-                    heads.append(oid)
-            page_info = timeline.get("pageInfo")
+            data = self._gh_graphql(query, fields=[("n", iid)], raw=raw)
+            page = (((data or {}).get("repository") or {}).get("pullRequest") or {}).get(field)
+            if not isinstance(page, dict) or not isinstance(page.get("nodes"), list):
+                return None
+            oids += extract(page["nodes"])
+            page_info = page.get("pageInfo")
             if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
-                return []
+                return None
             if not page_info["hasNextPage"]:
-                return heads
+                return list(dict.fromkeys(oids))
             cursor = page_info.get("endCursor")
             if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-                return []
+                return None
             seen_cursors.add(cursor)
             after = cursor
 
-    def _gh_pr_commits(self, iid):
-        """Paginate a GitHub PR's commits; fail closed ([]) on missing or incomplete evidence."""
-        oids: list[str] = []
-        seen: set[str] = set()
-        seen_cursors: set[str] = set()
-        after: str | None = None
-        while True:
-            raw = [("after", after)] if after is not None else []
-            data = self._gh_graphql(GH_PR_COMMITS_QUERY, fields=[("n", iid)], raw=raw)
-            commits = (((data or {}).get("repository") or {}).get("pullRequest") or {}).get("commits")
-            if not isinstance(commits, dict) or not isinstance(commits.get("nodes"), list):
-                return []
-            for node in commits["nodes"]:
-                commit = node.get("commit") if isinstance(node, dict) else None
-                oid = commit.get("oid") if isinstance(commit, dict) else None
-                if isinstance(oid, str) and oid and oid not in seen:
-                    seen.add(oid)
-                    oids.append(oid)
-            page_info = commits.get("pageInfo")
-            if not isinstance(page_info, dict) or not isinstance(page_info.get("hasNextPage"), bool):
-                return []
-            if not page_info["hasNextPage"]:
-                return oids
-            cursor = page_info.get("endCursor")
-            if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
-                return []
-            seen_cursors.add(cursor)
-            after = cursor
+    def _gh_pushed_heads(self, iid):
+        """The commits a GitHub PR's force-push timeline names; fail closed ([]) on missing or incomplete evidence."""
+        return self._gh_oids(GH_FORCE_PUSH_QUERY, "timelineItems", iid, _force_push_oids) or []
+
+    def pushed_with(self, m, tip):
+        """Whether `tip` was ever pushed to GitHub PR `m`: a head it had, or one of its commits. A merged PR's history no
+        longer changes, so a complete one is read once: a merged workspace kept for its local commits asks every pass."""
+        key = f"{self.host}/{self.project}#{m['iid']}"
+        if m["state"] == "merged" and isinstance(known := _load_pr_history().get(key), list):
+            return tip in known
+        heads = self._gh_oids(GH_FORCE_PUSH_QUERY, "timelineItems", m["iid"], _force_push_oids)
+        if tip in (heads or []):
+            return True
+        commits = self._gh_oids(GH_PR_COMMITS_QUERY, "commits", m["iid"], _commit_oids)
+        if m["state"] == "merged" and heads is not None and commits:
+            _save_pr_history(key, list(dict.fromkeys([*heads, *commits])))
+        return tip in (commits or [])
 
     def pushed_heads(self, iid):
         """Every head the MR/PR has had: GitLab diff versions, or GitHub force-push timeline commits.
@@ -355,6 +423,29 @@ def _force_push_oids(nodes):
     return oids
 
 
+def _commit_oids(nodes):
+    """Commit ids of a GitHub PR's `commits` nodes."""
+    commits = [n.get("commit") for n in nodes if isinstance(n, dict)]
+    return [c["oid"] for c in commits if isinstance(c, dict) and isinstance(c.get("oid"), str) and c["oid"]]
+
+
+def _load_pr_history():
+    """{host/project#iid: [commit id]} of merged GitHub PRs (pushed_with)."""
+    try:
+        data = json.loads(_paths.state_path(PR_HISTORY).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_pr_history(key, oids):
+    from _gl import state_io  # noqa: PLC0415
+    f = _paths.state_path(PR_HISTORY)
+    with contextlib.suppress(OSError), state_io.file_lock(f.with_suffix(".lock")):
+        known = {k: v for k, v in _load_pr_history().items() if k != key} | {key: oids}
+        state_io.write_private_atomic(f, json.dumps(dict(list(known.items())[-PR_HISTORY_MAX:])))
+
+
 def _pushed_head_safe(repo, tip, finished, contains):
     """Whether `tip` matches an earlier pushed head or commit of a finished MR/PR.
     GitLab keeps permanent diff versions (ancestry is safe). GitHub force-push and squash-merged PR commits
@@ -363,7 +454,7 @@ def _pushed_head_safe(repo, tip, finished, contains):
     if repo.forge == "github":
         eligible = [m for m in finished if m["state"] in ("merged", "approved by me")]
         return (
-            any(tip in repo.pushed_heads(m["iid"]) or tip in repo._gh_pr_commits(m["iid"]) for m in eligible)
+            any(repo.pushed_with(m, tip) for m in eligible)
             and repo.commit_recoverable(tip)
         )
     return any(contains(sha) for m in finished for sha in repo.pushed_heads(m["iid"]))
@@ -424,7 +515,7 @@ def last_turn_ms(path):
     """When an agent session in path last wrote a turn to its transcript (Claude, with its subagents; Codex; agy), else None."""
     import dash  # noqa: PLC0415 - heavy, and only a workspace with a busy terminal needs it
     files = [f for f, _ in dash.transcript_files(path)]
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = ade_common.project_folder(path)
     files += [f for root in ade_common.claude_projects() for f in (root / folder).glob("*/subagents/**/*.jsonl")]  # Workflow agents: subagents/workflows/<run>/
     times = []
     for f in files:
@@ -571,8 +662,9 @@ def _last_rows_cached():
         if _LAST_ROWS_CACHE[0] == key:
             return list(_LAST_ROWS_CACHE[1])
     try:
-        rows = json.loads(path.read_text())["rows"]
-    except (OSError, ValueError, KeyError):
+        data = json.loads(path.read_text())
+        rows = data["rows"] if isinstance(data, dict) and isinstance(data.get("rows"), list) else []
+    except (OSError, ValueError, KeyError, TypeError):
         return []
     with _CACHE_LOCK:
         _LAST_ROWS_CACHE = (key, rows)
@@ -590,10 +682,23 @@ def _fresh_paths_from_env():
     return {os.path.normpath(p) for p in items if isinstance(p, str) and p} if isinstance(items, list) else set()
 
 
+def _seed_head_repo_matches(repo, row, mr, head_repo):
+    """True when a GitHub last.json row's fork identity agrees with `head_repo`."""
+    if "_head_repo" in row and (row.get("_head_repo") or "").lower() != head_repo.lower():
+        return False
+    if not isinstance(mr, dict):
+        return True
+    mr_hr = (mr.get("head_repo") or "").lower()
+    if head_repo:
+        return mr_hr == head_repo.lower()
+    return not (mr.get("fork") or (mr_hr and mr_hr != (repo.project or "").lower()))
+
+
 def _seed_from_last(repo, path, branch, iids, tip, now):
     last = _load_json_stat_cached(greenlight.STATE / "last.json", "_LAST_DATA_CACHE")
     ts = float(last.get("ts") or 0)
-    if not ts or not (0 <= now - ts <= SEED_MAX_AGE):
+    max_age = TICK_SEED_AGE if os.environ.get("GREENLIGHT_CLEANUP_TICK") == "1" else SEED_MAX_AGE
+    if not ts or not (0 <= now - ts <= max_age):
         return None
     norm = os.path.normpath(path)
     row = next((r for r in last.get("rows") or () if isinstance(r, dict) and r.get("path") and os.path.normpath(r["path"]) == norm), None)
@@ -602,6 +707,9 @@ def _seed_from_last(repo, path, branch, iids, tip, now):
             or (row.get("next") or {}).get("step") == "error"):
         return None
     mr = row.get("mr")
+    head_repo = getattr(repo, "head_repo", "")
+    if repo.forge == "github" and not iids and not _seed_head_repo_matches(repo, row, mr, head_repo):
+        return None
     if mr is None:
         if not iids and branch and not is_ancestor(path, tip, repo.base):
             return []
@@ -641,7 +749,8 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                              "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{lookup}")
+        bkey = greenlight.branch_cache_key(lookup, getattr(repo, "head_repo", ""))
+        bent = (cache.get("branches") or {}).get(f"{repo.forge}:{repo.project}:{bkey}")
         if (isinstance(bent, dict) and bent.get("iid") is None and bent.get("sha") == tip
                 and 0 <= now - float(bent.get("at") or 0) <= SEED_MAX_AGE
                 and not is_ancestor(path, tip, repo.base)):
@@ -650,7 +759,7 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
 
 
 def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True):
-    """Reuse fresh last.json / mr_cache.json PR/MR state (within SEED_MAX_AGE) before hitting the forge."""
+    """Reuse fresh last.json (up to TICK_SEED_AGE on ticks) / mr_cache.json (SEED_MAX_AGE) PR/MR state before hitting the forge."""
     if not allow_seed or os.path.normpath(path) in _fresh_paths_from_env():
         return None
     now = time.time()
@@ -660,7 +769,36 @@ def _seeded_mrs(repo, path, branch, lookup, iids, tip, allow_seed=True):
     return _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now)
 
 
-def post_merge_left(path, project):
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _matching_post_merge_row(rows, path, project, forge, mr):
+    """Unique last.json row matching project, forge, merged MR and head, or None on mismatch/ambiguity."""
+    if not (path and project and forge and isinstance(mr, dict)):
+        return None
+    iid, sha = mr.get("iid"), mr.get("sha")
+    if not (_is_int(iid) and isinstance(sha, str) and sha):
+        return None
+    norm = os.path.normpath(path)
+    path_rows = [
+        r for r in rows
+        if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and os.path.normpath(r["path"]) == norm
+    ]
+    if len(path_rows) != 1:
+        return None
+    row = path_rows[0]
+    rmr = row.get("mr")
+    if (row.get("_stale_forge") or row.get("local") or row.get("rebase")
+            or row.get("project") != project or row.get("forge") != forge
+            or not isinstance(rmr, dict) or rmr.get("forge") not in (None, forge)
+            or rmr.get("state") != "merged" or not _is_int(rmr.get("iid"))
+            or rmr.get("iid") != iid or rmr.get("sha") != sha):
+        return None
+    return row
+
+
+def post_merge_left(path, project, forge=None, mr=None):
     """The lifecycle's steps after `merge` greenlight hasn't seen done for this workspace, or None. Unsure -> keep."""
     try:
         post = greenlight.post_merge(project)
@@ -668,11 +806,13 @@ def post_merge_left(path, project):
         return "post-merge steps (lifecycle unreadable)"
     if not post:
         return None
-    rows = _last_rows_cached()
-    nxt: dict = next((r["next"] for r in rows if os.path.normpath(r["path"]) == os.path.normpath(path)), {})
-    if nxt.get("owner") == "done":
+    row = _matching_post_merge_row(_last_rows_cached(), path, project, forge, mr)
+    nxt = row.get("next") if isinstance(row, dict) else None
+    if not isinstance(nxt, dict):
+        return ", ".join(post)  # not scanned since the merge, or snapshot ambiguous: all of them
+    if nxt.get("owner") == "done" and nxt.get("step") == "done":
         return None
-    return nxt["step"] if nxt.get("step") in post else ", ".join(post)  # not scanned since the merge: all of them
+    return nxt["step"] if nxt.get("step") in post else ", ".join(post)
 
 
 def mr_numbers(wt, branch, repo):
@@ -714,7 +854,7 @@ def _evaluate_with_mrs(mrs, repo, path, tip):
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
         active = newest if newest["state"] == "open" else open_mrs[0]
         return ("keep", f"MR {active['label']} is open"), None
-    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project)):
+    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project, repo.forge, newest)):
         return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
@@ -724,8 +864,9 @@ def _evaluate_with_mrs(mrs, repo, path, tip):
     finished = [m for m in mrs if m["state"] != "open"]
     contains = lambda sha: sha and (tip == sha or is_ancestor(path, tip, sha))
     target = newest.get("target")
-    base = (f"origin/{target}" if target and git(path, "rev-parse", "--verify", "--quiet",
-                                                 f"refs/remotes/origin/{target}", check=False) else repo.base)
+    t_remote = getattr(repo, "remote", "origin")
+    base = (f"{t_remote}/{target}" if target and git(path, "rev-parse", "--verify", "--quiet",
+                                                     f"refs/remotes/{t_remote}/{target}", check=False) else repo.base)
     safe = (any(contains(m["sha"]) for m in finished)
             or not git(path, "rev-list", "-1", tip, "--not", "--remotes")
             or (newest["state"] == "merged" and squash_landed(path, tip, base))
@@ -763,6 +904,8 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = merged_at
     wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if is_merged else None  # its receipt goes with it
+    if is_merged:  # as the forge has it now: the last scan can be a commit behind, or have no row for it
+        wt["merged_mr"] = {"ref": mrs[0].get("label"), "forge": repo.forge, **{k: mrs[0].get(k) for k in ("iid", "sha", "title", "web_url")}}
     # merged, an unsent draft keeps it only as long as in_use does (its session wrote in the last ACTIVE_MINUTES, or a
     # shell printed): after that the text goes with it, and the reason says so
     draft = _unsent_draft(wt)
@@ -775,23 +918,61 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
     return "candidate", reason + DRAFT_NOTE if draft else reason
 
 
+def _is_ours(repo, path, branch, m):
+    """An MR/PR found only by the branch's name is this workspace's (greenlight.RowScanner.is_ours): an older one whose name
+    was reused, or a stranger's from a fork, never deletes it."""
+    if m.get("strangers") and not greenlight.holds_tip({"path": path, "branch": branch, "forge": repo.forge,
+                                                        "project": repo.project, "_base_branch": repo.default}, m):
+        return False
+    return m["state"] == "open" or not greenlight.born_after(path, branch, m.get("ended_at"), repo.default)
+
+
+def _lookup_branch(path, branch, repo):
+    """(the branch name to look this workspace's MRs/PRs up by, whether it was pushed under its own name)."""
+    remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
+    lookup = remote_name if remote_name and remote_name not in (repo.default, *greenlight.BASE_NAMES) else branch
+    return lookup, bool(branch) and remote_name == branch
+
+
+def _prefetch(wts, repos):
+    """Each GitHub repo's PRs for the workspaces scan() is about to judge, in one go."""
+    for rid, repo in repos.items():
+        if repo.error or repo.forge != "github":
+            continue
+        names = []
+        for w in wts:
+            path, branch = w["path"], (w.get("branch") or "").removeprefix("refs/heads/")
+            if w.get("repoId") != rid or not branch:
+                continue
+            with contextlib.suppress(Exception):  # one sick worktree: evaluate() says so
+                if _precheck_worktree(w, repo, path, branch):
+                    continue
+                lookup = _lookup_branch(path, branch, repo)[0]
+                tip = git(path, "rev-parse", "HEAD")
+                if _seeded_mrs(repo, path, branch, lookup, mr_numbers(w, branch, repo), tip) is not None:
+                    continue
+                names.append(lookup)
+        with contextlib.suppress(Exception):  # it only saves calls: evaluate() asks for each workspace without it
+            repo.prefetch(names)
+
+
 def evaluate(wt, repo, busy, *, allow_seed=True):
     """-> (verdict, reason) with verdict in candidate / keep / skip."""
     path, branch = wt["path"], (wt.get("branch") or "").removeprefix("refs/heads/")
     if early := _precheck_worktree(wt, repo, path, branch):
         return early
-    remote_name = branch and git(path, "config", f"branch.{branch}.merge", check=False).removeprefix("refs/heads/")
-    pushed_as_self = bool(branch) and remote_name == branch
-    lookup = remote_name if remote_name and remote_name != repo.default else branch
+    lookup, pushed_as_self = _lookup_branch(path, branch, repo)
     tip = wt.get("_tip") or git(path, "rev-parse", "HEAD")
 
     iids = mr_numbers(wt, branch, repo)
     seeded = _seeded_mrs(repo, path, branch, lookup or None, iids, tip, allow_seed=allow_seed)
     if seeded is not None:
+        if not seeded:
+            return "keep", "no MR/PR, branch not merged"
         mrs = seeded
     else:
         try:
-            mrs = repo.mrs(lookup or None, iids)
+            mrs = [m for m in repo.mrs(lookup or None, iids) if m["iid"] in iids or _is_ours(repo, path, branch, m)]
         except Exception as e:
             return "skip", f"MR lookup failed: {e}"
 
@@ -862,6 +1043,7 @@ def scan():
             repos = dict(zip(active_roots, ex.map(Repo, active_roots.values())))
     else:
         repos = {}
+    _prefetch(wts, repos)
 
     def one(w):
         repo = repos.get(w["repoId"])
@@ -872,10 +1054,10 @@ def scan():
         except Exception as e:
             verdict, reason = "skip", f"error: {e}"
         return {"id": w["id"], "ids": w.get("ids") or [w["id"]], "name": w.get("displayName") or Path(w["path"]).name,
-                "path": w["path"], "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
+                "path": w["path"], "repo": w.get("repo") or "", "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
                 "project": getattr(repo, "project", None) if repo and not repo.error else None,
                 "forge": getattr(repo, "forge", None) if repo and not repo.error else None,
-                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"),
+                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"), "merged_mr": ew.get("merged_mr"),
                 "goal_met": bool(greenlight.GOAL_MET_RE.match((w.get("comment") or "").strip())) and reason.startswith("no MR/PR")}
 
     if not wts:
@@ -894,18 +1076,6 @@ def log(entry):
         f.write(json.dumps({"ts": int(time.time()), **entry}) + "\n")
     diag.event("cleanup", ws_h=diag.h(entry.get("name")), ok=entry.get("removed"),  # not reason: it's text with names in it
                msg_class=diag.classify(str(entry["error"])) if entry.get("error") else None)
-
-
-def _record_campaign_cleanup(r):
-    """Remember merged/closed state in campaigns.json before a workspace disappears from future scans."""
-    reason = r.get("reason") or ""
-    if not r.get("path"):
-        return
-    import campaigns  # noqa: PLC0415
-    if (reason.startswith("MR ") and " merged" in reason) or reason.startswith("no MR/PR, branch merged"):
-        campaigns.record_merged_path(r["path"])
-    elif reason.startswith("MR ") and " closed" in reason:
-        campaigns.record_closed_path(r["path"])
 
 
 def still_busy(r):
@@ -1163,8 +1333,10 @@ def main():
                 except Exception as e:  # workspace is already gone: report membership failure separately and finish teardown
                     r["member_error"] = str(e)[-300:]
                 with contextlib.suppress(Exception):
-                    _record_campaign_cleanup(r)
-                with contextlib.suppress(Exception):
+                    if r.get("verify_key"):
+                        project, iid = r["verify_key"].rsplit("#", 1)
+                        greenlight.merged_save(project, iid, r.get("merged_at"), r.get("repo") or "",  # Runway's merged list outlives the workspace
+                                               known={"name": r["name"], "path": r["path"], "mr": r.get("merged_mr")})
                     greenlight.verify_drop(r.get("verify_key"))  # a merged MR's verify receipt: nothing reads it again
                 for mod_name in ("ios", "macos_app", "web_env"):
                     with contextlib.suppress(Exception):

@@ -17,7 +17,7 @@ from pathlib import Path
 import bins
 import harnesses
 from _gl import paths as _paths
-from _gl import state_io
+from _gl import repo_config, ssh_util, state_io
 from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
@@ -31,14 +31,18 @@ from harnesses.agy import (
 from harnesses.claude import (
     CLAUDE_NO_CMD_RE as _CLAUDE_NO_CMD_RE,
     CLAUDE_SPIN_RE as CLAUDE_SPIN_RE,
+    SETUP_TEXT as SETUP_TEXT,
     TABS_RE as TABS_RE,
     claude_scan as claude_scan,
+    claude_setup as claude_setup,
     claude_turns as _claude_turns,
     on_screen as on_screen,
+    project_folder as project_folder,
 )
 from harnesses.codex import (
     CODEX_HINT_RE as CODEX_HINT_RE,
     CODEX_QUESTION_RE as CODEX_QUESTION_RE,
+    CODEX_SETUP_TEXT as CODEX_SETUP_TEXT,
     CODEX_STATUS_RE as CODEX_STATUS_RE,
     CODEX_TIMER_RE as CODEX_TIMER_RE,
     CODEX_WAIT_RE as CODEX_WAIT_RE,
@@ -47,10 +51,12 @@ from harnesses.codex import (
     codex_footer as _codex_footer,
     codex_question_menu as _codex_question_menu,
     codex_scan as codex_scan,
+    codex_setup as codex_setup,
     codex_turns as _codex_turns,
     hook_menu as _hook_menu,
     join_codex_timer as _join_codex_timer,
 )
+from harnesses.generic import GEMINI_SETUP_TEXT as GEMINI_SETUP_TEXT, gemini_setup as gemini_setup
 from harnesses.screen_parse import (
     ANSI_RE as ANSI_RE,
     ANSWERED_RE as ANSWERED_RE,
@@ -99,33 +105,63 @@ def __getattr__(name: str):
 
 def default_agent():
     import greenlight  # here, not at the top: greenlight imports the adapters
-    return greenlight.CONFIG["agents"][0]
+    import harness
+    agents = greenlight.CONFIG.get("agents")
+    if isinstance(agents, list):
+        for agent in agents:
+            if isinstance(agent, str) and agent.strip():
+                return agent.strip()
+    return harness._installed_first_defaults()[0]
 
 
 def git(path, *args):
-    p = subprocess.run(bins.argv(["git", "-C", path, *args]), capture_output=True, text=True, timeout=30)
+    # log.showSignature prints a line about each commit's signature into the output read here
+    p = subprocess.run(bins.argv(["git", "-C", path, "-c", "log.showSignature=false", *args]), capture_output=True, text=True, errors="replace", timeout=30)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
 SSH_HOST_ALIASES = {"ssh.github.com": "github.com", "altssh.gitlab.com": "gitlab.com"}
 
 
+def _ssh_server(name):
+    """The forge an ssh remote's host reaches: `github-work` in ~/.ssh/config (HostName github.com) is github.com. A name
+    ssh doesn't lead to a forge greenlight knows stays as written."""
+    host = SSH_HOST_ALIASES.get(name.lower(), name.lower())
+    forges = repo_config.global_config().get("forges")
+    known = {*SSH_HOST_ALIASES.values(), *(str(k).strip().lower() for k in (forges if isinstance(forges, dict) else ()))}
+    if host in known or name.startswith("-") or ":" in name:  # never an option for ssh, and an IPv6 address is no alias
+        return host
+    real = ssh_util.ssh_hostname(name).lower()
+    real = SSH_HOST_ALIASES.get(real, real)
+    return real if real in known else host
+
+
+def _raw_url_host(netloc):
+    """Host portion of a URL netloc preserving letter case (for case-sensitive OpenSSH Host aliases)."""
+    hostport = netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        return hostport[1:].split("]", 1)[0]
+    return hostport.split(":", 1)[0]
+
+
 def parse_remote_url(remote):
     """Parse SSH/HTTPS/SCP git remote URL -> (host, path) or (None, None).
-    Normalizes ssh.github.com / altssh.gitlab.com, strips userinfo, ports, and trailing .git/."""
+    Normalizes ssh.github.com / altssh.gitlab.com and ssh config aliases, strips userinfo, ports, and trailing .git/."""
     u = (remote or "").strip()
     if not u:
         return None, None
     if "://" in u:
         p = urllib.parse.urlparse(u)
-        host = (p.hostname or "").lower()
+        host = p.hostname or ""
+        if host and p.scheme.lower() in ("ssh", "git+ssh"):
+            host = _ssh_server(_raw_url_host(p.netloc))
         path = p.path.lstrip("/")
     else:
         m = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([^:/]+):(.+)", u)
         if not m:
             return None, None
-        host, path = m[1].lower(), m[2].lstrip("/")
-    host = SSH_HOST_ALIASES.get(host, host)
+        host, path = _ssh_server(m[1]), m[2].lstrip("/")
+    host = SSH_HOST_ALIASES.get(host.lower(), host.lower())
     path = re.sub(r"\.git/?$", "", path).rstrip("/")
     return (host, path) if host and path else (None, None)
 
@@ -136,12 +172,55 @@ def project_id(remote):
     return f"git:{host}/{path}" if host and path else None
 
 
+def base_remote(path, *, git_fn=None, fallback_other=True):
+    """(remote_name, url) for the repo's forge/base remote: a same-host remote with `gh-resolved = base`
+    (as `gh repo fork --clone` / `gh repo set-default` set), else origin, else upstream, else the sole remote."""
+    run_git = git_fn or git
+    origin_url = run_git(path, "remote", "get-url", "origin")
+    ohost = parse_remote_url(origin_url)[0] if origin_url else None
+    for name in repo_config.gh_resolved_bases(path):
+        url = origin_url if name == "origin" else run_git(path, "remote", "get-url", name)
+        if not url:
+            continue
+        if name == "origin" or not ohost:
+            return name, url
+        bhost = parse_remote_url(url)[0]
+        if bhost and bhost.lower() == ohost.lower():
+            return name, url
+    if origin_url:
+        return "origin", origin_url
+    if not fallback_other:
+        return "", ""
+    if url := run_git(path, "remote", "get-url", "upstream"):
+        return "upstream", url
+    remotes = [r for r in run_git(path, "remote").splitlines() if r.strip()]
+    if len(remotes) == 1 and (url := run_git(path, "remote", "get-url", remotes[0])):
+        return remotes[0], url
+    return "", ""
+
+
 def _primary_remote_url(path):
-    for name in ("origin", "upstream"):
-        if url := git(path, "remote", "get-url", name):
-            return url
-    remotes = [r for r in git(path, "remote").splitlines() if r.strip()]
-    return git(path, "remote", "get-url", remotes[0]) if len(remotes) == 1 else ""
+    return base_remote(path)[1]
+
+
+def fork_origin(path):
+    """When `path`'s base remote is another repo than `origin` (a fork with `gh-resolved = base`),
+    return `(host, origin_proj, base_remote_name, base_proj)`; else `None`."""
+    if not any(b != "origin" for b in repo_config.gh_resolved_bases(path)):
+        return None
+    bname, burl = base_remote(path)
+    if not bname or bname == "origin":
+        return None
+    ourl = git(path, "remote", "get-url", "origin")
+    if not ourl:
+        return None
+    bhost, bproj = parse_remote_url(burl)
+    ohost, oproj = parse_remote_url(ourl)
+    if not (bhost and bproj and ohost and oproj):
+        return None
+    if ohost.lower() != bhost.lower() or oproj.lower() == bproj.lower():
+        return None
+    return ohost, oproj, bname, bproj
 
 
 def git_roots(path):
@@ -156,11 +235,22 @@ def git_info(path):
     common, repo = git_roots(path)
     return {"path": path, "branch": git(path, "symbolic-ref", "-q", "HEAD") if common else "",
             "isMainWorktree": bool(common) and git(path, "rev-parse", "--path-format=absolute", "--git-dir") == common,
-            "repoId": repo, "repo": Path(repo).name if repo else "",
+            "repoId": repo, "repo": repo_config.repo_name(repo) if repo else "",
             "projectId": common and project_id(_primary_remote_url(path))}
 
 
 SCRATCH_ROOTS = None  # tests: a tuple in place of scratch_roots()'s
+
+
+def _temp_root():
+    """The folder tempfile.gettempdir() would pick, without calling it: it writes a test file, and raises on a full disk."""
+    if tempfile.tempdir:
+        return tempfile.tempdir
+    for d in (os.environ.get(v) or "" for v in ("TMPDIR", "TEMP", "TMP")):
+        if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK):
+            with contextlib.suppress(OSError):  # a relative one, and the current folder was deleted
+                return os.path.abspath(d)
+    return ""
 
 
 def scratch_roots():
@@ -169,12 +259,13 @@ def scratch_roots():
     if SCRATCH_ROOTS is not None:
         return SCRATCH_ROOTS
     home = Path.home()  # S108: paths matched against, never written to
-    roots = {tempfile.gettempdir(), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
+    roots = {_temp_root(), "/tmp", "/var/tmp", "/var/folders", os.environ.get("XDG_CACHE_HOME") or "",  # noqa: S108
              str(home / ".cache"), str(home / "Library" / "Caches")}
     # a root holding your home (HOME=/tmp/x, TMPDIR=$HOME) would hide them all: check both spellings of home, as roots carry
     # both (macOS: /var/folders/… resolves to /private/var/folders/…)
     mine = {os.path.realpath(home).rstrip("/") + "/", os.path.normpath(home).rstrip("/") + "/"}
-    return tuple(sorted(r for r in {os.path.realpath(r) for r in roots if r} | {os.path.normpath(r) for r in roots if r}
+    abs_roots = [r for r in roots if r and os.path.isabs(r)]
+    return tuple(sorted(r for r in {os.path.realpath(r) for r in abs_roots} | {os.path.normpath(r) for r in abs_roots}
                         if not any(m.startswith(r.rstrip("/") + "/") for m in mine)))
 
 
@@ -216,11 +307,25 @@ def flags(args):
     return out
 
 
+SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT)
+
+
+def first_run(lines):
+    """(agent, what to tell you) while an agent sits on its own first-run screen, its first message waiting behind it, else None."""
+    if claude_setup(lines):
+        return "claude", SETUP_TEXT
+    if codex_setup(lines):
+        return "codex", CODEX_SETUP_TEXT
+    return ("gemini", GEMINI_SETUP_TEXT) if gemini_setup(lines) else None
+
+
 def draft(lines, *, capture=None):
     """Text in the agent's input box the user hasn't sent: Claude's ❯ box, Codex's ›, Gemini's │ > … │ (menu rows aren't).
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
+    if first_run(lines):
+        return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
         t = x.strip()
@@ -304,11 +409,11 @@ PROMPT_P = 0.9  # a known harness prompt with its options on the bottom rows: th
 PROMPTS = harnesses.all_prompts()
 PROMPT_RES = [(h, k, re.compile(r"^\s*(?:[^\w\s]{1,3}\s*)?" + rx, re.I)) for h, k, rx in PROMPTS]
 _TRUST_OPT_BODY = (
-    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
-    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory)|proceed))?"
-    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?|do not trust|cancel|quit))?"
-    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|and continue)"
-    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory))?"
+    r"(?:Yes(?:,\s*(?:I\s+accept|I\s+trust(?:\s+this)?\s+(?:folder|project|workspace|directory|repository)(?:\s+and\s+its\s+repository)?"  # a linked worktree's
+    r"|trust(?:\s+this)?\s+(?:folder|project|workspace|directory|repository)|proceed))?"
+    r"|No(?:,\s*(?:exit|don't trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory|repository))?|do not trust|cancel|quit))?"
+    r"|Trust(?:\s+(?:this|parent))?\s+(?:folder|project|workspace|directory|repository|and continue)"
+    r"|(?:Don't|Do not)\s+trust(?:\s+(?:this\s+)?(?:folder|project|workspace|directory|repository))?"
     r"|Exit)"
 )
 _UNNUM_TRUST_OPT_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?" + _TRUST_OPT_BODY + r"\s*$", re.I)
@@ -470,6 +575,8 @@ def prompt_ask(lines):
     {agent, kind, text (its question), cmd (the command it asks to run, when it shows one)}."""
     if q := agy_question(lines):
         return {"agent": "agy", "kind": "question", "text": clean_prompt_str(q["question"])[:200], "cmd": ""}
+    if setup := first_run(lines):  # answered in the terminal, like a trust prompt: nothing may be typed into it from here
+        return {"agent": setup[0], "kind": "trust", "text": setup[1], "cmd": ""}
     rows = _prompt_rows(lines)
     last = max((i for i, x in enumerate(rows) if OPTION_RE.match(x)), default=-1)
     last = max(last, _unnumbered_trust_last(rows))
@@ -523,7 +630,7 @@ def claude_transcripts(path, login=None):
     """The Claude transcripts of sessions in path: every login's, only one's (its directory), or none's ("")."""
     if login == "":
         return []
-    folder = re.sub(r"[^A-Za-z0-9]", "-", path)
+    folder = project_folder(path)
     return [f for root in ([Path(login) / "projects"] if login else claude_projects()) for f in (root / folder).glob("*.jsonl")]
 
 
@@ -967,14 +1074,18 @@ def _shells_first_seen(turn, now_ms):
     return seen[key]
 
 
-def bg_shells(lines, now_ms=None):
-    """Claude ended its turn but its own background shells still run: the mode line under the input box shows "· 2 shells"
-    only while they do, or the start of it ("· 1 shel") where a narrow pane cuts the line mid-chip. It can cut the chip
-    whole, so when it's cut (an ellipsis, or within 12 columns of the rule's width) the turn's own "✻ … · 2 shells still
-    running" row above the box decides, its wrapped rows joined: once they end, Claude posts the shell's notice and a new
-    turn row without the suffix. A whole mode line with no chip is no shells.
-    It counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so a dev
-    server left running doesn't read as work forever. ponytail: the turn's rows rewrap on a resize, which restarts it."""
+def bg_shells(lines, now_ms=None, *, live_shells=None):
+    """Claude ended its turn but its own background shells still run: where the pane's processes can be read
+    (`live_shells` is True or False), they decide (no live background command means done, and the 2 h runs from the
+    command's own start). Otherwise (`live_shells is None`) the screen is the fallback: the mode line under the input
+    box shows "· 2 shells" only while they do, or the start of it ("· 1 shel") where a narrow pane cuts the line
+    mid-chip. It can cut the chip whole, so when it's cut (an ellipsis, or within 12 columns of the rule's width) the
+    turn's own "✻ … · 2 shells still running" row above the box decides, its wrapped rows joined: once they end, Claude
+    posts the shell's notice and a new turn row without the suffix. A whole mode line with no chip is no shells.
+    The fallback counts for BG_SHELLS_MAX_H from the first time this turn was seen with shells (_shells_first_seen), so
+    a dev server left running doesn't read as work forever."""
+    if live_shells is not None:
+        return bool(live_shells)
     raw = [p.rstrip() for x in lines if (p := plain(str(x))).strip()]  # indented: a reply's prose, never its spinner
     rows = [t.strip() for t in raw]
     rules = [i for i, t in enumerate(rows) if re.fullmatch(r"[─━═╭╮╰╯]{3,}", re.sub(r"\s", "", t))]
@@ -1042,7 +1153,7 @@ def agy_bg_tasks(lines, now_ms=None):
     return now_ms - _shells_first_seen("agy\n" + "\n".join(key), now_ms) < BG_SHELLS_MAX_H * 3_600_000
 
 
-def agent_state(lines, agent=""):
+def agent_state(lines, agent="", *, live_shells=None):
     """The agent's state from its terminal's last ~60 lines, any harness: one System One choice over STATES
     ({state, prob, probs, provider}; `draft` too when it's unsent_draft). With no model set up (provider local), the patterns decide."""
     import decide  # here, not at the top: decide's haiku path imports harness → greenlight → the adapters → us
@@ -1056,7 +1167,7 @@ def agent_state(lines, agent=""):
         if r["provider"] != "local" and r["confidence"] >= 0.7 and not invented:
             h = {"state": r["choice"], "prob": r["confidence"], "probs": r["probs"], "provider": r["provider"]}
     # its turn ended, its background shells/tasks didn't: still at it. After the model, so a question it ended on reaches you
-    if h["state"] == "finished" and (((not agent or "claude" in agent.lower()) and bg_shells(ls))
+    if h["state"] == "finished" and (((not agent or "claude" in agent.lower()) and bg_shells(ls, live_shells=live_shells))
                                      or ((not agent or "agy" in agent.lower()) and agy_bg_tasks(ls))):
         h = _state_result("working", HEURISTIC_P)
     if h["state"] == "unsent_draft":
@@ -1101,6 +1212,6 @@ def repo_list(worktrees):
     out = {}
     for w in worktrees:
         if w["repoId"] and w["repoId"] not in out:
-            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": Path(w["repoId"]).name,
+            out[w["repoId"]] = {"id": w["repoId"], "path": w["repoId"], "displayName": repo_config.repo_name(w["repoId"]),
                                 "gitRemoteIdentity": {"canonicalKey": (w.get("projectId") or "").removeprefix("git:")}}
     return {"repos": list(out.values())}

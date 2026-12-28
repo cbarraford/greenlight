@@ -24,6 +24,9 @@ CLI usage:
     python3 scripts/uitest.py wait       --socket SOCK --target dashboard|terminal "<js-predicate>" [--timeout 10]
     python3 scripts/uitest.py stop       --socket SOCK
 
+A started app ends itself, its helpers and its tmux servers after 30 minutes without a command (GREENLIGHT_UITEST_IDLE_SECS;
+0 turns that off).
+
 Native events stay in the background by default: several --uitest apps run side by side on one Mac, and an active one
 steals focus from the others (nhover and nwheel work there too). `focus` (and --focus on nclick/key) is opt-in per call:
 it makes the app active and the target's window key, as a user's click would, and so steals focus from every other app
@@ -36,6 +39,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -43,7 +47,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Iterable
 from typing import Any
 import uuid
 from pathlib import Path
@@ -223,7 +229,9 @@ def _install_stub_harnesses(bindir: Path):
         "#!/bin/sh\n"
         "emit_stream() {\n"
         "  BODY=\"$1\"; D=''\n"
-        "  case \"$BODY\" in\n"  # a prompt asking for a table gets one (the chat canvas, #208)
+        "  case \"$BODY\" in\n"
+        "    *uitest-chief-acts*) R='Did it.'; mv \"${0%/*}/chief-acts.py\" \"${0%/*}/chief-ran.py\" && python3 \"${0%/*}/chief-ran.py\" >&2 ;;\n"  # what a test has Chief run, once, in its own process and env
+        # a prompt asking for a table gets one (the chat canvas, #208)
         "    *uitest-chat-question-one*) R='First run?\\nOptions: yes | no' ;;\n"
         "    *uitest-chat-question-two*) R='Second run?\\nOptions: yes | no' ;;\n"
         "    *uitest-table*) R='Stub Chief reply with a table.\\n\\n| MR | CI |\\n|---|---|\\n| !12 | passed |\\n| !13 | failed |' ;;\n"
@@ -496,7 +504,7 @@ print("[]")
 """
 
 _SSH_SHIM_SRC = """#!/usr/bin/env python3
-import os, re, shlex, signal, subprocess, sys, time
+import base64, os, re, shlex, signal, subprocess, sys, time
 from pathlib import Path
 
 LOCAL_HOME = __LOCAL_HOME__
@@ -539,9 +547,25 @@ def _mode() -> str:
         return "ok"
 
 
+_REMOTE_SH_BOOTSTRAP = '_gl=$(printf %s "$1" | base64 -d 2>/dev/null || printf %s "$1" | base64 -D) && { shift; eval "$_gl"; }'
+
+
 def _rewrite_remote(cmd: str, target_home: str, target_tmux: str) -> str:
-    pat = r"^(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
-    body = re.sub(pat, "", cmd).lstrip()
+    try:
+        words = shlex.split(cmd) if cmd.startswith("exec /bin/sh -c ") else []
+    except ValueError:
+        words = []
+    if len(words) == 6 and words[3] == _REMOTE_SH_BOOTSTRAP and words[4] == "gl":
+        try:
+            cmd = base64.b64decode(words[5], validate=True).decode("utf-8")
+        except ValueError:
+            pass
+    # at the start, or after the app's version check (protocolGate), which goes before them
+    pat = r"(^|; )(?:\\s*(?:GREENLIGHT_HOME|GREENLIGHT_TMUX_SOCKET)=(?:'[^']*'|\\"[^\\"]*\\"|\\S+))+"
+    body = re.sub(pat, r"\\1", cmd).lstrip()
+    # the pane's own `tmux -L SOCKET` too, and its recorder's `--socket SOCKET`: else its session lands on the Mac's server, where the remote's scripts never look
+    was = re.escape(os.environ.get("GREENLIGHT_TMUX_SOCKET") or "gl-uitest")
+    body = re.sub(rf"(tmux -L \\W*|--socket[^\\w/]+|GREENLIGHT_TMUX_SOCKET=\\W*){was}(?![\\w-])", lambda m: m[1] + target_tmux, body)
     if target_home == REMOTE_HOME and LOCAL_HOME in body:
         body = body.replace(LOCAL_HOME, REMOTE_HOME)
     return f"GREENLIGHT_HOME={shlex.quote(target_home)} GREENLIGHT_TMUX_SOCKET={shlex.quote(target_tmux)} {body}"
@@ -587,6 +611,8 @@ if mode == "drop_after_first":
     proc = subprocess.Popen(["/bin/sh", "-c", rewritten], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.stdout is not None:
         first = proc.stdout.readline()
+        if first == b"greenlight-reply-starts\\n":  # the app's replyMark isn't the command's first line
+            first += proc.stdout.readline()
         if first:
             sys.stdout.buffer.write(first)
             sys.stdout.buffer.flush()
@@ -1377,23 +1403,37 @@ def _make_fixture(root: Path, fixture: str):
     return home, bindir, webdir
 
 
-def _kill_tree(proc: "subprocess.Popen | None") -> None:
-    """SIGKILL the app's group and everything under it: its children in sessions of their own (dash.py's stream,
-    chat.py) write into the tempdir and outlive a group kill. The tree is taken first: once the app dies, nothing
-    links its children to it."""
-    if proc is None or proc.poll() is not None:  # a reaped pid may be someone else's group now
+def _kill_tree_pid(pid: int, spare: frozenset[int] = frozenset()) -> None:
+    """SIGKILL `pid`'s process group and every descendant not under `spare` (including detached children whose argv
+    may not name the tempdir). The tree is taken first: once `pid` dies, nothing links its children to it."""
+    if pid <= 1:
         return
     from run_py_tests import _tree
 
-    kids = _tree(proc.pid)[1:]  # ponytail: no SIGSTOP first: a stalled ps would leave the app stopped for good
-    with contextlib.suppress(OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    for pid in kids:
-        for kill in (os.killpg, os.kill):  # killpg: a child leading a session of its own takes what it began since
-            with contextlib.suppress(OSError):
-                kill(pid, signal.SIGKILL)
+    spared: set[int] = set()
+    for sp in spare:
+        if sp > 1:
+            spared.update(_tree(sp))
+    kids = [k for k in _tree(pid)[1:] if k not in spared]  # ponytail: no SIGSTOP first: a stalled ps would leave the app stopped for good
+    my_pgrp = os.getpgrp()
+    if pid not in spared and pid != my_pgrp:
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+    if pid not in spared:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    _signal_pids(set(kids), signal.SIGKILL, my_pgrp)
 
 
+def _kill_tree(proc: "subprocess.Popen | None", spare: frozenset[int] = frozenset()) -> None:
+    """SIGKILL `proc`'s group and everything under it (excluding `spare`), only while `proc` is still unreaped."""
+    if proc is None or proc.poll() is not None:  # a reaped pid may be someone else's group now
+        return
+    _kill_tree_pid(proc.pid, spare=spare)
+
+
+SUITE_PREFIX = "dev.greenlight.uitest.s"  # a session's kept UserDefaults suite: this and its id
+_LIVE_LOCK = threading.RLock()  # reentrant: _on_kill runs on the main thread, maybe while start() or stop() holds it
 _LIVE: set["UITestSession"] = set()  # started and not yet stopped: what a killed driver cuts first
 _KILLED = False
 
@@ -1404,6 +1444,15 @@ def _kill_servers(names) -> None:
             subprocess.run(["tmux", "-L", name, "kill-server"], capture_output=True, timeout=5)
 
 
+def _drop_suite(suite: str | None) -> None:
+    if not suite:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(["defaults", "delete", suite], capture_output=True, timeout=5)
+    with contextlib.suppress(OSError):
+        (Path.home() / "Library" / "Preferences" / f"{suite}.plist").unlink(missing_ok=True)  # `defaults delete` leaves it, empty
+
+
 def _on_kill(signum, _frame):
     """SIGTERM (a timed-out tryout gate or CI step; make may forward a second) or SIGHUP (a dropped ssh) mid-run.
     A session's tmux server daemonizes, out of every process-group and tree kill, so only this process can stop it,
@@ -1411,16 +1460,17 @@ def _on_kill(signum, _frame):
     (a hung app's quit takes longer than the 2-5 s grace before SIGKILL), then unwind for the rest. Once only: a
     second signal must not cut the unwinding short."""
     global _KILLED
-    if _KILLED:
-        return
-    if not _LIVE:  # no session to stop: die as the signal would have
-        signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
-        return
-    _KILLED = True
-    live = list(_LIVE)
+    with _LIVE_LOCK:
+        if _KILLED:
+            return
+        live = list(_LIVE)
+        if not live:  # no session to stop: die as the signal would have
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+            return
+        _KILLED = True
     for s in live:  # every server first: nothing else reaches them, and a slow cut below mustn't hold them up
-        _kill_servers((s.tmux_socket, s.remote_tmux_socket))
+        _kill_servers(s._sockets())
     for s in live:
         s._cut()
     raise SystemExit(128 + signum)
@@ -1433,15 +1483,30 @@ def _catch_kills() -> None:
                 signal.signal(sig, _on_kill)
 
 
-def _find_session_pids(root_dir: Path, spare: frozenset[int] = frozenset()) -> set[int]:
-    """Find PIDs (and their descendants) whose argv references this isolated `gl-uitest-*` root, never `spare` or under it."""
-    if not root_dir.name.startswith("gl-uitest-"):
+def _session_markers(root_dir: Path, sockets: Iterable[str | None] = ()) -> list[re.Pattern[str]]:
+    """Bounded regex markers identifying processes belonging to this isolated `gl-uitest-*` root or tmux socket."""
+    patterns: list[re.Pattern[str]] = []
+    if root_dir.name.startswith("gl-uitest-"):
+        # Match root_dir.name with path/token boundaries so macOS `/var/...` vs `/private/var/...` both match.
+        patterns.append(re.compile(rf"(?:^|[\s/'\":=]){re.escape(root_dir.name)}(?=$|[\s/'\":])"))
+    patterns.extend(
+        re.compile(rf"(?:^|[\s='\":/]){re.escape(sock)}(?=$|[\s'\":/])")
+        for sock in sockets if sock and sock.startswith("gl-uitest-")
+    )
+    return patterns
+
+
+def _find_session_pids(
+    root_dir: Path, spare: frozenset[int] = frozenset(), sockets: Iterable[str | None] = (),
+) -> set[int]:
+    """Find PIDs (and their descendants) whose argv references this isolated `gl-uitest-*` root or sockets, never `spare` or
+    under it. Raises when `ps` can't say: an empty set means none are left."""
+    markers = _session_markers(root_dir, sockets)
+    if not markers:
         return set()
     # ww: an inherited COLUMNS (`import readline` exports 80 on Linux) cut the argv, and the root in it, at 80 columns
-    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5)
-    if p.returncode != 0:
-        return set()
-    marker = str(root_dir)
+    p = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, errors="replace", timeout=5)
+    p.check_returncode()
     children: dict[int, list[int]] = {}
     ppid_of: dict[int, int] = {}
     seeds: list[int] = []
@@ -1455,7 +1520,8 @@ def _find_session_pids(root_dir: Path, spare: frozenset[int] = frozenset()) -> s
             continue
         ppid_of[pid] = ppid
         children.setdefault(ppid, []).append(pid)
-        if marker in parts[2]:
+        cmd = parts[2]
+        if any(m.search(cmd) for m in markers):
             seeds.append(pid)
     # Never signal ourselves or any ancestor up to PID 1
     protected: set[int] = set()
@@ -1490,17 +1556,47 @@ def _tmux_server_pid(socket: str) -> int | None:
     return None
 
 
-def _reap_session_processes(root_dir: Path, pgid: int | None = None, spare: frozenset[int] = frozenset()) -> None:
-    """Terminate the app's process group plus detached child sessions (e.g. chat.py) before rmtree; `spare` (a tmux
-    server, in a session of its own) and what runs under it live on."""
+def _try_session_pids(
+    root_dir: Path, spare: frozenset[int] = frozenset(), sockets: Iterable[str | None] = (),
+) -> set[int] | None:
+    """The session's PIDs, or None when `ps` failed or timed out: unknown isn't "none left"."""
+    try:
+        return _find_session_pids(root_dir, spare, sockets=sockets)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _signal_pids(pids: set[int], sig: int, my_pgrp: int, *, kill_groups: bool = True) -> None:
+    """Signal each PID, plus its own process group when it leads one (e.g. Foundation.Process `/bin/sh` + `tail`)."""
+    for pid in pids:
+        if kill_groups:
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(pid)
+                if pgid == pid and pgid != my_pgrp:
+                    os.killpg(pgid, sig)
+        with contextlib.suppress(OSError):
+            os.kill(pid, sig)
+
+
+def _kill_session_pids_now(root_dir: Path, sockets: Iterable[str | None] = ()) -> None:
+    """Immediately SIGKILL any remaining processes tied to `root_dir` or `sockets` (used by `_cut()` on signal)."""
+    pids = _try_session_pids(root_dir, sockets=sockets) or set()
+    _signal_pids(pids, signal.SIGKILL, os.getpgrp())
+
+
+def _reap_session_processes(
+    root_dir: Path, pgid: int | None = None, spare: frozenset[int] = frozenset(),
+    sockets: Iterable[str | None] = (),
+) -> None:
+    """Terminate the app's process group plus detached child sessions (e.g. outbox tail, chat.py) before rmtree;
+    `spare` (a tmux server, in a session of its own) and what runs under it live on."""
     my_pgrp = os.getpgrp()
+    kill_groups = not spare
     if pgid and pgid > 1 and pgid != my_pgrp:
         with contextlib.suppress(OSError):
             os.killpg(pgid, signal.SIGTERM)
-    pids = _find_session_pids(root_dir, spare)
-    for pid in pids:
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGTERM)
+    pids = _try_session_pids(root_dir, spare, sockets) or set()
+    _signal_pids(pids, signal.SIGTERM, my_pgrp, kill_groups=kill_groups)
     deadline = time.monotonic() + 0.5
     while time.monotonic() < deadline:
         pg_alive = False
@@ -1510,30 +1606,34 @@ def _reap_session_processes(root_dir: Path, pgid: int | None = None, spare: froz
                 pg_alive = True
             except OSError:
                 pass
-        pids = _find_session_pids(root_dir, spare)
-        if not pg_alive and not pids:
-            return
+        found = _try_session_pids(root_dir, spare, sockets)
+        if found is not None:
+            pids = found
+            if not pg_alive and not pids:
+                return
         time.sleep(0.05)
-    pids = _find_session_pids(root_dir, spare)  # before the group dies: a detached child is found only under its app
+    found = _try_session_pids(root_dir, spare, sockets)
+    pids = pids if found is None else found  # before the group dies: a detached child is found only under its app
     if pgid and pgid > 1 and pgid != my_pgrp:
         with contextlib.suppress(OSError):
             os.killpg(pgid, signal.SIGKILL)
-    for pid in pids:
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
+    _signal_pids(pids, signal.SIGKILL, my_pgrp, kill_groups=kill_groups)
     time.sleep(0.05)
+    left = _try_session_pids(root_dir, spare, sockets) or set()  # what one of them started since the last look
+    _signal_pids(left - pids, signal.SIGKILL, my_pgrp, kill_groups=kill_groups)
 
 
 class UITestSession:
     """Context manager for an isolated background Greenlight --uitest instance."""
 
-    def __init__(self, fixture="default", binary=None, timeout=20.0, record_trace=True, keep_defaults=False, server=False, args=()):
+    def __init__(self, fixture="default", binary=None, timeout=20.0, record_trace=True, keep_defaults=False, server=False, args=(), detached=False):
         if server and fixture != "dual-host":
             raise ValueError("server=True needs the dual-host fixture (its remote is the server)")
         self.fixture = fixture
         # server: greenlight runs on the fixture's remote (GREENLIGHT_HOST, through its offline ssh shim) and this Mac rides
         # beside it, as a Mac set up with a server does: both hosts' streams and trees
         self.server = server
+        self.detached = detached  # CLI `uitest.py start`: launcher exits immediately, so app tracks idle/socket rather than launcher PID
         self.args = list(args)  # extra launch arguments: ["-AppleKeyboardUIMode", "2"] is Full Keyboard Access (Tab reaches buttons)
         self.binary = Path(binary) if binary else None
         self.timeout = timeout
@@ -1550,13 +1650,41 @@ class UITestSession:
         self.ssh_toggle: Path | None = None
         self.harness_toggle: Path | None = None
         # keep_defaults: one UserDefaults suite for every launch of this session, so relaunch() sees what the last run saved
-        self.suite = f"dev.greenlight.uitest.s{self.id}" if keep_defaults else None
+        self.suite = f"{SUITE_PREFIX}{self.id}" if keep_defaults else None
+
+    def _sockets(self) -> tuple[str | None, ...]:
+        return (self.tmux_socket, self.remote_tmux_socket)
+
+    def _write_meta(self, pid: int) -> None:
+        meta: dict[str, Any] = {
+            "pid": pid, "pgid": pid, "root": str(self.root),
+            "tmux_socket": self.tmux_socket, "socket": str(self.socket_path),
+        }
+        if self.remote_tmux_socket:
+            meta["remote_tmux_socket"] = self.remote_tmux_socket
+        if self.suite:
+            meta["suite"] = self.suite
+        tmp = self.root / "meta.json.tmp"
+        with contextlib.suppress(OSError):
+            tmp.write_text(json.dumps(meta))
+            os.replace(tmp, self.root / "meta.json")
+
+    def _write_start_out(self, pid: int) -> None:
+        out_file = os.environ.get("GREENLIGHT_UITEST_START_OUT")
+        if not out_file:
+            return
+        payload = {"ok": True, "socket": str(self.socket_path), "pid": pid,
+                   "home": str(self.home), "tmux_socket": self.tmux_socket, "root": str(self.root)}
+        with contextlib.suppress(OSError):
+            Path(out_file + ".tmp").write_text(json.dumps(payload))
+            os.replace(out_file + ".tmp", out_file)
 
     def start(self):
-        if _KILLED:  # the run is being killed (bughunt's pool may still start a queued session): start nothing more
-            shutil.rmtree(self.root, ignore_errors=True)
-            raise RuntimeError("uitest run was killed")
-        _LIVE.add(self)
+        with _LIVE_LOCK:
+            if _KILLED:  # the run is being killed (bughunt's pool may still start a queued session): start nothing more
+                shutil.rmtree(self.root, ignore_errors=True)
+                raise RuntimeError("uitest run was killed")
+            _LIVE.add(self)
         _catch_kills()
         try:
             env_bin = os.environ.get("UITEST_BINARY", "").strip()
@@ -1651,6 +1779,12 @@ class UITestSession:
         }
         env.pop("GREENLIGHT_UITEST_SUITE", None)  # never one inherited from the caller's shell: that would share its defaults
         env.pop("GREENLIGHT_UITEST_SERVER", None)  # nor its server mode: only self.server sets it
+        env.pop("GREENLIGHT_UITEST_OWNER_PID", None)
+        env.pop("GREENLIGHT_REMOTE_TMUX_SOCKET", None)
+        if not self.detached:
+            env["GREENLIGHT_UITEST_OWNER_PID"] = str(os.getpid())
+        if self.remote_tmux_socket:
+            env["GREENLIGHT_REMOTE_TMUX_SOCKET"] = self.remote_tmux_socket
         if self.suite:
             env["GREENLIGHT_UITEST_SUITE"] = self.suite
         if self.remote_home is not None:
@@ -1663,6 +1797,9 @@ class UITestSession:
             env["GREENLIGHT_UITEST_SERVER"] = "1"
         if self.harness_toggle is not None:
             env["GREENLIGHT_UITEST_HARNESS_TOGGLE"] = str(self.harness_toggle)
+        if _KILLED:  # killed before Popen (e.g. during fixture seeding): launch nothing more
+            self._cut()
+            raise RuntimeError("uitest run was killed")
         log = open(self.root / "app.log", "ab")  # noqa: SIM115 -- the app's stdout for its whole run; _quit() closes it
         self._log: Any = log
         self.proc = subprocess.Popen(
@@ -1672,6 +1809,9 @@ class UITestSession:
         if _KILLED:  # killed while this (worker thread's) launch was in Popen: _cut couldn't see the app yet
             self._cut()
             raise RuntimeError("uitest run was killed")
+        self._write_meta(self.proc.pid)
+        if self.detached:
+            self._write_start_out(self.proc.pid)
         deadline = time.time() + self.timeout
         last_err = None
         while time.time() < deadline:
@@ -1685,14 +1825,6 @@ class UITestSession:
                 try:
                     r = self.ping()
                     if r.get("ok"):
-                        # Save metadata beside socket for CLI `stop` cleanup
-                        meta: dict[str, Any] = {
-                            "pid": self.proc.pid, "pgid": self.proc.pid, "root": str(self.root),
-                            "tmux_socket": self.tmux_socket, "socket": str(self.socket_path),
-                        }
-                        if self.remote_tmux_socket:
-                            meta["remote_tmux_socket"] = self.remote_tmux_socket
-                        (self.root / "meta.json").write_text(json.dumps(meta))
                         return self
                 except (OSError, ValueError) as e:
                     last_err = e
@@ -1811,29 +1943,40 @@ class UITestSession:
             time.sleep(interval)
         raise TimeoutError(f"wait_for({target}, {js_predicate!r}) timed out; last={last}")
 
+    def _close_log(self, *, clear: bool = True) -> None:
+        log = getattr(self, "_log", None)
+        if log:
+            with contextlib.suppress(OSError):
+                log.close()
+            if clear:
+                self._log = None
+
     def _reap_process_group(self, pgid: int | None, spare: frozenset[int] = frozenset()) -> None:
-        """Terminate any lingering child processes (e.g. dash.py stream, chat.py) before deleting tempdir."""
-        _reap_session_processes(self.root, pgid, spare)
+        """Terminate any lingering child processes (e.g. outbox tail, dash.py stream, chat.py) before deleting tempdir."""
+        _reap_session_processes(self.root, pgid, spare, sockets=() if spare else self._sockets())
 
     def _cut(self):
-        """Kill now, no quit asked: the tmux servers, the app's group and everything else under the app (children in
-        sessions of their own, like dash.py's stream, write into the tempdir), then the tempdir: the unwinding may not
-        get there."""
+        """Kill now, no quit asked: the tmux servers, the app's group, everything under the app, and any already-orphaned
+        helpers referencing the session's root or sockets (e.g. outbox.jsonl tail/sh), then the tempdir."""
         _kill_tree(self.proc)  # read once: a worker thread's _quit may set it to None while _tree's ps runs
-        _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # after: the app may start one while its tree is taken
+        _kill_servers(self._sockets())  # after: the app may start one while its tree is taken
+        _kill_session_pids_now(self.root, sockets=self._sockets())
+        _kill_servers(self._sockets())
+        self._close_log(clear=False)
         shutil.rmtree(self.root, ignore_errors=True)
+        _drop_suite(self.suite)  # last: `defaults` may take longer than the grace before a SIGKILL
 
     def stop(self):
         try:
-            _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # first: nothing else reaches them, and a kill may cut what follows
+            _kill_servers(self._sockets())  # first: nothing else reaches them, and a kill may cut what follows
             self._quit()
         finally:  # a kill mid-quit (it already cut this session) still leaves nothing behind
-            _kill_servers((self.tmux_socket, self.remote_tmux_socket))  # again: the app may have started one anew as it quit
-            if self.suite:  # the kept defaults: macOS keeps a plist per suite
-                subprocess.run(["defaults", "delete", self.suite], capture_output=True, timeout=5)
-                (Path.home() / "Library" / "Preferences" / f"{self.suite}.plist").unlink(missing_ok=True)  # `defaults delete` leaves it, empty
+            _kill_servers(self._sockets())  # again: the app may have started one anew as it quit
+            _drop_suite(self.suite)
+            self._close_log()
             shutil.rmtree(self.root, ignore_errors=True)
-            _LIVE.discard(self)  # last: until then a first signal here still cuts this session, not the default death
+            with _LIVE_LOCK:
+                _LIVE.discard(self)  # last: until then a first signal here still cuts this session, not the default death
 
     def _quit(self, spare: frozenset[int] = frozenset(), crash: bool = False):
         pgid = self.proc.pid if self.proc is not None else None
@@ -1844,23 +1987,22 @@ class UITestSession:
                 pass
         if self.proc is not None:
             if crash:
-                self.proc.kill()
-                self.proc.wait(timeout=3)
+                _kill_tree(self.proc, spare=spare)
+                with contextlib.suppress(OSError):
+                    self.proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=3)
             else:
                 try:
                     self.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:  # hung: its detached children outlive a plain kill
-                    _kill_tree(self.proc)
-                    self.proc.kill()
+                    _kill_tree(self.proc, spare=spare)
+                    with contextlib.suppress(OSError):
+                        self.proc.kill()
                     self.proc.wait(timeout=2)
             self.proc = None
         self._reap_process_group(pgid, spare)
-        if hasattr(self, "_log") and self._log:
-            try:
-                self._log.close()
-            except OSError:
-                pass
-            self._log = None
+        self._close_log()
 
     def __enter__(self):
         return self.start()
@@ -1948,6 +2090,8 @@ def main():
     p = argparse.ArgumentParser(description="Background Greenlight --uitest driver")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("build")
+
     st = sub.add_parser("start")
     st.add_argument("--fixture", default="default", choices=FIXTURES)
     st.add_argument("--binary", default=None)
@@ -1997,8 +2141,15 @@ def main():
     wt.add_argument("--timeout", type=float, default=10.0)
 
     a = p.parse_args()
+    if a.cmd == "build":
+        try:
+            print(json.dumps({"ok": True, "binary": str(build_test_binary())}))
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        return 0
     if a.cmd == "start":
-        sess = UITestSession(fixture=a.fixture, binary=a.binary, server=a.server).start()
+        sess = UITestSession(fixture=a.fixture, binary=a.binary, server=a.server, detached=True).start()
         out: dict[str, Any] = {
             "ok": True, "socket": str(sess.socket_path), "pid": sess.proc.pid,
             "home": str(sess.home), "tmux_socket": sess.tmux_socket, "root": str(sess.root),
@@ -2060,29 +2211,77 @@ def main():
         print(json.dumps({"ok": False, "error": "timeout"}))
         return 1
     if a.cmd == "stop":
-        meta_path = Path(a.socket).parent / "meta.json"
-        meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
-        socks = (meta.get("tmux_socket"), meta.get("remote_tmux_socket"))
-        _kill_servers(socks)  # first, and again below (see UITestSession.stop)
-        try:
-            rpc(a.socket, {"cmd": "action", "name": "quit"}, timeout=3.0)
-        except (OSError, ValueError):
-            pass
-        pid = meta.get("pid")
-        pgid = meta.get("pgid") or pid
-        if isinstance(pid, int) and pid > 0:
-            time.sleep(0.3)
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
-        root_str = meta.get("root")
-        if root_str and Path(root_str).name.startswith("gl-uitest-"):
-            _reap_session_processes(Path(root_str), pgid if isinstance(pgid, int) else None)
-        _kill_servers(socks)
-        if root_str and Path(root_str).name.startswith("gl-uitest-"):
-            shutil.rmtree(root_str, ignore_errors=True)
+        _stop_cli(a.socket)
         print(json.dumps({"ok": True}))
         return 0
     return 2
+
+
+def _fallback_tmux_sockets(root_dir: Path | None) -> tuple[str | None, ...]:
+    if root_dir is None:
+        return ()
+    m = re.match(r"^(gl-uitest-[0-9a-f]{8})-", root_dir.name)
+    if not m:
+        return ()
+    base = m.group(1)
+    return (base, f"{base}-remote")
+
+
+def _groups(pids: Iterable[int]) -> set[int]:
+    out = set()
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            out.add(os.getpgid(pid))
+    return out
+
+
+def _stop_cli(socket_path: str | Path) -> None:
+    """Stop a session launched via `uitest.py start`, even if `meta.json` is missing or the app is hung."""
+    from run_py_tests import _alive
+
+    sock_p = Path(socket_path)
+    meta_path = sock_p.parent / "meta.json"
+    meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            parsed = json.loads(meta_path.read_text())
+            if isinstance(parsed, dict):
+                meta = parsed
+    root_str = meta.get("root")
+    root_dir: Path | None = None
+    if isinstance(root_str, str) and Path(root_str).name.startswith("gl-uitest-"):
+        root_dir = Path(root_str)
+    elif sock_p.parent.name.startswith("gl-uitest-"):
+        root_dir = sock_p.parent.absolute()  # not resolve(): rmtree refuses a symlink, but not where it points
+    raw_socks = (meta.get("tmux_socket"), meta.get("remote_tmux_socket"))
+    socks = raw_socks if any(raw_socks) else _fallback_tmux_sockets(root_dir)
+    _kill_servers(socks)  # first, and again below (see UITestSession.stop)
+    with contextlib.suppress(OSError, ValueError):
+        rpc(sock_p, {"cmd": "action", "name": "quit"}, timeout=3.0)
+    pid = meta.get("pid")
+    pgid = meta.get("pgid") or pid
+    # The app may be long gone (its watchdog ends an idle one) and its pid, or its group's, another process's: only a
+    # process that names this session, and a group one of those is in, is ours to kill. When `ps` can't say, neither is:
+    # the reap below asks again, and the root's removal makes the app's own watchdog end it (its socket is gone).
+    ours = (_try_session_pids(root_dir, sockets=socks) if root_dir is not None else None) or set()
+    if pid not in ours:
+        pid = None
+    if pgid not in _groups(ours):
+        pgid = None
+    if isinstance(pid, int) and pid > 1:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        if _alive(pid):  # hung app: kill its tree (including detached children whose argv omits root_dir) before reaping
+            _kill_tree_pid(pid)
+    if root_dir is not None:
+        _reap_session_processes(root_dir, pgid if isinstance(pgid, int) else None, sockets=socks)
+    _kill_servers(socks)
+    suite = meta.get("suite")
+    if isinstance(suite, str) and re.fullmatch(re.escape(SUITE_PREFIX) + "[0-9a-f]+", suite):
+        _drop_suite(suite)
+    if root_dir is not None:
+        shutil.rmtree(root_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

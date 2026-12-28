@@ -135,7 +135,9 @@ test("terminal: demand-driven idle rendering, zero idle GPU getImageData, and sc
       r.sentinel.getImageData = function(...a) { sentinelReads++; return origGetImageData(...a) };
 
       await new Promise(ok => setTimeout(ok, 400));
-      const idle = { renderCalls, sentinelReads, rafScheduled: !!t.animationFrameId };
+      const idle = { renderCalls, sentinelReads };
+      // A cursor blink (every 530ms) has its one frame pending at that instant: it clears. A lingering loop never does.
+      for (let i = 0; i < 20 && (idle.rafScheduled = !!t.animationFrameId); i++) await new Promise(ok => setTimeout(ok, 20));
 
       // 2. Disable cursorBlink -> strictly 0 idle rAF renders over 300ms.
       t.options.cursorBlink = false;
@@ -294,6 +296,57 @@ test("terminal & stage: window.glSetPaused pauses/resumes rAF loops and stage ca
     assert.ok(sRes.resumedClears > 0, "stage glSetPaused(false) resumes fx canvas draws");
     assert.deepEqual(errs, []);
   } finally { await sp.close() }
+});
+
+test("terminal: h() applies inline styles via setAttribute under CSP without touching style.cssText", async browser => {
+  const page = await bootTerm(browser);
+  try {
+    const res = await page.evaluate(async () => {
+      const violations = [];
+      const onViolate = e => violations.push(`${e.violatedDirective}:${e.blockedURI}`);
+      document.addEventListener("securitypolicyviolation", onViolate);
+      let cssTextSets = 0, styleAttrSets = 0;
+      const cssDesc = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "cssText");
+      const origSetAttr = Element.prototype.setAttribute;
+      Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", {
+        configurable: true,
+        get() { return cssDesc.get.call(this); },
+        set(v) { cssTextSets++; return cssDesc.set.call(this, v); },
+      });
+      Element.prototype.setAttribute = function(k, v) {
+        if (k === "style") styleAttrSets++;
+        return origSetAttr.call(this, k, v);
+      };
+      let styled, empty;
+      try {
+        styled = h("div", {style: "color:rgb(21, 43, 65);--term-var:19px"}, "ok");
+        empty = h("div", {style: ""}, "empty");
+        document.body.append(styled, empty);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const cs = getComputedStyle(styled);
+        return {
+          cssTextSets, styleAttrSets,
+          hasEmptyAttr: empty.hasAttribute("style"),
+          color: cs.color,
+          customProp: cs.getPropertyValue("--term-var").trim(),
+          violations,
+        };
+      } finally {
+        styled?.remove();
+        empty?.remove();
+        document.removeEventListener("securitypolicyviolation", onViolate);
+        Object.defineProperty(CSSStyleDeclaration.prototype, "cssText", cssDesc);
+        Element.prototype.setAttribute = origSetAttr;
+      }
+    });
+    assert.equal(res.cssTextSets, 0);
+    assert.equal(res.styleAttrSets, 1);
+    assert.equal(res.hasEmptyAttr, false);
+    assert.equal(res.color, "rgb(21, 43, 65)");
+    assert.equal(res.customProp, "19px");
+    assert.deepEqual(res.violations, []);
+    assert.deepEqual(page._errs, []);
+  } finally { await page.close() }
 });
 
 (async () => {

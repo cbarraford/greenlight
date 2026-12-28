@@ -93,6 +93,21 @@ def test_each_outcome_is_recorded_once_on_both_journals(ledger):
     assert decisions.load()[0]["outcome"] == "advanced"  # an earlier outcome is never rewritten
 
 
+def test_a_later_question_is_a_restuck_only_on_the_head_that_was_answered(ledger):
+    """A push approval that worked: the head moved, a new conflict asked again at +1 h, and the PR merged at +3 h."""
+    ask = _rec("1", "ws-a", step="no_conflicts", sha="a" * 40)
+    again = lambda **kw: _rec("2", "ws-a", step="no_conflicts", mr="!1", answered=T0 + 3660, **kw)  # noqa: E731
+    merged = [_row("ws-a", "done", {"ref": "!1", "state": "merged", "merged_at": T0 + 3 * 3600})]
+    assert _score(ledger, [ask, again(sha="b" * 40)], merged)["1"] == "merged"
+    assert _score(ledger, [ask, again(sha="a" * 40)], merged)["1"] == "merged"  # a merge in the window wins either way
+    still = [_row("ws-a", "no_conflicts", {"ref": "!1"})]
+    assert _score(ledger, [ask, again(sha="b" * 40)], still)["1"] == "unknown"  # the head moved: a new situation, not this answer failing
+    assert _score(ledger, [ask, again(sha="a" * 40)], still)["1"] == "restuck"
+    assert _score(ledger, [ask, again()], still)["1"] == "restuck"  # no head on record: nothing says it moved
+    late = [_row("ws-a", "done", {"ref": "!1", "state": "merged", "merged_at": T0 + DAY + 600})]
+    assert _score(ledger, [ask, again(sha="a" * 40)], late)["1"] == "restuck"  # merged after the window
+
+
 def test_backlog_scored_late_looks_only_at_its_first_24_hours(ledger):
     old = NOW - 10 * DAY
     _write(ledger / "decisions.jsonl", [
@@ -1070,6 +1085,40 @@ def test_outcome_hold_reads_the_kind_as_recorded_at_the_tier_one_line(ledger):
     band = [{**r, "kind": "keep-draft"} for r in _held_history(0)[:10]]
     assert autonomy.outcome_holds("keep-draft", decisions.calibrate(healthy + band))
     assert not autonomy.outcome_holds("keep-draft", decisions.calibrate(healthy + [{**r, "outcome": "advanced"} for r in band]))
+
+
+def test_waiting_and_stuck_agents_go_by_how_often_you_take_the_pick(ledger, monkeypatch):
+    """Their answers rarely move the work on within a day, yours included, so the outcome rate held them for good."""
+    import greenlight
+    now = 1_800_000_000.0
+    monkeypatch.setattr(autonomy.time, "time", lambda: now)
+
+    def recs(took, n, age=DAY, kind="agent-waiting", start=0, **kw):
+        return [_rec(f"{kind}{start + i}", f"ws-{i}", kind=kind, outcome="restuck", answered=now - age, sure=.8,
+                     acts=[{"id": "tell", "label": "A", "say": "Do A."}, {"id": "o1", "label": "B"}],
+                     picked=0 if i < took else 1) | kw for i in range(n)]
+
+    def held(rows, rid="ask", kind="agent-waiting"):
+        _write(ledger / "decisions.jsonl", [*rows, _rec(rid, "ws", kind=kind, answer=None, answered=None)])
+        return greenlight._outcome_held(rid, decisions)
+    for kind in autonomy.PICK_KINDS:
+        assert autonomy.outcome_holds(kind, decisions.calibrate(recs(20, 20, kind=kind)))  # the rule that held it
+        assert not held(recs(18, 20, kind=kind), kind=kind) and held(recs(17, 20, kind=kind), kind=kind)  # 90%
+    assert held(recs(20, 20, kind="review-verdict"), kind="review-verdict")  # any other kind still goes by its outcomes
+    own = [{"id": "o0", "label": "A"}, {"id": "o1", "label": "B"}]  # the caller's own option, which it can give too (auto_ok)
+    assert held(recs(0, 20, kind="agent-stuck", acts=own), kind="agent-stuck")
+    assert not held(recs(0, 9))  # too few to say
+    assert not held(recs(0, 20, age=8 * DAY) + recs(10, 10, start=20))  # what you picked before the window has lapsed
+    assert held(recs(0, 20, age=8 * DAY) + recs(9, 9, start=20) + recs(0, 1, start=29)) is False  # 9 of the last 10
+    assert held(recs(0, 20, age=8 * DAY) + recs(5, 5, start=20))  # too few in the window: the newest 10 decide
+    auto = recs(3, 3, start=20, answer_via="auto")
+    assert not held(recs(18, 18) + auto)  # its own answers are no evidence either way
+    _write(ledger / "autonomy.jsonl", [{"id": r["id"], "act": "auto", "record": r["id"], "undone": 1} for r in auto])
+    assert held(recs(18, 18) + auto)  # you undid them: 18 of 21
+    (ledger / "autonomy.jsonl").unlink()
+    (ledger / "autonomy.jsonl").mkdir()  # unreadable: can't vouch for an answer
+    assert held(recs(20, 20))
+
 
 def test_cleanup_merge_counts_only_when_its_merge_time_is_in_the_window(ledger):
     """A post-merge decision (deploy) that cleanup then removes: the merge came before it, so it isn't this decision's."""

@@ -8,7 +8,7 @@ extension SettingsView {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             sectionHeader("Open on launch")
             HStack(alignment: .top, spacing: DS.Space.s16) {
-                ForEach(Floors.levels.filter { $0.0 != "loft" }, id: \.0) { floor in
+                ForEach(Floors.levels.filter { $0.0 != "runway" }, id: \.0) { floor in
                     let description = floor.0 == "greenlight" ? "Dashboard and chat" : floor.0 == "basement" ? "Terminal with sidebar" : "Terminal only"
                     SettingsChoice(title: floor.1, subtitle: description, selected: c.termOpens == floor.0, floor: floor.0, dark: isDark) {
                         c.termOpens = floor.0
@@ -28,6 +28,16 @@ extension SettingsView {
             }
             row("Dock icon", "Debug uses a gray center.") {
                 HStack(spacing: DS.Space.s16) { ForEach(["Default", "Debug"], id: \.self) { dockTile($0) } }
+            }
+        }
+        box("Editor") {
+            let editors = actions.editors()
+            row("Open files and workspaces in", editors.isEmpty ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
+                                          : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code.") {
+                Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
+                    Text("Automatic").tag("")
+                    ForEach(editors, id: \.bid) { Text($0.name).tag($0.bid) }
+                }.labelsHidden().fixedSize().disabled(editors.isEmpty)
             }
         }
         box("Chat") {
@@ -295,7 +305,7 @@ extension SettingsView {
                 }
             } }
             if Speech.shared.kind == "eleven" { dependent(off: false) {
-                row("ElevenLabs key", "Stored in your Keychain.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
+                row("ElevenLabs key", keychain("elevenlabs")?.isEmpty == false ? "Stored in your Keychain." : "No key: set one here.") { Button("Set key…") { actions.askKey("elevenlabs", "ElevenLabs API key", "voice mode's speaking voice") } }
                 row("ElevenLabs voice ID", "From elevenlabs.io → Voices. Empty: Sarah.") {
                     TextField("EXAVITQu4vr4xnSDxMaL", text: Binding(get: { ud.string(forKey: "elevenVoice") ?? "" }, set: { ud.set($0.trimmingCharacters(in: .whitespaces), forKey: "elevenVoice"); Speech.shared.warm() })).frame(width: 216)
                 }
@@ -396,8 +406,8 @@ extension SettingsView {
         switch c.engine {
         case "whisper":
             let m = URL(fileURLWithPath: whisperModel())
-            if !FileManager.default.isExecutableFile(atPath: whisperBin()) { return "Not ready: whisper-cli isn't at \(whisperBin())." }
-            return FileManager.default.fileExists(atPath: m.path) ? "Ready · model \(m.lastPathComponent)" : "Not ready: model \(m.lastPathComponent) is missing. Choose a model below."
+            if !FileManager.default.isExecutableFile(atPath: whisperBin()) { return "Not ready: whisper-cli isn't at \(whisperBin()). In a terminal: brew install whisper-cpp" }
+            return FileManager.default.fileExists(atPath: m.path) ? "Ready · model \(m.lastPathComponent)" : "Not ready: model \(m.lastPathComponent) is missing. Download a ggml .bin from huggingface.co/ggerganov/whisper.cpp, then choose it below."
         case "openai":
             let m = ud.string(forKey: "openaiModel") ?? "whisper-1"
             if settingsOpenAIKey() != nil { return "Ready · key set · model \(m)" }
@@ -459,10 +469,8 @@ extension SettingsView {
     }
 
     @ViewBuilder var terminal: some View {
-        box("Floating orbs") {
-            toggleRow("Show floating orbs", "The buttons bottom right that ride between floors. Off: ⌘↑ / ⌘↓ still ride.",
-                      Binding(get: { !c.orbsHidden }, set: { c.orbsHidden = !$0 }))
-            row("Ride animation", "The orb's flip between floors. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
+        box("Floors") {
+            row("Ride animation", "How long the ride between floors takes. 0: you're just there.") { seconds("Ride animation", $c.rideTime) }
             row("Sidebar slide", "How long the Basement's sidebar takes to slide in. 0: it's just there.") { seconds("Sidebar slide", $c.sidebarSlide) }
         }
         box("Tab names") {
@@ -505,6 +513,7 @@ extension SettingsView {
                 if c.hostPending { Button("Relaunch") { c.relaunch() } }
             }.padding(.top, -DS.Space.s16)
         }
+        testHostBox
         box("The Basement's hosts", aside: "From ~/.ssh/config") {
             row("This Mac's name", "Shown in the Basement's sidebar. Empty: its hostname.") { TextField(localDefault, text: $c.localName).textFieldStyle(DSField()).frame(width: 240) }
             pathRow("laptop", c.localShown) { Text("local").font(sys(size: DS.TypeRole.caption.size)).foregroundColor(dim) }
@@ -512,9 +521,58 @@ extension SettingsView {
             ruled(HStack {
                 note("Every Host in ~/.ssh/config, minus wildcards, git hosts and -ts twins. A new one shows after a relaunch.")
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(.trailing, DS.Space.s12)
-                Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", NSHomeDirectory() + "/.ssh/config"]) }
+                Button("Edit ~/.ssh/config") { _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/open"), arguments: ["-t", ensureSshConfig()]) }
             }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12))
         }
+    }
+
+    @ViewBuilder var testHostBox: some View {
+        let errorNote = !testHost.policyWriteError.isEmpty ? testHost.policyWriteError : testHost.lastError
+        let summary = TestHostWorker.statusSummary(
+            enabled: c.testHostEnabled,
+            remoteHost: host,
+            acPower: testHost.acPower,
+            screenLocked: testHost.screenLocked,
+            inGuiWindow: TestHostWorker.isInGuiWindow(startHHMM: testHost.guiStartText, endHHMM: testHost.guiEndText),
+            running: (uitest || unittest || selftest) ? true : testHost.running,
+            errorText: errorNote,
+            guiStart: testHost.guiStartText,
+            guiEnd: testHost.guiEndText
+        )
+        let asideText = isLocalHost(host)
+            ? "Runs jobs while plugged in: windowless tests during the day, app UI tests \(testHost.guiStartText)–\(testHost.guiEndText) while unlocked."
+            : "Connects outbound to \(hostLabel) over your existing SSH route (no Remote Login needed). Runs only while plugged in."
+        box("Test host", aside: asideText) {
+            row("Use this Mac as a test host", summary) {
+                Toggle("Use this Mac as a test host", isOn: $c.testHostEnabled)
+                    .labelsHidden().toggleStyle(.switch)
+                    .background(UITestTag(id: "testHostToggle"))
+            }
+            dependent(off: !c.testHostEnabled) {
+                row("Wake at 03:00", "One-time admin command so macOS wakes at 02:58 while plugged in. Greenlight never runs sudo for you.") {
+                    Button(testHost.copiedWakeCommand ? "Copied" : "Copy command") {
+                        testHost.copyWakeCommand()
+                    }.background(UITestTag(id: "copyWakeCmd"))
+                    Button(testHost.showWakeCommands ? "Hide" : "Show") {
+                        testHost.showWakeCommands.toggle()
+                    }.background(UITestTag(id: "toggleWakeCmds"))
+                }
+                if testHost.showWakeCommands {
+                    ruled(VStack(alignment: .leading, spacing: DS.Space.s8) {
+                        note("Run `\(TestHostWorker.wakeCheckCommand)` first to check existing schedules (`pmset repeat` replaces them). Then run once in Terminal:")
+                        Text(TestHostWorker.wakeApplyCommand)
+                            .font(ds(DS.TypeRole.code, mono: true)).foregroundColor(fg).textSelection(.enabled)
+                        note("Check or clear repeating schedule later:")
+                        Text("\(TestHostWorker.wakeCheckCommand)   ·   \(TestHostWorker.wakeCancelCommand)")
+                            .font(ds(DS.TypeRole.code, mono: true)).foregroundColor(sub).textSelection(.enabled)
+                    }.padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s12)
+                        .frame(maxWidth: .infinity, alignment: .leading))
+                }
+            }
+        }.onAppear { testHost.refreshSensors() }
+            .onReceive(TestHostWorker.sensorRefreshTimer) { _ in
+                testHost.refreshSensors()
+            }
     }
 
 }

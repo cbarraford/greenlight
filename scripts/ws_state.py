@@ -60,6 +60,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import fullsend  # noqa: E402
 import phone_origin  # noqa: E402
+from update import stable_script  # noqa: E402
 
 from _gl import paths as _paths
 from _gl import state_io
@@ -168,7 +169,10 @@ def _read_cached_json(p: Path, cache: dict[str, tuple[tuple[int, ...], dict]]) -
 
 
 def safe(name):
-    return quote(name, safe="")
+    """A name as a file's name. One too long for the disk (its limit is 255 bytes, and a Chinese character is 9 here)
+    is cut and told apart by a digest: 236 leaves room for `.json` and atomic_write_text's temp suffix."""
+    s = quote(name, safe="")
+    return s if len(s) <= 236 else f"{s[:200]}~{digest(name)}"
 
 
 def _card_filename(name):
@@ -357,7 +361,8 @@ def _decode_card(name, ent):
         return blank(name)
     empty = blank(name)
     card = empty | json.loads(ent[0])
-    return card | {k: v for k, v in empty.items() if card[k] is None}  # a null list in a hand-edited card reads as empty
+    return card | {k: v for k, v in empty.items() if card[k] is None or isinstance(v, list | dict) and not isinstance(card[k], type(v))}
+    # ^ a null list in a hand-edited card, or a word where a list goes, reads as empty
 
 
 @contextlib.contextmanager
@@ -1410,7 +1415,7 @@ def _apply_state_reset(c, row, old_situation, new_situation, new_key, source, sh
         c["dispatches"] = [
             d for d in c["dispatches"]
             if d.get("pending") or (sha and not flags["mr"] and not flags["goal"] and d.get("sig") == f"rereview@{sha}")
-            # a publish turn's limit is per commit pair, whatever step the scan shows in between
+            # a publish turn's limit is per PR head, whatever step the scan shows in between
             or (not flags["mr"] and not flags["goal"] and not flags["branch"] and str(d.get("sig") or "").startswith(PUBLICATION))
         ]
         c["current_hypothesis"] = ""
@@ -1570,7 +1575,10 @@ def observe(row, contract=None, recs=None, _precomputed_touch=_UNSET):
             (row.get("mr") or {}).get("iid"), sha, (row.get("mr") or {}).get("threads_fingerprint"),
             (row.get("mr") or {}).get("target_branch"),
         ]
-        old_situation = json.loads(c.get("situation_source") or "null")
+        try:
+            old_situation = json.loads(c.get("situation_source") or "null")
+        except (TypeError, ValueError):  # a damaged card compares as a new one
+            old_situation = None
         if old_situation and len(old_situation) > 3 and old_situation[3] is not None and not (row.get("mr") or {}).get("iid") and row.get("next", {}).get("step") == "error":
             row["_state_reset"], row["_mr_inconclusive"] = False, True
             return c, None
@@ -1642,7 +1650,7 @@ def brief(c):
     lines = lambda xs, n: clip("".join(f"\n  - {x}" for x in xs) or " (none)", n)
     files = c["touched_files"]
     text = (f"WORKSPACE STATE (handoff card {path(c['ws'])}). Keep it current as you learn: "
-            f"`python3 {shlex.quote(str(Path(__file__).resolve()))} set {shlex.quote(c['ws'])} --exact --if-situation {situation_token(c)} --hypothesis \"...\" --decision \"...\" --failed \"...\" --risk \"...\"`.\n"
+            f"`python3 {shlex.quote(str(stable_script("ws_state.py", __file__)))} set {shlex.quote(c['ws'])} --exact --if-situation {situation_token(c)} --hypothesis \"...\" --decision \"...\" --failed \"...\" --risk \"...\"`.\n"
             f"Goal contract: {clip(c['goal_contract'] or '(none)', 450)}\n"
             f"Last stage: {clip(c['last_stage'] or '(not scanned)', 120)}\n"
             f"Open risks:{lines(c['open_risks'][:8], 450)}\n"
@@ -1953,31 +1961,9 @@ def moved_on(d, row, dispatches=()):
     return False
 
 
-
-
-def _git_dir_stamp(p: str) -> tuple[int, ...]:
-    """Cheap stat fingerprint of a worktree's .git/index and HEAD for short-TTL local_work caching."""
-    gp = Path(p) / ".git"
-    try:
-        st = gp.stat()
-        if gp.is_file():
-            line = gp.read_text(errors="replace").strip()
-            if line.startswith("gitdir:"):
-                gd = Path(line.split(":", 1)[1].strip())
-                gp = gd if gd.is_absolute() else (Path(p) / gd)
-        parts = [st.st_mtime_ns]
-        for name in ("HEAD", "index"):
-            with contextlib.suppress(OSError):
-                fst = (gp / name).stat()
-                parts.extend(diag.stat_key(gp / name, fst))
-        return tuple(parts)
-    except OSError:
-        return ()
-
-
 def _local_work_v2(path: str, mr_sha: str) -> dict:
     """Single-fork fast path using `git status --porcelain=v2 --branch`."""
-    out = git(path, "status", "--porcelain=v2", "--branch")
+    out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
     if out is None:
         return {}
     dirty, head, ab_ahead = 0, "", None
@@ -2337,4 +2323,5 @@ def main():
 
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

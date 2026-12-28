@@ -2024,3 +2024,20 @@ def test_answer_given_tick_skips_malformed_times_on_the_card_and_task(gl_home, m
     assert tick([*records, valid]) == ["Ready? → Yes", "Ready? → Later"]
     assert tasks.show(task["id"])["status"] == "done"
     assert tasks.show(task["id"])["evidence"].endswith(": Yes")
+
+
+def test_a_bare_date_is_late_after_that_day_and_reminds_in_the_morning(gl_home):
+    def at(clock):
+        return tasks.parse_iso(f"2027-01-15T{clock}")[1]
+
+    t = tasks.add("ship the fix", done_when="mr_merged", workspaces=["ship"], due="2027-01-15", now=at("00:00") - 60)
+    assert not tasks.is_stalled(t, at("20:00")) and tasks.is_stalled(t, at("23:59:59") + 1)
+    ping = Pings()
+    tasks.check([row("ship")], ping=ping, forge=lambda *a: None, judge=never, now=at("12:00"))
+    assert ping.calls == []
+    tasks.drop(t["id"])
+    tasks.add("call the bank", done_when="time:2027-01-15", now=at("00:00") - 60)
+    tasks.check([], ping=ping, forge=never, judge=never, now=at("00:05"))
+    assert ping.calls == []
+    tasks.check([], ping=ping, forge=never, judge=never, now=at("09:01"))
+    assert len(ping.calls) == 1 and "Reminder from Chief: call the bank" in ping.calls[0]["text"]

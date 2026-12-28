@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -15,7 +16,7 @@ import decisions
 import microtick
 import phone_api
 import phone_chief
-from test_phone_api import ask, call, home, listed, paired, rec_of, send, srv  # noqa: F401 - fixtures
+from test_phone_api import ask, call, device, home, listed, paired, rec_of, send, srv  # noqa: F401 - fixtures
 
 @pytest.fixture
 def chief(home, tmp_path_factory, monkeypatch):  # noqa: F811
@@ -359,6 +360,22 @@ def test_a_blocked_command_cannot_be_approved(srv, home):  # noqa: F811
     assert messages(srv, token)[0]["reply"]["approvals"] == [item]
 
 
+@pytest.mark.parametrize("op,doc", [("send", {"id": "message-1", "text": "Run it"}), ("decide", {"id": "message-1", "asked": "m", "ids": ["t1"], "allow": True}),
+                                    ("stop", {}), ("clear", {})])
+def test_a_phone_revoked_while_its_words_to_chief_are_on_the_way_is_refused(srv, monkeypatch, op, doc):  # noqa: F811
+    done, token = [], paired(srv)
+    monkeypatch.setattr(phone_api.phone_chief, op, lambda *a: done.append(a) or {"did": "sent"})
+    body = json.dumps(doc | {"pad": "x" * 9}).encode()
+    with socket.create_connection(srv.server_address, 10) as s:
+        s.sendall(f"POST /v1/chief/{op} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                  f"Content-Length: {len(body)}\r\n\r\n".encode() + body[:5])
+        time.sleep(0.3)  # it is past the first check, waiting for the rest
+        assert phone_api.revoke(device()["id"])
+        s.sendall(body[5:])
+        assert s.recv(128).startswith(b"HTTP/1.1 401 ")
+    assert not done
+
+
 def test_a_phone_revoked_while_it_waits_gets_no_more(srv, chief):  # noqa: F811
     token = paired(srv)
     say(srv, token, "please wait", "message-1")
@@ -367,7 +384,7 @@ def test_a_phone_revoked_while_it_waits_gets_no_more(srv, chief):  # noqa: F811
     t = threading.Thread(target=lambda: got.append(call(srv, "GET", f"/v1/chief/turns/{r['turn']}?after={r['rev'] + 1}", token=token)))
     t.start()
     time.sleep(0.3)
-    phone_api.revoke(phone_api.device_of(token))
+    phone_api.revoke(device()["id"])
     (chief / "go").touch()
     t.join(10)
     assert got[0].code == 401 and "text" not in got[0].doc

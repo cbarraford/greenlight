@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""bughunt: Nightly autonomous bug hunter, regression catcher, and Draft PR patcher for Greenlight.
+"""bughunt: Nightly autonomous bug finder and regression catcher for Greenlight.
 
 Runs an isolated copy of Greenlight (--uitest) across stress/chaos fixtures + recent commits,
-collects and ranks ALL discovered issues by priority, and opens Draft PRs strictly for the top
-N (default: 2) highest-priority confirmed, deduplicated bugs — each gated on a failing regression
-test first. Designed to run unattended on a Mac mini (via launchd + caffeinate) or locally.
+collects and ranks ALL discovered issues by priority, and pings only about ones no earlier night
+found. It fixes nothing unless asked: --max-prs N opens Draft PRs for the top N confirmed,
+deduplicated bugs, each gated on a failing regression test first. Designed to run unattended on a Mac mini (via launchd + caffeinate) or locally.
 
 CLI usage:
-    python3 scripts/bughunt.py run [--max-prs 2] [--dry-run] [--since-hours 72] [--soak-secs 90]
+    python3 scripts/bughunt.py run [--max-prs 0] [--dry-run] [--since-hours 72] [--soak-secs 90]
                                    [--fuzz-steps 60] [--fixtures default,empty,adversarial,scale,chaos,corrupt]
                                    [--skip-baseline] [--skip-llm] [--with-vm] [--diag-host SSH_HOST] [--base origin/main]
     python3 scripts/bughunt.py fuzz [--fixture default] [--seed 42] [--steps 60] [--soak-secs 0]
     python3 scripts/bughunt.py replay <trace.jsonl> [--shrink] [--out minimal.jsonl]
     python3 scripts/bughunt.py install [--host SSH_HOST] [--repo PATH] [--hour 2] [--minute 30]
-                                       [--max-prs 2] [--with-vm] [--uninstall]
-    python3 scripts/bughunt.py run-remote --host SSH_HOST [--repo PATH] [--dry-run] [--max-prs 2]
+                                       [--max-prs 0] [--with-vm] [--uninstall]
+    python3 scripts/bughunt.py run-remote --host SSH_HOST [--repo PATH] [--dry-run] [--max-prs 0]
     python3 scripts/bughunt.py status [--host SSH_HOST]
     python3 scripts/bughunt.py doctor [--host SSH_HOST] [--repo PATH] [--json]
 """
@@ -46,6 +46,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import diag  # noqa: E402
 import uitest  # noqa: E402
+from bughunt_quality import _gh_repo_args, _kill_tmux_socket  # noqa: E402
+from orch.briefs import TEST_RIG_SAFETY_RULE  # noqa: E402
 
 bq: Any = None
 try:
@@ -167,6 +169,7 @@ ORACLE_SCORES = {
     "visual_issue": 25,
     "harness_error": 15,
 }
+PING_PRIORITY = 80  # a finding worth a ping: security, crashes, a broken main, hangs, exceptions
 HARD_ORACLES = frozenset({
     "security",
     "crash",
@@ -468,18 +471,6 @@ def load_known_fingerprints(home_dir: Path | None = None) -> set[str]:
     except (OSError, ValueError):
         pass
     return set()
-
-
-def _gh_repo_args(repo_dir: Path = ROOT) -> list[str]:
-    """Resolve `owner/repo` from `origin` so `gh` works even in multi-remote checkouts."""
-    try:
-        p = subprocess.run(["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
-                           capture_output=True, text=True, timeout=5)
-        url = (p.stdout or "").strip()
-    except (OSError, subprocess.SubprocessError):
-        return []
-    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url)
-    return ["-R", m.group(1)] if m else []
 
 
 def _extract_pr_fingerprints(pr: dict[str, Any]) -> set[str]:
@@ -793,6 +784,43 @@ def _is_test_file(path: str) -> bool:
     return path.startswith("tests/") or (path.startswith("app/Tests/") and path.endswith(".swift"))
 
 
+# Well above what each suite takes (test-py: about 13 min), as a busy Mac runs slower and queues test runs.
+SUITE_SECS = {"test-py": 2400, "test-js": 900, "test-webkit": 900, "typecheck": 600, "test-swift": 900, "test-ui": 900}
+# uv couldn't download: a Mac that wakes at 2:30 often has no network yet.
+_NO_NETWORK = re.compile(r"Request failed after \d+ retries|network was disabled")
+
+
+def _run_check(cmd: list[str], repo_dir: Path, env: dict[str, str], timeout: int) -> tuple[int, str]:
+    """(exit code, output) of one baseline check: 124 when it ran out of time, 127 when it couldn't start."""
+    try:
+        p = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + "\n" + p.stderr).strip()
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return 124, f"Timed out after {timeout}s\n{out}"
+    except OSError as e:
+        return 127, str(e)
+
+
+def _check_twice(cmd: list[str], repo_dir: Path, env: dict[str, str], timeout: int) -> tuple[int, str, bool, str]:
+    """(exit code, what happened, whether main is really broken, output) of a check, run again when it fails.
+
+    Without a network the second run uses what uv has cached, and its result is the one that counts."""
+    rc, out = _run_check(cmd, repo_dir, env, timeout)
+    if rc not in (0, 124, 127):
+        offline = bool(_NO_NETWORK.search(out))
+        rc2, out2 = _run_check(cmd, repo_dir, {**env, "UV_OFFLINE": "1"} if offline else env, timeout)
+        if offline:
+            rc, out = rc2, out2
+        elif rc2 == 0:
+            return rc, "failed once, then passed", False, out
+    if rc == 124:
+        return rc, f"didn't finish in {timeout // 60} min", False, out
+    if rc and _NO_NETWORK.search(out):
+        return rc, "couldn't run without a network", False, out
+    return rc, f"failed on main (exit {rc})", True, out
+
+
 def run_baseline(repo_dir: Path = ROOT) -> list[dict]:
     """Run existing lint, safety, unit, JS (Chromium + WebKit), typecheck, Swift, and UI tests."""
     findings = []
@@ -814,40 +842,30 @@ def run_baseline(repo_dir: Path = ROOT) -> list[dict]:
         ("tokens-check", [*py, "scripts/tokens.py", "check"], 60),
         ("icons-check", [*py, "scripts/icons.py", "check"], 60),
         ("js-lint", [*py, "scripts/js_lint.py"], 60),
-        ("test-py", ["make", "test-py"], 300),
+        ("test-py", ["make", "test-py"], SUITE_SECS["test-py"]),
     ])
     if _has_playwright(repo_dir):
-        checks.append(("test-js", ["make", "test-js"], 300))
+        checks.append(("test-js", ["make", "test-js"], SUITE_SECS["test-js"]))
         if _has_playwright_browser("webkit", repo_dir):
-            checks.append(("test-webkit", ["make", "test-webkit"], 420))
+            checks.append(("test-webkit", ["make", "test-webkit"], SUITE_SECS["test-webkit"]))
     if sys.platform == "darwin":
-        checks.append(("swift-typecheck", ["make", "typecheck"], 180))
-        checks.append(("test-swift", ["make", "test-swift"], 240))
-        checks.append(("test-ui", ["make", "test-ui"], 240))
+        checks.append(("swift-typecheck", ["make", "typecheck"], SUITE_SECS["typecheck"]))
+        checks.append(("test-swift", ["make", "test-swift"], SUITE_SECS["test-swift"]))
+        checks.append(("test-ui", ["make", "test-ui"], SUITE_SECS["test-ui"]))
 
     with diag.span("bughunt", phase="baseline"):
         for name, cmd, timeout in checks:
-            try:
-                p = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=timeout)
-                rc, out = p.returncode, (p.stdout + "\n" + p.stderr).strip()
-            except subprocess.TimeoutExpired as e:
-                rc = 124
-                raw_out = e.stdout
-                out_s = raw_out.decode(errors="replace") if isinstance(raw_out, bytes) else (raw_out or "")
-                out = f"Timed out after {timeout}s\n{out_s}"
-            except OSError as e:
-                rc, out = 127, str(e)
+            rc, outcome, broken, out = _check_twice(cmd, repo_dir, env, timeout)
             if rc != 0:
-                tail = "\n".join(out.splitlines()[-40:])
                 findings.append(make_finding(
                     oracle="baseline_regression",
                     track="baseline",
                     fixture="baseline",
-                    title=f"Baseline check `{name}` failed on main (exit {rc})",
-                    summary=f"Command `{' '.join(cmd)}` failed with exit {rc}",
-                    details=tail,
+                    title=f"Baseline check `{name}` {outcome}",
+                    summary=f"Command `{' '.join(cmd)}` {outcome}",
+                    details="\n".join(out.splitlines()[-40:]),
                     where=name,
-                    reproducible=True,
+                    reproducible=broken,
                 ))
     return findings
 
@@ -2393,12 +2411,6 @@ def parse_bughunt_result(text: str) -> tuple[bool, list[dict[str, Any]], dict[st
     return False, [], {}
 
 
-def parse_bughunt_json(text: str) -> list[dict]:
-    """Extract structured findings from a fenced ```bughunt-json ... ``` block in agent output."""
-    _, findings, _ = parse_bughunt_result(text)
-    return findings
-
-
 def _classify_llm_explorer_run(
     out: str, rc: int, eng: str, has_json: bool, raw_items: list[dict[str, Any]], meta: dict[str, Any],
 ) -> dict[str, Any]:
@@ -2826,6 +2838,7 @@ Instructions:
 1. Launch an isolated background app instance with:
    `python3 scripts/uitest.py start --fixture default` (and optionally `--fixture scale`, `--fixture adversarial`, `--fixture corrupt`, or `--fixture empty`).
    Save the returned socket path. NEVER touch the real `~/.greenlight`.
+   {TEST_RIG_SAFETY_RULE}
 2. Drive the app through `scripts/uitest.py` (`action`, `click`, `type`, `eval`, `state`, `screenshot`) to thoroughly test:
    - The UI/backend features touched by the recent commits above.
    - Tonight's deep-dive focus area and edge cases (empty states, narrow resizing, switching Pipe <-> Basement <-> Greenlight Center <-> Settings, opening/closing dialogs).
@@ -2930,22 +2943,6 @@ def _validate_repro_args(norm: str, rest: list[str]) -> bool:
 
 
 _EXCLUDED_REPRO_TESTS = frozenset({"test_uitest.py", "test_uitest_l1.py", "test_uitest_palette.py"})
-
-
-def _tmux_socket_exists(socket_name: str) -> bool:
-    uid = os.getuid()
-    dirs = [d for d in (os.environ.get("TMUX_TMPDIR"), "/tmp", tempfile.gettempdir()) if d]  # noqa: S108 - tmux default socket dir
-    return any((Path(d) / f"tmux-{uid}" / socket_name).exists() for d in dict.fromkeys(dirs))
-
-
-def _kill_tmux_socket(socket_name: str) -> None:
-    if not socket_name or not _tmux_socket_exists(socket_name):
-        return
-    tmux_bin = shutil.which("tmux")
-    if not tmux_bin:
-        return
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run([tmux_bin, "-L", socket_name, "kill-server"], capture_output=True, timeout=5)
 
 
 def _validate_repro_target(prog: str, target: str, rest: list[str], repo_dir: Path) -> tuple[str, str, str] | None:
@@ -3330,7 +3327,7 @@ def _verification_gates(all_touched: list[str], base_ref: str | None = None) -> 
         ("js_lint", [*py, "scripts/js_lint.py"], 60),
         ("check_diff_quality", diff_cmd, 120),
         ("test_release", [*py, "tests/test_release.py"], 60),
-        ("test-py", ["make", "test-py"], 300),
+        ("test-py", ["make", "test-py"], SUITE_SECS["test-py"]),
     ]
     if shutil.which("ruff"):
         gates.insert(0, ("ruff", ["ruff", "check", "scripts/", "tests/", "app/kokoro.py"], 120))
@@ -3338,7 +3335,7 @@ def _verification_gates(all_touched: list[str], base_ref: str | None = None) -> 
     if sh_files and shutil.which("shellcheck"):
         gates.append(("shellcheck", ["shellcheck", "-S", "warning", *sh_files], 60))
     if sys.platform == "darwin":
-        gates.append(("typecheck", ["make", "typecheck"], 180))
+        gates.append(("typecheck", ["make", "typecheck"], SUITE_SECS["typecheck"]))
     _, req_gates = _classify_patch_tier(all_touched)
     touches_app = any(
         (p.startswith("app/") and p.endswith(".html"))
@@ -3348,12 +3345,12 @@ def _verification_gates(all_touched: list[str], base_ref: str | None = None) -> 
     needs_js = touches_app or bool(req_gates & {"test-js", "test-webkit"})
     needs_swift_ui = touches_app or bool(req_gates & {"test-swift", "test-ui"})
     if needs_js and _has_playwright():
-        gates.append(("test-js", ["make", "test-js"], 300))
+        gates.append(("test-js", ["make", "test-js"], SUITE_SECS["test-js"]))
         if _has_playwright_browser("webkit"):
-            gates.append(("test-webkit", ["make", "test-webkit"], 420))
+            gates.append(("test-webkit", ["make", "test-webkit"], SUITE_SECS["test-webkit"]))
     if needs_swift_ui and sys.platform == "darwin":
-        gates.append(("test-swift", ["make", "test-swift"], 240))
-        gates.append(("test-ui", ["make", "test-ui"], 240))
+        gates.append(("test-swift", ["make", "test-swift"], SUITE_SECS["test-swift"]))
+        gates.append(("test-ui", ["make", "test-ui"], SUITE_SECS["test-ui"]))
     return gates
 
 
@@ -3594,6 +3591,8 @@ Strict 4-gate contract (do NOT skip any gate):
 3. **Verify:** Confirm your new test passes, `make lint`, `make check-diff`, and `make test-py` pass (and if you changed `app/`, `make typecheck`, `make test-swift`, `make test-js`, `make test-webkit`, and `make test-ui` pass).
 4. **Safety & privacy:** Confirm `python3 scripts/check_safety.py` and `python3 tests/test_release.py` pass.
 
+{TEST_RIG_SAFETY_RULE}
+
 Leave your fix cleanly committed on branch `{branch}` with a concise commit message (do NOT push; the orchestrator verifies and opens the Draft PR).
 """
 
@@ -3612,6 +3611,7 @@ Fix ONLY the failing verification gate(s) above:
 - Do NOT weaken, delete, or skip any test assertions.
 - Ensure your regression test still fails on the unpatched base commit and passes with your fix.
 - Keep all changes minimal, clean, stdlib-only Python (functions <= 100 lines, C901 <= 15), and free of stray debug files.
+- {TEST_RIG_SAFETY_RULE}
 - Commit your repair cleanly on `{branch}` (do NOT push).
 """
 
@@ -3826,6 +3826,7 @@ Your patch for `{finding['title']}` passed automated verification gates, but cro
 Address ONLY the reviewer feedback above:
 - Do NOT weaken, delete, or skip any test assertions.
 - Keep all changes minimal, clean, stdlib-only Python (functions <= 100 lines, C901 <= 15), and free of stray debug files.
+- {TEST_RIG_SAFETY_RULE}
 - Commit your repair cleanly on `{branch}` (do NOT push).
 """
 
@@ -4270,7 +4271,7 @@ def build_launchd_plist(
     repo: Path,
     hour: int = 2,
     minute: int = 30,
-    max_prs: int = 2,
+    max_prs: int = 0,
     with_vm: bool = False,
     node_path: str | None = None,
 ) -> str:
@@ -4323,7 +4324,7 @@ def install_schedule(
     repo: str | None = None,
     hour: int = 2,
     minute: int = 30,
-    max_prs: int = 2,
+    max_prs: int = 0,
     with_vm: bool = False,
     uninstall: bool = False,
 ) -> int:
@@ -4607,17 +4608,40 @@ def _run_reaper_phase(
     )
 
 
+def _finding_kind(f: dict[str, Any]) -> str:
+    """What stays the same about a problem from night to night: its counts, times and line numbers don't."""
+    return f"{f.get('oracle')}|{re.sub(r'[0-9][0-9.,]*', '#', str(f.get('title', '')))}"
+
+
+def _new_findings(run_dir: Path, ranked: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """This run's serious findings, one per kind, that no earlier run still on disk (two weeks of them) had."""
+    seen: set[str] = set()
+    for p in run_dir.parent.glob("*/findings.json"):
+        if p.parent.name != run_dir.name:
+            with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+                seen.update(_finding_kind(f) for f in json.loads(p.read_text()).get("findings", []))
+    new: list[dict[str, Any]] = []
+    for f in ranked:
+        if f.get("priority", 0) >= PING_PRIORITY and _finding_kind(f) not in seen:
+            seen.add(_finding_kind(f))
+            new.append(f)
+    return new
+
+
 def _notify_run_summary(
     pr_outcomes: list[dict[str, Any]],
     track_status: dict[str, dict[str, Any]],
     ranked_findings: list[dict[str, Any]],
+    new: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """Emit one `greenlight.ping()` summary when Draft PRs are opened or a track errors/blocks; silent on clean runs."""
+    """One `greenlight.ping()` for something new, a Draft PR, or a track that errored or blocked; otherwise silent."""
     opened = [o for o in pr_outcomes if o.get("status") == "opened"]
     failed = [f"{k}({v.get('status')})" for k, v in track_status.items() if v.get("status") in ("error", "blocked")]
-    if not opened and not failed:
+    if not opened and not failed and not new:
         return False
     parts: list[str] = []
+    if new:
+        parts.append(f"{len(new)} new: {', '.join(str(f.get('title', ''))[:100] for f in new[:3])}{', …' if len(new) > 3 else ''}")
     if opened:
         links = ", ".join(o.get("pr_url") or o["fingerprint"] for o in opened)
         parts.append(f"opened {len(opened)} Draft PR(s): {links}")
@@ -4714,7 +4738,7 @@ def _finalize_nightly_run(
         "eligible": eligible, "prs_opened": prs_opened, "soak": metrics.get("soak") or {},
     }, home_dir=home)
     _emit_bughunt_diag("summary", status="ok", findings=len(ranked), eligible=eligible, prs_opened=prs_opened)
-    _notify_run_summary(pr_outcomes, track_status, ranked)
+    _notify_run_summary(pr_outcomes, track_status, ranked, _new_findings(run_dir, ranked))
     print(f"bughunt complete: {len(ranked)} unique findings, {prs_opened} Draft PR(s) opened. Report: {report_path}")
 
 
@@ -4845,7 +4869,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     rn = sub.add_parser("run", help="Run full nightly hunt, rank all issues, open top-N Draft PRs")
-    rn.add_argument("--max-prs", type=int, default=2, help="Max Draft PRs to open per run (default: 2)")
+    rn.add_argument("--max-prs", type=int, default=0, help="Max Draft PRs to open per run (default: 0, only find)")
     rn.add_argument("--dry-run", action="store_true", help="Hunt & rank without opening PRs")
     rn.add_argument("--since-hours", type=int, default=72, help="Commit lookback window for regression hunting")
     rn.add_argument("--fixtures", default=None, help="Comma-separated fixture list (default: all available DEFAULT_FIXTURES)")
@@ -4881,7 +4905,7 @@ def main():
     inst.add_argument("--repo", default=None, help="Repo path on target host")
     inst.add_argument("--hour", type=int, default=2)
     inst.add_argument("--minute", type=int, default=30)
-    inst.add_argument("--max-prs", type=int, default=2)
+    inst.add_argument("--max-prs", type=int, default=0)
     inst.add_argument("--with-vm", action="store_true")
     inst.add_argument("--uninstall", action="store_true")
 

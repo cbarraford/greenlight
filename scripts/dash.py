@@ -9,8 +9,8 @@
                               cached with stale: true (ask again without --quick for the new one)
     dash.py suggest <ws> [--model M] [--effort E]  one JSON line: the next prompt to give an agent there (the console drawer, the
                                                     hover card's button); cached per state, and snapshots carry it as `suggestion`
-    dash.py run <ws> < prompt                       launch an agent in that workspace with the prompt on stdin
-    dash.py run <ws> --kind K --saved [--unattended] [< extra]  the same with K's saved prompt (review|threads|ci|conflicts|verify:
+    dash.py run <ws> [--path P] < prompt            launch an agent in that workspace with the prompt on stdin
+    dash.py run <ws> [--path P] --kind K --saved [--unattended] [< extra]  the same with K's saved prompt (review|threads|ci|conflicts|verify:
                                                     yours, the repo's, else the bundled one, filled for its open MR, on its saved agent pick),
                                                     extra text appended; --unattended: under your Auto-run gate, as orchestrate.py sends it
     dash.py transcript <ws> [--before CURSOR]       one JSON line: the agents' conversation there, newest page first (the agent card's All output)
@@ -26,13 +26,14 @@
                                                     (and `usage`, the footer's plan meters: usage.py)
     dash.py stats [--since 7d|30d]                  one JSON line: the Stats sheet (diag.py bench, with this machine's repo names)
     dash.py turn <mc-session>                       one JSON line: how a Basement pane's agent ended its turn (ade_common.agent_state)
-    dash.py tree info|rm|goal|cfg|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
+    dash.py tree info|rm|goal|cfg|merge|new|diff|feedback|hold <path> [--force]  the sidebar's workspace menu: git facts and listening ports; remove
                                                     the worktree (refuses a dirty, unpushed or pinned one without --force; stdin: the
                                                     teardown to run); set the goal (stdin); write the main checkout's .greenlight.json
                                                     (stdin); a new worktree of path's repo (stdin {name, base, goal, agent, setup, answers, force}: a goal preflight finds ambiguous
                                                     answers {paused, questions}; send answers {id: text}, or force: true to start anyway);
                                                     the diff (stdin: head | branch); feedback: the Diff's review notes (stdin) to the
-                                                    agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off)
+                                                    agent's live pane, else a new agent; hold: a merge hold in the goal (stdin: on | off);
+                                                    merge: greenlight's own merge (stdin: the MR it was confirmed for, as JSON; refused if that moved)
     dash.py ask <ws> [--model M] [--effort E]       one JSON line: the waiting agent's question and the answers to offer
                                                     (a "done" agent: its last message in full, for a chat's reply); --write: a Full
                                                     send workspace that needs you gets Greenlight's question written
@@ -68,11 +69,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import _gl  # noqa: E402, F401 - first: it stops an old python3 with a reason the app can show
 from dash_rpc.source import (  # noqa: E402
     HIST_RE,
     NAME_RE,
     SESSION_RE,
     TASK_ID_RE,
+    TREE_PATH_RE,
     DashDataSource,
     resolve as _resolve,
 )
@@ -546,15 +549,22 @@ def _cli_json(a: list[str], fn: Any, base: dict[str, Any] | None = None, cap: in
 def _cli_run(a: list[str]) -> None:
     from dash_rpc.run_ops import run as _run  # noqa: PLC0415
 
-    kind = a[a.index("--kind") + 1] if "--kind" in a[:-1] else ""
+    rest = a[2:]
+    kind = rest[rest.index("--kind") + 1] if "--kind" in rest[:-1] else ""
     if kind and not re.fullmatch(r"[a-z_]{1,32}", kind):
         sys.exit("bad --kind")
-    saved, unattended = "--saved" in a[2:], "--unattended" in a[2:]
+    path: str | None = None
+    if "--path" in rest:
+        i = rest.index("--path")
+        if i + 1 >= len(rest) or not rest[i + 1]:
+            sys.exit("bad --path")
+        path = rest[i + 1]
+    saved, unattended = "--saved" in rest, "--unattended" in rest
     prompt = "" if saved and sys.stdin.isatty() else sys.stdin.read().strip()[:8000]
     run_fn = _resolve("run", _run)
     _cli_json(
         a,
-        lambda: run_fn(a[1], prompt, kind=kind, saved=saved, unattended=unattended) if prompt or saved else {"error": "empty prompt"},
+        lambda: run_fn(a[1], prompt, kind=kind, saved=saved, unattended=unattended, path=path) if prompt or saved else {"error": "empty prompt"},
         {"name": a[1]},
     )
 
@@ -588,10 +598,12 @@ def _cli_ask_answer(a: list[str]) -> None:
 
         batch, chat, pick = "--batch" in a[2:], "--chat" in a[2:], "--pick" in a[2:]
         back = None if chat else parking.asking(a[1])
-        text = sys.stdin.read().strip()[: 200000 if batch else 4000]
+        text = sys.stdin.read().strip()
         with diag.span("answer", op="batch" if batch else "chat" if chat else "answer") as sp:
             if not text:
                 r = {"error": "empty answer"}
+            elif len(text) > 200_000:  # never cut: the agent would act on half a reply
+                r = {"error": "that reply is too long to send (over 200,000 characters): put it in a file and tell the agent where it is"}
             elif batch:
                 try:
                     r = _resolve("answer_batch", _answer_batch)(a[1], (json.loads(text) or {}).get("answers"))
@@ -621,20 +633,48 @@ def _cli_log_op(a: list[str]) -> None:
     _cli_json(a, fn, base)
 
 
+MERGE_EXPECTED_MAX = 4096
+
+
+def _read_merge_expected() -> dict[str, Any] | None:
+    """The MR a merge was confirmed for (stdin JSON from the app); no input: a caller that doesn't say."""
+    if sys.stdin.isatty():
+        return None
+    raw = sys.stdin.read(MERGE_EXPECTED_MAX + 1)
+    if len(raw) > MERGE_EXPECTED_MAX:
+        raise ValueError("merge target payload too large")
+    if not raw.strip():
+        return None
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        obj = None
+    if not isinstance(obj, dict):
+        raise ValueError("invalid merge target payload")
+    return obj
+
+
 def _cli_tree(a: list[str]) -> None:
     from dash_rpc import run_ops, trees as tmod  # noqa: PLC0415
 
     op, arg = a[1], a[2]
+    base: dict[str, Any] = {"op": op, "path": arg}
+
+    def new() -> Any:
+        o = json.loads(sys.stdin.read(8193) or "{}")
+        base["name"] = str(o.get("name") or "")[:100]  # which one this answers: the page may have several on their way
+        return _resolve("tree_new", tmod.tree_new)(arg, o)
+
     dispatch: dict[str, Any] = {
         "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
-        "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False),
+        "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False, expected=_read_merge_expected()),
         "auto-merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=True),
         "ready": lambda: _resolve("tree_ready", tmod.tree_ready)(arg),
         "signoff": lambda: _resolve("tree_signoff", tmod.tree_signoff)(arg),
         "rm": lambda: _resolve("tree_rm", tmod.tree_rm)(arg, "--force" in a[3:], sys.stdin.read()[:2000]),
         "goal": lambda: _resolve("tree_goal", tmod.tree_goal)(arg, sys.stdin.read()[:2000]),
         "diff": lambda: _resolve("tree_diff", tmod.tree_diff)(arg, sys.stdin.read(20).strip()),
-        "new": lambda: _resolve("tree_new", tmod.tree_new)(arg, json.loads(sys.stdin.read(8193) or "{}")),
+        "new": new,
         "attempt": lambda: _resolve("tree_attempt", run_ops.tree_attempt)(arg, sys.stdin.read(2048)),
         "reset-attempts": lambda: _resolve("tree_reset_attempts", run_ops.tree_reset_attempts)(arg),
         "preview": lambda: _resolve("tree_preview", tmod.tree_preview)(arg, sys.stdin.read(4096)),
@@ -646,7 +686,7 @@ def _cli_tree(a: list[str]) -> None:
         "hold": lambda: _resolve("tree_hold", tmod.tree_hold)(arg, sys.stdin.read(8).strip() == "on"),
         "cfg": lambda: _resolve("tree_cfg", tmod.tree_cfg)(arg, sys.stdin.read(32769)),
     }
-    _cli_json(a, dispatch[op], {"op": op, "path": arg}, cap=300)
+    _cli_json(a, dispatch[op], base, cap=300)
 
 
 def _cli_named_ws(a: list[str]) -> bool:
@@ -654,7 +694,8 @@ def _cli_named_ws(a: list[str]) -> bool:
     if cmd == "page":
         from dash_rpc.page_design import page as _page  # noqa: PLC0415
 
-        _cli_json(a, lambda: _resolve("page", _page)(a[1], "--fresh" in a, "--quick" in a, **_model_opts(a)), {"name": a[1]})
+        at = {"path": a[a.index("--path") + 1]} if "--path" in a[:-1] else {}
+        _cli_json(a, lambda: _resolve("page", _page)(a[1], "--fresh" in a, "--quick" in a, **at, **_model_opts(a)), {"name": a[1]})
     elif cmd == "suggest":
         from dash_rpc.page_design import suggest as _suggest  # noqa: PLC0415
 
@@ -735,7 +776,7 @@ def _cli_misc(a: list[str]) -> bool:
             cap=300,
             err_extra={"ok": False, "status": "uncertain", "uncertain": True},
         )
-    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and re.fullmatch(r"/[\w./@+-]{1,300}", a[2]) and ".." not in a[2]:
+    elif a[:1] == ["tree"] and len(a) >= 3 and a[1] in _TREE_OPS and TREE_PATH_RE.match(a[2]) and ".." not in a[2]:
         _cli_tree(a)
     elif a[:1] in (["steward"], ["fullsend"]):
         return _cli_admin_ops(a)
@@ -755,14 +796,16 @@ def _cli_board_or_forge(a: list[str]) -> bool:
 
         only = False if "--all" in a else None
         board_fn = _resolve("board", _board)
+        try:
+            body = board_fn(only=only, with_ids=True, quick=True) if "--quick" in a else board_fn(only=only)
+        except (FileNotFoundError, json.JSONDecodeError):  # none yet, or a damaged one the next scan writes again
+            sys.exit("no scan yet: run greenlight.py scan first")
         if "--quick" in a:
-            body, source = board_fn(only=only, with_ids=True, quick=True)
+            body, source = body
             for label, ts in (("Last full scan", source.scanned), ("Local worktree sample", source.observed)):
                 if ts is not None:
                     print(f"{label} · {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(ts))}")
-            print(body)
-        else:
-            print(board_fn(only=only))
+        print(body)
         return True
     if a[:1] == ["forge"] and a[1:] == ["--all"]:
         from dash_rpc.snapshot import forge as _forge  # noqa: PLC0415
@@ -814,7 +857,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(__doc__)
 
 
-__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "main"]
+__all__ = ["DashDataSource", "HIST_RE", "NAME_RE", "SESSION_RE", "TASK_ID_RE", "TREE_PATH_RE", "main"]
 
 if __name__ == "__main__":
     if _fast_cli_turn(sys.argv[1:]):

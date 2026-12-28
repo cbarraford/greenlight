@@ -26,7 +26,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_basement
+import app_ui
 import diag
 import osc
 
@@ -34,6 +36,9 @@ EVENTS_TTL_SECS = 300
 MAX_EVENTS = 50
 MAX_EVENTS_BYTES = 1 << 20
 SKILL_SOURCE = Path(__file__).resolve().parent.parent / "prompts" / "pane-skill.md"
+
+
+KEY_RE = re.compile(r"(?:[CMS]-)*(?:[!-~]|Up|Down|Left|Right|Enter|Escape|Tab|BTab|BSpace|Space|Home|End|PageUp|PageDown|DC|IC|F[1-9]|F1[0-2])")
 
 
 def _home(home: Path | str | None = None) -> Path:
@@ -201,9 +206,11 @@ def _attach_recorder_args(session: str, cwd: str) -> list[str]:
 
 
 def _wrap_rc_cmd(joined: str, tmp_rc: Path, target: Path) -> str:
+    # set -m: a plain zsh or bash execs its last command, so nobody gives the terminal back and the shell after it dies
+    # DISABLE_AUTO_UPDATE: as ade_basement._spawn
     inner_sh = (
-        f'sh_bin="${{SHELL:-/bin/sh}}"; '
-        f'"$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
+        f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; '
+        f'DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
         f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
         f'exec "$sh_bin" -l'
     )
@@ -239,12 +246,12 @@ def _spawn_session(
             rc_target.parent.mkdir(parents=True, exist_ok=True)
             shell_cmd = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
         else:
-            shell_cmd = '/bin/sh -c ' + shlex.quote(f'sh_bin="${{SHELL:-/bin/sh}}"; "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
+            shell_cmd = '/bin/sh -c ' + shlex.quote(f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
     else:
         shell_cmd = '/bin/sh -c ' + shlex.quote('exec "${SHELL:-/bin/sh}" -l')
-    shell_cmd = f"cd {shlex.quote(work_str)} 2>/dev/null || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
+    shell_cmd = f"cd {shlex.quote(work_str)} || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
     tmux_args = [
-        "new-session", "-d", "-s", session, "-c", work_str,
+        "new-session", "-d", "-s", session, "-c", work_str.replace("#", "##"),  # a format: ade_basement._spawn
         "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={ade_basement.TMUX_SOCKET}",
         shell_cmd,
     ]
@@ -346,9 +353,21 @@ def split_pane(
 
 
 def send_pane(target: str, text: str, *, enter: bool = False) -> dict[str, Any]:
-    """Send text into a target Basement pane."""
+    """Type text into a target Basement pane; without `enter` it's left at the prompt."""
+    if not enter and re.search(r"[\r\n]", text):
+        raise ValueError("a line break acts as Enter: pass --enter, or send one line")
     handle, info = _resolve_target(target)
     ade_basement.send(handle, text, enter)
+    return {"ok": True, "pane_id": handle, "session": info["session"] if info else ""}
+
+
+def key_pane(target: str, keys: list[str]) -> dict[str, Any]:
+    """Press named keys (tmux's names) in a target Basement pane, in order."""
+    bad = [k for k in keys if not KEY_RE.fullmatch(k)]
+    if bad or not keys:  # tmux would type an unknown name out as text
+        raise ValueError(f"unknown key: {' '.join(bad) or '(none)'}; use Up, Down, Enter, Escape, Tab, BSpace, C-c, …")
+    handle, info = _resolve_target(target)
+    ade_basement.send_keys(handle, keys)
     return {"ok": True, "pane_id": handle, "session": info["session"] if info else ""}
 
 
@@ -458,7 +477,8 @@ def install_skill(target: str = "all", *, home_dir: Path | None = None) -> dict[
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pane", description="Control Basement terminal panes from scripts and coding agents.")
+    p = argparse.ArgumentParser(prog="pane", description="Control Basement terminal panes from scripts and coding agents.",
+                                epilog="Chief only: `app ...` drives the Basement on the user's screen; `on HOST ls|capture|send|key ...` works in another host's terminals.")
     sub = p.add_subparsers(dest="sub", required=True)
 
     ls_p = sub.add_parser("ls", help="List Basement panes")
@@ -495,6 +515,11 @@ def _build_parser() -> argparse.ArgumentParser:
     send_p.add_argument("--text", required=True)
     send_p.add_argument("--enter", action="store_true")
     send_p.add_argument("--json", action="store_true")
+
+    key_p = sub.add_parser("key", help="Press keys in a pane, by tmux name (Up, Down, Enter, Escape, C-c)")
+    key_p.add_argument("target")
+    key_p.add_argument("keys", nargs="+")
+    key_p.add_argument("--json", action="store_true")
 
     cap_p = sub.add_parser("capture", help="Capture pane screen and scrollback")
     cap_p.add_argument("target", nargs="?", default="")
@@ -542,6 +567,13 @@ def _emit(data: Any, as_json: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("app", "on", "_ui"):  # Chief, to the Mac app and the hosts it reaches
+        return app_ui.main(argv)
+    return _pane_main(argv)
+
+
+def _pane_main(argv: list[str]) -> int:
     args = _build_parser().parse_args(argv)
     if args.sub == "status":
         sys.stdout.write(osc.format_status(args.state, kind=args.kind, app=args.app, msg=args.msg))
@@ -571,6 +603,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if not res.get("timed_out") and not res.get("exited") and res.get("exit_code") in (None, 0) else 1
     if args.sub == "send":
         _emit(send_pane(args.target, args.text, enter=args.enter), args.json)
+        return 0
+    if args.sub == "key":
+        _emit(key_pane(args.target, args.keys), args.json)
         return 0
     if args.sub == "capture":
         _emit(capture_pane(args.target, lines=args.lines, unwrap=args.unwrap, ansi=args.ansi), args.json)

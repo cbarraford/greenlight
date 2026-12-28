@@ -44,11 +44,13 @@ class Pane:
         self.client = PtyClient(cmd, EDITOR=editor)
         try:
             fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            # On reattach tmux can redraw the trailing prompt space by advancing the cursor.
-            self.out = self.client.read(5, until=b"$" if sock else b"$ ")
-            if sock:
-                assert self.fmt("#{cursor_x}") == "2"
-                assert self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$"
+            # tmux can draw the prompt's trailing space by advancing the cursor: about 1 new pane in 75, and on reattach.
+            self.out = self.client.read(30, until=b"$")
+            deadline = time.monotonic() + 5
+            while (x := self.fmt("#{cursor_x}")) != "2" and time.monotonic() < deadline:
+                self.pump(0.02)
+            assert x == "2"
+            assert self.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$"
         except BaseException:
             self.close()
             raise
@@ -179,7 +181,7 @@ def test_pane_cmd_and_launch_skip_outer_login_shells_and_support_ssh_mux():
     src = (ROOT / "app/Sources/App.swift").read_text()
     body = re.search(r"func paneCmd\(.*?\n    \}\n", src, re.S).group(0)
     assert "App.fastPathPrefix" in body, "paneCmd prepends standard tool dirs so sh finds tmux without a login shell"
-    assert '"exec sh -c "' in body and '"exec $SHELL -lc "' not in body, "remote paneCmd uses sh -c, not a redundant login shell"
+    assert "remoteShWrap(inner)" in body and '"exec $SHELL -lc "' not in body, "remote paneCmd uses remoteShWrap (sh -c), not a redundant login shell"
     launch = re.search(r"func paneLaunch\(.*?\n    \}\n", src, re.S).group(0)
     # remote panes: ssh, as sshBin (/usr/bin/ssh outside a uitest server session, CoreTests' sshBinary)
     assert '"/bin/sh"' in launch and launch.count("(sshBin, SshMux.") == 2
@@ -391,6 +393,55 @@ def test_a_drag_shows_no_position_badge_and_the_wheel_still_does(pane):
     assert BADGE.search(pane.out), "the wheel scrolled into the history still shows where it is"
 
 
+def test_a_links_url_reaches_the_page():
+    """tmux forwards OSC 8 only to a client with the hyperlinks feature; without it the page gets a label and no URL."""
+    if _tmux_version() < (3, 4):
+        pytest.skip("tmux forwards links from 3.4")
+    p = Pane("nano")
+    try:
+        p.send(b"printf '\\033]8;;https://example.org/%s\\033\\\\docs\\033]8;;\\033\\\\\\n' page\r")
+        assert re.search(rb"\x1b\]8;[^;]*;https://example\.org/page(\x07|\x1b\\)docs", p.out)
+    finally:
+        p.close()
+
+
+def test_a_wheel_event_that_arrives_in_two_pieces_still_scrolls():
+    """With escape-time 0, tmux read the first piece as Escape and typed the rest into the shell."""
+    p = Pane("nano")
+    try:
+        p.fill_history(100, clear=False)
+        os.write(p.fd, UP[:1])
+        time.sleep(0.005)
+        p.send(UP[1:])
+        assert p.fmt("#{pane_in_mode}") == "1"
+        assert p.tmux("capture-pane", "-p", "-t", "s1").splitlines()[-1] == "$", "nothing was typed"
+    finally:
+        p.close()
+
+
+def test_an_arrow_key_that_arrives_in_two_pieces_is_an_arrow():
+    """An app that asked for application cursor keys gets ESC O A; with escape-time 0 it got Escape, then the letters [A."""
+    p = Pane("nano")
+    try:
+        p.send(b"printf '\\033[?1h'; cat -v\r")
+        os.write(p.fd, b"\x1b")
+        time.sleep(0.005)
+        p.send(b"[A\r")
+        assert "^[OA" in p.tmux("capture-pane", "-p", "-t", "s1").splitlines()
+    finally:
+        p.close()
+
+
+def test_a_new_pane_says_it_has_full_colour(monkeypatch):
+    monkeypatch.delenv("COLORTERM", raising=False)  # ssh doesn't carry it
+    p = Pane("nano")
+    try:
+        p.send(b"echo colour=$COLORTERM\r")
+        assert "colour=truecolor" in p.tmux("capture-pane", "-p", "-t", "s1").splitlines()
+    finally:
+        p.close()
+
+
 def test_server_opts_configured_once_apply_to_direct_new_session():
     """#201 local direct-tmux fast path: configure App.tmuxOpts once on start-server, then attach a
     second session via direct `tmux -L <sock> -f /dev/null new-session -A` without repeating tmuxOpts."""
@@ -404,7 +455,7 @@ def test_server_opts_configured_once_apply_to_direct_new_session():
         client = PtyClient(direct_cmd, EDITOR="nano")
         try:
             fcntl.ioctl(client.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-            out = client.read(5, until=b"$ ")
+            out = client.read(30, until=b"$")
             assert all(m in out for m in (b"?1000h", b"?1006h")), "mouse tracking active from once-configured server"
 
             def tmux(*a: str) -> str:

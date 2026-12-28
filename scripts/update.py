@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Versioned backend installs for over-the-air updates (docs/UPDATES.md, step 1). JSON on stdout.
 
-    update.py version                   this copy's {version, schema, compat, protocol}
+    update.py version                   this copy's {version, protocol, serves, schema, compat, state}
     update.py status                    how the skill is installed (versions, git, copy, none) and what's there
     update.py install SRC [--version V] unpack a backend (a folder or a .tar.gz) into versions/V; doesn't switch
     update.py swap V [--wait SECS]      switch `current` to V under the tick lock, smoke-test it, switch back on failure
@@ -38,14 +38,13 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import diag  # noqa: E402
 
-PROTOCOL = 1  # the app <-> backend command contract; bump when a command's input or output changes incompatibly
-SCHEMA = 1  # the $GREENLIGHT_HOME state layout this version writes
-COMPAT = (1, 1)  # the state schemas this version can read
+from diag import COMPAT, SCHEMA, state_schema  # noqa: E402
+
 ESSENTIAL = ("scripts/greenlight.py", "scripts/update.py", "scripts/diag.py", "SKILL.md")
 SKIP = {".git", "memory", "__pycache__", "app", "node_modules", ".pytest_cache"}
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
@@ -60,6 +59,18 @@ class UpdateError(Exception):
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(detail or reason)
         self.reason = reason
+
+
+def serves(root: Path) -> list[int]:
+    """The app protocols the backend at root serves, from its PROTOCOLS file; [1] for one from before the file."""
+    try:
+        return sorted(int(ln) for ln in (root / "PROTOCOLS").read_text().splitlines() if ln.strip().isdigit()) or [1]
+    except OSError:
+        return [1]
+
+
+SERVES = serves(Path(__file__).resolve().parent.parent)
+PROTOCOL = SERVES[-1]  # the newest: what this version's own app speaks
 
 
 def code_dir() -> Path:
@@ -82,6 +93,10 @@ def state_file() -> Path:
     return code_dir() / "state.json"
 
 
+def update_lock_path() -> Path:
+    return code_dir() / ".update.lock"
+
+
 def read_json(p: Path, default: Any) -> Any:
     try:
         return json.loads(p.read_text())
@@ -89,11 +104,20 @@ def read_json(p: Path, default: Any) -> Any:
         return default
 
 
+def _replace_text(p: Path, text: str) -> None:
+    """Write p in one step: a write that fails leaves p as it was, and nothing beside it."""
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, p)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 def write_json(p: Path, obj: Any) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(obj, indent=1))
-    os.replace(tmp, p)
+    _replace_text(p, json.dumps(obj, indent=1))
 
 
 def version_info(root: Path | None = None) -> dict[str, Any]:
@@ -105,16 +129,11 @@ def version_info(root: Path | None = None) -> dict[str, Any]:
             ver = (root / "VERSION").read_text().strip()
         except OSError:
             ver = "unknown"
-    return {"version": ver, "schema": SCHEMA, "compat": list(COMPAT), "protocol": PROTOCOL}
-
-
-def state_schema() -> int:
-    s = read_json(diag.home() / "schema.json", {})
-    return s.get("schema", 1) if isinstance(s, dict) and isinstance(s.get("schema"), int) else 1
+    return {"version": ver, "protocol": PROTOCOL, "serves": SERVES, "schema": SCHEMA, "compat": list(COMPAT), "state": state_schema()}
 
 
 def stable_script(name: str, here: str | None = None) -> Path:
-    """The path a scheduler unit should run: through `current` when this copy is a versioned install (so the next
+    """The path to write down for later (a scheduler unit, an agent's hook, a brief): through `current` when this copy is a versioned install (so the next
     swap is picked up), else this file's real path (a git checkout or a copy)."""
     p = Path(os.path.realpath(here or __file__)).parent / name
     with contextlib.suppress(OSError, ValueError):
@@ -218,6 +237,30 @@ def install(src: Path, version: str | None = None) -> dict[str, Any]:
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _flock_until(fh: IO[str], deadline: float) -> None:
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise UpdateError("busy") from None
+            time.sleep(min(0.05, rem))
+
+
+@contextlib.contextmanager
+def update_lock(deadline: float) -> Iterator[None]:
+    """Serialize versioned updates from version selection through smoke, rollback and metadata commit."""
+    code_dir().mkdir(parents=True, exist_ok=True)
+    with open(update_lock_path(), "a+") as fh:
+        _flock_until(fh, deadline)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
 def drained(wait: float) -> Iterator[None]:
     """Hold the orchestrator's tick lock and the workspace-state lock: no tick is mid-way while `current` moves."""
@@ -226,14 +269,7 @@ def drained(wait: float) -> Iterator[None]:
     deadline = time.monotonic() + wait
     with open(home / "orchestrate.lock", "w") as tick, open(home / "state" / ".lock", "w") as st:
         for fh in (tick, st):
-            while True:
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise UpdateError("busy") from None
-                    time.sleep(0.5)
+            _flock_until(fh, deadline)
         yield
 
 
@@ -290,14 +326,24 @@ def _check_swap(ver: str) -> Path:
         raise UpdateError("not_installed")
     lo, hi = _target_info(root)["compat"]
     if not lo <= state_schema() <= hi:
-        raise UpdateError("schema")
+        raise UpdateError("schema", "a newer Greenlight saved the data here, and this version can't read it")
     return root
 
 
-def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
+def _restore(prev: str | None, wait: float) -> None:
+    """Take a version that failed smoke() out of use. A failed first install doesn't wait for a tick: a busy one would leave
+    the broken version live, and `swap --fresh` then refuses every retry."""
+    if not prev:  # none, or a `current` that names no version
+        current_link().unlink(missing_ok=True)
+        return
+    with drained(wait):
+        _point(prev)
+
+
+def _swap_locked(ver: str, wait: float, deadline: float, fresh: bool = False) -> dict[str, Any]:
     root = _check_swap(ver)
     if fresh:
-        with drained(wait):
+        with drained(max(0.0, deadline - time.monotonic())):
             if managed() not in ("none", "versions") or active() is not None:
                 raise UpdateError("already_installed", active() or managed())
             _point(ver)
@@ -306,15 +352,16 @@ def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
         prev = active()
         if prev == ver:
             return {"ok": True, "current": ver, "changed": False}
-        with drained(wait):
+        with drained(max(0.0, deadline - time.monotonic())):
             _point(ver)
-    why = smoke(root)
+    try:
+        why = smoke(root)
+    except BaseException:
+        with contextlib.suppress(UpdateError):
+            _restore(prev, wait)
+        raise
     if why:
-        if prev:
-            with drained(wait):
-                _point(prev)
-        else:
-            current_link().unlink(missing_ok=True)
+        _restore(prev, wait)
         raise UpdateError("smoke_failed", why)
     st = read_json(state_file(), {})
     retired = {**st.get("retired", {}), **({prev: int(time.time())} if prev else {})}
@@ -324,8 +371,14 @@ def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
     return {"ok": True, "current": ver, "previous": prev, "changed": True, "scheduler": reschedule()}
 
 
+def swap(ver: str, wait: float = 120.0, fresh: bool = False) -> dict[str, Any]:
+    deadline = time.monotonic() + wait
+    with update_lock(deadline):
+        return _swap_locked(ver, wait, deadline, fresh=fresh)
+
+
 def prune(now: float | None = None) -> list[str]:
-    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago."""
+    """Remove versions that are neither current nor previous and were replaced over RETIRE_SECS ago. Call under update_lock()."""
     st = read_json(state_file(), {})
     keep = {active(), st.get("previous")}
     now = time.time() if now is None else now
@@ -347,7 +400,8 @@ def scheduler_units() -> list[Path]:
 
 
 def reschedule() -> str:
-    """Rerun `auto.py install` from `current` when a scheduler unit runs a version folder or a copy that is gone."""
+    """Rerun `auto.py install` from `current` when a scheduler unit runs a version folder or a copy that is gone.
+    Call under update_lock(): it runs `current`, which another update may point at a version still in its smoke test."""
     target = current_link() / "scripts" / "auto.py"
     for unit in scheduler_units():
         text = unit.read_text(errors="replace")
@@ -362,10 +416,12 @@ def reschedule() -> str:
 
 
 def rollback(wait: float = 120.0) -> dict[str, Any]:
-    prev = read_json(state_file(), {}).get("previous")
-    if not prev or not (versions_dir() / prev).is_dir():
-        raise UpdateError("no_previous")
-    return swap(prev, wait)
+    deadline = time.monotonic() + wait
+    with update_lock(deadline):
+        prev = read_json(state_file(), {}).get("previous")
+        if not prev or not (versions_dir() / prev).is_dir():
+            raise UpdateError("no_previous")
+        return _swap_locked(prev, wait, deadline)
 
 
 def _merge_memory(src: Path) -> None:
@@ -379,42 +435,104 @@ def _merge_memory(src: Path) -> None:
 
 def adopt(wait: float = 120.0) -> dict[str, Any]:
     """A copy (sync.sh) becomes versions/<its VERSION>: its notes move to code/memory, and the skill path links to current."""
-    if managed() != "copy":
-        raise UpdateError(f"managed_{managed()}")
-    s = skill_path()
-    ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
-    ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
-    dest = versions_dir() / ver
-    if dest.exists():
-        raise UpdateError("exists")
-    versions_dir().mkdir(parents=True, exist_ok=True)
-    with drained(wait):
-        if (s / "memory").is_dir() and not (s / "memory").is_symlink():
-            _merge_memory(s / "memory")
-        shutil.move(str(s), dest)
-        _link_memory(dest)
-        _point(ver)
-    return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
+    deadline = time.monotonic() + wait
+    with update_lock(deadline):
+        if managed() != "copy":
+            raise UpdateError(f"managed_{managed()}")
+        s = skill_path()
+        with drained(max(0.0, deadline - time.monotonic())):  # the version is read under the lock: a deploy may be changing this copy, or have died doing it
+            ver = (s / "VERSION").read_text().strip() if (s / "VERSION").exists() else "legacy"
+            if ver.startswith(PARTIAL):  # half old, half new: as a version it would go live, and self_update no longer mend it
+                raise UpdateError("partial")
+            ver = ver if VERSION_RE.fullmatch(ver) else "legacy"
+            dest = versions_dir() / ver
+            if dest.exists():
+                raise UpdateError("exists")
+            versions_dir().mkdir(parents=True, exist_ok=True)
+            if (s / "memory").is_dir() and not (s / "memory").is_symlink():
+                _merge_memory(s / "memory")
+            shutil.move(str(s), dest)
+            _link_memory(dest)
+            _point(ver)
+        return {"ok": True, "current": ver, "adopted": True, "scheduler": reschedule()}
 
 
 def _git(src: Path, *args: str, out: bool = True) -> str:
-    p = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=120)
+    try:
+        p = subprocess.run(["git", "-C", str(src), *args], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise UpdateError("git", f"git {args[0]} took over 2 minutes: check the network, or git {args[0]} by hand in {src}") from None
     if p.returncode:
         raise UpdateError("git", p.stderr.strip()[-200:])
     return p.stdout.strip() if out else ""
 
 
-def deploy(wait: float = 600.0) -> dict[str, Any]:
-    """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
-    "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
-    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Off without
-    the setting; never for a versioned install (it updates itself). A git checkout whose "source" is the checkout itself
-    fast-forwards instead (_deploy_git)."""
+def _self_update_config() -> tuple[Path, str] | None:
+    """config.json's self_update as (source, ref), source with its ~ as written; None when it's off."""
     conf = read_json(diag.home() / "config.json", {})
     conf = conf.get("self_update") if isinstance(conf, dict) else None
     if not (isinstance(conf, dict) and isinstance(conf.get("source"), str) and conf["source"].strip()):
+        return None
+    return Path(conf["source"]), str(conf.get("ref") or "origin/main")
+
+
+def _git_ref_target(ref: str) -> tuple[str, str, str]:
+    """(remote, branch, full_ref) for a self_update ref such as 'origin/main'."""
+    remote, _, branch = ref.partition("/")
+    # in full: a local branch or tag may be called "origin/main" too, and git would take that one
+    return (remote if branch else ""), (branch or ref), (f"refs/remotes/{ref}" if branch else ref)
+
+
+def _last_deploy() -> Path:
+    return diag.home() / "deploy.json"
+
+
+def _record_deploy(cfg: tuple[Path, str], failed: str | None) -> None:
+    """What the last deploy came to, for self_update_status(): the timer runs it with nobody reading its output."""
+    with contextlib.suppress(OSError):  # a full disk never fails the deploy itself
+        write_json(_last_deploy(), {"source": str(cfg[0]), "ref": cfg[1], "failed": failed})
+
+
+def deploy(wait: float = 600.0) -> dict[str, Any]:
+    """_deploy(), with its outcome kept for doctor. A busy tick or a skip finished no update, so the last outcome stands."""
+    cfg = _self_update_config()
+    if cfg is None:
         return {"ok": True, "did": "off"}
-    src, ref = Path(conf["source"]).expanduser(), str(conf.get("ref") or "origin/main")
+    try:
+        out = _deploy(cfg, wait)
+    except Exception as e:
+        reason = e.reason if isinstance(e, UpdateError) else "error"
+        if reason != "busy":
+            _record_deploy(cfg, reason)
+        raise
+    if out["did"] != "skip":
+        _record_deploy(cfg, None)
+    return out
+
+
+PARTIAL = "partial-"  # a copied install's VERSION starts with it while its files are being changed
+
+
+def _mark_copy(ver: str) -> None:
+    """Set a copied install's VERSION."""
+    _replace_text(skill_path() / "VERSION", ver + "\n")
+
+
+def _left_partial() -> bool:
+    """A copy whose deploy died partway, or had too full a disk to record that it failed. One under a minute old may still
+    be copying. (The tick lock would tell, but trying it here could turn a real tick away.)"""
+    if not version_info(skill_path())["version"].startswith(PARTIAL):
+        return False
+    return time.time() - (skill_path() / "VERSION").stat().st_mtime > 60
+
+
+def _deploy(cfg: tuple[Path, str], wait: float) -> dict[str, Any]:
+    """A copied install (managed() == "copy") brought up to config.json "self_update": {"source": "<a git checkout>",
+    "ref": "origin/main"}: fetch, and when the ref isn't the copy's VERSION, smoke-test that tree and copy it over under the
+    tick lock. Files only the copy has (local worktrees, design files) stay, as scripts/sync.sh leaves them. Never for
+    a versioned install (it updates itself). A git checkout whose "source" is the checkout itself fast-forwards instead
+    (_deploy_git)."""
+    src, ref = cfg[0].expanduser(), cfg[1]
     if managed() == "git" and src.resolve() == skill_path().resolve():
         return _deploy_git(src, ref, wait)
     if managed() != "copy":
@@ -423,7 +541,7 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
         _git(src, "fetch", "-q", ref.split("/", 1)[0], out=False)
     sha = _git(src, "rev-parse", "--short=8", f"{ref}^{{commit}}")
     cur = version_info(skill_path())["version"]
-    if cur != "unknown" and (sha.startswith(cur) or cur.startswith(sha)):
+    if cur and cur != "unknown" and (sha.startswith(cur) or cur.startswith(sha)):
         return {"ok": True, "did": "current", "version": sha}
     with tempfile.TemporaryDirectory(prefix="gl-deploy-") as t:
         tar, root = Path(t) / "tree.tar", Path(t) / "tree"
@@ -434,13 +552,48 @@ def deploy(wait: float = 600.0) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
         with drained(wait):
+            # no version until every file is in: a copy that fails partway is then never "current", and a tick that waited
+            # for the lock (orch/phases.py take_tick_lock) sees the code changed under it
+            _mark_copy(PARTIAL + sha)
             for link in (p for p in root.rglob("*") if p.is_symlink()):  # copytree can't overwrite a link (EEXIST): the copy's goes first
                 with contextlib.suppress(FileNotFoundError):
                     if (old := skill_path() / link.relative_to(root)).is_symlink():
                         old.unlink()
             shutil.copytree(root, skill_path(), symlinks=True, dirs_exist_ok=True,
-                            ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"])
+                            ignore=lambda d, names: [n for n in names if n in SKIP or n == ".gitignore"
+                                                     or n == "VERSION" and Path(d) == root])
+            _mark_copy(sha)
     return {"ok": True, "did": "deployed", "version": sha, "previous": cur}
+
+
+def self_update_status() -> str | None:
+    """For diag.py doctor: None when self_update is off, "ok", or why deploy() leaves this install as it is."""
+    cfg = _self_update_config()
+    if cfg is None:
+        return None
+    how = managed()
+    if how not in ("git", "copy"):
+        return how
+    try:
+        src, ref = cfg[0].expanduser(), cfg[1]
+        if how == "git":
+            if src.resolve() != skill_path().resolve():
+                return "other_checkout"
+            remote, branch, target = _git_ref_target(ref)
+            if not remote:
+                return "no_remote"
+            if why := _git_blocked(src, branch, target):
+                return why
+        else:
+            _git(src, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+            if _left_partial():
+                return "deploy_failed"
+    except (UpdateError, OSError, RuntimeError, ValueError):  # RuntimeError: ~nobody; ValueError: a NUL in the path
+        return "git"
+    last = read_json(_last_deploy(), {})  # what only trying shows: a failed fetch, an untracked file in the way, a bad version
+    if isinstance(last, dict) and last.get("failed") and (last.get("source"), last.get("ref")) == (str(cfg[0]), cfg[1]):
+        return "deploy_failed"
+    return "ok"
 
 
 def _git_blocked(src: Path, branch: str, rev: str) -> str | None:
@@ -461,12 +614,10 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
     """The skill's own git checkout, fast-forwarded to ref once that tree passes smoke(). Only a clean checkout on ref's
     branch moves, and only forward: local commits or edits are someone's work, so it reports "skip" and leaves them.
     Every commit on main came in through a PR whose CI gate passed (the repo is squash-only), so ff-only takes only those."""
-    remote, _, branch = ref.partition("/")
-    if branch:
+    remote, branch, target = _git_ref_target(ref)
+    if remote:
         _git(src, "fetch", "-q", remote, out=False)
-    # in full: a local branch or tag may be called "origin/main" too, and git would take that one
-    target = f"refs/remotes/{ref}" if branch else ref
-    if why := _git_blocked(src, branch or ref, target):
+    if why := _git_blocked(src, branch, target):
         return {"ok": True, "did": "skip", "managed": "git", "why": why}
     head, sha = (_git(src, "rev-parse", f"{r}^{{commit}}") for r in ("HEAD", target))
     if head == sha:
@@ -479,7 +630,7 @@ def _deploy_git(src: Path, ref: str, wait: float) -> dict[str, Any]:
         if why := smoke(root):
             raise UpdateError("smoke", why)
     with drained(wait):
-        if why := _git_blocked(src, branch or ref, sha):  # it may have changed during the smoke test and the wait
+        if why := _git_blocked(src, branch, sha):  # it may have changed during the smoke test and the wait
             return {"ok": True, "did": "skip", "managed": "git", "why": why}
         _git(src, "merge", "--ff-only", "--no-overwrite-ignore", "-q", sha, out=False)
     return {"ok": True, "did": "deployed", "version": sha[:8], "previous": head[:8]}

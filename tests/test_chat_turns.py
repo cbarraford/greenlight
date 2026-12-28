@@ -1,4 +1,5 @@
 """Tests for chat.py's detached turns: a turn outlives the `send` (and the app or ssh) that started it, and `follow` picks it up."""
+import errno
 import io
 import json
 import os
@@ -92,10 +93,12 @@ def test_start_turn_detaches_the_runner_and_keeps_the_message_private(turns):
         tid, _ = chat.start_turn(["send", "--model", "claude"], "the message")
     argv, kw = popen.call_args.args[0], popen.call_args.kwargs
     assert argv[1:] == [os.path.realpath(chat.__file__), "_run", tid, "send", "--model", "claude"]
-    assert kw["start_new_session"] is True and kw["stdin"] is subprocess.DEVNULL and kw["stderr"] is subprocess.DEVNULL
+    assert kw["start_new_session"] is True and kw["stdin"] is subprocess.DEVNULL
+    assert isinstance(kw["stderr"], int) and kw["stderr"] != subprocess.DEVNULL
     log, meta, inp = chat.turn_paths(tid)
+    err = chat.turn_err_path(tid)
     assert Path(inp).read_text() == "the message"
-    assert all(stat.S_IMODE(os.stat(f).st_mode) == 0o600 for f in (log, meta, inp))
+    assert all(stat.S_IMODE(os.stat(f).st_mode) == 0o600 for f in (log, meta, inp, err))
     assert stat.S_IMODE(os.stat(turns).st_mode) == 0o700
     assert json.loads(Path(meta).read_text()) == {"pid": 4242, "birth": "b1"}
 
@@ -118,14 +121,16 @@ def test_run_turn_reads_then_deletes_the_message_and_always_ends(turns, capsys):
 def test_prune_keeps_live_and_recent_turns(turns):
     old = time.time() - chat.TURN_KEEP - 60
     for tid, meta in (("a" * 32, {"pid": 1, "birth": "dead"}), ("b" * 32, {"pid": 1, "birth": "live"}), ("c" * 32, {"pid": 1, "birth": "dead"})):
-        for f in chat.turn_paths(tid)[:2]:
+        for f in (*chat.turn_paths(tid)[:2], chat.turn_err_path(tid)):
             Path(f).write_text(json.dumps(meta))
+        if tid == "a" * 32:
+            Path(chat.turn_full_path(tid)).write_text("")
         if tid != "c" * 32:
             os.utime(chat.turn_paths(tid)[0], (old, old))
     with mock.patch.object(chat.auto, "process_start", return_value="live"):
         assert chat.prune_turns() == ["a" * 32]
         assert sorted(chat.prune_turns(everything=True)) == ["c" * 32]  # Clear: every finished one, however new
-    assert sorted(p.name for p in turns.iterdir()) == ["b" * 32 + ".json", "b" * 32 + ".jsonl"]
+    assert sorted(p.name for p in turns.iterdir()) == ["b" * 32 + ".err", "b" * 32 + ".json", "b" * 32 + ".jsonl"]
 
 
 @pytest.mark.parametrize("cmd", sorted(chat.QUICK))
@@ -219,9 +224,263 @@ def test_a_turn_cleared_after_send_started_it_never_runs(gl_home, turns, capsys,
     assert (out[:1] == [{"e": "done", "ok": False, "text": "Cleared before it started.", "context": 0, "window": None, "ms": None}]) is cleared
 
 
+@pytest.mark.parametrize("when", ["before", "after", "second"])
+def test_a_turn_stopped_while_it_starts_never_runs(gl_home, turns, capsys, monkeypatch, when):
+    if when in {"before", "second"}:
+        chat.stop_chat()  # an earlier Stop is not about this one
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, mock.patch.object(chat.auto, "process_start", return_value="b1"):
+        chat.start_turn(["send"], "m")
+    key = chat._cc_fast.TURN_STOP
+    monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
+    if when in {"after", "second"}:
+        chat.stop_chat()
+    with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
+        chat.turn("hello", "claude", None)
+    out = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    stopped = when in {"after", "second"}
+    assert owned.called is (not stopped) and key not in os.environ
+    assert (out[:1] == [{"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}]) is stopped
+
+
+def test_stop_during_start_turn_preparation_still_stops_it(gl_home, turns, capsys, monkeypatch):
+    """A Stop arriving while start_turn prunes still invalidates the starting turn."""
+    chat.stop_chat()
+    pre_stop = chat._cc_fast.last_stop(chat.DIR)
+    with mock.patch.object(chat, "prune_turns", side_effect=chat.stop_chat), \
+         mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, \
+         mock.patch.object(chat.auto, "process_start", return_value="b1"):
+        chat.start_turn(["send"], "m")
+    key = chat._cc_fast.TURN_STOP
+    assert popen.call_args.kwargs["env"][key] == pre_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_stop
+    monkeypatch.setenv(key, popen.call_args.kwargs["env"][key])
+    with mock.patch.object(chat, "_turn_owned", return_value=None) as owned:
+        chat.turn("hello", "claude", None)
+    assert not owned.called
+    assert [json.loads(x) for x in capsys.readouterr().out.splitlines()][:1] == [
+        {"e": "done", "ok": False, "text": "Stopped", "context": 0, "window": None, "ms": None}
+    ]
+
+
+def test_stop_during_main_stdin_read_still_stops_it(gl_home, turns, monkeypatch):
+    """A Stop arriving while main() reads stdin still gives the runner the pre-Stop marker."""
+    chat.stop_chat()
+    pre_stop = chat._cc_fast.last_stop(chat.DIR)
+
+    class _SlowStdin:
+        def read(self):
+            chat.stop_chat()
+            return "hello"
+
+    monkeypatch.setattr(sys, "argv", ["chat.py", "send"])
+    monkeypatch.setattr(sys, "stdin", _SlowStdin())
+    with mock.patch.object(chat.subprocess, "Popen", return_value=mock.Mock(pid=4242)) as popen, \
+         mock.patch.object(chat.auto, "process_start", return_value="b1"), \
+         mock.patch.object(chat, "follow", return_value=0), \
+         pytest.raises(SystemExit):
+        chat.main()
+    key = chat._cc_fast.TURN_STOP
+    assert popen.call_args.kwargs["env"][key] == pre_stop
+    assert chat._cc_fast.last_stop(chat.DIR) != pre_stop
+
+
+@pytest.mark.parametrize("active_exists,fail_all_writes", [(True, False), (True, True), (False, False)])
+def test_stop_chat_cancels_running_turn_before_surfacing_last_stop_write_failure(gl_home, turns, active_exists, fail_all_writes):
+    """A full disk or last.stop write failure still runs live cancellation, then raises so an unregistered turn's failure is not silent."""
+    active_path = Path(chat.DIR) / chat.ACTIVE_TURN
+    if active_exists:
+        active_path.write_text(json.dumps({"pid": 4242, "birth": "b1", "cancelled": False}))
+    real_write = chat._write_private
+
+    def flaky_write(path, text):
+        if fail_all_writes or os.path.basename(path) == chat._cc_fast.LAST_STOP:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(path, text)
+
+    with mock.patch.object(chat, "_write_private", side_effect=flaky_write), \
+         mock.patch.object(chat, "cancel_running_unlocked") as cancel, \
+         mock.patch.object(chat._cc_warm, "reset") as warm_reset, \
+         pytest.raises(OSError):
+        chat.stop_chat()
+    assert cancel.called and warm_reset.call_args == mock.call(chat.DIR)
+    if active_exists:
+        assert json.loads(active_path.read_text())["cancelled"] is (not fail_all_writes)
+
+
 def test_start_turn_passes_the_conversation_generation_to_its_runner(turns):
     proc = mock.Mock(pid=4242)
     with mock.patch.object(chat.subprocess, "Popen", return_value=proc) as popen, \
          mock.patch.object(chat.auto, "process_start", return_value="b1"):
         _, child = chat.start_turn(["send"], "m")
     assert popen.call_args.kwargs["env"][chat.TURN_GEN] == chat.generation_unlocked() and child is proc
+
+
+def test_a_running_reply_can_find_its_own_log_for_app_requests(turns, monkeypatch, capsys):
+    """What Chief's `pane.py app …` runs with: the env the harness gets, and turn.active naming the turn the runner started."""
+    import app_ui
+    logs = []
+    Path(chat.turn_paths(TID)[2]).write_text("hi")
+
+    def run(cmd, engine, text, norm, **kw):
+        with mock.patch.dict(os.environ, chat.TURN["run_env"]):
+            logs.append(app_ui._turn_log())
+        norm.reply, norm.pending_done = "ok", {"e": "done", "ok": True, "text": "ok"}
+        return "s1", None
+
+    monkeypatch.setattr(chat, "run", run)
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setattr(chat, "dispatch", lambda args: chat.turn("hi", "codex", None, fallbacks=[]))
+    monkeypatch.setattr(chat.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(sys, "stdin", sys.stdin)
+    chat.run_turn(TID, [])
+    capsys.readouterr()
+    assert [os.path.realpath(x) for x in logs] == [os.path.realpath(chat.turn_paths(TID)[0])]
+    monkeypatch.setenv("GREENLIGHT_CHAT_DIR", chat.DIR)
+    with pytest.raises(RuntimeError, match="only Chief"):
+        app_ui._turn_log()  # the reply is over
+
+
+def test_runner_enospc_after_turn_start_reports_disk_full_not_stopped(gl_home, tmp_path):
+    """#1129: runner stderr is captured so a disk filling after turn start reports disk full on live send and follow."""
+    chat_dir = tmp_path / "chat"
+    chat_dir.mkdir()
+    # A real runner script that simulates ENOSPC inside chat.py _run after start_turn/maybe_run_fast launched it.
+    runner = tmp_path / "enospc_chat.py"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import errno, os, sys\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "from chat_core import fast_entry\n"
+        "if sys.argv[1:2] != ['_run']:\n"
+        "    rc = fast_entry.maybe_run_fast(os.path.realpath(__file__), sys.argv[1:])\n"
+        "    sys.exit(0 if rc is None else rc)\n"
+        "import chat, diag\n"
+        "diag.install('chat')\n"
+        "real_write = chat._write_private\n"
+        "def full(path, text):\n"
+        "    if os.path.basename(path) == chat.ACTIVE_TURN:\n"
+        "        raise OSError(errno.ENOSPC, 'No space left on device', path)\n"
+        "    return real_write(path, text)\n"
+        "chat._write_private = full\n"
+        "chat.main()\n"
+    )
+    env = os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(chat_dir)}
+    send = subprocess.run([sys.executable, str(runner), "send", "--model", "claude"],
+                          input="hello", capture_output=True, text=True, env=env, timeout=60)
+    lines = [json.loads(x) for x in send.stdout.splitlines()]
+    assert send.returncode == 0 and lines[0]["e"] == "turn", send
+    assert lines[-1]["e"] == "done" and lines[-1]["ok"] is False
+    assert lines[-1]["text"] == chat._cc_fast.DISK_FULL_TEXT and "stopped before it finished" not in lines[-1]["text"]
+    tid = lines[0]["id"]
+    err_file = chat_dir / chat.TURNS / f"{tid}.err"
+    assert err_file.exists() and "No space left on device" in err_file.read_text()
+    # A subsequent `follow` (e.g. after app restart) also reports disk full from the captured .err file.
+    followed_run = subprocess.run([sys.executable, str(SCRIPTS / "chat.py"), "follow", tid],
+                                  capture_output=True, text=True, env=env, timeout=60)
+    flines = [json.loads(x) for x in followed_run.stdout.splitlines()]
+    assert followed_run.returncode == 0 and flines[-1]["text"] == chat._cc_fast.DISK_FULL_TEXT
+
+
+def test_runner_enospc_with_unwritable_stdio_exits_74_and_marks_follow(gl_home, tmp_path):
+    """#1129: on a 0-free-byte disk where stdout/stderr both hit ENOSPC, real `_run` exits 74 (not CPython 120) and marks `.full` for follow."""
+    chat_dir = tmp_path / "chat"
+    turns_dir = chat_dir / chat.TURNS
+    turns_dir.mkdir(parents=True)
+    tid = "f" * 32
+    (turns_dir / f"{tid}.jsonl").write_text("")
+    (turns_dir / f"{tid}.err").write_text("")
+    (turns_dir / f"{tid}.in").write_text("hello")
+    (turns_dir / f"{tid}.json").write_text(json.dumps({"pid": 1, "birth": "dead"}))
+    runner = tmp_path / "zero_free_run.py"
+    runner.write_text(
+        f"#!{sys.executable}\n"
+        "import errno, os, sys\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "import chat, diag\n"
+        "diag.install('chat')\n"
+        "real_write = chat._write_private\n"
+        "def full(path, text):\n"
+        "    if os.path.basename(path) == chat.ACTIVE_TURN:\n"
+        "        raise OSError(errno.ENOSPC, 'No space left on device', path)\n"
+        "    return real_write(path, text)\n"
+        "chat._write_private = full\n"
+        "chat.main()\n"
+    )
+    env = os.environ | {"GREENLIGHT_HOME": str(tmp_path), "CHAT_DIR": str(chat_dir)}
+    sink = "/dev/full" if os.path.exists("/dev/full") else os.devnull
+    with open(sink, "wb") as sink_fh:
+        proc = subprocess.Popen(
+            [sys.executable, str(runner), "_run", tid, "send", "--model", "claude"],
+            stdin=subprocess.DEVNULL,
+            stdout=sink_fh,
+            stderr=sink_fh,
+            env=env,
+        )
+        rc = proc.wait(timeout=60)
+    # Must be 74 (not CPython's 120 shutdown-flush error) and have renamed empty .err -> .full for subsequent `follow`.
+    assert rc == chat._cc_fast.DISK_FULL_RC
+    assert (turns_dir / f"{tid}.full").exists() and not (turns_dir / f"{tid}.err").exists()
+    # A separate `follow` (with child=None, e.g. after app restart) reports disk full from the 0-byte `.full` marker.
+    followed_run = subprocess.run([sys.executable, str(SCRIPTS / "chat.py"), "follow", tid],
+                                  capture_output=True, text=True, env=env, timeout=60)
+    flines = [json.loads(x) for x in followed_run.stdout.splitlines()]
+    assert followed_run.returncode == 0 and flines[-1]["text"] == chat._cc_fast.DISK_FULL_TEXT
+    # Even without `.full` (e.g. CoW FS where rename also failed), live `send` still reports disk full via `child` rc == 74.
+    (turns_dir / f"{tid}.full").unlink()
+    assert chat._cc_fast.ended_text(str(chat_dir), tid, child=proc) == chat._cc_fast.DISK_FULL_TEXT
+    # And ended_text waits briefly when child has not exited yet.
+    waited = mock.Mock()
+    waited.wait.return_value = chat._cc_fast.DISK_FULL_RC
+    assert chat._cc_fast.ended_text(str(chat_dir), tid, child=waited) == chat._cc_fast.DISK_FULL_TEXT
+
+
+def test_run_turn_marks_full_before_printing_end_for_concurrent_follow(turns, monkeypatch):
+    """#1129: `.err -> .full` rename happens before `END` is flushed so a concurrent `follow` (child=None) never races."""
+    log, _, inp = chat.turn_paths(TID)
+    Path(log).write_text("")
+    Path(chat.turn_err_path(TID)).write_text("")
+    Path(inp).write_text("hello")
+    seen_when_end_printed = []
+
+    class _SpyStdout:
+        def write(self, s):
+            if '"end"' in s:
+                seen_when_end_printed.append((
+                    os.path.exists(chat.turn_full_path(TID)),
+                    chat._cc_fast.ended_text(chat.DIR, TID, child=None),
+                ))
+            return len(s)
+
+        def flush(self):
+            pass
+
+    class _FullStderr:
+        def write(self, _s):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(chat, "RUN_TID", None)
+    monkeypatch.setattr(sys, "stdin", sys.stdin)
+    monkeypatch.setattr(sys, "stdout", _SpyStdout())
+    monkeypatch.setattr(sys, "stderr", _FullStderr())
+    with mock.patch.object(chat, "dispatch", side_effect=OSError(errno.ENOSPC, "No space left on device")), \
+         mock.patch.object(chat.signal, "signal"), pytest.raises(OSError):
+        chat.run_turn(TID, ["send"])
+    assert seen_when_end_printed == [(True, chat._cc_fast.DISK_FULL_TEXT)]
+
+
+def test_runner_non_disk_crash_captures_stderr_and_still_reports_stopped(turns, capsys, tmp_path):
+    """#1129: non-disk crashes still capture runner stderr in .err and report the standard stopped message."""
+    stub = tmp_path / "boom_runner.py"
+    stub.write_text("import sys\nsys.stderr.write('RuntimeError: boom\\n')\nsys.exit(1)\n")
+    with mock.patch.object(chat, "__file__", str(stub)):
+        tid, child = chat.start_turn([], "hi")
+    rc, out = followed(tid, capsys, child=child)
+    assert rc == 0 and out[-1]["ok"] is False and out[-1]["text"] == chat._cc_fast.ENDED_TEXT
+    assert "RuntimeError: boom" in Path(chat.turn_err_path(tid)).read_text()
+    # Oversized .err files read the tail so a noisy runner before an ENOSPC crash still classifies as disk_full.
+    Path(chat.turn_err_path(tid)).write_text("x" * (chat._cc_fast.ERR_READ_LIMIT + 1024) + "\nOSError: [Errno 28] No space left on device\n")
+    assert chat._cc_fast.ended_text(chat.DIR, tid) == chat._cc_fast.DISK_FULL_TEXT

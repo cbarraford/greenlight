@@ -123,15 +123,8 @@ table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:6px 8
 th{{color:var(--mut);font-weight:500;border-top:0}}.sub{{color:var(--mut);font-size:12px}}.warn{{color:var(--me)}}
 a{{color:var(--reviewers)}}code{{font-size:12px}}ul.changes{{margin:0;padding-left:18px}}
 </style></head><body><main><h1>Greenlight</h1>
-<div class=meta>{when_s} · {len(rows)} workspaces tracked · {res.get('skipped') or 0} skipped (main checkouts / detached / not on GitLab or GitHub)</div>
+<div class=meta>{when_s} · {len(rows)} workspace{'' if len(rows) == 1 else 's'} tracked · {res.get('skipped') or 0} skipped (main checkouts / detached / not on GitLab or GitHub)</div>
 <div class=bar>{bar}</div><ul class=legend>{legend}</ul>{''.join(sections)}</main></body></html>"""
-
-
-def format_text_summary(res: dict[str, Any]) -> str:
-    """Compact plain-text summary of a scan result (one line per visible workspace)."""
-    rows = [r for r in res.get("rows") or () if not (r.get("next") or {}).get("hidden")]
-    lines = [f"{r['name']} [{r['next']['owner']}/{r['next']['step']}]: {r['next']['action']}" for r in rows]
-    return "\n".join(lines)
 
 
 def history_file(state: Path, name: str) -> Path:

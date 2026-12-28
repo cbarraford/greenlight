@@ -16,6 +16,7 @@ import audit
 import dash
 import diag
 import greenlight
+import lifestage
 import local_gates
 import orchestrate
 import ws_state
@@ -527,6 +528,31 @@ def test_bundled_lint_gate_covers_its_own_config():
     assert lint["timeout"] == 300
 
 
+def test_an_app_change_needs_three_pinned_scenarios_before_a_push(branch):
+    gl_lc = greenlight.ROOT / ".greenlight" / "lifecycle.md"
+    doc = greenlight._parse_lifecycle(gl_lc, gl_lc.read_text(), "repo")
+    gate = next(g for g in local_gates.parse(doc["local_checks"])[0] if g["name"] == "scenarios")
+    for f, hit in (("app/Sources/Core.swift", True), ("app/dashboard.html", True), ("app/web/shared/x.js", True),
+                   ("app/Tests/SshTests.swift", False), ("app/build.sh", False), ("scripts/x.py", False)):
+        assert local_gates.applies(gate, [f], "push") is hit, f
+    assert not local_gates.applies(gate, ["app/dashboard.html"], "verify")  # a verifier's own checkout has no pins
+
+    gate["cmd"] = gate["cmd"].replace("python3 scripts/", f"{PY} {greenlight.ROOT}/scripts/")
+    push = lambda: local_gates.run(str(branch), phase="push", target="main", gates=[gate])  # noqa: E731
+    assert push()["skipped"] == ["scenarios"]  # this branch only changes scripts/
+    (branch / "app").mkdir()
+    (branch / "app" / "dashboard.html").write_text("<p>new</p>\n")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-q", "-m", "page")
+    pins = ["click A: B opens", "press Esc: B closes", "reload: B stays closed"]
+    for items in ([], pins[:2], [pins[0], pins[0], pins[1] + " ", pins[1]]):
+        lifestage.scenarios_save(str(branch), items)
+        res = push()
+        assert not res["ok"] and "of at least 3 acceptance scenarios" in local_gates.failure_text(res), items
+    lifestage.scenarios_save(str(branch), pins)
+    assert push()["ok"]
+
+
 def test_invalid_lines_are_counted_in_diag(branch, gl_home):
     _lifecycle(gl_home, "- `typo` — `true` Timout: `30`")
     res = local_gates.run(str(branch), "octo/app", "verify", "main")
@@ -1005,6 +1031,32 @@ def test_tryout_runs_trusted_named_checks_and_rejects_unknown(branch, gl_home, c
     _lifecycle(gl_home, "- `api-unit` — `true` Globs: `scripts/*.py`")
     assert tryout.main([*args, "--gates", "api-unit"]) == 1
     assert "Globs:" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("changed,tier", [("main.go", "code"), ("src/A.tsx", "web"), ("deploy.sh", "python")])
+def test_a_default_tryout_runs_a_repos_own_checks_not_make_targets_it_lacks(branch, gl_home, capsys, changed, tier):
+    import tryout
+
+    _lifecycle(gl_home, "- `lint` — `true`\n- `unit` — `true`\n- `mobile` — `false` Glob: `ios/*`\n- `publish` — `false` On: `push`")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [{"path": str(branch), "project": "octo/app"}]}))
+    _git(branch, "rm", "-q", "scripts/tool.py")
+    (branch / changed).parent.mkdir(exist_ok=True)
+    (branch / changed).write_text("x\n")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-q", "--amend", "-m", "change")
+    args = ["--cwd", str(branch), "--base", "origin/main"]
+    assert tryout.main(["plan", *args, "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert (plan["tier"], plan["required_gates"], plan["host"]) == (tier, [], "local")
+    assert tryout.main(["run", *args, "--require", "--out", str(gl_home / "out")]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_checks"] == {"lint": "pass", "unit": "pass"} and result["required_gates"] == ["lint", "unit"]
+    # the repo's own evidence passes a code change; any other tier still owes its floor (or web_env.py's checks)
+    scores = [a for d in ("goal_fit", "surface_realism", "ergonomics", "proof_completeness", "ux_craft") for a in ("--score", f"{d}=5:ok")]
+    greenlight.verify_cli(["octo/app", "1", "auto", "--sha", result["sha"], "--workspace", str(branch), "--grade-file",
+                           str(gl_home / "out" / "bundle.json"), *scores])
+    capsys.readouterr()
+    assert json.loads((gl_home / "verify.json").read_text())["octo/app#1"]["verdict"] == ("pass" if tier == "code" else "uncertain")
 
 
 @pytest.mark.parametrize("declaration", [

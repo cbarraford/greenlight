@@ -1,6 +1,7 @@
 """Tests for scripts/pane_log.py: timestamped tmux pipe-pane recorder, rotation, parser, and live tmux hooks."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from conftest import ROOT
 from pty_client import PtyClient
 
 import pane_log
+import session_reaper
 
 
 def test_valid_session_rejects_unsafe_names():
@@ -363,7 +366,8 @@ def test_live_tmux_hooks_record_across_detach_reattach_and_remote_noop(tmp_path)
     def _open_pane():
         client = PtyClient(cmd)
         clients.append(client)
-        client.read(5, until=b"$ ")  # The pipe can be up before the interactive client takes input.
+        # The pipe can be up before the interactive client takes input.
+        client.read(30, until=b"$")  # not "$ ": tmux can draw the space by moving the cursor
         assert _wait_until(
             lambda: subprocess.run(
                 ["tmux", "-L", sock, "display-message", "-p", "-t", "=mc-live1:", "#{pane_pipe}"],
@@ -596,7 +600,11 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
     import osc
     assert (osc.load_session_state("mc-ka01", home=tmp_path) or {}).get("status", {}).get("state") == "done"
 
-    # last_visible_output_ts ignores pre-existing keepalive noise and falls back to .jsonl.1 when needed
+    def last_visible(session: str) -> tuple[int | None, bool]:
+        info = pane_log.log_activity_summary(session, log_dir=log_dir)
+        return info["vis_ts"], info["has_log"]
+
+    # The newest visible output ignores pre-existing keepalive noise and falls back to .jsonl.1 when needed
     (log_dir / "mc-old1.jsonl.1").write_text(
         json.dumps({"ts": 1000, "meta": {"session": "mc-old1", "gen": 0}}) + "\n"
         + json.dumps({"ts": 5000, "d": "Finished task.\r\n"}) + "\n"
@@ -605,8 +613,8 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
         json.dumps({"ts": 6000, "meta": {"session": "mc-old1", "gen": 1}}) + "\n"
         + json.dumps({"ts": 99_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
     )
-    assert pane_log.last_visible_output_ts("mc-old1", log_dir=log_dir) == (5000, True)
-    assert pane_log.last_visible_output_ts("mc-none", log_dir=log_dir) == (None, False)
+    assert last_visible("mc-old1") == (5000, True)
+    assert last_visible("mc-none") == (None, False)
 
     # Non-finite JSON floats (NaN/Infinity) are skipped instead of crashing, and log_activity_summary bounds keepalive-only logs
     (log_dir / "mc-nan1.jsonl").write_text(
@@ -630,10 +638,10 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
 
     # Meta-only log -> (None, False); keepalive-only across both .jsonl + .jsonl.1 -> (None, True) with earliest from .jsonl.1
     (log_dir / "mc-meta.jsonl").write_text(json.dumps({"ts": 1000, "meta": {"session": "mc-meta", "gen": 0}}) + "\n")
-    assert pane_log.last_visible_output_ts("mc-meta", log_dir=log_dir) == (None, False)
+    assert last_visible("mc-meta") == (None, False)
     (log_dir / "mc-kaonly.jsonl.1").write_text(json.dumps({"ts": 1000, "d": "\x1b[?2004h"}) + "\n")
     (log_dir / "mc-kaonly.jsonl").write_text(json.dumps({"ts": 9000, "d": "\x1b[>4;2m"}) + "\n")
-    assert pane_log.last_visible_output_ts("mc-kaonly", log_dir=log_dir) == (None, True)
+    assert last_visible("mc-kaonly") == (None, True)
     assert pane_log.log_activity_summary("mc-kaonly", log_dir=log_dir)["earliest_ts"] == 1000
 
     # Split OSC escape across chunks does NOT falsely register continuation payload as visible output (#7.9)
@@ -643,14 +651,14 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
         + json.dumps({"ts": 6000, "d": "working\x1b\\"}) + "\n"
         + json.dumps({"ts": 7000, "d": "   \r\n"}) + "\n"
     )
-    assert pane_log.last_visible_output_ts("mc-split", log_dir=log_dir) == (1000, True)
+    assert last_visible("mc-split") == (1000, True)
 
     # Backward-block scan across >64 KiB boundary finds earlier visible output and respects cross-block split escapes (#6.7)
     ka_line = json.dumps({"ts": 80_000, "d": "\x1b[?2004h\x1b[>4;2m"}) + "\n"
     big_lines = [json.dumps({"ts": 2000, "d": "Early visible text\n"}) + "\n", "[1, 2, 3]\n"]
     big_lines.extend([ka_line] * 1800)  # > 90 KiB of keepalives
     (log_dir / "mc-big1.jsonl").write_text("".join(big_lines))
-    assert pane_log.last_visible_output_ts("mc-big1", log_dir=log_dir) == (2000, True)
+    assert last_visible("mc-big1") == (2000, True)
 
     # Split OSC escape straddling a 64 KiB block boundary triggers _preceding_chunks_from_fd lookbehind
     pad = [json.dumps({"ts": 1000, "d": "Before boundary\n"}) + "\n"] + [ka_line] * 200
@@ -660,22 +668,214 @@ def test_record_skips_pure_keepalives_and_last_visible_output_ts(tmp_path):
     tail_pad = [ka_line] * 1150  # ~64 KiB so osc_end sits near the start of the final 64 KiB block
     assert len(prefix_bytes) > 4096
     (log_dir / "mc-xblk.jsonl").write_text("".join(pad) + osc_start + osc_end + "".join(tail_pad))
-    assert pane_log.last_visible_output_ts("mc-xblk", log_dir=log_dir) == (1000, True)
+    assert last_visible("mc-xblk") == (1000, True)
 
     # Single chunk line larger than 64 KiB block size is reassembled cleanly
     (log_dir / "mc-huge.jsonl").write_text(
         json.dumps({"ts": 3000, "d": "A" * 70_000}) + "\n"
     )
-    assert pane_log.last_visible_output_ts("mc-huge", log_dir=log_dir) == (3000, True)
+    assert last_visible("mc-huge") == (3000, True)
 
     # Symlink and non-regular (directory) log paths are refused with OSError (fail closed, #7.5/#7.9)
     real_target = tmp_path / "outside.jsonl"
     real_target.write_text(json.dumps({"ts": 5000, "d": "hi\n"}) + "\n")
     (log_dir / "mc-sym1.jsonl").symlink_to(real_target)
     with pytest.raises(OSError):
-        pane_log.last_visible_output_ts("mc-sym1", log_dir=log_dir)
+        last_visible("mc-sym1")
     (log_dir / "mc-dir1.jsonl").mkdir()
     with pytest.raises(OSError):
-        pane_log.last_visible_output_ts("mc-dir1", log_dir=log_dir)
+        last_visible("mc-dir1")
 
 
+def test_record_survives_its_folder_being_deleted(tmp_path):
+    log_dir = tmp_path / "pane-logs"
+    log_file = log_dir / "mc-gone1.jsonl"
+    r_fd, w_fd = os.pipe()
+    errors: list[BaseException] = []
+
+    def _writer():
+        try:
+            os.write(w_fd, b"first\n")
+            deadline = time.monotonic() + 5.0
+            while not (log_file.exists() and log_file.stat().st_size > 0):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("pane_log.record did not create initial log file")
+                time.sleep(0.02)
+            shutil.rmtree(log_dir)
+            for _ in range(12):
+                os.write(w_fd, b"x" * 900 + b"\n")
+                time.sleep(0.05)
+            os.write(w_fd, b"the end\n")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            os.close(w_fd)
+
+    th = threading.Thread(target=_writer)
+    th.start()
+    try:
+        pane_log.record(session="mc-gone1", cwd="/w/proj", max_bytes=8192, log_dir=log_dir, in_fd=r_fd)
+    finally:
+        os.close(r_fd)
+        th.join(timeout=5)
+    assert not th.is_alive() and not errors
+    assert "the end" in log_file.read_text()
+
+
+def test_a_half_written_line_does_not_swallow_the_next_chunk(tmp_path):
+    log_dir = tmp_path / "pane-logs"
+    log_dir.mkdir()
+    (log_dir / "mc-half.jsonl").write_text(json.dumps({"ts": 1, "d": "before\r\n"}) + '\n{"ts": 2, "d": "cut o')
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"after\r\n")
+    os.close(w_fd)
+    try:
+        pane_log.record(session="mc-half", cwd="/w/proj", log_dir=log_dir, in_fd=r_fd)
+    finally:
+        os.close(r_fd)
+    text = "\n".join(e["text"] for e in pane_log.read_session("mc-half", log_dir=log_dir)["entries"])
+    assert "before" in text and "after" in text
+
+
+def test_a_long_clipboard_copy_cut_by_a_read_stays_out_of_the_log():
+    copy = "\x1b]52;c;" + "QUJD" * 400
+    for cut in (copy, copy + "\x1b"):
+        assert pane_log._split_incomplete_esc("shown" + cut) == ("shown", cut)
+    done = copy + "\x07later"
+    assert pane_log._split_incomplete_esc(done) == (done, "")
+
+
+def _full_disk(monkeypatch, refusals, no=errno.ENOSPC):
+    """The log's next `refusals` writes fail as on a full disk; the first of them after a partial write. Returns the naps taken."""
+    real, naps, left = os.write, [], [refusals]
+    monkeypatch.setattr(pane_log.time, "sleep", naps.append)
+
+    def write(fd, data):
+        if not left[0]:
+            return real(fd, data)
+        if left[0] == refusals and len(data) > 5:
+            left[0] -= 1
+            return real(fd, bytes(data)[:5])  # what still fitted
+        left[0] -= 1
+        raise OSError(no, "full")
+
+    monkeypatch.setattr(pane_log.os, "write", write)
+    return naps
+
+
+def _record_bytes(data, session, log_dir, **kw):
+    """record() fed from a file: a busy machine's pipes hold as little as 4 KB, and filling one before the read hangs."""
+    src = log_dir.parent / f"{session}.in"
+    src.write_bytes(data)
+    with open(src, "rb") as f:
+        return pane_log.record(session=session, log_dir=log_dir, in_fd=f.fileno(), **kw)
+
+
+@pytest.mark.parametrize("no", [errno.ENOSPC, errno.EDQUOT])
+def test_record_waits_out_a_full_disk_and_loses_nothing(tmp_path, monkeypatch, no):
+    """#1062: a disk that is full for a moment ended the recording until someone opened the pane again."""
+    d = tmp_path / "logs"
+    _record_bytes(b"before\n", "mc-full", d)
+    naps = _full_disk(monkeypatch, 4, no)
+    _record_bytes(b"during\n" * 2000, "mc-full", d)  # past the stream's own buffer
+    assert len(naps) == 3, naps
+    recs = [json.loads(line) for line in (d / "mc-full.jsonl").read_text().splitlines()]  # every line whole
+    assert "".join(x.get("d", "") for x in recs) == "before\n" + "during\n" * 2000
+
+
+@pytest.mark.parametrize("refused", ["write", "create"])
+def test_record_gives_up_on_a_disk_that_stays_full(tmp_path, monkeypatch, refused):
+    clock, d = [1000.0], tmp_path / "logs"
+    if refused == "write":
+        _record_bytes(b"before\n", "mc-stuck", d)  # a log to close afterwards
+        _full_disk(monkeypatch, 10**9)
+    else:
+        _no_new_files(monkeypatch, "mc-stuck.jsonl", 10**9)
+    monkeypatch.setattr(pane_log.time, "monotonic", lambda: clock[0])
+    limit = pane_log.DISK_FULL_WAIT_SECS
+
+    def nap(secs):
+        clock[0] += secs
+        assert clock[0] - 1000 <= limit + 2, "waited past the limit"  # else a lost limit would hang the suite
+
+    monkeypatch.setattr(pane_log.time, "sleep", nap)
+    with pytest.raises(OSError) as e:
+        _record_bytes(b"hello\n", "mc-stuck", d)
+    assert e.value.errno == errno.ENOSPC and clock[0] - 1000 >= limit
+    # a rotation can wait three times: to create the file, for its header, for the chunk
+    assert 3 * limit < 60 * session_reaper.DEFAULT_THRESHOLDS["superseded_minutes"]
+
+
+def test_each_full_disk_gets_its_own_wait(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(pane_log.time, "monotonic", lambda: clock[0])
+    log = pane_log._open_append(tmp_path / "x.jsonl")
+    for text in ("one\n", "two\n"):
+        with monkeypatch.context() as m:
+            naps = _full_disk(m, 3)
+            log.write(text)
+            log.flush()
+        assert naps, "never waited"
+        clock[0] += 2 * pane_log.DISK_FULL_WAIT_SECS
+    log.close()
+    assert (tmp_path / "x.jsonl").read_text() == "one\ntwo\n"
+
+
+def _no_new_files(monkeypatch, name, refusals):
+    """Creating `name` fails `refusals` times, as with no inode left. Returns the naps taken."""
+    real, left, naps = os.open, [refusals], []
+
+    def refuse(path, flags, *a, **kw):
+        if left[0] and str(path).endswith(name) and flags & os.O_CREAT and not os.path.exists(path):
+            left[0] -= 1
+            raise OSError(errno.ENOSPC, "full")
+        return real(path, flags, *a, **kw)
+
+    monkeypatch.setattr(pane_log.os, "open", refuse)
+    monkeypatch.setattr(pane_log.time, "sleep", naps.append)
+    return naps
+
+
+@pytest.mark.parametrize("name", ["mc-rot.jsonl", "mc-rot.lock"])
+def test_record_waits_when_a_full_disk_refuses_a_new_file(tmp_path, monkeypatch, name):
+    d = tmp_path / "logs"
+    lines = [f"line {i} {'x' * 90}" for i in range(45)]
+    if name.endswith(".jsonl"):  # the log is there already: the refused one is the rotation's
+        _record_bytes(b"old\n", "mc-rot", d)
+    naps = _no_new_files(monkeypatch, name, 2)
+    _record_bytes(("\n".join(lines) + "\n").encode(), "mc-rot", d, max_bytes=8192)
+    assert len(naps) == 2, naps
+    got = "".join(json.loads(x).get("d", "") for p in ("mc-rot.jsonl.1", "mc-rot.jsonl") if (d / p).exists()
+                  for x in (d / p).read_text().splitlines())
+    assert [x for x in got.splitlines() if x != "old"] == lines
+
+
+def test_stopping_mid_rotation_with_half_a_character_left_ends_quietly(tmp_path, monkeypatch):
+    d = tmp_path / "logs"
+    _record_bytes(b"x" * 3000 + b"\n", "mc-stop", d)
+    _no_new_files(monkeypatch, "mc-stop.jsonl", 10**9)
+
+    def stopped(_secs):
+        raise pane_log._StopRecord()
+
+    monkeypatch.setattr(pane_log.time, "sleep", stopped)
+    assert _record_bytes(b"y" * 1500 + "é".encode()[:1], "mc-stop", d, max_bytes=8192) == 0
+
+
+def test_stopping_a_recorder_that_waits_for_disk_space_is_immediate(tmp_path, monkeypatch):
+    log = pane_log._open_append(tmp_path / "x.jsonl")
+    _full_disk(monkeypatch, 10**9)
+    naps = []
+
+    def stopped(secs):
+        naps.append(secs)
+        raise pane_log._StopRecord()
+
+    monkeypatch.setattr(pane_log.time, "sleep", stopped)
+    log.write("hello\n")
+    with pytest.raises(pane_log._StopRecord):
+        log.flush()
+    for step in (log.flush, log.close):
+        with pytest.raises(OSError):
+            step()
+    assert len(naps) == 1 and log.closed

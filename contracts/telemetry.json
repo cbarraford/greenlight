@@ -37,6 +37,7 @@
     "role",
     "check",
     "outcome",
+    "channel",
     "draw",
     "by",
     "card",
@@ -60,6 +61,10 @@
   "hash_re": "[0-9a-f]{10}",
   "error_classes": [
     {
+      "class": "sso",
+      "pattern": "\\bSAML enforcement"
+    },
+    {
       "class": "rate_limit",
       "pattern": "rate.?limit|\\b429\\b|too many requests|usage limit|limit reached|out of (?:extra )?usage"
     },
@@ -72,8 +77,16 @@
       "pattern": "permission denied|PermissionError|EACCES|operation not permitted|read-only file system"
     },
     {
+      "class": "disk_full",
+      "pattern": "no space left on device|\\bENOSPC\\b|dis[ck] quota exceeded|\\bEDQUOT\\b|database or disk is full"
+    },
+    {
       "class": "timeout",
       "pattern": "timed? ?out|timeout|deadline"
+    },
+    {
+      "class": "ssh_mux",
+      "pattern": "mux_client_|muxclient:|muxserver_|ControlSocket\\b|Control socket connect\\(|ControlPath.*too long"
     },
     {
       "class": "network",
@@ -201,9 +214,6 @@
       "terminal_notify": true
     },
     "task-stalled": {
-      "default_delivery": "desk"
-    },
-    "fleet-review": {
       "default_delivery": "desk"
     },
     "promotion": {

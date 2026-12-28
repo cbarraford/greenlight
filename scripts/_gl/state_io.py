@@ -82,27 +82,6 @@ def write_private_atomic(path: str | Path, text: str, *, mode: int = 0o600) -> N
                 tmp_path.unlink()
 
 
-def read_jsonl(path: str | Path) -> list[Any]:
-    """Read newline-delimited JSON values from `path`, skipping blank or corrupt lines."""
-    p = Path(path)
-    if not p.is_file():
-        return []
-    out: list[Any] = []
-    try:
-        with open(p, encoding="utf-8") as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    out.append(json.loads(s))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
-    return out
-
-
 def append_jsonl_locked(
     path: str | Path,
     record: Any,
@@ -259,7 +238,7 @@ def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except ProcessLookupError:
+    except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
         return True
@@ -344,6 +323,7 @@ def acquire_slot(
     wait_secs: float = 1800,
     label: str = "",
     poll_secs: float = 2.0,
+    cancel_event: Any = None,
 ):
     """Acquire one of `max_slots` atomic lock directories with atomic metadata & PID-checked release."""
     lock_dir.mkdir(parents=True, exist_ok=True)
@@ -351,6 +331,8 @@ def acquire_slot(
     held: Path | None = None
     my_pid = os.getpid()
     while held is None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError("slot wait cancelled")
         for slot in range(1, max(1, max_slots) + 1):
             d = lock_dir / f"slot-{slot}.lock"
             try:
@@ -364,7 +346,11 @@ def acquire_slot(
             break
         if time.monotonic() >= deadline:
             raise TimeoutError(f"all {max_slots} slot(s) busy in {lock_dir} after {wait_secs}s")
-        time.sleep(poll_secs)
+        if cancel_event is not None:
+            if cancel_event.wait(min(poll_secs, 0.25)):
+                raise TimeoutError("slot wait cancelled")
+        else:
+            time.sleep(poll_secs)
     try:
         yield held
     finally:

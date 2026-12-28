@@ -1,0 +1,80 @@
+name: update-proof
+# "Restarting is safe" (docs/UPDATES.md) is a promise, so this makes a real update with work going on: an agent in a terminal, a Chief
+# turn, an unsent draft and moved windows, with the backend on the same Mac and on another host. Also what must install nothing (a bad
+# signature, a wrong hash) and what must be undone (a build that crashes). Its own key and feed; no secrets, publishes nothing.
+on:
+  pull_request:
+    paths: [app/Sources/Updater.swift, app/Sources/Setup.swift, app/update.sh, app/release.sh, app/bundle.sh, scripts/update.py, scripts/release.py,
+            app/Tools/gl-sim.swift, .github/update_proof.py, .github/workflows/update-proof.yml]
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read  # gh run download
+
+concurrency:
+  group: update-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'cbarraford/greenlight'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Select Xcode 27.2
+        run: |
+          test -d /Applications/Xcode_27.2.app
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          sudo ln -sfn /Applications/Xcode_27.2.app /Applications/Xcode.app
+      - name: One app, three builds of it
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py backend --version main-1-abcdef1 --out "$RUNNER_TEMP/base"
+          app/release.sh main-1-abcdef1 0.0.0 1 "$RUNNER_TEMP/base/greenlight-backend-main-1-abcdef1.tar.gz" "$RUNNER_TEMP/base"
+          python3 .github/update_proof.py build "$RUNNER_TEMP/base/Greenlight-main-1-abcdef1.zip" "$RUNNER_TEMP/out" /private/tmp/greenlight-feed
+          swiftc -target arm64-apple-macos15 -o "$RUNNER_TEMP/out/gl-sim" app/Tools/gl-sim.swift
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/out.tgz" out  # an artifact drops the modes
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: builds
+          path: ${{ runner.temp }}/out.tgz
+          retention-days: 3
+          if-no-files-found: error
+
+  update:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [here, ssh]
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Get the builds
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name builds --dir "$RUNNER_TEMP/dl"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/dl/out.tgz"
+          mkdir -p /private/tmp/greenlight-feed
+          cp "$RUNNER_TEMP"/out/*.zip "$RUNNER_TEMP"/out/*.tar.gz /private/tmp/greenlight-feed/
+          brew install --quiet tmux
+      - name: Update with work going on
+        env:
+          BACKEND: ${{ matrix.backend == 'ssh' && 'ssh' || '' }}
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN
+          python3 .github/update_proof.py run "$RUNNER_TEMP/out" /private/tmp/greenlight-feed /Applications/Greenlight.app "$RUNNER_TEMP/shots" ${BACKEND:+"$BACKEND"}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shots-${{ matrix.backend }}
+          path: ${{ runner.temp }}/shots
+          retention-days: 14

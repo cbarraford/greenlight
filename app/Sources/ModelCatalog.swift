@@ -47,11 +47,17 @@ func modelSupportsEffort(_ model: String) -> Bool {
     if h == "agy" { return !effortSuffixes.contains { model.hasSuffix($0) } }
     return false
 }
-func localHarnessBin(_ name: String) -> String {
+func localHarnessBin(_ name: String, home: String = NSHomeDirectory(), exists: (String) -> Bool = isExecutableBinary) -> String {
     if let override = ud.string(forKey: "\(name)Bin"), !override.isEmpty { return override }
-    let candidates = ["\(NSHomeDirectory())/.local/bin/\(name)", "\(NSHomeDirectory())/.\(name)/bin/\(name)",
-                      "/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"]
-    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "\(NSHomeDirectory())/.local/bin/\(name)"
+    return toolPath(name, home: home, dirs: ["~/.local/bin", "~/.\(name)/bin"] + SetupFacts.dirs + SetupFacts.nodeDirs, exists: exists)
+        ?? "\(home)/.local/bin/\(name)"
+}
+/// PATH for a local helper CLI: its own folder first so an nvm-installed CLI finds its paired `node` ahead of any other.
+func helperCallPath(bin: String, home: String = NSHomeDirectory(), inherited: String? = ProcessInfo.processInfo.environment["PATH"]) -> String {
+    let tail = inherited.flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin:/bin"
+    let base = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:\(tail)"
+    let dir = (bin as NSString).deletingLastPathComponent
+    return dir.hasPrefix("/") && !dir.contains(":") ? "\(dir):\(base)" : base
 }
 // The tool-free controls harness.TEXT_CONTROLS gives each writer: the desktop helpers send untrusted text (terminal output)
 // too. tests/test_harness.py checks these lists against the Python ones (both generated from contracts/harnesses.json).
@@ -302,7 +308,7 @@ func modelIcon(for baseID: String, harness: String) -> String {
 /// Anthropic list prices (input $ per 1M tokens), used only to order the Claude models in `ModelSelector`.
 let claudeInputPrice: [String: Double] = [
     "fable-5-1": 10, "fable-5": 10, "fable-5-2": 8, "opus-5": 5, "opus-4-8": 5, "opus-4-7": 5, "opus-4-6": 5,
-    "opus-5-5": 4, "sonnet-4-6": 3, "sonnet-5-5": 2, "sonnet-5": 2, "haiku-4-5": 1, "haiku-5-5": 0.1,
+    "opus-5-6": 4, "opus-5-5": 4, "sonnet-4-6": 3, "sonnet-5-6": 2, "sonnet-5-5": 2, "sonnet-5": 2, "haiku-4-5": 1, "haiku-5-5": 0.1,
 ]
 
 /// Where a model sorts inside its provider in `ModelSelector`: lower first, so the most capable (most expensive) leads.
@@ -334,12 +340,6 @@ struct ModelFavorite: Codable, Equatable, Hashable, Sendable {
     let effort: String
 }
 
-/// The favorite starring `choice` at `desiredEffort` would save: the concrete id and the effort it resolves to.
-func modelFavorite(for choice: ModelChoice, desiredEffort: String) -> ModelFavorite {
-    let r = choice.resolve(desiredEffort: desiredEffort)
-    return ModelFavorite(model: r.modelId, effort: choice.supportedEfforts.isEmpty ? "" : r.effort)
-}
-
 /// `favs` with `f` removed if it's there, else appended (favorites keep the order you starred them in).
 func togglingFavorite(_ f: ModelFavorite, in favs: [ModelFavorite]) -> [ModelFavorite] {
     favs.contains(f) ? favs.filter { $0 != f } : favs + [f]
@@ -349,14 +349,6 @@ func togglingFavorite(_ f: ModelFavorite, in favs: [ModelFavorite]) -> [ModelFav
 func savedModelFavorites(_ key: String = "modelFavorites") -> [ModelFavorite] {
     guard let data = ud.data(forKey: key), let favs = try? JSONDecoder().decode([ModelFavorite].self, from: data) else { return [] }
     return favs.filter { !$0.model.isEmpty }
-}
-
-/// A favorite's chip label: the model's name from `catalog` (else the id) and its effort ("Opus 5.5 · High").
-func modelFavoriteLabel(_ f: ModelFavorite, in catalog: [ModelGroup]) -> String {
-    let known = models.first { $0.1 == f.model }?.0 ?? f.model  // not offered now: the built-in name, its effort dropped
-    let name = catalog.lazy.flatMap(\.choices).first { $0.matches(modelId: f.model) }?.name
-        ?? splitBakedEffort(id: f.model, name: known).baseName
-    return f.effort.isEmpty ? name : "\(name) · \(effortName(f.effort))"
 }
 
 /// Picks `desired` when supported; otherwise the closest lower level in `efforts`, else the lowest supported level.
@@ -384,7 +376,6 @@ struct ModelChoice: Identifiable, Equatable, Sendable {
     let supportedEfforts: [String]
 
     var hasBakedEffort: Bool { !bakedVariants.isEmpty }
-    var supportsEffortSlider: Bool { supportedEfforts.count > 1 }
     var fixedEffort: String? { supportedEfforts.count == 1 ? supportedEfforts[0] : nil }
 
     func matches(modelId: String) -> Bool {
@@ -473,15 +464,6 @@ func buildModelCatalog(from rawOptions: [(String, String)], current: String, whe
         }.map(\.element)
         return ModelGroup(manufacturer: mfg, choices: ranked)
     }
-}
-
-/// Finds the active `(group, choice)` matching `modelId`, falling back to the first available entry.
-func activeModelSelection(in catalog: [ModelGroup], modelId: String) -> (group: ModelGroup, choice: ModelChoice)? {
-    for g in catalog {
-        if let ch = g.choices.first(where: { $0.matches(modelId: modelId) }) { return (g, ch) }
-    }
-    guard let firstGroup = catalog.first, let firstChoice = firstGroup.choices.first else { return nil }
-    return (firstGroup, firstChoice)
 }
 
 /// Resolves the effort value shown on the slider for `choice` given the current `modelId` and `storedEffort`.

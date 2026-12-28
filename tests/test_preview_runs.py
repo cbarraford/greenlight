@@ -11,6 +11,7 @@ from _gl import capture_job
 import dash
 import preview_runs
 import web_env
+from conftest import SERVE_FOLDER
 
 
 def _call(path, action="status", **extra):
@@ -28,7 +29,7 @@ def _wait(path, phase=None):
 
 
 def _project(path, delay):
-    config = {"start": [sys.executable, "-m", "http.server", "{port}", "--bind", "127.0.0.1"],
+    config = {"start": SERVE_FOLDER,
               "health_url": "http://127.0.0.1:{port}/index.html", "settle_ms": delay, "ready_timeout": 25}
     (path / ".greenlight.json").write_text(json.dumps({"web": config}))
     (path / "index.html").write_text("<h1>Preview</h1>")

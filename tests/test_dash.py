@@ -1,6 +1,8 @@
 """uv run python test_dash.py: the state table and layout validation (the page trusts both)."""
 import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
 import os, tempfile; os.environ.update(GREENLIGHT_HOME=tempfile.mkdtemp(), GREENLIGHT_ME="octo", GREENLIGHT_TMUX_SOCKET=f"gl-test-{os.getpid()}", GREENLIGHT_USAGE="off")  # before greenlight: never the real ~/.greenlight, glab or usage APIs
+with open(os.path.join(os.environ["GREENLIGHT_HOME"], "config.json"), "w") as _f:
+    _f.write('{"agents": ["claude", "codex", "agy"]}')  # claude first, whichever CLIs this computer has
 import dash
 
 
@@ -18,6 +20,10 @@ assert dash.state_of(row(owner="me", step="ready"))[0] == "raised"
 assert dash.state_of(row(owner="greenlight", step="review_bot"))[0] == "queued"
 assert dash.state_of(row(owner="done", step="done"))[0] == "done"
 assert dash.state_of(row())[0] == "quiet"
+# nobody is called "parked" or "dependency": those rows say what the step says
+assert dash.state_of(row(owner="parked", action="no lifecycle: goal only")) == ("quiet", "no lifecycle: goal only")
+assert dash.state_of(row(owner="dependency", action="waiting on !12 to merge first")) == ("quiet", "waiting on !12 to merge first")
+assert dash.state_of(row(owner="reviewers", action="waiting on approvals")) == ("quiet", "waiting on reviewers")
 # an open MR I'm blocking (blocking.py's scan) needs me, after a waiting agent and a crash; a merged one doesn't
 BLK = {"acme/widgets!7": {"reason": "discussion", "why": "2 threads are waiting on you"}}
 blk_row = lambda state="opened", **k: row(**k) | {"project": "acme/widgets", "mr": {"iid": 7, "state": state}}
@@ -111,6 +117,8 @@ with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done",
         mock.patch.object(dash.greenlight, "history_file", return_value=hist), mock.patch.object(dash.greenlight, "orca") as o:
     assert dash.answer("ws", "Drop it.", chat=True) == {"ok": True, "since": 9}  # at its prompt, a numbered list in its reply isn't a picker
     assert o.call_args.args[-3:] == ("--text", "Drop it.", "--enter")
+    assert dash.answer("ws", " Do both:\r\n- keep the cache  \n\n- log misses\n", chat=True)["ok"]
+    assert o.call_args.args[-2] == "Do both:\n- keep the cache\n\n- log misses"  # at its prompt, a reply keeps its lines
 with mock.patch.object(dash, "waiting_term", return_value=({}, {"state": "done", "lastAssistantMessage": "x" * 5000}, "t1", {"tail": ["❯"]})):
     assert dash.ask_user("ws") == {"name": "ws", "question": "x" * 4000, "kind": "prompt", "options": []}  # a chat's reply, in full and with no suggestions
 # a chat's reply ends the agent's turn at its prompt ("done"): only a chat message may go to it, never a plain answer
@@ -469,7 +477,17 @@ with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName":
     _sn = dash.snapshot()
     pk = _sn["pucks"][0]
 assert _sn["scan_started"] is None, "a last.json from before scans kept their start: the page falls back to scanned"
-assert (pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("#23", "github", "queued", "mr_open")
+assert (pk["forge"], pk["mr"]["ref"], pk["mr"]["forge"], pk["state"], pk["steps"][0]) == ("github", "#23", "github", "queued", "mr_open")
+# pre-PR GitHub workspace: puck still carries top-level forge before any PR exists
+_gh_last = (dash.greenlight.STATE / "last.json").read_text()
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [
+    {"id": "w1", "name": "ws-gh-pre", "path": "/nonexistent", "project": "octo/greenlight", "forge": "github", "goal": "Open PR",
+     "mr": None, "next": {"step": "mr_open", "owner": "agent", "action": "open PR"}, "agent": {"state": "none", "type": None, "last": ""}}]}))
+with mock.patch.object(dash, "live_agents", return_value={"w1": ({"displayName": "ws-gh-pre", "worktreeId": "w1", "path": "/nonexistent", "comment": "Open PR",
+                                                                  "branch": "refs/heads/b"}, {})}):
+    _sn_pre = dash.snapshot()
+assert _sn_pre["pucks"][0]["forge"] == "github" and not _sn_pre["pucks"][0]["mr"], "pre-PR puck carries forge"
+(dash.greenlight.STATE / "last.json").write_text(_gh_last)
 # a workspace the scan hasn't seen yet (just created) is a puck at once, with its working agent; every puck carries the ADE's repo name,
 # which the dashboard matches against the picked projects (a window's paths are older than the workspace)
 with mock.patch.object(dash, "live_agents", return_value={
@@ -507,10 +525,10 @@ assert dash.scan_facts()["scanned"] == 0 and dash.scan_facts()["scan_error"]["ts
 (dash.greenlight.STATE / "scan_error.json").write_text(json.dumps({"ts": 2000000000, "started": 1999999990, "msg": "GitLab login expired", "fix": "run glab auth login --hostname gitlab.com, then ↻"}))
 with mock.patch.object(dash, "live_agents", return_value={}):
     _sn_err = dash.snapshot()
-assert _sn_err["scan_error"]["msg"] == "GitLab login expired"
-_last_bak = (dash.greenlight.STATE / "last.json").read_text()
-(dash.greenlight.STATE / "last.json").unlink()
-_sn_first = dash.snapshot()
+    assert _sn_err["scan_error"]["msg"] == "GitLab login expired"
+    _last_bak = (dash.greenlight.STATE / "last.json").read_text()
+    (dash.greenlight.STATE / "last.json").unlink()
+    _sn_first = dash.snapshot()
 assert _sn_first["scanned"] == 0 and _sn_first["pucks"] == [] and _sn_first["scan_error"]["msg"] == "GitLab login expired"
 (dash.greenlight.STATE / "last.json").write_text(_last_bak)
 (dash.greenlight.STATE / "scan_error.json").write_text("{not json")
@@ -589,6 +607,7 @@ assert dash.advice(_r("review", "me", "review it", mr={"pipeline": "success"})).
 assert "replies" in dash.advice(_r("review", "me", "author replied on your threads: re-review"))
 assert "approv" not in dash.advice(_r("merge", "me", "mergeable, nothing blocks it: merge it?")).lower()  # no-approval repo
 assert dash.advice(_r("merge", "me", "mergeable, nothing blocks it: merge it?")).startswith("Nothing blocks it")
+assert dash.advice(_r("merge", "me", "approved and mergeable: merge it?")).startswith("It's approved: merge from here")
 assert "sign off deploy" in dash.advice(_r("deploy", "me", "deploy: x Sign it off?", ["python3", "g.py", "signoff", "p", "1", "deploy"]))
 assert "rebase" in dash.advice(_r("merge", "me", "GitLab needs a rebase to merge (no conflict): rebase it?"))
 assert dash.advice(_r("ci_green", "agent")) == "No agent is on it: run Fix CI."
@@ -643,6 +662,13 @@ assert _t[-1] == {"ade": "native", "project": "r", "name": "a", "path": "/r/a", 
                   "goal": "", "pinned": False, "active": None, "since": None, "created": None,
                   "puck": "r-a", "state": "working", "why": "agent working",
                   "steps": [], "step_index": None, "step": "ci_green", "owner": "agent", "advice": "", "life": {"stage_name": "Review", "sub_name": "Respond"}}, _t[-1]
+# pre-PR GitHub tree item carries forge from scan row before any PR exists
+(dash.greenlight.STATE / "last.json").write_text(json.dumps({"ts": 1, "rows": [{"path": "/r/a", "name": "r-a", "project": "octo/r", "forge": "github",
+    "agent": {"state": "idle"}, "next": {"step": "mr_open", "owner": "agent", "action": ""}}]}))
+with mock.patch.object(dash.ade.get("native"), "call", return_value=_wt):
+    _t_gh = dash.trees()
+(dash.greenlight.STATE / "last.json").write_text(_last)
+assert _t_gh[-1]["forge"] == "github" and "mr" not in _t_gh[-1], _t_gh[-1]
 
 # the workspace menu's Delete: by path, the worktree only; a dirty or unpushed tree (or a pinned one) needs --force, main never goes
 import subprocess as _sp
@@ -873,7 +899,9 @@ r = {"project": "octo/greenlight", "branch": "b", "path": "/w/b", "next": {"owne
      "mr": {"state": "opened", "role": "review", "ref": "!58", "title": "{sha} in a title", "target_branch": "main", "sha": "abc123", "reviewed_sha": None}}
 mv = dash.moves(r)
 assert [m["kind"] for m in mv] == ["review"] and mv[0]["repo"] == "greenlight" and not mv[0]["own"], mv
-assert "abc123" in mv[0]["prompt"] and "none" in mv[0]["prompt"] and "{" not in mv[0]["prompt"].replace("{sha} in a title", "")
+from orch.briefs import TEST_RIG_SAFETY_RULE as _TEST_RIG_SAFETY_RULE
+assert _TEST_RIG_SAFETY_RULE in mv[0]["prompt"]
+assert "abc123" in mv[0]["prompt"] and "none" in mv[0]["prompt"] and "{" not in mv[0]["prompt"].replace("{sha} in a title", "").replace(_TEST_RIG_SAFETY_RULE, "")
 assert "stdlib-only Python" in mv[0]["prompt"] and "`app/dashboard.html`" in mv[0]["prompt"]  # the bundled lifecycle's rules and checklist, filled in
 assert "scripts/checklist.py" in mv[0]["prompt"] and len(mv[0]["prompt"]) < 30_000  # the checklist is a pointer, not 90 KB of items
 gv = dash.settings("prompt-get", "greenlight/verify", "")
@@ -957,7 +985,8 @@ vrow = {**mine, "goal": "Ship feature", "next": {"owner": "agent", "step": "veri
         "mr": {**mine["mr"], "iid": 58, "conflicts": False, "pipeline": "success", "todo_threads": [], "verify": None}}
 vmv = dash.moves(vrow)
 assert [m["kind"] for m in vmv] == ["verify"] and "greenlight.py verify octo/greenlight 58" in vmv[0]["prompt"] and "Ship feature" in vmv[0]["prompt"], vmv
-assert "--sha abc123" in vmv[0]["prompt"] and "{" not in vmv[0]["prompt"].replace("{sha} in a title", ""), vmv[0]["prompt"]  # one pass: the title stays as is
+assert _TEST_RIG_SAFETY_RULE in vmv[0]["prompt"]
+assert "--sha abc123" in vmv[0]["prompt"] and "{" not in vmv[0]["prompt"].replace("{sha} in a title", "").replace(_TEST_RIG_SAFETY_RULE, ""), vmv[0]["prompt"]  # one pass: the title stays as is
 assert vmv[0]["auto"].startswith(dash.AUTO_HEAD + "Run the verification, save its evidence") and "gate push" not in vmv[0]["auto"]
 assert dash.moves({**vrow, "mr": {**vrow["mr"], "verify": {"verdict": "fail", "phase": "fix", "round": 1, "stale": False}}}) == []
 assert dash.moves({**vrow, "mr": {**vrow["mr"], "role": "review"}}) == []
@@ -998,8 +1027,9 @@ _fs = {m["kind"]: m for m in dash.moves(mine, full_send=True)}
 assert _fs["conflicts"]["auto"].startswith(dash.AUTO_HEAD + "OK to git push --force-with-lease") and _fs["ci"]["auto"].startswith(dash.AUTO_HEAD + "You have my OK")
 assert _fs["threads"]["auto"].startswith(dash.AUTO_HEAD + "Push, post your replies")
 assert not any("until I say so" in m["auto"] or "When I say so" in m["auto"] for m in _fs.values() if m["kind"] in ("conflicts", "ci", "threads")), _fs
-# a red job that isn't the diff's: full send may rebase or retry once, where the dashboard's own run may not retry at all
+# a red job that isn't the diff's: full send may merge the target in or retry once, where the dashboard's own run may not retry at all
 assert "retry only the failed jobs, once" in _fs["ci"]["auto"] and "--force-with-lease" in _fs["ci"]["auto"], _fs["ci"]["auto"]
+assert ", merge origin/" in _fs["ci"]["auto"] and ", rebase onto" not in _fs["ci"]["auto"], _fs["ci"]["auto"]  # merging is the default; a rebase is for stacks
 assert "don't retry jobs" not in _fs["ci"]["auto"] and "Retry a flaky job only when I say so" not in _fs["ci"]["auto"]
 _ci = {m["kind"]: m for m in dash.moves(mine)}["ci"]
 assert "retry only the failed jobs" not in str(_ci.get("auto") or "") + _ci["prompt"]
@@ -1065,6 +1095,53 @@ assert json.loads(_lj.read_text())["rows"][0]["mr"]["state"] == "merged"
 assert json.loads(_lj.read_text())["rows"][1]["mr"]["state"] == "merged"
 assert json.loads(_lj.read_text())["scan_id"] not in ("before", "other-merge")
 dash.greenlight.run = _stub_run
+# Expected merge identity drift guard (#1050): reject changed head/MR/project/forge/target/how before running merge
+_exp_row = {**mine, "forge": "gitlab", "mr": {**mine["mr"], "iid": 58, "ref": "!58", "sha": "abc123", "target_branch": "main",
+            "conflicts": False, "pipeline": "success", "todo_threads": []}}
+_lj.write_text(json.dumps({"ts": 1, "rows": [_exp_row]}))
+_good_exp = {"project": _exp_row["project"], "forge": "gitlab", "iid": 58, "ref": "!58", "sha": "abc123", "target": "main", "how": "Squash"}
+_ran_before = len(_ran)
+for _bad_exp in (
+    {**_good_exp, "sha": "oldhead999"},
+    {**_good_exp, "iid": 42, "ref": "!42"},
+    {**_good_exp, "ref": "!99"},
+    {**_good_exp, "project": "acme/other"},
+    {**_good_exp, "forge": "github"},
+    {**_good_exp, "target": "release"},
+    {**_good_exp, "how": "Merge"},
+    {**_good_exp, "iid": True},
+    {k: v for k, v in _good_exp.items() if k != "sha"},  # a confirmation that can't name its head
+    {"_invalid": "invalid merge target payload"},
+    {},
+):
+    _drift = dash.tree_merge("/w/b", expected=_bad_exp)
+    assert "error" in _drift and len(_ran) == _ran_before, (_bad_exp, _drift)
+assert dash.tree_merge("/w/b", expected=_good_exp)["ok"] and len(_ran) == _ran_before + 1
+_ran.pop()
+# CLI `dash.py tree merge` reads expected JSON from stdin and rejects drift or malformed JSON
+import io as _io
+_lj.write_text(json.dumps({"ts": 1, "rows": [_exp_row]}))
+with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps({**_good_exp, "sha": "stalehead"}))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_drift = json.loads(_out.getvalue())
+assert "error" in _cli_drift and "head" in _cli_drift["error"] and len(_ran) == _ran_before
+with mock.patch.object(sys, "stdin", _io.StringIO("{not-json")), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_bad = json.loads(_out.getvalue())
+assert "error" in _cli_bad and len(_ran) == _ran_before
+# Too long is refused, never read as "didn't say" (blank padding hid the rest)
+with mock.patch.object(sys, "stdin", _io.StringIO(" " * 5000 + json.dumps({**_good_exp, "sha": "stalehead"}))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+assert "too large" in json.loads(_out.getvalue())["error"] and len(_ran) == _ran_before
+with mock.patch.object(sys, "stdin", _io.StringIO(json.dumps(_good_exp))), \
+     mock.patch.object(sys, "stdout", _io.StringIO()) as _out:
+    dash._cli_tree(["tree", "merge", "/w/b"])
+    _cli_ok = json.loads(_out.getvalue())
+assert _cli_ok.get("ok") is True and len(_ran) == _ran_before + 1
+_ran.pop()
 # Deploy: a merged MR's step after the merge runs its lifecycle Run command in the worktree, then signs off; a failure signs nothing off
 import tempfile
 _wt = tempfile.mkdtemp()
@@ -1527,8 +1604,11 @@ with mock.patch.object(dash, "answer_batch", return_value={"ok": True, "via": "k
     assert _cli(["answer", "ws", "--batch"], "not json") == {"name": "ws", "error": "no answers to send"}
     assert _cli(["answer", "ws", "--batch"], "[1]") == {"name": "ws", "error": "no answers to send"}
     assert _cli(["answer", "ws", "--batch"], "") == {"name": "ws", "error": "empty answer"}
+    for how in (["--batch"], ["--chat"], []):  # too long is an error, never half an answer
+        assert "too long" in _cli(["answer", "ws", *how], "x" * 200_001)["error"]
 with mock.patch.object(dash, "answer", return_value={"ok": True}) as _an:
     assert _cli(["answer", "ws", "--chat"], "why?") == {"name": "ws", "ok": True} and _an.call_args.kwargs["chat"] is True
+    assert _cli(["answer", "ws"], "y" * 9000)["ok"] and _an.call_args.args[1] == "y" * 9000
 print("ask/answer cli ok")
 
 # `dash.py trees` includes live Basement tmux agent pane states (`panes`) and configured agents, tolerating tmux failures
@@ -1679,7 +1759,7 @@ with mock.patch.object(dash, "live_agents", return_value={"w-ua": ({"displayName
     (dash.greenlight.STATE / "last.json").write_text(json.dumps(_ua_snap))
     try:
         assert dash.snapshot()["pucks"][0]["mr"]["updated_at"] == "2026-11-04T21:09:04Z"
-        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # the Loft's "Shipped lately"
+        assert dash.snapshot()["pucks"][0]["mr"]["merged_at"] == "2026-11-04T20:00:00Z"  # Runway's merged list
     finally:
         (dash.greenlight.STATE / "last.json").write_text(_ua_bak)
 print("dash usage integration ok")
@@ -1732,10 +1812,12 @@ with tempfile.TemporaryDirectory() as _sd:
     _agy_home.mkdir()
     _adb = sqlite3.connect(_agy_home / "conversation_summaries.db")
     _adb.execute("create table conversation_summaries (conversation_id TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)")
+    def _agy_ts(dt):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_now - dt))
     _adb.execute("insert into conversation_summaries values (?, ?, ?, ?)",
-                 ("55555555-5555-5555-5555-555555555555", json.dumps([Path(_w_agy).as_uri()]), "2026-11-27T12:00:00Z", ""))
+                 ("55555555-5555-5555-5555-555555555555", json.dumps([Path(_w_agy).as_uri()]), _agy_ts(3600), ""))
     _adb.execute("insert into conversation_summaries values (?, ?, ?, ?)",
-                 ("66666666-6666-6666-6666-666666666666", json.dumps([Path(_w_agy).as_uri()]), "2026-11-27T13:00:00Z", "55555555-5555-5555-5555-555555555555"))
+                 ("66666666-6666-6666-6666-666666666666", json.dumps([Path(_w_agy).as_uri()]), _agy_ts(1800), "55555555-5555-5555-5555-555555555555"))
     _adb.commit()
     _adb.close()
 
@@ -1835,7 +1917,7 @@ with tempfile.TemporaryDirectory() as _sd:
     # Regression 4: active gemini/codex agent must never cross-match a stale Claude session; remote nativeHost=False skips local disk/bin;
     # non-array JSON in agy workspace_uris must not crash
     _adb2 = sqlite3.connect(_agy_home / "conversation_summaries.db")
-    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", "2026-11-27T14:00:00Z", ""))
+    _adb2.execute("insert into conversation_summaries values (?, ?, ?, ?)", ("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee", "null", _agy_ts(900), ""))
     _adb2.commit()
     _adb2.close()
     _up = [
@@ -2177,6 +2259,13 @@ try:
          mock.patch.object(dash.placement, "machines", return_value={}):
         _cap_snap = dash.snapshot()
     assert _cap_snap.get("max_concurrent_agents") == 4, _cap_snap
+    assert "merged" not in _cap_snap
+    (dash.greenlight.STATE / "merged.json").write_text(json.dumps({"rows": [{"name": "gone", "mr": {"iid": 1, "state": "merged"}}]}))
+    with mock.patch.object(dash, "live_agents", return_value={"rs-1": ({**_rs_wt, "agents": []}, {})}), \
+         mock.patch.object(dash.blocking, "cached", return_value={}), \
+         mock.patch.object(dash.placement, "machines", return_value={}):
+        assert [r["name"] for r in dash.snapshot()["merged"]] == ["gone"]  # a cleaned-up workspace's change, for Runway
+    (dash.greenlight.STATE / "merged.json").unlink()
     _st = _ds.stream_state()
     _f1 = _ds.encode_delta_frame(_cap_snap, _st)
     assert _f1["kind"] == "full" and _f1.get("max_concurrent_agents") == 4

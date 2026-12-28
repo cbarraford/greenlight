@@ -16,6 +16,7 @@ from typing import Any
 
 from _gl import config_store as _config_store
 from _gl.tmux_screen import PathOwners
+from harnesses.claude import project_folder
 
 _LAZY_MODS = frozenset({"diag", "external", "greenlight", "harness", "last_agent", "subscriptions"})
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -152,7 +153,7 @@ def _path_alias_map(paths: set[str]) -> dict[str, str]:
 def _claude_latest_session(path: str, cutoff: float, projects: Path) -> tuple[float, str] | None:
     best: tuple[float, str] | None = None
     for variant in _path_variants(path):
-        proj = projects / re.sub(r"[^A-Za-z0-9]", "-", variant)
+        proj = projects / project_folder(variant)
         try:
             with os.scandir(proj) as it:
                 for ent in it:

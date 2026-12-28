@@ -42,6 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import attach
 import bins
 import diag
@@ -49,6 +50,7 @@ import harness_limits
 import harness_models
 import phone_origin
 import subscriptions
+import update
 import worktree_trust
 from _gl import config_store as _gl_config_store, harnesses_gen, paths as _gl_paths
 from _gl.state_io import write_private_atomic as _write_private_atomic
@@ -60,6 +62,7 @@ from harness_limits import (
     USAGE_STALE as USAGE_STALE,
     _window_applies as _window_applies,
     clear_limit as clear_limit,
+    cli_never_ran as cli_never_ran,
     emit_fallback as emit_fallback,
     effective_model as effective_model,
     fallback_reason as fallback_reason,
@@ -155,7 +158,8 @@ def route(model, default="claude"):
 
 
 def conf(name):
-    return (CONFIG.get("harnesses") or {}).get(name) or {}
+    c = (CONFIG.get("harnesses") or {}).get(name)
+    return c if isinstance(c, dict) else {}  # a hand-edited "codex": true mustn't take the board down
 
 
 def binary(name):
@@ -185,18 +189,20 @@ def _read_cli_caps() -> dict[str, bool]:
 
 
 @functools.lru_cache(maxsize=8)
-def _takes_flag(b, flag):
-    """Whether the CLI at `b` lists `flag` in its --help (cached on disk by binary mtime+size)."""
-    key = _cli_cap_key(b, flag)
-    caps = _read_cli_caps() if key else {}
-    if key and isinstance(caps.get(key), bool):
+def _takes_flag(b, flag, sub=""):
+    """Whether the CLI at `b` (or its subcommand `sub`) lists `flag` in its --help (cached on disk by binary mtime+size)."""
+    key = _cli_cap_key(b, f"{sub} {flag}" if sub else flag)
+    if not key:
+        return False
+    caps = _read_cli_caps()
+    if isinstance(caps.get(key), bool):
         return caps[key]
     try:
-        res = subprocess.run([b, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
+        res = subprocess.run([b, *([sub] if sub else []), "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
     supported = flag in (res.stdout or "")
-    if key and (res.returncode == 0 or supported):
+    if res.returncode == 0 or supported:
         caps[key] = supported
         if len(caps) > 64:
             caps = dict(list(caps.items())[-32:])
@@ -291,12 +297,14 @@ def argv(name, text, model=None, effort=None, sid=None, system=None, stream=Fals
                *opt("--append-system-prompt", system),
                *(["--system-prompt-snapshot", "off"] if system and sid and system_follows_resume(name) else []),  # resumes only: no probe for a fresh call
                *opt("--model", model), *opt("--effort", effort), *opt("--resume", sid),
-               *(["--settings", json.dumps(settings)] if settings and tools else []),
+               *(["--settings", json.dumps(_with_claude_rm_guard(settings))] if tools else []),
                *(["--allowedTools", *allow] if allow and tools else [])]  # last: it takes every argument after it
     elif name == "codex":
         eff = codex_effort(model, effort)
+        # Codex 0.180 warns on every run that the -c form is deprecated; older ones have no --effort
+        effort_args = [] if not eff else ["--effort", eff] if _takes_flag(b, "--effort <", "exec") else ["-c", f"model_reasoning_effort={eff}"]
         cmd = [b, "exec", *(["resume", sid] if sid else []), "--skip-git-repo-check", *perms, *(["--json"] if stream else []),
-               *opt("-m", model), *opt("-c", eff and f"model_reasoning_effort={eff}"),
+               *opt("-m", model), *effort_args,
                *[f"--image={p}" for p in images or ()], "-"]  # --image=: its bare form takes every argument after it
     elif name == "opencode":
         cmd = [b, "run", *perms, *(["--format", "json"] if stream else []), *opt("-m", model), *opt("--variant", effort), *opt("-s", sid)]
@@ -337,24 +345,51 @@ def ask_hook(name):
     return ["--settings", _hook_settings(conf(name).get("bypass") is True)]
 
 
+def _claude_rm_guard_hook(hook: str | None = None) -> dict[str, Any]:
+    """PreToolUse Bash hook blocking recursive rm on ~/.greenlight, unguarded variable paths, and root paths.
+
+    Fails open only if the script file was removed (a missing checkout must not wedge every Bash call with exit 2);
+    a live script's exit 2 denial is preserved via `exec`.
+    """
+    path = hook or str(update.stable_script("agent_hook.py", __file__))
+    cmd = shlex.join(["sh", "-c", 'if [ -f "$1" ]; then exec python3 "$1" --claude-guard-rm; fi', "_", path])
+    return {"type": "command", "command": cmd}
+
+
+def _with_claude_rm_guard(settings: Mapping[str, Any] | None, *, hook: str | None = None) -> dict[str, Any]:
+    """Merge the PreToolUse Bash rm-guard hook into Claude's `--settings` without mutating caller state."""
+    merged: dict[str, Any] = dict(settings) if settings else {}
+    hooks = dict(merged.get("hooks") or {})
+    pre = list(hooks.get("PreToolUse") or [])
+    if not any(
+        isinstance(g, dict) and g.get("matcher") == "^Bash$"
+        and any("--claude-guard-rm" in str(h.get("command") or "") for h in (g.get("hooks") or ()) if isinstance(h, dict))
+        for g in pre
+    ):
+        pre.append({"matcher": "^Bash$", "hooks": [_claude_rm_guard_hook(hook)]})
+    hooks["PreToolUse"] = pre
+    merged["hooks"] = hooks
+    return merged
+
+
 @functools.lru_cache(maxsize=2)
 def _hook_settings(bypass: bool) -> str:
     # Only the bypass preference varies. Keep the cached string immutable and each argv fresh.
-    hook = str(Path(__file__).resolve().parent / "agent_hook.py")
+    hook = str(update.stable_script("agent_hook.py", __file__))  # through `current`: this version's folder goes a day after a swap
     # fail open: a stale agent_hook.py without the flag exits 2, which a Stop hook reads as "keep going"
     cmd = shlex.join(["python3", hook, "--claude-stop-ask"]) + " || true"
     def relay(event: str) -> dict[str, Any]:
         command = shlex.join(["python3", hook, "--relay", event])
         return {"type": "command", "command": command + " || true", "timeout": 2}
 
-    settings: dict[str, Any] = {"hooks": {
+    settings: dict[str, Any] = _with_claude_rm_guard({"hooks": {
         "SessionStart": [{"hooks": [relay("start")]}],
         "UserPromptSubmit": [{"hooks": [relay("submit")]}],
         "PermissionRequest": [{"hooks": [relay("permission")]}],
         "PreToolUse": [{"matcher": "^AskUserQuestion$", "hooks": [relay("question")]}],
         "PostToolUse": [{"matcher": "^(Edit|Write|MultiEdit|NotebookEdit)$", "hooks": [relay("edit"), relay("artifact")]}],
         "Stop": [{"hooks": [{"type": "command", "command": cmd}, relay("stop")]}],
-    }}
+    }}, hook=hook)
     if bypass:
         settings["skipDangerousModePermissionPrompt"] = True
     return json.dumps(settings)
@@ -498,6 +533,37 @@ def installed(name):
     return bins.is_executable(b) if os.sep in b else bool(shutil.which(b))
 
 
+def _usable_agents(agents: Any) -> list[str]:
+    if not isinstance(agents, list):
+        return []
+    return [a.strip() for a in agents if isinstance(a, str) and a.strip()]
+
+
+def _installed_first_defaults() -> list[str]:
+    agents = list(DEFAULT_AGENTS)
+    if installed(agents[0]):
+        return agents
+    found = (
+        [a for a in agents[1:] if installed(a)]
+        or [a for a in harnesses_gen.FALLBACK_ORDER if a not in agents and installed(a)]
+    )
+    return found + [a for a in agents if a not in found] if found else agents
+
+
+def _lead_with_installed() -> None:
+    """When `agents` is unset (or has no usable entries) in config.json, put an installed agent first."""
+    agents = CONFIG.get("agents")
+    if not _usable_agents(agents):
+        CONFIG["agents"] = _installed_first_defaults()
+        return
+    if _gl_config_store.has_explicit("agents") or agents != list(DEFAULT_AGENTS):
+        return
+    CONFIG["agents"] = _installed_first_defaults()
+
+
+_lead_with_installed()  # once per process: the lists the pages and dispatch read need no lookup of their own
+
+
 def _probe_login(name: str, env: Mapping[str, str] | None = None) -> bool:
     # A fallback probe also runs before the primary starts. Bound its cost, and
     # keep all output private (login status can print part of an API key).
@@ -550,6 +616,9 @@ def agy_home(env=None) -> Path:
     """Directory holding Antigravity CLI state and OAuth credentials."""
     src = os.environ if env is None else env
     return Path(src.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
+
+
+LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
 
 
 def unavailable(name: str, sub: str = "default") -> str | None:
@@ -899,6 +968,20 @@ def subscription_eligible(
     return eligible(expanded, record=record, local=local)
 
 
+def none_ready(skips: Sequence[str]) -> str:
+    """eligible()'s reasons, when nothing is left to launch, as a sentence for a person: who to sign in, on this machine."""
+    why: dict[str, list[str]] = {}
+    for skip in skips:
+        who, _, reason = skip.rstrip(")").rpartition(" (")
+        name = subscriptions.label(who.partition(":")[0])
+        if name not in why.setdefault(reason, []):
+            why[reason].append(name)
+    missing = why.pop("missing", [])  # left out while another agent is a sign-in or a reset away
+    words = {"auth": "not signed in (run it once in a terminal on that machine)", "cooldown": "out of quota", "usage_cap": "out of quota"}
+    said = [f"{', '.join(names)}: {words.get(reason, reason)}" for reason, names in why.items()]
+    return "No agent can start. " + "; ".join(said or [f"{', '.join(missing) or 'none'}: not installed"])
+
+
 def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
     ready, skipped = order_by_availability(chain)
     if ready and chain[0] in skipped:
@@ -1026,7 +1109,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
-    providers on usage/rate limits, auth errors, or missing binaries. "" when it fails.
+    providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
@@ -1079,7 +1162,7 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             clear_limit(keyed, m, started=started)
             return ans
         combined = failure_text(h, p, timed=True)
-        why = fallback_reason(combined)
+        why = fallback_reason(combined, returncode=p.returncode, stdout=p.stdout)
         if why == "rate_limit":
             record_limit(keyed, combined, model=m)
             ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])

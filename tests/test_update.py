@@ -1,4 +1,5 @@
 """Tests for scripts/update.py: versioned backend installs, the locked swap, smoke rollback, adopt, and the scheduler path."""
+import contextlib
 import fcntl
 import io
 import json
@@ -6,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tarfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -457,8 +459,551 @@ def test_auto_tick_starts_a_deploy_at_most_every_ten_minutes(env, monkeypatch):
     started = []
     monkeypatch.setattr(auto, "STATE", env["gl"])
     monkeypatch.setattr(auto.subprocess, "Popen", lambda argv, **k: started.append(argv))
-    assert auto.deploy_copy(now=time.time()) is False  # off without the setting
+    assert auto.deploy_copy(now=time.time()) is False  # off without config.json, and logs no failure
+    assert not (env["gl"] / "diag" / "events.jsonl").exists()
     (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": "/src"}}))
     assert auto.deploy_copy(now=time.time()) is True and started[-1][-1] == "deploy"
     assert auto.deploy_copy(now=time.time()) is False  # within DEPLOY_EVERY of the last one
     assert auto.deploy_copy(now=time.time() + auto.DEPLOY_EVERY + 1) is True
+
+
+def test_a_git_that_hangs_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
+    def slow(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 120)
+    monkeypatch.setattr(update.subprocess, "run", slow)
+    with pytest.raises(update.UpdateError, match="git fetch took over 2 minutes"):
+        update._git(tmp_path, "fetch", "-q", "origin")
+
+
+def test_doctor_says_when_the_checkout_cannot_update_itself(git_skill, monkeypatch):
+    def doctor_self_update(quick=False):
+        d = diag.with_fixes(diag.doctor(quick=quick))
+        chk = next((c for c in d["checks"] if c["check"] == "self_update"), None)
+        return chk, d.get("fixes", {}).get("self_update")
+
+    # isolate unrelated forge/agent/ios subprocesses while running the real diag.doctor() path
+    monkeypatch.setattr(diag.bins, "find", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_agents", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_ade", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_driver", lambda *_a, **_k: None)
+    monkeypatch.setattr(diag, "_doctor_ios", lambda *_a, **_k: None)
+    _origin, skill = git_skill
+    assert doctor_self_update(quick=True) == (None, None)  # quick skips self_update
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": True, "state": "ok"} and fix is None
+    (skill / "SKILL.md").write_text("mine\n")
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "dirty"} and "stash" in fix
+    _git_at(skill, "commit", "-qam", "mine")
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "diverged"} and "fast-forward" in fix
+    _git_at(skill, "checkout", "-q", "-b", "side")
+    chk, fix = doctor_self_update()
+    assert chk == {"check": "self_update", "ok": False, "state": "branch"} and "self_update.ref" in fix
+    # git checkout pointing at a different source checkout
+    other = skill.parent / "other-checkout"
+    other.mkdir()
+    for elsewhere in (other, _origin):
+        (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": str(elsewhere)}}))
+        chk, fix = doctor_self_update()
+        assert chk == {"check": "self_update", "ok": False, "state": "other_checkout"} and "self_update.source" in fix
+    (diag.home() / "config.json").unlink()
+    assert doctor_self_update() == (None, None)  # self_update is off
+
+
+def test_doctor_self_update_copy_errors_and_other_install_modes(env):
+    origin = _source_repo(env["tmp"] / "origin")
+    _git_at(origin, "branch", "-M", "main")
+    src = env["tmp"] / "src"
+    subprocess.run(["git", "clone", "-q", str(origin), str(src)], check=True)
+    # copy install (a real directory with VERSION and no .git)
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("00000000\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "origin/main"}}))
+    assert update.self_update_status() == "ok"
+    # malformed refs beginning with '-' or ranges must fail rather than report ok
+    for bad_ref in ("--bad", "-bad", "HEAD..HEAD", "origin/no-such-branch"):
+        (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": bad_ref}}))
+        assert update.self_update_status() == "git", bad_ref
+    # missing source directory
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(env["tmp"] / "missing")}}))
+    assert update.self_update_status() == "git"
+    # restore valid config and exercise versions / link / none install layouts
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "origin/main"}}))
+    shutil.rmtree(env["skill"])
+    assert update.self_update_status() == "none"
+    external = env["tmp"] / "external-skill"
+    external.mkdir()
+    env["skill"].symlink_to(external)
+    assert update.self_update_status() == "link"
+    env["skill"].unlink()
+    v1 = env["gl"] / "code" / "versions" / "1.0.0"
+    v1.mkdir(parents=True)
+    (env["gl"] / "code" / "current").symlink_to(v1)
+    env["skill"].symlink_to(env["gl"] / "code" / "current")
+    assert update.self_update_status() == "versions"
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": "~no-such-user-here/skill"}}))
+    assert update.self_update_status() == "versions"  # the install's kind comes first, whatever the source says
+
+
+def test_doctor_self_update_records_unexpected_errors(monkeypatch):
+    monkeypatch.setattr(update, "self_update_status", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    got = []
+    diag._doctor_self_update(lambda name, ok, **kw: got.append({"check": name, "ok": ok, **kw}))
+    assert got == [{"check": "self_update", "ok": None, "err": "RuntimeError"}]
+
+
+def test_doctor_reports_a_deploy_that_failed_until_one_works(git_skill):
+    origin, skill = git_skill
+    _commit(origin, "theirs\n", "incoming")
+    (skill / "incoming").write_text("mine\n")  # untracked, so only the merge itself can tell
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed" and (skill / "incoming").read_text() == "mine\n"
+    (skill / "incoming").unlink()
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+    _git_at(skill, "remote", "set-url", "origin", str(origin) + "-gone")
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    assert update.self_update_status() == "deploy_failed"
+    # a failure under another setting says nothing about this one
+    (diag.home() / "deploy.json").write_text(json.dumps({"source": "/elsewhere", "ref": "origin/main", "failed": "git"}))
+    assert update.self_update_status() == "ok"
+    (diag.home() / "deploy.json").write_text("[")
+    assert update.self_update_status() == "ok"
+
+
+def test_a_busy_tick_keeps_the_last_deploy_outcome(git_skill, monkeypatch):
+    def fails(reason):
+        def _deploy(*_a):
+            raise update.UpdateError(reason)
+        monkeypatch.setattr(update, "_deploy", _deploy)
+        with pytest.raises(update.UpdateError):
+            update.deploy(wait=1)
+        return update.self_update_status()
+
+    assert fails("busy") == "ok"
+    assert fails("smoke") == "deploy_failed"
+    assert fails("busy") == "deploy_failed"
+
+
+def test_doctor_names_a_ref_with_no_remote_and_a_source_it_cannot_resolve(git_skill):
+    _origin, skill = git_skill
+    for source, ref, state in ((str(skill), "main", "no_remote"), ("~no-such-user-here/skill", "origin/main", "git"),
+                               ("a\0b", "origin/main", "git")):
+        (diag.home() / "config.json").write_text(json.dumps({"self_update": {"source": source, "ref": ref}}))
+        assert update.self_update_status() == state, source
+
+
+def test_a_skipped_deploy_keeps_an_earlier_failure(git_skill):
+    origin, skill = git_skill
+    _commit(origin, "theirs\n", "incoming")
+    (skill / "incoming").write_text("mine\n")
+    with pytest.raises(update.UpdateError):
+        update.deploy(wait=1)
+    skill_md = (skill / "SKILL.md").read_text()
+    (skill / "SKILL.md").write_text("an edit\n")
+    assert update.deploy(wait=1)["did"] == "skip" and update.self_update_status() == "dirty"
+    (skill / "SKILL.md").write_text(skill_md)  # the edit is gone; the untracked file still blocks every update
+    assert update.self_update_status() == "deploy_failed"
+
+
+def test_doctor_reports_a_copy_whose_deploy_fails(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    (env["skill"] / "VERSION").write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real = shutil.copytree
+
+    def partly(*a, **k):  # copytree goes on past a file it can't write, and raises at the end
+        real(*a, **k)
+        raise shutil.Error([("a", "b", "Permission denied")])
+
+    monkeypatch.setattr(update.shutil, "copytree", partly)
+    for _ in range(2):  # the next tick tries again: a half-written copy is never "current"
+        with pytest.raises(shutil.Error):
+            update.deploy(wait=1)
+        assert update.self_update_status() == "deploy_failed"
+    # neither the old version nor the new: a tick that waited for the lock must not run its old code over these files
+    assert (env["skill"] / "VERSION").read_text().startswith("partial-")
+    monkeypatch.setattr(update.shutil, "copytree", real)
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+
+    # back to the version it had before a failed update: the files are put back, not taken as already there
+    before = (env["skill"] / "SKILL.md").read_text()
+    good = _git_at(src, "rev-parse", "HEAD")
+    _commit(src, "# broken update\n")
+    monkeypatch.setattr(update.shutil, "copytree", partly)
+    with pytest.raises(shutil.Error):
+        update.deploy(wait=1)
+    assert (env["skill"] / "SKILL.md").read_text() == "# broken update\n"
+    monkeypatch.setattr(update.shutil, "copytree", real)
+    _git_at(src, "reset", "-q", "--hard", good)
+    assert update.deploy(wait=1)["did"] == "deployed" and (env["skill"] / "SKILL.md").read_text() == before
+
+
+def test_a_copy_whose_version_cannot_be_written_is_tried_again(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    ver = env["skill"] / "VERSION"
+    ver.write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real = Path.write_text
+
+    def full(self, *a, **k):
+        if self.parent == env["skill"]:
+            self.touch()  # opened, then the disk is full: what a plain write leaves is an empty file
+            os.truncate(self, 0)
+            raise OSError(28, "No space left on device")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "write_text", full)
+    with pytest.raises(OSError, match="No space"):
+        update.deploy(wait=1)
+    monkeypatch.setattr(Path, "write_text", real)
+    assert ver.read_text() == "0ld0ld0\n" and [p.name for p in env["skill"].iterdir()] == ["VERSION"]
+    ver.write_text("")  # an empty one, left by a crash, is no version at all
+    assert update.deploy(wait=1)["did"] == "deployed" and ver.read_text().strip() == _git_at(src, "rev-parse", "--short=8", "HEAD")
+
+
+def test_doctor_reports_a_copy_left_partial_with_no_failure_recorded(env, monkeypatch):
+    src = _source_repo(env["tmp"] / "src")
+    env["skill"].mkdir(parents=True)
+    ver = env["skill"] / "VERSION"
+    ver.write_text("0ld0ld0\n")
+    (env["gl"] / "config.json").write_text(json.dumps({"self_update": {"source": str(src), "ref": "HEAD"}}))
+    real_copy, real_write = shutil.copytree, Path.write_text
+
+    def copy_fails(*_a, **_k):
+        assert ver.read_text().startswith("partial-") and update.self_update_status() == "ok"  # still copying: nothing failed yet
+        raise PermissionError(13, "the copy's own error")
+
+    def write_text(self, *a, **k):
+        if self.parent == env["gl"]:
+            self.touch()
+            raise OSError(28, "No space left on device")
+        return real_write(self, *a, **k)
+
+    monkeypatch.setattr(update.shutil, "copytree", copy_fails)
+    monkeypatch.setattr(Path, "write_text", write_text)  # the outcome can't be written either
+    with pytest.raises(PermissionError, match="the copy's own error"):
+        update.deploy(wait=1)
+    monkeypatch.setattr(Path, "write_text", real_write)
+    monkeypatch.setattr(update.shutil, "copytree", real_copy)
+    assert not [p.name for p in env["gl"].iterdir() if "deploy.json" in p.name]
+    died = time.time() - 120
+    os.utime(ver, (died, died))
+    assert ver.read_text().startswith("partial-") and update.self_update_status() == "deploy_failed"
+    with pytest.raises(update.UpdateError, match="partial"):  # nor does it become a version of its own
+        update.adopt(wait=1)
+    assert update.managed() == "copy" and not update.versions_dir().exists()
+    assert update.deploy(wait=1)["did"] == "deployed" and update.self_update_status() == "ok"
+
+
+def test_adopt_reads_the_version_a_deploy_left_while_it_waited(env, monkeypatch):
+    backend(env["skill"], "0.9.0")
+    shutil.rmtree(env["skill"] / ".git")
+    ver, real, left = env["skill"] / "VERSION", update.drained, "partial-abc"
+
+    @contextlib.contextmanager
+    def after_a_deploy(wait):
+        ver.write_text(left)  # what the deploy that held the lock left behind
+        with real(wait):
+            yield
+
+    monkeypatch.setattr(update, "drained", after_a_deploy)
+    with pytest.raises(update.UpdateError, match="partial"):
+        update.adopt(wait=1)
+    assert update.managed() == "copy" and not update.versions_dir().exists()
+    left = "0.9.1"  # one that finished: its files go under its own version
+    assert update.adopt(wait=1)["current"] == "0.9.1"
+
+
+def _run_contended_swap(monkeypatch, first_fn, second_fn, pause_ver: str, watch_ver: str):
+    """Run first_fn, pause it inside smoke() for pause_ver, then start second_fn and collect both outcomes."""
+    in_smoke = threading.Event()
+    release_smoke = threading.Event()
+    second_pointed = threading.Event()
+    second_settled = threading.Event()  # it waits for a lock, moved `current`, or ended
+    second_done = threading.Event()
+    real_smoke, real_point, real_flock = update.smoke, update._point, update._flock_until
+
+    def hooked_smoke(root: Path) -> str | None:
+        if root.name == pause_ver:
+            in_smoke.set()
+            release_smoke.wait(timeout=10)
+        return real_smoke(root)
+
+    def hooked_point(ver: str) -> None:
+        real_point(ver)
+        if ver == watch_ver:
+            second_pointed.set()
+            second_settled.set()
+
+    def hooked_flock(fh, deadline: float) -> None:
+        try:
+            real_flock(fh, 0)
+        except update.UpdateError:
+            second_settled.set()
+            real_flock(fh, deadline)
+
+    monkeypatch.setattr(update, "_flock_until", hooked_flock)
+    monkeypatch.setattr(update, "smoke", hooked_smoke)
+    monkeypatch.setattr(update, "_point", hooked_point)
+
+    res: dict[str, tuple[object, BaseException | None]] = {}
+
+    def run_one(key: str, fn, done: threading.Event | None = None) -> None:
+        try:
+            res[key] = (fn(), None)
+        except BaseException as exc:  # noqa: BLE001 - capture any failure for the caller
+            res[key] = (None, exc)
+        finally:
+            if done is not None:
+                done.set()
+                second_settled.set()
+
+    t1 = threading.Thread(target=run_one, args=("first", first_fn))
+    t2 = threading.Thread(target=run_one, args=("second", second_fn, second_done))
+    t1.start()
+    try:
+        assert in_smoke.wait(timeout=5), f"{pause_ver} never reached smoke()"
+        t2.start()
+        # If second_fn is not serialized behind first_fn, let it finish before releasing first_fn's smoke
+        # so the bad interleaving always happens, however slow the machine is.
+        assert second_settled.wait(timeout=10), "the second update neither waited, moved `current` nor ended"
+        interleaved = second_pointed.is_set()
+        if interleaved:
+            second_done.wait(timeout=10)
+    finally:  # neither may outlive the test: they would go on in the real home
+        release_smoke.set()
+        for t in (t1, t2):
+            if t.ident is not None:
+                t.join(timeout=15)
+    assert not t1.is_alive() and not t2.is_alive()
+    return res["first"], res["second"], interleaved
+
+
+def test_failed_swap_cannot_undo_competing_successful_swap(env, monkeypatch):
+    installed(env, "1.0.0")
+    installed(env, "1.1.0", broken=True)
+    installed(env, "1.2.0")
+    assert update.swap("1.0.0", wait=1)["ok"]
+
+    (out1, err1), (out2, err2), interleaved = _run_contended_swap(
+        monkeypatch,
+        lambda: update.swap("1.1.0", wait=10),
+        lambda: update.swap("1.2.0", wait=10),
+        pause_ver="1.1.0",
+        watch_ver="1.2.0",
+    )
+
+    assert out1 is None and isinstance(err1, update.UpdateError)
+    assert (err1.reason, str(err1)) == ("smoke_failed", "compile")
+    assert err2 is None and isinstance(out2, dict)
+    assert (out2["ok"], out2["current"], out2["previous"]) == (True, "1.2.0", "1.0.0")
+    assert update.active() == "1.2.0"
+    assert update.status()["previous"] == "1.0.0"
+    assert not interleaved
+    # Rollback history must point to valid 1.0.0, never broken 1.1.0.
+    back = update.rollback(wait=1)
+    assert (back["ok"], back["current"], back["previous"]) == (True, "1.0.0", "1.2.0")
+    assert update.active() == "1.0.0"
+
+
+@pytest.mark.parametrize("second_fresh", [False, True])
+def test_failed_first_install_cannot_unlink_competing_successful_swap(env, monkeypatch, second_fresh):
+    installed(env, "1.1.0", broken=True)
+    installed(env, "1.2.0")
+
+    (out1, err1), (out2, err2), interleaved = _run_contended_swap(
+        monkeypatch,
+        lambda: update.swap("1.1.0", wait=10, fresh=True),
+        lambda: update.swap("1.2.0", wait=10, fresh=second_fresh),
+        pause_ver="1.1.0",
+        watch_ver="1.2.0",
+    )
+
+    assert out1 is None and isinstance(err1, update.UpdateError)
+    assert (err1.reason, str(err1)) == ("smoke_failed", "compile")
+    assert err2 is None and isinstance(out2, dict)
+    assert (out2["ok"], out2["current"], out2["previous"]) == (True, "1.2.0", None)
+    assert update.active() == "1.2.0"
+    assert update.status()["previous"] is None
+    assert not interleaved
+
+
+def test_unexpected_smoke_exception_restores_previous_and_releases_lock(env, monkeypatch):
+    installed(env, "1.0.0")
+    installed(env, "1.1.0")
+    assert update.swap("1.0.0", wait=1)["ok"]
+    real_smoke = update.smoke
+    monkeypatch.setattr(update, "smoke", lambda _root: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        update.swap("1.1.0", wait=1)
+    assert update.active() == "1.0.0"
+    monkeypatch.setattr(update, "smoke", real_smoke)
+    assert update.swap("1.1.0", wait=1)["current"] == "1.1.0"
+
+
+def test_competing_successful_swaps_serialize_cleanly(env, monkeypatch):
+    installed(env, "1.0.0")
+    installed(env, "1.1.0")
+    installed(env, "1.2.0")
+    assert update.swap("1.0.0", wait=1)["ok"]
+
+    (out1, err1), (out2, err2), interleaved = _run_contended_swap(
+        monkeypatch,
+        lambda: update.swap("1.1.0", wait=10),
+        lambda: update.swap("1.2.0", wait=10),
+        pause_ver="1.1.0",
+        watch_ver="1.2.0",
+    )
+
+    assert not interleaved
+    assert err1 is None and isinstance(out1, dict)
+    assert (out1["current"], out1["previous"]) == ("1.1.0", "1.0.0")
+    assert err2 is None and isinstance(out2, dict)
+    assert (out2["current"], out2["previous"]) == ("1.2.0", "1.1.0")
+    assert update.active() == "1.2.0"
+    assert update.status()["previous"] == "1.1.0"
+    st = update.read_json(update.state_file(), {})
+    assert set(st["retired"]) == {"1.0.0", "1.1.0"}
+    back = update.rollback(wait=1)
+    assert (back["current"], back["previous"]) == ("1.1.0", "1.2.0")
+
+
+def test_rollback_waits_for_in_progress_swap_and_reads_fresh_previous(env, monkeypatch):
+    installed(env, "1.0.0")
+    installed(env, "1.1.0")
+    installed(env, "1.2.0")
+    assert update.swap("1.0.0", wait=1)["ok"]
+    assert update.swap("1.1.0", wait=1)["ok"]
+
+    (out1, err1), (out2, err2), interleaved = _run_contended_swap(
+        monkeypatch,
+        lambda: update.swap("1.2.0", wait=10),
+        lambda: update.rollback(wait=10),
+        pause_ver="1.2.0",
+        watch_ver="1.0.0",
+    )
+
+    assert not interleaved
+    assert err1 is None and isinstance(out1, dict)
+    assert (out1["current"], out1["previous"]) == ("1.2.0", "1.1.0")
+    assert err2 is None and isinstance(out2, dict)
+    assert (out2["current"], out2["previous"]) == ("1.1.0", "1.2.0")
+    assert update.active() == "1.1.0"
+    assert update.status()["previous"] == "1.2.0"
+
+
+def test_update_lock_is_bounded_and_does_not_block_smoke_or_ticks(env, monkeypatch):
+    installed(env, "1.0.0")
+    installed(env, "1.1.0")
+    assert update.swap("1.0.0", wait=1)["ok"]
+    in_smoke = threading.Event()
+    release_smoke = threading.Event()
+    real_smoke = update.smoke
+    tick_lock_free_during_smoke: list[bool] = []
+
+    def hooked_smoke(root: Path) -> str | None:
+        if root.name == "1.1.0":
+            # Subprocesses and orchestrator ticks must not be locked out during smoke.
+            with open(env["gl"] / "orchestrate.lock", "w") as lk:
+                try:
+                    fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    tick_lock_free_during_smoke.append(True)
+                    fcntl.flock(lk, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    tick_lock_free_during_smoke.append(False)
+            in_smoke.set()
+            release_smoke.wait(timeout=10)
+        return real_smoke(root)
+
+    monkeypatch.setattr(update, "smoke", hooked_smoke)
+    first_res: list[dict] = []
+    t = threading.Thread(target=lambda: first_res.append(update.swap("1.1.0", wait=10)))
+    t.start()
+    try:
+        assert in_smoke.wait(timeout=5)
+        t0 = time.monotonic()
+        with pytest.raises(update.UpdateError) as e:
+            update.swap("1.0.0", wait=0.2)
+        assert e.value.reason == "busy" and time.monotonic() - t0 >= 0.18
+        with pytest.raises(update.UpdateError) as e2:
+            update.rollback(wait=0.1)
+        assert e2.value.reason == "busy"
+    finally:
+        release_smoke.set()
+        t.join(timeout=15)
+
+    assert tick_lock_free_during_smoke == [True]
+    assert first_res and first_res[0]["current"] == "1.1.0"
+    assert update.active() == "1.1.0"
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_failed_first_install_is_undone_while_a_tick_runs(env, monkeypatch, crash):
+    installed(env, "1.0.0", broken=True)
+    installed(env, "1.1.0")
+    real_smoke = update.smoke
+    with open(env["gl"] / "orchestrate.lock", "w") as tick:
+
+        def smoke_then_tick(root: Path) -> str | None:
+            why = real_smoke(root)
+            fcntl.flock(tick, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a tick starts during the smoke test and outlasts the wait
+            if crash:
+                raise RuntimeError("boom")
+            return why
+
+        monkeypatch.setattr(update, "smoke", smoke_then_tick)
+        with pytest.raises(RuntimeError if crash else update.UpdateError) as e:
+            update.swap("1.0.0", wait=0.2, fresh=True)
+        assert str(e.value) == ("boom" if crash else "compile")
+        assert update.active() is None
+    monkeypatch.setattr(update, "smoke", real_smoke)
+    assert update.swap("1.1.0", wait=1, fresh=True)["current"] == "1.1.0"  # the retry isn't refused as already_installed
+
+
+def test_adopt_waits_for_a_running_update(env):
+    s = env["skill"]
+    (s / "scripts").mkdir(parents=True)
+    (s / "VERSION").write_text("0.9.0\n")
+    with update.update_lock(time.monotonic() + 1):
+        with pytest.raises(update.UpdateError) as e:
+            update.adopt(wait=0.1)
+        assert e.value.reason == "busy"
+        assert update.managed() == "copy" and not (update.versions_dir() / "0.9.0").exists()
+    assert update.adopt(wait=1)["current"] == "0.9.0"
+
+
+def test_the_scheduler_is_reinstalled_before_another_update_can_start(env, monkeypatch):
+    s = env["skill"]
+    backend(s, "0.9.0")
+    shutil.rmtree(s / ".git")  # a copy, not a checkout
+    installed(env, "1.0.0")
+    held: list[bool] = []
+
+    def hooked() -> str:
+        try:
+            with update.update_lock(time.monotonic()):
+                held.append(False)
+        except update.UpdateError:
+            held.append(True)
+        return "unchanged"
+
+    monkeypatch.setattr(update, "reschedule", hooked)
+    assert update.adopt(wait=1)["scheduler"] == "unchanged"
+    assert update.swap("1.0.0", wait=1)["scheduler"] == "unchanged"
+    assert update.rollback(wait=1)["scheduler"] == "unchanged"
+    assert held == [True] * 3
+
+
+def test_failed_swap_removes_a_current_link_that_named_no_version(env):
+    installed(env, "1.0.0", broken=True)
+    installed(env, "1.1.0")
+    update.current_link().symlink_to(".")
+    with pytest.raises(update.UpdateError, match="compile"):
+        update.swap("1.0.0", wait=1)
+    assert update.active() is None
+    assert update.swap("1.1.0", wait=1, fresh=True)["current"] == "1.1.0"

@@ -122,6 +122,9 @@ private func _stagedUncached(_ s: String) -> Staged {
                   stageOpen: stageOpen?.isEmpty == false ? stageOpen : nil)
 }
 
+/// Chief's [console: @center]: back up to the Center view. No session, path or workspace name starts with @.
+let centerMark = "@center"
+
 /// The forges Greenlight tracks (greenlight.py's forge_project): the only hosts Chief's [open: …] may send the browser to.
 let forgeHosts: Set<String> = ["github.com", "gitlab.com"]
 /// Chief's [open: URL] (or [open: [!3](URL)]) as a URL the browser may open: http(s) on a forge host (or its www.), no user:password@, no odd port; else nil.
@@ -684,7 +687,8 @@ func focusLine(terminal id: Int?, project: String, _ o: [String: Any]) -> String
     let s = { (k: String) in (o[k] as? String).map { String($0.prefix(200)) } ?? "" }
     if id != nil {
         let tab = s("name").isEmpty ? "" : ", on the tab for workspace \(s("name")) (\(s("path"))\(s("mr").isEmpty ? "" : ", \(s("mr"))"))"
-        return "a Basement terminal window" + (project.isEmpty ? "" : " showing \(project)") + tab
+        let at = s("session").isEmpty ? "" : ", in terminal \(s("session"))"
+        return "a Basement terminal window" + (project.isEmpty ? "" : " showing \(project)") + tab + at
     }
     return s("page").isEmpty ? "the dashboard (\(s("view")))" : "the dashboard, with workspace \(s("page")) open"
 }

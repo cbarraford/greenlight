@@ -37,6 +37,19 @@ def test_the_newest_edit_wins_and_the_rest_of_config_stays(home):
     assert [x["away"]["end"] for x in lines] == [420, 480, 300]  # one line for each edit that stood
 
 
+def test_the_same_hours_again_are_kept_but_are_no_news(home):
+    """A Mac whose clock runs ahead answers each outbox line with its edit: that must end, not go round until the clocks meet."""
+    for now in (5000, 5001, 5002):
+        assert away.save(NIGHT | {"at": 5060}, now=now)["at"] == now
+    assert len((home / "outbox.jsonl").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("at", ["yesterday", [1], 9e15, True])
+def test_a_broken_time_in_the_config_gives_way_to_an_edit(home, at):
+    (home / "config.json").write_text(json.dumps({"away": NIGHT | {"at": at}}))
+    assert away.save(NIGHT | {"end": 300}, now=5000) == NIGHT | {"end": 300} == away.load()
+
+
 def test_two_devices_at_once_leave_the_newest():
     with ThreadPoolExecutor(8) as ex:
         list(ex.map(lambda n: away.save(NIGHT | {"at": n, "start": n}), range(1, 25)))

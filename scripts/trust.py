@@ -31,11 +31,12 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ade_common
 import diag
 import phone_origin
 from _gl import paths as _paths
-from _gl import repo_config
+from _gl import repo_config, state_io
 
 
 def _home() -> Path:
@@ -208,6 +209,7 @@ def load():
 
 def _save(repos):
     store = _store()
+    state_io.set_aside(store, lambda d: isinstance(d, dict) and isinstance(d.get("repos"), dict))
     tmp = store.with_name(f".{store.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:

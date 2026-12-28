@@ -9,6 +9,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -101,7 +102,7 @@ def test_validation_env_and_tmux_cmd_splitting(tmp_path):
     assert term_bridge.default_shell({"SHELL": "/usr/bin/fish"}) == "/usr/bin/fish"
     assert term_bridge.default_shell({}) in ("/bin/zsh", "/bin/sh")
     assert term_bridge._run_shell_cmd("/usr/bin/fish", "$1", "echo hi").startswith("exec /bin/sh -c ")
-    assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec /bin/zsh -lic ")
+    assert term_bridge._run_shell_cmd("/bin/zsh", "$1", "echo hi").startswith("exec env DISABLE_AUTO_UPDATE=true /bin/zsh -lic ")
 
     env = term_bridge.build_env({"PATH": "/usr/bin:/bin", "GREENLIGHT_RUN": "leaked-run-id", "TMUX": "outer-client"})
     assert "GREENLIGHT_RUN" not in env and "TMUX" not in env
@@ -1035,8 +1036,8 @@ def test_new_terminals_open_in_their_dir_when_the_servers_own_cwd_is_gone(tmp_pa
         _send_cmd(proc, {"op": "open", "id": "0:3", "session": "mc-run", "cwd": str(ws), "cols": 80, "rows": 24,
                          "run": "pwd -P > ran.txt"})
         assert _opened(proc, "0:3") is False
-        deadline = time.monotonic() + 5.0
-        while not (ws / "ran.txt").is_file() and time.monotonic() < deadline:
+        deadline = time.monotonic() + 30.0  # the shell makes the file before pwd writes to it
+        while not ((ws / "ran.txt").is_file() and (ws / "ran.txt").read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert (ws / "ran.txt").read_text().strip() == want
         assert _pane_cwd(sock, "mc-run", want) == want
@@ -1068,6 +1069,66 @@ def _pane_path(sock: str, session: str) -> str:
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+@pytest.mark.parametrize("shell", ["sh", "bash", "zsh", "csh", "tcsh", "fish"])
+def test_a_pane_command_moves_into_its_folder_in_every_shell(tmp_path, shell):
+    """tmux runs it in the user's own shell. csh and tcsh have no `2>`: they opened every terminal in the home folder."""
+    exe = shutil.which(shell)
+    if not exe:
+        pytest.skip(f"no {shell} here")
+    home, work = tmp_path / "home", tmp_path / "it's a folder"
+    home.mkdir()
+    work.mkdir()
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    for target, lands in ((work, work), (tmp_path / "gone", home)):
+        p = subprocess.run([exe, "-c", term_bridge._in_dir(str(target), "pwd")], env=env, cwd="/", capture_output=True, text=True, timeout=30,
+                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # as tmux does: with it ignored, csh loops
+        assert os.path.realpath(p.stdout.strip()) == os.path.realpath(lands), p.stderr
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="no tmux")
+def test_panes_open_when_the_login_shell_cannot_read_sh(tmp_path):
+    """tmux runs a lone command string through `$SHELL -c`: under xonsh (this stand-in refuses every -c, as it does a POSIX
+    line) a pane, its run and the standby died at once and left greenlight-run files behind."""
+    shell, runs, work = tmp_path / "xonsh", tmp_path / "runs", tmp_path / "it's a folder"
+    runs.mkdir()
+    work.mkdir()
+    shell.write_text('#!/bin/sh\n[ "$1" = -l ] || { echo SyntaxError; exit 1; }\necho "login shell in $PWD"\nexec sleep 60\n')
+    shell.chmod(0o755)
+    sock = f"gl-tb-xonsh-{os.getpid()}"
+    env = {**os.environ, "SHELL": str(shell), "TMPDIR": str(runs), "GREENLIGHT_HOME": str(tmp_path / "gl-home"), "TERM": "xterm-256color"}
+    env.pop("TMUX", None)
+    bridge = term_bridge.TermBridge(socket=sock, in_fd=0, out_fd=1)
+    bridge.env = bridge.pool.env = env
+    tmux = ["tmux", "-L", sock]
+
+    def screen(session: str, want: str) -> str:
+        end, out = time.monotonic() + 15, ""
+        while want not in out and time.monotonic() < end:
+            out = subprocess.run([*tmux, "capture-pane", "-p", "-J", "-t", f"={session}:"], capture_output=True, text=True, timeout=5).stdout
+            time.sleep(0.05)
+        return out
+
+    try:
+        subprocess.run([*tmux, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep", "60"], env=env, check=True, timeout=10)
+        brief = runs / "greenlight-run.x"
+        brief.write_text("echo brief ran")
+        bridge._write_run_file = lambda _run: str(brief)
+        for session, run in (("mc-plain", ""), ("mc-run", "echo brief ran")):
+            argv = bridge._build_launch_argv(session, str(work), run)[0]
+            argv.insert(argv.index("new-session") + 1, "-d")
+            subprocess.run(argv, env=env, check=True, timeout=10)
+            out = screen(session, "login shell in")
+            assert "login shell in" in out and "it's a folder" in out and ("brief ran" in out) == bool(run), out
+        assert list(runs.glob("greenlight-run.*")) == []
+        bridge.pool.warm(str(work))
+        assert bridge.pool.warm_proc is not None and bridge.pool.warm_name
+        bridge.pool.warm_proc.wait(timeout=10)
+        assert "it's a folder" in screen(bridge.pool.warm_name, "login shell in")
+    finally:
+        bridge.pool.cleanup()
+        subprocess.run([*tmux, "kill-server"], capture_output=True, timeout=5)
+
+
 def test_open_from_a_pane_starts_in_its_live_folder(tmp_path):
     """A new tab/split (`from`: the active pane's session) starts where that pane's shell has cd'd to; an unknown session,
     a folder that's gone, or none falls back to the workspace's own folder, including the next standby."""

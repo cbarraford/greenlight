@@ -19,7 +19,7 @@ class FloorWindow: NSWindow {
 extension App {
     // MARK: One window size for every floor (issue 177): Center, the Basement and the Pipe share a frame and a Space
 
-    /// Center's smallest frame: its dashboard, and the chat pane when it's docked. The orb's terminal window has it too.
+    /// Center's smallest frame: its dashboard, and the chat pane when it's docked. The main terminal window has it too.
     var centerMinSize: NSSize { App.centerMinSize(pane: !greenlight.chatOut && !chatHidden) }
     /// A Greenlight Center window's least size: room for the chat pane beside the dashboard while it's there.
     static func centerMinSize(pane: Bool) -> NSSize { NSSize(width: pane ? App.paneMinWidth : 480, height: 520) }
@@ -115,15 +115,15 @@ extension App {
     }
     @objc func exitSharedFullScreen() { fsShare?.host.toggleFullScreen(nil) }
     /// Ordering a full-screen window out would empty its Space: the host stays in it, under its guest.
-    /// ⌃⌥M or ⌘⇧T out of sight. Over Center or the orb's terminal, the app hides (both levels, the Space kept): the
+    /// ⌃⌥M or ⌘⇧T out of sight. Over Center or the Basement, the app hides (both levels, the Space kept): the
     /// full-screen one couldn't be ordered out alone. Over an L1 or a New window, the guest just leaves, as closing it does.
     func hideLevel(_ w: NSWindow) {
         if let sh = fsShare, w === sh.guest || w === sh.host {
             if sh.host === window || sh.host === termWindow { return NSApp.hide(nil) }
-            leaveShare(); stepAside(sh.guest); hideFloaters(); return
+            leaveShare(); stepAside(sh.guest); return
         }
         if w.styleMask.contains(.fullScreen) { return NSApp.hide(nil) }
-        w.orderOut(nil); hideFloaters(); scheduleSessionSave()
+        w.orderOut(nil); scheduleSessionSave()
     }
     /// Ordering a full-screen window out would empty its Space: a host stays in it, under its guest, and any other
     /// full-screen window keeps its own (a New window's floor switch up to Center leaves a full-screen Basement be).
@@ -141,7 +141,6 @@ extension App {
                 pendingRestoreShare = nil
                 joinShare(pending.guest, host: w, restoreFrame: pending.frame)
                 presentWindow(pending.guest)
-                syncOrbs()
             }
             pendingFSHosts.remove(ObjectIdentifier(w))
             if pendingFSHosts.isEmpty {
@@ -173,17 +172,15 @@ extension App {
         preFullScreen[ObjectIdentifier(w)] = nil
         guard let (g, closing, host) = stayOn, host === w else { return }
         stayOn = nil
-        let pair = w === window || w === termWindow  // Center and the orb's terminal are one level at a time; an L1 or a New window stays up
+        let pair = w === window || w === termWindow  // Center and the Basement are one level at a time; an L1 or a New window stays up
         if closing { if pair { w.orderOut(nil) }; return }
         g.setFrame(sharedFrame(w.frame, min: g.minSize, in: w.screen?.visibleFrame), display: false)
         presentWindow(g); if pair { w.orderOut(nil) }
-        syncOrbs()
     }
-    /// The guest's close button. Over Center or the orb's terminal, that level goes too, out of full screen first so its
+    /// The guest's close button. Over Center or the Basement, that level goes too, out of full screen first so its
     /// Space goes with it; over an L1 or a New window, the guest just leaves (as it does off full screen).
     func closeShare(_ w: NSWindow) -> Bool {
         guard let sh = fsShare, sh.guest === w else { return false }
-        hideFloaters()
         if (sh.host === window || sh.host === termWindow) && sh.host.styleMask.contains(.fullScreen) { fsClosing = true; sh.host.toggleFullScreen(nil) }
         else { leaveShare(); stepAside(w); if let l = l1Owning(w) { l.down = w === l.window } }  // a second Center's floor that's left on screen
         scheduleSessionSave()
@@ -201,7 +198,7 @@ extension App {
         NSApp.keyWindow?.toggleFullScreen(nil)
     }
 
-    // MARK: Basement ↔ Greenlight Center: one level at a time, the orb rides between them
+    // MARK: Basement ↔ Greenlight Center: one level at a time, with a ride between them
 
     /// ⌘⇧U: the Decision Queue, every gate waiting on you in one keyboard list, over Greenlight Center (the main window's).
     @objc func appQueue() {
@@ -242,7 +239,7 @@ extension App {
     /// 450). Anywhere else, the main window's.
     func goUp(in k: NSWindow?) {
         let l = l1Owning(k)
-        pageFloor("greenlight", of: l ?? primaryCenter)  // it names Center: never stays on Loft
+        pageFloor("greenlight", of: l ?? primaryCenter)  // it names Center: never stays on Runway
         if let l { l1Up(l) } else { goUp() }
     }
     /// Up to Center, the tab you were on ringed there (followUp). `from`: the terminal page asking (default: the main window's).
@@ -252,29 +249,27 @@ extension App {
         if !riding { followUp(web) }  // mid-ride Center is as you left it: the Basement's tab may not have followed it yet
         ride(up: true)
     }
-    /// A toggle (the orb, ⌘⇧T): the other floor, or mid-ride back where it came from, neither floor following the other
+    /// A toggle (⌘⇧T): the other floor, or mid-ride back where it came from, neither floor following the other
     /// (the one you return to is as you left it).
     func flipFloors() {
         if riding { return ride(up: !headedUp) }
         if upstairs { followDown(); ride(up: false) } else { goUp() }
     }
     /// Where the floors are headed: mid-ride, the switch queued after it or the ride's own end (`upstairs` flips only once
-    /// its snapshot is taken); else where they are. A toggle (⌘⇧T, the orb) reverses this, not the stale `upstairs`.
+    /// its snapshot is taken); else where they are. A toggle (⌘⇧T) reverses this, not the stale `upstairs`.
     var headedUp: Bool { riding ? rideNext ?? (rideTo === window) : upstairs }
     func ride(up: Bool) {
         Diag.enter("ride"); defer { Diag.leave() }
         if riding { rideNext = up; return }
         guard up != upstairs else { return }
         Diag.event("floor", ["to": up ? "upstairs" : "basement"])
-        let from = orbHost, to = up ? window : termWindow
+        let from = frontFloor, to = up ? window : termWindow
         guard from.isVisible, let scr = from.screen ?? NSScreen.main else { return up ? show() : basement() }
         hand(to, from: from)  // before the snapshots: the other level grows into this one's frame
-        if termOrb.isVisible { keepAt = NSPoint(x: termOrb.frame.midX, y: termOrb.frame.midY) }  // the orb stays put on screen; syncOrbs lands it there
-        guard greenlight.rideTime > 0 else { stepAside(from); hideFloaters(); return up ? show() : basement() }  // Settings → Terminal → Ride animation 0: a cut
+        guard greenlight.rideTime > 0 else { stepAside(from); return up ? show() : basement() }  // Settings → Terminal → Ride animation 0: a cut
         riding = true; rideTo = to
         let S = scr.frame, reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let c = termOrb.isVisible ? NSPoint(x: termOrb.frame.midX, y: termOrb.frame.midY) : NSPoint(x: from.frame.maxX - 44, y: from.frame.minY + 44)
-        let orb = CGPoint(x: c.x - S.minX, y: S.maxY - c.y)
+        let spot = CGPoint(x: from.frame.maxX - 44 - S.minX, y: S.maxY - from.frame.minY - 44)  // near the window's bottom-right corner
         func shot(_ w: NSWindow, _ img: NSImage?) -> Shot {
             Shot(img: img, band: w === window ? DS.Palette.bgChrome.ns(dark: isDark) : w.backgroundColor,
                  rect: CGRect(x: w.frame.minX - S.minX, y: S.maxY - w.frame.maxY, width: w.frame.width, height: w.frame.height), top: w.frame.height - w.contentLayoutRect.height)
@@ -285,24 +280,21 @@ extension App {
             let a = curve(d * k); later(t) { withAnimation(a, f) }
         }
         snap(from) { [self] img in
-            let s = RideState(); s.tone = up ? 0 : 1; s.faceUp = up
+            let s = RideState(); s.tone = up ? 0 : 1
             let p = NSPanel(contentRect: S, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.ignoresMouseEvents = true; p.level = .floating
             p.collectionBehavior = [.fullScreenAuxiliary, .transient]  // a full-screen level's ride plays in its Space
-            p.contentView = NSHostingView(rootView: RideView(up: up, from: shot(from, img), orb: orb, face: !greenlight.orbsHidden, s: s))
+            p.contentView = NSHostingView(rootView: RideView(from: shot(from, img), spot: spot, s: s))
             p.setFrame(S, display: true); p.orderFrontRegardless(); rideWin = p
-            hideFloaters()
             termWindow.parent?.removeChildWindow(termWindow)
             // the other level comes up behind the overlay, all but invisible, so it's drawn by the time it grows
             to.alphaValue = 0.01
             DispatchQueue.main.async { [self] in stepAside(from); if up { show() } else { basement() } }  // once the picture covers it
-            // one smooth stroke each way, no stops: in to the orb (0.3s), the orb flips, out of it (0.3s)
+            // one smooth stroke each way, no stops: in to the spot (0.3s), out of it (0.3s)
             if reduce { at(0, 0.2) { s.from.a = 0; s.veil = 0.92 } } else {  // Reduce Motion: a crossfade
                 at(0, 0.3, Animation.easeIn) { s.from = Squash(sx: 0.02, sy: 0.02, r: 300, a: 0) }
                 at(0, 0.3) { s.veil = 0.92 }
-                at(0.14, 0.09, Animation.easeIn) { s.flip = 90 }; at(0.23, 0) { s.faceUp = !up; s.flip = -90 }; at(0.24, 0.1, Animation.easeOut) { s.flip = 0 }  // a coin flip to the other face
             }
-            if reduce { at(0.23, 0) { s.faceUp = !up } }
             at(0, 0.3) { s.tone = up ? 1 : 0 }  // the backdrop is the new level's color before that level grows
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.3 * k, 0.1)) { [self] in  // ponytail: a 0.1s floor so a very short ride doesn't snap the level before it's drawn
                 whenPainted(to.contentView as? WKWebView, within: 1.5) { [self] in snap(to) { [self] img in
@@ -314,7 +306,6 @@ extension App {
                     later(reduce ? 0.22 : 0.3) { to.alphaValue = 1; if !reduce { at(0, 0.18) { s.veil = 0 } } }
                     later(reduce ? 0.22 : 0.5) { [self] in
                         rideWin?.orderOut(nil); rideWin = nil; riding = false; rideTo = nil
-                        keepAt = c; syncOrbs()  // the orb lands where you clicked it
                         if let n = rideNext { rideNext = nil; ride(up: n) }  // a no-op when it's where you already are
                     }
                 } }

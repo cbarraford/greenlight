@@ -43,7 +43,7 @@ import XCTest
     func testAnswerAnAgentThenTellItSomething() throws {
         try center()
         hex("sign-in").tap()
-        title("Make sign-in faster")
+        title("Remember who signed in")
         see(text("Where should sessions be kept?"))
         shot("workspace")
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
@@ -99,11 +99,27 @@ import XCTest
         try center()
         hex("sign-in").tap()
         see(text("Where should sessions be kept?"))
-        try host("fail", ["asks": "changed"])
+        try host("fail_tell", ["asks": "changed"])
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
         see(text("Something went wrong on that host"))
         see(text("Where should carts be kept?"))
         XCTAssertFalse(text("your answer probably arrived").exists)
+        XCTAssertEqual(try host.typed, [])
+        loftAndBack()
+        see(text("Where should carts be kept?"))
+        XCTAssertFalse(text("Something went wrong on that host").exists, "it's about a question that's gone")
+    }
+
+    func testAChoiceThatFailedStillSaysSoWhenYouComeBack() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        try host("fail_tell", ["asks": "picker"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Memory'")).firstMatch.tap()
+        see(text("Something went wrong on that host"))
+        loftAndBack()
+        see(text("Where should sessions be kept?"))
+        see(text("Something went wrong on that host"))
         XCTAssertEqual(try host.typed, [])
     }
 
@@ -129,7 +145,7 @@ import XCTest
     func testAMessageWhoseReplyIsLostIsTypedOnce() throws {
         try center("")
         hex("sign-in").tap()
-        title("Make sign-in faster")
+        title("Remember who signed in")
         see(app.buttons["Send"])
         try host("cut")
         write("Add a test for it")
@@ -137,6 +153,112 @@ import XCTest
         app.buttons["Send"].tap()
         see(text("Sent to its agent"))
         XCTAssertEqual(try host.typed, ["Add a test for it"])
+    }
+
+    /// The tabs are only on the first screens, so going to Loft and back closes this one.
+    func testAMessageOutlivesItsScreen() throws {
+        try center("")
+        hex("sign-in").tap()
+        see(app.buttons["Send"])
+        type("Add a test for it")
+        loftAndBack()
+        XCTAssertTrue(app.buttons["Send"].isEnabled, "the words are still there")
+        try host("cut")
+        app.buttons["Send"].tap()
+        see(text("this may not have arrived"))
+        loftAndBack()
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed, ["Add a test for it"])
+    }
+
+    private func loftAndBack() {
+        app.navigationBars.buttons.firstMatch.tap()
+        app.tabBars.buttons["Loft"].tap()
+        app.tabBars.buttons["Center"].tap()
+        hex("sign-in").tap()
+        see(app.buttons["Send"])
+    }
+
+    func testWordsBegunBeforeLeavingAnswerTheirOwnQuestion() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        loftAndBack()
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed.last, "Keep it in memory")
+    }
+
+    /// Its refusal lands while another screen is up. Coming back must say so, or the next Send would answer a question you haven't read.
+    func testAMessageRefusedWhileYouWereAwaySaysSo() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "6", "path": "/tell"])
+        app.buttons["Send"].tap()
+        try host("agent", ["asks": "changed"])
+        loftAndBack()
+        wait(note: "Its question changed since you saw it")
+        XCTAssertEqual(try host.typed, [])
+    }
+
+    /// The page that sent it is gone, and the one now on screen still shows the old question.
+    func testARefusalThatLandsOnAReopenedPageDoesntAnswerTheNextQuestion() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "9", "path": "/tell"])
+        app.buttons["Send"].tap()
+        loftAndBack()
+        see(text("Where should sessions be kept?"))
+        try host("agent", ["asks": "changed"])
+        wait(note: "Its question changed since you saw it")
+        app.buttons["Send"].tap()
+        Thread.sleep(forTimeInterval: 3)  // the same words again: only waiting shows that nothing was typed
+        XCTAssertEqual(try host.typed, [])
+    }
+
+    /// The reply to a message sent before this iPhone was paired again is about nothing on screen now.
+    func testALateReplyLeavesWhatWasBegunAfterPairingAgain() throws {
+        try center()
+        relaunch(["-timeout", "60"])  // pairing again takes a test longer than the 10 s a reply may
+        app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "45", "path": "/tell"])
+        app.buttons["Send"].tap()
+        let sent = Date.now
+        app.navigationBars.buttons.firstMatch.tap()
+        app.tabBars.buttons["Loft"].tap()
+        try pairByHand()
+        app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))  // the board loads by itself after pairing
+        hex("sign-in").tap()
+        see(app.buttons["Send"])
+        XCTAssertLessThan(Date.now.timeIntervalSince(sent), 45, "too slow to prove anything")
+        XCTAssertFalse(app.descendants(matching: .any)["note"].waitForExistence(timeout: max(1, 49 - Date.now.timeIntervalSince(sent))), "the old reply's words are in the new line")
+        write("Ask the shop first")
+        see(text("Sent to its agent"))
+        XCTAssertEqual(try host.typed, ["\u{1B}", "Ask the shop first"])  // Escape closes the menu first; nothing of the old message
+    }
+
+    func testWordsBegunBeforeLeavingDontAnswerTheNextQuestion() throws {
+        try center()
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("agent", ["asks": "changed"])
+        loftAndBack()
+        see(text("Where should carts be kept?"))
+        app.buttons["Send"].tap()
+        see(text("Its question changed since you saw it"))
+        XCTAssertEqual(try host.typed, [])
     }
 
     /// The first try answered it, so by the second it asks nothing: still the same message, typed once.
@@ -190,7 +312,7 @@ import XCTest
         XCTAssertEqual(app.textFields.count + app.textViews.count, 0)
         shot("terminal")
         app.navigationBars.buttons.firstMatch.tap()
-        title("Make sign-in faster")
+        title("Remember who signed in")
         app.navigationBars.buttons.firstMatch.tap()
         hex("import").tap()
         see(text("No agent is open here"))
@@ -203,10 +325,19 @@ import XCTest
         launch()
         try pair()
         text("Print receipts on the new paper").tap()
+        see(app.staticTexts["Workspaces"])
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Print receipts on the new paper'")).firstMatch.tap()
+        see(text("Its agent stopped. Greenlight starts it again."))
         title("Print receipts on the new paper")
         try host("stop")
         see(text("Can't reach studio"))
         shot("workspace-down")
+        XCTAssertFalse(app.tabBars.buttons["Center"].exists, "a pushed screen has the bottom to itself")
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.staticTexts["Workspaces"])
+        XCTAssertFalse(app.tabBars.buttons["Center"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        see(app.tabBars.buttons["Center"])
         app.tabBars.buttons["Center"].tap()
         see(text("Can't reach studio"))
         see(hex("receipts"))
@@ -226,7 +357,7 @@ import XCTest
 
     func testTheCenterReadsWell() throws {
         try center()
-        var found: [String] = []
+        var found: [String] = [], line: CGFloat = 0  // the message field at the usual text size
         for (look, args) in Self.looks {
             relaunch(args)
             app.tabBars.buttons["Center"].tap()
@@ -234,13 +365,30 @@ import XCTest
             shot("center-" + look)
             found += try audit("center", look, wide: true, known: readable())
             hexOrRow("sign-in").tap()
-            title("Make sign-in faster")
+            title("Remember who signed in")
             see(text("Where should sessions be kept?"))
             shot("workspace-" + look)
-            found += try audit("workspace", look, wide: true, known: readable())
+            let typed = app.descendants(matching: .any)["words"], field = typed.frame, own = Set(typed.descendants(matching: .any).allElementsBoundByIndex.map(\.label))
+            if look == "dark" { line = field.height }
+            if look == "large" { XCTAssertGreaterThan(field.height, line * 1.7, "one line would be 58 points and two are 94: the prompt wraps rather than being cut off") }
+            var covered: Set<String> = []  // words the message field hides, wholly or in part: XCTest may still call them hittable, so they're judged by place too, then measured in the open
+            let fine = readable()
+            found += try audit("workspace", look, wide: true) { i in
+                guard i.auditType == .contrast, let e = i.element, e.elementType == .staticText, !own.contains(e.label), !e.isHittable || e.frame.maxY > field.minY else { return fine(i) }
+                covered.insert(e.label)
+                return true
+            }
             app.swipeUp()
             shot("workspace-lower-" + look)
+            let open = app.screenshot().image
+            for words in covered.sorted() {
+                let e = app.staticTexts[words], place = e.frame
+                XCTAssertTrue(e.isHittable, "\(words) is still hidden after the scroll")
+                XCTAssertLessThanOrEqual(place.maxY, field.minY, "\(words) is still under the message field")
+                XCTAssertGreaterThanOrEqual(contrast(open, place), 4.5, "workspace-lower-\(look): \(words) is hard to read")
+            }
             text("Watch the terminal").tap()
+            see(app.navigationBars["Terminal, view only"])  // the question is on both pages
             see(text("Where should sessions be kept?"))
             shot("terminal-" + look)
             found += try audit("terminal", look, wide: true, known: readable())
@@ -250,6 +398,6 @@ import XCTest
 
     /// Big words turn the board into the list, whose rows start with the goal.
     private func hexOrRow(_ name: String) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH 'Make sign-in faster'", name + ", ")).firstMatch
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH 'Remember who signed in'", name + ", ")).firstMatch
     }
 }

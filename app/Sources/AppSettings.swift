@@ -242,10 +242,14 @@ final class AppSettings: ObservableObject {
     @Published var menuClick: String = ud.string(forKey: "menuClick") ?? "glance" {
         didSet { ud.set(menuClick, forKey: "menuClick") }
     }
+    /// The bundle id of the editor file links and Open in… use; "": Automatic (TermMetadataCache.pickEditor).
+    @Published var editor: String = ud.string(forKey: "editor") ?? "" {
+        didSet { ud.set(editor, forKey: "editor") }
+    }
     @Published var termOpens: String = ud.string(forKey: "termOpens") ?? "pipe" {
         didSet { ud.set(termOpens, forKey: "termOpens") }
     }
-    /// The orb's ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
+    /// The ride between floors, in seconds; 0: a cut. Was the "animations" on/off.
     @Published var rideTime: Double = storedSeconds("rideTime") ?? (ud.object(forKey: "animations") as? Bool == false ? 0 : 0.6) {
         didSet { ud.set(rideTime, forKey: "rideTime") }
     }
@@ -264,9 +268,6 @@ final class AppSettings: ObservableObject {
     func showDockIcon() {
         NSApp.applicationIconImage = Bundle.main.image(forResource: dockIcon == "Debug" ? "GreenlightDebug" : "Greenlight")
     }
-    @Published var orbsHidden: Bool = ud.bool(forKey: "orbsHidden") {
-        didSet { ud.set(orbsHidden, forKey: "orbsHidden") }
-    }
     @Published var quiet: Bool = ud.bool(forKey: "quiet") {
         didSet { ud.set(quiet, forKey: "quiet") }
     }
@@ -284,6 +285,13 @@ final class AppSettings: ObservableObject {
     var localShown: String {
         let trimmed = localName.trimmingCharacters(in: .whitespaces)
         return trimmed.isEmpty ? localDefault : trimmed
+    }
+    /// Settings › Hosts › Test host: lets the connected Greenlight host send test jobs to this Mac via outbound pull worker.
+    @Published var testHostEnabled: Bool = ud.bool(forKey: "testHostEnabled") {
+        didSet {
+            ud.set(testHostEnabled, forKey: "testHostEnabled")
+            TestHostWorker.shared.sync(enabled: testHostEnabled, server: host, workerLabel: localShown)
+        }
     }
     // Settings › Hosts: where greenlight runs. The globals host/greenlightHome/greenlightCode read these at launch, so a change asks for a relaunch.
     @Published var runHost: String = ud.string(forKey: "host") ?? "local" {
@@ -308,22 +316,39 @@ final class AppSettings: ObservableObject {
             || (runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode) != greenlightCode
     }
     /// Test: ssh in (or a shell here) and look for greenlight.py and python3 at the settings' paths.
-    func testHost(executor: RemoteExecutor = defaultExecutor) {
+    func testHost(executor: RemoteExecutor = defaultExecutor, dirs: [String] = SetupFacts.dirs) {
         let h = runHost, code = runCode.isEmpty ? "~/.claude/skills/greenlight" : runCode
         hostCheck = "Checking \(h)…"
-        executor.run("\(pythonPath(on: h))command -v python3 >/dev/null || { echo nopy; exit 3; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
+        let path = pythonPath(on: h), new = "-c 'import sys; sys.exit(sys.version_info < (3, 12))'"  // path covers one command, so each python3 needs its own
+        // An old or missing python3 on PATH: ssh's shell reads no profile, so uv's or Homebrew's is one setup would find by folder
+        let other = "for d in \(dirs.map(shellPath).joined(separator: " ")); do \"$d/python3\" \(new) 2>/dev/null && { echo \"pydir $d\"; break; }; done"
+        executor.run("\(path)python3 \(new) 2>/dev/null || { d=$(\(other)); if [ -n \"$d\" ]; then echo \"$d\"; elif \(path)command -v python3 >/dev/null; then echo oldpy; exit 3; else echo nopy; exit 3; fi; }; test -f \(shellPath(code))/scripts/greenlight.py && echo ok", on: h) { [weak self] result in
             let out = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\n").last.map(String.init) ?? ""
             let rc = result.exitCode
+            if let l = result.stdout.split(separator: "\n").first(where: { $0.hasPrefix("pydir /") }) { setPythonDir(String(l.dropFirst(6)), on: h) }
             self?.hostCheck = out == "ok" ? "✓ \(h) is ready: greenlight is at \(code)." : out == "nopy" ? "✗ \(h) has no python3."
-                : rc == 255 || rc == -1 ? "✗ Can't reach \(h) over ssh (BatchMode: it needs key auth)." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
+                : out == "oldpy" ? "✗ \(h)’s python3 is older than 3.12, which Greenlight needs."
+                : rc == 255 || rc == -1 ? "✗ Can't reach \(h). Run “ssh \(h)” in a terminal: it has to connect without asking anything, a password or a yes." : "✗ \(h) has no \(code)/scripts/greenlight.py. \(bundledBackend == nil ? "Clone the repo there." : "Relaunch, and Greenlight offers to install it.")"
         }
     }
+    /// Opens the app once `pid` has gone: `open` on an app that's still quitting starts nothing, and `-n`
+    /// avoids LaunchServices `-600` while this shell or SSH/tmux subordinates are still exiting. Stops waiting after 30 s.
+    static func relaunchArgs(pid: Int32, app: String, maxPolls: Int = 150) -> [String] {
+        ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt \(max(0, maxPolls)) ]; do sleep 0.2; i=$((i+1)); done; kill -0 \"$1\" 2>/dev/null || open -n \"$0\"", app, "\(pid)"]
+    }
+    private(set) var reopens = false
     func relaunch() {
+        reopens = true
+        NSApp.terminate(nil)
+        reopens = false  // still here: you chose not to quit
+    }
+    /// From applicationWillTerminate, once nothing can stop the quit.
+    func reopenIfAsked() {
+        guard reopens else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+        p.arguments = Self.relaunchArgs(pid: ProcessInfo.processInfo.processIdentifier, app: Bundle.main.bundlePath)
         try? p.run()
-        NSApp.terminate(nil)
     }
 
     // MARK: Automation, autonomy, desk & away hours

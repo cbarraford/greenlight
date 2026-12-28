@@ -945,6 +945,11 @@ def test_checked_merge_and_orchestrate_drift_guard_benefits_every_merge(
     assert len(subproc_cmds) == 1
     assert any("Merged #30" in e["summary"] for e in ws_state.activity_of(ws_state.load("ws-30")))
 
+    # A merge queue only lines the PR up: gh exits 0 and the PR is still open, so nothing says it merged
+    monkeypatch.setattr(audit, "forge_refs", lambda *a: audit._ForgeRefs("cccc8888", "release-2", "toid2"))
+    assert audit.checked_merge("github", "octo/greenlight", "30", "release-2", "cccc8888", "toid2", cmd) == 0
+    assert ws_state.activity_of(ws_state.load("ws-30"))[0]["summary"].startswith("Queued to merge: #30")
+
 
 def test_multi_worktree_same_mr_drift_guard(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wt1, wt2 = tmp_path / "wt-a", tmp_path / "wt-b"
@@ -1144,6 +1149,46 @@ def test_full_send_member_head_drift_is_confirmed_by_chief(
     moved3 = {**r3, "mr": {**r3["mr"], "sha": "new4444"}}
     orchestrate.act([moved3], {r3["card"]: ws_state.load(r3["card"])}, orchestrate.plan([moved3], {r3["card"]: ws_state.load(r3["card"])}, judge=False))
     assert pings[-1][1] == "merge-held" and ws_state.load(r3["card"])["steward_drift"]["kind"] == "head_changed"
+
+
+@pytest.mark.parametrize(("forge", "hit", "still_there", "member", "confirmed"), [
+    ("github", {"state": "MERGED", "baseRefName": "main", "isCrossRepository": False}, False, True, True),
+    ("gitlab", {"state": "merged", "target_branch": "main", "source_project_id": 1, "target_project_id": 1}, False, True, True),
+    ("github", {"state": "MERGED", "baseRefName": "main", "isCrossRepository": False}, False, False, False),  # not in full send
+    ("github", {"state": "MERGED", "baseRefName": "main", "isCrossRepository": False}, True, True, False),  # develop -> main: somebody retargeted
+    ("github", {"state": "MERGED", "baseRefName": "release", "isCrossRepository": False}, False, True, False),  # merged somewhere else
+    ("github", {"state": "MERGED", "baseRefName": "main", "isCrossRepository": True}, False, True, False),  # a fork's same-named branch
+    ("gitlab", {"state": "merged", "target_branch": "main", "source_project_id": 2, "target_project_id": 1}, False, True, False),
+    ("github", {"state": "CLOSED", "baseRefName": "main", "isCrossRepository": False}, False, True, False),
+    ("github", None, False, True, False),  # the forge has no such PR
+    ("github", {"state": "MERGED", "baseRefName": "main", "isCrossRepository": False}, None, True, False),  # it couldn't say if the branch is there
+])
+def test_a_merged_parents_target_is_confirmed_by_chief(gl_home, tmp_path, monkeypatch, forge, hit, still_there, member, confirmed) -> None:
+    import fullsend
+
+    pings: list[str] = []
+    monkeypatch.setattr(greenlight, "ping", lambda text, **kw: pings.append(text) or {"asked": "1"})
+    monkeypatch.setattr(greenlight, "pinged", dict)
+    monkeypatch.setattr(greenlight, "resolve", lambda *a: None)
+    monkeypatch.setattr(greenlight, "branch_exists", lambda f, project, b: still_there if (f, project, b) == (forge, r["project"], "parent") else None)
+    monkeypatch.setattr(greenlight, "gh" if forge == "github" else "gl", lambda *a: [hit] if hit else [])
+    wt = tmp_path / "wt-70"
+    wt.mkdir()
+    r = _make_row(70, forge=forge, target="parent", path=str(wt))
+    _write_last(gl_home, [r])
+    ws_state.observe(r)
+    ws_state.set_steward(r["card"], True, row=r)
+    if member:
+        fullsend.set_member(str(wt), r["name"], r["card"], True, wid=r["id"])
+    moved = {**r, "mr": {**r["mr"], "target_branch": "main"}}
+    cards = {r["card"]: ws_state.load(r["card"])}
+    acts = orchestrate.plan([moved], cards, judge=False)
+    assert acts[0]["kind"] == "target_changed"
+    orchestrate.act([moved], cards, acts)
+    c = ws_state.load(r["card"])
+    assert (c["steward_drift"] is None and c["steward_target"] == "main") is confirmed and bool(pings) is not confirmed
+    assert any("Chief confirmed new target main" in a.get("summary", "") for a in c["activity"]) is confirmed
+    assert orchestrate.target_unconfirmed(moved) is not confirmed
 
 
 def test_rereview_inconclusive_preserves_evidenced_findings_in_ping_and_note(

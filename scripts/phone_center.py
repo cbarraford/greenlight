@@ -64,7 +64,7 @@ def _state(p: dict[str, Any]) -> str:
 
 def _row(p: dict[str, Any]) -> dict[str, Any]:
     mr = p.get("mr") or {}
-    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p, campaign=False), "project": p.get("project") or p.get("repo") or "",
+    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p), "project": p.get("project") or p.get("repo") or "",
             "ref": str(mr.get("ref") or ""), "url": str(mr.get("web_url") or ""), "state": _state(p), "agent": str(_agent(p).get("state") or "none"),
             "next": str(p.get("action") or p.get("why") or "")[:300]}
 
@@ -99,8 +99,27 @@ def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[
 def _unboxed(tail: list[Any]) -> list[str]:
     """The screen's lines, with a menu out of the box some are drawn in: pane_ask reads its choices only then."""
     lines = [ade_common.plain(str(x)) for x in tail]
-    bare = [re.sub(r"^\s*│\s?|\s*│\s*$", "", x) for x in lines]
-    return bare if not pane_ask.menu(lines) and pane_ask.menu(bare) else lines
+    bare = _newest([re.sub(r"^\s*│\s?|\s*│\s*$", "", x) for x in lines])
+    lower = _cursor(bare) and _menu_end(bare) > _menu_end(lines)  # a list in the reply above it is no menu
+    return bare if pane_ask.menu(bare) and (lower or not pane_ask.menu(lines)) else _newest(lines)
+
+
+def _newest(lines: list[str]) -> list[str]:
+    """The lines, with only the last list's read as choices when the cursor is on it: a list in the reply above has the same numbers."""
+    first = _first(lines)
+    if not any(_picked(x) for x in lines[first:]):
+        return lines
+    return [re.sub(r"(\d)\.", r"\1)", x, count=1) if i < first and pane_ask.MENU_RE.match(x) else x for i, x in enumerate(lines)]
+
+
+def _first(lines: list[str]) -> int:
+    """Where the last list starts: its numbers go up, and its first choice can be off the screen."""
+    nums = [(i, m[1]) for i, x in enumerate(lines) if (m := pane_ask.MENU_RE.match(x))]
+    return next((i for (_, before), (i, n) in reversed(list(zip(nums, nums[1:], strict=False))) if n <= before), nums[0][0] if nums else 0)
+
+
+def _picked(line: str) -> bool:
+    return bool(pane_ask.MENU_RE.match(line)) and line.lstrip()[:1] in "❯›●▸>"
 
 
 def _stopped(tail: list[str]) -> bool:
@@ -112,7 +131,7 @@ def _stopped(tail: list[str]) -> bool:
 
 def _lead(tail: list[str]) -> str:
     """The line right above a menu's choices: what it asks, when nothing marks it as a question ("Pay $50")."""
-    first = next((i for i, x in enumerate(tail) if pane_ask.MENU_RE.match(x)), 0) if pane_ask.menu(tail) else 0
+    first = _first(tail) if pane_ask.menu(tail) else 0
     return next((x.strip() for x in reversed(tail[:first]) if re.search(r"\w", x)), "")
 
 
@@ -123,8 +142,7 @@ def _menu_end(lines: list[str]) -> int:
 
 def _cursor(tail: list[str]) -> bool:
     """Whether one of the last list's own lines is picked out, as only a menu's are. An older menu may still be on screen above it."""
-    first = max((i for i, x in enumerate(tail) if (m := pane_ask.MENU_RE.match(x)) and m[1] == "1"), default=0)  # its first choice can be off the screen
-    return any(pane_ask.MENU_RE.match(x) and x.lstrip()[:1] in "❯›●▸>" for x in tail[first:])
+    return any(_picked(x) for x in tail[_first(tail):])
 
 
 def _keys(tail: list[str]) -> set[str]:
@@ -168,18 +186,20 @@ def _ask(p: dict[str, Any], t: Any) -> dict[str, Any] | None:
     mac = raw["kind"] == "trust"
     several = raw.get("questions") or []
     lead = _lead(tail)
-    if lead and not several and question == _message(ag)[-4000:]:
-        question = lead  # pane_ask found no question above the menu, and gave what the agent said before it
+    offer = None
+    if lead and not several and question == _message(ag)[-4000:] and " ".join(lead.split()) not in " ".join(question.split()):
+        # pane_ask found no question above the menu, and gave what the agent said before it. "Choose one:" may still answer that.
+        offer, question = phone_answers.words_held(question, waiting=False), lead
     # words answer the whole menu, so what any of its choices does counts, but not a "don't ask again": words can't pick that one
     whole = "\n".join([question, lead, *(f"{o['label']}\n{o.get('detail') or ''}" for o in options), json.dumps(several, ensure_ascii=False)])
     if len(several) > 1 or any(q.get("multiSelect") for q in several):
         options = []  # ponytail: several questions, or several picks, are answered in words; pane_ask.answer_batch can press them when that isn't enough
         question = "\n\n".join("\n".join([str(q["question"]), *(f"• {o.get('label') if isinstance(o, dict) else o}" for o in q.get("options") or [])]) for q in several)
     menu = raw["kind"] == "menu" or bool(several)
-    held = ON_MAC if mac or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else phone_answers.words_held(question)
+    held = ON_MAC if mac or offer or menu and (MAC_RUN.search(screen) or MAC_ACT.search(whole) or LASTING.search(question)) else phone_answers.words_held(question)
     key = [w.get("worktreeId"), ag.get("paneKey"), ag.get("stateStartedAt"), question, options, _screen(tail) if _stopped(tail) else ""]
     return {"seen": hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32], "question": question, "typed_held": held,
-            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac else _held(f"{question}\n{lead}", f"{o['label']}\n{o.get('detail') or ''}", screen)}
+            "options": [{"key": o["key"], "label": o["label"].removesuffix(" (esc)"), "does": o.get("detail") or "", "held": ON_MAC if mac or offer else _held(f"{question}\n{lead}", f"{o['label']}\n{o.get('detail') or ''}", screen)}
                         for o in options]}
 
 
@@ -203,7 +223,7 @@ def workspace(ws: str) -> dict[str, Any] | None:
     said = "" if ask and not ask["options"] else last_said(p["path"])  # an open question is its last message
     return {**_row(p), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
             "do": str(life.get("do") or p.get("action") or "")[:600], "by": str(life.get("holder") or ""), "said": said, "ask": ask,
-            "asks": [q["id"] for q in phone_loft.about(p, phone_loft.questions())],
+            "asks": [q["id"] for q in phone_loft.about(p, phone_answers.open_records())],
             "agent": {"state": (t[1].get("state") if t else None) or ag.get("state") or "none", "type": str((t[1].get("agentType") if t else None) or ag.get("type") or ""),
                       "since": _secs(t[1].get("stateStartedAt")) if t else None}, "terminal": t is not None}
 

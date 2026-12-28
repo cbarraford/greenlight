@@ -13,8 +13,11 @@ import bins
 import cleanup
 import external
 import greenlight
+import harness
 import orchestrate
 import pane_log
+
+REAL_DIRS = bins.DIRS  # `bare` swaps them
 
 
 def _exe(path):
@@ -49,6 +52,54 @@ def test_find_falls_back_to_well_known_dirs(bare):
     assert not bins.is_executable(str(bare / ".local" / "bin" / "wt-dir"))
     assert bins.find("wt-dir") is None
     assert "~/" in bins.searched()
+
+
+def test_find_sees_agents_installed_with_a_node_version_manager(bare, monkeypatch):
+    """`npm i -g @openai/codex` under nvm: ssh's PATH has neither codex nor the node its first line asks env for."""
+    monkeypatch.setattr(bins, "DIRS", bins.NODE_DIRS)
+    nvm = bare / ".nvm" / "versions" / "node"
+    old, new = (_exe(nvm / v / "bin" / "codex") for v in ("v9.11.2", "v22.4.0"))
+    assert bins.find("codex") == new  # newest, by number
+    env = {"PATH": "/usr/bin"}
+    assert bins.ensure_path(env) == f"/usr/bin:{nvm}/v22.4.0/bin:{nvm}/v9.11.2/bin"
+    (bare / ".nvm" / "alias").mkdir()
+    for alias, want in (("v9\n", old), ("9.11\n", old), ("22\n", new), ("2\n", new), ("lts/*\n", new)):
+        (bare / ".nvm" / "alias" / "default").write_text(alias)
+        assert bins.find("codex") == want, alias
+    volta = _exe(bare / ".volta" / "bin" / "codex")
+    assert bins.find("codex") == volta
+
+
+@pytest.mark.parametrize("folder", [".local/share/mise/shims", ".asdf/shims", "Library/pnpm/bin", "Library/pnpm",
+                                    ".local/share/pnpm/bin", ".local/share/pnpm"])
+def test_find_sees_agents_installed_with_mise_asdf_or_pnpm(bare, monkeypatch, folder):
+    monkeypatch.setattr(bins, "DIRS", bins.NODE_DIRS)
+    codex = _exe(bare / folder / "codex")
+    assert bins.find("codex") == codex
+    assert bins.ensure_path({"PATH": "/usr/bin"}).startswith(f"/usr/bin:{bare / folder}")
+
+
+def test_find_sees_claudes_older_install_that_only_an_alias_reaches(bare, monkeypatch):
+    monkeypatch.setattr(bins, "DIRS", tuple(d for d in REAL_DIRS if d.startswith("~")))  # not this computer's own Homebrew claude
+    folder = bare / ".claude" / "local"
+    own = _exe(folder / "claude")
+    assert bins.find("claude") == own
+    assert bins.ensure_path({"PATH": "/usr/bin"}) == f"/usr/bin:{folder}"
+    for other in (".claude/bin", ".local/share/pnpm", ".nvm/versions/node/v22.4.0/bin", ".npm-global/bin", ".local/bin"):
+        newer = _exe(bare / other / "claude")
+        assert bins.find("claude") == newer, other  # any other install wins over what may be a leftover
+        assert bins.ensure_path({"PATH": "/usr/bin"}).endswith(f":{folder}")
+
+
+def test_claudes_older_install_never_displaces_the_harness_fallback(bare, monkeypatch):
+    """Every script runs ensure_path() first (diag.install), so harness.binary() must pick ~/.claude/bin with the older folder on PATH."""
+    monkeypatch.setattr(bins, "DIRS", tuple(d for d in REAL_DIRS if d.startswith("~")))
+    monkeypatch.setattr(harness, "CONFIG", {})
+    old, current = _exe(bare / ".claude/local/claude"), _exe(bare / ".claude/bin/claude")
+    monkeypatch.setenv("PATH", bins.ensure_path({"PATH": "/usr/bin"}))
+    assert harness.binary("claude") == current
+    os.unlink(current)
+    assert harness.binary("claude") == old
 
 
 def test_find_prefers_path_then_overrides(bare, tmp_path, monkeypatch):

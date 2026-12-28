@@ -1,0 +1,2 @@
+# Nearly every PR adds a line at the end of the checklist: keep both sides' lines instead of conflicting.
+.greenlight/checklist.md merge=union

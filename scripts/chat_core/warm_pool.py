@@ -262,6 +262,7 @@ class _WarmWorker:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                errors="replace",
                 bufsize=1,
                 cwd=str(req.get("cwd") or self.chat_dir),
                 env=env,
@@ -508,12 +509,10 @@ def serve_forever(chat_dir: str) -> int:
     worker = _WarmWorker(chat_dir)
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_w, False)
-
-    def _on_term(_sig: int, _frame: Any) -> None:
-        with contextlib.suppress(OSError):
-            os.write(wake_w, b"x")
-
-    signal.signal(signal.SIGTERM, _on_term)
+    # The byte comes from the signal itself, not from a Python handler: one that lands just before select() starts
+    # would run its handler only after select() returned, up to IDLE_TIMEOUT later.
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    signal.signal(signal.SIGTERM, lambda _sig, _frame: None)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         sp = sock_path(chat_dir)
@@ -536,6 +535,7 @@ def serve_forever(chat_dir: str) -> int:
         if sp is not None:
             with contextlib.suppress(OSError):
                 os.unlink(sp)
+        signal.set_wakeup_fd(-1)
         for fd in (wake_r, wake_w):
             with contextlib.suppress(OSError):
                 os.close(fd)

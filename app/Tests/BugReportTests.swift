@@ -81,8 +81,12 @@ MDIAAAAeqXh5egASVcQrMTIuNTAwMCswMzQuNTAwMC8=
 """]
 
 private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (String, Bool) -> Void) {
-    let ui = BugReportState.shared, was = (defaultExecutor, ui.send, ui.open, ui.reveal)
-    defer { ui.closed(); (defaultExecutor, ui.send, ui.open, ui.reveal) = was }
+    let ui = BugReportState.shared, was = (defaultExecutor, ui.send, ui.open, ui.reveal, ui.tempDir)
+    defer {
+        ui.closed()
+        (defaultExecutor, ui.send, ui.open, ui.reveal, ui.tempDir) = was
+        BugReportState.cleanupQueue.sync {}
+    }
     let shot = dir.appendingPathComponent("s.gif")
     try? Data(contentsOf: dir.appendingPathComponent("moves.gif")).write(to: shot)
     var can = "attach", filing = RPCResult(exitCode: 0), sends = [String](), sendOK = true, opened = [URL](), shown = [String]()
@@ -106,12 +110,13 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     ui.start(on: "local"); mock.reset()
     let asks = ui.refusals
     ui.preview()
-    check("bug report: no title, nothing asked", ui.refusals == asks + 1 && !ui.titleError.isEmpty && mock.calls.isEmpty && !ui.unsaved)
+    check("bug report: no title, nothing asked", ui.refusals == asks + 1 && !ui.titleError.isEmpty && mock.calls.isEmpty && !ui.unsaved && ui.quitLoses == nil)
     ui.title = "T"; ui.add([shot]); spin { ui.busy.isEmpty }
     ui.preview()
     let held = ui.stage == .edit && mock.calls.isEmpty && ui.unsaved
     ui.looked = true; ui.add([shot]); spin { ui.busy.isEmpty }
     check("bug report: files wait for your tick, and one more takes it back", held && !ui.looked && ui.files.map(\.name) == ["screenshot-1.gif", "screenshot-2.gif"])
+    check("bug report: quitting asks first, and names the files", ui.quitLoses?.detail.contains("and the files you added") == true)
     let folder = ui.folder
     ui.closed()
     check("bug report: closing it deletes the copies", folder.map { FileManager.default.fileExists(atPath: $0.path) } == false && ui.title.isEmpty)
@@ -122,7 +127,7 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
           sends.count == 2 && sends[1].contains(" screenshot-2.gif ") && tokens.count == 1 && mock.calls.count == 2 && mock.calls[0].mux && !mock.calls[1].mux
           && asked(0)["app_events"] is [Any] && asked(1)["shown"] as? String == "W\n\n---\nadded" && asked(1)["token"] as? String == tokens.first
           && asked(1)["files"] as? [String] == ["screenshot-1.gif", "screenshot-2.gif"] && ui.stage == .done(.filed) && ui.body.words == "W" && ui.body.added == "added")
-    check("bug report: filed, nothing opens by itself", opened.isEmpty && shown.isEmpty && ui.issue?.path == "/o/r/issues/7")
+    check("bug report: filed, nothing opens by itself", opened.isEmpty && shown.isEmpty && ui.issue?.path == "/o/r/issues/7" && ui.quitLoses == nil)
     sendOK = false; run("attach", files: 1); sendOK = true
     check("bug report: a file that didn't arrive stops it before anything is public", mock.calls.count == 1 && ui.stage == .preview && ui.error.contains("nothing was filed"))
     run("attach", files: 2, json(#"{"ok": true, "filed": true, "url": "https://github.com/o/r/issues/7", "missing": ["screenshot-2.gif"]}"#))
@@ -166,4 +171,110 @@ private func checkBugFiling(_ dir: URL, _ spin: (() -> Bool) -> Void, check: (St
     check("bug report: the title that was previewed is the one filed", held2 && !ui.frozen && asked(1)["title"] as? String == "T")
     run("form", files: 0, RPCResult(exitCode: 0)); ui.start(on: "local")
     check("bug report: a new one starts empty", ui.stage == .edit && ui.title.isEmpty && ui.words.isEmpty && !ui.unsaved && ui.diagnostics)
+
+    // #1102 & #1130: stale report-folder cleanup runs off the main thread and only removes aged Greenlight-marked UUID directories.
+    let fm = FileManager.default, sweepDir = dir.appendingPathComponent("sweep-\(UUID().uuidString)")
+    let twoDaysAgo = Date(timeIntervalSinceNow: -2 * 86400), staleCutoff = Date(timeIntervalSinceNow: -86400)
+    func reportName() -> String { "\(BugReportState.folderPrefix)\(UUID().uuidString)" }
+    func isStale(_ u: URL) -> Bool {
+        ((try? fm.attributesOfItem(atPath: u.path))?[.modificationDate] as? Date).map { $0 < staleCutoff } == true
+    }
+    func fileType(_ u: URL) -> FileAttributeType? {
+        (try? fm.attributesOfItem(atPath: u.path))?[.type] as? FileAttributeType
+    }
+    var setupErrors = [String]()
+    func must(_ label: String, _ ok: Bool) { if !ok { setupErrors.append(label) } }
+    func markedFolder(_ name: String, in parent: URL = sweepDir, at date: Date? = nil) -> URL {
+        let u = parent.appendingPathComponent(name)
+        must("mkdir \(name)", (try? fm.createDirectory(at: u, withIntermediateDirectories: true)) != nil)
+        must("mark \(name)", fm.createFile(atPath: u.appendingPathComponent(BugReportState.folderMarker).path, contents: nil))
+        if let date { must("mtime \(name)", (try? fm.setAttributes([.modificationDate: date], ofItemAtPath: u.path)) != nil) }
+        return u
+    }
+    must("mkdir sweepDir", (try? fm.createDirectory(at: sweepDir, withIntermediateDirectories: true)) != nil)
+    // Marker-creation failure rolls back an empty folder via rmdir, and refuses to recursively delete unexpected contents.
+    let failDir = dir.appendingPathComponent("fail-\(UUID().uuidString)")
+    let emptyFailed = BugReportState.makeReportFolder(in: failDir, mark: { _ in false })
+    let emptyRolledBack = emptyFailed == nil && ((try? fm.contentsOfDirectory(atPath: failDir.path)) ?? ["leaked"]).isEmpty
+    var unexpectedFile: URL?
+    let nonEmptyFailed = BugReportState.makeReportFolder(in: failDir) { marker in
+        let f = marker.deletingLastPathComponent().appendingPathComponent("keep.txt")
+        unexpectedFile = f
+        try? Data("keep".utf8).write(to: f)
+        return false
+    }
+    let nonEmptyPreserved = nonEmptyFailed == nil && unexpectedFile.map { fm.fileExists(atPath: $0.path) } == true
+    check("bug report: failed marker creation rolls back empty folders and never recursively deletes unexpected contents",
+          emptyRolledBack && nonEmptyPreserved)
+
+    // Create a real report folder via the drag-in flow so start(on:) writes its own marker and closed() leaves it behind.
+    ui.tempDir = { sweepDir }
+    run("file", files: 1)
+    let stale = ui.folder
+    let hasMarker = stale.map { fileType($0.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular } == true
+    ui.closed()
+    BugReportState.cleanupQueue.sync {}
+    if let stale { must("mtime stale", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: stale.path)) != nil) }
+    let fresh = markedFolder(reportName())
+    let other = sweepDir.appendingPathComponent("unrelated-old")
+    must("write other", (try? Data("keep".utf8).write(to: other)) != nil)
+    must("mtime other", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: other.path)) != nil)
+    // Unrelated items sharing the greenlight-report- prefix (all >24h old) that must never be deleted.
+    let prefixedFile = sweepDir.appendingPathComponent(reportName())
+    must("write prefixedFile", (try? Data("keep".utf8).write(to: prefixedFile)) != nil)
+    must("mtime prefixedFile", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: prefixedFile.path)) != nil)
+    let unmarkedDir = sweepDir.appendingPathComponent(reportName())
+    must("mkdir unmarkedDir", (try? fm.createDirectory(at: unmarkedDir, withIntermediateDirectories: true)) != nil)
+    must("mtime unmarkedDir", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: unmarkedDir.path)) != nil)
+    let nonUUIDMarked = markedFolder("\(BugReportState.folderPrefix)backup", at: twoDaysAgo)
+    let dirMarker = sweepDir.appendingPathComponent(reportName())
+    let dirMarkerEntry = dirMarker.appendingPathComponent(BugReportState.folderMarker)
+    must("mkdir dirMarker", (try? fm.createDirectory(at: dirMarkerEntry, withIntermediateDirectories: true)) != nil)
+    must("mtime dirMarker", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: dirMarker.path)) != nil)
+    let symlinkMarker = sweepDir.appendingPathComponent(reportName())
+    let symlinkMarkerEntry = symlinkMarker.appendingPathComponent(BugReportState.folderMarker)
+    must("mkdir symlinkMarker", (try? fm.createDirectory(at: symlinkMarker, withIntermediateDirectories: true)) != nil)
+    must("link symlinkMarker", (try? fm.createSymbolicLink(atPath: symlinkMarkerEntry.path, withDestinationPath: other.path)) != nil)
+    must("mtime symlinkMarker", (try? fm.setAttributes([.modificationDate: twoDaysAgo], ofItemAtPath: symlinkMarker.path)) != nil)
+    let symlinkTarget = markedFolder("target-\(UUID().uuidString)", in: dir, at: twoDaysAgo)
+    let symlinkDir = sweepDir.appendingPathComponent(reportName())
+    must("link symlinkDir", (try? fm.createSymbolicLink(atPath: symlinkDir.path, withDestinationPath: symlinkTarget.path)) != nil)
+    var oldTimes = [timespec(tv_sec: Int(twoDaysAgo.timeIntervalSince1970), tv_nsec: 0),
+                    timespec(tv_sec: Int(twoDaysAgo.timeIntervalSince1970), tv_nsec: 0)]
+    must("utimensat symlinkDir", utimensat(AT_FDCWD, symlinkDir.path, &oldTimes, AT_SYMLINK_NOFOLLOW) == 0)
+    let fixturesReady = setupErrors.isEmpty && stale.map(isStale) == true && isStale(prefixedFile) && isStale(unmarkedDir)
+        && isStale(nonUUIDMarked) && fileType(nonUUIDMarked.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular
+        && isStale(dirMarker) && fileType(dirMarkerEntry) == .typeDirectory
+        && isStale(symlinkMarker) && fileType(symlinkMarkerEntry) == .typeSymbolicLink
+        && isStale(symlinkDir) && fileType(symlinkDir) == .typeSymbolicLink && isStale(symlinkTarget)
+
+    let entered = DispatchSemaphore(value: 0), hold = DispatchSemaphore(value: 0)
+    BugReportState.cleanupQueue.async { entered.signal(); _ = hold.wait(timeout: .now() + 10) }  // bounded: a start that waits for it fails, not hangs
+    entered.wait()
+    ui.start(on: "local")
+    let created = ui.folder.map { fm.fileExists(atPath: $0.path) } ?? false
+    let deferred = stale.map { fm.fileExists(atPath: $0.path) } == true
+    // a day old by the time the sweep runs, but not when it was asked for
+    let late = markedFolder(reportName(), at: Date(timeIntervalSinceNow: -86400 + 0.5))
+    let lateReady = setupErrors.isEmpty && fileType(late.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular && !isStale(late)
+    Thread.sleep(forTimeInterval: 1)
+    hold.signal()
+    BugReportState.cleanupQueue.sync {}
+    check("bug report: a sweep that runs late keeps a folder that wasn't a day old when it was asked for (\(setupErrors))",
+          lateReady && fm.fileExists(atPath: late.path))
+    check("bug report: stale cleanup runs off the main thread, removes only old marked report folders, and keeps the new folder",
+          hasMarker && created && deferred && stale.map { !fm.fileExists(atPath: $0.path) } == true && fm.fileExists(atPath: fresh.path)
+          && fm.fileExists(atPath: other.path) && (ui.folder.map { fm.fileExists(atPath: $0.path) } ?? false))
+    check("bug report: sweep leaves files, unmarked folders, non-UUID names, bogus markers and symlinks sharing the prefix intact (\(setupErrors))",
+          fixturesReady && fileType(prefixedFile) == .typeRegular && fileType(unmarkedDir) == .typeDirectory
+          && fileType(nonUUIDMarked) == .typeDirectory && fileType(dirMarkerEntry) == .typeDirectory
+          && fileType(symlinkMarkerEntry) == .typeSymbolicLink && fileType(symlinkDir) == .typeSymbolicLink
+          && fileType(symlinkTarget) == .typeDirectory)
+    ui.closed()
+    let stale2 = markedFolder(reportName(), at: twoDaysAgo)
+    let stale2Ready = setupErrors.isEmpty && fileType(stale2) == .typeDirectory
+        && fileType(stale2.appendingPathComponent(BugReportState.folderMarker)) == .typeRegular && isStale(stale2)
+    ui.start(on: "local")
+    BugReportState.cleanupQueue.sync {}
+    check("bug report: every new report sweeps again (\(setupErrors))", stale2Ready && !fm.fileExists(atPath: stale2.path) && fm.fileExists(atPath: fresh.path))
 }

@@ -190,17 +190,12 @@ def _cleanup_skip_for(path: str | None, skipped: dict[str, Any] | None) -> dict[
 def _validate_auto_merge(
     path: str,
     r: dict[str, Any],
-    original_rows: list[dict[str, Any]],
     *,
     source: DashDataSource | None = None,
 ) -> str | None:
-    import campaigns  # noqa: PLC0415
-
     goal_guard = resolve("_live_goal_guard", _live_goal_guard, source=source)
     if goal_err := goal_guard(path, r):
         return goal_err
-    if camp_hold := campaigns.active_hold(path, original_rows):
-        return f"campaign hold: {camp_hold['hold']}"
     if (r.get("agent") or {}).get("state") == "working":
         return "an agent is actively working in this workspace; wait for it to finish before merging"
     unpushed_fn = resolve("_unpushed_ahead_of_mr", _unpushed_ahead_of_mr, source=source)
@@ -298,22 +293,50 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
             marker.unlink(missing_ok=True)
 
 
-def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | None = None) -> dict[str, Any]:
+def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dict[str, Any]) -> str | None:
+    """Reject a confirmed merge when the workspace's eligible MR target drifted since it was armed. The head is never optional."""
+    mr = r.get("mr") or {}
+    checks = (
+        ("project", r.get("project") or "", "project"),
+        ("forge", r.get("forge") or mr.get("forge") or "", "forge"),
+        ("ref", mr.get("ref") or "", "MR"),
+        ("iid", mr.get("iid"), "MR"),
+        ("sha", mr.get("sha") or "", "head"),
+        ("target", m.get("target") or mr.get("target_branch") or "", "target branch"),
+        ("how", m.get("how") or "", "merge action"),
+    )
+    for key, current, label in checks:
+        want = expected.get(key)
+        if want is None and key != "sha":
+            continue
+        if type(want) is not type(current) or want != current:
+            now, was = (str(v)[:12] if v and key == "sha" else v or "unknown" for v in (current, want))
+            return f"merge target changed: {label} is now {now}, not {was}"
+    return None
+
+
+def tree_merge(
+    path: str,
+    automatic: bool = False,
+    *,
+    expected: dict[str, Any] | None = None,
+    source: DashDataSource | None = None,
+) -> dict[str, Any]:
     """The card's Merge: greenlight's own merge cmd for this workspace's MR, pinned to the head greenlight saw."""
     import audit  # noqa: PLC0415
-    import campaigns  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
 
     if phone_origin.here():
         return {"error": phone_origin.WHY}
-    original = json.loads((greenlight.STATE / "last.json").read_text())
-    rows = {r["path"]: r for r in original["rows"]}
+    rows = {r["path"]: r for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}
     r = rows.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
-    if automatic and (err := _validate_auto_merge(path, r, original["rows"], source=source)):
+    if expected is not None and (drift := _validate_expected_merge(r, m, expected)):
+        return {"error": drift}
+    if automatic and (err := _validate_auto_merge(path, r, source=source)):
         return {"error": err}
     mr_identity = (r.get("id"), r.get("forge"), r.get("project"), r["mr"].get("iid"), r["mr"].get("sha"))
     if drift_err := audit.check_merge_drift(
@@ -328,8 +351,6 @@ def tree_merge(path: str, automatic: bool = False, *, source: DashDataSource | N
         import orchestrate  # noqa: PLC0415
 
         orchestrate._stop_merged_agents([r | {"_merged_now": True}], force_attached=True)
-    with contextlib.suppress(Exception):
-        campaigns.record_merged_path(path)
     _record_merged_snapshot(r, mr_identity)
     return {"ok": True, "ref": r["mr"].get("ref"), "sha": mr_identity[4], "target": r["mr"].get("target_branch"), "how": m["how"]}
 
@@ -369,7 +390,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
         if not os.path.isdir(path):
             return {**base, "error": "worktree folder does not exist"}
         try:
-            p = subprocess.run(["bash", "-lc", m["run"]], cwd=path, capture_output=True, text=True, timeout=600)
+            p = subprocess.run(["bash", "-lc", m["run"]], cwd=path, capture_output=True, text=True, errors="replace", timeout=600)
         except subprocess.TimeoutExpired:
             return {**base, "error": f"`{m['run']}` ran past 10 minutes"}
         if p.returncode:
@@ -479,9 +500,24 @@ def trees(
             item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
             if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
                 _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+            elif _unscannable(w, bases):
+                item["noforge"] = True
             out.append(item)
         resolve("mark_external", mark_external, source=source)(out)
         return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
+
+
+def _unscannable(w: dict[str, Any], bases: dict[str, str]) -> bool:
+    """A branch worktree no scan will put on the board: no GitHub or GitLab remote, and no goal to track it by."""
+    import greenlight  # noqa: PLC0415
+
+    return bool(
+        w.get("branch")
+        and not w.get("isMainWorktree")
+        and not (w.get("comment") or "").strip()
+        and not greenlight.on_base(w, bases)
+        and not greenlight.forge_project(w.get("projectId"))
+    )
 
 
 def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
@@ -579,6 +615,8 @@ def _apply_sidebar_scan(
         item["moves"] = mv
         if any("auto" in m for m in mv):
             item["pushed"] = _git_upstream_sha(w["path"])
+    if r.get("forge"):
+        item["forge"] = r["forge"]  # GitHub's PR or GitLab's MR, before there is one
     if mr := r.get("mr"):
         if mr.get("state") in ("merged", "closed"):
             item.pop("parked", None)
@@ -701,15 +739,26 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def _tree_info_shortstat(git_fn: Any) -> str:
-    base = git_fn("merge-base", "HEAD", "origin/HEAD").stdout.strip() or "HEAD"
-    return git_fn("diff", "--shortstat", base).stdout
+def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
+    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
+    remote's default branch. ("", "") when there's no such ref here."""
+    mr = _scanned_row_for(path=path).get("mr") or {}
+    target = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else []
+    for ref in (*target, "origin/HEAD", "origin/main", "origin/master", "origin/develop"):
+        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
+            return base, ref
+    return "", ""
+
+
+def _tree_info_shortstat(path: str, git_fn: Any) -> str:
+    return git_fn("diff", "--shortstat", _branch_base(path, git_fn)[0] or "HEAD").stdout
 
 
 def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     import external  # noqa: PLC0415
 
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=20)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", "-c", "log.showSignature=false", *a],
+                                    capture_output=True, text=True, errors="replace", timeout=20)
     out_fn = resolve("outside_agent", outside_agent, source=source)
 
     def _safe_ports() -> list[tuple[int, str]]:
@@ -724,7 +773,7 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
-        f_sh = pool.submit(_tree_info_shortstat, git)
+        f_sh = pool.submit(_tree_info_shortstat, path, git)
         f_ports = pool.submit(contextvars.copy_context().run, _safe_ports)
         f_out = pool.submit(contextvars.copy_context().run, out_fn, path)
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
@@ -1132,7 +1181,7 @@ def _launch_with_login(
     if verifier is not None and not chain:
         return None, {"error": "Choose a verifier model different from the Full send model."}, None
     ready, skips = harness.subscription_eligible(chain, record=True, local=local)
-    error = "No eligible workspace models: " + ", ".join(skips)
+    error = harness.none_ready(skips)
     for i, (keyed, model, effort) in enumerate(ready):
         engine, sub = subscriptions.split(keyed)
         try:
@@ -1166,10 +1215,11 @@ def _tree_new_launch(
 ) -> dict[str, Any]:
     import greenlight  # noqa: PLC0415
     import lifestage  # noqa: PLC0415
+    from orch.briefs import with_test_rig_safety  # noqa: PLC0415
     from prompt_store import PUSH_RULE, launch_flags  # noqa: PLC0415
 
     agent = (greenlight.CONFIG.get("agents") or ["claude"])[0]
-    prompt = (
+    prompt = with_test_rig_safety(
         goal
         + (gate or {}).get("brief", "")
         + PUSH_RULE
@@ -1225,13 +1275,14 @@ def _finish_tree_new_agent(
     import lifestage  # noqa: PLC0415
 
     r = _tree_new_launch(call, w, new, wid, goal, gate, source=source)
-    if r.get("warn"):
-        out["warn"] = r["warn"]
-    elif r.get("waiting") == "trust":
-        out["warn"] = r.get("status") or "sent, waiting on a trust prompt"
+    warn = r.get("warn")
+    if not warn and r.get("waiting") == "trust":
+        warn = r.get("status") or "sent, waiting on a trust prompt"
         out["waiting"] = "trust"
-    elif r.get("error"):
-        out["warn"] = f"The workspace was made, but its agent didn't start: {str(r['error'])[:200]}"
+    elif not warn and r.get("error"):
+        warn = f"The workspace was made, but its agent didn't start: {str(r['error'])[:200]}"
+    if warn:  # beside the create's own: a git hook that failed
+        out["warn"] = f"{out['warn']}. {warn}" if out.get("warn") else warn
     if gate:
         lifestage.save("preflight", new, gate["record"])
     if s := (r.get("terminal") or {}).get("session"):
@@ -1273,9 +1324,9 @@ def tree_new(path: str, o: dict[str, Any], *, source: DashDataSource | None = No
     if not new:
         return {"error": "the worktree was made but its folder didn't come back; refresh the sidebar"}
     cmd = (resolve("repo_cfg", repo_cfg, source=source)(resolve("main_of", main_of, source=source)(path)) or {}).get("setup")
+    out: dict[str, Any] = {"ok": True, "path": new, "repo": path, **({"warn": res["warn"]} if res.get("warn") else {})}
     if isinstance(cmd, str) and o.get("setup") and o["setup"] == cmd and (err := hook(cmd, new)):
-        return {"ok": True, "path": new, "repo": path, "warn": f"Setup failed ({err}); no agent started"}
-    out: dict[str, Any] = {"ok": True, "path": new, "repo": path}
+        return {**out, "warn": ". ".join(filter(None, [out.get("warn"), f"Setup failed ({err}); no agent started"]))}
     if o.get("agent"):
         return _finish_tree_new_agent(call, w, new, wid, goal, gate, out, source=source)
     return out
@@ -1333,23 +1384,25 @@ def _untracked_diff(root: Path, rel: str, want_patch: bool) -> tuple[str, str, s
 
 
 def tree_diff(path: str, mode: str) -> dict[str, Any]:
-    git = lambda *a: subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, timeout=30)
+    git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, errors="replace", timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
-        for r in ("origin/HEAD", "origin/main", "origin/master", "origin/develop"):
-            if b := git("merge-base", "HEAD", r).stdout.strip():
-                base, label = b, git("rev-parse", "--abbrev-ref", r).stdout.strip().removeprefix("origin/") or r
-                break
-        else:
+        base, ref = _branch_base(path, git)
+        if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
+        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
+    elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
+        base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)
+    if num.returncode and git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
+        return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        f_patch = pool.submit(lambda: git("diff", "--no-color", "--no-ext-diff", base).stdout)
+        f_patch = pool.submit(lambda: git("diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-color", "--no-ext-diff", base).stdout)
         f_ns = pool.submit(lambda: git("diff", "--name-status", base).stdout)
         f_ls = pool.submit(lambda: git("ls-files", "-z", "--others", "--exclude-standard").stdout)
-        f_head = pool.submit(lambda: git("rev-parse", "HEAD").stdout.strip()[:40])
+        f_head = pool.submit(lambda: git("rev-parse", "--verify", "-q", "HEAD").stdout.strip()[:40])
         patch_parts = [f_patch.result()]
         ns_out, ls_out, head = f_ns.result(), f_ls.result(), f_head.result()
     patch_len = len(patch_parts[0])
@@ -1518,7 +1571,6 @@ def trees_payload(
     *,
     frame: Any = None,
     board: dict[str, Any] | None = None,
-    drain_pane_events: bool = True,
     source: DashDataSource | None = None,
 ) -> dict[str, Any]:
     """The Basement's sidebar: every worktree with its live agent and greenlight's state, tmux panes, usage."""
@@ -1543,7 +1595,7 @@ def trees_payload(
         if board is not None and frame is not None:
             ug, hm = board["usage"], board.get("hostMetrics")
             bp = active_frame.pane_states if active_frame.pane_states is not None else bp_fn(active_frame.tmux[0])
-            rh, pe = rh_fn(ts), (pe_fn() if drain_pane_events else [])
+            rh, pe = rh_fn(ts), pe_fn()
             sf = {k: board[k] for k in ("ts", "scanned", "scan_error") if k in board}
         else:
             ug_fn = resolve("usage_now", _default_usage_now)
@@ -1558,7 +1610,7 @@ def trees_payload(
                 f_rh = pool.submit(contextvars.copy_context().run, rh_fn, ts)
                 f_ug = pool.submit(contextvars.copy_context().run, ug_fn)
                 f_hm = pool.submit(contextvars.copy_context().run, hm_fn)
-                sf, pe = sf_fn(), (pe_fn() if drain_pane_events else [])
+                sf, pe = sf_fn(), pe_fn()
                 bp = reuse_bp if f_bp is None else f_bp.result()
                 rh, ug, hm = f_rh.result(), f_ug.result(), f_hm.result()
     return {

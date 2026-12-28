@@ -23,11 +23,18 @@ from _gl import proc as _gl_proc
 TURNS = "turns"
 TURN_ID = re.compile(r"[0-9a-f]{32}")
 TURN_GEN = "GREENLIGHT_TURN_GEN"
+TURN_STOP = "GREENLIGHT_TURN_STOP"  # the runner's environment: the last Stop before it was started
+LAST_STOP = "last.stop"
 TURN_KEEP = 86400
 TURN_GRACE = 10
 GENERATION = "conversation.gen"
 END = {"e": "end"}
 QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
+DISK_FULL_RC = 74  # runner exit code when ENOSPC/EDQUOT escaped and stderr could not be written to disk
+DISK_FULL_TEXT = "The disk is full where Greenlight runs. Free some space and send again."
+ENDED_TEXT = "This reply stopped before it finished."
+ERR_READ_LIMIT = 65536
+_DISK_FULL_RE = next(r for c, r in _gl_proc.CLASS_RES if c == "disk_full")
 
 
 def _chat_dir() -> str:
@@ -39,6 +46,41 @@ def _chat_dir() -> str:
 def _turn_paths(chat_dir: str, tid: str) -> tuple[str, str, str]:
     base = os.path.join(chat_dir, TURNS, tid)
     return base + ".jsonl", base + ".json", base + ".in"
+
+
+def _turn_err_path(chat_dir: str, tid: str) -> str:
+    return os.path.join(chat_dir, TURNS, tid + ".err")
+
+
+def _turn_full_path(chat_dir: str, tid: str) -> str:
+    return os.path.join(chat_dir, TURNS, tid + ".full")
+
+
+def _read_turn_err(chat_dir: str, tid: str) -> str:
+    path = _turn_err_path(chat_dir, tid)
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - ERR_READ_LIMIT))
+            return fh.read(ERR_READ_LIMIT).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _has_disk_full_evidence(chat_dir: str, tid: str) -> bool:
+    return os.path.exists(_turn_full_path(chat_dir, tid)) or bool(_DISK_FULL_RE.search(_read_turn_err(chat_dir, tid)))
+
+
+def ended_text(chat_dir: str, tid: str, child: Any = None) -> str:
+    """Message when a turn ends without `done`: report disk full when runner marker, stderr, or exit code shows ENOSPC/EDQUOT."""
+    rc = None
+    if child is not None:
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            rc = child.wait(timeout=0.5)
+    if rc == DISK_FULL_RC or _has_disk_full_evidence(chat_dir, tid):
+        return DISK_FULL_TEXT
+    return ENDED_TEXT
 
 
 def _write_private(path: str, content: str) -> None:
@@ -72,12 +114,22 @@ def _prune_old_turns(chat_dir: str) -> None:
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
             if TURN_ID.fullmatch(tid) and now - os.path.getmtime(log) > TURN_KEEP and not _runner_alive(chat_dir, tid):
-                for f in _turn_paths(chat_dir, tid):
+                for f in (*_turn_paths(chat_dir, tid), _turn_err_path(chat_dir, tid), _turn_full_path(chat_dir, tid)):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
 
 
-def _read_generation(chat_dir: str) -> str:
+def last_stop(chat_dir: str) -> str:
+    """Which Stop was the last one here; "" before the first. A turn that finds another one than it was started with was stopped too."""
+    try:
+        with open(os.path.join(chat_dir, LAST_STOP), encoding="utf-8") as fh:
+            val = fh.read(65).strip()  # bounded read; a corrupt/NUL file must not crash Popen(env=...)
+    except (OSError, ValueError):
+        return ""
+    return val if len(val) <= 64 and "\x00" not in val else ""
+
+
+def _read_markers(chat_dir: str) -> tuple[str, str]:
     os.makedirs(chat_dir, mode=0o700, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(chat_dir, 0o700)
@@ -86,16 +138,13 @@ def _read_generation(chat_dir: str) -> str:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         gen_path = os.path.join(chat_dir, GENERATION)
-        try:
-            with open(gen_path) as fh:
-                val = fh.read().strip()
-            if val:
-                return val
-        except OSError:
-            pass
-        val = uuid.uuid4().hex
-        _write_private(gen_path, val)
-        return val
+        gen = ""
+        with contextlib.suppress(OSError), open(gen_path, encoding="utf-8") as fh:
+            gen = fh.read().strip()
+        if not gen:
+            gen = uuid.uuid4().hex
+            _write_private(gen_path, gen)
+        return gen, last_stop(chat_dir)
     finally:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -173,14 +222,14 @@ def follow_stream(chat_dir: str, tid: str, poll: float = 0.1, child: Any = None,
                     if not isinstance(j, dict):
                         continue
                     if j == END:
-                        return 0 if done else _emit_ended()
+                        return 0 if done else _emit_ended(chat_dir, tid, child=child)
                     done = done or j.get("e") == "done"
                     sys.stdout.write(raw.decode("utf-8", "replace") + "\n")
                     sys.stdout.flush()
                 if lines[:-1]:
                     continue
                 if last_look:
-                    return 0 if done else _emit_ended()
+                    return 0 if done else _emit_ended(chat_dir, tid, child=child)
                 if child is not None:
                     child.poll()
                 if not check_alive(tid):
@@ -191,9 +240,9 @@ def follow_stream(chat_dir: str, tid: str, poll: float = 0.1, child: Any = None,
             waiter.close()
 
 
-def _emit_ended() -> int:
+def _emit_ended(chat_dir: str, tid: str, child: Any = None) -> int:
     print(
-        json.dumps({"e": "done", "ok": False, "text": "This reply stopped before it finished.", "context": 0, "window": None, "ms": None}),
+        json.dumps({"e": "done", "ok": False, "text": ended_text(chat_dir, tid, child=child), "context": 0, "window": None, "ms": None}),
         flush=True,
     )
     return 0
@@ -202,6 +251,11 @@ def _emit_ended() -> int:
 def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
     """Handle `_warm`, `send`, `compact`, and `follow` without importing full `chat.py`."""
     cmd = argv[0] if argv else "send"
+    # No stamp means the first layout, which every version reads, so diag's import is only paid once there is one.
+    if os.path.exists(os.path.join(os.environ.get("GREENLIGHT_HOME") or os.path.expanduser("~/.greenlight"), "schema.json")):
+        import diag  # noqa: PLC0415
+
+        diag.check_state()
     if cmd == "_warm":
         from chat_core import warm_pool  # noqa: PLC0415
 
@@ -214,6 +268,7 @@ def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
         os.chmod(chat_dir, 0o700)
     if cmd == "follow":
         return follow_stream(chat_dir, argv[1] if len(argv) > 1 else "")
+    gen, stop = _read_markers(chat_dir)
     turns_dir = os.path.join(chat_dir, TURNS)
     os.makedirs(turns_dir, mode=0o700, exist_ok=True)
     with contextlib.suppress(OSError):
@@ -222,22 +277,26 @@ def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
     data = "" if cmd == "compact" else sys.stdin.read()
     tid = uuid.uuid4().hex
     log, meta, inp = _turn_paths(chat_dir, tid)
+    err_path = _turn_err_path(chat_dir, tid)
     with os.fdopen(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
         fh.write(data)
-    gen = _read_generation(chat_dir)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
+    err: int | None = None
     try:
+        err = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
         p = subprocess.Popen(
             [sys.executable, chat_script, "_run", tid, *argv],
             stdin=subprocess.DEVNULL,
             stdout=out,
-            stderr=subprocess.DEVNULL,
+            stderr=err,
             cwd=chat_dir,
             start_new_session=True,
-            env=os.environ | {TURN_GEN: gen},
+            env=os.environ | {TURN_GEN: gen, TURN_STOP: stop},
         )
     finally:
         os.close(out)
+        if err is not None:
+            os.close(err)
     _write_private(meta, json.dumps({"pid": p.pid, "birth": _gl_proc.process_start(p.pid)}))
     print(json.dumps({"e": "turn", "id": tid}), flush=True)
     return follow_stream(chat_dir, tid, child=p)

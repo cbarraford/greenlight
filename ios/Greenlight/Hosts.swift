@@ -10,9 +10,16 @@ struct Hosts: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
-                if let notice = store.hostNotice { Note(words: notice) }
+                ForEach(store.hostNotices.sorted(by: { ($0.key.url.absoluteString, $0.key.token) < ($1.key.url.absoluteString, $1.key.token) }), id: \.key) { host, notice in
+                    VStack(alignment: .leading, spacing: DS.Space.s8) {
+                        Note(words: notice)
+                        Button("Dismiss") { store.dismissHostNotice(host) }
+                            .buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).padding(.vertical, -DS.Space.s8)
+                            .accessibilityLabel("Dismiss notice for \(host.name)")
+                    }
+                }
                 ForEach(store.hosts) { row($0) }
-                Button("Pair another host…", action: pair).buttonStyle(.ds(.secondary))
+                Button(store.hosts.isEmpty ? "Pair a host…" : "Pair another host…", action: pair).buttonStyle(.ds(.secondary))
                 if store.muted { muted }
                 if let away = store.away { AwayHours(hours: away, base: away) }
             }
@@ -72,7 +79,6 @@ private struct AwayHours: View {
     @State var hours: Away
     @State var base: Away  // what a host last said or was last told: hours that differ are an edit still to send
     @State private var saving = false
-    @State private var failed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
@@ -82,22 +88,26 @@ private struct AwayHours: View {
                 time("To", $hours.end)
             }
             Text("Greenlight holds what can wait until they end. Your Mac and all your hosts use the same hours.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            if failed { Note(words: "No host could be reached, so this isn't saved.") }
+            if store.awayUnsaved { Note(words: "No host could be reached, so this isn't saved. Greenlight tries again for as long as it's open.") }
         }
         .card()
+        .onDisappear {  // left before the pause below was over
+            guard hours != base else { return }
+            let new = hours
+            Task { await store.setAway(new) }
+        }
         .onChange(of: store.away) { _, now in
             guard let now, hours == base, !saving else { return }  // an edit made here is still to be sent, or on its way
-            (hours, base, failed) = (now, now, false)
+            (hours, base) = (now, now)
         }
         .task(id: hours) {  // once a picker has stopped moving
-            guard hours != base || failed, (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
-            let (new, last) = (hours, base)
+            guard hours != base, (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
+            let new = hours
             (base, saving) = (new, true)
-            let saved = await Task { await store.setAway(new) }.value  // its own task: the next edit cancels this one, not the save
+            await Task { await store.setAway(new) }.value  // its own task: the next edit cancels this one, not the save
             guard base == new else { return }  // a later edit is on its way
-            (saving, failed) = (false, !saved)
-            if !saved { base = last }  // still an edit: a late reply to an earlier save must not undo it
-            else if hours == new, let now = store.away { (hours, base) = (now, now) }
+            saving = false
+            if hours == new, let now = store.away { (hours, base) = (now, now) }
         }
     }
 

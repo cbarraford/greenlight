@@ -262,7 +262,9 @@ def test_a_finished_agent_that_offers_to_merge_takes_no_yes(agent, monkeypatch):
     for no in ("not yet, rename the flag first", "do not merge it", "Please stop", "No, please don't", "no", "wait", "never mind", "don't do it yet", "do not go ahead", "for now don’t do it", "you should never do that", "this is not approved yet", "no, don’t go ahead", "go check why CI failed", "please rename the flag first"):
         assert say(None, text=no)["did"] == "sent", no
     for said in ("I can merge PR #7. Please confirm.", "Say the word and I'll merge PR #7.", "Type yes to merge PR #7.", "Reply with 'ok' and I merge PR #7.", "PR #7 can merge. Do you approve", "Merging PR #7 needs your approval.",
-                 "I can merge PR #7 if you want me to.", "The merge is waiting for you.", "Merge PR #7: your call.", "Answer yes and I merge PR #7."):
+                 "I can merge PR #7 if you want me to.", "The merge is waiting for you.", "Merge PR #7: your call.", "Answer yes and I merge PR #7.",
+                 "PR #7 is green. Let me know if you'd like me to merge it.", "PR #7 is ready to merge. Let me know.", "Let me know when to merge PR #7.", "Say go and I'll merge PR #7.",
+                 "I'll merge PR #7. Just say so.", "Ready to merge PR #7. Waiting on you.", "Reply and I'll merge PR #7.", "I'll merge PR #7 when you give me the word.", "I can merge PR #7 if you'd like me to.", "I'll merge PR #7 next. Let me know if it looks good."):
         agent["said"] = said
         assert say(None, text="yes")["did"] == "held", said
     for said in ("I fixed the merge conflicts. The cache always expires.", "I fixed the merge conflicts. Let me know if anything breaks."):  # it offers nothing
@@ -421,6 +423,42 @@ def test_a_boxed_menu_that_stays_open_gets_no_words(agent, monkeypatch):
     monkeypatch.setattr(pane_ask, "_picker_closed", CLOSED)
     monkeypatch.setattr(pane_ask.time, "sleep", lambda s: None)
     assert say(phone_center.workspace(WS)["ask"]["seen"], text="use the other one")["did"] == "busy" and agent["typed"] == [("\x1b", False)]
+
+
+LIST = ["● Two ways to merge the helpers:", "  1. Keep the cache", "  2. Drop it", ""]
+
+
+@pytest.mark.parametrize("prompt", [command("make deploy"), boxed("make deploy")])
+def test_a_list_in_the_reply_above_a_prompt_is_none_of_its_choices(agent, prompt):
+    agent["tail"] = LIST + prompt
+    ask = phone_center.workspace(WS)["ask"]
+    assert [(o["key"], o["label"].split(",")[0], bool(o["held"])) for o in ask["options"]] == [("1", "Yes", False), ("2", "Yes", True), ("3", "No", False)]
+    assert say(ask["seen"], key="2")["did"] == say(ask["seen"], text="2")["did"] == "held" and agent["typed"] == []
+    assert say(ask["seen"], key="1")["did"] == "sent" and agent["typed"] == [("1", False)]
+    assert not ask["typed_held"]  # what stands above the list isn't what the prompt asks
+
+
+@pytest.mark.parametrize("prompt", [["Pay $50", "", "❯ 1. Yes", "  2. No"], ["╭──╮", "│ Pay $50   │", "│ ❯ 1. Yes  │", "│   2. No   │", "╰──╯"]])
+def test_what_stands_above_the_choices_counts_under_a_list_too(agent, prompt):
+    agent |= {"tail": ["● Two ways:", *LIST[1:], *prompt], "said": "Earlier I ran the tests."}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["question"] == "Pay $50" and [bool(o["held"]) for o in ask["options"]] == [True, True]
+    assert say(ask["seen"], key="1")["did"] == say(ask["seen"], text="fine by me")["did"] == "held" and agent["typed"] == []
+
+
+def test_a_menu_under_an_offer_to_merge_answers_the_offer(agent):
+    agent |= {"tail": ["Choose one:", "❯ 1. Yes", "  2. No"], "said": "Tests pass. Shall I merge PR #7?"}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["question"] == "Choose one:" and [bool(o["held"]) for o in ask["options"]] == [True, True]
+    assert say(ask["seen"], key="1")["did"] == say(ask["seen"], text="fine by me")["did"] == "held" and agent["typed"] == []
+
+
+def test_a_wrapped_question_the_agent_also_said_is_shown_whole(agent):
+    agent |= {"said": "Should I merge PR #7 into main now, and after that also deploy the service to staging?",
+              "tail": [RULE, " ☐ Next", "", "Should I merge PR #7 into main now, and after that", "also deploy the service to staging?", "", "❯ 1. Yes", "  2. No", "", PICK[-1]]}
+    ask = phone_center.workspace(WS)["ask"]
+    assert ask["question"] == agent["said"] and [bool(o["held"]) for o in ask["options"]] == [True, True]
+    assert say(ask["seen"], key="1")["did"] == say(ask["seen"], text="yes")["did"] == "held" and agent["typed"] == []
 
 
 @pytest.mark.parametrize("tail", [boxed("gh api graphql -f query=mergePullRequest"), ["╭──╮", *(f"│ {x:<60} │" for x in LIMIT), "╰──╯"]])

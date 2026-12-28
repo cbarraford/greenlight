@@ -120,6 +120,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
                 && (mergedCap?["max_concurrent_agents"] as? Int) == 7
                 && (mergedFallbackCap?["max_concurrent_agents"] as? Int) == 3)
 
+        var landed = DashStreamState()
+        _ = landed.apply(["kind": "full", "seq": 1, "rev": "m1", "ts": 100.0, "pucks": []])
+        _ = landed.apply(["kind": "delta", "seq": 2, "base_seq": 1, "rev": "m2", "ts": 105.0, "merged": [["name": "a"]]])
+        let landedSet = (landed.lastSnap?["merged"] as? [[String: Any]])?.first?["name"] as? String == "a"
+        _ = landed.apply(["kind": "delta", "seq": 3, "base_seq": 2, "rev": "m3", "ts": 110.0, "merged": NSNull()])
+        check("perf: Runway's merged changes arrive, and go, in a delta frame", landedSet && landed.lastSnap?["merged"] == nil)
+
         // Sequence gap on heartbeat or delta must trigger resyncNeeded
         let gapHb: [String: Any] = ["kind": "heartbeat", "seq": 9, "rev": "r2"]
         let gapDelta: [String: Any] = ["kind": "delta", "seq": 5, "base_seq": 4, "pucks": []]
@@ -379,6 +386,46 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let third = sshHosts(configPath: cfg.path)
         check("perf: sshHosts caches by file stat key and invalidates immediately on config change",
               first == ["alpha", "beta"] && second == ["alpha", "beta"] && third == ["alpha", "beta", "gamma"])
+        // Include: a relative glob, a file that includes itself, quoted/escaped spaces, = syntax, mid-token #, comments, FIFO, multi-level globs
+        let more = dir.appendingPathComponent("conf.d")
+        let spaced = dir.appendingPathComponent("Work Hosts")
+        let single = dir.appendingPathComponent("Single Hosts")
+        let teamA = dir.appendingPathComponent("teams/a")
+        let teamB = dir.appendingPathComponent("teams/b")
+        for sub in [more, spaced, single, teamA] {
+            try? FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        }
+        _ = mkfifo(more.appendingPathComponent("pipe.conf").path, 0o600)
+        try? "Host ignored\n".write(to: dir.appendingPathComponent("comment.conf"), atomically: true, encoding: .utf8)
+        try? "Host spaced\n".write(to: spaced.appendingPathComponent("s.conf"), atomically: true, encoding: .utf8)
+        try? "Host singled\n".write(to: single.appendingPathComponent("q.conf"), atomically: true, encoding: .utf8)
+        try? "Host apostrophe\n".write(to: dir.appendingPathComponent("it's.conf"), atomically: true, encoding: .utf8)
+        try? "Host bracketed\n".write(to: dir.appendingPathComponent("team[1].conf"), atomically: true, encoding: .utf8)
+        try? "Host wrongglob\n".write(to: dir.appendingPathComponent("team1.conf"), atomically: true, encoding: .utf8)
+        try? "Host escaped\n".write(to: dir.appendingPathComponent("a b.conf"), atomically: true, encoding: .utf8)
+        try? "Host hashed\nHost web#1\n".write(to: dir.appendingPathComponent("team#1.conf"), atomically: true, encoding: .utf8)  // web#1 must stay whole and be filtered out, never truncated to "web"
+        try? "Host =eqhost\n".write(to: dir.appendingPathComponent("eq.conf"), atomically: true, encoding: .utf8)
+        try? "Host teamA1\n".write(to: teamA.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
+        try? """
+            Include conf.d/*.conf "Work Hosts/*.conf" 'Single Hosts/*.conf' 'it\\'s.conf' 'team\\[1\\].conf' a\\ b.conf team#1.conf # comment.conf
+            Include =eq.conf
+            Include teams/*/*.conf
+            Host alpha
+            """.write(to: cfg, atomically: true, encoding: .utf8)
+        try? "Include \"\(more.path)/a.conf\"\nHost devbox *.x # trailing\n".write(to: more.appendingPathComponent("a.conf"), atomically: true, encoding: .utf8)
+        let included = sshHosts(configPath: cfg.path)
+        try? "Host late\n".write(to: more.appendingPathComponent("b.conf"), atomically: true, encoding: .utf8)
+        let afterFlat = sshHosts(configPath: cfg.path)
+        try? "Host teamA2\n".write(to: teamA.appendingPathComponent("two.conf"), atomically: true, encoding: .utf8)
+        let afterSubfile = sshHosts(configPath: cfg.path)
+        try? FileManager.default.createDirectory(at: teamB, withIntermediateDirectories: true)
+        try? "Host teamB1\n".write(to: teamB.appendingPathComponent("one.conf"), atomically: true, encoding: .utf8)
+        let afterNewSubdir = sshHosts(configPath: cfg.path)
+        check("sshHosts follows Include (quotes, escapes, =, mid-token #, comments, skips FIFO) and invalidates across nested globs",
+              included == ["devbox", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
+              && afterFlat == ["devbox", "late", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "alpha"]
+              && afterSubfile == ["devbox", "late", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "alpha"]
+              && afterNewSubdir == ["devbox", "late", "spaced", "singled", "apostrophe", "bracketed", "escaped", "hashed", "eqhost", "teamA1", "teamA2", "teamB1", "alpha"])
     }
 
     // 5. PaletteModel.reset() single-recompute + ASCII/Unicode fuzzy parity + single-pass group sorting
@@ -658,7 +705,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let a: [String: Any] = ["name": "ws-a", "path": "/w/a", "sig": "a1", "built": false, "suggestion": NSNull()]
         let b: [String: Any] = ["name": "ws-b", "sig": "b1", "built": false, "suggestion": NSNull()]
         queue.replaceRows([a, b, ["name": "done", "sig": "d", "built": false, "state": "done"],
-                           ["name": "unsafe name", "sig": "x", "built": false]])
+                           ["name": "unsafe;name", "sig": "x", "built": false]])
         let off = queue.startPages(limit: 0)
         let first = queue.startPages(limit: 1)
         let busy = queue.startPages(limit: 1)
@@ -679,7 +726,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let pending = queue.dueSuggestions(now: t, limit: 2)
         _ = queue.suggesting.finish("ws-a")
         let next = queue.dueSuggestions(now: t, limit: 2)
-        let due = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs), limit: 2)
+        let due = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySchedule[0]), limit: 2)
         check("perf: manual suggestions take capacity and retry clocks still advance",
               pending == ["ws-b"] && next == ["ws-a"] && due == ["ws-a", "ws-b"])
         var changedRow = b
@@ -688,7 +735,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let page = queue.startPages(limit: 1)
         let newKey = queue.dueSuggestions(now: t)
         queue.replaceRows([])
-        let cleared = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySecs))
+        let cleared = queue.dueSuggestions(now: t.addingTimeInterval(suggestRetrySchedule[0]))
         check("perf: a changed signature opens a new attempt, and an empty board clears pending work",
               page.first?.signature == "b2" && newKey == ["ws-b"] && cleared.isEmpty)
     }
@@ -724,10 +771,10 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
     // 10. suggestDue: a key not tried yet, or the same key again only after the retry wait (a failed run)
     do {
         let t0 = Date(timeIntervalSince1970: 1_000_000), tried = SuggestTry(key: "k1", at: t0)
-        check("perf: suggestDue asks for a new key at once and retries the same key only after suggestRetrySecs",
+        check("perf: suggestDue asks for a new key at once and retries the same key only after the first retry delay",
               suggestDue(nil, key: "k1", now: t0) && suggestDue(tried, key: "k2", now: t0.addingTimeInterval(1))
-                && !suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs - 1))
-                && suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySecs)))
+                && !suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySchedule[0] - 1))
+                && suggestDue(tried, key: "k1", now: t0.addingTimeInterval(suggestRetrySchedule[0])))
     }
     // 11. LocalTmux: binary resolution, shlex tokenization, direct-tmux argv, live server options-once & deaf guard (#201)
     do {
@@ -753,14 +800,15 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
               semiCount == allCmds.count && splitToks.contains("allow-passthrough") && splitToks.contains("mode-style"))
 
         // directSessionArgs execs tmux directly with -N (no /bin/sh, no repeated opts, never spawns rogue server) + tmux 3.7 cwd resilience
-        let dirWithQuote = "/tmp/o'brien/ws"
+        let dirWithQuote = "/tmp/o'brien/ws#(x)"
         let dArgs = LocalTmux.directSessionArgs(socket: "gl-sock", session: "mc-abc123", cwd: dirWithQuote, shell: "/bin/zsh")
         let hasDirectFlags = Array(dArgs.prefix(8)) == ["-N", "-L", "gl-sock", "-f", "/dev/null", "new-session", "-A", "-s"]
             && dArgs.contains("GREENLIGHT_SESSION=mc-abc123")
             && dArgs.contains("GREENLIGHT_TMUX_SOCKET=gl-sock")
             && !dArgs.contains("start-server") && !dArgs.contains("status")
-            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws'") == true)
+            && (dArgs.last?.contains("cd '/tmp/o'\\''brien/ws#(x)'") == true) && dArgs.contains("/tmp/o'brien/ws##(x)")
             && (dArgs.last?.contains("exec '/bin/zsh' -l") == true)
+            && Array(dArgs.suffix(3).prefix(2)) == ["/bin/sh", "-c"]  // never a lone string, which tmux hands to $SHELL -c
         check("perf: LocalTmux.directSessionArgs builds direct tmux -N argv without shell wrapper or repeated server opts", hasDirectFlags)
 
         // containsTerminalInit distinguishes tmux ESC init from plain-text stderr failure
@@ -849,6 +897,13 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let cache = TermMetadataCache(builtinThemesDir: builtinDir.path)
         let beforeThemeCreated = cache.cachedGhosttyLook(home: tmp.path)
         let missingThemeOk = beforeThemeCreated["background"] == nil && beforeThemeCreated["font"] == "Menlo"
+
+        // Ghostty takes a value quoted or not
+        let quotedHome = tmp.appendingPathComponent("quoted"), quotedDir = quotedHome.appendingPathComponent(".config/ghostty")
+        try? FileManager.default.createDirectory(at: quotedDir, withIntermediateDirectories: true)
+        try? "font-family = \"JetBrains Mono\"\nbackground = \"#0a0b0c\"\n".write(to: quotedDir.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+        let quoted = TermMetadataCache.parseGhosttyLook(home: quotedHome.path, builtinThemesDir: builtinDir.path).val
+        check("ghostty: quoted values are read without their quotes", quoted["font"] == "JetBrains Mono" && quoted["background"] == "#0a0b0c")
 
         // Creating a bundled theme first resolves from builtinDir
         usleep(20_000)

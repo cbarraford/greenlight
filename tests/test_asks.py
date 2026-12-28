@@ -151,6 +151,31 @@ def test_an_answer_that_fails_is_asked_again_and_a_stale_one_does_nothing(member
     assert asks.run_answers([moved]) == [] and len(ran) == 1
 
 
+@pytest.mark.parametrize("via, ran", [("inbox", True), ("auto", False)])
+def test_your_answer_is_carried_out_after_full_send_is_turned_off(member, monkeypatch, via, ran):
+    r, _say = member
+    prompts = []
+    monkeypatch.setattr(dash, "run", lambda name, prompt, **kw: prompts.append(prompt) or {"ok": True})
+    _ask(r)
+    _answer("Pin the footer / below")
+    with decisions.book() as recs:
+        recs[-1]["answer_via"] = via
+    fullsend.set_member(r["path"], r["name"], r["card"], False, wid="w1", branch="b7")
+    assert bool(asks.run_answers([r])) is ran and bool(prompts) is ran
+
+
+def test_an_answer_no_tick_saw_for_a_day_is_asked_again(member, monkeypatch):
+    r, say = member
+    monkeypatch.setattr(dash, "run", lambda *a, **kw: pytest.fail("a day-old answer ran"))
+    _ask(r)
+    _answer("Pin the footer / below")
+    with decisions.book() as recs:
+        recs[-1]["answered"] -= asks.LATE_SECS + 60
+    assert asks.run_answers([r]) == []
+    old, again = decisions.load()[-2:]
+    assert old["did"] == "stale" and decisions.is_open(again) and "answered over a day ago" in say["prompts"][-1]
+
+
 def test_an_agent_that_came_and_went_unseen_is_asked_about_again(member, monkeypatch):
     r, say = member
     monkeypatch.setattr(dash, "run", lambda *a, **kw: {"ok": True})
@@ -1160,7 +1185,10 @@ def test_fresh_option_avoids_the_full_send_model_and_refuses_a_busy_agent(member
     monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: None)
     assert dash.run_fresh(r["name"], "Take a fresh approach", r["id"], "claude") == {"ok": True, "agent": "codex"}
     assert len(calls) == 1 and calls[0][calls[0].index("--agent") + 1] == "codex"
-    assert calls[0][calls[0].index("--prompt") + 1] == "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    from orch.briefs import with_test_rig_safety
+    assert calls[0][calls[0].index("--prompt") + 1] == with_test_rig_safety(
+        "Take a fresh approach\n\nNext step: verification failed 3/3 rounds" + dash.PUSH_RULE
+    )
     for state in ("working", "waiting"):
         agent["state"] = state
         assert state in dash.run_fresh(r["name"], "x", r["id"], "claude")["error"]

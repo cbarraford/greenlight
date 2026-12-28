@@ -291,7 +291,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         signal(SIGPIPE, SIG_IGN)  // an ssh can die between our write and its read
         if !uitest && !unittest {
-            let rMux = SshMux()
+            let rMux = SshMux(name: "rpc")
             sshRpcMux = rMux
             sshMux.onRetire = { [weak self, weak rMux] in
                 self?.termBridge.retireAll(primaryHost: host)
@@ -314,18 +314,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.popoverShown = { [weak self] in NSApp.isActive && self?.chatShown == true }
         greenlight.popChat = { [weak self] in self?.popChat(out: $0) }
         greenlight.openPage = { [weak self] name in  // as the page's own openPage message
-            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard let self, isValidWorkspaceName(name) else { return }
             self.greenlight.inboxOpen = false
             self.web(showing: "hex").dashboardJS.openPage(name)
             if let w = self.viewWindows["hex"] { self.presentWindow(w, activate: false) } else { self.show() }
         }
         greenlight.openBasement = { [weak self] path in self?.toWorkspace(path, from: self?.window) }
         greenlight.dockWorkspace = { [weak self] name in  // the stage's attach link (#14): the dashboard docks it, and tells the chat
-            guard let self, name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return }
+            guard let self, isValidWorkspaceName(name) else { return }
             self.web(showing: "hex").dashboardJS.dock(name)
         }
         greenlight.reloadFluid = { [weak self] in self?.loadFluid() }
         greenlight.onActive = { [weak self] in self?.noteCheckInAction() }
+        greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
             let ws = q.targetWorkspaces
@@ -338,10 +339,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         greenlight.unattach = { [weak self] key in
             self?.mainWebs.forEach { $0.dashboardJS.undock(key) }
-        }
-        orbMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] e in  // a click brings its window up: put the orbs back on top
-            if let self, e.window != nil, e.window !== self.termOrb { self.raiseOrbs() }
-            return e
         }
         vimMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
             let paste = e.modifierFlags.intersection([.command, .control, .option, .shift]) == .command
@@ -378,7 +375,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             if e.type == .keyDown { if !e.isARepeat { c.voice.pttDown() } } else { c.voice.pttUp() }
             return nil
         }
-        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Loft → Pipe), ⌘↓ down, round the loop
+        floorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in  // ⌘↑ up a floor (Pipe → Basement → Center → Runway → Pipe), ⌘↓ down, round the loop
             if let self, let panel = self.palettePanel, panel.isVisible, e.window === panel {
                 return self.paletteModel.handleKey(e) ? nil : e
             }
@@ -424,6 +421,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         rescan()
         if !uitest { hotKey() }
         if !uitest && !selftest { startNetworkReconnect() }
+        TestHostWorker.shared.sync(enabled: greenlight.testHostEnabled, server: host, workerLabel: greenlight.localShown)
         mainMenu()
         if let snap = restoredSnap {
             restoreSession(snap)
@@ -444,7 +442,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.scheduleSessionSave() }
         }
-        if !uitest && !selftest && !unittest { offerSetup() }  // after the windows above, or they cover it
+        if !uitest && !selftest && !unittest {
+            onMisfit = { [weak self] h in if Updater.shared.stage != .applying { SetupState.shared.misfit(on: h) { self?.showSetup() } } }
+            wireUpdater(); Updater.shared.begin()
+            offerSetup()
+        }  // after the windows above, or they cover it
         if uitest, let sock = uitestSocketPath {
             let srv = UITestServer(app: self, socketPath: sock)
             uitestServer = srv
@@ -508,6 +510,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         SetupState.shared.reopen = { [weak self] in self?.show(); self?.greenlight.settings.relaunch() }  // the session it saves opens on the dashboard
         return w
     }()
+    lazy var updateWindow: NSWindow = {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 400), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        w.title = "Update Greenlight"; w.titlebarAppearsTransparent = true; w.isReleasedWhenClosed = false; w.collectionBehavior.insert(.fullScreenNone)
+        let host = NSHostingView(rootView: UpdateView(settings: greenlight.settings)); host.sizingOptions = []
+        w.contentView = host; w.contentMinSize = NSSize(width: 440, height: 260)
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in DispatchQueue.main.async { Updater.shared.closed() } }
+        return w
+    }()
+    func wireUpdater() {
+        let u = Updater.shared
+        u.held = { [weak self] in Updater.hold(voice: self?.allCenters.contains { !$0.core.voice.idle } == true, clicked: $0, away: $1) }
+        u.forwards = { [weak self] in self?.tunnels.count ?? 0 }
+        u.close = { [weak self] in if let w = self?.updateWindow, w.isVisible { w.performClose(nil) } }
+        u.show = { [weak self] in self?.showUpdate(key: $0) }
+    }
+    /// Unasked, it comes up behind what you're doing and takes no keys: a Return you were typing must not restart the app.
+    func showUpdate(key: Bool) {
+        let w = updateWindow
+        if !w.isVisible && !w.isMiniaturized { w.center() }
+        w.backgroundColor = NSColor(bg)
+        if key || uitest { presentWindow(w) } else { w.orderFront(nil) }
+    }
+    /// Check for Updates…: Settings says how it goes.
+    @objc func appUpdates() {
+        greenlight.settingsTab = "Updates"; appSettings()
+        Updater.shared.check(asked: true)
+    }
     func openModelPicker(_ request: ModelPickerRequest) {
         let w = modelPickerWindow, over = settingsWindow.frame
         ModelPickerState.shared.open(request)
@@ -557,9 +586,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         return v
     }
 
-    /// A Center page that hears at once when the keys leave it (a click in the chat composer): WebKit's window `blur` reaches
-    /// the page only later, and a redraw in between would focus() the ringed hex, and WebKit would take the keys back for
-    /// it (dashboard.html keysAway). Until the page has run keysLeft, its CenterWindow won't hand it the keys.
+    /// A Center page that hears at once when the keys leave it (a click in the chat composer) and when they come back:
+    /// WebKit's window `blur` reaches the page only later (a redraw in between would focus() the ringed hex, and WebKit
+    /// would take the keys back for it), and in a background/non-key window WebKit may not fire DOM `focus` on
+    /// `becomeFirstResponder` at all. Until the page has run keysLeft, its CenterWindow won't hand it the keys.
     final class CenterWeb: WKWebView {
         private(set) var leaving = 0  // keysLeft calls the page hasn't run yet
         private var leavingGen: UInt64 = 0
@@ -574,11 +604,37 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }  // run, or failed (no page, a crash): done either way
             return true
         }
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            // Check both CenterWindow.inMouseDown (covers direct window.sendEvent) and NSApp.currentEvent (covers webviews outside CenterWindow).
+            let fromClick = (window as? CenterWindow)?.inMouseDown == true || CenterWindow.isMouseDown(NSApp.currentEvent?.type)
+            if fromClick {
+                // Let mouseDown IPC reach WebKit before keysBack() so a waiting stack ring cannot fan open over the click.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window?.firstResponder === self else { return }
+                    self.dashboardJS.keysBack()
+                }
+            } else {
+                dashboardJS.keysBack()
+            }
+            return true
+        }
     }
     /// The window of a Center with a chat composer (the main one, an L1): a CenterWeb that hasn't heard the keys left yet
     /// doesn't get them back. WebKit's makeFirstResponder for a focus() made before then would take them from the
     /// composer (refusing in becomeFirstResponder is too late: the composer has resigned, and the window keeps them).
     final class CenterWindow: FloorWindow {
+        static func isMouseDown(_ type: NSEvent.EventType?) -> Bool {
+            type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+        }
+        private var mouseDownDepth = 0
+        var inMouseDown: Bool { mouseDownDepth > 0 }
+        override func sendEvent(_ event: NSEvent) {
+            let press = Self.isMouseDown(event.type)
+            if press { mouseDownDepth += 1 }
+            defer { if press { mouseDownDepth -= 1 } }
+            super.sendEvent(event)
+        }
         override func makeFirstResponder(_ r: NSResponder?) -> Bool {
             if let web = r as? CenterWeb, web.leaving > 0, firstResponder !== web { return false }  // ponytail: a page that never answers keeps it refusing; reset on its reload if that bites
             return super.makeFirstResponder(r)
@@ -892,7 +948,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = m
             return m
         }
-        _ = menu("Greenlight", [("Settings…", "appSettings", ","), ("-", "", ""),
+        _ = menu("Greenlight", [("Check for Updates…", "appUpdates", ""), ("Settings…", "appSettings", ","), ("-", "", ""),
                                  ("Hide Greenlight", "hide:", "h"), ("Quit Greenlight", "terminate:", "q")], target: self)
         _ = menu("File", [("New Window", "appNewWindow", "n"), ("New Greenlight Center Window", "appNewL1", ""), ("Open Projects…", "appOpenProjects", "N")], target: self)
         _ = menu("Edit", [("Undo", "undo:", "z"), ("Redo", "redo:", "Z"), ("-", "", ""), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
@@ -906,7 +962,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let fs = view.addItem(withTitle: "Enter Full Screen", action: #selector(toggleFullScreen(_:)), keyEquivalent: "f")  // in place of AppKit's, which would send a guest's to itself
         fs.keyEquivalentModifierMask = [.control, .command]; fs.target = self
         bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
-        NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "performClose:", "w"),
+        NSApp.windowsMenu = menu("Window", [("Minimize", "performMiniaturize:", "m"), ("Zoom", "performZoom:", ""), ("Close", "appCloseWindow", "w"),
                                             ("-", "", ""), ("Show/Hide Chat", "appToggleChat", "C"), ("Live Chat", "appLive", "L"), (micMenuTitle(muted: false), "appMuteMic", "M"),
                                             ("Up to Greenlight Center", "appGoUp", "G"), ("Basement (Terminal)", "appToggleTerm", "T"),
                                             ("Command Palette…", "appJumpTerm", "j"), ("Actions…", "appPaletteActions", "P"),
@@ -955,8 +1011,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self.importProbe = nil
             let found = (j["sources"] as? [String: Bool]) ?? [:]
             guard j["native"] as? Bool == true else { return }  // Orca's own users: nothing to import into yet
+            let offer = (j["repos"] as? Int ?? 0) == 0 && RulesStore.importSources.contains(where: { found[$0.0] == true })
+            if offer && self.greenlight.settingsOpen { return }  // never over the pane you're in: it asks again next launch
             ud.set(true, forKey: "importOffered")
-            guard (j["repos"] as? Int ?? 0) == 0, RulesStore.importSources.contains(where: { found[$0.0] == true }) else { return }
+            guard offer else { return }
             self.greenlight.settingsTab = "Import"; self.appSettings()
         }
     }
@@ -983,7 +1041,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.backgroundColor = NSColor(bg)
         presentWindow(w)
     }
-    /// A downloaded Greenlight at launch: does it have to move, and does its host have the scripts and a Python for them? One that
+    /// A downloaded Greenlight at launch: does it have to move, and does its host have a Python and scripts that fit this app? One that
     /// can't be reached is the dashboard's to report.
     func offerSetup() {
         guard bundledBackend != nil, devDir == nil else { return }
@@ -992,7 +1050,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             SetupState.shared.stage = .move
             return showSetup()
         }
-        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil { self?.showSetup() } }
+        SetupState.shared.check { [weak self] f in if let f, !f.installed || f.at["python3"] == nil || f.fit != .fits { self?.showSetup() } }
     }
     @objc func appToggleTerm() { toggleTerm(in: keyCenterWindow) }
     /// ⌘⇧T in window `k`: a second Center, its popped-out chat or its Basement switches that Center's floors (issue 450); anywhere
@@ -1134,6 +1192,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         guard !paletteModel.actionsMode, scope == .transcript || (scope == .all && trimmed.count >= 2) else {
             paletteModel.transcriptSearching = false
             paletteModel.transcriptPending = 0
+            paletteModel.transcriptFailed = []
             return
         }
         let gen = transcriptSearchGen
@@ -1161,22 +1220,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         var mergedHits: [PaletteTranscriptHit] = []
         var totalPending = 0
         var pendingHosts: [String] = []
+        var failed: [String] = []
 
         for h in targetHosts {
             var out = ""
-            let cmd = query.isEmpty
-                ? "\(pyCmd(on: h))/transcript_search.py recent --limit 25 --budget 0.4 --sync-ttl 5"
-                : "\(pyCmd(on: h))/transcript_search.py search --stdin --limit 25 --budget 0.4 --sync-ttl 5"
+            let cmd = PaletteBuilder.transcriptCommand(query: query, scoped: paletteSelectedProjects != nil, on: h)
             let proc = ssh(cmd, on: h, stdin: query, onLine: { out += $0 }, onExit: { [weak self] _ in
                 guard let self, gen == self.transcriptSearchGen else { return }
                 if let data = out.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], obj["hits"] is [Any] {
                     let parsed = PaletteBuilder.parseTranscriptHits(obj, host: h)
                     mergedHits.append(contentsOf: parsed.hits)
                     if parsed.pending > 0 {
                         totalPending += parsed.pending
                         pendingHosts.append(h)
                     }
+                } else {  // unreachable, or its search broke: not "no matches"
+                    failed.append(h == "local" ? self.greenlight.localShown : h)
                 }
                 remaining -= 1
                 if remaining == 0 {
@@ -1203,6 +1263,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     configuredProjects: self.paletteConfiguredProjects
                 )
                 self.paletteModel.transcriptPending = totalPending
+                self.paletteModel.transcriptFailed = failed
                 self.paletteModel.transcriptSearching = remaining > 0
                 if remaining == 0, totalPending > 0, Date().timeIntervalSince(self.transcriptIndexLastKick) > 60 {
                     self.transcriptIndexLastKick = Date()
@@ -1268,8 +1329,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     func runPaletteDWIM(_ text: String, from web: WKWebView?) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, t.count <= 300 else { return }
+        guard !t.isEmpty else { return }
         let c = greenlight
+        if web == nil { setChat(hidden: false) }  // no terminal page to toast on: the result, and its Cancel or Undo, show in the chat
         let onToast: (DwimToast?) -> Void = { [weak web] toastItem in
             guard let toastItem else { return }
             let msg = toastItem.pending ? "\(toastItem.text) in \(Int(Core.launchGrace)) s" : toastItem.text
@@ -1341,9 +1403,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             paletteRun(paletteTargetTermWeb(), arg.map { [id, $0] } ?? [id])
         case let .appAction(id):
             switch id {
-            case "goCenter", "goLoft":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
+            case "goCenter", "goRunway":  // up to the second Center it opened over (one that's up stays), its page on the floor named; else up from that Basement
                 let l = l1Owning(paletteReturnWindow)
-                pageFloor(id == "goLoft" ? "loft" : "greenlight", of: l ?? primaryCenter)
+                pageFloor(id == "goRunway" ? "runway" : "greenlight", of: l ?? primaryCenter)
                 if let l { l1Up(l) } else { goUp(from: paletteTermWeb) }
             case "goBasement":  // over a visible Center: its own floor bar's way down (opens the sidebar if on the Pipe, rides on main, a second's to its own)
                 if let c = paletteCenter, c.isVisible, let go = floorGo[ObjectIdentifier(c)]?.1 { go("basement") }
@@ -1408,11 +1470,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             item.title = w?.styleMask.contains(.fullScreen) == true ? "Exit Full Screen" : "Enter Full Screen"
             return w.map { $0.styleMask.contains(.resizable) && !$0.collectionBehavior.contains(.fullScreenAuxiliary) || $0.styleMask.contains(.fullScreen) } ?? false
         }
+        if item.action == #selector(appCloseWindow) { return (NSApp.keyWindow ?? NSApp.mainWindow)?.styleMask.contains(.closable) == true }
         if item.action == #selector(appTermBack) || item.action == #selector(appTermForward) { return keyTermWindow != nil }
         if item.action == #selector(appAppearanceMenu(_:)) { item.state = Self.appearances.indices.contains(item.tag) && Self.appearances[item.tag].0 == appearanceMode ? .on : .off; return true }
         guard item.action == #selector(appMuteMic) else { return true }
         item.title = micMenuTitle(muted: liveVoice.micMuted)
         return liveVoice.on
+    }
+    /// Window › Close: in a terminal window a click closes one tab, as ⌘W does (windowShouldClose reads a click as the red button, which ends every shell in it).
+    @objc func appCloseWindow() {
+        if let w = keyTermWindow { (w.contentView as? WKWebView)?.terminalJS.closeTab(); return }
+        (NSApp.keyWindow ?? NSApp.mainWindow)?.performClose(nil)
     }
     @objc func appToggleChat() { toggleChat(in: centerL1(keyCenterWindow), active: NSApp.isActive) }  // the chat of the Center you're in
     /// The window a menu key acts in: the key one (--uitest's menuItem: the one it names), or the one the palette opened over while
@@ -1581,7 +1649,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     var l1Paths: [String]? { sel(l1Only, "paths") }
     var l1Repos: [String]? { sel(l1Only, "repos") }  // the dashboard matches them against its own fresh trees: l1Paths is only as new as the last trees
-    var l1Dirs: [String]? { sel(l1Only, "dirs") }
     func refreshProjects() {
         let trees = (lastTreesObj?["trees"] as? [[String: Any]]) ?? []
         if let rawHosts = lastTreesObj?["repoHosts"] {
@@ -1642,29 +1709,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if !termBridge.killSession(host: at.host, session: s) { ssh("\(App.tmux) kill-session -t \(shellQuote("=" + s)) 2>/dev/null", on: at.host) }
     }
 
-    // MARK: the T orb and its terminal: login shells in tabs in their own window; the close button keeps them
+    // MARK: the Basement's terminal: login shells in tabs in their own window; the close button keeps them
 
-    let orbState = OrbState()
-    lazy var termOrb: NSPanel = {
-        let p = floatPanel(NSSize(width: 64, height: 64))
-        p.hasShadow = false  // the faces draw their own (and the green light its glow)
-        let h = FloatHost(rootView: OrbFace(s: orbState))
-        h.onPress = { [weak self] in self?.orbState.pressed = $0 }
-        h.draggable = true
-        h.onClick = { [weak self] in self?.flipFloors() }
-        orbState.tap = h.onClick
-        h.onMoved = { [weak self] in self?.saveOrb(self?.termOrb, "termOrbOff") }
-        h.inside = { [weak self] in self?.orbArea }
-        p.contentView = h
-        return p
-    }()
     var ptys = [String: Pty]()  // one shell per tab, by "window:tab"
     var ptyWs = [String: String]()  // the worktree each pane opened on ("window:tab" → its ws): Core.typed hears keys by worktree
     var ptySession = [String: String]()  // the tmux session each of those attached ("window:tab" → mc-…)
     var ptyCleanup = [String: () -> Void]()  // cancels mux/bridge watchdog & releases SshMux slot when a pane stops
     var ptySize = [String: (cols: Int, rows: Int)]()  // latest grid size per pane, kept for direct fallback retries
     var ptyPendingIn = [String: [String]]()  // pre-first-byte "in" payloads replayed if bridge/mux falls back to direct Pty
-    let sshMux = SshMux()
+    let sshMux = SshMux(name: "term")
     let termBridge = TermBridgePool()
     let termFeedBatcher = TermFeedBatcher()
     let termMetadata = TermMetadataCache()
@@ -1751,14 +1804,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func heldElsewhere(_ session: String, except key: (String) -> Bool) -> Bool {
         ptySession.contains { !key($0.key) && $0.value == session && (ptys[$0.key] != nil || termBridge.hasPane($0.key)) }
     }
-    /// Terminal windows by id: 0 is the orb's (every project, its close button hides it); the rest you made with
+    /// Terminal windows by id: 0 is the main one (every project, its close button hides it); the rest you made with
     /// New window (some projects, its close button kills its shells), remembered in termWindows.
     var termWins = [Int: NSWindow]()
     var wantFloor: String?  // the floor Greenlight's indicator asked for, if the terminal page wasn't loaded yet
     var pendingFloor = [Int: String]()  // a second Center's Basement's floor, asked for before its page had loaded (l1Down)
     var floors = [Int: FloorState]()  // each terminal window's floor indicator
     var floorGo = [ObjectIdentifier: (FloorState, (String) -> Void)]()  // every window with floors (L1's too): where it is, how it rides; ⌘↑/⌘↓ use it
-    lazy var termWindow: NSWindow = makeTermWindow(0, only: termOnly(0))  // the orb's window shows all projects unless you narrowed it
+    lazy var termWindow: NSWindow = makeTermWindow(0, only: termOnly(0))  // the main one shows all projects unless you narrowed it
     var termWebs: [WKWebView] { termWins.values.compactMap { $0.contentView as? WKWebView } }
     func termId(_ web: WKWebView?) -> Int? { termWins.first { $0.value.contentView === web }?.key }
     func termState(_ wid: Int) -> URL { support.appendingPathComponent(wid == 0 ? "terminals.json" : "terminals-\(wid).json") }
@@ -1779,15 +1832,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         savedProjectsCache = parsed
         return parsed
     }
-    func invalidateSavedProjectsCache() { savedProjectsCacheLoaded = false; savedProjectsCacheKey = nil }
     /// The projects ([{id, name, repos, dirs, dir?}]) from Settings › Projects: checked, saved, sent to every terminal window.
     @discardableResult
     func saveProjects(_ any: Any?) -> Bool {
-        let dir = #"^/[\w./@+-]{1,300}$"#
         guard let list = any as? [[String: Any]], list.count <= 100, list.allSatisfy({ p in
             (p["id"] as? String)?.range(of: #"^p\w{1,40}$"#, options: .regularExpression) != nil && (p["name"] as? String)?.count ?? 0 <= 80
-            && (p["repos"] as? [String])?.count ?? 999 <= 500 && ((p["dirs"] as? [String]).map { $0.count <= 100 && $0.allSatisfy { $0.range(of: dir, options: .regularExpression) != nil && !$0.contains("..") } } ?? false)
-            && (p["dir"] == nil || (p["dir"] as? String).map { $0.range(of: dir, options: .regularExpression) != nil && !$0.contains("..") } ?? false)  // the default folder
+            && (p["repos"] as? [String])?.count ?? 999 <= 500 && ((p["dirs"] as? [String]).map { $0.count <= 100 && $0.allSatisfy(isValidPosixPath) } ?? false)
+            && (p["dir"] == nil || (p["dir"] as? String).map(isValidPosixPath) ?? false)  // the default folder
         }), JSONSerialization.isValidJSONObject(list), let d = try? JSONSerialization.data(withJSONObject: list) else { return false }
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? d.write(to: projectsFile, options: .atomic)
@@ -1885,7 +1936,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         w.titlebarAppearsTransparent = true
         w.backgroundColor = dsDynamic { DS.Palette.bgCanvas }  // the page's band takes over once it loads
         w.isReleasedWhenClosed = false
-        w.minSize = id == 0 ? centerMinSize : NSSize(width: 300, height: 160)  // the orb's window shares Center's frame (issue 177), so its minimum too
+        w.minSize = id == 0 ? centerMinSize : NSSize(width: 300, height: 160)  // the main one shares Center's frame (issue 177), so its minimum too
         w.animationBehavior = greenlight.rideTime > 0 ? .default : .none
         w.delegate = self
         let claimed = claimStandbyTermWeb()
@@ -2004,7 +2055,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func ghosttyLook() -> [String: String] {
         termMetadata.cachedGhosttyLook(home: ghosttyHome())
     }
-    /// Refreshes Ghostty config/theme, installed editor app, and ~/.ssh/config hosts off the main thread.
+    /// Refreshes Ghostty config/theme, installed editors, and ~/.ssh/config hosts off the main thread.
     func warmTermMetadata() {
         let gHome = ghosttyHome()
         termMetadata.refreshGhosttyLookAsync(home: gHome) { [weak self] _ in
@@ -2013,7 +2064,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.termWebs.forEach(self.termTheme)
             }
         }
-        termMetadata.refreshEditorAppAsync()
+        termMetadata.refreshEditorsAsync()
         warmSshHostsAsync()
     }
     var localTmuxOptsSig: String {
@@ -2061,7 +2112,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let only { q.queryItems?.append(.init(name: "only", value: String(data: (try? JSONSerialization.data(withJSONObject: only)) ?? Data(), encoding: .utf8))) }
         web.loadFileURL(q.url!, allowingReadAccessTo: u.deletingLastPathComponent())
     }
-    /// Whether the orb's window opens on the Basement (the sidebar out) rather than the Pipe; New windows always open on the Pipe.
+    /// Whether the main terminal window opens on the Basement (the sidebar out) rather than the Pipe; New windows always open on the Pipe.
     var opensBasement: Bool { (wantFloor ?? (greenlight.termOpens == "basement" ? "basement" : "pipe")) == "basement" }
     /// ⌘⇧T: down to the Basement from Greenlight; in the Basement, hides or shows the terminal.
     func toggleTerm() {
@@ -2071,7 +2122,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Chief's [console: …]: a tmux session (mc-…), a worktree path or the end of one, or a tab's name; terminal.html's term.ws finds the tab.
     /// ponytail: the key window's tabs only; a tab in another Basement window isn't found
-    func toConsole(_ w: String) { toWorkspace(w, from: window) }  // the main Center's Chief (a second one's has its own)
+    /// `[console: @center]` goes back up. `c`: the Center whose Chief said it (the main one's, or a second one's, with its own floors).
+    func toConsole(_ w: String) { toConsole(w, from: window) }
+    func toConsole(_ w: String, from c: NSWindow?) { w == centerMark ? goUp(in: c) : toWorkspace(w, from: c) }
     var wantWs: String?, wantResume: [String: String] = [:]  // the worktree a dashboard Basement button asked for, if the terminal page wasn't loaded yet
     /// A puck's `resume` (dash.py add_resume / connectSession) as the page may get it: a harness greenlight knows, a tmux session's name, an agent session ID, and plain absolute binary and login-directory paths, nothing else.
     func resumeOf(_ o: Any?) -> [String: String] {
@@ -2109,7 +2162,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let l = l1(of: c) { return l1Down(l, to: nil, follow: false) }
         upstairs ? ride(up: false) : basement(from: c?.isVisible == true ? c : nil)  // a hidden main Center (its Chief's walk-through, a voice turn) leaves nothing
     }
-    /// A plain switch down (⌘⇧T, the orb, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
+    /// A plain switch down (⌘⇧T, the floor bar, the glance, the palette): the Basement shows the tab of the workspace
     /// Center's keys act on (its page or the ring), if it has one there; never a new tab (term.follow). `web`: the Center it leaves.
     func followDown(_ web: WKWebView? = nil, into term: WKWebView? = nil) {  // `term`: the Basement page (default: the main window's)
         guard web != nil || upstairs else { return }  // already down: the Basement keeps its tab
@@ -2151,9 +2204,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     func toPane(wid: Int, windowNumber: Int, pane: Int, ws: String, session: String) {
         guard let w = termWins[wid], w.windowNumber == windowNumber, let web = w.contentView as? WKWebView else { return show() }
         web.terminalJS.showPaneOrFollow(pane: pane, ws: ws, session: session)
+        bringTerm(wid, from: nil)
+    }
+    /// Terminal window `wid` in front. `c`: the Center it was asked from, for the main Basement (down).
+    func bringTerm(_ wid: Int, from c: NSWindow?) {
         if let l = basementOwner(wid) { return l1Down(l, to: nil, follow: false) }  // a second Center's Basement: in that Center's place
-        if wid != 0 { return presentWindow(w) }
-        down(from: nil)
+        if wid != 0, let w = termWins[wid] { return presentWindow(w) }
+        down(from: c)
     }
     /// The Basement in front. `from`: the window it replaces (default: Center when it's up), whose frame it takes.
     func basement(from: NSWindow? = nil) {
@@ -2161,14 +2218,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         let leaving = from === window || from == nil && upstairs
         let center = leaving && window.isVisible ? window : nil
         hand(termWindow, from: leaving ? center : from)
-        if let center { stepAside(center); hideFloaters() }  // as show() steps the Basement aside: one floor in front (a ride has already)
+        if let center { stepAside(center) }  // as show() steps the Basement aside: one floor in front (a ride has already)
         wantTrees(.visit)  // the sidebar as Center has it: a live stream's is; else a fetch (dash.py trees), the last list until then
         upstairs = false
         if let web = termWindow.contentView as? WKWebView { revealOnPaint(termWindow, web) }
         presentWindow(termWindow)
         if !uitest { (termWindow.contentView as? WKWebView)?.terminalJS.focus() }
         dashStream.syncWebVisibility()
-        syncOrbs()
         scheduleSessionSave()
     }
     /// A 2–4 word tab name from a tab's recent output: headless LLM call on this Mac (Settings → Terminal's model & effort); "" when it fails.
@@ -2202,7 +2258,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                                                 options: [.regularExpression, .caseInsensitive]) != nil
                     self?.greenlight.recordLocalLimit(inv.harness, model: scoped ? id : nil)
                 }
-                if missing || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
+                // failed without a word on stdout: it never got as far as a model (no node, or too old for our flags or for this
+                // node). A run that did start prints events, or Claude's error, there. 128 up: a signal ended it, or ssh failed (255).
+                let neverRan = (1..<128).contains(code) && rawOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if missing || neverRan || limited || isAuthErrorText(combined) { attempt(idx + 1) } else { done("") }
             }
             if !devSsh(host).isEmpty {  // a dev copy asks the host's CLI: one here would connect in the copy's name
                 askHostCLI(inv.shell, stdin: inv.stdin, on: host) { handle($0, $1, $2, $0 == 127) }
@@ -2219,7 +2278,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 defer { if made { try? FileManager.default.removeItem(at: scratch) } }
                 p.currentDirectoryURL = made ? scratch : FileManager.default.temporaryDirectory  // never a "missing CLI" for a failed mkdir
                 var env = ProcessInfo.processInfo.environment
-                env["PATH"] = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+                env["PATH"] = helperCallPath(bin: inv.bin, inherited: env["PATH"])
                 p.environment = env
                 p.standardInput = inPipe; p.standardOutput = out; p.standardError = err
                 final class DataBuf { var d = Data() }
@@ -2237,7 +2296,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     let deadline = DispatchTime.now() + 0.5
                     outReader.finish(until: deadline)
                     errReader.finish(until: deadline)
-                    rc = p.terminationStatus
+                    rc = p.terminationReason == .uncaughtSignal ? 128 + p.terminationStatus : p.terminationStatus  // as a shell gives it
                     rawOut = String(decoding: outBuf.d, as: UTF8.self)
                     rawErr = String(decoding: errBuf.d, as: UTF8.self)
                 } else {
@@ -2253,10 +2312,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     /// Each pane is a tmux session on its own socket, so quitting the app only detaches: relaunch reattaches, and
     /// after a reboot `new-session -A` starts it fresh in the workspace. Options go inline: no config on either host.
-    static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -s escape-time 0", "set -g set-titles on",
+    static let tmuxOpts = ["set -g status off", "set -g prefix None", "set -g set-titles on",
+        "set -s escape-time 25",  // not 0: a wheel event that ssh delivers in two pieces would be typed into the shell, and an arrow read as Escape
+        "set-environment -g COLORTERM truecolor",  // ssh doesn't carry it, and apps ask it before they use full colour
         // the inner app's own title (Claude Code's "✳ name"); else the folder, not tmux's default (the hostname); "⌬ " for codex, "◈ " for agy
         "set -g set-titles-string '#{?#{m:*codex*,#{pane_current_command}},⌬ ,#{?#{m:*agy*,#{pane_current_command}},◈ ,}}#{?#{==:#{pane_title},#{host}},#{pane_current_path},#{pane_title}}'",
-        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB'",
+        "set -g default-terminal tmux-256color", "set -s 'terminal-features[90]' 'xterm-256color:RGB:hyperlinks'",  // without hyperlinks, tmux drops an OSC 8 link's URL
         "set -gq allow-passthrough on",  // -q: tmux < 3.3 (e.g. Ubuntu 22.04's 3.2a) rejects unknown options and aborts start-server/new-session
         "set -g history-limit 50000", "set -s 'terminal-overrides[90]' '*:smcup@:rmcup@'",  // no alternate screen: slow output also lands in the page's own scrollback
         // tmux draws screens, not lines: a fast burst reaches the page as its last screenful, so the history is tmux's. The page's
@@ -2299,7 +2360,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "$", with: "\\$") + "\""
     }
-    /// Escape literal `#` as `##` for tmux commands that run status-left format expansion (`pipe-pane`).
+    /// Escape literal `#` as `##` for tmux commands that expand formats (`pipe-pane`, and `-c` of new-session).
     static func tmuxFormatEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "#", with: "##")
     }
@@ -2334,10 +2395,18 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     static let fastPathPrefix = #"PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/nix/var/nix/profiles/default/bin:$HOME/.nix-profile/bin:$PATH"; export PATH; "#
     /// Printed just before tmux when the session didn't already exist (first open or post-reboot): lets Basement offer OSC 7577 resume.
     static let freshMark = "\\033]6973;greenlight-fresh\\007"
+    /// Runs `arg` (which reads $1, the text that follows) in the user's login shell, then leaves them in it. fish has no $1 and
+    /// tcsh no `trap : INT`: sh runs it there (as term_bridge._run_shell_cmd).
+    /// DISABLE_AUTO_UPDATE: as ade_basement._spawn, and not for the shell you get after the run
+    static func goCmd(_ arg: String, env: String = "") -> String {
+        let sh = #""${SHELL:-/bin/sh}""#, body = "trap : INT; eval \"\(arg)\"; exec env -u DISABLE_AUTO_UPDATE \(sh) -l"
+        let odd = (nonPosixShells + ["\"\""]).joined(separator: "|")
+        let prefix = env.isEmpty ? "exec " : "exec env \(env) "
+        return "\(prefix)/bin/sh -c " + shellQuote("case \"${SHELL##*/}\" in \(odd)) \(body);; *) exec env DISABLE_AUTO_UPDATE=true \(sh) -lic \(shellQuote(body)) greenlight \"$1\";; esac") + " greenlight "
+    }
     func paneCmd(session: String, cwd: String, on host: String, run: String = "", from: String = "", hooksHost: String? = nil) -> String {
         let envArgs = "GREENLIGHT_SESSION=\(shellQuote(session)) GREENLIGHT_TMUX_SOCKET=\(shellQuote(tmuxSocketName))"
-        let go = { (arg: String) in "exec $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
-        let goNoTmux = { (arg: String) in "exec env \(envArgs) $SHELL -lic " + shellQuote("trap : INT; eval \"\(arg)\"; exec $SHELL -l") + " greenlight " }
+        let go = { App.goCmd($0) }, goNoTmux = { App.goCmd($0, env: envArgs) }
         let inner = App.fastPathPrefix + (cwd.isEmpty ? "cd; " : "cd \(shellQuote(cwd)) 2>/dev/null || cd; ")
             // a Mac's server starts from launchd, outside this app's coalition (a Force Quit kills the coalition): tmux_server.py.
             // rc 3: a server holds the socket but doesn't answer, and start-server would put a second one on it, orphaning every
@@ -2361,19 +2430,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             + #"q=$(printf %s "$PWD" | sed "s/'/'\\\\''/g" && printf x); q=${q%x}; h=$(printf %s "$f" | sed "s/'/'\\\\''/g" && printf x); h=${h%x}; "#
             + "exec \(App.tmux) start-server \\; "
             + (App.tmuxOpts + App.paneRecorderHooks(for: hooksHost ?? host)).joined(separator: " \\; ")
-            + " \\; new-session -A -s \(shellQuote(session)) -c \"$PWD\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
+            + " \\; new-session -A -s \(shellQuote(session)) -c \"$(printf %s \"$PWD\" | sed 's/#/##/g')\" -e \(shellQuote("GREENLIGHT_SESSION=" + session)) -e \(shellQuote("GREENLIGHT_TMUX_SOCKET=" + tmuxSocketName))"
             // the pane cds itself, as `-c` is skipped once the server's own cwd is gone (term_bridge._in_dir); -A onto a live session: tmux ignores it
-            + " " + shellQuote("cd '") + "\"$q\"" + shellQuote("' 2>/dev/null || cd; ")
+            // /bin/sh -c as separate words, which tmux execs itself: it runs a lone string through $SHELL -c, and xonsh and nu can't read it
+            + " /bin/sh -c " + shellQuote("cd '") + "\"$q\"" + shellQuote("' || cd; ")
             + (run.isEmpty ? shellQuote("exec $SHELL -l") : shellQuote(go("$(command cat \"$1\" 2>/dev/null && command rm -f \"$1\")") + "'") + "\"$h\"" + shellQuote("'"))
         if host.isEmpty || host == "local" { return inner }
-        return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote("exec sh -c " + shellQuote(inner)))"
+        return "exec ssh -qt -o ControlMaster=no -o ControlPath=none -o ServerAliveInterval=15 \((devSsh(host) + ["--", host]).map(shellQuote).joined(separator: " ")) \(shellQuote(remoteShWrap(inner)))"
     }
     /// Direct binary + argv for `Pty.start(exe:args:)`: skips both local and remote outer login shells,
     /// and routes remote panes over `muxSocket` when `SshMux` has a warm ControlMaster ready.
     func paneLaunch(session: String, cwd: String, on host: String, run: String = "", from: String = "", muxSocket: String? = nil) -> (exe: String, args: [String]) {
         let inner = paneCmd(session: session, cwd: cwd, on: "local", run: run, from: from, hooksHost: host)
         if host.isEmpty || host == "local" { return ("/bin/sh", ["-c", inner]) }
-        let remote = "exec sh -c " + shellQuote(inner)
+        let remote = remoteShWrap(inner)
         if let muxSocket { return (sshBin, SshMux.slaveArgs(host: host, sockPath: muxSocket, devArgs: devSsh(host), remoteCmd: remote)) }
         return (sshBin, SshMux.directArgs(host: host, devArgs: devSsh(host), remoteCmd: remote))
     }
@@ -2688,6 +2758,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             self?.warmLocalTmux()
             self?.greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
             self?.allCenters.forEach { $0.core.flushAwayHeld() }
+            TestHostWorker.shared.woke()
         }
         let mon = NWPathMonitor()
         mon.pathUpdateHandler = { [weak self] path in
@@ -2711,9 +2782,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
     var termLoaded = false, termBadges: [Int: Int] = [:], tunnels: [String: Process] = [:]
-    /// Open in editor's app: Zed, Cursor or VS Code, whichever is installed first (cached off MainActor in `termMetadata` with 60s TTL).
+    /// Open in editor's app: Settings › General › Editor's pick, else the first installed (the list is cached off MainActor in `termMetadata` with 60s TTL).
     func editorApp() -> (bid: String, url: URL, name: String)? {
-        termMetadata.cachedEditorApp().map { ($0.bid, $0.url, $0.name) }
+        TermMetadataCache.pickEditor(termMetadata.cachedEditors(), greenlight.editor).map { ($0.bid, $0.url, $0.name) }
     }
     func tunnelState(_ key: String, _ st: String) {  // a port row's tunnel: opening, open, failed, closed
         termWebs.forEach { $0.terminalJS.tunnel(key: key, state: st) }
@@ -2722,25 +2793,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         web?.terminalJS.toast(text)
     }
 
-    /// The orbs ride with the dashboard: shown while it's up (unless Settings → Appearance turns them off), at normal
-    /// window level so other apps cover them, and raised back over the dashboard whenever a click would bury them.
-    /// They're child windows of the dashboard, kept inside it: they move with it, and a resize pulls them back in.
-    /// One orb, two faces: in the Basement the green light (only while its sidebar is open) goes up; in Greenlight the terminal button goes down.
-    func syncOrbs() {
-        guard !riding else { return }
-        let host = orbHost
-        guard host.isVisible, host.isOnActiveSpace else { return }  // else it'd land in whatever Space is in front
-        orbState.up = !upstairs
-        if greenlight.orbsHidden || (!upstairs && !termSide) { hideFloaters(); return }
-        if termOrb.parent !== host { hideFloaters() }
-        if !termOrb.isVisible {
-            if let k = keepAt {  // ponytail: clamped into the new level's area, so a spot outside it (the chat, the footer) still shifts
-                let a = orbArea, w = termOrb.frame.size
-                ud.set(NSStringFromPoint(NSPoint(x: a.maxX - k.x - w.width / 2, y: k.y - w.height / 2 - a.minY)), forKey: "termOrbOff")
-            }
-            keepAt = nil; placeOrb(termOrb); host.addChildWindow(termOrb, ordered: .above) }
-    }
-    var orbHost: NSWindow { upstairs ? window : termWindow }
+    var frontFloor: NSWindow { upstairs ? window : termWindow }
 
     // MARK: Floor navigation & full-screen Space sharing state (methods in FloorNavigator.swift)
     var fsShare: (host: NSWindow, guest: NSWindow, frame: NSRect, zoom: (AnyObject?, Selector?))?
@@ -2749,54 +2802,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var restoreFrames = [ObjectIdentifier: NSRect]()  // per window: a guest left on another monitor's Space keeps its own
     var stayOn: (w: NSWindow, closing: Bool, host: NSWindow)?
     var rideTo: NSWindow?  // the level a ride is bringing in (it sets that one's alpha to 1 at its end)
-    var upstairs = false, riding = false, termSide = false, rideWin: NSPanel?, keepAt: NSPoint?
+    var upstairs = false, riding = false, termSide = false, rideWin: NSPanel?
     var lastQueue = Date.distantPast
     var rideNext: Bool?  // a switch asked for mid-ride: the last one runs when it lands, never dropped
 
-    /// The dashboard pane (left of the chat) on screen, less the page's context rail (--dock-w 64) and footer (--foot-h 32)
-    /// so the orb never covers them, and a small margin.
-    var orbArea: NSRect {
-        if !upstairs {  // the terminal window, less the Basement's footer (28, while the sidebar shows, which is when the orb does)
-            let r = termWindow.convertToScreen(termWindow.contentLayoutRect)
-            return NSRect(x: r.minX, y: r.minY + 28, width: r.width, height: r.height - 28).insetBy(dx: 8, dy: 8)
-        }
-        let d = split.arrangedSubviews[0], r = window.convertToScreen(d.convert(d.bounds, to: nil))
-        return NSRect(x: r.minX, y: r.minY + 32, width: r.width - 64, height: r.height - 32).insetBy(dx: 8, dy: 8)
-    }
-    func splitViewDidResizeSubviews(_ n: Notification) { if termOrb.isVisible { placeOrb(termOrb) }; scheduleSessionSave() }
-    /// Saved as an offset from the window's bottom-right corner, where it starts.
-    func placeOrb(_ p: NSWindow) {
-        let a = orbArea, s = p.frame.size
-        let off = ud.string(forKey: "termOrbOff").map(NSPointFromString) ?? NSPoint(x: 8, y: 8)
-        p.setFrameOrigin(NSPoint(x: min(max(a.maxX - off.x - s.width, a.minX), a.maxX - s.width), y: min(max(a.minY + off.y, a.minY), a.maxY - s.height)))
-    }
-    func saveOrb(_ p: NSWindow?, _ key: String) {
-        guard let p else { return }
-        let a = orbArea; ud.set(NSStringFromPoint(NSPoint(x: a.maxX - p.frame.maxX, y: p.frame.minY - a.minY)), forKey: key)
-    }
-    func windowDidResize(_ n: Notification) {
-        // its parent, not orbHost: that reads the lazy termWindow, and this fires while termWindow is being made
-        if termOrb.isVisible, n.object as? NSWindow === termOrb.parent { placeOrb(termOrb) }
-    }
-    // only when its own window is in front: ordering a child window front drags its parent over whatever you clicked (a New window)
-    func raiseOrbs() { DispatchQueue.main.async { [self] in if termOrb.isVisible, let p = termOrb.parent, p === NSApp.keyWindow { termOrb.orderFront(nil) } } }
-
-    /// The dashboard went away: its orb goes with it.
-    func hideFloaters() { termOrb.parent?.removeChildWindow(termOrb); termOrb.orderOut(nil) }
-
+    func splitViewDidResizeSubviews(_ n: Notification) { scheduleSessionSave() }
     func windowShouldClose(_ w: NSWindow) -> Bool {
         if let c = allCenters.first(where: { $0.chatWindow === w }) { popChat(c, out: false); return false }
         if NSApp.currentEvent?.type != .keyDown, closeShare(w) { return false }  // the didExit that follows hides the host; the guest's gone already
-        if let wid = termWins.first(where: { $0.value === w })?.key {  // ⌘W closes the tab; the close button hides the orb's window (shells kept), closes a New window one (shells killed)
+        if let wid = termWins.first(where: { $0.value === w })?.key {  // ⌘W closes the tab; the close button hides the Basement's (shells kept), closes a New window one (shells killed)
             if NSApp.currentEvent?.type == .keyDown { (w.contentView as? WKWebView)?.terminalJS.closeTab() }
-            else if wid == 0 { w.orderOut(nil); hideFloaters(); scheduleSessionSave() }
+            else if wid == 0 { w.orderOut(nil); scheduleSessionSave() }
             else if let l = basementOwner(wid) { l1Up(l) }  // a second Center's Basement: up to it, shells kept (as the main one's hides; its Center's closes both)
             else { closeTermWindow(wid) }
             return false
         }
         if let v = viewWindows.first(where: { $0.value === w })?.key { attach(v); return false }
         if let l = l1(of: w) { closeL1(l) }
-        if primaryCenter.windowLoaded && w === primaryCenter.loadedWindow { hideFloaters() }
         return true
     }
     func emitCheckIn(_ r: CheckInRecord?) {
@@ -2812,7 +2834,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         syncGlance(refreshPucks: false)
         emitCheckIn(checkIn.begin(via: "app", state: glance.desk.state))
         for c in allCenters where c.chatShown { c.core.missed = 0 }
-        if allCenters.contains(where: { $0.windowLoaded && $0.window.isVisible }) { greenlight.unread = 0; tick(); raiseOrbs() }
+        if allCenters.contains(where: { $0.windowLoaded && $0.window.isVisible }) { greenlight.unread = 0; tick() }
     }
     func applicationDidResignActive(_ n: Notification) {
         adjustTickCadence()
@@ -2918,7 +2940,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             menuBar.updateStatusItem(chiefRunning: greenlight.run != nil, runStart: greenlight.run?.start, markState: currentMenuBarMarkState, badgeCount: menuBarBadgeCount)
             return
         }
-        syncOrbs()
         let bellSig = "\(greenlight.questionsRev):\(greenlight.pucksRev):\(greenlight.inboxOpen):\(host):\(greenlight.chatHost):\(dashSync.repos)"
         if dashSync.bell.isEmpty || dashSync.bellSig != bellSig {
             dashSync.bellSig = bellSig
@@ -2932,8 +2953,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             }
         }
         pushDecisionsIfNeeded()
-        let orb = greenlight.orbsHidden ? "0px" : "72px"  // the shelf keeps the orb's 56pt and some air clear at its right end
-        if dashSync.orb != orb { dashSync.orb = orb; fluid.dashboardJS.setOrbWidth(orb) }
         if !waitingDash.isEmpty || dashSync.repos.isEmpty { syncDashPaths() }
         for c in allCenters {
             if case let chat = "\(!c.chatHidden),\(c.core.missed)", c.sync.chat != chat {
@@ -2954,6 +2973,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         }
         if termSync.localName != greenlight.localShown { termSync.localName = greenlight.localShown
             termWebs.forEach { $0.terminalJS.localName(termSync.localName) } }
+        let editor = editorApp()?.name ?? ""
+        if termSync.editor != editor { termSync.editor = editor; termWebs.forEach { $0.terminalJS.editor(editor) } }
+        if dashSync.editor != editor { dashSync.editor = editor; webs.forEach { $0.dashboardJS.editor(editor) } }
         if termSync.sidebarSlide != greenlight.sidebarSlide { termSync.sidebarSlide = greenlight.sidebarSlide; termWebs.forEach { $0.terminalJS.slide(greenlight.sidebarSlide) } }
         if pushedMotion != greenlight.rideTime { pushedMotion = greenlight.rideTime
             (Array(termWins.values) + [window]).forEach { $0.animationBehavior = greenlight.rideTime > 0 ? .default : .none } }  // Animations off: no zoom in or out as a level comes or goes
@@ -3097,7 +3119,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// The next key press with a modifier, while the window is open, becomes the voice shortcut. Esc cancels.
     var capture: Any?
-    var vimMonitor: Any?, orbMonitor: Any?, floorMonitor: Any?, pttMonitor: Any?
+    var vimMonitor: Any?, floorMonitor: Any?, pttMonitor: Any?
     @objc func setShortcut() {
         show()
         recordShortcut()
@@ -3162,21 +3184,32 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                             GetApplicationEventTarget(), 0, &voiceRef)
     }
 
+    /// ⌘Q, Relaunch or a log out: an unfinished bug report is the one thing kept nowhere but its window.
+    func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
+        guard !uitest, let lost = BugReportState.shared.quitLoses else { return .terminateNow }  // --uitest: an alert would hang the run
+        bugReportWindow.makeKeyAndOrderFront(nil); s.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = lost.title; a.informativeText = lost.detail
+        a.addButton(withTitle: "Go back to it"); a.addButton(withTitle: "Quit anyway")
+        return a.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ n: Notification) {
+        Updater.shared.cameUp()
         emitCheckIn(checkIn.end())
         flushSessionState()  // capture full-screen share & window state before dropShare tears it down
         dropShare()  // a guest's autosaved frame: the floors' own, not the screen's
         Core.quitting = true  // the chats' ssh processes end below; their turns go on and are followed at the next launch
-        tunnels.values.forEach { $0.terminate() }
-        rpcProcs.values.forEach { if $0.proc.isRunning { $0.proc.terminate() } }; rpcProcs.removeAll()
+        tunnels.values.forEach { terminateProcessGroup($0) }
+        rpcProcs.values.forEach { terminateProcessGroup($0.proc) }; rpcProcs.removeAll()
         discardStandbyTermWeb()
         discardAllPreopens()
         termBridge.stopAll()
+        TestHostWorker.shared.stop()
         sshMux.stopAll()
         sshRpcMux?.stopAll(); sshRpcMux = nil
         flushTermStates()
         allCenters.forEach { $0.core.flushPersistence() }
-        historyProcs.values.forEach { $0.terminate() }; historyProcs.removeAll()
+        historyProcs.values.forEach { terminateProcessGroup($0) }; historyProcs.removeAll()
         wakeWork?.cancel(); wakeWork = nil
         netMonitor?.cancel(); netMonitor = nil
         if let o = wakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); wakeObs = nil }
@@ -3184,16 +3217,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         if let o = screenWakeObs { NSWorkspace.shared.notificationCenter.removeObserver(o); screenWakeObs = nil }
         memoryPressureSource?.cancel(); memoryPressureSource = nil
         dashStream.stopAll()
-        greenlight.outboxProc?.terminate(); greenlight.outboxProc = nil
-        greenlight.localOutboxProc?.terminate(); greenlight.localOutboxProc = nil
+        greenlight.stopOutbox()
         allCenters.forEach { c in
-            c.core.proc?.terminate(); c.core.proc = nil
+            terminateProcessGroup(c.core.proc); c.core.proc = nil
             if !c.core.voice.idle { c.core.voice.stopAll() }
         }
         Speech.shared.stop()
         uitestServer?.stop()
+        if uitest, ProcessInfo.processInfo.environment["GREENLIGHT_TMUX_SOCKET"] == nil, tmuxSocketName.hasPrefix("gl-uitest-") {
+            UITestServer.killUITestTmuxServers([tmuxSocketName])
+        }
         if let suite = uitestSuiteName, uitestSuiteKept == nil { dropDomain(suite) }  // a kept one is the test's to remove
         try? FileManager.default.removeItem(atPath: Diag.marker)  // a clean quit: no prev_crash next launch
+        greenlight.settings.reopenIfAsked()
     }  // port tunnels die with the app
     /// Opening the app again (Dock, Spotlight, Finder, `open`) shows the window.
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -3206,7 +3242,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     /// `from`: the window you switched up from, whose frame Center takes (default: the Basement it replaces).
     func show(from: NSWindow? = nil) {
         hand(window, from: from ?? (!upstairs && termWindow.isVisible ? termWindow : nil))
-        if !upstairs, termWindow.isVisible { stepAside(termWindow); hideFloaters() }
+        if !upstairs, termWindow.isVisible { stepAside(termWindow) }
         upstairs = true
         greenlight.unread = 0
         tick()
@@ -3220,7 +3256,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
 
     /// The menubar icon and ⌃⌥M: hide the window when it's in front, else bring it up.
     func toggle() {
-        if NSApp.isActive && (upstairs ? window.isKeyWindow || (chatWindowLoaded && chatWindow.isKeyWindow) : termWindow.isKeyWindow) { hideLevel(orbHost) }
+        if NSApp.isActive && (upstairs ? window.isKeyWindow || (chatWindowLoaded && chatWindow.isKeyWindow) : termWindow.isKeyWindow) { hideLevel(frontFloor) }
         else if upstairs { show() } else { basement() }
     }
 

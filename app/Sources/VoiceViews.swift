@@ -20,14 +20,10 @@ import FoundationModels
 /// Speech-to-text engines; the right-click menu's Voice submenu picks one.
 let appleOnDevice = SFSpeechRecognizer()?.supportsOnDeviceRecognition ?? false  // transcribe() asks for on-device only when this holds
 let engines = [("apple", appleOnDevice ? "Apple (on-device)" : "Apple (Apple servers)"), ("whisper", "Whisper (local whisper.cpp)"), ("openai", "OpenAI Whisper API")]
-let voiceFile = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-voice.wav")
 var recognizer: SFSpeechRecognizer?  // must outlive its task
 func whisperBin() -> String {
     if let configured = ud.string(forKey: "whisperBin"), !configured.isEmpty { return configured }
-    for path in ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"] where FileManager.default.isExecutableFile(atPath: path) {
-        return path
-    }
-    return "/opt/homebrew/bin/whisper-cli"
+    return toolPath("whisper-cli") ?? "/opt/homebrew/bin/whisper-cli"
 }
 func whisperModel() -> String { ud.string(forKey: "whisperModel") ?? support.deletingLastPathComponent().appendingPathComponent("Greenlight/ggml-large-v3-turbo-q5_0.bin").path }  // one model, copies included
 
@@ -60,6 +56,9 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
         guard FileManager.default.isExecutableFile(atPath: whisperBin()) else {
             return finish(nil, "whisper-cli not found at \(whisperBin()): `brew install whisper-cpp`, or pick another engine")
         }
+        guard FileManager.default.fileExists(atPath: whisperModel()) else {
+            return finish(nil, "no Whisper model at \(whisperModel()): Settings → Chat & voice → Choose model…")
+        }
         DispatchQueue.global().async {
             let p = Process(), out = Pipe()
             p.executableURL = URL(fileURLWithPath: whisperBin())
@@ -73,7 +72,7 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
         }
     case "openai":
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let key = openAIKey() else { return finish(nil, "no OpenAI key: right-click the star → Voice → Set OpenAI key…, or export OPENAI_API_KEY and relaunch") }
+            guard let key = openAIKey() else { return finish(nil, "no OpenAI key: Settings → Chat & voice → OpenAI key → Set key…, or export OPENAI_API_KEY and relaunch") }
             let b = UUID().uuidString
             var req = URLRequest(url: URL(string: "https://api.openai.com/v1/audio/transcriptions")!)
             req.httpMethod = "POST"
@@ -93,9 +92,9 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
     default:
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
-                guard status == .authorized, let r = SFSpeechRecognizer(), r.isAvailable else {
-                    return finish(nil, "speech recognition is off: System Settings → Privacy & Security → Speech Recognition")
-                }
+                let made = SFSpeechRecognizer()
+                if let why = appleSpeechProblem(status, made: made != nil, available: made?.isAvailable == true) { return finish(nil, why) }
+                guard let r = made else { return }
                 recognizer = r
                 let req = SFSpeechURLRecognitionRequest(url: url)
                 req.requiresOnDeviceRecognition = r.supportsOnDeviceRecognition
@@ -112,6 +111,13 @@ func transcribe(_ url: URL, engine: String, done: @escaping (String?, String?) -
             }
         }
     }
+}
+
+/// Why Apple's dictation can't start, or nil. Only a refused permission is fixed in Privacy & Security.
+func appleSpeechProblem(_ status: SFSpeechRecognizerAuthorizationStatus, made: Bool, available: Bool) -> String? {
+    guard status == .authorized else { return "speech recognition is off: System Settings → Privacy & Security → Speech Recognition" }
+    guard made else { return "Apple's dictation doesn't know this Mac's language: pick Whisper or OpenAI in Settings → Chat & voice" }
+    return available ? nil : "Apple's dictation isn't available right now: check that you're online, or try again in a moment"
 }
 
 /// "#RRGGBB" from the dashboard's theme; gray if it isn't one.
@@ -209,10 +215,10 @@ struct Activity: View {
     @ObservedObject var c: Core
     @ObservedObject var r: Run
     @ObservedObject var clock: Core.RunClock
-    let fg: Color, dim: Color, accent: Color, size: CGFloat
-    init(c: Core, r: Run, fg: Color, dim: Color, accent: Color, size: CGFloat) {
+    let fg: Color, dim: Color, accent: Color, size: CGFloat, call: Bool  // call: false where the step shows right above
+    init(c: Core, r: Run, fg: Color, dim: Color, accent: Color, size: CGFloat, call: Bool = true) {
         self.c = c; self.r = r; _clock = ObservedObject(wrappedValue: c.runClock)
-        self.fg = fg; self.dim = dim; self.accent = accent; self.size = size
+        self.fg = fg; self.dim = dim; self.accent = accent; self.size = size; self.call = call
     }
     var body: some View {
         let t = max(0, c.now.timeIntervalSince(r.start)), cur = r.steps.last.flatMap { $0.ok == nil ? $0 : nil }
@@ -220,7 +226,7 @@ struct Activity: View {
         let bits = [fmt(t), c.outTok > 0 ? "↓ \(kfmt(c.outTok)) tokens" : nil, c.tps > 0 ? "\(Int(c.tps)) tok/s" : nil,
                     r.thinking ? "thinking" : nil].compactMap { $0 }.joined(separator: " · ")
         VStack(alignment: .leading, spacing: 2) {
-            if let s = cur {
+            if call, let s = cur {
                 Text("\(Text("⏺ ").foregroundColor(accent))\(r.call.isEmpty ? s.title : r.call)").foregroundColor(fg).lineLimit(1).truncationMode(.middle)
                 Text("  ⎿  Running… \(fmt(c.now.timeIntervalSince(s.start)))").foregroundColor(dim)
             }
@@ -303,6 +309,7 @@ struct StageTranscript: View {
             }.lineLimit(nil)  // Phosphor caps its stage column at 4 lines: not the messages
             .onAppear { DispatchQueue.main.async { sv.scrollTo("bottom", anchor: .bottom) } }  // after layout, or it lands short
             .onChange(of: c.msgs.count) { sv.scrollTo("bottom") }
+            .showsPickedStep(c, sv)
             .onChange(of: c.run?.live.count ?? -1) { sv.scrollTo("bottom") }
         }.id(c.look)
     }

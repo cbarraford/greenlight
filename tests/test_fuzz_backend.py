@@ -369,6 +369,17 @@ def test_state_locks_reports_a_writer_killed_after_its_last_write_and_misplaced_
         "scripts/ade_common.py:set_goal", "scripts/fullsend.py:set_member", "scripts/last_agent.py:note"]
 
 
+def test_a_journal_line_still_being_appended_is_not_torn(tmp_path: Path):
+    journal = tmp_path / "decisions.jsonl"
+    journal.write_text('{"key": "a"}\n{"key": "b')
+    assert fuzz_backend._torn_state(tmp_path) is None
+    journal.write_text('{"key": "a"}\n{"key": "b\n{"key": "c"}\n')
+    assert fuzz_backend._torn_state(tmp_path) == "decisions.jsonl"
+    journal.unlink()
+    (tmp_path / "goals.json").write_text('{"a": ')
+    assert fuzz_backend._torn_state(tmp_path) == "goals.json"
+
+
 def test_a_writer_that_cannot_start_ends_the_ones_already_running(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     popen, begun = subprocess.Popen, []
 

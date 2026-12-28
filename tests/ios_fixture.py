@@ -4,7 +4,7 @@
 
 The tests drive each host through a control server on 127.0.0.1, whose address they get in GL_CONTROL (and GL_CONTROL2 for a second
 isolated host): `Control` below, one method per path. It has no part in the product. `--keep` leaves the simulator and its build for
-the next run; without it both are deleted."""
+the next run; without it both are deleted, also when this run is stopped or killed (`_run_janitor`)."""
 import argparse
 import contextlib
 import http.server
@@ -40,7 +40,10 @@ def pucks(now):
                 "mr": {"ref": f"#{20 + at}", "web_url": f"https://example.com/{20 + at}", "state": "opened"} if at > 2 else {},
                 "life": {"stage": "build" if at < 3 else "review", "sub_name": "Implement" if at < 3 else "First review", "do": do, "holder": by}, **more}
     chose = {"ts": now - 7200, "kind": "decided", "ok": True, "summary": "Chief kept the old address book format", "detail": "Two other apps still read it, and changing it later is easy."}
-    return [puck("sign-in", "Make sign-in faster", state="needs", agent="waiting", action="Answer its agent", activity=[chose]),
+    def on(at, source, target):  # its PR, on the branch it's stacked on
+        return {"mr": {"ref": f"#{20 + at}", "web_url": f"https://example.com/{20 + at}", "state": "opened", "source_branch": source, "target_branch": target}}
+    return [puck("sign-in", "Remember who signed in", state="needs", agent="waiting", action="Answer its agent", activity=[chose], **on(3, "sign-in", "main")),
+            puck("sign-in-form", "Load the sign-in form at once", step="verified", at=4, **on(4, "sign-in-form", "sign-in")),
             puck("search", "Search finds words with typos in them, in every language the shop sells in", step="ci_green", at=5),
             puck("receipts", "Print receipts on the new paper", state="crashed", at=2, do="Its agent stopped. Greenlight starts it again.", by="Greenlight"),
             puck("import", "Import last year's orders", state="raised", at=8, action="Read the result and approve it", do="It is built and checked. Read the result, then approve it on your Mac.", by="you"),
@@ -92,45 +95,50 @@ def _load_backend(home: Path, host_label: str):
     return decisions, phone_api
 
 
+def waiting(phone_api) -> list[str]:
+    """The phones that brought a code and that nobody has allowed yet."""
+    with phone_api._devices() as doc:
+        return [d["id"] for d in doc["devices"] if d.get("pending")]
+
+
 def _make_handler(phone_api):
     class Handler(phone_api.Handler):
-        """The real one, except that `cut` drops the connection after an answer is recorded and `delay` slows one request."""
+        """The real one, except `cut` drops an answer's or a message's reply, `delay` slows one request, `fail` returns one 503, and a click on Allow
+        lands before the phone hears that it paired."""
         cut = False
         cut_next = False
-        fail = None
+        fail_tell = None
         delay_path = ""
         delay_secs = 0.0
+        fail_path = ""
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
             up = self.server.fileno() != -1
             if not up:
                 self.close_connection = True
-            return up and super().parse_request()
-
-        def _maybe_delay(self):
-            if Handler.delay_secs > 0 and (not Handler.delay_path or Handler.delay_path in self.path):
+            ok = up and super().parse_request()
+            if ok and Handler.delay_secs > 0 and (not Handler.delay_path or Handler.delay_path in self.path):
                 wait = Handler.delay_secs
                 Handler.delay_secs, Handler.delay_path = 0.0, ""
                 time.sleep(wait)
+            return ok
 
         def do_GET(self):  # noqa: N802
-            self._maybe_delay()
+            if Handler.fail_path and Handler.fail_path in self.path:
+                Handler.fail_path = ""
+                self._reply(503, {"error": "down"})
+                return
             super().do_GET()
 
         def do_POST(self):  # noqa: N802
-            self._maybe_delay()
-            if Handler.fail and self.path.endswith("/tell"):
-                fail, Handler.fail = Handler.fail, None
+            if Handler.fail_tell and self.path.endswith("/tell"):
+                fail, Handler.fail_tell = Handler.fail_tell, None
                 fail()
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 self._reply(500, {"error": "internal", "why": "Something went wrong on that host."})
                 return
             super().do_POST()
-
-        def do_DELETE(self):  # noqa: N802
-            self._maybe_delay()
-            super().do_DELETE()
 
         def _reply(self, code, obj, etag=""):
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
@@ -139,6 +147,12 @@ def _make_handler(phone_api):
             if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
                 Handler.cut, Handler.cut_next = False, Handler.cut == "twice"
                 raise ConnectionResetError
+            if self.path == "/v1/pair" and code == 200 and self.server.confirm:
+                end = time.monotonic() + 5
+                while obj["device"] in waiting(phone_api):
+                    if time.monotonic() > end:
+                        raise RuntimeError("nobody clicked Allow")
+                    time.sleep(0.01)
             super()._reply(code, obj, etag)
 
     return Handler
@@ -155,16 +169,22 @@ class Control:
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
         self.began = int(time.time() - 720) * 1000
+        self.somebody_here = True  # to click Allow
         self.start()
 
     def start(self, **_):
         if not self.srv:
             self.srv = self.phone_api.Server(self.port)
             self.srv.RequestHandlerClass = self.handler_cls
+            self.srv.confirm = self._click_allow if self.somebody_here else None
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
             threading.Thread(target=self.phone_api._push, args=(self.srv,), daemon=True).start()
             threading.Thread(target=self.phone_api._relay, args=(self.srv,), daemon=True).start()
+
+    def _click_allow(self, device, _name):
+        """The person at the host, asked through the hook the Mac's dialog uses."""
+        self.phone_api.allow(device)
 
     def stop(self, **_):
         if self.srv:
@@ -180,14 +200,16 @@ class Control:
         self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
         self.handler_cls.cut = self.handler_cls.cut_next = False
-        self.handler_cls.fail = None
+        self.handler_cls.fail_tell = None
+        self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.delay_path = ""
+        self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
             if f.name == OWNED_MARKER:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
-        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}, "away": {"enabled": False}}), encoding="utf-8")
         (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
         self.start()
         return self.code()
@@ -224,14 +246,28 @@ class Control:
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
 
+    def ask_first(self, **_):
+        """Nobody is at the host: a new phone waits until `allow`. Until the next `reset`."""
+        self.somebody_here = False
+        if self.srv:
+            self.srv.confirm = None
+
+    def allow(self, **_):
+        return {"allowed": [d for d in waiting(self.phone_api) if self.phone_api.allow(d)]}
+
     def board(self, name="", **_):
-        """The host's workspaces: "busy", "quiet" or none; "broken" can't be read."""
+        """The host's workspaces: "busy", "opened" (one of those now has a PR), "quiet", "asking" (an agent waits, with no question sent) or none;
+        "broken" can't be read."""
         self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
 
     def snapshot(self):
         if self.pucks == "broken":
             raise OSError("the board can't be read")
-        return {"pucks": pucks(self.set_at) if self.pucks == "busy" else [p for p in pucks(self.set_at) if p["name"] in ("notes", "docs")] if self.pucks else [], "scanned": 1}
+        shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
+        ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
+        if self.pucks == "opened":
+            next(p for p in ps if p["name"] == "receipts").update(state="working", mr={"ref": "#30", "web_url": "https://example.com/30", "state": "opened"})
+        return {"pucks": ps, "scanned": 1}
 
     def agent(self, asks="", **_):
         """What the sign-in workspace's agent is stopped on: "picker", "changed" (the same picker, now asking something else), "permission", or nothing."""
@@ -277,10 +313,6 @@ class Control:
         """The next answer is recorded and its reply lost; "twice": and so is the next look at Chief's conversation."""
         self.handler_cls.cut = times
 
-    def fail(self, asks="", **_):
-        """The next message gets an error, and by then its agent asks something else."""
-        self.handler_cls.fail = lambda: self.agent(asks)
-
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""
         (self.home / "chat-phone/thread.json").chmod(0 if on == "yes" else 0o600)
@@ -288,6 +320,13 @@ class Control:
     def delay(self, secs="1.5", path="", **_):
         self.handler_cls.delay_secs = float(secs)
         self.handler_cls.delay_path = path
+
+    def fail(self, path="/v1/questions", **_):
+        self.handler_cls.fail_path = path
+
+    def fail_tell(self, asks="", **_):
+        """The next message gets an error, and by then its agent asks something else."""
+        self.handler_cls.fail_tell = lambda: self.agent(asks)
 
     def revoke(self, **_):
         for d in json.loads((self.home / "phone.json").read_text(encoding="utf-8"))["devices"]:
@@ -317,6 +356,7 @@ class Control:
 
 
 def control_server(control):
+    from _gl.quick_http import QuickHTTPServer  # noqa: PLC0415 - _load_backend put scripts/ on the path
     lock = threading.Lock()
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -337,7 +377,7 @@ def control_server(control):
             self.end_headers()
             self.wfile.write(body)
 
-    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    s = QuickHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{s.server_address[1]}"
 
@@ -368,6 +408,20 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     return 0
 
 
+def _stop_workers(workers: list[subprocess.Popen[str]], timeout: float = 3.0) -> None:
+    """Gracefully stop host workers, killing and reaping any that ignore stdin EOF."""
+    for w in workers:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            if w.stdin:
+                w.stdin.close()
+            w.wait(timeout=timeout)
+        if w.poll() is None:
+            with contextlib.suppress(OSError):
+                w.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                w.wait(timeout=timeout)
+
+
 def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[str], str]:
     proc = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "--host-worker", host_label, str(home)],
@@ -381,18 +435,59 @@ def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[st
     return proc, url
 
 
-def ios(env, *args):
-    p = subprocess.run([sys.executable, str(ROOT / "scripts/ios.py"), *args, "--json"], cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+def _run_janitor(project: str, keep: bool) -> int:
+    """Make a run's temporary folder, print it, and clean up once the run's end of the pipe closes, however it ended. A timed-out gate's
+    whole process tree is killed after a few seconds, less than a simulator takes to go, so this leaves that tree (a fork whose parent
+    exits) and has all it needs loaded: the checkout may be deleted under it."""
+    import ios as ios_mod  # noqa: PLC0415
+
+    if os.fork():
+        os._exit(0)
+    if home := os.environ.get("GREENLIGHT_HOME"):
+        os.environ["GREENLIGHT_HOME"] = str(ROOT / home)  # as ios.py, which runs in ROOT, reads it
+    os.chdir("/")
+    owned_root = Path(tempfile.mkdtemp(prefix="gl-phone-"))
     try:
-        return json.loads(p.stdout)
+        print(owned_root, flush=True)
+        sys.stdin.read()
+        if not keep:
+            ios_mod.cleanup_workspace(project)
+    finally:
+        shutil.rmtree(owned_root, ignore_errors=True)
+    return 0
+
+
+def _start_janitor(project: str, keep: bool) -> tuple[subprocess.Popen[str], Path]:
+    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--janitor", project, *(["--keep"] if keep else [])],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    assert p.stdout is not None
+    folder = p.stdout.readline().strip()
+    p.wait()  # the fork is on its own once its parent is gone
+    if not folder:
+        raise RuntimeError("the cleanup process didn't start")
+    return p, Path(folder)
+
+
+def _finish_janitor(p: subprocess.Popen[str]) -> None:
+    """Have it clean up now, and wait until it has."""
+    assert p.stdin is not None and p.stdout is not None
+    p.stdin.close()
+    p.stdout.read()
+
+
+def ios(env, *args):
+    from run_py_tests import run_in_group  # noqa: PLC0415 - a stopped run takes ios.py's xcodebuild with it
+    _, out, err, _ = run_in_group([sys.executable, str(ROOT / "scripts/ios.py"), *args, "--json"], cwd=ROOT, env=env)
+    try:
+        return json.loads(out)
     except ValueError:
-        return {"ok": False, "error": (p.stderr or p.stdout)[-2000:]}
+        return {"ok": False, "error": (err or out)[-2000:]}
 
 
 def export_shots(bundle, out):
     """The screenshots the tests attached, by name."""
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", bundle, "--output-path", tmp], check=True, capture_output=True)
+        subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", bundle, "--output-path", tmp], check=True, capture_output=True, text=True)
         out.mkdir(parents=True, exist_ok=True)
         for test in json.loads((Path(tmp) / "manifest.json").read_text()):
             for a in test["attachments"]:
@@ -408,14 +503,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
+    ap.add_argument("--janitor", metavar="PROJECT", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
+    sys.path.insert(0, str(ROOT / "scripts"))
+    if a.janitor:
+        return _run_janitor(a.janitor, a.keep)
+    from tryout import _unwind_on_kill  # noqa: PLC0415
+    with _unwind_on_kill():
+        return _run(a)
 
+
+def _run(a: argparse.Namespace) -> int:
     real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
-    owned_root = Path(tempfile.mkdtemp(prefix="gl-phone-"))
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
+    janitor, owned_root = _start_janitor(project, a.keep)
     r: dict = {"ok": False}
     try:
         studio_home = _make_owned_home(owned_root, "studio")
@@ -429,24 +533,27 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
         r = ios(real_env, "test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
         if a.shots and r.get("result_bundle"):
-            export_shots(r["result_bundle"], a.shots)
+            try:
+                export_shots(r["result_bundle"], a.shots)
+            except Exception as e:  # noqa: BLE001 - a run cut short leaves a bundle that can't be read
+                r["shots_error"] = ((getattr(e, "stderr", "") or "").strip() or repr(e))[-300:]
+                r["ok"] = False  # and the bundle stays, the only copy of them
     finally:
-        for w in workers:
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                if w.stdin:
-                    w.stdin.close()
-                w.wait(timeout=12)  # it lets Chief finish
-            if w.poll() is None:
-                w.kill()
-        if not a.keep:
-            ios(real_env, "cleanup", project)
-        shutil.rmtree(owned_root, ignore_errors=True)
+        try:
+            _stop_workers(workers, timeout=12)  # it lets Chief finish
+        finally:
+            _finish_janitor(janitor)
     if r.get("ok") and r.get("result_bundle"):
         with contextlib.suppress(OSError):
-            shutil.rmtree(r["result_bundle"])  # a passing run's is only disk
-    print(json.dumps({k: r.get(k) for k in ("ok", "tests", "build_errors", "error", "log")}, indent=1))
+            shutil.rmtree(r.pop("result_bundle"))  # a passing run's is only disk
+    print(json.dumps({k: r.get(k) for k in ("ok", "tests", "build_errors", "error", "log", "shots_error", "result_bundle")}, indent=1))
     print(f"{'ok' if r.get('ok') else 'FAILED'}: iPhone tests, {time.monotonic() - t0:.0f}s")
-    return 0 if r.get("ok") else 1
+    if r.get("ok"):
+        return 0
+    found = [*(r.get("build_errors") or []), *((r.get("tests") or {}).get("failures") or [])]
+    first = next((e["message"] for e in found if e.get("message")), "")
+    print(f"iPhone tests failed: {(first or r.get('shots_error') or r.get('error') or 'see ' + str(r.get('log')))[:180]}", file=sys.stderr)  # what a gate quotes
+    return 1
 
 
 if __name__ == "__main__":

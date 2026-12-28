@@ -238,3 +238,79 @@ def test_sdk_sh_keeps_a_working_default_an_explicit_sdkroot_and_warns_with_none(
     r = _sdk_sh(bad)
     assert r.returncode == 0 and r.stdout.strip() == str(bad / "SDKs/MacOSX.sdk")
     assert "warning: no installed SDK" in r.stderr
+
+
+def _host(tmp_path):
+    """A stand-in host: ssh runs its command in tmp_path/host, rsync only records what it was asked to copy."""
+    home, bins = tmp_path / "host", tmp_path / "bin"
+    home.mkdir()
+    bins.mkdir()
+    (bins / "ssh").write_text(f'#!/bin/bash\nshift\necho "$*" >> "{tmp_path}/ssh.log"\ncd "{home}" && HOME="{home}" exec bash -c "$*"\n')
+    (bins / "rsync").write_text(f'#!/bin/bash\necho "$*" >> "{tmp_path}/rsync.log"\n')
+    for b in bins.iterdir():
+        b.chmod(0o755)
+    git = {f"GIT_{who}_{k}": v for who in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GREENLIGHT_", "MAKE", "MFLAGS"))} | git
+    return home, env | {"PATH": f"{bins}:{os.environ['PATH']}", "GREENLIGHT_HOST": "devbox"}
+
+
+def test_sync_sh_copies_only_onto_a_plain_copy(tmp_path):
+    home, env = _host(tmp_path)
+    src, skill = tmp_path / "src", home / ".claude/skills/greenlight"
+    (src / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts/sync.sh", src / "scripts")
+    for args in (["init", "-q"], ["add", "."], ["commit", "-qm", "x"]):
+        subprocess.run(["git", "-C", str(src), *args], check=True, env=env)
+
+    def sync(**kw):
+        (tmp_path / "rsync.log").unlink(missing_ok=True)
+        r = subprocess.run(["bash", str(src / "scripts/sync.sh")], capture_output=True, text=True, env=env | kw)
+        return r, (tmp_path / "rsync.log").exists()
+
+    r, copied = sync()
+    assert r.returncode == 0 and copied and skill.is_dir(), r.stderr  # a new host: the folder is made
+    assert "-dirty" not in (src / "VERSION").read_text()
+    (src / "scripts/sync.sh").write_text((src / "scripts/sync.sh").read_text() + "# edited\n")
+    r, copied = sync(GREENLIGHT_CODE="~/my copy's")
+    assert r.returncode == 0 and copied and (home / "my copy's").is_dir(), r.stderr
+    assert (src / "VERSION").read_text().strip().endswith("-dirty")  # uncommitted edits aren't passed off as the commit
+
+    bare = tmp_path / "bare"  # a minimal Linux box: no rsync
+    bare.mkdir()
+    for tool in ("bash", "sh", "dirname"):
+        (bare / tool).symlink_to(shutil.which(tool))
+    shutil.copy(tmp_path / "bin/ssh", bare)
+    r, copied = sync(PATH=str(bare))
+    assert r.returncode == 1 and not copied and "devbox has no rsync" in r.stderr
+
+    (skill / ".git").mkdir()
+    r, copied = sync()
+    assert r.returncode == 1 and not copied and "git pull" in r.stderr
+    shutil.rmtree(skill)
+    (home / "versions").mkdir()
+    skill.symlink_to(home / "versions")
+    r, copied = sync()
+    assert r.returncode == 1 and not copied and "is a link" in r.stderr
+
+
+def test_make_deploy_pulls_a_checkout_and_leaves_an_installed_version_to_the_app(tmp_path):
+    home, env = _host(tmp_path)
+    git = tmp_path / "bin/git"
+    git.write_text(f'#!/bin/bash\n[ "$3" = rev-parse ] && {{ [ -e "$2/.git" ]; exit; }}\necho "$*" >> "{tmp_path}/git.log"\n')
+    git.chmod(0o755)
+    skill = home / ".claude/skills/greenlight"
+
+    def deploy(**kw):
+        (tmp_path / "git.log").unlink(missing_ok=True)
+        r = subprocess.run(["make", "-C", str(ROOT), "deploy", "MAKE=true"], capture_output=True, text=True, env=env | kw)
+        assert r.returncode == 0, r.stderr
+        return r, (tmp_path / "git.log").read_text().splitlines()
+
+    (skill / ".git").mkdir(parents=True)
+    assert deploy()[1] == ["pull --ff-only", "-C .claude/skills/greenlight pull --ff-only"]
+    shutil.rmtree(skill / ".git")
+    r, pulled = deploy()
+    assert pulled == ["pull --ff-only"] and "no git checkout there" in r.stderr
+    (home / "it's/.git").mkdir(parents=True)
+    assert deploy(GREENLIGHT_CODE="~/it's")[1][1] == "-C it's pull --ff-only"
+    assert set((tmp_path / "ssh.log").read_text().splitlines()) == {"sh"}  # the login shell may be fish: it only starts sh

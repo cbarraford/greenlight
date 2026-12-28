@@ -21,21 +21,58 @@ MR: {url}{extra}
 Rules for this task:
 {rules}{repo_rules}"""
 
+# what a Full send worker still stops for (the brief, a handed-on question and the Stop hook all name the same list)
+FULL_SEND_STOPS = (
+    "something irreversible, something that costs money, a security or data-loss finding, what the lifecycle says to "
+    "ask me (a review round past its limit), or when a wrong guess would waste the whole task"
+)
+
 FULL_SEND_RULE = (
-    "- Full send is on: Greenlight's model answers routine questions and dispatches the next lifecycle step. "
-    "Don't ask about a step the lifecycle already defines (starting a verifier, running the next review round "
-    "within the lifecycle's limits, pushing a commit the gates pass, adding the step's label when its condition "
-    "holds): finish the step and end your turn. Ask only for a product, scope or goal decision, or what the "
-    "lifecycle says to ask me;"
+    "- Full send is on. Don't ask questions: pick the most sensible default, keep going, and list each choice under "
+    '"Decisions I made" in the PR description (in your last message if you can\'t edit it). Stop only for '
+    f"{FULL_SEND_STOPS}: then ask me with the AskUserQuestion tool (agy: ask_question; 2-4 options, your "
+    "recommendation first) and act on my answer; only an agent with neither tool asks in plain text, ending its last "
+    "message on the question. Greenlight dispatches the next lifecycle step (starting a verifier, the next review "
+    "round, the step's label), so finish yours and end your turn;"
+)
+
+# YOLO mode (scripts/yolo.py): nobody answers at all
+YOLO_RULE = (
+    "- Full send is on in YOLO mode: nobody will answer a question, so never ask one. Take the option that gets this PR "
+    'merged soonest and list it under "Decisions I made" in the PR description (in your last message if you can\'t edit '
+    "it). Fix in this PR only what it caused, what the goal fails without, or a security or data-loss risk; anything "
+    'else (it was there before, a nit, an improvement) goes under "Follow-ups" there, not into the code. If going on '
+    "would publish a secret, lose work or spend money, stop and say so in your last message. Greenlight dispatches the "
+    "next lifecycle step (starting a verifier, the next review round, the step's label), so finish yours and end your turn;"
+)
+
+YOLO_VERIFIER_RULE = (
+    "\nYOLO mode: you, not the builder, decide what this PR must fix. Record as a defect only what this PR caused, what its "
+    "goal fails without, or a security or data-loss risk. Keep everything else (it was there before, a nit, an improvement, "
+    "and what still holds of the description's own Follow-ups) for a later issue with "
+    '`python3 {script} later --workspace <this checkout> "<one line each>"`, and don\'t fail the PR for it.'
 )
 
 LOST_STEP_QUESTION = (
-    " Full send is on: if it only asks whether or how to run a step the lifecycle already defines (starting a "
-    "verifier, the next review round within the lifecycle's limits, a push the gates pass, the step's label), "
-    "don't ask it again: do only your own brief's part and end your turn; Greenlight dispatches the next step. "
-    "Still ask it when the lifecycle says to ask me (a review round past its limit) or it's a product, scope "
-    "or goal decision."
+    f" Full send is on: ask it again only for {FULL_SEND_STOPS}. Otherwise don't ask it again: pick the most sensible "
+    "default, say which you picked, do only your own brief's part and end your turn; Greenlight dispatches the next "
+    "lifecycle step."
 )
+
+TEST_RIG_SAFETY_RULE = (
+    "Test-rig safety (mandatory, and pass this exact rule verbatim to any subagent you spawn): build every test rig, "
+    "scratch repo, or temp worktree inside a fresh `mktemp -d` directory, and never run `rm -rf` on a variable-built "
+    "path unless `set -u` (`set -o nounset`) is active and every variable in the path uses `${VAR:?}` "
+    '(for example `set -euo pipefail; rm -rf "${TMPDIR_RIG:?}/sub"`).'
+)
+
+
+def with_test_rig_safety(text: str) -> str:
+    """Append `TEST_RIG_SAFETY_RULE` once if `text` does not already carry the full canonical rule."""
+    if not text or TEST_RIG_SAFETY_RULE in text:
+        return text
+    return f"{text.rstrip()}\n\n{TEST_RIG_SAFETY_RULE}"
+
 
 NO_PUSH_LINES: tuple[tuple[str, str], ...] = (
     (
@@ -49,7 +86,7 @@ NO_PUSH_LINES: tuple[tuple[str, str], ...] = (
 )
 
 
-def brief_rules(doc: dict[str, Any], full_send: bool = False) -> str:
+def brief_rules(doc: dict[str, Any], full_send: bool = False, yolo: bool = False) -> str:
     """Build default brief rules from the repo's actual lifecycle stages."""
     keys = {s["key"] for s in doc.get("stages") or []}
     lines: list[str] = []
@@ -66,15 +103,16 @@ def brief_rules(doc: dict[str, Any], full_send: bool = False) -> str:
     if not keys or "ready" in keys:
         lines.append("- keep drafts as drafts;")
     lines += [
+        YOLO_RULE if full_send and yolo else FULL_SEND_RULE if full_send else
         "- if only I can answer something and you can't go on without it, ask me with the AskUserQuestion tool "
         "(agy: ask_question; 2-4 options, your recommendation first) and act on my answer; only an agent with "
         "neither tool asks in plain text, ending its last message on the question; don't guess;",
-        *([FULL_SEND_RULE] if full_send else []),
         "- review your own full `git diff` locally for regressions, dropped guards, or edge cases before running "
         "`audit.py gate push --execute`;",
         "- stay ephemeral: once your verified batch is pushed and replies are posted, stop and exit cleanly — "
         "never sit in `sleep`/`watch`/`poll` loops waiting for CI or review bots (Greenlight dispatches a fresh "
         "worker when new events arrive).",
+        f"- {TEST_RIG_SAFETY_RULE}",
     ]
     return "\n".join(lines)
 
@@ -111,7 +149,7 @@ def pin_push(text: str, generation: str) -> str:
     )
 
 
-def repeat_conflict_prompt(
+def conflict_prompt(
     text: str,
     *,
     generation: str,
@@ -119,20 +157,21 @@ def repeat_conflict_prompt(
     sha: str,
     fullsend_script: Path,
 ) -> str:
-    """Rewrite a conflict-fix prompt for recurring conflicts using `fullsend.py integrate`."""
+    """Rewrite a member's conflict-fix prompt to use `fullsend.py integrate`."""
     command = (
         f"python3 {shlex.quote(str(fullsend_script))} integrate "
         f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(sha)}"
     )
     text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
     text = text.replace(
-        f"Rebase onto origin/{target}. Merge instead if this repo's rules say so.",
+        f"Merge origin/{target}. Rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack.",
         f"Run `{command}`.",
     )
     text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
     return (
         text
-        + f"\nConflicts recurred. For the integration step use only `{command}` once after fetching. "
+        + f"\nFor the integration step use only `{command}`, after fetching. If it says the source or target changed, run "
+        f"`python3 {shlex.quote(str(fullsend_script.with_name('greenlight.py')))} scan --workspace .`, fetch and run it once more. "
         "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
         "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
         "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "
@@ -209,18 +248,28 @@ def publish_brief(
     audit_script: Path,
     lost_question: str = "",
 ) -> str:
-    """Build the focused full-send publish brief for an unchanged local commit."""
-    flags = " --force-with-lease --recorded-rebase" if r.get("_publish_rebase") else ""
-    flags += " --full-send-generation " + shlex.quote(generation)
+    """Build the full-send publish brief: check, review once, fix and push in one turn. A rewritten branch goes out before any fix:
+    your "Push it" and a rewrite receipt cover that exact commit, and the gate refuses them for one on top."""
+    push = f"python3 {shlex.quote(str(audit_script))} gate push --execute"
+    generation = " --full-send-generation " + shlex.quote(generation)
+    fix = ("fix confirmed in-scope blocking defects with regression tests, in normal commits, then repeat only the checks "
+           "those fixes affect. ")
+    if r.get("_publish_rebase"):
+        steps = (f"Then push {head_sha} in this same turn, before you add any commit: refresh the workspace scan and use only "
+                 f"`{push} --force-with-lease --recorded-rebase{generation}`. If a failing check refuses it, fix that and push again "
+                 f"the same way. Once it's out, {fix}Refresh the scan and push those with only `{push}{generation}`. ")
+    else:
+        steps = (f"Then {fix}Push in this same turn, on the head you end up with: refresh the workspace scan and use only "
+                 f"`{push}{generation}`. ")
     return (
-        f"/goal Full send authorizes publishing only {head_sha} without asking for push approval. "
+        f"/goal Full send authorizes publishing {head_sha}, and normal commits you add on top of it in this turn, "
+        "without asking for push approval. "
         f"Confirm a clean checkout, unchanged PR head {r['mr']['sha']} and no hold. Never amend or rebase. "
-        "Run all repository checks and required independent reviews. Verify findings and fix confirmed "
-        "in-scope defects with regression tests. After any repair, repeat checks and reviews, commit normally "
-        "and stop for a fresh audited push turn on the new head. Stop on other changes or unresolved failures. "
-        "For the unchanged clean head, refresh the workspace scan. "
-        f"Use only `python3 {shlex.quote(str(audit_script))} gate push --execute{flags}`. "
-        "Report any refusal and stop. Do not merge." + lost_question
+        "Run the repository checks and get one independent review of the changes no earlier round covered. Verify its findings. "
+        + steps +
+        "List other findings in your final report and don't start another review round. "
+        "Stop without pushing only when someone else moved the PR head, on a hold, someone else's changes or a failure you can't "
+        f"resolve. Report any refusal and stop. Do not merge.\n{TEST_RIG_SAFETY_RULE}" + lost_question
     )
 
 
@@ -255,6 +304,7 @@ def format_show(out: dict[str, Any], *, state_dir: Path, owners: list[str]) -> s
         f"{k} failed: {ph[k]['out'][-200:]}"
         for k in ("adopt", "intake", "scan", "intake_sync", "cleanup")
         if k in ph and not ph[k]["ok"]
+        and not (out.get("limited") and "API rate limit" in ph[k]["out"])  # `skipped` says why, and until when
     )
     created = [ln for ln in (ph.get("adopt", {}).get("out") or "").splitlines() if ln.startswith("- ✓")]
     lines += [f"adopted {ln[4:]}" for ln in created]
@@ -275,15 +325,19 @@ __all__ = [
     "FIX_KIND",
     "FULL_SEND_RULE",
     "LOST_STEP_QUESTION",
+    "TEST_RIG_SAFETY_RULE",
+    "YOLO_RULE",
+    "YOLO_VERIFIER_RULE",
     "NO_PUSH_LINES",
     "apply_fullsend_push_note",
     "brief_rules",
+    "conflict_prompt",
     "custom_hint",
     "format_show",
     "lifecycle_ref",
     "pin_push",
     "publish_brief",
-    "repeat_conflict_prompt",
     "tryout_prebake_context",
     "verify_fix_extra",
+    "with_test_rig_safety",
 ]

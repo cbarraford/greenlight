@@ -84,6 +84,7 @@ fi
 # Dev builds (GREENLIGHT_DEV) add -g (and get-task-allow below) so `sample`, `xctrace`, and `scripts/prof.py app` get full Swift frames without shipping local paths or larger binaries in release builds.
 swift_args=(-O)
 [ -n "$dev" ] && swift_args=(-g -Onone)
+echo "Compiling $name: this can take a few minutes…"
 DEVELOPER_DIR="$tc" swiftc "${swift_args[@]}" Sources/*.swift -o "$bin"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
 mv "$bin" "$app/Contents/MacOS/$name"

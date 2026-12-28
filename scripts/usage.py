@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import config_store as _config_store
 from _gl import harnesses_gen as _harnesses_gen
 from _gl import paths as _paths
@@ -340,8 +341,11 @@ def claude(root=None):
     """root: a configured subscription's directory; None is the inherited login."""
     root = root or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
     o = (_json(Path(root) / ".credentials.json") or {}).get("claudeAiOauth")
-    if not (isinstance(o, dict) and o.get("accessToken")):
-        o = (_keychain(claude_service(root)) or {}).get("claudeAiOauth")
+    if not (isinstance(o, dict) and o.get("accessToken")) or _expired(o.get("expiresAt")):
+        # an expired file can be left from before Claude Code moved its login to the Keychain
+        kc = (_keychain(claude_service(root)) or {}).get("claudeAiOauth")
+        if isinstance(kc, dict) and kc.get("accessToken"):
+            o = kc
     if not (isinstance(o, dict) and o.get("accessToken")):
         if _harness().claude_enterprise_auth(include_oauth_token=False):
             raise Unavailable("billed per use / enterprise auth")
@@ -597,7 +601,8 @@ def codex(root=None, *, allow_rollout=True):
     explicit_root = root
     root = Path(root) if root is not None else Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
-        tok = (_json(root / "auth.json") or {}).get("tokens")
+        auth = _json(root / "auth.json") or {}
+        tok = auth.get("tokens")
     except Failed as e:  # torn mid-write or unreadable: the rollouts still say; without them it's a failed read, not a sign-out
         if allow_rollout and (fall := codex_rollout(root)):
             return {**fall, "note": f"{e.note}; from the last session instead", "_fail": e.note}
@@ -610,6 +615,8 @@ def codex(root=None, *, allow_rollout=True):
                 return {**fall, "note": f"{e.note}; from the last session instead", "_fail": e.note,
                         **({"wait": e.wait} if e.wait > TTL else {})}
             raise
+    if auth.get("OPENAI_API_KEY"):  # before the rollouts: they'd show an earlier plan sign-in's limits
+        raise Unavailable("Codex signs in with an API key: that's billed per use, with no plan quota")
     if allow_rollout and (fall := codex_rollout(root)):
         return fall
     raise SignedOut()

@@ -8,10 +8,15 @@ Proves across real quit+relaunch AND SIGKILL crash+relaunch against the real mac
   3. Independent unsent chat composer drafts in main Center and an L1 Center (typed via real composer clicks + text input).
   4. Continuous crash-safe persistence: SIGKILL (skipping applicationWillTerminate) preserves floor (main on Basement,
      L1 down on its own Basement), split focus, and composer drafts.
+     The terminal's history comes back too: the wheel reaches a line printed 400 lines before the crash.
   5. Hidden main windows stay hidden after relaunch.
   6. Full-screen + shared-Space guest window relaunch (when macOS lets the app activate).
 """
+import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -63,6 +68,30 @@ def no_web_errors(ui, targets):
     for t in targets:
         r = ui.eval(t, "(window.__uitestErrors || []).concat(window.__uitestConsoleErrors || [])")
         assert r["ok"] and r["result"] == [], (t, r)
+
+
+SCREEN = "(() => { const b = cur.focus.t.buffer.active; let s = ''; for (let y = 0; y < b.length; y++) s += (b.getLine(y)?.translateToString(true) || '') + '\\n'; return s })()"
+
+
+def print_lines(ui, session):
+    """400 numbered lines in the focused pane, the first of them far above its screen."""
+    tmux = ["tmux", "-L", ui.tmux_socket]
+    wait(lambda: subprocess.run([*tmux, "has-session", "-t", f"={session}"], capture_output=True, timeout=10).returncode == 0, what="the split's session")
+    subprocess.run([*tmux, "send-keys", "-t", f"={session}:", "for i in $(seq 400); do echo history-line-$i-end; done", "Enter"], check=True, timeout=10)
+    wait(lambda: "history-line-400-end" in ui.eval("terminal", SCREEN)["result"], what="400 lines printed")
+
+
+def wheel_to_first_line(ui):
+    """After a relaunch the page holds only the screen; the wheel brings the rest back from tmux."""
+    wait(lambda: "history-line-400-end" in ui.eval("terminal", SCREEN)["result"], what="the screen after the relaunch")
+    assert "history-line-1-end" not in ui.eval("terminal", SCREEN)["result"], "the first line was already on screen: nothing to scroll for"
+    assert ui.eval("terminal", "(() => { cur.focus.t.element.id = 'scroll-probe'; return true })()")["ok"]
+
+    def up():
+        assert ui.native_wheel("terminal", "#scroll-probe", dy=-2000)["ok"]
+        time.sleep(0.2)
+        return "history-line-1-end" in ui.eval("terminal", SCREEN)["result"]
+    wait(up, what="the wheel to reach a line from before the relaunch")
 
 
 def main():
@@ -120,6 +149,8 @@ def main():
         # Settings open on Terminal pane at a custom frame
         assert ui.action("openSettings", tab="Terminal")["ok"]
         place(ui, "settings", 240, 140, 900, 580)
+        sx, _, sw, _ = l1_state(ui)["screens"][0]  # hanging off the right: macOS pulls such a window onto the screen as it first shows
+        assert ui.action("setFrame", window="settings", x=sx + sw - 600, y=140, width=900, height=580)["ok"]
 
         # Flush debounced JS saves & let continuous persistence settle
         ui.eval("dashboard", "(mc.flushState(), true)")
@@ -184,6 +215,7 @@ def main():
         wait(lambda: not ui.state()["upstairs"] and ui.state()["termSide"], what="main window on Basement with sidebar open")
         main_split = ui.eval("terminal", "(() => { split(cur.focus, true); focusPane(paneOf(cur)[1]); return cur.focus.session })()")["result"]
         assert main_split
+        print_lines(ui, main_split)
         assert ui.action("floorBar", window=f"l1:{a}", to="basement")["ok"]
         wait(lambda: other(l1_state(ui), a)["basementVisible"] and not other(l1_state(ui), a)["visible"], what=f"l1:{a} down on its Basement")
         # Wait for debounced continuous saves (NO clean quit, NO flushSession call!)
@@ -197,11 +229,12 @@ def main():
         assert st2["windows"]["terminal"]["visible"] is True and st2["windows"]["dashboard"]["visible"] is False, st2["windows"]
         assert st2["settingsOpen"] is False, st2["settingsOpen"]
         ui.wait_for("terminal", f"window.term && term.isRestored() && cur?.focus?.session === {main_split!r}", timeout=15)
+        wheel_to_first_line(ui)
         la2 = other(ls2, a)
         assert la2["basementVisible"] is True and la2["visible"] is False, la2
         assert st2["chatDraft"] == "Main draft survives relaunch" and la2["draft"] == "L1 A draft stays independent"
         no_web_errors(ui, ("dashboard", "terminal", f"l1:{a}", f"l1:{a}:basement"))
-        print("ok  SIGKILL crash+relaunch recovered Basement floor, split focus, L1 Basement floor, and per-window drafts")
+        print("ok  SIGKILL crash+relaunch recovered Basement floor, split focus, scrollback, L1 Basement floor, and per-window drafts")
 
         # 4. Hidden main window stays hidden after relaunch
         assert ui.action("close", window="terminal")["ok"]  # hides main Basement (main Center is already hidden)
@@ -230,7 +263,91 @@ def main():
             wait(lambda: not ui.state()["windows"]["dashboard"]["fullScreen"], timeout=15, what="exited full screen")
             print("ok  full-screen window and guest sharing its Space survived relaunch")
 
+    verify_watchdog_cleanup(binary)
     print("all relaunch state uitest checks passed")
+
+
+def _pid_alive(pid: int) -> bool:
+    return subprocess.run(["kill", "-0", str(pid)], capture_output=True).returncode == 0
+
+
+def verify_watchdog_cleanup(binary: Path) -> None:
+    """Real macOS --uitest watchdog: SIGKILLing the driver (its app fine, or stuck on its main thread) or leaving a detached
+    `uitest.py start` app idle must end the app, its `outbox.jsonl` tail helper, and its `gl-uitest-*` tmux server."""
+    env = {**os.environ, "GREENLIGHT_UITEST_WATCHDOG_POLL_SECS": "0.2"}
+    for hung in (False, True):
+        _verify_killed_driver(binary, env, hung)
+    _verify_idle_start(binary, env)
+
+
+def _verify_killed_driver(binary: Path, env: dict, hung: bool) -> None:
+    # SIGKILLed driver: UITestSession passes GREENLIGHT_UITEST_OWNER_PID; app must exit on its own.
+    driver_code = (
+        f"import json, sys, time; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import uitest\n"
+        f"with uitest.UITestSession(fixture='adversarial', binary={str(binary)!r}) as s:\n"
+        "    print(json.dumps({'pid': s.proc.pid, 'sock': s.tmux_socket, 'ui': str(s.socket_path), 'root': str(s.root)}), flush=True)\n"
+        "    time.sleep(600)\n"
+    )
+    drv = subprocess.Popen([sys.executable, "-c", driver_code], stdout=subprocess.PIPE, text=True, env=env)
+    info: dict = {}
+    try:
+        assert drv.stdout is not None
+        info = json.loads(drv.stdout.readline() or "{}")
+        assert info and _pid_alive(info["pid"]) and uitest._tmux_server_pid(info["sock"]), info
+        wait(lambda: any(p != info["pid"] for p in uitest._find_session_pids(Path(info["root"]))),
+             timeout=10.0, what="outbox tail helper started")
+        if hung:
+            assert uitest.rpc(info["ui"], {"cmd": "action", "name": "hang"}).get("ok")
+            time.sleep(0.5)
+        os.kill(drv.pid, signal.SIGKILL)
+        drv.wait(timeout=5)
+        try:
+            wait(lambda: not _pid_alive(info["pid"]) and uitest._tmux_server_pid(info["sock"]) is None
+                 and not uitest._find_session_pids(Path(info["root"]), sockets=(info["sock"],)),
+                 timeout=15.0, what="app, outbox tail, and tmux server exit after SIGKILLed driver")
+        except AssertionError as exc:
+            raise AssertionError(
+                f"{exc}: app_alive={_pid_alive(info['pid'])} "
+                f"tmux={uitest._tmux_server_pid(info['sock'])} "
+                f"session_pids={uitest._find_session_pids(Path(info['root']), sockets=(info['sock'],))}"
+            ) from exc
+    finally:
+        if drv.poll() is None:
+            drv.kill()
+            drv.wait()
+        if info:
+            uitest._kill_servers((info["sock"],))
+            uitest._reap_session_processes(Path(info["root"]), info["pid"], sockets=(info["sock"],))
+            shutil.rmtree(info["root"], ignore_errors=True)
+    print(f"ok  SIGKILLed driver triggers --uitest watchdog cleanup (app{', hung' if hung else ''}, outbox tail, tmux server)")
+
+
+def _verify_idle_start(binary: Path, env: dict) -> None:
+    # Detached `uitest.py start` left idle: app exits after GREENLIGHT_UITEST_IDLE_SECS without `uitest.py stop`.
+    idle_env = {**env, "GREENLIGHT_UITEST_IDLE_SECS": "2"}
+    started = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "uitest.py"), "start", "--fixture", "adversarial", "--binary", str(binary)],
+        capture_output=True, text=True, timeout=45, env=idle_env,
+    )
+    assert started.returncode == 0, started.stderr
+    det = json.loads(started.stdout)
+    try:
+        assert _pid_alive(det["pid"]) and uitest._tmux_server_pid(det["tmux_socket"]), det
+        try:
+            wait(lambda: not _pid_alive(det["pid"]) and uitest._tmux_server_pid(det["tmux_socket"]) is None
+                 and not uitest._find_session_pids(Path(det["root"]), sockets=(det["tmux_socket"],)),
+                 timeout=15.0, what="detached --uitest app, outbox tail, and tmux server exit on idle timeout")
+        except AssertionError as exc:
+            raise AssertionError(
+                f"{exc}: app_alive={_pid_alive(det['pid'])} "
+                f"tmux={uitest._tmux_server_pid(det['tmux_socket'])} "
+                f"session_pids={uitest._find_session_pids(Path(det['root']), sockets=(det['tmux_socket'],))}"
+            ) from exc
+    finally:
+        uitest._kill_servers((det["tmux_socket"],))
+        uitest._reap_session_processes(Path(det["root"]), det["pid"], sockets=(det["tmux_socket"],))
+        shutil.rmtree(det["root"], ignore_errors=True)
+    print("ok  idle detached --uitest app exits on its own (app, outbox tail, tmux server)")
 
 
 if __name__ == "__main__":

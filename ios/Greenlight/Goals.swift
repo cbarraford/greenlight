@@ -3,7 +3,7 @@ import SwiftUI
 /// The Loft under its questions: your goals, what shipped lately and what Chief decided. An empty section isn't drawn (DESIGN.md §10.19a).
 struct Goals: View {
     @Environment(Store.self) private var store
-    let open: (Place) -> Void
+    let open: (Goal) -> Void
     @State private var quiet = false
     @State private var all = false
 
@@ -11,15 +11,13 @@ struct Goals: View {
         let goals = store.goals, loud = goals.filter { $0.kind != .quiet }, still = goals.filter { $0.kind == .quiet }
         let shipped = store.shipped, decided = store.decided
         if store.loadingGoals {
-            section("Your goals") { Skeleton() }
-        } else if goals.isEmpty && shipped.isEmpty && store.hosts.contains(where: { $0.loft != nil }) {
+            Section("Your goals") { Skeleton() }
+        } else if goals.isEmpty && shipped.isEmpty && decided.isEmpty && store.knowsGoals {
             Empty()
         } else if !goals.isEmpty {
-            section("Your goals") {
-                rows(quiet ? loud + still : loud) { goal in
-                    if let place = store.place(goal) {
-                        Button { open(place) } label: { GoalRow(goal: goal).contentShape(.rect) }.buttonStyle(.plain)
-                    } else { GoalRow(goal: goal) }
+            Section("Your goals") {
+                Rows(quiet ? loud + still : loud) { goal in
+                    Button { open(goal) } label: { StatusRow(title: goal.title, detail: goal.detail, kind: goal.kind).contentShape(.rect) }.buttonStyle(.plain)
                 }
                 if !still.isEmpty {
                     Button { quiet.toggle() } label: {
@@ -36,32 +34,102 @@ struct Goals: View {
             Text("The goals on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
         }
         if !shipped.isEmpty {
-            section("Shipped lately") { rows(shipped) { ShippedRow(shipped: $0) } }
+            Section("Shipped lately") { Rows(shipped) { ShippedRow(shipped: $0) } }
         }
         if !decided.isEmpty {
-            section("Decided for you in the last day") {
-                rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(host: $0.host, decided: $0.what) }
+            Section("Decided for you in the last day") {
+                Rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(host: $0.host, decided: $0.what) }
                 if decided.count > 3 {
                     Button(all ? "Show fewer" : "Show all \(decided.count)") { all.toggle() }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
                 }
             }
         }
     }
+}
 
-    private func section(_ name: String, @ViewBuilder _ body: () -> some View) -> some View {
+private struct Section<Content: View>: View {
+    let name: String
+    @ViewBuilder let content: Content
+    init(_ name: String, @ViewBuilder _ content: () -> Content) { (self.name, self.content) = (name, content()) }
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(name).type(DS.TypeRole.bodyCopy, 500).foregroundStyle(Color.muted).accessibilityAddTraits(.isHeader)
                 .padding(.bottom, DS.Space.s4)
-            body()
+            content
         }
         .padding(.top, DS.Space.s12)
     }
+}
 
-    private func rows<T: Identifiable>(_ all: [T], @ViewBuilder _ row: @escaping (T) -> some View) -> some View {
+private struct Rows<T: Identifiable, Row: View>: View {
+    let all: [T]
+    @ViewBuilder let row: (T) -> Row
+    init(_ all: [T], @ViewBuilder _ row: @escaping (T) -> Row) { (self.all, self.row) = (all, row) }
+    var body: some View {
         ForEach(all) { one in
             row(one).padding(.vertical, DS.Space.s12)
             if one.id != all.last?.id { Rectangle().fill(Color.hairline).frame(height: 1) }
         }
+    }
+}
+
+/// One goal: the questions it waits on, answered here too, and its workspaces.
+struct GoalPage: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    let id: String
+    @Binding var path: [Screen]
+    @State private var had: Set<Place> = []  // its workspaces when last seen
+
+    var body: some View {
+        let goal = store.goal(id, had: had)
+        Group {
+            if let goal { page(goal) } else { gone }
+        }
+        .onChange(of: goal.map { store.places($0.id) }, initial: true) { _, now in if let now { had = now } }
+        .background(Color.canvas)
+        .toolbarTitleDisplayMode(.inline)
+    }
+
+    private func page(_ goal: Goal) -> some View {
+        let parts = store.parts(goal.id)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: DS.Space.s12) {
+                VStack(alignment: .leading, spacing: DS.Space.s8) {
+                    Text(goal.title).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
+                    Pill(look: goal.kind.look)
+                    Text(goal.detail).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+                }
+                if let done = store.done { Done(notice: done) }
+                ForEach(store.asked(about: goal.id)) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
+                if !parts.isEmpty {
+                    Section("Workspaces") {
+                        Rows(parts) { part in
+                            let row = StatusRow(title: part.title, detail: part.say, kind: part.kind)
+                            if let place = store.place(part, of: goal.id) {
+                                Button { path.append(.space(place)) } label: { row.contentShape(.rect) }.buttonStyle(.plain)
+                            } else { row }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, DS.Space.s16)
+            .padding(.bottom, DS.Space.s32)
+        }
+        .refreshable { await store.refresh() }
+    }
+
+    private var gone: some View {
+        VStack(spacing: DS.Space.s8) {
+            Icon("done", 20).foregroundStyle(Color.muted)
+            Text("This goal isn't on your Loft any more").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            Text("It may be finished, or its host may no longer know this iPhone.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Button("Back to Loft") { dismiss() }.buttonStyle(.ds(.quiet))
+        }
+        .multilineTextAlignment(.center)
+        .padding(DS.Space.s32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -76,19 +144,20 @@ private struct Empty: View {
     }
 }
 
-private struct GoalRow: View {
+/// A goal, or one of its workspaces, and how it stands.
+private struct StatusRow: View {
     @Environment(\.dynamicTypeSize) private var size
-    let goal: Goal
+    let title: String, detail: String, kind: Goal.Kind
 
     var body: some View {
         let stack = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: DS.Space.s8)) : AnyLayout(HStackLayout(alignment: .top, spacing: DS.Space.s12))
         stack {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
-                Text(goal.title).type(DS.TypeRole.titleSm, 500).foregroundStyle(Color.ink)
-                Text(goal.detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+                Text(title).type(DS.TypeRole.titleSm, 500).foregroundStyle(Color.ink)
+                Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Pill(look: goal.kind.look)
+            Pill(look: kind.look)
         }
         .accessibilityElement(children: .combine)
     }
@@ -120,6 +189,7 @@ private extension Goal.Kind {
         case .move: Look(icon: "your-move", words: "Your move", ink: Color(DS.Palette.statusYourMoveFg), back: Color(DS.Palette.statusYourMoveBg))
         case .track: Look(icon: "working", words: "On track", ink: .muted, back: Color(DS.Palette.elementRest))
         case .quiet: Look(icon: "waiting", words: "Quiet", ink: .muted, back: Color(DS.Palette.elementRest))
+        case .done: Look(icon: "done", words: "Done", ink: .muted, back: Color(DS.Palette.elementRest))
         }
     }
 }
@@ -166,9 +236,9 @@ private struct DecidedRow: View {
     }
 }
 
-/// "Today", "Yesterday" or the weekday: these are never more than a week old.
+/// "Today", "Yesterday" or the weekday. A week ago is the oldest there is.
 func day(_ at: Double, now: Date = .now, in calendar: Calendar = .current) -> String {
     let then = Date(timeIntervalSince1970: at)
     let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: then), to: calendar.startOfDay(for: now)).day ?? 0
-    return days < 1 ? "Today" : days == 1 ? "Yesterday" : calendar.weekdaySymbols[calendar.component(.weekday, from: then) - 1]
+    return days < 1 ? "Today" : days == 1 ? "Yesterday" : days > 6 ? "A week ago" : calendar.weekdaySymbols[calendar.component(.weekday, from: then) - 1]
 }

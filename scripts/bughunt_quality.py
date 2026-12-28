@@ -162,7 +162,8 @@ def _is_app_ui_file(path_str: str) -> bool:
     return p.endswith((".html", ".swift", ".css", ".js"))
 
 
-def _gh_repo_args(repo_dir: Path) -> list[str]:
+def _gh_repo_args(repo_dir: Path = HERE.parent) -> list[str]:
+    """Resolve `owner/repo` from `origin` so `gh` works even in multi-remote checkouts."""
     try:
         p = subprocess.run(
             ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
@@ -748,7 +749,7 @@ def review_and_grade_patch(
     safe_base = _validate_git_ref(base_ref)
     reviewers, author = _reviewer_order(author_engine, agents)
     diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
-    touched = [line.strip() for line in _git_stdout(wt, "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
+    touched = [line.strip() for line in _git_stdout(wt, "-c", "core.quotepath=false", "diff", "--name-only", f"{safe_base}..HEAD", "--", timeout=15).splitlines() if line.strip()]
     tier_info = verify_grade.classify_diff(touched)
     touches_app = any(_is_app_ui_file(f) for f in touched) or bool(tier_info.get("ux_required"))
     req_dims = (*PATCH_DIMS, "ux_craft") if touches_app else PATCH_DIMS

@@ -34,6 +34,7 @@ ACTIVE_TASK_STATUSES = frozenset({"open", "waiting", "blocked"})
 STALL_AFTER = 24 * 3600
 OVERNIGHT_DEFAULT_SECS = 16 * 3600
 DAY_SECS = 24 * 3600
+SMALL_HOURS_END = 4  # a handoff before 04:00 belongs to the evening before
 MAX_WAITING_DECISIONS = 3
 MAX_HIGHLIGHTS = 5
 MAX_MARKDOWN_CHARS = 6000
@@ -173,43 +174,70 @@ def _mr_ref_str(mr_val: Any, forge: str = "") -> str:
 
 
 def _merge_key(repo: str, mr_ref: str, ws: str) -> str:
+    repo_l, ws_l = repo.lower(), ws.lower()
     num = _mr_num(mr_ref)
-    if repo and num:
-        return f"mr:{repo.lower()}#{num}"
-    if ws and num:
-        return f"ws:{ws.lower()}#{num}"
-    if ws:
-        return f"ws:{ws.lower()}"
+    if repo_l and num:
+        return f"mr:{repo_l}#{num}"
+    if ws_l and num:
+        return f"ws:{ws_l}#{num}"
+    if repo_l and ws_l:
+        return f"ws:{repo_l}::{ws_l}"
+    if ws_l:
+        return f"ws:{ws_l}"
     return f"mr:{mr_ref.lower()}"
+
+
+def _same_repo(a: Any, b: Any) -> bool:
+    """Two repos' names mean one repo; an unknown one could be either."""
+    sa = a.strip().lower() if isinstance(a, str) else ""
+    sb = b.strip().lower() if isinstance(b, str) else ""
+    return not sa or not sb or sa == sb
 
 
 def _is_open_decision(r: dict[str, Any]) -> bool:
     return r.get("answer") is None and not r.get("closed")
 
 
-def _extract_ws_list(r: dict[str, Any]) -> list[str]:
-    """Extract workspace names from `workspaces` (list of situation dicts or strings), `ws`, or `workspace`."""
-    out: list[str] = []
-    seen: set[str] = set()
+def _ws_pair(x: Any, own: str) -> tuple[str, str] | None:
+    if isinstance(x, str):
+        name = x.strip()
+        return (name, own) if name else None
+    if not isinstance(x, dict):
+        return None
+    name = next((v.strip() for k in ("workspace", "name") if isinstance(v := x.get(k), str) and v.strip()), "")
+    if not name:
+        return None
+    xr = x.get("repo")
+    repo = xr.strip() if isinstance(xr, str) and xr.strip() else own
+    return (name, repo)
+
+
+def _extract_ws_pairs(r: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract distinct (workspace, repo) pairs from `workspaces`, `ws`, or `workspace`."""
+    raw_repo = r.get("repo")
+    own = raw_repo.strip() if isinstance(raw_repo, str) else ""
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for field in ("workspaces", "ws"):
         for x in _as_list(r.get(field)):
-            name = ""
-            if isinstance(x, str):
-                name = x.strip()
-            elif isinstance(x, dict):
-                for k in ("workspace", "name"):
-                    v = x.get(k)
-                    if isinstance(v, str) and v.strip():
-                        name = v.strip()
-                        break
-            if name and name.lower() not in seen:
-                seen.add(name.lower())
-                out.append(name)
+            pair = _ws_pair(x, own)
+            if pair is None:
+                continue
+            key = (pair[0].lower(), pair[1].lower())
+            if key not in seen:
+                seen.add(key)
+                out.append(pair)
     if not out:
         w = r.get("workspace")
         if isinstance(w, str) and w.strip():
-            out.append(w.strip())
-    return out
+            out.append((w.strip(), own))
+    scoped = {name.lower() for name, repo in out if repo}
+    return [(name, repo) for name, repo in out if repo or name.lower() not in scoped]
+
+
+def _first_ws(r: dict[str, Any]) -> str:
+    pairs = _extract_ws_pairs(r)
+    return pairs[0][0] if pairs else ""
 
 
 def _target_dedupe_key(
@@ -218,10 +246,11 @@ def _target_dedupe_key(
     key: str,
     ws_l: str,
     mr_ref: str,
+    repo: str,
 ) -> str:
     if key in by_key:
         return key
-    alts = [k for k in ws_to_keys.get(ws_l, ()) if k in by_key]
+    alts = [k for k in ws_to_keys.get(ws_l, ()) if k in by_key and _same_repo(by_key[k].get("repo"), repo)]
     n2 = _mr_num(mr_ref)
     if n2:
         for alt in alts:
@@ -272,7 +301,7 @@ def _collect_merged(rows: list[dict[str, Any]], logs: list[dict[str, Any]], sinc
     def add(item: dict[str, Any]) -> None:
         key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
         ws_l = (item.get("ws") or "").lower()
-        target_key = _target_dedupe_key(by_key, ws_to_keys, key, ws_l, item.get("mr", ""))
+        target_key = _target_dedupe_key(by_key, ws_to_keys, key, ws_l, item.get("mr", ""), item.get("repo", ""))
         prev = by_key.get(target_key)
         if prev is None:
             by_key[target_key] = item
@@ -363,16 +392,16 @@ def _collect_moved(
     now: int,
 ) -> list[dict[str, Any]]:
     merged_keys = {_merge_key(m.get("repo", ""), m.get("mr", ""), m.get("ws", "")) for m in merged}
-    merged_ws = {m["ws"].lower() for m in merged if m.get("ws")}
+    merged_ws = [(m["ws"].lower(), m.get("repo")) for m in merged if m.get("ws")]
     by_key: dict[str, dict[str, Any]] = {}
     ws_to_keys: dict[str, list[str]] = {}
 
     def record(item: dict[str, Any]) -> None:
         key = _merge_key(item.get("repo", ""), item.get("mr", ""), item.get("ws", ""))
         ws_l = (item.get("ws") or "").lower()
-        if key in merged_keys or (ws_l and ws_l in merged_ws):
+        if key in merged_keys or any(ws_l == w and _same_repo(repo, item.get("repo")) for w, repo in merged_ws):
             return
-        target_key = _target_dedupe_key(by_key, ws_to_keys, key, ws_l, item.get("mr", ""))
+        target_key = _target_dedupe_key(by_key, ws_to_keys, key, ws_l, item.get("mr", ""), item.get("repo", ""))
         prev = by_key.get(target_key)
         if prev is None:
             by_key[target_key] = item
@@ -429,14 +458,13 @@ def _waiting_priority(kind: str, step: str, agent_state: str) -> int:
 
 def _collect_waiting(rows: list[dict[str, Any]], decs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    covered_ws: set[str] = set()
+    covered: list[tuple[str, str]] = []
 
     for r in decs:
         if not _is_open_decision(r):
             continue
-        wss = _extract_ws_list(r)
-        for w in wss:
-            covered_ws.add(w.lower())
+        pairs = _extract_ws_pairs(r)
+        covered.extend((name.lower(), repo) for name, repo in pairs)
         kind = str(r.get("kind") or "other")
         step = str(r.get("step") or "")
         qtext = _clean_text(r.get("question") or "", 140)
@@ -445,7 +473,7 @@ def _collect_waiting(rows: list[dict[str, Any]], decs: list[dict[str, Any]]) -> 
         items.append({
             "id": str(r.get("id") or ""),
             "kind": kind,
-            "ws": wss[0] if wss else "",
+            "ws": pairs[0][0] if pairs else "",
             "repo": str(r.get("repo") or ""),
             "mr": _mr_ref_str(r.get("mr"), str(r.get("forge") or "")),
             "step": step,
@@ -457,7 +485,7 @@ def _collect_waiting(rows: list[dict[str, Any]], decs: list[dict[str, Any]]) -> 
 
     for row in rows:
         ws = str(row.get("name") or "").strip()
-        if not ws or ws.lower() in covered_ws:
+        if not ws or any(ws.lower() == w and _same_repo(repo, row.get("project")) for w, repo in covered):
             continue
         nxt = _as_dict(row.get("next"))
         life = _as_dict(row.get("life"))
@@ -537,6 +565,7 @@ def _collect_tasks(task_list: list[dict[str, Any]], now: int, yesterday_since: i
                     "id": tid, "text": text, "status": status,
                     "due": str(due_raw), "overdue": due_ts < now, "_sort": due_ts,
                 })
+                continue  # listed once: due says more than stalled
             is_stalled, stalled_h = _task_stall_info(t, now)
             if is_stalled:
                 stalled.append({"id": tid, "text": text, "status": status, "stalled_h": stalled_h})
@@ -573,7 +602,7 @@ def _collect_auto_decided(
     excluded_records: set[str] = set()
 
     for e in autos:
-        if e.get("act") != "auto":
+        if e.get("act") not in ("auto", "deadline"):
             continue
         rec_id = str(e.get("record") or "").strip()
         if e.get("undone") or e.get("cancelled"):
@@ -584,11 +613,10 @@ def _collect_auto_decided(
         if ets is None or not (since <= ets <= now):
             continue
         dedupe = f"rec:{rec_id}" if rec_id else f"key:{e.get('key') or e.get('id')}:{ets}"
-        wss = _extract_ws_list(e)
         by_key[dedupe] = {
             "id": str(e.get("id") or rec_id),
             "kind": str(e.get("kind") or "other"),
-            "ws": wss[0] if wss else "",
+            "ws": _first_ws(e),
             "choice": _clean_text(e.get("choice") or "", 60),
             "prob": e.get("prob"),
             "text": _clean_text(e.get("text") or "", 100),
@@ -596,7 +624,7 @@ def _collect_auto_decided(
         }
 
     for r in decs:
-        if r.get("answer_via") != "auto" or r.get("undone") or r.get("did") == "undone":
+        if r.get("answer_via") not in ("auto", "deadline") or r.get("undone") or r.get("did") == "undone":
             continue
         rec_id = str(r.get("id") or "").strip()
         if rec_id and rec_id in excluded_records:
@@ -607,11 +635,10 @@ def _collect_auto_decided(
         dedupe = f"rec:{rec_id}" if rec_id else f"key:{r.get('key')}:{ats}"
         if dedupe in by_key:
             continue
-        wss = _extract_ws_list(r)
         by_key[dedupe] = {
             "id": rec_id,
             "kind": str(r.get("kind") or "other"),
-            "ws": wss[0] if wss else "",
+            "ws": _first_ws(r),
             "choice": _clean_text(r.get("answer") or "", 60),
             "prob": _as_dict(r.get("proposal")).get("prob"),
             "text": _clean_text(r.get("question") or "", 100),
@@ -630,6 +657,15 @@ def _load_tasks(state: Path) -> list[dict[str, Any]]:
     return [t for t in _as_list(_read_json_obj(state / "tasks.json").get("tasks")) if isinstance(t, dict)]
 
 
+def _resolve_tz(state: Path, tz: Any, acfg: dict[str, Any] | None = None) -> Any:
+    """Use the explicit tz, else the app's saved round_tz in autonomy.json, else host local time."""
+    if tz is not None:
+        return tz
+    import autonomy  # noqa: PLC0415
+    cfg = _read_json_obj(state / "autonomy.json") if acfg is None else acfg
+    return autonomy._round_tz(cfg.get("round_tz"))
+
+
 def collect_morning_facts(
     *,
     state: Path | None = None,
@@ -640,6 +676,7 @@ def collect_morning_facts(
 ) -> dict[str, Any]:
     """Assemble structured facts for Chief's morning brief."""
     st = _state_dir(state)
+    tz = _resolve_tz(st, tz)
     now_ts = int(time.time()) if now is None else int(now)
     scan_rows = _load_rows(st, rows=rows)
     decs = _read_jsonl(st / "decisions.jsonl")
@@ -692,10 +729,19 @@ def collect_morning_facts(
     }
 
 
-def _collect_enabled_automations(autos: dict[str, Any]) -> list[dict[str, Any]]:
+def _runs_within_a_day(schedule: Any, now: int) -> bool:
+    """The scheduler, which reads cron in the machine's own time, starts this valid schedule in the next 24 hours."""
+    import auto  # noqa: PLC0415
+    start = now - now % 60
+    return any(auto.due(schedule, time.localtime(start + 60 * i)) for i in range(1, 1441))
+
+
+def _collect_enabled_automations(autos: dict[str, Any], now: int) -> list[dict[str, Any]]:
+    import auto  # noqa: PLC0415
     out: list[dict[str, Any]] = []
     for name, cfg in sorted(autos.items(), key=lambda kv: (kv[0] != "greenlight", kv[0])):
-        if diag.automation_on(cfg):
+        if (auto.NAME_RE.fullmatch(name) and diag.automation_on(cfg) and auto.runnable(cfg)  # a valid schedule too
+                and _runs_within_a_day(cfg.get("schedule"), now)):
             out.append({
                 "name": name,
                 "schedule": str(cfg.get("schedule") or ""),
@@ -735,7 +781,9 @@ def _collect_running_workspaces(rows: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _collect_held_tasks(task_list: list[dict[str, Any]], now_ts: int, tz: Any = None) -> list[dict[str, Any]]:
-    tomorrow_end = _local_day_end(now_ts, day_offset=1, tz=tz)
+    # the last round can be after midnight (00:30 by default): that night's morning is the same date
+    small_hours = datetime.fromtimestamp(now_ts, tz=tz).hour < SMALL_HOURS_END
+    tomorrow_end = _local_day_end(now_ts, day_offset=0 if small_hours else 1, tz=tz)
     out: list[dict[str, Any]] = []
     for t in task_list:
         if str(t.get("status") or "").lower() not in ACTIVE_TASK_STATUSES:
@@ -765,6 +813,41 @@ def _resolve_loop_limit(state: Path, acfg: dict[str, Any]) -> int:
     return 2
 
 
+def _deadline_kinds(acfg: dict[str, Any]) -> list[str]:
+    """The kinds whose first option Greenlight takes once their deadline passes."""
+    import autonomy  # noqa: PLC0415
+    import decisions  # noqa: PLC0415
+    return sorted({
+        decisions.slug(k) for k in _as_list(acfg.get("deadline"))
+        if isinstance(k, str) and autonomy.deadline_eligible(k)
+    })
+
+
+def _promotions(acfg: dict[str, Any]) -> list[dict[str, str]]:
+    """Approved per-repo promotions Greenlight auto-answers at Tier 1."""
+    import autonomy  # noqa: PLC0415
+    return [{"kind": p["kind"], "repo": p["repo"], "risk": p["risk"]}
+            for p in autonomy._live_promotions(acfg.get("promotions"))]
+
+
+def _full_send_count(state: Path, rows: list[dict[str, Any]]) -> int:
+    """Active workspaces in Full send, whose questions Greenlight may answer alone: not those the next tick prunes."""
+    import fullsend  # noqa: PLC0415
+    members = _as_dict(_read_json_obj(state / "fullsend.json").get("members"))
+
+    def text(d: dict[str, Any], *keys: str) -> dict[str, Any]:  # a damaged last.json: a field of another type is no field
+        return {**d, **{k: d[k] if isinstance(d.get(k), str) else "" for k in keys}}
+
+    by_path = {fullsend.norm(r["path"]): {**text(r, "goal", "comment", "branch"), "mr": text(_as_dict(r.get("mr")), "source_branch")}
+               for r in rows if r.get("path")}
+    return sum(1 for k, v in members.items()
+               if fullsend._is_member(v) and not v.get("joining") and not fullsend.is_over(k, v, by_path.get(k)))
+
+
+def _may_decide_alone(wd: dict[str, Any]) -> bool:
+    return bool(wd["auto_kinds"] or wd["promotions"] or wd["deadline_kinds"] or wd["full_send_workspaces"])
+
+
 def collect_handoff_facts(
     *,
     state: Path | None = None,
@@ -780,20 +863,33 @@ def collect_handoff_facts(
     decs = _read_jsonl(st / "decisions.jsonl")
     task_list = _load_tasks(st)
     acfg = _read_json_obj(st / "autonomy.json")
+    tz = _resolve_tz(st, tz, acfg)
     automations = _read_json_obj(st / "automations.json")
 
-    enabled_autos = _collect_enabled_automations(automations)
+    enabled_autos = _collect_enabled_automations(automations, now_ts)
     running_ws = _collect_running_workspaces(scan_rows)
     auto_kinds = sorted({
         k.strip() for k in _as_list(acfg.get("auto"))
         if isinstance(k, str) and k.strip() and k.strip() not in AUTONOMY_GATES
     })
+    promotions = _promotions(acfg)
     written_bar = [b for b in _as_list(acfg.get("written_bar")) if isinstance(b, dict)]
+    deadline_kinds = _deadline_kinds(acfg)
+    full_send = _full_send_count(st, scan_rows)
     loop_limit = _resolve_loop_limit(st, acfg)
     waiting = _collect_waiting(scan_rows, decs)
     held_tasks = _collect_held_tasks(task_list, now_ts, tz=tz)
 
-    empty = not (enabled_autos or running_ws or auto_kinds or written_bar or waiting or held_tasks)
+    will_decide = {
+        "auto_kinds": auto_kinds,
+        "promotions": promotions[:MAX_HIGHLIGHTS],
+        "promotions_total": len(promotions),
+        "deadline_kinds": deadline_kinds,
+        "full_send_workspaces": full_send,
+        "written_bar_count": len(written_bar),
+        "loop_limit": loop_limit,
+    }
+    empty = not (enabled_autos or running_ws or _may_decide_alone(will_decide) or waiting or held_tasks)
     return {
         "kind": "handoff",
         "now": now_ts,
@@ -805,11 +901,7 @@ def collect_handoff_facts(
             "workspaces": running_ws[:MAX_HIGHLIGHTS],
             "workspaces_total": len(running_ws),
         },
-        "will_decide": {
-            "auto_kinds": auto_kinds,
-            "written_bar_count": len(written_bar),
-            "loop_limit": loop_limit,
-        },
+        "will_decide": will_decide,
         "held_for_morning": {
             "decisions_total": len(waiting),
             "decisions": waiting[:MAX_HIGHLIGHTS],
@@ -817,6 +909,14 @@ def collect_handoff_facts(
             "tasks": held_tasks[:MAX_HIGHLIGHTS],
         },
     }
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _more(total: int, shown: int, what: str) -> list[str]:
+    return [f"+{total - shown} more {what}."] if total > shown else []
 
 
 def _item_label(item: dict[str, Any]) -> str:
@@ -877,7 +977,9 @@ def _morning_task_lines(tk: dict[str, Any]) -> list[str]:
         return []
     lines = ["", "### Chief's tasks"]
     lines.extend(f"- {t['text']} ({'overdue' if t['overdue'] else 'due today'})" for t in tk["due_today"][:5])
+    lines.extend(_more(tk["due_today_total"], len(tk["due_today"][:5]), "due"))
     lines.extend(f"- Stalled ({t['stalled_h']}h): {t['text']}" for t in tk["stalled"][:5])
+    lines.extend(_more(tk["stalled_total"], len(tk["stalled"][:5]), "stalled"))
     for t in tk["closed_since_yesterday"][:5]:
         ev = f" — {t['evidence']}" if t.get("evidence") else ""
         lines.append(f"- Closed: {t['text']}{ev}")
@@ -929,6 +1031,7 @@ def _render_morning_template(facts: dict[str, Any]) -> dict[str, str]:
         for a in au["items"][:5]:
             ws = f"{a['ws']}: " if a.get("ws") else ""
             lines.append(f"- {ws}{a['kind']} → {a['choice']}")
+        lines.extend(_more(au["total"], len(au["items"][:5]), "decided alone"))
     return {
         "headline": _morning_headline(ov, wt, tk, au)[:MAX_HEADLINE_CHARS],
         "markdown": "\n".join(lines),
@@ -936,20 +1039,47 @@ def _render_morning_template(facts: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _named_list(items: list[str], limit: int, total: int | None = None) -> str:
+    n = len(items) if total is None else total
+    if n <= limit:
+        return ", ".join(items)
+    return f"{', '.join(items[:limit])} and {n - limit} more"
+
+
+def _handoff_auto_parts(wd: dict[str, Any], *, compact: bool = False) -> list[str]:
+    parts: list[str] = []
+    if wd["auto_kinds"]:
+        parts.append(_count(len(wd["auto_kinds"]), "auto kind") if compact else f"auto: {_named_list(wd['auto_kinds'], 3)}")
+    if wd["promotions"]:
+        p0 = wd["promotions"][0]
+        parts.append(
+            f"promo: {p0['kind']} ({p0['repo']})"
+            if not compact and wd["promotions_total"] == 1
+            else _count(wd["promotions_total"], "repo promotion")
+        )
+    if wd["deadline_kinds"]:
+        parts.append(_count(len(wd["deadline_kinds"]), "deadline kind") if compact else f"deadline: {_named_list(wd['deadline_kinds'], 3)}")
+    if wd["full_send_workspaces"]:
+        parts.append(f"Full send: {_count(wd['full_send_workspaces'], 'workspace')}")
+    return parts
+
+
 def _handoff_headline(wr: dict[str, Any], wd: dict[str, Any], hm: dict[str, Any]) -> str:
     parts: list[str] = []
     if wr["workspaces_total"] and wr["automations_total"]:
-        parts.append(f"{wr['workspaces_total']} active · {wr['automations_total']} automations overnight")
+        parts.append(f"{wr['workspaces_total']} active · {_count(wr['automations_total'], 'automation')} overnight")
     elif wr["workspaces_total"]:
         parts.append(f"{wr['workspaces_total']} running overnight")
     elif wr["automations_total"]:
-        parts.append(f"{wr['automations_total']} automations overnight")
-    if wd["auto_kinds"]:
-        parts.append(f"auto: {', '.join(wd['auto_kinds'][:3])}")
+        parts.append(f"{_count(wr['automations_total'], 'automation')} overnight")
     held_n = hm["decisions_total"] + hm["tasks_total"]
     if held_n:
         parts.append(f"{held_n} held for the morning")
-    return " · ".join(parts) if parts else "End-of-day handoff ready"
+    auto_parts = _handoff_auto_parts(wd)
+    line = " · ".join([*parts, *auto_parts])
+    if len(line) > MAX_HEADLINE_CHARS:
+        line = " · ".join([*parts, *_handoff_auto_parts(wd, compact=True)])
+    return _clean_text(line, MAX_HEADLINE_CHARS) if line else "End-of-day handoff ready"
 
 
 def _handoff_running_lines(wr: dict[str, Any]) -> list[str]:
@@ -977,25 +1107,42 @@ def _handoff_held_lines(hm: dict[str, Any], until: str) -> list[str]:
     for t in hm["tasks"][:5]:
         tag = "stalled" if t["stalled"] else f"due {t['due']}"
         lines.append(f"- Task ({tag}): {t['text']}")
+    if rest := hm["tasks_total"] - len(hm["tasks"]):
+        lines.append(f"+{_count(rest, 'more task')}.")
     return lines
 
 
-def _handoff_spoken(wr: dict[str, Any], wd: dict[str, Any], hm: dict[str, Any], until: str) -> str:
+def _handoff_spoken(wr: dict[str, Any], wd: dict[str, Any], hm: dict[str, Any], until: str, *, compact: bool = False) -> str:
+    """The voice version. Names that would push the held count past MAX_SPOKEN_CHARS become counts (compact)."""
+    def names(items: list[str], total: int, noun: str) -> str:
+        return _count(total, noun) if compact else _named_list(items, 3, total)
+
     bits = ["End of day handoff."]
-    if wr["workspaces_total"] or wr["automations_total"]:
-        bits.append(f"{wr['workspaces_total']} workspaces and {wr['automations_total']} automations will run overnight.")
+    running = [_count(n, noun) for n, noun in ((wr["workspaces_total"], "workspace"), (wr["automations_total"], "automation")) if n]
+    if running:
+        bits.append(f"{' and '.join(running)} will run overnight.")
     else:
         bits.append("Nothing is running overnight.")
     if wd["auto_kinds"]:
-        bits.append(f"I may decide {', '.join(wd['auto_kinds'][:3])} alone within approved autonomy.")
-    else:
+        bits.append(f"I may decide {names(wd['auto_kinds'], len(wd['auto_kinds']), 'auto kind')} alone within approved autonomy.")
+    if wd["promotions"]:
+        promos = names([f"{p['kind']} in {p['repo']}" for p in wd["promotions"]], wd["promotions_total"], "repo promotion")
+        bits.append(f"I may decide {promos} alone.")
+    if wd["deadline_kinds"]:
+        bits.append(f"I take the first option for {names(wd['deadline_kinds'], len(wd['deadline_kinds']), 'deadline kind')} if its deadline passes.")
+    if wd["full_send_workspaces"]:
+        bits.append(f"I may answer for {_count(wd['full_send_workspaces'], 'workspace')} in Full send when I'm sure enough.")
+    if not _may_decide_alone(wd):
         bits.append("I will not decide anything alone overnight.")
     held_n = hm["decisions_total"] + hm["tasks_total"]
     if held_n:
         bits.append(f"{held_n} {'item is' if held_n == 1 else 'items are'} held for the morning{until}.")
     else:
         bits.append("Nothing is held for the morning.")
-    return " ".join(bits)[:MAX_SPOKEN_CHARS]
+    text = " ".join(bits)
+    if len(text) > MAX_SPOKEN_CHARS and not compact:
+        return _handoff_spoken(wr, wd, hm, until, compact=True)
+    return text[:MAX_SPOKEN_CHARS]
 
 
 def _render_handoff_template(facts: dict[str, Any]) -> dict[str, str]:
@@ -1010,18 +1157,27 @@ def _render_handoff_template(facts: dict[str, Any]) -> dict[str, str]:
         }
 
     lines = ["**End-of-day handoff**", *_handoff_running_lines(wr), "", "### Chief may decide alone"]
-    if wd["auto_kinds"] or wd["written_bar_count"]:
+    if _may_decide_alone(wd):
         if wd["auto_kinds"]:
             lines.append(f"- Auto-answer enabled for: {', '.join(wd['auto_kinds'])} (within approved autonomy).")
+        if wd["promotions"]:
+            shown = ", ".join(f"{p['kind']} in {p['repo']}" for p in wd["promotions"])
+            rest = wd["promotions_total"] - len(wd["promotions"])
+            extra = f" (+{rest} more)" if rest else ""
+            lines.append(f"- Repo promotions: {shown}{extra}.")
+        if wd["deadline_kinds"]:
+            lines.append(f"- First option taken when the deadline passes: {', '.join(wd['deadline_kinds'])}.")
+        if wd["full_send_workspaces"]:
+            lines.append(f"- Full send: questions about its {_count(wd['full_send_workspaces'], 'workspace')}, when it's sure enough.")
         if wd["written_bar_count"]:
             lines.append(f"- Full send confidence bar covers {wd['written_bar_count']} scope(s).")
         if wd["loop_limit"]:
             lines.append(f"- Loop breaker holds after {wd['loop_limit']} repeated tries.")
     else:
-        lines.append("Nothing — no auto-answer kinds are enabled, so all decisions wait for you.")
+        lines.append("Nothing — all decisions wait for you.")
     lines.extend(_handoff_held_lines(hm, until))
     return {
-        "headline": _handoff_headline(wr, wd, hm)[:MAX_HEADLINE_CHARS],
+        "headline": _handoff_headline(wr, wd, hm),
         "markdown": "\n".join(lines),
         "spoken": _handoff_spoken(wr, wd, hm, until),
     }
@@ -1053,7 +1209,7 @@ def build_prompt(kind: str, facts: dict[str, Any]) -> str:
             "Write Chief's end-of-day handoff for the developer's last round of the day.\n"
             "Cover these three sections clearly:\n"
             "1. Running overnight: automations and active workspaces.\n"
-            "2. Chief may decide alone: approved autonomy kinds/scopes (or explicitly say none).\n"
+            "2. Chief may decide alone: approved autonomy kinds/scopes, repo promotions, deadline_kinds and Full send workspaces (or explicitly say none).\n"
             "3. Held for the morning: open decisions and tasks waiting for morning.\n"
         )
     return (
@@ -1143,9 +1299,10 @@ def _diag_counts(kind: str, facts: dict[str, Any]) -> dict[str, int]:
             "tasks_closed_n": int(facts["tasks"]["closed_total"]),
             "auto_n": int(facts["auto_decided"]["total"]),
         }
+    wd = facts["will_decide"]
     return {
         "overnight_n": int(facts["will_run"]["workspaces_total"]) + int(facts["will_run"]["automations_total"]),
-        "auto_n": len(facts["will_decide"]["auto_kinds"]),
+        "auto_n": len(set(wd["auto_kinds"]) | set(wd["deadline_kinds"])) + int(wd["promotions_total"]) + int(wd["full_send_workspaces"]),
         "held_n": int(facts["held_for_morning"]["decisions_total"]) + int(facts["held_for_morning"]["tasks_total"]),
     }
 

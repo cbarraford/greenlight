@@ -39,6 +39,7 @@ import greenlight  # noqa: E402
 import harness  # noqa: E402
 import harness_limits  # noqa: E402
 import ws_state  # noqa: E402
+from _gl import config_store  # noqa: E402
 
 SETTLE = 120  # a launch this recent may not show as working yet: it counts against the fleet cap
 USAGE_STALE = 6 * 3600  # a usage reading older than this says nothing about headroom now
@@ -276,7 +277,7 @@ def _load_watch():
         d = json.loads((greenlight.STATE / WATCH).read_text())
     except (OSError, ValueError):
         return {}
-    return d if isinstance(d, dict) else {}
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
 
 
 def _save_watch(d):
@@ -312,7 +313,7 @@ def fingerprint(r, term):
         head = ade_common.git(path, "rev-parse", "HEAD")
         if not head:
             return None
-        diff = ade_common.git(path, "status", "--porcelain") + "\n" + ade_common.git(path, "diff", "HEAD")
+        diff = ade_common.git(path, "status", "--porcelain", "--untracked-files=normal") + "\n" + ade_common.git(path, "diff", "HEAD")
         tail = greenlight.orca("terminal", "read", "--terminal", term["handle"], "--limit", "60")["terminal"].get("tail", "")
     except Exception:  # noqa: BLE001 - an unreadable git tree or pane is no evidence of a stall
         return None
@@ -338,6 +339,17 @@ def _observe(rec, r, card, fp, now):
     return rec
 
 
+def _asleep():
+    """Wall time minus the monotonic clock, which stops while the computer sleeps: it grows by exactly the time slept."""
+    return time.time() - time.monotonic()
+
+
+def _skip_sleep(rec, asleep):
+    """The watch record with the time slept since its last observation taken off the stall clock."""
+    slept = asleep - rec.get("asleep", asleep) if rec else 0
+    return {**rec, "since": rec["since"] + slept, "changed": rec["changed"] + slept} if slept > 0 else rec
+
+
 def _kill(term):
     session = str(term.get("session") or "")
     if not re.fullmatch(r"mc-[0-9a-f]{8}", session):
@@ -348,6 +360,11 @@ def _kill(term):
     except Exception:  # noqa: BLE001
         return False
     return True
+
+
+def _yolo_on(r):
+    import yolo  # noqa: PLC0415
+    return yolo.on(r)
 
 
 def _escalate(r, rec, term, opts, mins):
@@ -361,7 +378,7 @@ def _escalate(r, rec, term, opts, mins):
         return []
     key = f"{WATCH_PREFIX}{r.get('card') or r['id']}"
     sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True)
-    if sent is not None or key in greenlight.pinged():
+    if sent is not None or key in greenlight.pinged() or _yolo_on(r):  # YOLO doesn't ask: the daily digest lists it
         rec["pinged"] = key
     rec["killed"] = killed
     diag.event("guard", guard="watchdog", did="kill" if killed else "escalate",
@@ -386,7 +403,7 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
     mins = _minutes(opts)
     if mins is None:
         return []
-    t = time.time() if now is None else now
+    t, asleep = time.time() if now is None else now, _asleep()
     state, terms = _load_watch(), None
     seen: set[str] = set()
     skip_ids = set(skip)
@@ -409,7 +426,8 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
             continue
         key = r.get("card")
         card = cards.get(key) or (ws_state.load(key) if key else {})
-        rec = _observe(state.get(r["id"]), r, card, fp, t)
+        rec = _observe(_skip_sleep(state.get(r["id"]), asleep), r, card, fp, t)
+        rec["asleep"] = asleep
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
             out += _escalate(r, rec, term, opts, mins)
         state[r["id"]] = rec
@@ -435,7 +453,7 @@ def _hold_killed(rows, state, seen):
 
 
 def main(argv):
-    opts = greenlight.CONFIG.get("orchestrator") or {}
+    opts = config_store.orchestrator_opts(greenlight.CONFIG.get("orchestrator"))
     if argv[:1] == ["route"] and len(argv) >= 2:
         found, source = candidates({"project": argv[2] if len(argv) > 2 else "", "next": {"step": argv[1]}})
         print(json.dumps({"source": source, "candidates": [f"{a}:{m}" if m else a for a, m in found]}, indent=1))

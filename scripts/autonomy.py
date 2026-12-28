@@ -93,6 +93,8 @@ DELIVERY_KINDS = tuple(dict.fromkeys((*DELIVERY_DEFAULTS, *KINDS, *PROACTIVE)))
 T1, T2 = decisions.T1, decisions.T2
 MODEL_WEIGHT = 4      # the model's pick counts as this many past answers
 MIN_BAND = 5          # proposals in a tier before its measured accuracy caps P
+PICK_KINDS = ("agent-waiting", "agent-stuck")  # Full send answers these by how often you take its pick (pick_holds), not by outcome
+PICK_WINDOW = 7 * 24 * 3600
 MIN_OUTCOMES = 10     # carried-out decisions with a known +24 h outcome before their outcome rate caps P
 GRADUATE = 10         # tier-1-strength proposals, right >= T1 of the time, before a kind is suggested for opt-in
 PROMOTE_COOLDOWN = 7 * 86400  # at most one promotion desk item per eligible kind x repo per week
@@ -490,7 +492,7 @@ def audit_log():
         if line.strip():
             with contextlib.suppress(ValueError):
                 out.append(json.loads(line))
-    return out
+    return [r for r in out if isinstance(r, dict)]
 
 
 def amend_audit(aid, **changes):
@@ -639,16 +641,16 @@ def candidates(cal=None, s=None):
 
 def resolve_row(ws=(), text=""):
     """Single scan row matching `ws` (ids or names) or inferred from `text`, else None."""
-    scanned = decisions.rows()
-    ws_list = [ws] if isinstance(ws, str) else list(ws or ())
+    scanned, whole = decisions.scan()
+    ws_list = [w for w in ([ws] if isinstance(ws, str) else (ws or ())) if isinstance(w, str) and w]
     hit = [r for r in scanned if r.get("id") and r["id"] in ws_list]
     # An ID disambiguates its own display name, but a different name still makes this a group.
-    names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name"))}
+    names = set(ws_list) - {v for r in hit for v in (r["id"], r.get("name")) if v}
     hit.extend(r for r in scanned if r.get("name") and r["name"] in names)
-    if not hit and text:
+    if not hit and text and whole:  # as decisions.situations
         hit = [r for r in scanned if r.get("name") and len(r["name"]) > 3
                and re.search(rf"(?<![\w/.-]){re.escape(r['name'])}(?![\w/-])", text)]
-    uniq = list({r.get("id") or r.get("name"): r for r in hit}.values())
+    uniq = list({(r.get("id") or id(r)): r for r in hit}.values())
     return uniq[0] if len(uniq) == 1 else None
 
 
@@ -775,11 +777,11 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     if lim <= 0 or decisions.slug(kind or "") != "agent-stuck":
         return None
     ws_list = [ws] if isinstance(ws, str) else list(ws or ())
-    row = resolve_row(ws_list, text) if row is None else row
-    wid = (row or {}).get("id") or (ws_list[0] if len(ws_list) == 1 else "")
-    ws_name = (row or {}).get("name") or (ws_list[0] if len(ws_list) == 1 else "")
-    card_key = (row or {}).get("card") or ws_name
-    step = step if step is not None else ((row or {}).get("next") or {}).get("step") or ""
+    row = decisions.clean_row(resolve_row(ws_list, text) if row is None else row)
+    wid = row.get("id") or (ws_list[0] if len(ws_list) == 1 else "")
+    ws_name = row.get("name") or (ws_list[0] if len(ws_list) == 1 else "")
+    card_key = row.get("card") or ws_name
+    step = step if step is not None else (row.get("next") or {}).get("step") or ""
     if not (wid or ws_name):
         return None
     now = time.time() if now is None else now
@@ -796,7 +798,7 @@ def loop_state(kind, *, ws=(), text="", step=None, recs=None, s=None, now=None, 
     if count < lim:
         return None
     return {"count": count, "limit": lim, "ws": ws_name or wid, "worktree_id": wid, "card": card_key, "step": step,
-            "sha": ((row or {}).get("mr") or {}).get("sha"), "goal": (row or {}).get("goal")}
+            "sha": (row.get("mr") or {}).get("sha"), "goal": row.get("goal")}
 
 
 def record_loop_hold(info, kind, text, key=None, ws=()):
@@ -838,6 +840,23 @@ def outcome_holds(kind, cal=None):
     cal = calibrate() if cal is None else cal
     # the kind exactly as its decisions record it (decisions.kind_of): one spelling per kind, as propose and calibrate key it
     return bool(kind) and outcome_cap(cal.get(kind), 1.0, []) < T1
+
+
+def pick_holds(kind, recs):
+    """Whether you take Full send's own pick too rarely (under asks.SURE) for it to answer this kind (PICK_KINDS) itself. Judged on
+    your answers of the last PICK_WINDOW, or the newest MIN_OUTCOMES when it has fewer, so the evidence doesn't lapse once Full send
+    answers most of them; an answer of its own that you undid counts against it. Fewer than MIN_OUTCOMES in all never holds."""
+    import asks  # noqa: PLC0415
+    undone = {e.get("record") for e in decisions._read_strict(_state() / "autonomy.jsonl") if e.get("undone")}  # unreadable: raises
+    took: list[tuple[float, bool]] = []
+    for r in recs:
+        if r.get("kind") == kind:
+            ts = decisions._num(r.get("answered")) or 0
+            took += [(ts, False)] if r.get("id") in undone else [(ts, x[-1]) for x in _bar_answers([r], (*asks.ACTING, "o0"))]  # o0: the caller's own
+    took.sort(key=lambda x: x[0])
+    recent = [x for x in took if x[0] >= time.time() - PICK_WINDOW]
+    judged = recent if len(recent) >= MIN_OUTCOMES else took[-MIN_OUTCOMES:]
+    return len(judged) >= MIN_OUTCOMES and sum(t for _, t in judged) / len(judged) < asks.SURE
 
 
 def _apply_caps(p, cal, out_cal, why):
@@ -1196,16 +1215,16 @@ def set_written_bar(m, repo=None, kinds=None, answers=None):
     return bars
 
 
-def _bar_answers(recs=None):
+def _bar_answers(recs=None, acting=None):
     """The Full send questions you answered yourself where the writer's own pick led and sent an agent: (repo, kind, its answer id, the
     writer's confidence in it, whether you took it). `sure` on the record is that confidence; a record without it (the plain form, a pick
     the filter dropped or an override reordered, or one asked before #682) says nothing about the writer. Nor does a question no bar
-    could ever answer for you: a NEVER_AUTO kind, or a pick whose instructions asks.risky_say flags."""
+    could ever answer for you: a NEVER_AUTO kind, or a pick whose instructions asks.risky_say flags. acting: the answer ids that count."""
     import asks  # noqa: PLC0415
-    out = []
+    out, acting = [], acting or asks.ACTING
     for r in decisions.load() if recs is None else recs:
         acts, conf = r.get("acts"), r.get("sure")
-        if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in asks.ACTING
+        if (not isinstance(acts, list) or not acts or not isinstance(acts[0], dict) or acts[0].get("id") not in acting
                 or isinstance(conf, bool) or not isinstance(conf, int | float) or not 0 <= conf <= 1
                 or r.get("answer") is None or r.get("answer_via") in ("auto", "deadline")
                 or decisions.slug(r.get("kind") or "") in asks.NEVER_AUTO or not isinstance(acts[0].get("say") or "", str)  # a hand edit
@@ -2026,4 +2045,5 @@ decisions.register_hooks(
 )
 
 if __name__ == "__main__":
+    diag.check_state()
     main()

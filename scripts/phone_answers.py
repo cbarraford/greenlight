@@ -17,7 +17,7 @@ import asks
 import decisions
 import microtick
 
-# Not here, so held: merge-held and any merge step, signoff, promotion, demotion, fleet-review, trust, trust-prompt, and a kind nobody listed.
+# Not here, so held: merge-held and any merge step, signoff, promotion, demotion, trust, trust-prompt, and a kind nobody listed.
 PHONE_KINDS = frozenset({
     "agent-stalled", "agent-stuck", "agent-waiting", "asked", "auth-outage", "automation-failed", "bughunt-summary", "check-in", "ci-outage",
     "cleanup", "delete-workspace", "forge-outage", "keep-draft", "milestone", "review-request", "review-verdict", "rereview",
@@ -37,8 +37,8 @@ MAC_ACT = re.compile(r"\bmerg(?:e|es|ing)\b|\bsign(?:s|ing)?(?:\s+\S+){0,3}?[\s-
                      r"[$€£]\s?\d|\d\s?(?:usd|eur|gbp|dollars|euros)\b", re.I)
 LASTING = re.compile(r"\b(?:don['’]t|do not|never) (?:ask|show|prompt)|\balways\b|\ballow all\b|\ball edits\b|\bbypass\b|\bauto[ -]?(?:accept|mode)\b|"
                      r"\b(?:for|during) (?:this|the|the rest of (?:this|the)) session\b", re.I)
-ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|the word)|want me to|"
-                  r"waiting for you|your (?:ok|okay|call|go-ahead))\b", re.I)
+ASKS = re.compile(r"\?|\b(?:confirm|approve|approval|(?:say|type|reply|answer)\s+(?:with\s+)?[\"'“‘`]?(?:yes|ok|so|go|the word)|(?:want|like) me to|"
+                  r"reply and|let me know(?! if (?:(?:any|some)thing|it (?:breaks|fails))\b)|the word|waiting (?:for|on) you|your (?:ok|okay|call|go-ahead))\b", re.I)
 ON_MAC = "This one is answered on your Mac."
 MAX_TEXT = 4000
 SEEN_FIELDS = (
@@ -116,9 +116,14 @@ def view(rec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def open_records() -> list[dict[str, Any]]:
+    """Every open question's record, the oldest first."""
+    return [r for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+
+
 def questions() -> list[dict[str, Any]]:
     """Every open question, the oldest first."""
-    return [view(r) for r in decisions.load() if r.get("via") == "ping" and decisions.is_open(r)]
+    return [view(r) for r in open_records()]
 
 
 def answer(rec_id: str, shown: str, text: str, device: str) -> dict[str, Any]:

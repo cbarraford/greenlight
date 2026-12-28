@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import state_io, tmux_screen
 import external
 import harness
@@ -34,9 +35,10 @@ import ade_common
 import bins
 import diag
 import worktrunk
-from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
+from ade_common import MENU_ITEM_RE, agy_bg_tasks, bg_shells, codex_setup, draft, prompt_ask, git, git_info, goals, plain, repo_list, screen_line, screen_state
 
 from _gl import paths as _paths
+from _gl import repo_config as _repo_config
 
 
 def _home() -> Path:
@@ -77,7 +79,7 @@ SEP = tmux_screen.SEP
 EXTERNAL_BUSY_S = 30  # an outside agent whose terminal printed within this is at work: a spinner redraws every second (Linux
 # keeps the time to 8 s). Short, so an idle session's occasional redraw shows as working no longer than this
 NAME = "native"
-CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
+CLAUDE_SESSIONS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"  # Claude's own record per process: {sessionId, kind, tmux: "session:@w.%p", …}
 LAUNCHED_RE = re.compile(r"mc-[0-9a-f]{8}")  # fullmatch: launch()'s own sessions (session_reaper's); a tab you open is mc-<base36>
 
 
@@ -139,7 +141,8 @@ def tmux(*args):
         except Exception:  # noqa: BLE001, S110 - anything else: start it here as before
             pass
     try:
-        p = subprocess.run([exe, "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
+        # -u: in a C locale tmux prints SEP as "_", and every session would be missing
+        p = subprocess.run([exe, "-u", "-L", TMUX_SOCKET, *args], capture_output=True, text=True, timeout=20, env=_tmux_env())
     except FileNotFoundError:  # no tmux: nothing of ours runs (a listing goes on); starting an agent can't
         if override:
             raise RuntimeError(f"tmux not found at {exe} (bins.tmux in config.json)") from None
@@ -330,7 +333,12 @@ def agent_type(title, cmd=""):
     return harnesses.identify_agent(title, cmd)
 
 
-def _state(title, tail=None, cmd="", _ask_checked=False):
+def _claude_shells(lines, live_shells=None):
+    """`live_shells()` (the pane's processes) decides when it can read them; None, or no way to look, falls back to the screen clock."""
+    return bg_shells(lines, live_shells=live_shells() if live_shells else None)
+
+
+def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
     """Return (state, shells) for an agent pane; shells is True when an ended turn still has live background shells/tasks."""
     kind = agent_type(title, cmd)
     if not kind:
@@ -348,13 +356,15 @@ def _state(title, tail=None, cmd="", _ask_checked=False):
                 if screen_state(raw_lines, _ask_checked=True)["state"] in ("rate_limited", "logged_out"):
                     return "done", False
                 return "waiting", False
-            return ("working", True) if bg_shells(raw_lines) else ("done", False)  # an ended turn whose background shells still run
+            return ("working", True) if _claude_shells(raw_lines, live_shells) else ("done", False)  # an ended turn whose background shells still run
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "waiting_for_user":
         return "waiting", False
     if seen == "working":
         return "working", False
-    if kind == "claude" and seen == "finished" and bg_shells(tail or []):
+    if kind == "claude" and seen == "finished" and _claude_shells(tail or [], live_shells):
+        return "working", True
+    if kind == "claude" and seen == "unsent_draft" and live_shells and live_shells():  # no chip read under a draft: only the processes say
         return "working", True
     if kind == "agy" and seen == "finished" and agy_bg_tasks(tail or []):
         return "working", True
@@ -471,9 +481,10 @@ def pane_states(listing=None):
 
 def saved():
     try:
-        return [r for r in json.loads(_repos().read_text()) if isinstance(r, str)]
+        got = json.loads(_repos().read_text())
     except (OSError, ValueError):
         return []
+    return [r for r in got if isinstance(r, str)] if isinstance(got, list) else []
 
 
 def _valid_start(v, at_ms=0):
@@ -702,7 +713,8 @@ def _forge_path(checkout):
     """org/repo from checkout's git remote when checkout exists on disk, else ''."""
     if not Path(checkout).is_dir():
         return ""
-    pid = (ade_common.project_id(git(checkout, "remote", "get-url", "origin")) or "").removeprefix("git:")
+    _, url = ade_common.base_remote(checkout, git_fn=git, fallback_other=False)
+    pid = (ade_common.project_id(url) or "").removeprefix("git:")
     _, _, fp = pid.partition("/")
     return fp
 
@@ -741,7 +753,7 @@ def resolve_saved(ref, forge_path=None, *, remotes=None):
         if len(by_forge) > 1:
             raise RuntimeError(f"repo {raw!r} matches {len(by_forge)} registered repos: pass its path")
     if "/" not in raw:
-        by_name = [r for r in have if Path(r).name == raw]
+        by_name = [r for r in have if _repo_config.repo_name(r) == raw]
         if len(by_name) == 1:
             return by_name[0]
         if len(by_name) > 1:
@@ -945,6 +957,7 @@ def _build_worktree_agents(path, mine, status_by_handle, osc_states, ext_list, b
                   "runStartedAt": _run_since(run_before, key, s, at_ms, now_ms),
                   "handle": p["handle"], "session": p.get("session"), "paneKey": f"basement:{p['handle']}",
                   **({"asking": ask} if ask else {}), **({"shells": True} if shells else {}),
+                  **({"shellsChecked": True} if p.get("_shells_checked") else {}),
                   **({"settling": True} if settling else {}),
                   **({"recentActiveAt": recent_active} if recent_active is not None else {})}
             if s == "waiting" and p.get("menu_h"):
@@ -1061,7 +1074,7 @@ def _worktrees(target=None, *, display=False, with_pane_states=False):
             path, owned.get(path, []), status_by_handle, osc_states, ext.get(path, []),
             before, run_before, now_ms, kept, working, seen_runs, gone_handles, defer_agy_said=True,
         )
-        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": Path(path).name, "comment": g.get(path, ""),
+        out.append({**infos[path], "id": path, "worktreeId": path, "displayName": _repo_config.repo_name(path), "comment": g.get(path, ""),
                     "isPinned": False, "linkedGitLabMR": None, "agents": ags,
                     "lastOutputAt": max((int(p["at"] or 0) * 1000 for p in live_mine), default=None)})
     _sync_starts(before, working)
@@ -1206,17 +1219,37 @@ def show(worktree_id):
 
 def read(handle, limit, *, join=False):
     flags = ["-J"] if join else []  # Preserve soft-wrapped words for display, keep physical rows for prompt detection.
-    lines = tmux("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}").splitlines()
+    capture = ("capture-pane", "-p", "-e", *flags, "-t", handle, "-S", f"-{int(limit)}")
+    lines = tmux(*capture).splitlines()
+    if not join and any(plain(x).strip().startswith("Welcome to Codex,") for x in lines):
+        # one tmux sequence: nothing is typed or resized between the rows and the height
+        *lines, height = tmux(*capture, ";", "display-message", "-p", "-t", handle, "#{pane_height}").splitlines()
+        if codex_setup(shown := lines[-int(height):]):  # its menu has the whole screen: what's above is from before Codex started
+            lines = shown
     return {"terminal": {"handle": handle, "tail": [screen_line(x) for x in lines], "draft": draft([plain(x, ghost=False) for x in lines], capture=lines)}}
 
 
-def send(handle, text, enter):
+def _leave_copy_mode(handle):
     # copy-mode's keys would eat the Enter or a menu pick: a selection the Basement keeps after a drag, or a wheel into the history.
     # One server-side `if`, so a pane that leaves copy-mode meanwhile can't fail the cancel; its command names the pane (%N), as a
     # command `if -t` runs goes to the server's current pane, another agent's
     pid = tmux("display-message", "-p", "-t", handle, "#{pane_id}").strip()
     if re.fullmatch(r"%\d+", pid):
         tmux("if", "-F", "-t", pid, "#{||:#{==:#{pane_mode},copy-mode},#{==:#{pane_mode},view-mode}}", f"send -X -t {pid} cancel")
+
+
+def _typed(text):
+    """`text` as a tmux argument: a `;` at an argument's end separates commands, so tmux drops it and runs what follows."""
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
+def send_keys(handle, keys):
+    _leave_copy_mode(handle)
+    tmux("send-keys", "-t", handle, "--", *map(_typed, keys))
+
+
+def send(handle, text, enter):
+    _leave_copy_mode(handle)
     if enter:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
         buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
         try:
@@ -1237,7 +1270,7 @@ def send(handle, text, enter):
         time.sleep(0.2)
         tmux("send-keys", "-t", handle, "Enter")
     else:  # a menu pick
-        tmux("send-keys", "-t", handle, "-l", "--", text)
+        tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
 
 
 def _load_recs():
@@ -1325,7 +1358,15 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     p["menu_h"] = ade_common.said_hash("\n".join(f"{k}. {v}" for k, v in options))
     if ask := prompt_ask(tail or []):  # the pane's own agent names it: Gemini 0.72's trust question is word for word Claude's
         return kind, "waiting", {**ask, "agent": kind}, False, False
-    s, shells = _state(title, tail, kind, _ask_checked=True)
+    p.pop("_shells_checked", None)
+
+    def _check_live():
+        live = _live_shells(p["handle"], p.get("pid"))
+        if live is not None:
+            p["_shells_checked"] = True
+        return live
+
+    s, shells = _state(title, tail, kind, _ask_checked=True, live_shells=_check_live if kind == "claude" else None)
     hard_stop = False
     if s == "done" and (kind == "agy" or (fresh_rec and rec is not None)):
         seen_st = screen_state(tail or [], _ask_checked=True)["state"]
@@ -1335,7 +1376,7 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
         if (fresh_rec and rec is not None and last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ())
                 and seen_st not in ("rate_limited", "logged_out")):
             s = "working"
-    if s == "done" and kind == "claude" and _live_shells(p["handle"], p.get("pid")):  # a narrow pane can hide every shell marker
+    if s == "done" and kind == "claude" and not p.get("_shells_checked") and _check_live():  # a usage limit or a logged-out error on screen hid them from _state
         s, shells = "working", True
     if kind == "claude" and s == "waiting" and owner:  # an AskUserQuestion picker: its question, from the transcript
         return kind, s, ade_common.claude_ask(owner, tail or [], _claude_home(p.get("session"))), False, False
@@ -1370,22 +1411,25 @@ def _kids(fresh=False):
 
 
 def _live_shells(handle, pid=None):
-    """The pane's processes include a Claude Bash call's shell started under BG_SHELLS_MAX_H ago: once its turn has ended,
-    a background shell. The screen can't say so after /plan in a 32-column pane (the chip and the turn's suffix are gone)."""
+    """Whether the pane's processes include a Claude Bash call's shell started under BG_SHELLS_MAX_H ago:
+    True/False when the pane's process tree was read (they decide over the screen), or None when it could not be read
+    (caller falls back to the screen clock)."""
     try:
         raw_pid = str(pid).strip() if pid is not None and str(pid).strip() else tmux("display-message", "-p", "-t", handle, "#{pane_pid}").strip()
         root, kids = int(raw_pid), _kids()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return False
-    todo, seen = [root] if root > 1 else [], set()
+        return None
+    if root <= 1 or not kids:
+        return None
+    todo, seen = [root], set()
     while todo:
-        for pid, up, args in kids.get(todo.pop(), []):
-            if pid in seen:
+        for child, up, args in kids.get(todo.pop(), []):
+            if child in seen:
                 continue
-            seen.add(pid)
+            seen.add(child)
             if _SNAPSHOT_SHELL in args and (external.etime_secs(up) or 0) < ade_common.BG_SHELLS_MAX_H * 3600:
                 return True
-            todo.append(pid)
+            todo.append(child)
     return False
 
 
@@ -1419,7 +1463,7 @@ def _wait_trust_prompt(handle, agent, path):
             return None
         if ask := prompt_ask(lines):
             return {**ask, "agent": canon} if ask.get("kind") == "trust" else None
-        if lines:
+        if any(x.strip() for x in lines):  # blank until the agent draws its first screen
             seen = screen_state(lines, _ask_checked=True)["state"]
             if seen in ("working", "waiting_for_user", "logged_out", "rate_limited") or any(ade_common._empty_prompt(x) for x in lines):
                 return None
@@ -1440,7 +1484,8 @@ def surface_trust_prompt(path, agent, ask, *, session=None, name=None, wid=None)
         ws_label = name or names.get(ws_id) or Path(path).name
         key = f"@trust:{ws_id}"
         if key not in greenlight.pinged():
-            text = f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline."
+            text = (f"{ws_label}: {ask['text']}." if ask.get("text") in ade_common.SETUP_TEXTS
+                    else f"{ws_label}: {agent} is waiting on a trust prompt — open its terminal to confirm or decline.")
             ws_arg = [ws_id] if ws_id in names else [ws_label]
             greenlight.ping(text, key=key, ws=ws_arg, kind="trust-prompt", ask=True, dedupe=False)  # a new prompt: banner again (#638)
     except Exception as e:  # noqa: BLE001 - surfacing never breaks launch()
@@ -1473,6 +1518,36 @@ def _session_launched(session):
     return out == "GREENLIGHT_LAUNCH=1"
 
 
+_START_SECS = 10
+
+
+def _took_terminal(handle):
+    """Whether the pane's own shell has handed its terminal to the agent's shell, and that one isn't stopped. None: can't tell."""
+    try:
+        tty, _, root = tmux("display-message", "-p", "-t", handle, "#{pane_tty} #{pane_pid}").strip().partition(" ")
+        if not (tty.startswith("/dev/") and root.isdigit()):
+            return None
+        out = subprocess.run(["ps", "-t", tty.removeprefix("/dev/"), "-o", "pgid=,tpgid=,stat="], capture_output=True, text=True, timeout=5).stdout
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return None
+    rows = [r for r in map(str.split, out.splitlines()) if len(r) == 3]
+    if not rows:
+        return None
+    return any(pgid == front != root and not stat.startswith("T") for pgid, front, stat in rows)
+
+
+def _launch_stuck(session, handle):
+    """True when the agent's shell is stopped or never ran, _START_SECS after its launch. One that ran and ended isn't stuck."""
+    deadline = time.monotonic() + _START_SECS
+    while True:
+        late = time.monotonic() >= deadline  # read before the look: a slow tmux must not condemn an agent seen only at its start
+        if _took_terminal(handle) is not False or not _session_launched(session):
+            return False
+        if late:
+            return True
+        time.sleep(0.1)
+
+
 def _pane_working_or_starting(p, now):
     """Return (kind, handle) when pane `p` is actively working or still in its startup grace window."""
     cmd = p.get("cmd", "")
@@ -1484,7 +1559,7 @@ def _pane_working_or_starting(p, now):
     scr = screen(p["handle"])
     if scr is None:
         return None
-    st, _ = _state(p.get("title"), scr, cmd)
+    st, _ = _state(p.get("title"), scr, cmd, live_shells=lambda: _live_shells(p["handle"], p.get("pid")))  # as the scan reads it
     if st == "working":
         return kind, p["handle"]
     if st == "waiting":
@@ -1562,11 +1637,15 @@ def launch(path, agent, prompt, model=None, effort=None, subscription=None):
             if workspace != f"GREENLIGHT_WORKSPACE={os.path.abspath(path)}":
                 raise RuntimeError("tmux new-session timed out, launch unconfirmed") from None
     launch_ms = int(time.time() * 1000)
-    with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
-        last_agent.note({path: (agent, s, launch_ms)}, force=True)
     handle = ""
     with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):  # attaching is optional, the session has started
         handle = tmux("display-message", "-p", "-t", f"={s}:", "#{pane_id}").strip()
+    if handle and _launch_stuck(s, handle):
+        with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):  # left there, it counts as an agent at work and blocks a retry
+            tmux("kill-session", "-t", f"={s}")
+        raise RuntimeError(f"{agent} didn't start in {path}: its shell was stopped or never ran, so its tab was closed")
+    with contextlib.suppress(OSError):  # the workspace page's Basement button attaches to it (last_agent.py); panes can't tell codex apart
+        last_agent.note({path: (agent, s, launch_ms)}, force=True)
     if handle:
         _note_run_start(f"{s}:{handle}", launch_ms)
     res: dict = {"terminal": {"handle": handle, "session": s}}
@@ -1594,6 +1673,7 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     # -i: the agent's PATH (~/.local/bin for claude) is set in .zshrc/.bashrc, which a bare `sh -c` from tmux never reads
     # cd guard: if the worktree vanishes between check and tmux spawn, fail instead of launching in $HOME
     abs_path = os.path.abspath(path)
+    start_dir = str(path).replace("#", "##")  # tmux expands a -c folder as a format: a "#(…)" in its name would run
     unset_vars = [var for var in unset_env if re.fullmatch(r"[A-Z_][A-Z0-9_]*", var)]
     env_unsets = "".join(f" -u {var}" for var in unset_vars)
     unsets = "".join(f"unset {var}; " for var in unset_vars)
@@ -1602,9 +1682,13 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
     non_posix = Path(os.environ.get("SHELL") or "").name.lower() in {"", "fish", "csh", "tcsh", "nu", "xonsh"}
     runner = "/bin/sh -lc" if non_posix else "$SHELL -lic"
     tail_shell = "${SHELL:-/bin/sh}" if non_posix else "$SHELL"
-    shell_cmd = (f"env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
+    # set -m: a plain zsh execs the agent in its own place, so nobody gives the terminal back when it quits and the shell
+    # after it dies, taking the tab and the agent's last words (why it couldn't start) with it. Only ever under /bin/sh: a
+    # `zsh -c` with set -m never gives its child the terminal, so the child's -i stops it (state T) before the agent runs
+    # DISABLE_AUTO_UPDATE: with an update due, oh-my-zsh asks "Would you like to update? [Y/n]" before the agent can start
+    shell_cmd = (f"set -m; DISABLE_AUTO_UPDATE=true env -u GREENLIGHT_RUN{env_unsets} {runner} {shlex.quote(inner_cmd)}; "
                  f"{clear_launch}; exec env -u GREENLIGHT_RUN {tail_shell} -l")
-    spawn_cmd = ["/bin/sh", "-c", shell_cmd] if non_posix else [shell_cmd]
+    spawn_cmd = ["/bin/sh", "-c", shell_cmd]
     env_flags: list[str] = []
     env_map: dict[str, str] = {"GREENLIGHT_SESSION": s, "GREENLIGHT_TMUX_SOCKET": TMUX_SOCKET,
                                "GREENLIGHT_HOME": str(_home()),
@@ -1635,9 +1719,9 @@ def _spawn(s, path, agent, argv, respawn=False, env_path=None, extra_env=None, u
         persist += [";", "set-environment", "-t", f"={s}", "GREENLIGHT_LAUNCH", "1"]
         persist += [a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)]
         persist += [";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
-        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", path, *env_flags, *spawn_cmd, *persist)
+        tmux("respawn-pane", "-k", "-t", f"={s}:", "-c", start_dir, *env_flags, *spawn_cmd, *persist)
         return
-    tmux_args = ["new-session", "-d", "-s", s, "-c", path, *env_flags, *spawn_cmd,
+    tmux_args = ["new-session", "-d", "-s", s, "-c", start_dir, *env_flags, *spawn_cmd,
                  *[a for var in unset_env for a in (";", "set-environment", "-r", "-t", f"={s}", var)],
                  ";", "set-environment", "-u", "-t", f"={s}", "GREENLIGHT_RUN"]
     try:
@@ -2208,6 +2292,10 @@ def remove(worktree_id, force=False, hooks=True):
         all_panes = []
     targets = _worktree_pane_targets(ws["path"], all_panes, tree_paths, {a.get("handle"): a.get("agentType") for a in ws.get("agents") or []})
     worktrunk.remove(ws["repoId"], ws["path"], force=force)
+    with contextlib.suppress(Exception):
+        import greenlight  # noqa: PLC0415
+
+        greenlight.merged_keep(ws["path"], ws.get("repo") or "")
     ade_common.set_goal(ws["path"], "")
     harness.unmark_own_worktree(ws["path"], snapshot=rm_snap)
     with contextlib.suppress(Exception):
@@ -2228,7 +2316,7 @@ def remove(worktree_id, force=False, hooks=True):
 def _resolve_create_main(repo):
     """Resolve a repo path or registered folder name to its main git checkout."""
     if not Path(repo).is_absolute():
-        named = [r for r in saved() if Path(r).name == repo]
+        named = [r for r in saved() if _repo_config.repo_name(r) == repo]
         if len(named) != 1:  # never a folder relative to wherever this runs
             raise RuntimeError(f"repo {repo!r} names {len(named) or 'no'} registered repo{'s' * (len(named) != 1)}: pass its path"
                                + (" (greenlight.py repos add <path> registers one)" if not named else ""))
@@ -2259,16 +2347,31 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     main = _resolve_create_main(repo)
     # An untrusted verdict goes on the branch before it exists: a create that fails partway (Worktrunk under a held
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
-    pre = not ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}") \
-        and harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
-    if pre:
-        harness.flag_untrusted_branch(main, name)
+    if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
+        raise RuntimeError(f"{_repo_config.repo_name(main)} already has a branch named {name}: pick another name")
+    hook_warn = None
+    pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
+    flagged = pre and harness.flag_untrusted_branch(main, name)
     try:
         path = worktrunk.create(main, name, base)
-    except Exception:
-        if pre:
-            harness.unflag_missing_branch(main, name)
-        raise
+    except Exception as e:
+        path = worktrunk.made_despite_hook(main, name, e)
+        if not path:
+            ref = f"refs/heads/{name}"
+            if worktrunk.made_branch(e, name):
+                gone = ade_common.git(main, "for-each-ref", "--format=%(worktreepath)", ref)
+                if gone and not os.path.lexists(gone):  # the hook deleted the folder: git's record of it holds the name too
+                    ade_common.git(main, "worktree", "remove", "--", gone)  # not one git is still making: that's locked
+            # git made the branch, then lost the checkout: free its name, unless a worktree is on it. Only the ref: `branch -D`
+            # drops its config too, an untrusted flag or an upstream that adopt.py's restored branch still needs. An untrusted
+            # one stays, flagged, when git stopped at a held .git/config.lock: its flag can't be taken back either
+            if (worktrunk.made_branch(e, name) and not (pre and "could not lock config file" in getattr(e, "said", ""))
+                    and ade_common.git(main, "for-each-ref", "--format=%(refname)%(worktreepath)", ref) == ref):
+                ade_common.git(main, "update-ref", "-d", ref)
+            if flagged:
+                harness.unflag_missing_branch(main, name)
+            raise
+        hook_warn = f"The workspace was made, but the repo's post-checkout git hook {worktrunk.hook_said(e)}"
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
         try:
@@ -2280,17 +2383,18 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
             raise
     else:
         harness.mark_own_worktree(path)
-    with contextlib.suppress(Exception):
-        import ios
+        with contextlib.suppress(Exception):  # never in others' code: xcodegen and tuist run commands the checkout names
+            import ios
 
-        if ios.is_ios_project(path):
-            ios.bootstrap_worktree(path)
-    if comment:
-        ade_common.set_goal(path, comment)
+            if ios.is_ios_project(path):
+                ios.bootstrap_worktree(path)
+    ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
+    if hook_warn:
+        out["warn"] = hook_warn
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
     if not ran and err == "untrusted":
-        out["warn"] = "the repo's setup isn't approved (trust.py status), so it didn't run"
+        out["warn"] = (f"{out['warn']}; " if "warn" in out else "") + "the repo's setup isn't approved (trust.py status), so it didn't run"
     elif err:
         out["error"] = f"the workspace was made, but the repo's setup failed ({err}): no agent started"
         return out

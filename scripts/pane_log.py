@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -27,9 +29,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import bins
 except ImportError:  # pane_log.py can be copied standalone alongside diag.py
@@ -54,10 +58,13 @@ CURSOR_RE = re.compile(r"^([A-Za-z0-9_.-]{1,128})\.g(\d{1,9}):(\d{1,9})$")
 DEFAULT_MAX_BYTES = 2 << 20  # 2 MiB total per session (1 MiB active + 1 MiB rotated .1)
 COALESCE_SECS = 0.05
 COALESCE_BYTES = 16384
+DISK_FULL_WAIT_SECS = 240.0  # then fail: session_reaper.py trusts tmux's clock only once the recorder is gone
+DISK_FULL_RETRY_SECS = 1.0
 STALE_SECS = 7 * 86400
 MAX_SESSIONS = 100
 MAX_LINE_LEN = 4000
 MAX_ESC_CARRY = 512
+OSC_COPY_RE = re.compile(r"\x1b\]52;[a-z0-9]*;[A-Za-z0-9+/=]*\x1b?\Z")  # a copy to the clipboard, cut by a read: any length
 REDRAW_WINDOW_MS = 10_000
 END_CURSOR_GEN = 999_999_999
 
@@ -139,10 +146,42 @@ def _ensure_dir(d: Path) -> Path:
     return d
 
 
+def _patiently(call: Callable[[], int], wait: float) -> int:
+    """call(), tried again for up to `wait` seconds while a full disk refuses it. tmux holds the pane's output meanwhile,
+    and starts a dead recorder again only when someone opens the pane, so a brief full disk must not end the recording."""
+    give_up = None  # counted from the first refusal: a call can stall first
+    while True:
+        try:
+            return call()
+        except OSError as e:
+            now = time.monotonic()
+            give_up = now + wait if give_up is None else give_up
+            if e.errno not in (errno.ENOSPC, errno.EDQUOT) or now >= give_up:
+                raise
+        time.sleep(DISK_FULL_RETRY_SECS)
+
+
+class _PatientFile(io.FileIO):
+    """An append-only file whose writes wait out a full disk."""
+
+    _broken = False  # the last write didn't finish (time up, or the recorder was stopped): the next ones don't wait
+
+    def write(self, data: Any) -> int:
+        wait = 0.0 if self._broken else DISK_FULL_WAIT_SECS
+        self._broken = True
+        n = _patiently(lambda: os.write(self.fileno(), data), wait)
+        self._broken = False
+        return n
+
+
+def _open_patiently(path: Path, flags: int) -> int:
+    """An fd for `path`, created if need be: a full disk can refuse that too."""
+    flags |= os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    return _patiently(lambda: os.open(str(path), flags, 0o600), DISK_FULL_WAIT_SECS)
+
+
 def _open_append(path: Path):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags, 0o600)
-    return os.fdopen(fd, "a", encoding="utf-8")
+    return io.TextIOWrapper(io.BufferedWriter(_PatientFile(_open_patiently(path, os.O_APPEND), "a")), encoding="utf-8")
 
 
 def _acquire_session_lock(d: Path, session: str) -> int | None:
@@ -150,8 +189,7 @@ def _acquire_session_lock(d: Path, session: str) -> int | None:
     lock_path = d / f"{session}.lock"
     if lock_path.is_symlink():
         raise OSError(f"refusing symlink session lock: {lock_path}")
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_path), flags, 0o600)
+    fd = _open_patiently(lock_path, 0)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -330,6 +368,11 @@ def _open_session_log(cur: Path, prev: Path, session: str, cwd: str, agent: str 
         gen = int(meta.get("gen", 0)) if isinstance(meta.get("gen"), int) else 0
         has_data = _file_has_data(cur)
         fh = _open_append(cur)
+        with open(cur, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":  # a recorder killed mid-write: end its line, or the next chunk is lost with it
+                fh.write("\n")
+                fh.flush()
         return fh, gen, cur.stat().st_size, has_data
     prev_meta = _read_header(prev)
     gen = (int(prev_meta["gen"]) + 1) if isinstance(prev_meta.get("gen"), int) else 0
@@ -348,6 +391,7 @@ def _rotate_session_log(fh: Any, cur: Path, prev: Path, session: str, cwd: str, 
     with contextlib.suppress(FileNotFoundError):
         os.replace(cur, prev)
     new_gen = gen + 1
+    _ensure_dir(cur.parent)  # the folder may have been deleted while this pane was recording
     new_fh = _open_append(cur)
     header = _header_record(session, cwd, new_gen, agent=agent)
     new_fh.write(header)
@@ -503,7 +547,7 @@ def record(
         except _StopRecord:
             pass
         tail = decoder.decode(b"", final=True)
-        if tail:
+        if tail and not fh.closed:  # closed: stopped in the middle of a rotation
             _record_osc(session, tail, osc_carry, state_home, seen)
             rec = json.dumps({"ts": int(time.time() * 1000), "d": tail}, ensure_ascii=False) + "\n"
             fh.write(rec)
@@ -541,6 +585,8 @@ def _is_incomplete_esc(tail: str) -> bool:
 
 def _split_incomplete_esc(text: str) -> tuple[str, str]:
     """Split off an incomplete trailing ANSI/OSC/CSI escape sequence so it carries to the next chunk."""
+    if (copy := text.rfind("\x1b]52;")) != -1 and OSC_COPY_RE.match(text, copy):
+        return text[:copy], text[copy:]
     start = max(0, len(text) - MAX_ESC_CARRY)
     pos = text.find("\x1b", start)
     while pos != -1:
@@ -1021,12 +1067,6 @@ def _scan_log_activity(path: Path) -> tuple[int | None, int | None, int | None, 
     return None, best_non_ka, earliest, saw_data
 
 
-def _max_visible_ts(path: Path) -> tuple[int | None, bool]:
-    """Return (newest epoch-ms ts of chunks with visible text, whether any chunk existed) in one JSONL log file."""
-    best_vis, _, _, saw_data = _scan_log_activity(path)
-    return best_vis, saw_data
-
-
 def log_activity_summary(session: str, log_dir: Path | None = None) -> dict[str, Any]:
     """Return {vis_ts, non_ka_ts, earliest_ts, has_log} across .jsonl and .jsonl.1 without trusting keepalives."""
     session = valid_session(session)
@@ -1038,12 +1078,6 @@ def log_activity_summary(session: str, log_dir: Path | None = None) -> dict[str,
     non_ka = max((t for t in (c_non_ka, p_non_ka) if t is not None), default=None)
     earliest = min((t for t in (c_first, p_first) if t is not None), default=None)
     return {"vis_ts": p_vis, "non_ka_ts": non_ka, "earliest_ts": earliest, "has_log": c_any or p_any}
-
-
-def last_visible_output_ts(session: str, log_dir: Path | None = None) -> tuple[int | None, bool]:
-    """(epoch-ms of last visible non-keepalive PTY output, log_has_chunks) for `session`."""
-    info = log_activity_summary(session, log_dir=log_dir)
-    return info["vis_ts"], bool(info["has_log"])
 
 
 def read_session(
@@ -1098,15 +1132,6 @@ def _path_owned(cwd: str, root: str, worktree_paths: list[str] | None = None, *,
     candidates = _candidates if _candidates is not None else sorted({p.rstrip("/") for p in (worktree_paths or []) if p} | {target}, key=len, reverse=True)
     owner = next((w for w in candidates if _under_path(cwd, w)), None)
     return owner == target
-
-
-def _session_mtime(d: Path, sess: str) -> float:
-    mt = 0.0
-    for p in (d / f"{sess}.jsonl", d / f"{sess}.jsonl.1"):
-        if p.is_file() and not p.is_symlink():
-            with contextlib.suppress(OSError):
-                mt = max(mt, p.stat().st_mtime)
-    return mt
 
 
 def workspace_sessions(

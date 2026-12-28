@@ -84,6 +84,52 @@ with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="H
 assert ran.call_count == 1 and not slept.called  # a real 429 with the budget spent: fails at once
 greenlight._backoff["spent"] = 0.0
 
+# GitHub's used-up hourly allowance resets up to an hour later: fails at once, still as rate_limit. The secondary one is retried
+for err, sends in (("GraphQL: API rate limit already exceeded for user ID 1.", 1), ("HTTP 403: API rate limit exceeded for user ID 1.", 1),
+                   ("You have exceeded a secondary rate limit. Please wait a few minutes", greenlight.RATE_LIMIT_TRIES)):
+    greenlight._backoff["spent"] = 0.0
+    with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err=err)) as ran, \
+            mock.patch.object(greenlight.forge_limit, "_refused_reset", return_value=None), \
+            mock.patch.object(greenlight.time, "sleep") as slept:
+        try:
+            greenlight.run(["gh", "pr", "list"], tries=3)
+            raise AssertionError("must fail")
+        except RuntimeError as e:
+            info = greenlight.scan_failure(e)
+    assert ran.call_count == sends and slept.called == (sends > 1), (err, ran.call_count)
+    assert info["class"] == "rate_limit" and "an hour" in info["fix"], info
+greenlight._backoff["spent"] = 0.0
+
+# a full disk under any tool says so, and what to do
+info = greenlight.scan_failure(RuntimeError("orca worktree list: No space left on device"))
+assert (info["class"], info["msg"], info["fix"]) == ("disk_full", "Orca disk full", "free up disk space, then ↻"), info
+# so does a broken shared ssh connection, which was "network" or "other" before it had a class of its own (#986)
+info = greenlight.scan_failure(RuntimeError("orca worktree list: mux_client_request_session: write packet: Broken pipe"))
+assert (info["class"], info["msg"], info["fix"]) == ("ssh_mux", "Orca shared SSH connection failed", "try ↻ again"), info
+
+# who am I: gitlab.com answers 429 to a glab nobody signed in, so it isn't waited out; gh's name stands in for ME_RETRY, then
+# glab is asked again and its name is kept for good
+_glab_429, _now = proc(1, err="glab: HTTP 429"), greenlight.time.time()
+with mock.patch.object(greenlight.subprocess, "run", side_effect=[
+        _glab_429, proc(0, out='{"login": "octo"}'), _glab_429, proc(1, err="offline"),
+        proc(0, out='{"username": "octo-gl"}')]) as ran, \
+        mock.patch.object(greenlight.time, "sleep") as slept, mock.patch.object(greenlight.time, "time", return_value=_now) as clock:
+    assert greenlight.whoami() == "octo" and ran.call_count == 2 and not slept.called
+    clock.return_value = _now + greenlight.ME_RETRY - 1
+    assert greenlight.whoami() == "octo" and ran.call_count == 2, "asked once, not in every process"
+    clock.return_value = _now + greenlight.ME_RETRY + 1
+    assert greenlight.whoami() == "octo" and ran.call_count == 4, "neither answers: the name we had, not none"
+    assert greenlight.whoami() == "octo-gl" and ran.call_count == 5
+    clock.return_value = _now + 10 * greenlight.ME_RETRY
+    assert greenlight.whoami() == "octo-gl" and ran.call_count == 5
+(STATE / "me.json").unlink()
+# a me.json of the wrong shape is asked again, never a crash
+for _kept in ('["octo"]', '{"me": "octo", "until": null}'):
+    (STATE / "me.json").write_text(_kept)
+    with mock.patch.object(greenlight.subprocess, "run", return_value=proc(0, out='{"username": "octo-gl"}')) as ran:
+        assert greenlight.whoami() == "octo-gl" and ran.call_count == 1, _kept
+(STATE / "me.json").unlink()
+
 # not a forge, not retried on a 429 unless the caller asked for tries; a 5xx with tries=1 isn't retried either
 with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="429")) as ran, mock.patch.object(greenlight.time, "sleep"), \
         contextlib.suppress(RuntimeError):
@@ -247,6 +293,38 @@ for argv in (("bogus",), ("--bogus",), ("scan", "--jsn"), ("report", "extra"), (
     code, _, err = cli(*argv)
     assert code == 2 and "greenlight.py" in err, (argv, code, err)
 assert "unknown subcommand 'bogus'" in cli("bogus")[2]
+# a command that got too little says what it takes, where it used to end in an IndexError
+for argv in (("note",), ("note", "ws-a"), ("history",), ("resolve",), ("signoff", "acme/x", "7")):
+    code, _, err = cli(*argv)
+    assert code == 2 and f"usage: greenlight.py {argv[0]} <" in err, (argv, code, err)
+
+
+# an empty scan says what to do next, and a scan gh refused says which sign-in it needs, without a traceback
+def empty_scan(repos):
+    out = io.StringIO()
+    with mock.patch.object(greenlight, "scan", return_value={"rows": []}), mock.patch("ade_basement.saved", return_value=repos), \
+            mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]), contextlib.redirect_stdout(out):
+        greenlight.main()
+    return out.getvalue()
+
+
+assert "repos add" in empty_scan([]) and "wt switch --create" in empty_scan(["/r"])
+_no_err = "To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable"
+_no = greenlight._cmd_error(f"gh pr list -R acme/x: {_no_err}", tool="gh", msg_class="auth", rc=4, err=_no_err)
+_err, _hook = io.StringIO(), sys.excepthook
+try:
+    with mock.patch.object(greenlight, "scan", side_effect=_no), mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "scan"]):
+        greenlight.main()
+    raise AssertionError("a refused scan must still fail")
+except RuntimeError as e:
+    greenlight.diag.install("greenlight")
+    with contextlib.redirect_stderr(_err):
+        sys.excepthook(type(e), e, e.__traceback__)
+finally:
+    sys.excepthook = _hook
+    (greenlight.STATE / "scan_error.json").unlink(missing_ok=True)
+assert _err.getvalue() == ("scan failed (GitHub sign-in needed; run gh auth login, then scan again): "
+                           "To get started with GitHub CLI, please run:  gh auth login\n"), _err.getvalue()
 assert greenlight.scan_args([]) == ("scan", {"json": False, "workspace": None, "fresh": False})
 assert greenlight.scan_args(["--json"]) == ("scan", {"json": True, "workspace": None, "fresh": False})  # bare flags still mean scan
 assert greenlight.scan_args(["scan", "--workspace", "."]) == ("scan", {"json": False, "workspace": ".", "fresh": False})
@@ -567,7 +645,7 @@ with fake_forge():
             raise AssertionError("must raise")
         except RuntimeError as e:
             assert e._gl_class == "auth", e._gl_class
-    assert "login expired" in pinged.call_args.args[0], pinged.call_args
+    assert "sign-in needed" in pinged.call_args.args[0], pinged.call_args
     DOWN.clear(), DOWN_CLASS.clear()
 # an open @gitlab-down resolves only once GitLab answered (a listing, or a 404): busy local slots prove nothing
 _pairs = [("gitlab", "acme/widgets"), ("gitlab", "acme/gadgets")]
@@ -721,6 +799,7 @@ assert not orchestrate.me_ping_skipped({"_mr_inconclusive": True, "_stale_lastin
 with mock.patch.object(greenlight.sys, "argv", ["greenlight.py", "precheck"]), \
         mock.patch.object(greenlight, "scan", return_value={"rows": [stale_row]}), \
         mock.patch("adopt.plan", return_value={"create": []}), mock.patch("cleanup.scan", return_value=[]), \
+        mock.patch("session_reaper.count_if_enabled", return_value=0), \
         contextlib.redirect_stdout(io.StringIO()):
     try:
         greenlight.main()
@@ -860,6 +939,8 @@ with mock.patch.object(greenlight, "run", return_value="https://gitlab.com/a/b/-
         contextlib.redirect_stdout(io.StringIO()) as out:
     assert audit.create_draft_pr("/tmp", "a/b", "gitlab", "feat", "main", "T", "B") == 0
 assert routed.call_args.args[0][:3] == ["glab", "mr", "create"] and routed.call_args.kwargs["cwd"] == "/tmp"
+_mr = routed.call_args.args[0]
+assert _mr[_mr.index("--description") + 1] == "B" and "--description-file" not in _mr, "glab has no --description-file: it refuses the whole command"
 assert "merge_requests/9" in out.getvalue()
 with mock.patch.object(greenlight, "run", side_effect=greenlight._cmd_error("glab mr create --title T: boom", tool="glab", rc=3, err="boom")), \
         contextlib.redirect_stdout(io.StringIO()) as out:
@@ -877,9 +958,19 @@ with mock.patch.object(audit, "forge_refs", return_value=("abc", "main", "base1"
         contextlib.redirect_stdout(io.StringIO()):
     assert audit.checked_merge("gitlab", "a/b", "5", "main", "abc", "base1", ["glab", "mr", "merge", "5", "-R", "a/b", "--yes"]) == 1
 
-with mock.patch.object(audit.subprocess, "run") as ran:
+with mock.patch.object(audit.subprocess, "run", return_value=proc(0, "", "note: fine")) as ran, contextlib.redirect_stdout(io.StringIO()) as out:
     audit.rescan(WTS[0]["path"])
+assert out.getvalue() == ""
 assert ran.call_args.args[0][-3:] == ["scan", "--workspace", os.path.realpath(WTS[0]["path"])], "the gate refreshes one row"
+# a rescan that fails says so: the gate's refusal after it ("no principal goal") only speaks for the older scan
+with mock.patch.object(audit.subprocess, "run", return_value=proc(1, "", "note\nscan failed (GitHub rate limited): GraphQL: limit\n")), \
+        contextlib.redirect_stdout(io.StringIO()) as out:
+    audit.rescan(WTS[0]["path"])
+assert out.getvalue() == "audit: the rescan failed, so the older scan still stands: scan failed (GitHub rate limited): GraphQL: limit\n"
+with mock.patch.object(audit.subprocess, "run", side_effect=subprocess.TimeoutExpired("scan", 600)), \
+        contextlib.redirect_stdout(io.StringIO()) as out:
+    audit.rescan()
+assert out.getvalue() == "audit: the rescan failed, so the older scan still stands: TimeoutExpired\n"
 
 with mock.patch.object(greenlight, "run", return_value="ok") as routed:
     orchestrate.TICK_LOCK_FD = 55
@@ -1131,6 +1222,27 @@ with fake_forge():
     with mock.patch.object(greenlight, "mr_details", side_effect=odd_details):
         b5 = rows_by_name(greenlight.scan(save=False))["ws-b"]
     assert b5["_stale_forge"] and b5["_stale_class"] == "other" and not b5.get("_stale_lasting"), b5
+
+    def full_disk_details(project, iid, forge="gitlab"):  # this machine's trouble: the row's facts didn't change
+        if (project, iid) == ("acme/widgets", 2):
+            with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="write cache: no space left on device")):
+                return greenlight.run(["glab", "api", "x"], tries=1)
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=full_disk_details):
+        b6 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b6["_stale_forge"] and b6["_stale_class"] == "disk_full" and not b6.get("_stale_lasting") and b6["mr"], b6
+
+    def mux_details(project, iid, forge="gitlab"):
+        if (project, iid) == ("acme/widgets", 2):
+            with mock.patch.object(greenlight.subprocess, "run", return_value=proc(1, err="mux_client_request_session: write packet: Broken pipe")):
+                return greenlight.run(["glab", "api", "x"], tries=1)
+        return fake_details(project, iid, forge)
+
+    with mock.patch.object(greenlight, "mr_details", side_effect=mux_details):
+        b7 = rows_by_name(greenlight.scan(save=False))["ws-b"]
+    assert b7["_stale_forge"] and b7["_stale_class"] == "ssh_mux" and not b7.get("_stale_lasting") and b7["mr"], b7
+assert "disk_full" not in greenlight.FORGE_OUTAGE_CLASSES, "a full disk here is never a forge that is down"
 print("per-row stale fallback ok")
 
 # ---- whole-forge outage pings (@gitlab-down): pings once on auth/outage even if GitHub is up, auto-resolves, re-pings within 24h

@@ -33,6 +33,7 @@ SBIN = os.pathsep.join(("/usr/sbin", "/usr/local/sbin", "/opt/homebrew/sbin", "/
 SHELL_SRC = """#!/bin/sh
 cmd=${SSH_ORIGINAL_COMMAND:-true}
 cd %(home)s || exit 1  # sshd starts in the account's real home
+cat .startup-prints 2>/dev/null  # what a .bashrc that prints does to every command
 ps -o pgid= -p $$ >> %(root)s/groups  # what close() ends: a command outlives its dropped connection
 if [ -e %(root)s/lose-reply ]; then  # the command runs, then the connection goes before its reply does
   rm -f %(root)s/lose-reply
@@ -131,7 +132,8 @@ class Machine:
         env = {"HOME": self.home, "PATH": f"{bin_}:/usr/bin:/bin:/usr/sbin:/sbin", "SHELL": "/bin/sh", "LANG": "en_US.UTF-8",
                "GREENLIGHT_HOME": self.state, "GREENLIGHT_ME": "octo", "GREENLIGHT_ADE": "native", "GREENLIGHT_USAGE": "off",
                "GREENLIGHT_NO_MICROTICK": "1", "GREENLIGHT_WARM_CHIEF": "0", "GREENLIGHT_TMUX_SOCKET": f"{self.net.root.name}-{self.name}"}
-        quoted = " ".join(["env", "-i", *(f"{k}={shlex.quote(str(v))}" for k, v in env.items())])
+        # TERM is the client's, and only on a pty, as sshd has it: tmux won't open there without it. Off one, macOS's sh makes up "dumb"
+        quoted = " ".join(["env", "-i", '${SSH_TTY:+"TERM=$TERM"}', *(f"{k}={shlex.quote(str(v))}" for k, v in env.items())])
         _script(self.root / "shell", SHELL_SRC % {
             "env": quoted, "home": shlex.quote(str(self.home)), "root": shlex.quote(str(self.root)), "net": shlex.quote(str(self.net.root)), "name": self.name,
             "python": shlex.quote(sys.executable), "me": shlex.quote(str(Path(__file__).resolve()))})
@@ -268,7 +270,7 @@ class Net:
 
     def __init__(self, *names: str, root: Path | None = None):
         # /tmp, not TMPDIR: a ControlPath under a Mac's or pytest's long temp folder passes the ~104-byte socket limit
-        self.root = root or Path(tempfile.mkdtemp(prefix="gl-ssh-", dir="/tmp"))  # noqa: S108 - mkdtemp: private to this account
+        self.root = root or Path(tempfile.mkdtemp(prefix="gl-ssh-", dir="/tmp")).resolve()  # noqa: S108 - mkdtemp: private to this account; resolved: a Mac's /tmp is a link, and git lists real paths
         self.ssh = self.root / "bin/ssh"
         self.known = self.root / "known_hosts"
         self.machines = {n: Machine(self, n) for n in names or (d.parent.name for d in self.root.glob("*/port"))}

@@ -29,7 +29,7 @@ struct Loft: View {
     @ViewBuilder private var content: some View {
         let asked = store.asked
         HStack(alignment: .top, spacing: DS.Space.s8) {
-            heading(asked.count).frame(maxWidth: .infinity, alignment: .leading)
+            heading.frame(maxWidth: .infinity, alignment: .leading)
             Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink).frame(width: 44, height: 44).contentShape(.rect) }
                 .buttonStyle(.plain).accessibilityLabel("Hosts").padding(.trailing, -DS.Space.s12).padding(.top, -DS.Space.s8)
         }
@@ -42,12 +42,12 @@ struct Loft: View {
             ForEach(0..<2, id: \.self) { _ in Skeleton() }
         }
         ForEach(asked) { a in QuestionCard(asked: a) { path.append(.answer(a.id)) } }
-        Goals { path.append(.space($0)) }
+        Goals { path.append(.goal($0.id)) }
     }
 
-    private func heading(_ n: Int) -> some View {
+    private var heading: some View {
         VStack(alignment: .leading, spacing: DS.Space.s2) {
-            Text(title(n)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
+            Text(Loft.title(store)).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink)
                 .accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
             if let driving { Text(driving).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
         }
@@ -61,14 +61,16 @@ struct Loft: View {
         return (n == goals.count ? "Chief is driving \(n == 1 ? "your goal" : "all \(n) goals")" : "Chief is driving \(n) of \(goals.count) goals") + zone
     }
 
-    private func title(_ n: Int) -> String {
-        if n > 0 { return Question.count(n) }
+    /// What the page comes to (DESIGN.md §10.19a). It never says less than a goal under it does, so a host in trouble comes after them.
+    static func title(_ store: Store) -> String {
+        if !store.asked.isEmpty { return Question.count(store.asked.count) }
         if store.loading { return "Checking your hosts" }
-        if store.hosts.contains(where: { $0.trouble != nil }) { return "No questions that it knows of" }
-        let move = store.goals.count { $0.kind == .move }, off = store.goals.count { $0.kind == .off }
+        let goals = store.goals, move = goals.count { $0.kind == .move }, off = goals.count { $0.kind == .off }, needs = goals.count { $0.kind == .needs }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
         if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
-        return "Nothing needs you"
+        if needs > 0 { return needs == 1 ? "One goal needs you" : "\(needs) goals need you" }  // with no question here: its agent waits, say
+        if store.awaitingGoals { return "Checking your hosts" }  // one could need you with no question sent
+        return store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
     }
 }
 
@@ -88,24 +90,33 @@ private struct Welcome: View {
 private struct VaultTrouble: View {
     @Environment(Store.self) private var store
     let error: Vault.LoadError
+    @State private var confirmingReset = false
+    @State private var resetFailed = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             Text("Couldn't read saved hosts").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader)
-            Text(error == .corrupt
-                 ? "Your iPhone's saved pairings couldn't be read, so nothing was overwritten. Restart or reinstall the app to reset."
-                 : "Your iPhone couldn't read its saved pairings right now. Unlock it and try again.")
-                .type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            Text(error.message).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
+            if resetFailed {
+                Note(words: "Your iPhone couldn't clear the saved pairings. Try again.")
+            }
             if error == .unavailable {
                 Button("Try again") {
                     if store.reloadVault() { Task { await store.refresh() } }
                 }.buttonStyle(.ds(.primary)).padding(.top, DS.Space.s8)
+            } else {
+                Button("Reset saved pairings…") { confirmingReset = true }
+                    .buttonStyle(.ds(.danger)).padding(.top, DS.Space.s8)
             }
         }
         .padding(.top, DS.Space.s48)
+        .confirmationDialog("Reset saved pairings?", isPresented: $confirmingReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive) { resetFailed = !store.resetVault() }
+        } message: { Text("This clears the unreadable pairing data on this iPhone so you can pair your hosts again.") }
     }
 }
 
-private struct Done: View {
+struct Done: View {
     @Environment(Store.self) private var store
     let notice: Store.Notice
     var body: some View {
@@ -192,7 +203,7 @@ struct QuestionCard: View {
         VStack(alignment: .leading, spacing: DS.Space.s12) {
             About(asked: asked)
             Text(q.question).type(DS.TypeRole.title).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? nil : 6)
-            if let s = q.suggest, open.contains(where: { $0.label == s.choice }) { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
+            if let s = q.offered { Text(s.words).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted) }
             if let note = store.notes[asked.id] { Note(words: note) }
             if open.isEmpty, q.typed_held != nil {
                 Text(q.options.first?.held ?? "This one is answered on your Mac.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
@@ -233,11 +244,12 @@ struct QuestionCard: View {
 /// The amber line above a question: what it holds up, and where.
 struct About: View {
     @Environment(Store.self) private var store
+    @Environment(\.dynamicTypeSize) private var textSize
     let asked: Store.Asked
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Icon("needs-fill", 12)
-            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(2)
+            Text(words).type(DS.TypeRole.bodyCopy, 500).lineLimit(textSize.isAccessibilitySize ? nil : 2)  // a goal's name can be long
         }
         .foregroundStyle(Color.needs)
         .accessibilityElement(children: .combine)

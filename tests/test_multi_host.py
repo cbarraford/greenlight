@@ -238,6 +238,9 @@ def test_the_harness_reaches_nothing_but_its_own_machines(net):
     seen = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln)
     assert seen["HOME"] == str(net["beta"].home) and seen["GREENLIGHT_HOME"] == str(net["beta"].state) and p.stdout.endswith("beta-box\n")
     assert set(seen) <= {"HOME", "PATH", "SHELL", "LANG", "PWD", "_", "SHLVL", "OLDPWD"} | {k for k in seen if k.startswith("GREENLIGHT_")}
+    tty = subprocess.run([str(net.ssh), "-tt", "beta", "echo term=$TERM"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                         env={**os.environ, "TERM": "xterm-256color"})
+    assert "term=xterm-256color" in tty.stdout  # on a pty the client's own comes along, or tmux won't open there
 
 
 def test_nothing_is_left_running(net):

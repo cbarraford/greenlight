@@ -30,6 +30,7 @@ def test_auto_systemd_unit_exports_path_and_uninstall_removes_files(tmp_path, mo
     unit_dir = fake_home / ".config" / "systemd" / "user"
 
     monkeypatch.setattr(auto.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(auto._paths, "own_home", lambda: True)  # this temporary home plays the account's own
     monkeypatch.setattr(auto.sys, "platform", "linux")
     calls = []
     monkeypatch.setattr(auto.subprocess, "run", lambda argv, **kw: (calls.append(argv), subprocess.CompletedProcess(argv, 0, "", ""))[1])

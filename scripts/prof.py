@@ -29,6 +29,7 @@ import tracemalloc
 from pathlib import Path
 from typing import Any, TypeGuard
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag
 
 HERE = Path(__file__).resolve().parent

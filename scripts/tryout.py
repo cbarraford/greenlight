@@ -45,7 +45,11 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from _gl import ssh_util, state_io  # noqa: E402
 import diag  # noqa: E402
 import lifestage  # noqa: E402
+import tryout_worker  # noqa: E402
 import verify_grade  # noqa: E402
+
+WINDOWLESS_GATES = tryout_worker.WINDOWLESS_GATES
+needs_window = tryout_worker.needs_window
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,128}\Z")
 REMOTE_PATH_EXPORT = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PATH; '
@@ -57,6 +61,8 @@ DEFAULT_MIN_FREE_GB = 5.0
 DEFAULT_GC_HOURS = 24.0
 DEFAULT_SLOT_WAIT_SECS = 600
 GUI_WAIT_SECS = 30 * 60  # The single desktop serves CI first, then local suites in arrival order.
+# Hang guards for nightly coverage UI suites (measured: core 759 s passing, >900 s / ~1080 s projected; _l1 227 s).
+CI_UI_SECS = {"": 1500, "_l1": 600, "_palette": 300, "_relaunch": 300}
 SYNC_EXCLUDES = (
     ".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage",
     "*.xcresult", ".DS_Store", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
@@ -74,18 +80,30 @@ GATE_CMDS: dict[str, list[str]] = {
     "test-ios": ["make", "test-ios"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
+DEFAULT_GATE_SECS = 600
+GATE_SECS = {
+    "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
+    "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
+}
+IOS_WAIT_SECS = (GATE_SECS["test-ios"] + 300) * 3  # up to three whole suites (and their cleanup) ahead in its queue
+UITEST_BUILD_SECS = 600
+UITEST_START_SECS = 180
 MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "test-webkit", "bughunt-fuzz", "macos-test", "macos-snap"})
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
-CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift", "test-ios"})  # a simulator needs no desktop
+CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
+# A simulator needs no desktop, and a suite this long would starve the pre-push typecheck of the CPU slot.
+IOS_REMOTE_GATES = frozenset({"test-ios"})
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
 GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 GATE_CACHE_PRUNE_DAYS = 14
-CI_CHECK_GATE_MAP: dict[str, tuple[str, ...]] = {
+# Tuple keys list the shards of one suite: they stand in for its gate only when every shard is green.
+CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
     "python-and-lint": ("lint", "test-py"),
     "js-playwright (chromium)": ("test-js",),
     "js-playwright (webkit)": ("test-webkit",),
     "macos-swift": ("typecheck", "test-swift", "test-ui"),
     "macos-swift (native-ui)": ("test-ui",),
+    ("macos-swift (native-ui-floors)", "macos-swift (native-ui-settings)", "macos-swift (native-ui-multi)"): ("test-ui",),
     "macos-swift (swift)": ("typecheck", "test-swift"),
 }
 
@@ -112,7 +130,7 @@ def _is_this_machine(host: str) -> bool:
 
 
 def configured_hosts(cfg: dict[str, Any]) -> list[str]:
-    """Ordered, deduplicated remote hosts from config (`tryout.hosts` and `tryout.host`)."""
+    """Ordered, deduplicated remote hosts from config (`tryout.host`, `tryout.hosts`, and fresh pull workers)."""
     raw_list: list[str] = []
     primary = str(cfg.get("host") or "").strip()
     if primary:
@@ -120,6 +138,8 @@ def configured_hosts(cfg: dict[str, Any]) -> list[str]:
     extra = cfg.get("hosts")
     if isinstance(extra, list):
         raw_list.extend(str(item).strip() for item in extra if str(item).strip())
+    if cfg.get("allow_workers", True):
+        raw_list.extend(tryout_worker.discover_workers(tryout_root()))
     out: list[str] = []
     seen: set[str] = set()
     for entry in raw_list:
@@ -134,17 +154,19 @@ def _resolve_host(host: str, cfg: dict[str, Any], needs_mac: bool) -> str:
     if host:
         chosen = validate_host(host)
     elif needs_mac:
-        hosts = configured_hosts(cfg)
+        hosts = [h for h in configured_hosts(cfg) if not tryout_worker.is_worker_host(h)]
         chosen = hosts[0] if hosts else "local"
     else:
         chosen = "local"
-    return "local" if chosen != "local" and _is_this_machine(chosen) else chosen
+    return "local" if chosen != "local" and not tryout_worker.is_worker_host(chosen) and _is_this_machine(chosen) else chosen
 
 
 def validate_host(host: str) -> str:
     h = (host or "").strip()
     if h in ("", "local"):
         return "local"
+    if tryout_worker.is_worker_host(h):
+        return f"{tryout_worker.WORKER_PREFIX}{tryout_worker.worker_id_of(h)}"
     if h.startswith("-") or not _HOST_RE.fullmatch(h):
         raise ValueError(f"invalid tryout SSH host: {host!r}")
     return h
@@ -155,6 +177,7 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "host": "",
         "hosts": [],
+        "allow_workers": True,
         "remote_root": DEFAULT_REMOTE_ROOT,
         "max_slots": DEFAULT_MAX_SLOTS,
         "local_max_slots": default_local_max_slots(),
@@ -237,8 +260,10 @@ def gui_waiters(folder: Path) -> list[dict[str, Any]]:
 
 
 @contextlib.contextmanager
-def _gui_slot(folder: Path, label: str, wait: float, first: bool = False):
+def _gui_slot(folder: Path, label: str, wait: float, first: bool = False, cancel_event: threading.Event | None = None):
     folder.mkdir(parents=True, exist_ok=True)
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError(f"{folder.name} slot wait cancelled")
     deadline = time.monotonic() + wait
     slot = folder / "slot-1.lock"
     with state_io.file_lock(folder / "queue.lock"):
@@ -246,12 +271,14 @@ def _gui_slot(folder: Path, label: str, wait: float, first: bool = False):
         active = state_io.read_json(slot / "meta.json", {})
         if label and (any(w["label"] == label for w in waiting)
                       or (active.get("label") == label and state_io.pid_alive(active.get("pid", 0)))):
-            raise TimeoutError("duplicate GUI reservation")
+            raise TimeoutError(f"duplicate {folder.name} reservation")
         number = max([time.time_ns()] + [w["number"] + 1 for w in waiting if isinstance(w.get("number"), int)])
         ticket = folder / f"wait-{number:020}.json"
         state_io.write_json_atomic(ticket, {"number": number, "pid": os.getpid(), "label": label, **({"first": True} if first else {})})
     try:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError(f"{folder.name} slot wait cancelled")
             queue = gui_waiters(folder)
             if queue and queue[0]["number"] == number:
                 with state_io.try_acquire_slot_dir(slot, label=label) as held:
@@ -261,23 +288,31 @@ def _gui_slot(folder: Path, label: str, wait: float, first: bool = False):
                         return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("GUI slot busy")
-            time.sleep(min(remaining, 1))
+                raise TimeoutError(f"{folder.name} slot busy")
+            if cancel_event is not None:
+                if cancel_event.wait(min(remaining, 0.25)):
+                    raise TimeoutError(f"{folder.name} slot wait cancelled")
+            else:
+                time.sleep(min(remaining, 1))
     finally:
         ticket.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
-def acquire_slot(lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: int = DEFAULT_SLOT_WAIT_SECS, label: str = "", first: bool = False):
+def acquire_slot(
+    lock_dir: Path, max_slots: int = DEFAULT_MAX_SLOTS, wait_secs: float = DEFAULT_SLOT_WAIT_SECS,
+    label: str = "", first: bool = False, cancel_event: threading.Event | None = None,
+):
     """Acquire one of `max_slots` atomic lock directories, reclaiming dead PIDs automatically.
 
-    `first` (the desktop only) queues ahead of every waiter without it; the slot's holder still finishes."""
+    The desktop and the iPhone slot are first come, first served; `first` (the desktop only) queues ahead of every
+    waiter without it, and the slot's holder still finishes."""
     stack = contextlib.ExitStack()
     try:  # only the wait is "busy": a TimeoutError from the caller's body passes through as itself
-        if lock_dir.name == "gui":
-            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first))
+        if lock_dir.name in ("gui", "ios"):
+            held = stack.enter_context(_gui_slot(lock_dir, label, wait_secs, first and lock_dir.name == "gui", cancel_event=cancel_event))
         else:
-            held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
+            held = stack.enter_context(state_io.acquire_slot(lock_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
     except TimeoutError as e:
         raise TimeoutError(f"all {max_slots} tryout slot(s) busy in {lock_dir} after {wait_secs}s") from e
     with stack:
@@ -337,22 +372,22 @@ def _dir_size_mb(p: Path) -> float:
 
 
 def _scan_lock_dirs(locks: Path, gui: Path | None = None) -> list[tuple[str, Path]]:
-    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,gui}/` pools (gui: the shared desktop's)."""
+    """Return (pool_name, slot_dir) pairs across flat `locks/` and split `locks/{cpu,ios,gui}/` pools (gui: the shared desktop's)."""
     out: list[tuple[str, Path]] = []
-    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("gui", gui or locks / "gui")):
+    for pool, base in (("", locks), ("cpu", locks / "cpu"), ("ios", locks / "ios"), ("gui", gui or locks / "gui")):
         if base.is_dir():
             out.extend((pool, d) for d in sorted(base.glob("slot-*.lock")))
     return out
 
 
 def local_status(root_dir: Path | None = None, gui: Path | None = None) -> dict[str, Any]:
-    """Inspect local/remote tryout root: active slots (flat + cpu/gui pools), mirror count, and disk usage.
+    """Inspect local/remote tryout root: active slots (flat + cpu/ios/gui pools), mirror count, and disk usage.
     gui: the desktop's lock folder when the root is a custom one, which never holds it."""
     root = root_dir or Path(DEFAULT_REMOTE_ROOT).expanduser()
     locks = root / "locks"
     gui = gui or locks / "gui"
     active: list[dict[str, Any]] = []
-    pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "gui": []}
+    pools: dict[str, list[dict[str, Any]]] = {"cpu": [], "ios": [], "gui": []}
     for pool, d in _scan_lock_dirs(locks, gui):
         if _reclaim_if_dead(d):
             continue
@@ -457,7 +492,7 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
 
 
 def _run_gate_cmd(
-    cwd: Path, name: str, argv: list[str], timeout: int = 600,
+    cwd: Path, name: str, argv: list[str], timeout: int = DEFAULT_GATE_SECS,
     cancel_event: threading.Event | None = None, extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
@@ -506,13 +541,63 @@ def _finite_budget(budget_secs: float | None) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _cancelled(ev: threading.Event | None) -> bool:
+    return ev is not None and ev.is_set()
+
+
+def _run_group_with_cancel(
+    cmd: list[str], *, cwd: Path, env: dict[str, str] | None = None,
+    timeout: int | None = None, cancel_event: threading.Event | None = None,
+) -> tuple[int, str, str, bool, bool]:
+    """Run `cmd` in its own process group; returns `(rc, stdout, stderr, timed_out, cancelled)`."""
+    if _cancelled(cancel_event):
+        return 130, "", "", False, True
+    if cancel_event is None:
+        from run_py_tests import run_in_group
+
+        rc, out, err, timed_out = run_in_group(cmd, timeout=timeout, cwd=str(cwd), env=env)
+        return rc, out, err, timed_out, False
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        p = subprocess.Popen(cmd, cwd=str(cwd), stdout=out_f, stderr=err_f, env=env, start_new_session=True)
+        deadline = (time.monotonic() + max(1, timeout)) if timeout is not None else None
+        aborted = False
+        timed_out = False
+        while p.poll() is None:
+            if cancel_event.is_set():
+                aborted = True
+                _stop_group(p)
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                _stop_group(p)
+                break
+            cancel_event.wait(0.05)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(timeout=5)
+        out_f.seek(0)
+        err_f.seek(0)
+        out_s = out_f.read().decode("utf-8", errors="replace")
+        err_s = err_f.read().decode("utf-8", errors="replace")
+        return (130 if aborted else int(p.returncode or 0)), out_s, err_s, timed_out, aborted
+
+
 def _run_shot_cmd(
     cmd: list[str], cwd: Path, deadline: float | None, default_to: int,
+    cancel_event: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
+    if _cancelled(cancel_event):
+        return None
     to = _remaining_timeout(deadline, default_to)
     if to is not None and to <= 0:
         return None
-    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=to)
+    if cancel_event is None:
+        return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=to)
+    rc, out_s, err_s, timed_out, aborted = _run_group_with_cancel(cmd, cwd=cwd, timeout=to, cancel_event=cancel_event)
+    if aborted:
+        return None
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, to or 0)
+    return subprocess.CompletedProcess(cmd, rc, out_s, err_s)
 
 
 # Center has its first snapshot. `ui` is dashboard.html's top-level const, never window.ui (a ReferenceError before the
@@ -572,50 +657,86 @@ def _shot_gap(r1: subprocess.CompletedProcess[str], r2: subprocess.CompletedProc
     return ""
 
 
+def _shot_cmd(
+    cmd: list[str], cwd: Path, deadline: float | None, default_to: int,
+    cancel_event: threading.Event | None,
+) -> subprocess.CompletedProcess[str] | None:
+    if cancel_event is not None:
+        return _run_shot_cmd(cmd, cwd, deadline, default_to, cancel_event=cancel_event)
+    return _run_shot_cmd(cmd, cwd, deadline, default_to)
+
+
+def _wait_cancelled(cancel_event: threading.Event | None, secs: float) -> bool:
+    if cancel_event is not None:
+        return cancel_event.wait(secs)
+    time.sleep(secs)
+    return False
+
+
+def _record_shot_stop(cancel_event: threading.Event | None, tel: dict[str, Any], unp: list[str], budget_msg: str) -> None:
+    if _cancelled(cancel_event):
+        unp.append("screenshots cancelled")
+    else:
+        tel["budget_exceeded"] = True
+        unp.append(budget_msg)
+
+
 def _capture_theme_shots(
     prefix: list[str], sock: str, cwd: Path, shot_dir: Path, deadline: float | None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
     shots: list[str] = []
-    tel: dict[str, Any] = {}
+    tel: dict[str, Any] = {"screenshots_complete": False}
     unp: list[str] = []
     for old in shot_dir.glob("dashboard-*.png"):  # a rerun's files are no proof of this run's shots (--compare-base globs them)
         old.unlink()
+    if _cancelled(cancel_event):
+        return shots, tel, ["screenshots cancelled"]
     # Center's first snapshot first: a shot of its "Connecting" page proves nothing about the loaded one
-    first = _run_shot_cmd([*prefix, "wait", "--socket", sock, "--target", "dashboard", CENTER_SNAP_JS,
-                           "--timeout", "30"], cwd, deadline, 40)
+    first = _shot_cmd([*prefix, "wait", "--socket", sock, "--target", "dashboard", CENTER_SNAP_JS,
+                       "--timeout", "30"], cwd, deadline, 40, cancel_event)
     if first is None:
-        tel["budget_exceeded"] = True
-        return shots, tel, ["screenshots skipped (tryout budget exhausted)"]
+        _record_shot_stop(cancel_event, tel, unp, "screenshots skipped (tryout budget exhausted)")
+        return shots, tel, unp
     if first.returncode != 0:
         return shots, tel, ["screenshots skipped: Center never got its first snapshot"]
     chat_out = False
     for theme, contrast, w, h in SHOT_MATRIX:
+        if _cancelled(cancel_event):
+            unp.append("screenshots cancelled")
+            break
         name = f"{theme}{'-contrast' if contrast else ''}-{w}x{h}"
         out_png = shot_dir / f"dashboard-{name}.png"
         try:
             if not chat_out:  # once, before the first shot: the session ends after (no toggle back)
-                t = _run_shot_cmd([*prefix, "action", "--socket", sock, "toggleChat"], cwd, deadline, 20)
-                if t is not None and _reply(t).get("chatShown") is not False:
+                t = _shot_cmd([*prefix, "action", "--socket", sock, "toggleChat"], cwd, deadline, 20, cancel_event)
+                if t is None:
+                    _record_shot_stop(cancel_event, tel, unp, "screenshots truncated (tryout budget exhausted)")
+                    break
+                if _reply(t).get("chatShown") is not False:
                     unp.append("screenshots skipped: the chat pane wouldn't go out (a shot would be the page beside it)")
                     break
-                chat_out = t is not None
-            r1 = None if not chat_out else _run_shot_cmd(
+                chat_out = True
+            r1 = _shot_cmd(
                 [*prefix, "action", "--socket", sock, "resize", "--window", "dashboard", "--width", str(w), "--height", str(h)],
-                cwd, deadline, 20)
-            r2 = None if r1 is None else _run_shot_cmd(
-                [*prefix, "eval", "--socket", sock, "--target", "dashboard", _shot_state_js(theme, contrast)], cwd, deadline, 20)
+                cwd, deadline, 20, cancel_event)
+            r2 = None if r1 is None else _shot_cmd(
+                [*prefix, "eval", "--socket", sock, "--target", "dashboard", _shot_state_js(theme, contrast)],
+                cwd, deadline, 20, cancel_event)
             if r1 is None or r2 is None:
-                tel["budget_exceeded"] = True
-                unp.append("screenshots truncated (tryout budget exhausted)")
+                _record_shot_stop(cancel_event, tel, unp, "screenshots truncated (tryout budget exhausted)")
                 break
             if gap := _shot_gap(r1, r2, w, contrast):
                 unp.append(f"screenshot {name}: {gap}")
                 continue
-            time.sleep(0.25)
-            cap = _run_shot_cmd([*prefix, "screenshot", "--socket", sock, "--window", "dashboard", "--out", str(out_png)], cwd, deadline, 30)
+            if _wait_cancelled(cancel_event, 0.25):
+                unp.append("screenshots cancelled")
+                break
+            cap = _shot_cmd(
+                [*prefix, "screenshot", "--socket", sock, "--window", "dashboard", "--out", str(out_png)],
+                cwd, deadline, 30, cancel_event)
             if cap is None:
-                tel["budget_exceeded"] = True
-                unp.append("screenshots truncated (tryout budget exhausted)")
+                _record_shot_stop(cancel_event, tel, unp, "screenshots truncated (tryout budget exhausted)")
                 break
             if _reply(cap).get("ok") is True and out_png.is_file():
                 shots.append(str(out_png))
@@ -626,6 +747,7 @@ def _capture_theme_shots(
                 tel["budget_exceeded"] = True
             unp.append(f"screenshots timed out on {name}")
             break
+    tel["screenshots_complete"] = (not _cancelled(cancel_event) and not tel.get("budget_exceeded") and not unp and len(shots) == len(SHOT_MATRIX))
     return shots, tel, unp
 
 
@@ -650,14 +772,49 @@ def _unwind_on_kill():
             signal.signal(num, h)
 
 
+def _build_uitest_binary(
+    prefix: list[str], cwd: Path, run_env: dict[str, str], deadline: float | None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict[str, Any], str | None]:
+    """Ensure the --uitest test binary is built under its own timeout before launching the app."""
+    bin_path = run_env.get("UITEST_BINARY", "")
+    if bin_path and Path(bin_path).is_file() and os.access(bin_path, os.X_OK):
+        return bin_path, {}, None
+    build_to = _remaining_timeout(deadline, UITEST_BUILD_SECS)
+    if build_to is not None and build_to <= 0:
+        return "", {"budget_exceeded": True}, "screenshots skipped (tryout budget exhausted)"
+    rc, out, err, timed_out, aborted = _run_group_with_cancel(
+        [*prefix, "build"], cwd=cwd, env=run_env, timeout=build_to, cancel_event=cancel_event,
+    )
+    if aborted:
+        return "", {"screenshots_complete": False}, "screenshots cancelled"
+    if timed_out:
+        tel = {"budget_exceeded": True} if deadline is not None else {}
+        return "", tel, f"uitest build timeout: timed out after {build_to or 0}s"
+    if rc == 2 and "invalid choice: 'build'" in (err or ""):
+        return "", {}, None  # older branch without `uitest.py build`: let `start` build as before
+    if rc != 0:
+        return "", {}, f"uitest build failed: {(err or out).strip()[:160]}"
+    try:
+        built = str(json.loads(out).get("binary") or "")
+    except (ValueError, AttributeError):
+        return "", {}, "uitest build returned invalid JSON"
+    if not built:
+        return "", {}, "uitest build returned no binary"
+    return built, {}, None
+
+
 @_unwind_on_kill()  # once `start` returns, the app and its tmux server outlive it: only the `stop` below ends them
 def _capture_uitest_shots(
     cwd: Path, out_dir: Path, extra_env: dict[str, str] | None = None, deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
     """Capture isolated light/dark screenshots via scripts/uitest.py when running on macOS."""
     shots: list[str] = []
     unproven: list[str] = []
     telemetry: dict[str, Any] = {}
+    if cancel_event is not None and cancel_event.is_set():
+        return shots, telemetry, ["screenshots cancelled"]
     if sys.platform != "darwin":
         return shots, telemetry, ["macOS --uitest screenshots require Darwin host"]
     uitest_py = cwd / "scripts" / "uitest.py"
@@ -670,34 +827,49 @@ def _capture_uitest_shots(
     started = shot_dir / ".uitest-start.json"  # `start` writes its session here before it exits: see _stop_shot_app
     started.unlink(missing_ok=True)
     run_env = {**os.environ, **(extra_env or {}), "GREENLIGHT_UITEST_START_OUT": str(started)}
-    start_cmd = [*prefix, "start", "--fixture", "default"]
-    bin_path = (extra_env or {}).get("UITEST_BINARY", "")
-    if bin_path and Path(bin_path).is_file() and os.access(bin_path, os.X_OK):
-        start_cmd.extend(["--binary", bin_path])
     sock = ""
     try:
-        start_to = _remaining_timeout(deadline, 180)
+        bin_path, build_tel, build_err = _build_uitest_binary(prefix, cwd, run_env, deadline, cancel_event)
+        telemetry.update(build_tel)
+        if build_err:
+            unproven.append(build_err)
+            return shots, telemetry, unproven
+        start_cmd = [*prefix, "start", "--fixture", "default"]
+        if bin_path:
+            start_cmd.extend(["--binary", bin_path])
+        start_to = _remaining_timeout(deadline, UITEST_START_SECS if bin_path else UITEST_BUILD_SECS + UITEST_START_SECS)  # no path: it builds too
         if start_to is not None and start_to <= 0:
             telemetry["budget_exceeded"] = True
-            return shots, telemetry, ["screenshots skipped (tryout budget exhausted)"]
-        from run_py_tests import run_in_group  # its timeout SIGTERMs `start`, which then stops the app and tmux server it began
-
-        rc, out, err, timed_out = run_in_group(start_cmd, timeout=start_to, cwd=str(cwd), env=run_env)
+            unproven.append("screenshots skipped (tryout budget exhausted)")
+            return shots, telemetry, unproven
+        rc, out, err, timed_out, aborted = _run_group_with_cancel(  # its timeout SIGTERMs `start`, which then stops the app and tmux server it began
+            start_cmd, cwd=cwd, env=run_env, timeout=start_to, cancel_event=cancel_event,
+        )
+        if aborted:
+            telemetry["screenshots_complete"] = False
+            unproven.append("screenshots cancelled")
+            return shots, telemetry, unproven
         if timed_out:
-            raise subprocess.TimeoutExpired(start_cmd, start_to or 0)
+            if deadline is not None:
+                telemetry["budget_exceeded"] = True
+            unproven.append(f"uitest start timeout: timed out after {start_to or 0}s")
+            return shots, telemetry, unproven
         if rc != 0:
-            return shots, telemetry, [f"uitest start failed: {(err or out).strip()[:160]}"]
+            unproven.append(f"uitest start failed: {(err or out).strip()[:160]}")
+            return shots, telemetry, unproven
         sock = str(json.loads(out).get("socket") or "")
         if not sock:
-            return shots, telemetry, ["uitest start returned no socket"]
-        t_shots, t_tel, t_unp = _capture_theme_shots(prefix, sock, cwd, shot_dir, deadline)
+            unproven.append("uitest start returned no socket")
+            return shots, telemetry, unproven
+        t_shots, t_tel, t_unp = _capture_theme_shots(prefix, sock, cwd, shot_dir, deadline, cancel_event=cancel_event)
         shots.extend(t_shots)
         telemetry.update(t_tel)
         unproven.extend(t_unp)
-        state_p = _run_shot_cmd([*prefix, "state", "--socket", sock], cwd, deadline, 20)
-        if state_p is not None and state_p.returncode == 0:
-            with contextlib.suppress(ValueError):
-                telemetry["page_errors"] = len(json.loads(state_p.stdout).get("jsErrors") or [])
+        if not _cancelled(cancel_event):
+            state_p = _shot_cmd([*prefix, "state", "--socket", sock], cwd, deadline, 20, cancel_event)
+            if state_p is not None and state_p.returncode == 0:
+                with contextlib.suppress(ValueError):
+                    telemetry["page_errors"] = len(json.loads(state_p.stdout).get("jsErrors") or [])
     except subprocess.TimeoutExpired as e:
         if deadline is not None:
             telemetry["budget_exceeded"] = True
@@ -745,7 +917,7 @@ def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | 
 def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Event | None,
                  extra_env: dict[str, str] | None, gate_timeout: int | None = None,
                  deadline: float | None = None) -> dict[str, Any]:
-    eff_to = _remaining_timeout(deadline, gate_timeout)
+    eff_to = _remaining_timeout(deadline, gate_timeout or GATE_SECS.get(g))
     if eff_to is not None and eff_to <= 0:
         return {"name": g, "ok": False, "rc": 124, "secs": 0.0, "timed_out": True, "budget_clipped": True, "detail": "skipped (budget exceeded)"}
     kw: dict[str, Any] = {}
@@ -764,20 +936,36 @@ def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Eve
 def _run_parallel_gates(
     cwd: Path, gates: list[str], fail_fast: bool, extra_env: dict[str, str] | None,
     gate_timeout: int | None = None, deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], bool]:
     """Run independent read-only local gates concurrently, cancelling siblings on fail-fast failure."""
-    cancel = threading.Event() if fail_fast else None
+    cancel = cancel_event if cancel_event is not None and not fail_fast else threading.Event()
+    stop_bridge = threading.Event()
+    if cancel_event is not None and cancel is not cancel_event:
+        def _bridge() -> None:
+            while not stop_bridge.is_set():
+                if cancel_event.wait(0.05):
+                    cancel.set()
+                    return
+        threading.Thread(target=_bridge, daemon=True).start()
     by_name: dict[str, dict[str, Any]] = {}
     failed = False
-    with ThreadPoolExecutor(max_workers=len(gates)) as ex:
-        futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
-        for fut in as_completed(futs):
-            res = fut.result()
-            by_name[futs[fut]] = res
-            if not res.get("ok") and not res.get("aborted"):
-                failed = True
-                if cancel is not None:
-                    cancel.set()
+    try:
+        with ThreadPoolExecutor(max_workers=len(gates)) as ex:
+            try:
+                futs = {ex.submit(_invoke_gate, cwd, g, GATE_CMDS[g], cancel, extra_env, gate_timeout, deadline): g for g in gates}
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    by_name[futs[fut]] = res
+                    if not res.get("ok") and not res.get("aborted"):
+                        failed = True
+                        if fail_fast:
+                            cancel.set()
+            except BaseException:  # a kill (_unwind_on_kill): the executor's exit waits for every gate, so stop them first
+                cancel.set()
+                raise
+    finally:
+        stop_bridge.set()
     results, defects, aborted = [], [], []
     for g in gates:
         res = by_name[g]
@@ -793,6 +981,7 @@ def _run_parallel_gates(
 def _run_gate_batch(
     cwd: Path, gate_list: list[str], fail_fast: bool = True, extra_env: dict[str, str] | None = None,
     gate_timeout: int | None = None, deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], bool]:
     """Run a list of gates: parallel read-only local gates concurrently, remaining gates serially with fail-fast."""
     runnable: list[str] = []
@@ -811,17 +1000,22 @@ def _run_gate_batch(
     skipped: list[str] = []
     had_fail = False
     if len(par) >= 2:
-        p_res, p_def, p_ab, had_fail = _run_parallel_gates(cwd, par, fail_fast, extra_env, gate_timeout=gate_timeout, deadline=deadline)
+        p_res, p_def, p_ab, had_fail = _run_parallel_gates(
+            cwd, par, fail_fast, extra_env, gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event,
+        )
         results.extend(p_res)
         defects.extend(p_def)
         skipped.extend(p_ab)
-        if fail_fast and had_fail:
+        if (fail_fast and had_fail) or (cancel_event is not None and cancel_event.is_set()):
             skipped.extend(ser)
-            return results, defects, unproven, skipped, True
+            return results, defects, unproven, skipped, had_fail
     else:
         ser = runnable
     for idx, g in enumerate(ser):
-        res = _invoke_gate(cwd, g, GATE_CMDS[g], None, extra_env, gate_timeout=gate_timeout, deadline=deadline)
+        res = _invoke_gate(cwd, g, GATE_CMDS[g], cancel_event, extra_env, gate_timeout=gate_timeout, deadline=deadline)
+        if res.get("aborted"):
+            skipped.extend(ser[idx:])
+            break
         results.append(res)
         if not res["ok"]:
             defects.append(f"hard gate `{g}` failed: {res['detail']}")
@@ -834,22 +1028,26 @@ def _run_gate_batch(
 
 def _capture_shots_budgeted(
     cwd: Path, out_dir: Path, extra_env: dict[str, str] | None, deadline: float | None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str]]:
+    if _cancelled(cancel_event):
+        return [], {"screenshots_complete": False}, ["screenshots cancelled"]
     rem = _remaining_timeout(deadline, None)
     if rem is not None and rem < 15:
-        return [], {"budget_exceeded": True}, ["screenshots skipped (tryout budget exhausted)"]
-    return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env, deadline=deadline)
+        return [], {"budget_exceeded": True, "screenshots_complete": False}, ["screenshots skipped (tryout budget exhausted)"]
+    return _capture_uitest_shots(cwd, out_dir, extra_env=extra_env, deadline=deadline, cancel_event=cancel_event)
 
 
 @contextlib.contextmanager
 def _try_acquire_slot(
     slot_dir: Path, max_slots: int, wait_secs: int, label: str, deadline: float | None,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[bool]:
     with contextlib.ExitStack() as stack:
         try:
-            stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label))
+            stack.enter_context(acquire_slot(slot_dir, max_slots=max_slots, wait_secs=wait_secs, label=label, cancel_event=cancel_event))
         except TimeoutError:
-            if deadline is not None or slot_dir.name == "gui":
+            if _cancelled(cancel_event) or deadline is not None or slot_dir.name in ("gui", "ios"):  # after other pools: keep what they passed
                 yield False
                 return
             raise
@@ -859,14 +1057,23 @@ def _try_acquire_slot(
 def _run_pool_phase(
     pool_dir: Path, batch: list[str], cwd: Path, max_slots: int, slot_wait_secs: int,
     fail_fast: bool, extra_env: dict[str, str] | None, gate_timeout: int | None, deadline: float | None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], bool, bool]:
+    if _cancelled(cancel_event):
+        return [], [], [], list(batch), False, False
     rem_wait = _remaining_timeout(deadline, slot_wait_secs)
     if rem_wait is not None and rem_wait <= 0:
         return [], [], ["tryout budget exhausted before pool slot acquisition"], list(batch), True, True
-    with _try_acquire_slot(pool_dir, max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs), label=cwd.name, deadline=deadline) as acquired:
+    with _try_acquire_slot(pool_dir, max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs),
+                           label=cwd.name, deadline=deadline, cancel_event=cancel_event) as acquired:
         if not acquired:
+            if _cancelled(cancel_event):
+                return [], [], [], list(batch), False, False
             return [], [], ["tryout slot busy within budget"], list(batch), True, True
-        r, d, u, sk, failed = _run_gate_batch(cwd, batch, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
+        r, d, u, sk, failed = _run_gate_batch(
+            cwd, batch, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout,
+            deadline=deadline, cancel_event=cancel_event,
+        )
     return r, d, u, sk, failed, False
 
 
@@ -874,7 +1081,10 @@ def _run_gui_pool(
     gui_gates: list[str], want_screenshots: bool, cwd: Path, out_dir: Path,
     slot_wait_secs: int, fail_fast: bool, extra_env: dict[str, str] | None,
     gate_timeout: int | None, deadline: float | None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
+    if _cancelled(cancel_event):
+        return [], [], [], list(gui_gates), [], {}
     rem_wait = _remaining_timeout(deadline, slot_wait_secs)
     if rem_wait is not None and rem_wait <= 0:
         return [], [], ["tryout budget exhausted before gui pool"], list(gui_gates), [], {"budget_exceeded": True}
@@ -887,19 +1097,25 @@ def _run_gui_pool(
     aborted = False
     label = os.environ.get("GREENLIGHT_GUI_ASSIGNMENT") or cwd.name
     folder = Path(REMOTE_GUI_DIR).expanduser()
-    with _try_acquire_slot(folder, max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs), label=label, deadline=deadline) as acquired:
+    with _try_acquire_slot(folder, max_slots=1, wait_secs=rem_wait or max(1, slot_wait_secs),
+                           label=label, deadline=deadline, cancel_event=cancel_event) as acquired:
         if not acquired:
+            if _cancelled(cancel_event):
+                return [], [], [], list(gui_gates), [], {}
             diag.event("tryout", op="gui_busy")
             return [], [], ["gui slot busy within budget"], list(gui_gates), [], {"budget_exceeded": True, "gui_busy": True}
         if gui_gates:
-            r, d, u, sk, failed = _run_gate_batch(cwd, gui_gates, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout, deadline=deadline)
+            r, d, u, sk, failed = _run_gate_batch(
+                cwd, gui_gates, fail_fast=fail_fast, extra_env=extra_env, gate_timeout=gate_timeout,
+                deadline=deadline, cancel_event=cancel_event,
+            )
             results.extend(r)
             defects.extend(d)
             unproven.extend(u)
             skipped.extend(sk)
-            aborted = fail_fast and failed
+            aborted = (fail_fast and failed) or _cancelled(cancel_event)
         if want_screenshots and not aborted:
-            s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, extra_env, deadline)
+            s_paths, s_tel, s_unp = _capture_shots_budgeted(cwd, out_dir, extra_env, deadline, cancel_event=cancel_event)
             shots.extend(s_paths)
             tel.update(s_tel)
             unproven.extend(s_unp)
@@ -910,12 +1126,14 @@ def _exec_split_pools(
     cwd: Path, out_dir: Path, gate_list: list[str], slot_dir: Path, max_slots: int,
     want_screenshots: bool, fail_fast: bool, extra_env: dict[str, str] | None,
     slot_wait_secs: int = DEFAULT_SLOT_WAIT_SECS, gate_timeout: int | None = None,
-    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS,
+    deadline: float | None = None, *, gui_wait_secs: int = GUI_WAIT_SECS, ios_wait_secs: int = IOS_WAIT_SECS,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], dict[str, Any]]:
-    """Run CPU gates (`typecheck`, `test-swift`) and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
+    """Run CPU gates (`typecheck`, `test-swift`), the iPhone suite and desktop gates (`test-ui`, `bughunt-fuzz`, shots) under separate pools."""
     cpu_gates = [g for g in gate_list if g in CPU_REMOTE_GATES]
+    ios_gates = [g for g in gate_list if g in IOS_REMOTE_GATES]
     gui_gates = [g for g in gate_list if g in GUI_REMOTE_GATES]
-    other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES and g not in GUI_REMOTE_GATES]
+    other_gates = [g for g in gate_list if g not in CPU_REMOTE_GATES | IOS_REMOTE_GATES | GUI_REMOTE_GATES]
     results: list[dict[str, Any]] = []
     defects: list[str] = []
     unproven: list[str] = []
@@ -923,24 +1141,30 @@ def _exec_split_pools(
     shots: list[str] = []
     tel: dict[str, Any] = {"split_pools": True}
     aborted = False
-    for pool_dir, batch in ((slot_dir, other_gates), (slot_dir / "cpu", cpu_gates)):
-        if not batch or aborted:
-            skipped.extend(batch if aborted else [])
+    for pool_dir, batch, wait in ((slot_dir, other_gates, slot_wait_secs), (slot_dir / "cpu", cpu_gates, slot_wait_secs),
+                                  (slot_dir / "ios", ios_gates, ios_wait_secs)):
+        stopped = aborted or _cancelled(cancel_event)
+        if not batch or stopped:
+            if stopped:
+                skipped.extend(batch)
             continue
-        r, d, u, sk, failed, over = _run_pool_phase(pool_dir, batch, cwd, max_slots, slot_wait_secs, fail_fast, extra_env, gate_timeout, deadline)
+        r, d, u, sk, failed, over = _run_pool_phase(
+            pool_dir, batch, cwd, max_slots, wait, fail_fast, extra_env, gate_timeout, deadline, cancel_event=cancel_event,
+        )
         results.extend(r)
         defects.extend(d)
         unproven.extend(u)
         skipped.extend(sk)
         if over:
             tel["budget_exceeded"] = True
-        if over or (fail_fast and failed):
+        if over or (fail_fast and failed) or _cancelled(cancel_event):
             aborted = True
-    if aborted:
+    if aborted or _cancelled(cancel_event):
         skipped.extend(gui_gates)
     elif gui_gates or want_screenshots:
         gr, gd, gu, gsk, gsh, gtel = _run_gui_pool(
             gui_gates, want_screenshots, cwd, out_dir, gui_wait_secs, fail_fast, extra_env, gate_timeout, deadline,
+            cancel_event=cancel_event,
         )
         results.extend(gr)
         defects.extend(gd)
@@ -968,6 +1192,7 @@ def exec_local(
     slot_wait_secs: int | None = None,
     gate_timeout: int | None = None,
     budget_secs: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute requested try-out gates on the current machine under atomic slot lock(s)."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -978,6 +1203,7 @@ def exec_local(
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    ios_wait = IOS_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
@@ -995,8 +1221,8 @@ def exec_local(
         if split_pools:
             results, defects, unproven, skipped, shots, extra_tel = _exec_split_pools(
                 cwd, out_dir, gate_list, slot_dir, max_slots, want_screenshots, fail_fast,
-                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait,
-                gate_timeout=gate_timeout, deadline=deadline,
+                swift_env or None, slot_wait_secs=slot_wait_secs, gui_wait_secs=gui_wait, ios_wait_secs=ios_wait,
+                gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event,
             )
             telemetry.update(extra_tel)
         else:
@@ -1007,21 +1233,24 @@ def exec_local(
                 skipped.extend(gate_list)
                 telemetry["budget_exceeded"] = True
             else:
-                with _try_acquire_slot(slot_dir, max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs), label=cwd.name, deadline=deadline) as acquired:
+                with _try_acquire_slot(slot_dir, max_slots=max_slots, wait_secs=rem_wait or max(1, slot_wait_secs),
+                                       label=cwd.name, deadline=deadline, cancel_event=cancel_event) as acquired:
                     if not acquired:
-                        unproven.append("tryout slot busy within budget")
                         skipped.extend(gate_list)
-                        telemetry["budget_exceeded"] = True
+                        if not _cancelled(cancel_event):
+                            unproven.append("tryout slot busy within budget")
+                            telemetry["budget_exceeded"] = True
                     elif want_screenshots or GUI_REMOTE_GATES.intersection(gate_list):
                         # Flat runs retain their host capacity limit and also reserve the shared desktop.
                         results, defects, unproven, skipped, shots, extra_tel = _run_gui_pool(
                             gate_list, want_screenshots, cwd, out_dir, gui_wait, fail_fast,
-                            swift_env or None, gate_timeout, deadline,
+                            swift_env or None, gate_timeout, deadline, cancel_event=cancel_event,
                         )
                         telemetry.update(extra_tel)
                     else:
                         results, defects, unproven, skipped, _ = _run_gate_batch(
-                            cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None, gate_timeout=gate_timeout, deadline=deadline,
+                            cwd, gate_list, fail_fast=fail_fast, extra_env=swift_env or None,
+                            gate_timeout=gate_timeout, deadline=deadline, cancel_event=cancel_event,
                         )
 
     telemetry["duration_secs"] = round(time.monotonic() - t0, 2)
@@ -1061,7 +1290,7 @@ def _sync_file(root: Path, rel: Path) -> bool:
         return False
 
 
-def _collect_sync_files(root: Path) -> list[Path]:
+def _collect_sync_files(root: Path, excludes: tuple[str, ...] = SYNC_EXCLUDES) -> list[Path]:
     p = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                        capture_output=True, text=True, timeout=30)
     if p.returncode == 0 and p.stdout:
@@ -1069,7 +1298,7 @@ def _collect_sync_files(root: Path) -> list[Path]:
     out: list[Path] = []
     for dp, dirs, names in os.walk(root):
         rel = Path(dp).relative_to(root)
-        dirs[:] = [d for d in dirs if d not in SYNC_EXCLUDES and not d.endswith(".xcresult")]
+        dirs[:] = [d for d in dirs if d not in excludes and not d.endswith(".xcresult")]
         for n in names:
             if n == ".DS_Store":
                 continue
@@ -1159,11 +1388,67 @@ def _remote_inline_py(host: str, script_body: str, timeout: int = 30) -> dict[st
     return {"ok": False, "host": host, "error": "unexpected remote JSON shape"}
 
 
+def _worker_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB) -> dict[str, Any]:
+    wid = tryout_worker.worker_id_of(host)
+    st = tryout_worker.server_read_status(tryout_root(), wid)
+    pending = tryout_worker.server_pending_count(tryout_root(), wid)
+    wl = tryout_worker.evaluate_worker_eligibility(st, needs_window_flag=False, pending_jobs=pending)
+    gui = tryout_worker.evaluate_worker_eligibility(st, needs_window_flag=True, pending_jobs=pending)
+    if not st:
+        return {"ok": False, "host": host, "worker": True, "reachable": False, "reason": "no_heartbeat"}
+    free_gb = tryout_worker.safe_float(st.get("free_gb"), 0.0) or 0.0
+    raw_tools = st.get("tools")
+    tools: dict[str, Any] = raw_tools if isinstance(raw_tools, dict) else {}
+    disk_ok = free_gb >= min_free_gb
+    ok = wl["reachable"] and wl["eligible"] and disk_ok and bool(tools.get("python3")) and bool(tools.get("git"))
+    return {
+        "ok": ok,
+        "host": host,
+        "worker": True,
+        "os": st.get("os"),
+        "arch": st.get("arch"),
+        "cpus": st.get("cpus"),
+        "free_gb": free_gb,
+        "min_free_gb": min_free_gb,
+        "disk_ok": disk_ok,
+        "tools": tools,
+        "enabled": st.get("enabled"),
+        "ac_power": st.get("ac_power"),
+        "screen_locked": st.get("screen_locked"),
+        "in_gui_window": st.get("in_gui_window"),
+        "windowless_eligible": wl["eligible"],
+        "windowed_eligible": gui["eligible"],
+        "windowed_reason": gui["reason"],
+        "busy": wl["busy"],
+        "age_secs": wl.get("age_secs"),
+    }
+
+
+def _worker_status(host: str) -> dict[str, Any]:
+    wid = tryout_worker.worker_id_of(host)
+    st = tryout_worker.server_read_status(tryout_root(), wid)
+    pending = tryout_worker.server_pending_count(tryout_root(), wid)
+    wl = tryout_worker.evaluate_worker_eligibility(st, needs_window_flag=False, pending_jobs=pending)
+    gui = tryout_worker.evaluate_worker_eligibility(st, needs_window_flag=True, pending_jobs=pending)
+    return {
+        "ok": wl["reachable"],
+        "host": host,
+        "worker": True,
+        "busy": wl["busy"],
+        "pending_jobs": pending,
+        "windowless": wl,
+        "windowed": gui,
+        "status": st,
+    }
+
+
 def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str, Any]:
-    """Check a remote Mac/Linux try-out server over SSH without requiring greenlight to be pre-installed there."""
+    """Check a remote Mac/Linux try-out server over SSH (or a pull worker from its heartbeat)."""
     h = validate_host(host)
     if h == "local":
         return local_doctor(min_free_gb=min_free_gb)
+    if tryout_worker.is_worker_host(h):
+        return _worker_doctor(h, min_free_gb=min_free_gb)
     body = (
         "import json,os,platform,shutil,subprocess,sys; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
@@ -1175,7 +1460,7 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
         "ram=round(int(p.stdout.strip())/(1<<30),2) if p and p.returncode==0 and p.stdout.strip().isdigit() else None;"
         "ws=(subprocess.run(['pgrep','-x','WindowServer'],capture_output=True).returncode==0) if is_mac else None;"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
-        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',gui) if b.is_dir());"
+        "locks=root/'locks'; busy=any(any(b.glob('slot-*.lock')) for b in (locks,locks/'cpu',locks/'ios',gui) if b.is_dir());"
         f"disk_ok=free_gb>={float(min_free_gb)};"
         "ok=disk_ok and tools['python3'] and tools['git'] and ((not is_mac) or (tools['swiftc'] and bool(ws)));"
         f"print(json.dumps({{'ok':ok,'os':platform.system(),'arch':platform.machine(),'ram_gb':ram,'cpus':os.cpu_count() or 1,'free_gb':free_gb,'min_free_gb':{float(min_free_gb)},'disk_ok':disk_ok,'window_server':ws,'tools':tools,'busy':busy}}))"
@@ -1187,13 +1472,19 @@ def remote_doctor(host: str, min_free_gb: float = DEFAULT_MIN_FREE_GB, remote_ro
 def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str, Any]:
     h = validate_host(host)
     if h == "local":
-        return local_status(Path(remote_root).expanduser(), Path(REMOTE_GUI_DIR).expanduser())
+        st = local_status(Path(remote_root).expanduser(), Path(REMOTE_GUI_DIR).expanduser())
+        workers = tryout_worker.discover_workers(tryout_root())
+        if workers:
+            st["workers"] = workers
+        return st
+    if tryout_worker.is_worker_host(h):
+        return _worker_status(h)
     body = (
         "import json,os,shutil; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser();"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser();"
-        "locks=root/'locks'; active=[]; pools={'cpu':[],'gui':[]}\n"
-        "for pool,b in (('',locks),('cpu',locks/'cpu'),('gui',gui)):\n"
+        "locks=root/'locks'; active=[]; pools={'cpu':[],'ios':[],'gui':[]}\n"
+        "for pool,b in (('',locks),('cpu',locks/'cpu'),('ios',locks/'ios'),('gui',gui)):\n"
         " if not b.is_dir(): continue\n"
         " for d in sorted(b.glob('slot-*.lock')):\n"
         "  m={}\n"
@@ -1216,7 +1507,14 @@ def remote_status(host: str, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str
 def remote_gc(host: str, max_age_hours: float = DEFAULT_GC_HOURS, remote_root: str = DEFAULT_REMOTE_ROOT) -> dict[str, Any]:
     h = validate_host(host)
     if h == "local":
-        return local_gc(Path(remote_root).expanduser(), max_age_hours=max_age_hours)
+        res = local_gc(Path(remote_root).expanduser(), max_age_hours=max_age_hours)
+        removed_w = tryout_worker.server_gc_workers(tryout_root(), max_age_hours=max_age_hours)
+        if removed_w:
+            res["removed"] = [*(res.get("removed") or ()), *removed_w]
+        return res
+    if tryout_worker.is_worker_host(h):
+        wid = tryout_worker.worker_id_of(h)
+        return {"ok": True, "host": h, "removed": tryout_worker.server_gc_workers(tryout_root(), max_age_hours=max_age_hours, worker_id=wid)}
     body = (
         "import json,os,shutil,time; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser(); cut=time.time()-{float(max_age_hours)}*3600.0; rm=[]\n"
@@ -1392,27 +1690,43 @@ def ci_reusable_gates(green_checks: set[str], cfg: dict[str, Any] | None = None)
     """Map green CI check names to `{gate: check_name}` using default + config `ci_check_map`."""
     if not green_checks:
         return {}
-    mapping: dict[str, tuple[str, ...]] = dict(CI_CHECK_GATE_MAP)
+    mapping: dict[tuple[str, ...], tuple[str, ...]] = {
+        (k,) if isinstance(k, str) else k: v for k, v in CI_CHECK_GATE_MAP.items()
+    }
     extra = (cfg or {}).get("ci_check_map")
     if isinstance(extra, dict):
         for k, v in extra.items():
             if isinstance(k, str) and isinstance(v, (list, tuple)):
-                mapping[k] = tuple(str(g) for g in v if str(g).strip())
+                mapping[(k,)] = tuple(str(g) for g in v if str(g).strip())
     low_checks = {c.lower(): c for c in green_checks}
     reusable: dict[str, str] = {}
-    for check_pat, mapped_gates in mapping.items():
-        matched = check_pat if check_pat in green_checks else low_checks.get(check_pat.lower())
-        if not matched:
+    for check_names, mapped_gates in mapping.items():
+        if not check_names:
             continue
+        matched = [c if c in green_checks else low_checks.get(c.lower(), "") for c in check_names]
+        if not all(matched):
+            continue
+        label = " + ".join(matched)
         for g in mapped_gates:
-            reusable.setdefault(g, matched)
+            reusable.setdefault(g, label)
     return reusable
 
 
-def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int = DEFAULT_MAX_SLOTS) -> dict[str, Any]:
-    """Quick SSH reachability + slot-availability probe for multi-host pool selection."""
+def _probe_host_slot(
+    host: str, remote_root: str, pool: str = "", max_slots: int = DEFAULT_MAX_SLOTS,
+    needs_window_flag: bool = False,
+) -> dict[str, Any]:
+    """Quick reachability + eligibility + slot-availability probe for multi-host pool selection."""
     h = validate_host(host)
     cap = max(1, int(max_slots))
+    if tryout_worker.is_worker_host(h):
+        wid = tryout_worker.worker_id_of(h)
+        st = tryout_worker.server_read_status(tryout_root(), wid)
+        pending = tryout_worker.server_pending_count(tryout_root(), wid)
+        elig = tryout_worker.evaluate_worker_eligibility(
+            st, pool=pool, needs_window_flag=needs_window_flag, max_slots=cap, pending_jobs=pending,
+        )
+        return {"host": h, **elig}
     if h == "local":
         roots = [tryout_root()]
         rem_p = Path(remote_root).expanduser()
@@ -1420,74 +1734,105 @@ def _probe_host_slot(host: str, remote_root: str, pool: str = "", max_slots: int
             roots.append(rem_p)
         gui = Path(REMOTE_GUI_DIR).expanduser()  # one desktop for every root: counted once
         live = {d: p for rt in roots for p, d in _scan_lock_dirs(rt / "locks", gui) if not _reclaim_if_dead(d)}
-        active_n = sum(pool not in ("cpu", "gui") or p in ("", pool) for p in live.values())
-        return {"host": "local", "reachable": True, "busy": active_n >= cap}
-    dirs_expr = {"cpu": "(locks, locks/'cpu')", "gui": "(locks, gui)"}.get(pool, "(locks, locks/'cpu', gui)")
+        active_n = sum(pool not in ("cpu", "ios", "gui") or p in ("", pool) for p in live.values())
+        return {"host": "local", "reachable": True, "eligible": True, "busy": active_n >= cap, "any_busy": bool(live)}
+    dirs_expr = {"cpu": "(locks, locks/'cpu')", "ios": "(locks, locks/'ios')", "gui": "(locks, gui)"}.get(
+        pool, "(locks, locks/'cpu', locks/'ios', gui)")
     body = (
         "import json,os,shutil,time; from pathlib import Path;"
-        f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; now=time.time()\n"
+        f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; total=0; now=time.time()\n"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser()\n"
-        f"for base in {dirs_expr}:\n"
+        f"want=set({dirs_expr})\n"
+        "for base in (locks, locks/'cpu', locks/'ios', gui):\n"
         " for d in sorted(base.glob('slot-*.lock')) if base.is_dir() else []:\n"
-        "  meta=d/'meta.json'\n"
+        "  meta=d/'meta.json'; inc=0\n"
         "  try:\n"
         "   if not meta.exists():\n"
         "    if now-d.stat().st_mtime>30: shutil.rmtree(d,ignore_errors=True)\n"
-        "    else: live+=1\n"
-        "    continue\n"
-        "   pid=int(json.loads(meta.read_text()).get('pid') or 0)\n"
-        "   if pid>0: os.kill(pid,0); live+=1\n"
-        "   else: live+=1\n"
+        "    else: inc=1\n"
+        "   else:\n"
+        "    pid=int(json.loads(meta.read_text()).get('pid') or 0)\n"
+        "    if pid>0: os.kill(pid,0)\n"
+        "    inc=1\n"
         "  except FileNotFoundError:\n"
         "   continue\n"
         "  except ProcessLookupError:\n"
         "   shutil.rmtree(d,ignore_errors=True)\n"
         "  except Exception:\n"
-        "   live+=1\n"
-        f"print(json.dumps({{'ok':True,'busy':live>={cap},'active':live}}))"
+        "   inc=1\n"
+        "  if inc:\n"
+        "   total+=1\n"
+        "   if base in want: live+=1\n"
+        f"print(json.dumps({{'ok':True,'busy':live>={cap},'any_busy':total>0,'active':live}}))"
     )
     res = _remote_inline_py(h, body, timeout=8)
-    return {"host": h, "reachable": bool(res.get("ok")), "busy": bool(res.get("busy", True))}
+    ok = bool(res.get("ok"))
+    busy = bool(res.get("busy", True))
+    return {"host": h, "reachable": ok, "eligible": True, "busy": busy, "any_busy": bool(res.get("any_busy", busy))}
 
 
-def select_remote_host(hosts: list[str], cfg: dict[str, Any], pool: str = "") -> str:
-    """Pick the first reachable host with an available slot (else first reachable, else hosts[0])."""
+def _normalize_candidates(hosts: list[str], exclude: set[str] | frozenset[str] = frozenset()) -> list[str]:
     candidates: list[str] = []
     for raw in hosts:
         if not raw:
             continue
         h = validate_host(raw)
-        norm = "local" if h != "local" and _is_this_machine(h) else h
-        if norm not in candidates:
+        norm = "local" if h != "local" and not tryout_worker.is_worker_host(h) and _is_this_machine(h) else h
+        if norm not in candidates and norm not in exclude:
             candidates.append(norm)
+    return candidates
+
+
+def select_remote_host(
+    hosts: list[str], cfg: dict[str, Any], pool: str = "",
+    *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
+    candidates = _normalize_candidates(hosts, exclude=exclude)
     if not candidates:
         return "local"
-    if len(candidates) == 1:
+    if len(candidates) == 1 and not tryout_worker.is_worker_host(candidates[0]):
         return candidates[0]
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
     max_slots = int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
     probes: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
-        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, max_slots): h for h in candidates}
+        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, max_slots, needs_window): h for h in candidates}
         for fut in as_completed(futs):
             probes[futs[fut]] = fut.result()
+
+    def _eligible(info: dict[str, Any]) -> bool:
+        return bool(info.get("reachable")) and info.get("eligible", True) is not False
+
+    for pred in (
+        lambda i: _eligible(i) and not i.get("busy") and not i.get("any_busy", i.get("busy")),
+        lambda i: _eligible(i) and not i.get("busy"),
+        _eligible,
+    ):
+        for h in candidates:
+            if pred(probes.get(h) or {}):
+                return h
     for h in candidates:
-        info = probes.get(h) or {}
-        if info.get("reachable") and not info.get("busy"):
+        if not tryout_worker.is_worker_host(h):
             return h
-    for h in candidates:
-        if (probes.get(h) or {}).get("reachable"):
-            return h
-    return candidates[0]
+    return ""
 
 
 # ---- High-level plan & run orchestration ----
 
-def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "") -> dict[str, Any]:
+def make_plan(cwd: str | Path = ".", base: str = "origin/main", host: str = "", *, runnable: bool = False) -> dict[str, Any]:
+    """What this diff needs. `runnable` leaves out the make targets the repo doesn't have: running one only fails, and the
+    grade still asks for it (or for web_env.py's evidence). It asks make, so only for a checkout whose gates you run anyway."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
     files = verify_grade.diff_files_git(root, base=base)
     info = verify_grade.classify_diff(files)
+    info["tests_only"] = info["tests_only"] and not verify_grade.deletes_files(root, base)  # green gates can't miss a deleted test
+    if runnable and not {"swift", "macos"} & set(info["tiers"]):
+        have = verify_grade.repo_make_targets(root)
+        info["tests_only"] = info["tests_only"] and have >= set(info["required_gates"])  # no fast-track past a test nothing runs
+        info["required_gates"] = [g for g in info["required_gates"] if g in have]
+        info["needs_mac"] = any(g in MAC_ONLY_GATES for g in info["required_gates"])
     # A configured host takes the Mac-only gates even on a Mac: agents on a laptop must not launch the app there.
     chosen = _resolve_host(host, cfg, bool(info["needs_mac"]))
     sc = lifestage.scenarios_for({"path": str(root)})
@@ -1555,7 +1900,7 @@ def _record_tryout_result(record_target: str, sha: str, tier: str, chosen_host: 
         workspace=workspace, required_gates=src.get("required_gates") or bundle.get("required_gates"),
         required_scenarios=bundle.get("required_scenarios") or (),
         revision_verified=bundle.get("revision_verified", True) is True,
-        docs_fasttrack=bool(grade_rep and grade_rep.get("docs_fasttrack") is True),  # grade_bundle's own, in this process
+        docs_fasttrack=(grade_rep or {}).get("docs_fasttrack") or False,  # grade_bundle's own, in this process
     )
 
 
@@ -1583,6 +1928,14 @@ def _needs_mac_runner(gates: list[str], want_screenshots: bool, want_fuzz: bool)
     return any(g in MAC_ONLY_GATES for g in gates) or want_screenshots or want_fuzz
 
 
+def _pool_for_gates(gates: list[str], want_screenshots: bool, want_fuzz: bool) -> str:
+    if want_screenshots or want_fuzz or any(g in GUI_REMOTE_GATES for g in gates):
+        return "gui"
+    if IOS_REMOTE_GATES.intersection(gates):
+        return "ios"
+    return "cpu"
+
+
 def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
                    gates_override: list[str] | None, gates: list[str],
                    want_screenshots: bool, want_fuzz: bool) -> str:
@@ -1590,9 +1943,15 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     if host:
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
     hosts = configured_hosts(cfg)
-    if gates_need_mac and len(hosts) > 1:
-        pool = "gui" if (want_screenshots or want_fuzz or any(g in GUI_REMOTE_GATES for g in gates)) else "cpu"
-        return select_remote_host(hosts, cfg, pool=pool)
+    has_workers = any(tryout_worker.is_worker_host(h) for h in hosts)
+    if gates_need_mac and (len(hosts) > 1 or has_workers):
+        pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
+        if has_workers:
+            win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
+            picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
+        else:
+            picked = select_remote_host(hosts, cfg, pool=pool)
+        return picked or "local"
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
     if gates_need_mac and plan["host"] == "local":
@@ -1600,11 +1959,62 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     return validate_host(plan["host"])
 
 
+def _select_windowless_split_host(
+    primary_host: str, hosts: list[str], cfg: dict[str, Any], wl_gates: list[str],
+) -> str | None:
+    """When a mixed Mac run has independent windowless gates (`test-ios`, `test-webkit`), offload them to an idle second host."""
+    if not wl_gates or len(hosts) < 2:
+        return None
+    others = [h for h in _normalize_candidates(hosts, exclude={primary_host}) if h != "local"]
+    if not others:
+        return None
+    pool = _pool_for_gates(wl_gates, False, False)
+    remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
+    max_slots = int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
+    for h in others:
+        info = _probe_host_slot(h, remote_root, pool, max_slots, False)
+        if info.get("reachable") and info.get("eligible", True) and not info.get("busy"):
+            return h
+    return None
+
+
+def _execute_remote_mac(
+    chosen_host: str, hosts: list[str], root: Path, local_out: Path, gates: list[str], tier: str,
+    remote_root: str, cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
+    fail_fast: bool, split_pools: bool, ssh_to: int, slot_wait: int | None,
+    eff_budget: float | None, allow_failover: bool,
+) -> dict[str, Any]:
+    """Run Mac gates remotely with optional split of independent windowless gates and automatic host failover."""
+    win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
+    wl_indep = [g for g in gates if g in tryout_worker.INDEPENDENT_WINDOWLESS_MAC_GATES]
+    rest = [g for g in gates if g not in tryout_worker.INDEPENDENT_WINDOWLESS_MAC_GATES]
+    split_host = _select_windowless_split_host(chosen_host, hosts, cfg, wl_indep) if (allow_failover and win_needed and wl_indep and (rest or want_screenshots or want_fuzz)) else None
+    if split_host:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_main = ex.submit(
+                _run_remote_with_failover, chosen_host, hosts, root, local_out, rest, tier,
+                remote_root, cfg, want_fuzz, want_screenshots, fail_fast=fail_fast, split_pools=split_pools,
+                ssh_timeout=ssh_to, slot_wait_secs=slot_wait, budget_secs=eff_budget, allow_failover=allow_failover,
+            )
+            f_wl = ex.submit(
+                _run_remote_with_failover, split_host, hosts, root, local_out / "wl", wl_indep, tier,
+                remote_root, cfg, False, False, fail_fast=fail_fast, split_pools=split_pools,
+                ssh_timeout=ssh_to, slot_wait_secs=slot_wait, budget_secs=eff_budget, allow_failover=allow_failover,
+            )
+            return _merge_bundles(f_main.result(), f_wl.result(), tier, f"{chosen_host}+{split_host}")
+    return _run_remote_with_failover(
+        chosen_host, hosts, root, local_out, gates, tier, remote_root, cfg, want_fuzz, want_screenshots,
+        fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_to, slot_wait_secs=slot_wait,
+        budget_secs=eff_budget, allow_failover=allow_failover,
+    )
+
+
 def _execute_pending_gates(
     chosen_host: str, root: Path, local_out: Path, pending: list[str], tier: str,
     remote_root: str, cfg: dict[str, Any], gates_override: list[str] | None,
     want_fuzz: bool, want_screenshots: bool, fail_fast: bool,
     had_mac_gates: bool = False, budget_secs: float | None = None,
+    explicit_host: bool = False,
 ) -> dict[str, Any]:
     local_slots = int(cfg.get("local_max_slots") or default_local_max_slots())
     min_free = float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB)
@@ -1615,11 +2025,13 @@ def _execute_pending_gates(
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
-    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200
+    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
+    if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
+        ssh_to += slot_wait or IOS_WAIT_SECS  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
-        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - GUI_REMOTE_GATES)
+        other_pool = gates_override is not None and bool(set(pending) - CPU_REMOTE_GATES - IOS_REMOTE_GATES - GUI_REMOTE_GATES)
         pools = int(cpu_pool) + int(other_pool) if split_pools else 1
         ssh_to += (slot_wait or GUI_WAIT_SECS) + pools * (slot_wait or DEFAULT_SLOT_WAIT_SECS)
     if not pending and not want_screenshots and not want_fuzz:
@@ -1635,6 +2047,8 @@ def _execute_pending_gates(
         if _needs_mac_runner(pending, want_screenshots, want_fuzz) and sys.platform != "darwin" and not configured_hosts(cfg):
             bundle.setdefault("unproven", []).append("macOS verification host not configured (set tryout.host or --host <mac-host>)")
         return bundle
+    hosts = configured_hosts(cfg)
+    allow_failover = not explicit_host and len(hosts) > 1
     loc_gates = [g for g in pending if g not in MAC_ONLY_GATES]
     rem_gates = [g for g in pending if g in MAC_ONLY_GATES]
     split_hybrid = gates_override is None and bool(loc_gates) and (
@@ -1649,22 +2063,21 @@ def _execute_pending_gates(
                 slot_wait_secs=slot_wait, gate_timeout=gate_to, budget_secs=eff_budget,
             )
             f_rem = ex.submit(
-                _run_remote_tryout, chosen_host, root, local_out, rem_gates, tier,
-                remote_root, cfg, want_fuzz, want_screenshots, fail_fast=fail_fast, split_pools=split_pools,
-                ssh_timeout=ssh_to, slot_wait_secs=slot_wait,
-                budget_secs=eff_budget,
+                _execute_remote_mac, chosen_host, hosts, root, local_out, rem_gates, tier,
+                remote_root, cfg, want_fuzz, want_screenshots, fail_fast, split_pools,
+                ssh_to, slot_wait, eff_budget, allow_failover,
             )
-            return _merge_bundles(f_loc.result(), f_rem.result(), tier, chosen_host)
+            rem_b = f_rem.result()
+            return _merge_bundles(f_loc.result(), rem_b, tier, str(rem_b.get("runner") or chosen_host))
     if gates_override is None and loc_gates and not rem_gates and not want_screenshots and not want_fuzz:
         return exec_local(
             cwd=root, out_dir=local_out, gates=loc_gates, tier=tier, slot_dir=tryout_root() / "locks",
             max_slots=local_slots, min_free_gb=min_free, gc_hours=gc_hours, runner_label="local",
             fail_fast=fail_fast, slot_wait_secs=slot_wait, gate_timeout=gate_to, budget_secs=eff_budget,
         )
-    return _run_remote_tryout(
-        chosen_host, root, local_out, pending, tier, remote_root, cfg, want_fuzz, want_screenshots,
-        fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_to,
-        slot_wait_secs=slot_wait, budget_secs=eff_budget,
+    return _execute_remote_mac(
+        chosen_host, hosts, root, local_out, pending, tier, remote_root, cfg, want_fuzz, want_screenshots,
+        fail_fast, split_pools, ssh_to, slot_wait, eff_budget, allow_failover,
     )
 
 
@@ -1690,9 +2103,10 @@ def _merge_cached_into_bundle(
     return bundle
 
 
-def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str) -> list[dict[str, Any]]:
+def _named_local_checks(root: Path, gates: list[str], host: str, record_target: str, base: str = "") -> list[dict[str, Any]]:
+    """The trusted Local Checks to run: the ones `gates` names, or with `base` (nobody named any) all this diff calls for."""
     names = [g for g in gates if g not in GATE_CMDS]
-    if not names:
+    if not names and (not base or host not in ("", "local")):
         return []
     import audit  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
@@ -1702,6 +2116,9 @@ def _named_local_checks(root: Path, gates: list[str], host: str, record_target: 
     info = local_gates.declared(project, root)
     if info["invalid"]:
         raise ValueError(f"invalid trusted Local Checks declaration: {local_gates.sanitize(info['invalid'][0])}")
+    if not names:
+        files = local_gates.touched(root, base.removeprefix("origin/"))
+        return [g for g in info["gates"] if g["name"] not in gates and local_gates.applies(g, files, "verify")]
     by_name = {g["name"]: g for g in info["gates"]}
     unknown = [g for g in names if g not in by_name]
     if unknown:
@@ -1749,12 +2166,12 @@ def run_tryout(
     """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
     cfg = load_config(root)
-    plan = make_plan(root, base=base, host=host)
+    plan = make_plan(root, base=base, host=host, runnable=True)
     tier = plan["tier"] if tier_override == "auto" else tier_override
     gates = list(gates_override) if gates_override is not None else list(plan["required_gates"])
     if want_fuzz and "bughunt-fuzz" not in gates:
         gates.append("bughunt-fuzz")
-    local_checks = _named_local_checks(root, gates, host, record_target)
+    local_checks = _named_local_checks(root, gates, host, record_target, base if gates_override is None else "")
     built_in = [g for g in gates if g in GATE_CMDS]
     deadline = time.monotonic() + budget_secs if budget_secs is not None else None
     sha = plan["sha"] or "working"
@@ -1775,6 +2192,7 @@ def run_tryout(
             chosen_host, root, local_out, pending, tier, remote_root, cfg,
             gates_override, False, want_screenshots, eff_fail_fast,
             had_mac_gates=had_mac_gates, budget_secs=budget_secs,
+            explicit_host=bool(host),
         )
     after_tree, after_base = _tree_and_base(root, base)
     unchanged = bool(tree_hash and (tree_hash, base_sha) == (after_tree, after_base) and _git_head(root) == sha)
@@ -1789,7 +2207,7 @@ def run_tryout(
         _append_local_checks(bundle, root, local_checks, sha, base, remaining)
         unchanged = unchanged and _tree_and_base(root, base) == (tree_hash, base_sha) and _git_head(root) == sha
     if require:
-        _require_gates(bundle, gates, want_screenshots=want_screenshots)
+        _require_gates(bundle, gates or [g["name"] for g in local_checks], want_screenshots=want_screenshots)
     bundle["required_gates"] = [*plan["required_gates"], *(g["name"] for g in local_checks)]
 
     bundle["goal"] = goal
@@ -1799,6 +2217,8 @@ def run_tryout(
     bundle["diff_files"] = plan["files"]
     if "pure_docs" in plan:
         bundle["pure_docs"] = bool(plan["pure_docs"])
+    if "tests_only" in plan:
+        bundle["tests_only"] = bool(plan["tests_only"])
     if "file_count" in plan:
         bundle["file_count"] = int(plan["file_count"])
     if plan["scenarios"]:
@@ -1927,6 +2347,7 @@ def _run_remote_tryout(
     if not isinstance(res.get("telemetry"), dict):
         res["telemetry"] = {}
     res["telemetry"]["sync_complete"] = synced.get("complete")
+    res["telemetry"]["ssh_rc"] = p.returncode
     if not isinstance(res.get("gates"), list):
         res["gates"] = []
     if p.returncode == 124 and eff_budget is not None:
@@ -1947,6 +2368,263 @@ def _run_remote_tryout(
     res.setdefault("tier", tier)
     res.setdefault("runner", host)
     return res
+
+
+ALLOWED_REROUTE_REASONS = frozenset({
+    "window_ended", "disabled", "unplugged", "screen_locked", "host_dropped",
+    "worker_dropped_job", "worker_fetch_failed", "worker_error",
+    "artifact_upload_failed", "sensor_error", "cancelled", "unknown",
+})
+
+
+def _unpack_worker_artifacts(jdir: Path, local_out: Path, res: dict[str, Any], *, want_screenshots: bool = False) -> None:
+    raw_shots = [str(s) for s in (res.get("screenshots") or ()) if str(s)]
+    art_path = jdir / "artifacts.tar.gz"
+    artifact_err = False
+    if art_path.is_file():
+        try:
+            tryout_worker.safe_extract_tar(
+                art_path.read_bytes(), local_out,
+                allow_symlinks=False, max_bytes=tryout_worker.MAX_ARTIFACT_BYTES,
+            )
+        except Exception:  # noqa: BLE001 - corrupt or unsafe artifact archive fails closed
+            artifact_err = True
+    unpacked = [
+        str(local_out / "screenshots" / Path(s).name)
+        for s in raw_shots
+        if (local_out / "screenshots" / Path(s).name).is_file()
+    ]
+    res["screenshots"] = unpacked
+    missing_shots = (bool(raw_shots) and len(unpacked) < len(raw_shots)) or artifact_err
+    missing_expected = want_screenshots and not res.get("reroute_reason") and bool(res.get("ok")) and not unpacked
+    if missing_shots or missing_expected:
+        unp = list(res.get("unproven") or ())
+        unp.append("worker screenshot artifacts missing or corrupt")
+        res["unproven"] = unp
+        res["ok"] = False
+        if want_screenshots and not res.get("reroute_reason"):
+            res["reroute_reason"] = "artifact_upload_failed"
+            res["reroute_screenshots"] = True
+
+
+def _worker_drop_result(
+    host: str, tier: str, gates: list[str], want_screenshots: bool, want_fuzz: bool,
+    reason: str, detail: str,
+) -> dict[str, Any]:
+    return {
+        "ok": False, "tier": tier, "runner": host, "gates": [], "screenshots": [],
+        "defects": [], "unproven": [detail], "telemetry": {"worker_reason": reason},
+        "reroute_reason": reason, "reroute_gates": list(gates),
+        "reroute_screenshots": want_screenshots, "reroute_fuzz": want_fuzz,
+    }
+
+
+def _poll_worker_job(
+    host: str, wid: str, jid: str, tier: str, gates: list[str],
+    want_screenshots: bool, want_fuzz: bool, deadline: float | None,
+    *, poll_secs: float = 0.5, claim_timeout: float = tryout_worker.WORKER_CLAIM_TIMEOUT,
+    stale_secs: float = tryout_worker.WORKER_STALE_SECS,
+    lease_grace: float = tryout_worker.WORKER_LEASE_GRACE,
+) -> dict[str, Any]:
+    root = tryout_root()
+    jdir = tryout_worker.job_dir(root, wid, jid)
+    enqueued_m = time.monotonic()
+    while True:
+        res_file = jdir / "result.json"
+        if res_file.is_file():
+            parsed = state_io.read_json(res_file, None)
+            if isinstance(parsed, dict):
+                return parsed
+        if deadline is not None and time.monotonic() >= deadline:
+            tryout_worker.server_cancel_job(root, wid, jid, "budget_exceeded")
+            return {"ok": False, "tier": tier, "runner": host, "gates": [], "screenshots": [],
+                    "defects": [], "unproven": ["worker tryout budget exceeded"],
+                    "telemetry": {"budget_exceeded": True}}
+        meta = state_io.read_json(jdir / "job.json", {})
+        status_now = tryout_worker.server_read_status(root, wid)
+        now_t = time.time()
+        fresh, _ = tryout_worker._server_ts_fresh(status_now or {}, now_t, stale_secs) if isinstance(status_now, dict) else (False, 0.0)
+        if not fresh:
+            tryout_worker.server_cancel_job(root, wid, jid, "host_dropped")
+            return _worker_drop_result(host, tier, gates, want_screenshots, want_fuzz, "host_dropped", f"worker {host} dropped off mid-job")
+        if isinstance(meta, dict):
+            st_name = meta.get("status")
+            if st_name == "pending":
+                if (status_now or {}).get("enabled") is not True:
+                    tryout_worker.server_cancel_job(root, wid, jid, "disabled")
+                    return _worker_drop_result(host, tier, gates, want_screenshots, want_fuzz, "disabled", f"worker {host} disabled before claim")
+                if (time.monotonic() - enqueued_m) >= claim_timeout:
+                    tryout_worker.server_cancel_job(root, wid, jid, "host_dropped")
+                    return _worker_drop_result(host, tier, gates, want_screenshots, want_fuzz, "host_dropped", f"worker {host} did not claim job within {int(claim_timeout)}s")
+            elif st_name == "claimed" and isinstance(status_now, dict) and isinstance(status_now.get("active_jobs"), list):
+                claimed_at = tryout_worker.safe_float(meta.get("claimed_at"), 0.0) or 0.0
+                srv_ts = tryout_worker.safe_float(status_now.get("server_ts"), 0.0) or 0.0
+                if claimed_at > 0 and (srv_ts - claimed_at) >= lease_grace and jid not in status_now["active_jobs"] and not res_file.is_file():
+                    tryout_worker.server_cancel_job(root, wid, jid, "worker_dropped_job")
+                    return _worker_drop_result(host, tier, gates, want_screenshots, want_fuzz, "worker_dropped_job", f"worker {host} stopped reporting claimed job {jid}")
+        time.sleep(poll_secs)
+
+
+def _run_worker_tryout(
+    host: str, root: Path, local_out: Path, gates: list[str], tier: str,
+    cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
+    fail_fast: bool = True, split_pools: bool = True,
+    ssh_timeout: int = 1200, slot_wait_secs: int | None = None,
+    budget_secs: float | None = None,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    wid = tryout_worker.worker_id_of(host)
+    ws_root = Path(os.path.realpath(str(root)))
+    files = _collect_sync_files(ws_root)
+    tracked = subprocess.run(["git", "-C", str(ws_root), "ls-files", "--cached", "-z"], capture_output=True, text=True, timeout=30)
+    complete = tracked.returncode == 0 and {Path(f) for f in tracked.stdout.split("\0") if f} <= set(files)
+    tar_bytes = _tar_bytes(ws_root, files)
+    jid = _run_id(ws_root)
+    eff_budget = _finite_budget(budget_secs)
+    hard_deadline = (t0 + eff_budget) if eff_budget is not None else (t0 + max(60, ssh_timeout))
+    worker_budget: float | None = None
+    if eff_budget is not None:
+        rem_now = max(1.0, hard_deadline - time.monotonic())
+        margin = min(15.0, max(1.0, eff_budget * 0.2)) if rem_now > 5.0 else 0.0
+        worker_budget = max(1.0, rem_now - margin)
+    spec = {
+        "job_id": jid, "tier": tier, "gates": list(gates),
+        "want_fuzz": want_fuzz, "want_screenshots": want_screenshots,
+        "needs_window": tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz),
+        "fail_fast": fail_fast, "split_pools": split_pools,
+        "max_slots": int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS),
+        "min_free_gb": float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB),
+        "gc_hours": float(cfg.get("gc_hours") or DEFAULT_GC_HOURS),
+        "slot_wait_secs": slot_wait_secs, "budget_secs": worker_budget,
+        "runner_label": host,
+    }
+    tryout_worker.server_enqueue_job(tryout_root(), wid, spec, tar_bytes)
+    try:
+        res = _poll_worker_job(host, wid, jid, tier, gates, want_screenshots, want_fuzz, hard_deadline)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            tryout_worker.server_cancel_job(tryout_root(), wid, jid, "cancelled")
+        raise
+    if not isinstance(res.get("telemetry"), dict):
+        res["telemetry"] = {}
+    res["telemetry"]["sync_complete"] = complete
+    res.setdefault("tier", tier)
+    res.setdefault("runner", host)
+    _unpack_worker_artifacts(tryout_worker.job_dir(tryout_root(), wid, jid), local_out, res, want_screenshots=want_screenshots)
+    return res
+
+
+def _reroute_info(res: dict[str, Any], gates: list[str], want_screenshots: bool, want_fuzz: bool) -> tuple[str, list[str], bool, bool]:
+    reason = str(res.get("reroute_reason") or "").strip()
+    if reason:
+        rem_g = [str(g) for g in (res.get("reroute_gates") or ()) if str(g).strip()]
+        return reason, rem_g, bool(res.get("reroute_screenshots")), bool(res.get("reroute_fuzz"))
+    raw_tel = res.get("telemetry")
+    tel: dict[str, Any] = raw_tel if isinstance(raw_tel, dict) else {}
+    if not res.get("ok") and not res.get("defects") and (tel.get("sync_ok") is False or tel.get("ssh_rc") == 255):
+        done = {str(g.get("name") or "") for g in (res.get("gates") or ()) if isinstance(g, dict) and not g.get("aborted")}
+        rem_g = [g for g in gates if g not in done]
+        shots_done = tel.get("screenshots_complete") is True
+        return "host_dropped", rem_g, want_screenshots and not shots_done, want_fuzz and ("bughunt-fuzz" in rem_g)
+    return "", [], False, False
+
+
+def _merge_failover_bundles(
+    prev: dict[str, Any], nxt: dict[str, Any], tier: str, prev_host: str, reason: str,
+) -> dict[str, Any]:
+    nxt_names = {str(g.get("name") or "") for g in (nxt.get("gates") or ()) if isinstance(g, dict)}
+    prev_kept = [
+        g for g in (prev.get("gates") or ())
+        if isinstance(g, dict) and not g.get("aborted") and str(g.get("name") or "") not in nxt_names
+    ]
+    gates = [*prev_kept, *(nxt.get("gates") or ())]
+    nxt_reran_shots = bool(prev.get("reroute_screenshots")) or bool(nxt.get("screenshots"))
+    prev_shots = [] if nxt_reran_shots else list(prev.get("screenshots") or ())
+    shots = [*prev_shots, *(nxt.get("screenshots") or ())]
+    prev_defects = [
+        d for d in (prev.get("defects") or ())
+        if not any(f"`{n}`" in str(d) for n in nxt_names)
+    ]
+    defects = [*prev_defects, *(nxt.get("defects") or ())]
+    drop_unp = ("screenshots cancelled", "dropped off mid-job", "disabled before claim",
+                "did not claim job", "stopped reporting claimed job", "worker failed to fetch",
+                "worker execution error", "worker artifact upload failed", "worker screenshot artifacts missing")
+    prev_unp = [u for u in (prev.get("unproven") or ()) if not any(tok in str(u) for tok in drop_unp)]
+    unproven = [*prev_unp, *(nxt.get("unproven") or ())]
+    tel = {**(prev.get("telemetry") or {}), **(nxt.get("telemetry") or {})}
+    tel["gates_passed"] = sum(1 for g in gates if g.get("ok"))
+    tel["gates_failed"] = sum(1 for g in gates if not g.get("ok"))
+    tel["rerouted_from"] = prev_host
+    tel["reroute_reason"] = reason
+    runner = f"{prev_host}->{nxt.get('runner', '')}" if prev_kept else str(nxt.get("runner") or "")
+    ok = bool(nxt.get("ok")) and all(g.get("ok") for g in gates) and not defects and not tel.get("budget_exceeded")
+    return {
+        "ok": ok, "tier": tier, "runner": runner, "gates": gates, "screenshots": shots,
+        "defects": defects, "unproven": unproven, "telemetry": tel, "ts": int(time.time()),
+    }
+
+
+def _run_remote_with_failover(
+    chosen_host: str, hosts: list[str], root: Path, local_out: Path, gates: list[str], tier: str,
+    remote_root: str, cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
+    fail_fast: bool = True, split_pools: bool = True,
+    ssh_timeout: int = 1200, slot_wait_secs: int | None = None,
+    budget_secs: float | None = None, allow_failover: bool = True,
+) -> dict[str, Any]:
+    eff_budget = _finite_budget(budget_secs)
+    hard_deadline = (time.monotonic() + eff_budget) if eff_budget is not None else None
+
+    def _rem_budget() -> float | None:
+        if hard_deadline is None:
+            return None
+        return max(0.0, hard_deadline - time.monotonic())
+
+    def _dispatch(target: str, cur_gates: list[str], cur_fuzz: bool, cur_shots: bool, cur_budget: float | None) -> dict[str, Any]:
+        if target == "local":
+            local_slots = int(cfg.get("local_max_slots") or default_local_max_slots())
+            min_free = float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB)
+            gc_hours = float(cfg.get("gc_hours") or DEFAULT_GC_HOURS)
+            return exec_local(
+                cwd=root, out_dir=local_out, gates=cur_gates, tier=tier, slot_dir=tryout_root() / "locks",
+                max_slots=local_slots, min_free_gb=min_free, want_fuzz=cur_fuzz, want_screenshots=cur_shots,
+                gc_hours=gc_hours, runner_label="local", fail_fast=fail_fast, split_pools=split_pools,
+                slot_wait_secs=slot_wait_secs, budget_secs=cur_budget,
+            )
+        if tryout_worker.is_worker_host(target):
+            return _run_worker_tryout(
+                target, root, local_out, cur_gates, tier, cfg, cur_fuzz, cur_shots,
+                fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout,
+                slot_wait_secs=slot_wait_secs, budget_secs=cur_budget,
+            )
+        return _run_remote_tryout(
+            target, root, local_out, cur_gates, tier, remote_root, cfg, cur_fuzz, cur_shots,
+            fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout,
+            slot_wait_secs=slot_wait_secs, budget_secs=cur_budget,
+        )
+
+    res = _dispatch(chosen_host, gates, want_fuzz, want_screenshots, _rem_budget())
+    if not allow_failover:
+        return res
+    reason, rem_gates, rem_shots, rem_fuzz = _reroute_info(res, gates, want_screenshots, want_fuzz)
+    if not reason or (not rem_gates and not rem_shots and not rem_fuzz):
+        return res
+    rem_b = _rem_budget()
+    if hard_deadline is not None and (rem_b is None or rem_b <= 1.0):
+        tel = {**(res.get("telemetry") or {}), "budget_exceeded": True}
+        return {**res, "ok": False, "telemetry": tel}
+    tried = {chosen_host}
+    rem_pool = _pool_for_gates(rem_gates, rem_shots, rem_fuzz)
+    rem_win = tryout_worker.needs_window(rem_gates, want_screenshots=rem_shots, want_fuzz=rem_fuzz)
+    candidates = _normalize_candidates(hosts, exclude=tried)
+    if not candidates:
+        return res
+    fallback = select_remote_host(candidates, cfg, pool=rem_pool, needs_window=rem_win)
+    if not fallback or fallback in tried:
+        return res
+    safe_reason = reason if reason in ALLOWED_REROUTE_REASONS else "unknown"
+    diag.event("tryout", op="reroute", reason=safe_reason)
+    nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
+    return _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1981,7 +2659,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cwd", default=".")
     p_run.add_argument("--host", default="")
     p_run.add_argument("--base", default="origin/main")
-    p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "swift", "macos", "full", "docs"))
+    p_run.add_argument("--tier", default="auto", choices=("auto", "python", "web", "ios", "swift", "macos", "full", "docs"))
     p_run.add_argument("--gates", default=None, help="Comma-separated gate names (overrides diff-inferred gates)")
     p_run.add_argument("--fuzz", action="store_true", help="Include short bughunt fuzz soak on macOS")
     p_run.add_argument("--screenshots", action="store_true", help="Capture light/dark --uitest screenshots on macOS")
@@ -1998,6 +2676,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--json", action="store_true")
 
     sub.add_parser("_ci-ui")
+    p_wk = sub.add_parser("wake-schedule", help="Show the one-time sudo pmset command to wake a Mac before 03:00")
+    p_wk.add_argument("--json", action="store_true")
+
+    p_wr = sub.add_parser("_worker")
+    p_wr.add_argument("action", choices=("heartbeat", "claim", "fetch", "upload-artifacts", "finish"))
+    p_wr.add_argument("--id", dest="worker_id", required=True)
+    p_wr.add_argument("--job", dest="job_id", default="")
+    p_wr.add_argument("--sha256", dest="sha256", default="")
+
     p_ex = sub.add_parser("_exec-local")
     p_ex.add_argument("--cwd", required=True)
     p_ex.add_argument("--out", required=True)
@@ -2056,7 +2743,7 @@ def _ci_ui() -> int:
     folder = Path(REMOTE_GUI_DIR).expanduser()
     print("Waiting for the native test desktop")
     with acquire_slot(folder, wait_secs=GUI_WAIT_SECS, label=f"ci-{os.getpid()}", first=True):
-        for suffix, timeout in (("", 420), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)):
+        for suffix, timeout in CI_UI_SECS.items():
             suite = f"tests/test_uitest{suffix}.py"
             print(f"Running {suite}")
             rc, _, _, timed_out = run_in_group([sys.executable, "-u", suite], timeout=timeout, stream=True)
@@ -2065,6 +2752,29 @@ def _ci_ui() -> int:
             if rc:
                 return rc
     return 0
+
+
+def _handle_worker_cli(a: argparse.Namespace) -> int:
+    root = tryout_root()
+    act = a.action
+    if act == "fetch":
+        data = tryout_worker.server_fetch_source(root, a.worker_id, a.job_id)
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        return 0
+    if act == "upload-artifacts":
+        data = sys.stdin.buffer.read()
+        res = tryout_worker.server_store_artifacts(root, a.worker_id, a.job_id, data, expected_sha256=a.sha256)
+    elif act == "heartbeat":
+        payload = json.loads(sys.stdin.read() or "{}")
+        res = tryout_worker.server_heartbeat(root, a.worker_id, payload if isinstance(payload, dict) else {})
+    elif act == "claim":
+        res = tryout_worker.server_claim_job(root, a.worker_id, a.job_id)
+    else:
+        payload = json.loads(sys.stdin.read() or "{}")
+        res = tryout_worker.server_finish_job(root, a.worker_id, a.job_id, payload if isinstance(payload, dict) else {})
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2076,14 +2786,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "_ci-ui":
             return _ci_ui()
-        if a.cmd == "doctor":
+        if a.cmd == "_worker":
+            return _handle_worker_cli(a)
+        if a.cmd == "wake-schedule":
+            res = tryout_worker.wake_schedule_info()
+        elif a.cmd == "doctor":
             res = remote_doctor(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], min_free_gb=a.min_free_gb, remote_root=cfg["remote_root"])
         elif a.cmd == "status":
             res = remote_status(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], remote_root=cfg["remote_root"])
         elif a.cmd == "gc":
             res = remote_gc(a.host or (configured_hosts(cfg)[:1] or ["local"])[0], max_age_hours=a.max_age_hours, remote_root=cfg["remote_root"])
         elif a.cmd == "plan":
-            res = make_plan(a.cwd, base=a.base, host=a.host)
+            res = make_plan(a.cwd, base=a.base, host=a.host, runnable=True)
         elif a.cmd == "_exec-local":
             gates = [g.strip() for g in a.gates.split(",") if g.strip()]
             env_split = os.environ.get("GREENLIGHT_TRYOUT_SPLIT_POOLS") == "1"
@@ -2098,14 +2812,15 @@ def main(argv: list[str] | None = None) -> int:
                     val = float(os.environ["GREENLIGHT_TRYOUT_BUDGET_SECS"])
                     if math.isfinite(val):
                         env_budget = max(1.0, val)
-            res = exec_local(
-                Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
-                max_slots=a.max_slots, min_free_gb=a.min_free_gb,
-                want_fuzz=a.fuzz, want_screenshots=a.screenshots,
-                gc_hours=a.gc_hours, runner_label=a.runner_label,
-                fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
-                slot_wait_secs=env_wait, budget_secs=env_budget,
-            )
+            with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                res = exec_local(
+                    Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
+                    max_slots=a.max_slots, min_free_gb=a.min_free_gb,
+                    want_fuzz=a.fuzz, want_screenshots=a.screenshots,
+                    gc_hours=a.gc_hours, runner_label=a.runner_label,
+                    fail_fast=a.fail_fast and env_ff, split_pools=a.split_pools or env_split,
+                    slot_wait_secs=env_wait, budget_secs=env_budget,
+                )
         else:
             gates_ov = _parse_gates_override(a.gates)
             res = run_tryout(

@@ -11,12 +11,15 @@ extension Voice {
         r.shouldReportPartialResults = true
         if rec?.supportsOnDeviceRecognition == true { r.requiresOnDeviceRecognition = true }
         request = r
-        heard = ""
-        task = rec?.recognitionTask(with: r) { [weak self] res, err in
+        heard = ""; words = Transcript()
+        guard let rec else { return deaf("macOS has no English speech recognizer") }
+        let asked = Date()
+        task = rec.recognitionTask(with: r) { [weak self] res, err in
             DispatchQueue.main.async {
                 guard let self, self.on, self.request === r else { return }
-                if let res { self.partial(res.bestTranscription.formattedString) }
+                if let res { self.recognized(res.bestTranscription.formattedString, ends: res.speechRecognitionMetadata != nil || res.isFinal) }
                 guard err != nil || res?.isFinal == true else { return }
+                if let err, self.keepsFailing(after: Date().timeIntervalSince(asked)) { return self.deaf(err.localizedDescription) }
                 if !self.heard.isEmpty { self.turn() }
                 else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
@@ -26,6 +29,26 @@ extension Voice {
                 }
             }
         }
+    }
+
+    /// A result from Apple's recognizer: a pause ends an utterance, and the results after it hold only the next one, so they're added
+    /// up. Not while Chief talks: those are its echo, and cutting in is judged on the utterance you cut in with.
+    func recognized(_ t: String, ends: Bool) {
+        if speaking > 0 { words = Transcript() }
+        words.add(t, ends: ends)
+        partial(words.text)
+    }
+
+    /// Whether recognition has failed within a second of starting ten times in a row: it isn't "no speech yet", it can't work.
+    func keepsFailing(after secs: Double) -> Bool {
+        quickFails = secs < 1 ? quickFails + 1 : 0
+        return quickFails >= 10
+    }
+
+    /// Apple's recognizer can't work: voice mode stops and says so, instead of showing Listening and hearing nothing.
+    func deaf(_ why: String) {
+        core?.msgs.append(Msg(.note, "Voice mode stopped: macOS's speech recognition isn't working (\(why)). Check that Dictation is on in System Settings → Keyboard, then start voice mode again."))
+        stopAll()
     }
 
     func partial(_ t: String) {
@@ -250,7 +273,7 @@ extension Voice {
         pushVoiceFX(force: true, thinking: false)
         // Live backends (GPT-Live / Gemini Live) can only speak inside an active user-initiated readCall, never unsolicited.
         if !isLive, !sp.isEmpty {
-            sentences(sp + "\n", from: 0).said.forEach { say(forEar($0)) }
+            sentences(sp + "\n", from: 0).said.forEach { say(forEar($0), own: true) }
         }
     }
 

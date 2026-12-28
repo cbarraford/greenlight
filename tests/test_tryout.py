@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -374,6 +375,114 @@ def _make_png_filtered(path: Path, w: int, h: int, color_type: int, filter_type:
     return path
 
 
+def test_a_plan_for_every_source_tree_names_only_gates_tryout_runs(isolated_env, tmp_path):
+    """A gate tryout doesn't know fails the whole run with "unknown gate" before anything starts."""
+    _, _, tryout, *_ = isolated_env
+    repo = tmp_path / "trees"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    for f in ("app/Sources/Tokens.swift", "app/dashboard.html", "scripts/x.py", "ios/Greenlight/API.swift", "ios/GreenlightUITests/Pair.swift"):
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text("x\n")
+    plan = tryout.make_plan(repo, base="HEAD")
+    assert plan["tier"] == "full" and "test-ios" in plan["required_gates"]
+    assert set(plan["required_gates"]) <= set(tryout.GATE_CMDS)
+    assert "test-ios" in tryout.MAC_ONLY_GATES and "test-ios" in tryout.IOS_REMOTE_GATES  # sent to the Mac, off its desktop
+    assert tryout._build_parser().parse_args(["run", "--tier", "ios"]).tier == "ios"
+
+
+@pytest.mark.parametrize("files,shots", [(["ios/Greenlight/API.swift"], False), (["ios/Greenlight/API.swift", "app/dashboard.html"], True),
+                                         (["app/dashboard.html"], True), (["scripts/x.py"], False)])
+def test_prebake_never_shoots_the_mac_app_for_an_iphone_change(isolated_env, tmp_path, monkeypatch, files, shots):
+    _, _, tryout, _, _, orchestrate, _ = isolated_env
+    repo = tmp_path / "phone"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "Makefile").write_text("".join(f"{g}:\n\ttrue\n" for g in ("lint", "test-py", "test-js", "test-webkit", "test-ios")))
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    for f in files:
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text("x\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "change"], check=True)
+    seen = {}
+    _host_is(monkeypatch, "laptop.local")  # not this machine's ssh config or DNS
+    monkeypatch.setattr(tryout, "configured_hosts", lambda _cfg: ["mini"])
+    monkeypatch.setattr(tryout, "run_tryout", lambda **kw: seen.update(kw) or {"ok": True})  # the Mac run itself
+    row = {"path": str(repo), "mr": {"target_branch": "main"}}
+    if any(f.startswith("ios/") for f in files):
+        assert orchestrate.prebake_tryout(row) is None and not seen  # the tick's budget would cut the suite off mid-simulator
+        tryout.gate_cache_store(*tryout._tree_and_base(repo, "origin/main"), {"name": "test-ios", "ok": True})
+    assert orchestrate.prebake_tryout(row)
+    assert seen["want_screenshots"] is shots
+
+
+def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, monkeypatch):
+    """The pre-push typecheck waits 600 s for that slot, then refuses the push."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))  # the desktop's slot is under it
+    locks = tmp_path / "locks"
+    pools = {}
+
+    def batch(_cwd, gates, **_kw):
+        pools.update({g: [p for p, _ in tryout._scan_lock_dirs(locks)] for g in gates})
+        if gates == ["test-ios"]:
+            with tryout.acquire_slot(locks / "cpu", wait_secs=1, label="typecheck"):
+                pass
+            busy = {p: tryout._probe_host_slot("local", str(tmp_path), pool=p)["busy"] for p in ("cpu", "ios", "gui")}
+            assert busy == {"cpu": False, "ios": True, "gui": False}
+            assert [s["pool"] for s in tryout.local_status(tmp_path)["pools"]["ios"]] == ["ios"]
+        return [{"name": g, "ok": True} for g in gates], [], [], [], False
+
+    with mock.patch.object(tryout, "_run_gate_batch", batch):
+        b = tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True)
+    assert b["ok"] and pools == {"typecheck": ["cpu"], "test-ios": ["ios"]}
+    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool: pool):
+        def pick(gates):
+            return tryout._pick_run_host("", {"host": "a"}, {"hosts": ["a", "b"]}, None, gates, False, False)
+        assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "ios", "gui"]
+
+
+@pytest.mark.parametrize("held,pool,busy", [("ios", "ios", True), ("ios", "", True), ("ios", "cpu", False), ("cpu", "ios", False)])
+def test_a_remote_macs_iphone_slot_is_seen(isolated_env, tmp_path, monkeypatch, held, pool, busy):
+    """Runs the Python these send over ssh, on this machine."""
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    here = mock.patch.object(tryout, "_remote_inline_py",
+                             lambda _h, body, timeout: json.loads(subprocess.check_output([sys.executable, "-c", body], timeout=timeout)))
+    with here, tryout.acquire_slot(tmp_path / "locks" / held, wait_secs=1, label="suite"):
+        assert tryout._probe_host_slot("mini", str(tmp_path), pool)["busy"] is busy
+        status = tryout.remote_status("mini", str(tmp_path))
+        assert {p: len(s) for p, s in status["pools"].items()} == {"cpu": int(held == "cpu"), "ios": int(held == "ios"), "gui": 0}
+        assert tryout.remote_doctor("mini", remote_root=str(tmp_path))["busy"] is True
+
+
+def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    locks = tmp_path / "locks"
+
+    def batch(_cwd, gates, **_kw):
+        return [{"name": g, "ok": True} for g in gates], [], [], [], False
+
+    def run(out, **kw):
+        return tryout.exec_local(tmp_path, tmp_path / out, ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True, **kw)
+
+    with mock.patch.object(tryout, "_run_gate_batch", batch):
+        with tryout.acquire_slot(locks / "ios", wait_secs=1, label="other PR"):
+            b = run("busy", slot_wait_secs=1)
+        assert not b["ok"] and [g["name"] for g in b["gates"]] == ["typecheck"] and b["telemetry"]["skipped_fail_fast"] == ["test-ios"]
+        assert json.loads((tmp_path / "busy" / "bundle.json").read_text())["gates"] == b["gates"]
+        with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+            assert run("free")["ok"]
+    waits = [c.kwargs["wait_secs"] for c in acquire.call_args_list]
+    assert waits == [600, 12600] and waits[1] > tryout.GATE_SECS["test-ios"]
+
+
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
     _, vg, *_ = isolated_env
     # Threshold clamping and invalid config fallback
@@ -570,6 +679,8 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
     shot_out = tmp_path / "mac-shots"
 
     def fake_mac_sub(argv, **kw):
+        if "build" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "binary": "/tmp/fake-bin"}), "")
         if "start" in argv:
             return subprocess.CompletedProcess(argv, 0, json.dumps({"socket": "/tmp/fake.sock"}), "")
         if "screenshot" in argv:
@@ -595,16 +706,24 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
         shots, tel, unp = tryout._capture_uitest_shots(repo, shot_out)
     assert len(shots) == len(tryout.SHOT_MATRIX) and tel["page_errors"] == 0 and not unp, unp
 
-    # a `start` past its timeout is stopped through its group (SIGTERM first, so it cuts what it began); a failed stop is said
+    # a `build` timeout and a `start` timeout report distinct causes; a failed stop is said
+    def hung_build(argv, timeout=None, **kw):
+        return -15, "", "", True
+
     def hung_start(argv, timeout=None, **kw):
+        if "build" in argv:
+            return 0, json.dumps({"ok": True, "binary": "/tmp/fake-bin"}), "", False
         return -15, "", "", True
 
     def failing_stop(argv, **kw):
         return subprocess.CompletedProcess(argv, 1, "", "no socket") if "stop" in argv else fake_mac_sub(argv, **kw)
 
+    with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("run_py_tests.run_in_group", side_effect=hung_build):
+        _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
+    assert any("uitest build timeout" in u for u in unp), unp
     with mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("run_py_tests.run_in_group", side_effect=hung_start):
         _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
-    assert any("uitest screenshot timeout" in u for u in unp), unp
+    assert any("uitest start timeout" in u for u in unp), unp
     with (mock.patch.object(tryout.sys, "platform", "darwin"), mock.patch("subprocess.run", side_effect=failing_stop),
           mock.patch("run_py_tests.run_in_group", side_effect=fake_group)):
         _, _, unp = tryout._capture_uitest_shots(repo, shot_out)
@@ -647,6 +766,8 @@ def test_tryout_local_helpers_sync_remote_and_cli(isolated_env, tmp_path, monkey
 
     def killed_after_start(sock_dir):
         def run(argv, timeout=None, env=None, **kw):
+            if "build" in argv:
+                return 0, json.dumps({"ok": True, "binary": "/tmp/fake-bin"}), "", False
             Path(env["GREENLIGHT_UITEST_START_OUT"]).write_text(json.dumps({"socket": str(sock_dir / "ui.sock")}))
             os.kill(os.getpid(), signal.SIGTERM)
             time.sleep(5)
@@ -1231,6 +1352,26 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
+    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 17700)  # iOS queue cap + gate
+    assert limits(["test-ios", "test-ui"], {}) == (None, 19500)  # the iPhone pool is counted once
+    assert limits(["bughunt-fuzz"], {}) == (None, 4500)
+    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 5142)
+    assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
+    assert limits(["test-ios"], {}, 40) == (10, 40)
+
+
+def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
+    """Its 13 UI tests take about eight minutes on an idle Mac, before the build."""
+    _, _, tryout, *_ = isolated_env
+    given = {}
+    with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
+        for g in ("test-ios", "typecheck"):
+            tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
+        assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
+        assert given["test-ios"] == 40
+        tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
+    assert 1 <= given["test-ios"] <= 40
 
 
 @pytest.mark.parametrize("split", [True, False])
@@ -1295,7 +1436,7 @@ def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monk
     monkeypatch.setattr("run_py_tests.run_in_group", suite)
     assert tryout.main(["_ci-ui"]) == 0
     assert seen == [([sys.executable, "-u", f"tests/test_uitest{suffix}.py"], timeout)
-                    for suffix, timeout in [("", 420), ("_l1", 300), ("_palette", 300), ("_relaunch", 300)]]
+                    for suffix, timeout in [("", 1500), ("_l1", 600), ("_palette", 300), ("_relaunch", 300)]]
     assert not slot.exists()
     with mock.patch("run_py_tests.run_in_group", return_value=(0, "", "", True)) as run:
         assert tryout.main(["_ci-ui"]) != 0
@@ -1313,3 +1454,142 @@ def test_native_ci_streams_live_output(isolated_env, capfd):
     rc, out, err, timed_out = run_in_group([sys.executable, "-c", "print('check completed')"], stream=True)
     assert (rc, out, err, timed_out) == (0, "", "", False)
     assert "check completed" in capfd.readouterr().out
+
+
+def test_screenshot_build_outlasting_start_limit_still_captures(isolated_env, tmp_path, monkeypatch):
+    """A fake uitest.py whose build outlasts UITEST_START_SECS and whose launch is instant still produces screenshots."""
+    _, _, tryout, *_ = isolated_env
+    import uitest
+
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    fake_bin = tmp_path / "fake-greenlight-bin"
+    fake_bin.write_text("#!/bin/sh\n")
+    fake_bin.chmod(0o755)
+    # Real subprocess fake uitest.py: build takes 1.3s (> 1s start limit), start requires --binary and is instant.
+    fake_uitest = f"""
+import json, sys, time
+from pathlib import Path
+cmd = sys.argv[1]
+if cmd == "build":
+    time.sleep(1.3)
+    print(json.dumps({{"ok": True, "binary": {str(fake_bin)!r}}}))
+elif cmd == "start":
+    assert "--binary" in sys.argv and sys.argv[sys.argv.index("--binary") + 1] == {str(fake_bin)!r}, sys.argv
+    print(json.dumps({{"ok": True, "socket": "/tmp/fake-shot.sock"}}))
+elif cmd == "screenshot":
+    out_p = Path(sys.argv[sys.argv.index("--out") + 1])
+    out_p.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n")
+    print(json.dumps({{"ok": True}}))
+elif cmd == "action" and "resize" in sys.argv:
+    w = int(sys.argv[sys.argv.index("--width") + 1])
+    print(json.dumps({{"ok": True, "width": w}}))
+elif cmd == "eval":
+    print(json.dumps({{"ok": True, "result": 3}}))
+elif cmd == "action" and "toggleChat" in sys.argv:
+    print(json.dumps({{"ok": True, "chatShown": False}}))
+elif cmd == "state":
+    print(json.dumps({{"jsErrors": []}}))
+else:
+    print(json.dumps({{"ok": True}}))
+"""
+    (repo / "scripts" / "uitest.py").write_text(fake_uitest)
+    monkeypatch.setattr(tryout.sys, "platform", "darwin")
+    monkeypatch.setattr(tryout.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(tryout, "UITEST_BUILD_SECS", 10)
+    monkeypatch.setattr(tryout, "UITEST_START_SECS", 1)
+    monkeypatch.setattr(tryout, "SHOT_MATRIX", (("light", False, 1280, 800),))
+
+    shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out")
+    assert len(shots) == 1 and Path(shots[0]).is_file() and tel.get("page_errors") == 0 and not unp, (shots, tel, unp)
+
+    # A test host's stop time during the build stops it there: nothing is launched.
+    stop = threading.Event()
+    timer = threading.Timer(0.3, stop.set)
+    timer.start()
+    shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out-stopped", cancel_event=stop)
+    timer.join()
+    assert (shots, tel, unp) == ([], {"screenshots_complete": False}, ["screenshots cancelled"])
+
+    # An older checkout's uitest.py has no `build` (argparse refuses it): `start` builds, under both limits together.
+    older = "import argparse, sys\nif sys.argv[1] == 'build':\n    p = argparse.ArgumentParser()\n" \
+        "    p.add_subparsers(dest='cmd').add_parser('start')\n    p.parse_args()\n"
+    legacy = fake_uitest.replace('if cmd == "build":\n    time.sleep(1.3)', 'if cmd == "never":\n    pass').replace(
+        'assert "--binary" in sys.argv and sys.argv[sys.argv.index("--binary") + 1] == ' + repr(str(fake_bin)), 'time.sleep(1.3)\n    assert "--binary" not in sys.argv')
+    (repo / "scripts" / "uitest.py").write_text(older + legacy)
+    shots, tel, unp = tryout._capture_uitest_shots(repo, tmp_path / "out-older")
+    assert len(shots) == 1 and not unp, (shots, tel, unp)
+
+    # Real uitest.py `build` subcommand prints the compiled binary path as JSON.
+    with mock.patch.object(uitest, "build_test_binary", return_value=fake_bin), \
+         mock.patch.object(sys, "argv", ["uitest.py", "build"]), \
+         mock.patch("sys.stdout", new_callable=io.StringIO) as buf:
+        assert uitest.main() == 0
+    assert json.loads(buf.getvalue()) == {"ok": True, "binary": str(fake_bin)}
+
+
+def test_bughunt_fuzz_gets_1500s_and_outlasts_prebake_budget(isolated_env, tmp_path):
+    """bughunt-fuzz gets 1500 s (> 600 s) and orchestrate._gate_outlasts skips uncached pre-bake for it."""
+    _, _, tryout, *_ = isolated_env
+    import orchestrate
+
+    assert tryout.GATE_SECS["bughunt-fuzz"] == 1500 and tryout.GATE_SECS["bughunt-fuzz"] > tryout.DEFAULT_GATE_SECS
+    given = {}
+    with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
+        tryout._invoke_gate(tmp_path, "bughunt-fuzz", tryout.GATE_CMDS["bughunt-fuzz"], None, None)
+    assert given["bughunt-fuzz"] == 1500
+    with mock.patch.object(tryout, "_tree_and_base", return_value=("tree-fuzz", "base-fuzz")):
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is True
+        tryout.gate_cache_store("tree-fuzz", "base-fuzz", {"name": "bughunt-fuzz", "ok": True})
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is False
+
+
+def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):
+    """Two waiters on a held `ios` slot get it in arrival order; the wait outlasts one suite ahead and has an overall cap."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    _, _, tryout, *_ = isolated_env
+    folder = tmp_path / "locks/ios"
+    order: list[str] = []
+
+    def enter(label, **kw):
+        with tryout.acquire_slot(folder, wait_secs=10, label=label, **kw):
+            order.append(label)
+
+    def queued(n):
+        deadline = time.monotonic() + 5
+        while len(tryout.gui_waiters(folder)) < n:
+            assert time.monotonic() < deadline, "waiter never queued"
+            time.sleep(0.02)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with tryout.acquire_slot(folder, label="holder"):
+            f1 = pool.submit(enter, "ios-1")
+            queued(1)
+            f2 = pool.submit(enter, "ios-2", first=True)  # only the desktop has a front of the queue
+            queued(2)
+            assert [w["label"] for w in tryout.gui_waiters(folder)] == ["ios-1", "ios-2"]
+            order.append("holder")
+        f1.result()
+        f2.result()
+    assert order == ["holder", "ios-1", "ios-2"] and not tryout.gui_waiters(folder)
+
+    # The default wait covers more than one whole suite ahead, and still ends when the holder never finishes.
+    assert 2 * tryout.GATE_SECS["test-ios"] < tryout.IOS_WAIT_SECS
+    with (
+        tryout.acquire_slot(folder, label="stuck"),
+        pytest.raises(TimeoutError, match="after 0.3s"),
+        tryout.acquire_slot(folder, wait_secs=0.3, label="capped"),
+    ):
+        pytest.fail("should have timed out at the cap")
+    assert not tryout.gui_waiters(folder)
+
+    # A test host's stop time ends the wait and gives up its place.
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool, tryout.acquire_slot(folder, label="holder"):
+        waiter = pool.submit(enter, "stopped", cancel_event=stop)
+        queued(1)
+        stop.set()
+        with pytest.raises(TimeoutError):
+            waiter.result(timeout=3)
+    assert not tryout.gui_waiters(folder) and "stopped" not in order

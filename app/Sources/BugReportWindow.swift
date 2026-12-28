@@ -31,6 +31,10 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     var send = sendFile
     var open: (URL) -> Void = { u in if !uitest { NSWorkspace.shared.open(u) } }
     var reveal: ([URL]) -> Void = { u in if !uitest { NSWorkspace.shared.activateFileViewerSelecting(u) } }
+    var tempDir: () -> URL = { FileManager.default.temporaryDirectory }
+    static let cleanupQueue = DispatchQueue(label: "greenlight.bug-report-cleanup", qos: .utility)
+    static let folderPrefix = "greenlight-report-"
+    static let folderMarker = ".greenlight-report"
 
     var can: String { report["can"] as? String ?? "form" }
     var issue: URL? { (report["url"] as? String).flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil } }
@@ -43,19 +47,45 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     }
     /// While the preview is made, what it's made from holds still.
     var frozen: Bool { busy == Self.making }
-    private static let making = "Putting it together…"
+    private static let making = "Putting it together…", filing = "Filing…"
     var ready: Bool { busy.isEmpty && (files.isEmpty || looked) }
 
     func start(on h: String) {
         turn += 1; on = h
         title = ""; words = ""; diagnostics = true; files = []; stage = .edit; tab = .words; busy = ""; error = ""; report = [:]; extras = []
-        let fm = FileManager.default, tmp = fm.temporaryDirectory
-        for old in (try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where old.lastPathComponent.hasPrefix("greenlight-report-") {
-            let at = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-            if at.timeIntervalSinceNow < -86400 { try? fm.removeItem(at: old) }  // left for you to drag in, a day ago
+        let tmp = tempDir()
+        folder = Self.makeReportFolder(in: tmp)
+        Self.sweepStaleFolders(in: tmp)
+    }
+
+    static func makeReportFolder(in tmp: URL, mark: (URL) -> Bool = { FileManager.default.createFile(atPath: $0.path, contents: nil, attributes: [.posixPermissions: 0o600]) }) -> URL? {
+        let fm = FileManager.default
+        let d = tmp.appendingPathComponent("\(folderPrefix)\(UUID().uuidString)")
+        guard (try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)) != nil,
+              (try? fm.createDirectory(at: d, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])) != nil else { return nil }
+        if mark(d.appendingPathComponent(folderMarker)) { return d }
+        _ = rmdir(d.path)  // empty-directory rollback only: never recursively delete unexpected contents
+        return nil
+    }
+
+    /// Removes marked report folders left for you to drag in, over a day before this call: a sweep that runs late (the Mac slept) never
+    /// takes a newer one, and files, symlinks, unmarked folders or non-UUID names sharing the prefix are left alone. Off the main thread:
+    /// listing a busy temporary folder takes seconds (#1102).
+    private static func sweepStaleFolders(in dir: URL) {
+        let cutoff = Date(timeIntervalSinceNow: -86400)
+        cleanupQueue.async {
+            let fm = FileManager.default
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix(folderPrefix) {
+                guard UUID(uuidString: String(name.dropFirst(folderPrefix.count))) != nil else { continue }
+                let old = (dir.path as NSString).appendingPathComponent(name)
+                guard let attrs = try? fm.attributesOfItem(atPath: old),
+                      attrs[.type] as? FileAttributeType == .typeDirectory,
+                      let at = attrs[.modificationDate] as? Date, at < cutoff else { continue }
+                let marker = (old as NSString).appendingPathComponent(folderMarker)
+                guard (try? fm.attributesOfItem(atPath: marker))?[.type] as? FileAttributeType == .typeRegular else { continue }
+                try? fm.removeItem(atPath: old)
+            }
         }
-        let d = tmp.appendingPathComponent("greenlight-report-\(UUID().uuidString)")
-        folder = (try? fm.createDirectory(at: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])) == nil ? nil : d
     }
 
     func add(_ urls: [URL]) {
@@ -117,7 +147,7 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
         if p.isRunning { p.terminate() }
     }
     private func submit(_ token: String?) {
-        busy = "Filing…"
+        busy = Self.filing
         var a: [String: Any] = ["title": report["title"] as? String ?? title, "body": words, "diagnostics": diagnostics, "shown": report["body"] as? String ?? ""]
         if let token { a["token"] = token; a["files"] = files.map(\.name) }
         ask(a, execute: true) { [weak self] r, silent in
@@ -205,9 +235,15 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
 
     // MARK: Its window
 
+    /// What quitting now would lose, or nil: the app asks before it does (applicationShouldTerminate).
+    var quitLoses: (title: String, detail: String)? {
+        if busy == Self.filing { return ("Your bug report is still being filed.", "If you quit now, you won’t see whether GitHub got it.") }
+        guard unsaved else { return nil }
+        return ("Quit without filing your bug report?", "What you wrote\(files.isEmpty ? "" : " and the files you added") won’t be kept.")
+    }
     func windowShouldClose(_ w: NSWindow) -> Bool {
         if stoppable { stop(); return false }
-        guard busy != "Filing…" else { NSSound.beep(); return false }  // it's going out: its result has to have somewhere to land
+        guard busy != Self.filing else { NSSound.beep(); return false }  // it's going out: its result has to have somewhere to land
         guard unsaved else { return true }
         let a = NSAlert()
         a.messageText = "Discard this report?"
@@ -226,7 +262,7 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
         folder = nil; files = []; title = ""; words = ""; report = [:]; stage = .edit
     }
 }
-private extension String {
+extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     var upperFirst: String { prefix(1).uppercased() + dropFirst() }
 }

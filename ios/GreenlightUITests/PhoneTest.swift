@@ -50,9 +50,14 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         }
     }
 
+    /// The lock asks in every test, and hears yes unless the test says otherwise.
+    private func arguments(poll: Int, _ more: [String]) -> [String] {
+        (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
+    }
+
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
     func launch(poll: Int = 1, _ more: String...) {
-        app.launchArguments = (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more
+        app.launchArguments = arguments(poll: poll, more)
         app.launch()
     }
 
@@ -62,11 +67,11 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     func relaunch(_ args: [String]) {
         app.terminate()
-        app.launchArguments = ["-vault", vault, "-poll", "1"] + args
+        app.launchArguments = arguments(poll: 1, args)
         app.launch()
     }
 
-    func pair(_ target: HostControl? = nil) throws {
+    func openPairLink(_ target: HostControl? = nil) throws {
         let h = target ?? host
         let before = try h.phones
         let c = try h("code")
@@ -76,8 +81,36 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
         XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
+    }
+
+    func pair(_ target: HostControl? = nil) throws {
+        try openPairLink(target)
         app.buttons["pair"].tap()
         XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
+    }
+
+    /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
+    func fill(_ field: String, _ text: String, line: UInt = #line) {
+        let f = app.textFields[field]
+        see(f, line: line)
+        f.tap()
+        let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
+        if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
+        f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
+        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
+    }
+
+    /// Pairs again without leaving the running app, from the Loft. Opening a link starts it afresh in a test, and what it held in memory is gone.
+    func pairByHand() throws {
+        app.buttons["Hosts"].tap()
+        app.buttons["Pair another host…"].tap()
+        let c = try host("code")
+        fill("Address", try XCTUnwrap(c["url"] as? String))
+        fill("Code", try XCTUnwrap(c["code"] as? String))
+        app.buttons["pair"].tap()
+        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")
+        app.navigationBars.buttons.firstMatch.tap()
     }
 
     func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
@@ -139,13 +172,49 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         return { i in i.auditType == .contrast && i.element.map { !$0.isHittable || self.contrast(shot, $0.frame) >= 4.5 } ?? false }
     }
 
-    /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
-    private func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
+    /// `readable`, and only for what the tab bar lies over. The bar's own words, and everything clear of it, are Apple's to judge.
+    /// `covered` records each exempted element so the caller can scroll it clear of the bar and audit it directly.
+    func underTheBar(_ covered: @escaping (XCUIElement) -> Void = { _ in }) -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        return { i in
+            guard fine(i), let e = i.element, !e.label.isEmpty, e.frame.intersects(bar), !own.contains(e.label) else { return false }
+            covered(e)
+            return true
+        }
+    }
+
+    /// `readable`, and only for what the top chrome or the bottom tab bar clips after scrolling.
+    /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
+    func underBars(top: CGFloat) -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
+        return { i in
+            guard fine(i), let e = i.element, !own.contains(e.label) else { return false }
+            return e.frame.minY < top || e.frame.intersects(bar)
+        }
+    }
+
+    /// This part of the picture, four bytes a pixel: red, green, blue and nothing.
+    private func pixels(_ shot: UIImage, _ part: CGRect) -> [UInt8] {
         let r = part.applying(.init(scaleX: shot.scale, y: shot.scale)).integral
-        guard let cut = shot.cgImage?.cropping(to: r) else { return 0 }
+        guard let cut = shot.cgImage?.cropping(to: r) else { return [] }
         var px = [UInt8](repeating: 0, count: cut.width * cut.height * 4)
-        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return 0 }
+        guard let c = CGContext(data: &px, width: cut.width, height: cut.height, bitsPerComponent: 8, bytesPerRow: cut.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
         c.draw(cut, in: CGRect(x: 0, y: 0, width: cut.width, height: cut.height))
+        return px
+    }
+
+    /// How many pixels of the tab bar are the amber of "needs you", and how many the system's red.
+    func badge() -> (amber: Int, red: Int) {
+        let px = pixels(app.screenshot().image, app.tabBars.firstMatch.frame)
+        return stride(from: 0, to: px.count, by: 4).reduce(into: (0, 0)) { n, i in
+            guard px[i] > 220, px[i + 2] < 100 else { return }
+            if (130...175).contains(px[i + 1]) { n.0 += 1 } else if px[i + 1] < 100 { n.1 += 1 }
+        }
+    }
+
+    /// The contrast between the commonest colour in this part of the picture and the one furthest from it, as WCAG counts it.
+    func contrast(_ shot: UIImage, _ part: CGRect) -> Double {
+        let px = pixels(shot, part)
         func linear(_ v: UInt8) -> Double { let s = Double(v) / 255; return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4) }
         let light = stride(from: 0, to: px.count, by: 4).map { 0.2126 * linear(px[$0]) + 0.7152 * linear(px[$0 + 1]) + 0.0722 * linear(px[$0 + 2]) }
         guard let back = Dictionary(grouping: light, by: { ($0 * 500).rounded() }).max(by: { $0.value.count < $1.value.count })?.value.first else { return 0 }

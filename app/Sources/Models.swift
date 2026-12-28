@@ -44,6 +44,13 @@ struct Step: Identifiable, Codable {
     var ok: Bool? = nil
     var start = Date()
     var end: Date? = nil
+    /// The step once its run is over: one still going then never got its result, so it ends with the run and shares its outcome.
+    func closed(ok run: Bool, at: Date) -> Step {
+        guard ok == nil else { return self }
+        var s = self; s.ok = run; s.end = end ?? at
+        if !run && out.isEmpty { s.out = "interrupted" }
+        return s
+    }
 }
 
 final class Msg: ObservableObject, Identifiable {
@@ -62,20 +69,22 @@ final class Msg: ObservableObject, Identifiable {
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
+    @Published var picked: Int?  // the step shown under its time strip
+    var start: Date? = nil  // when its run began: the time strip's zero
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
-        steps = s.steps; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
+        steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host
+        host = s.host; start = s.start
     }
 }
 
@@ -533,7 +542,7 @@ func treeRepoMap(_ trees: [[String: Any]], pingHost: String? = nil, defaultHost:
 func resolvePingWorkspaces(ws: [String]?, pingHost: String? = nil, pucks: [[String: Any]], trees: [[String: Any]] = [],
                            defaultHost: String = host) -> [(path: String?, repo: String?)] {
     guard let ws, !ws.isEmpty else { return [] }
-    let treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)
+    lazy var treeRepoByPath = treeRepoMap(trees, pingHost: pingHost, defaultHost: defaultHost)  // only for a row with no repo of its own: this runs per question, on main
     var out = [(path: String?, repo: String?)]()
     for raw in ws {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -682,9 +691,11 @@ func expandBang(_ v: String, _ last: String) -> String {
 }
 
 final class Run: ObservableObject {
+    let id = UUID()
     let question: String
     let runHost: String
-    let start = Date()
+    var start = Date()  // var: the UI tests' runDemo backdates it
+    @Published var picked: Int?  // the step shown under its time strip
     @Published var status: String
     @Published var steps: [Step] = []
     @Published var live = ""
@@ -718,6 +729,13 @@ final class Run: ObservableObject {
     var turnMs: Int?, firstTokenMs: Int?, firstTtsMs: Int?
     var voiceVia = "typed"
     init(_ q: String, on h: String = host) { question = q; runHost = h; status = "Connecting to \(hostDisplayName(h))" }
+    /// Its reply's message, with the record of what it did: the steps, all of them over, and when it ran.
+    func reply(_ body: String, ok: Bool) -> Msg {
+        let m = Msg(.greenlight, body), now = Date()
+        m.steps = steps.map { $0.closed(ok: ok && !stopping, at: now) }
+        m.start = start; m.duration = now.timeIntervalSince(start); m.failed = !ok
+        return m
+    }
 }
 
 /// The agent's task list as chat.py's plan event has it: eta is seconds left at `at`, from this turn's own pace (nil without one).
@@ -833,8 +851,8 @@ enum EditorOpen: Equatable { case folder(String), zedCLI(String), url(URL) }
 func editorOpen(bid: String, host: String, cwd: String) -> EditorOpen? {
     guard !cwd.isEmpty else { return nil }
     if host.isEmpty || host == "local" { return .folder(cwd) }
-    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(cwd)") }
     guard let path = cwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+    if bid == "dev.zed.Zed" { return .zedCLI("ssh://\(host)\(path)") }
     return URL(string: "\(bid == "com.microsoft.VSCode" ? "vscode" : "cursor")://vscode-remote/ssh-remote+\(host)\(path)").map(EditorOpen.url)
 }
 /// Lexical POSIX path normalizer (never touches the local Mac filesystem, so remote Linux paths like /tmp stay /tmp).

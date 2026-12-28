@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import SERVE_FOLDER
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 
@@ -90,7 +92,9 @@ def test_local_board(repo):
     assert (repo / "output").read_text() == "keep me"
     cli(repo, "workbench", "promote", ok=False)
     git(repo, "remote", "add", "origin", "https://github.com/example/sample.git")
-    assert board()["owner"] == "local"
+    now = board()
+    assert now["owner"] == "local" and now["action"].endswith("on GitHub now: `greenlight.py workbench promote` tracks its PR"), now["action"]
+    assert "remote" not in json.loads(cli(repo, "workbench", "status"))
     assert json.loads(cli(repo, "workbench", "promote"))["state"] == "forge"
     cli(repo, "workbench", "pause", ok=False)
     assert json.loads(cli(repo, "workbench", "status"))["state"] == "forge"
@@ -128,7 +132,7 @@ def test_profile_server(repo, monkeypatch):
     (folder / "ready").write_text("yes")
     (folder / ".greenlight.json").write_text('{"web":{"start":["false"]}}')
     (home / "run-profiles.json").write_text(json.dumps({str(repo.parent / "sample"): {"server": {
-        "folder": "apps/web", "start": [sys.executable, "-m", "http.server", "{port}", "--bind", "127.0.0.1"],
+        "folder": "apps/web", "start": SERVE_FOLDER,
         "health_url": "http://127.0.0.1:{port}/ready"}}}))
     try:
         started = json.loads(cli(repo, "workbench", "start", "server"))

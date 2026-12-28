@@ -21,6 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_common  # noqa: E402
 import diag  # noqa: E402
 import greenlight  # noqa: E402
 
@@ -119,7 +120,7 @@ def plan(worktrees, ms, name, expect, sts=None):
     if not branch or not on_origin(main["path"], branch):
         return {"error": f"{name}'s branch {branch or '(none)'} isn't on origin (or origin didn't answer): push it from {src} "
                          "first, so its work comes along"}
-    agent = (greenlight.CONFIG.get("agents") or ["claude"])[0]
+    agent = ade_common.default_agent()
     brief = (f"This workspace replaces {w.get('displayName')} on {src}, which ran on the wrong machine. It starts from "
              f"origin/{branch}: switch to {branch} tracking it and push only there. Commits or changes the old workspace "
              f"never pushed aren't here; ask me before redoing any. "

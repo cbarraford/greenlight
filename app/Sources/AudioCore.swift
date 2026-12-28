@@ -226,12 +226,13 @@ final class AudioDevices: ObservableObject {
     func list(_ p: AudioPick) -> [AudioDevice] { p == .input ? inputs : outputs }
 }
 
-/// Dictation's recording: Settings' mic (else the default) into voiceFile as 16 kHz mono 16-bit WAV, each buffer's level to `meter`.
+/// Dictation's recording: Settings' mic (else the default) into its own `url` (another window's may be recording or being transcribed) as 16 kHz mono 16-bit WAV, each buffer's level to `meter`.
 /// An engine, not AVAudioRecorder: that one can't be pointed at a device. The engine stops itself when the devices change (the mic
 /// unplugged, AirPods switching format as their mic opens): it starts again on the new format, the picked mic else the default, into
 /// the same file. Only if it can't (or keeps changing) does `lost` say so, and what it heard until then is kept.
 final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the rest is touched on the main thread only
     let engine = AVAudioEngine()
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("greenlight-voice-\(UUID().uuidString).wav")
     private let lock = NSLock()
     private var file: AVAudioFile?  // the tap writes only while it's here; stop() takes it away first
     private var obs: NSObjectProtocol?
@@ -242,9 +243,9 @@ final class Dictation: @unchecked Sendable {  // `file` is under `lock`; the res
         self.meter = meter
         let wav: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1,
                                   AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
-        guard let f = try? AVAudioFile(forWriting: voiceFile, settings: wav, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
+        guard let f = try? AVAudioFile(forWriting: url, settings: wav, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
         file = f
-        guard run() else { return nil }
+        guard run() else { try? FileManager.default.removeItem(at: url); return nil }
         // Apple: don't stop or free the engine inside its own configuration-change notification. Recover (or give up, which frees
         // it) on the next turn of the main queue.
         obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in DispatchQueue.main.async {

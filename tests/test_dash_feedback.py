@@ -1,4 +1,5 @@
 """The Diff's review notes (dash.py feedback) and the page's Hold toggle (dash.py tree_hold): python3 tests/test_dash_feedback.py."""
+import json
 import os
 import sys
 import tempfile
@@ -120,9 +121,20 @@ try:
 finally:
     dash.tree, dash.tree_goal = _tree, _goal
 
-# the Diff carries HEAD: the page keeps viewed files per workspace and commit
 import subprocess as _sp  # noqa: E402
 
+# a repo with no commit yet: its files show as added, not git's "ambiguous argument 'HEAD'"
+with tempfile.TemporaryDirectory() as d:
+    _sp.run(["git", "init", "-q", d], check=True)
+    for name in ("staged.txt", "loose.txt"):
+        with open(os.path.join(d, name), "w") as fh:
+            fh.write("hi\n")
+    _sp.run(["git", "-C", d, "add", "staged.txt"], check=True)
+    out = dash.tree_diff(d, "head")
+    assert (out.get("files"), out.get("status"), out.get("head")) == ([["staged.txt", "1", "0"], ["loose.txt", "1", "0"]], ["A", "U"], ""), out
+    assert "+hi" in out["patch"] and not dash.review_feedback(d, NOTES, out["comparison"]).get("stale"), out
+
+# the Diff carries HEAD: the page keeps viewed files per workspace and commit
 with tempfile.TemporaryDirectory() as d:
     g = lambda *a: _sp.run(["git", "-C", d, *a], capture_output=True, check=True, text=True)  # noqa: E731
     g("init", "-q"); g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x")
@@ -142,6 +154,26 @@ with tempfile.TemporaryDirectory() as d:
     assert branch["comparison"] != dash.tree_diff(d, "head")["comparison"]
     g("update-ref", "refs/remotes/origin/main", "HEAD")
     assert dash.review_feedback(d, NOTES, branch["comparison"])["stale"]
+    # a stacked MR is compared with the branch it targets, not with main plus everything its parent changed
+    with open(os.path.join(d, "parent.txt"), "w") as fh:
+        fh.write("parent\n")
+    g("add", "parent.txt")
+    g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "parent")
+    g("update-ref", "refs/remotes/origin/feat/parent", "HEAD")
+    with open(os.path.join(d, "child.txt"), "w") as fh:
+        fh.write("child\n")
+    g("add", "child.txt")
+    g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "child")
+    names = lambda o: (o["base"], [f for f, _, _ in o["files"]])  # noqa: E731
+    assert names(dash.tree_diff(d, "branch")) == ("main", ["child.txt", "parent.txt"])
+    last = dash.greenlight.STATE / "last.json"
+    row = {"id": "w1", "name": "child", "path": d, "project": "acme/app", "mr": {"iid": 2, "target_branch": "feat/parent"}}
+    last.write_text(json.dumps({"rows": [row]}))
+    assert names(dash.tree_diff(d, "branch")) == ("feat/parent", ["child.txt"])
+    row["mr"]["target_branch"] = "gone"  # merged and deleted, or never fetched
+    last.write_text(json.dumps({"rows": [row]}))
+    assert names(dash.tree_diff(d, "branch")) == ("main", ["child.txt", "parent.txt"])
+    last.unlink()
     head = dash.tree_diff(d, "head")
     g("-c", "user.email=a@b", "-c", "user.name=a", "commit", "--allow-empty", "-qm", "move")
     assert dash.review_feedback(d, NOTES, head["comparison"])["stale"]

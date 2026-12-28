@@ -19,6 +19,9 @@ Investigation for issue #150. No code changes; this is the measured picture and 
   merge status, conflicts, draft, blocking discussions, target branch, title, milestone, labels, assignees, reviewers)
   is unchanged and no pipeline/merge check is live, for `mr_cache_ttl` seconds, with a full refetch every
   `mr_cache_full_every` scans (`--fresh` and `--workspace` always refetch live).
+  On GitHub, a full scan first asks one question per 20 cached open PRs (`gh_renew`) for what moves without touching
+  `updatedAt` (CI, conflicts, reviews, resolved threads, the target's tip), so only a PR that changed is read in full. A merged
+  PR is read once a day. Measured on 148 workspaces, half an hour apart: 59 `gh` calls a scan became 9.
 - Fix 7 (in part): cleanup, audit, orchestrate and `diag.py doctor` trace their glab/gh calls.
 
 ## TL;DR
@@ -108,7 +111,7 @@ those scripts bypass `greenlight.run()` (such as `dash.py`'s `same_target` / `ki
 | Mac app (`App.swift` `rescan()`) | `ssh … greenlight.py scan` | a full scan | at launch and on ↻ |
 | Agents in workspaces | `greenlight.py scan` | **a full scan before every push**, as told by the lifecycles' `mr_open` step, `dash.py` `PUSH_RULE`, SKILL.md's brief rules, `prompts/ci.md`, `prompts/threads.md`, `prompts/conflicts.md`, and the push gate's own "rescan" errors | every agent push, and again after each refused gate |
 | `diag.py doctor` (`bundle`, `report`) | direct `subprocess.run()` (**untraced**) | `glab auth status` | on demand (and from Mac app bug reports) |
-| `whoami()` | `glab api user`, else `gh api user` | the username, cached in `me.json` (on a glab 429 it falls back to, and caches, the GitHub login) | once |
+| `whoami()` | `glab api user`, else `gh api user` | the username, cached in `me.json` (a glab 429 isn't retried: the GitHub login stands in for 10 minutes, then glab is asked again) | once, or every 10 minutes while glab answers 429 |
 
 ## 3. Measured call counts
 

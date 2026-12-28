@@ -833,11 +833,16 @@ sc = ws_state.blank("stall")
 sc["dispatches"] = [{"ts": 1, "agent": "codex", "step": "ci_green", "sig": "ci_green@third", "judged": True}]
 sc["forks"]["ci_green@third"] = {"choice": "dispatch again", "done": True, "ts": 2}
 v = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
-assert v["choice"] == "ask the user" and not v.get("done"), v  # judged retry that also failed must escalate
+assert v["choice"] == "ask the user" and not v.get("done") and v["why"] == "greenlight's judged 'dispatch again' didn't move it either", v  # judged retry that also failed must escalate
+assert v["ci"] == orchestrate.ci_jobs(st) != "", v  # it names the run it judged, so a re-run is judged afresh
 sc["forks"]["ci_green@third"] = v | {"done": True, "ping_key": "@stuck:stall:answer-test"}
 with (HOME / "decisions.jsonl").open("a") as f:
     f.write(json.dumps({"key": "@stuck:stall:answer-test", "answered": int(time.time()), "choice": 0}) + "\n")
-assert orchestrate.plan([st], {"stall": sc})[0]["verdict"]["choice"] == "dispatch again"  # consumes user's answer
+v_user = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
+assert v_user["choice"] == "dispatch again" and v_user["provider"] == "user", v_user  # consumes user's answer
+sc["forks"]["ci_green@third"] = v_user | {"done": True}
+v_after_user = orchestrate.plan([st], {"stall": sc})[0]["verdict"]
+assert v_after_user["choice"] == "ask the user" and v_after_user["why"] == "your 'dispatch again' didn't move it either", v_after_user
 assert orchestrate.stuck_key(st, "ci_green@third") != orchestrate.stuck_key(st, "ci_green@third")
 recent = ws_state.blank("recent") | {"dispatches": [{"ts": int(time.time()), "agent": "codex", "step": "ci_green", "sig": "ci_green@abc"}]}
 assert orchestrate.plan([row("recent")], {"recent": recent})[0]["do"] == "skip"  # don't judge a launch still settling
@@ -1708,6 +1713,11 @@ with mock.patch.object(orchestrate, "live_worktree", return_value=_rr_live_ok), 
     assert "couldn't re-read MR state" in orchestrate._rereview_live_ready(_rr, ())
 with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else (_ for _ in ()).throw(RuntimeError("peer down"))):
     assert "couldn't recheck linked workspace" in orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer])
+_slow = subprocess.TimeoutExpired(["orca", "secret-arg"], 5)
+with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else (_ for _ in ()).throw(_slow)), \
+     mock.patch.object(orchestrate.fullsend, "wake") as _wake:
+    assert orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer]).endswith(": TimeoutExpired")  # its type, never its argv
+    _wake.assert_called_once()  # and a transient read is tried again soon
 with mock.patch.object(orchestrate, "live_worktree", side_effect=lambda x: _rr_live_ok if x["id"] == _rr["id"] else {"agents": [{"state": "working"}]}):
     assert "active agent" in orchestrate._rereview_live_ready(_rr, [_rr, _rr_peer])
 ws_state.save(ws_state.blank("rr-peer") | {"dispatches": [{"pending": True}]})
@@ -2003,6 +2013,7 @@ _ss_env: list[tuple[str, str | None, str | None]] = []
 _saved_script_ss = orchestrate.script
 try:
     def _ss_script(name, *a, timeout=0):
+        assert (os.environ.get("GREENLIGHT_CLEANUP_TICK") == "1") == (name == "cleanup.py"), name  # cleanup alone reuses older facts
         _ss_env.append((name, os.environ.get("GREENLIGHT_SCAN_REUSE_AFTER"), os.environ.get("GREENLIGHT_CLEANUP_FRESH_PATHS")))
         if name == "adopt.py":
             return 0, "\n## SKIPPED (1)\n- acme/w!1 [author] x — covered"
@@ -2058,5 +2069,26 @@ try:
 finally:
     orchestrate.script = _saved_script_ss
 print("single-scan tick ok")
+
+# `plan` before the first scan says so (and why the last one failed), instead of a FileNotFoundError
+_saved_last = (HOME / "last.json").read_text()
+(HOME / "last.json").unlink()
+_err_f = HOME / "scan_error.json"
+_err_f.unlink(missing_ok=True)
+def _plan_exit():
+    with mock.patch.object(sys, "argv", ["orchestrate.py", "plan"]):
+        try:
+            orchestrate.main()
+        except SystemExit as e:
+            return e.code
+assert _plan_exit() == "no scan yet: run greenlight.py scan first"
+_err_f.write_text(json.dumps({"ts": int(time.time()), "msg": "GitHub sign-in needed", "fix": "run gh auth login"}))
+assert _plan_exit() == "no scan yet: the last scan failed: GitHub sign-in needed; run gh auth login"
+(HOME / "last.json").write_text(json.dumps({"ts": 1, "rows": []}))
+with mock.patch.object(orchestrate, "plan_tick", return_value=[]), contextlib.redirect_stderr(io.StringIO()) as _pe, contextlib.redirect_stdout(io.StringIO()):
+    assert _plan_exit() is None
+assert "GitHub sign-in needed" in _pe.getvalue()
+_err_f.unlink()
+(HOME / "last.json").write_text(_saved_last)
 
 print("test_orchestrate ok")

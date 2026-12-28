@@ -38,6 +38,7 @@ normalised into the GitLab MR shape (gh_pr), so the lifecycle steps, report and 
 State and config live in $GREENLIGHT_HOME (default ~/.greenlight). config.json there overrides DEFAULTS below.
 """
 
+import datetime
 import fcntl
 import functools
 import json
@@ -64,6 +65,7 @@ import ade_common  # noqa: E402
 import diag  # noqa: E402
 import phone_origin  # noqa: E402
 from _gl import config_store as _config_store, proc as _proc, repo_config as _repo_config  # noqa: E402
+from _gl import forge_limit  # noqa: E402
 from gl_core import (  # noqa: E402
     evaluator as _evaluator,
     forge as _forge,
@@ -74,7 +76,7 @@ from gl_core import (  # noqa: E402
 
 _SELF = sys.modules[__name__]
 
-_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks", "campaigns"})
+_LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
 
 def _mod(name):
@@ -172,13 +174,15 @@ _backoff_lock = _proc._backoff_lock
 OWNERS = _evaluator.OWNERS
 
 
-def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=()):
-    # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is always retried
+def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
+    # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is tried `limit_tries` times
     if phone_origin.held_run(cmd):
         raise RuntimeError(phone_origin.WHY)
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
+    if sub == "api" and "graphql" in cmd:
+        sub = "graphql"  # GitHub counts these against another hourly allowance than the rest of `gh api`
     with diag.span("cmd", tool=Path(cmd[0]).name, sub=sub) as d:
-        return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds)
+        return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds, limit_tries=limit_tries)
 
 
 def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
@@ -190,11 +194,6 @@ def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
 def retry_wait(i, err="", rate_limited=False):
     """Seconds before try i+2: exponential with jitter; a rate limit waits longer, honouring Retry-After, capped."""
     return _proc.retry_wait(i, err=err, rate_limited=rate_limited)
-
-
-def _spend_backoff(secs):
-    """Take secs from this process's rate-limit budget; False when it's spent (the call fails instead of sleeping)."""
-    return _proc.spend_backoff(secs)
 
 
 def scrub(err):
@@ -240,10 +239,10 @@ SLOT_BUSY_TRIES = _proc.SLOT_BUSY_TRIES
 _slots = _proc._slots
 
 
-def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
+def _run(cmd, timeout, tries, d, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
     """One command with retries (thin wrapper around `_gl.proc.run_with_retries`)."""
     return _proc.run_with_retries(
-        cmd,
+        _forge.with_host(cmd, gl=_SELF),
         timeout=timeout,
         tries=tries,
         d=d,
@@ -253,6 +252,7 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=()):
         slot_cm=forge_slot,
         retry_wait_fn=retry_wait,
         classify_exc=diag.classify,
+        limit_tries=limit_tries,
     )
 
 
@@ -267,24 +267,35 @@ def _ensure_state_dir():
         os.chmod(STATE, 0o700)
 
 
+ME_RETRY = 600  # seconds gh's name stands in for a rate-limited glab's
+
+
 def whoami():
-    """Your forge username: me.json, else glab's user, else gh's (cached). "" when neither answers."""
-    f = STATE / "me.json"
+    """Your forge username: me.json, else glab's user, else gh's (cached). "" when neither answers.
+    A 429 isn't waited out: gitlab.com limits signed-out calls per address, so a glab nobody signed in would hold every
+    script up for minutes. gh's answer is asked again after ME_RETRY then (glab may know you under another name), and stays
+    your name while neither answers."""
+    f, me = STATE / "me.json", ""
     try:
-        return json.loads(f.read_text())["me"]
-    except (OSError, ValueError, KeyError):
+        kept = json.loads(f.read_text())
+        me = kept["me"]
+        if time.time() < kept.get("until", float("inf")):
+            return me
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     bins.ensure_path()  # ssh/launchd/systemd PATHs lack ~/.local/bin's glab/gh
+    limited = False
     for cmd, key in ((["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")):
         try:
-            me = json.loads(run(cmd, timeout=20))[key]
-        except Exception:  # noqa: BLE001 - not installed or not logged in: try the next
+            me = json.loads(run(cmd, timeout=20, limit_tries=1))[key]
+        except Exception as e:  # noqa: BLE001 - not installed or not logged in: try the next
+            limited = getattr(e, "_gl_class", "") == "rate_limit"
             continue
         _ensure_state_dir()
         from _gl import state_io  # noqa: PLC0415
-        state_io.write_json_atomic(f, {"me": me})
+        state_io.write_json_atomic(f, {"me": me, **({"until": time.time() + ME_RETRY} if limited else {})})
         return me
-    return ""
+    return me
 
 
 def orca(*args, timeout=120):
@@ -309,11 +320,22 @@ def _branch_name(w):
     return (w.get("branch") or "").removeprefix("refs/heads/")
 
 
+def _same_host_base_remote(path):
+    """Base remote name when `gh-resolved = base` is set on a same-host remote, else 'origin' (zero extra git calls on normal repos)."""
+    bases = _repo_config.gh_resolved_bases(path)
+    if any(b != "origin" for b in bases):
+        return ade_common.base_remote(path)[0] or "origin"
+    return "origin"
+
+
 def _repo_default_branch(path):
     if not path or not os.path.isdir(path):
         return ""
-    head = ade_common.git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-    return head.split("/", 1)[1] if "/" in head else ""
+    for rem in dict.fromkeys((_same_host_base_remote(path), "origin")):
+        head = ade_common.git(path, "symbolic-ref", "--short", f"refs/remotes/{rem}/HEAD")
+        if "/" in head:
+            return head.split("/", 1)[1]
+    return ""
 
 
 def base_branches(wts):
@@ -364,7 +386,8 @@ def orca_agent(args):
     i = args.index("--agent") + 1
     name = canonical_agent(args[i])
     args[i] = ORCA_AGENTS.get(name, name)
-    model = ((CONFIG.get("harnesses") or {}).get(name) or {}).get("model")
+    entry = (CONFIG.get("harnesses") or {}).get(name)
+    model = entry.get("model") if isinstance(entry, dict) else None
     return args + ["--model", model] if model and "--model" not in args else args
 
 
@@ -378,7 +401,7 @@ def orca_cli(*args, timeout=120):
     out = json.loads(run([exe, *args, *env, "--json"], timeout=timeout))
     if not out.get("ok"):
         err = str(out.get("error") or "")
-        raise _cmd_error(f"orca {' '.join(args)}: {err}", tool="orca", msg_class=diag.classify(err))
+        raise _cmd_error(f"orca {' '.join(args)}: {err}", tool="orca", msg_class=diag.classify(err), err=err)
     return out["result"]
 
 
@@ -503,16 +526,20 @@ def forge_host(project):
     return _forge.forge_host(project, gl=_SELF)
 
 
+def gitlab_host(project):
+    return _forge.gitlab_host(project, gl=_SELF)
+
+
+def set_gitlab_clones(clones):
+    _forge.GITLAB_CLONES = clones
+
+
 def forge_repo(project):
     return _forge.forge_repo(project, gl=_SELF)
 
 
 def _gh_host_flags(project):
     return _forge.gh_host_flags(project, gl=_SELF)
-
-
-def _host_for_gl_path(path):
-    return _forge.host_for_gl_path(path, gl=_SELF)
 
 
 def gl(path, host=""):
@@ -586,10 +613,6 @@ def seed_row_main(row):
         seed_mains({row["path"]: (row.get("forge"), proj)})
 
 
-def _lifecycle_names(project):
-    return _lifecycle.lifecycle_names(project)
-
-
 def _repo_lifecycle(project):
     return _lifecycle.repo_lifecycle(project, gl=_SELF)
 
@@ -645,10 +668,6 @@ _JSON_FILE_CACHE: dict[str, tuple[tuple[str, int, int, int, int], str]] = {}
 _SCAN_CLOCK_ID: str | None = None
 
 
-def _clone_lifecycle_doc(doc):
-    return _lifecycle.clone_lifecycle_doc(doc)
-
-
 def clear_caches():
     """Reset in-process stat-keyed caches (for tests and explicit invalidation)."""
     global _SCAN_CLOCK_ID
@@ -664,10 +683,6 @@ def _file_stat_key(path):
 
 def _prompts_stat_key(main):
     return _lifecycle.prompts_stat_key(main, stat_key_fn=diag.stat_key)
-
-
-def _is_repo_untrusted(main):
-    return _lifecycle.is_repo_untrusted(main, UNTRUSTED)
 
 
 def _lifecycle_cache_key(project):
@@ -697,20 +712,12 @@ def _stamp(text):
     return _lifecycle.stamp(text)
 
 
-def _scp_url(remote):
-    return _lifecycle.scp_url(remote)
-
-
 def _forge_key(remote):
     return _lifecycle.forge_key(remote)
 
 
 def _base_id(project, kind, f=None):
     return _lifecycle.base_id(project, kind, f, gl=_SELF)
-
-
-def _part_hash(doc, k):
-    return _lifecycle.part_hash(doc, k)
 
 
 def _follow_base(project, doc, stamp):
@@ -721,10 +728,6 @@ def stamped_lifecycle_md(project, doc, unsent=()):
     return _lifecycle.stamped_lifecycle_md(project, doc, unsent=unsent, gl=_SELF)
 
 
-def _settled_md(project, doc):
-    return _lifecycle.settled_md(project, doc, state=STATE, root=ROOT)
-
-
 def _as_saved(project, f, text, kind):
     return _lifecycle.as_saved(project, f, text, kind, root=ROOT)
 
@@ -733,20 +736,8 @@ def _writes(project, doc):
     return _lifecycle.writes(project, doc)
 
 
-def _keeps_stamp(project, prev, kind, bid):
-    return _lifecycle.keeps_stamp(project, prev, kind, bid, gl=_SELF)
-
-
 def _parse_lifecycle(f, text, source):
     return _lifecycle.parse_lifecycle(f, text, source, root=ROOT)
-
-
-def _format_stage(i, s):
-    return _lifecycle.format_stage(i, s)
-
-
-def _format_options(opts):
-    return _lifecycle.format_options(opts)
 
 
 def lifecycle_md(repo, doc):
@@ -831,10 +822,6 @@ _MAC_BUILD_RE = _lifecycle._MAC_BUILD_RE
 _MAC_PKG_RE = _lifecycle._MAC_PKG_RE
 _MAC_REASON_CACHE: dict[str, tuple[float, str | None]] = {}
 _MAC_REASON_TTL = _lifecycle._MAC_REASON_TTL
-
-
-def _read_head(path, limit=8192):
-    return _lifecycle.read_head(path, limit)
 
 
 def _scan_mac_tree(root):
@@ -925,6 +912,33 @@ def verify_drop(key):
     _verify_store.verify_drop(key, state=STATE, verifications_fn=verifications)
 
 
+def merged_save(project, iid, merged_ms=None, repo="", known=None):
+    """`known`: the workspace's name, path and MR as the forge has it now, which wins over the last scan's row (or stands in for none)."""
+    row, mr = _mr_row(project, iid, (known or {}).get("path")), {k: v for k, v in ((known or {}).get("mr") or {}).items() if v}
+    if row:
+        was = row["mr"]
+        if mr.get("sha") and was.get("sha") != mr["sha"]:  # its checks and approvals were the older commit's
+            was = {k: v for k, v in was.items() if k not in ("pipeline", "approvals")}
+        row = {**row, "mr": {**was, **mr}}
+    elif known and f"{project}#{iid}" in verifications():  # verified: a change of yours, never a review
+        row = {**known, "project": project, "mr": {"iid": int(iid), **mr}}
+    return _verify_store.merged_save(row, merged_ms, repo, state=STATE, verifications_fn=verifications)
+
+
+def merged_keep(path, repo=""):
+    """A workspace deleted by hand, as cleanup does: Runway still lists its change if the last scan saw it merged."""
+    try:
+        rows = json.loads((STATE / "last.json").read_text()).get("rows") or ()
+    except (OSError, ValueError, AttributeError):
+        return False
+    row = next((r for r in rows if isinstance(r, dict) and r.get("path") == path and (r.get("mr") or {}).get("state") == "merged"), None)
+    return _verify_store.merged_save(row, None, repo, state=STATE, verifications_fn=verifications) if row else False
+
+
+def merged_rows():
+    return _verify_store.merged_rows(state=STATE)
+
+
 def verify_triage(project, iid, sha, provable, rig_only=None):
     return _verify_store.verify_triage(project, iid, sha, provable, rig_only, state=STATE, verifications_fn=verifications)
 
@@ -960,10 +974,6 @@ def waivable(defects, unproven):
     return _verify_store.waivable(defects, unproven, config=CONFIG, verify_grade_mod=verify_grade)
 
 
-def _note_line(x):
-    return _verify_store.note_line(x)
-
-
 def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, screenshots,
                       scores, gates, tier, runner, scenarios, telemetry, comparisons, provider,
                       required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
@@ -978,12 +988,8 @@ def _build_verify_rec(verdict, prev, sha, summary, evidence, defects, unproven, 
     )
 
 
-def _mr_row(project, iid):
-    return _verify_store.mr_row(project, iid, state=STATE)
-
-
-def _workspace_path_for_mr(project, iid, workspace=""):
-    return _verify_store.workspace_path_for_mr(project, iid, workspace, state=STATE)
+def _mr_row(project, iid, path=None):
+    return _verify_store.mr_row(project, iid, path, state=STATE)
 
 
 def _trigger_verify_microtick(project, iid, workspace="", spawn=True, reason="verify"):
@@ -1006,19 +1012,16 @@ def _verification_pins(project, iid, workspace):
 
 def verify_record(project, iid, verdict, sha="", summary="", evidence="", defects=(), unproven=(), screenshots=(),
                   scores=None, gates=None, tier="", runner="", scenarios=(), telemetry=None, comparisons=(), provider="",
-                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True):
+                  workspace="", trigger_microtick=True, required_gates=None, docs_fasttrack=False, required_scenarios=(), revision_verified=True,
+                  quality=()):
     return _verify_store.verify_record(
         project, iid, verdict, gl=_SELF, sha=sha, summary=summary, evidence=evidence,
         defects=defects, unproven=unproven, screenshots=screenshots, scores=scores, gates=gates,
         tier=tier, runner=runner, scenarios=scenarios, telemetry=telemetry, comparisons=comparisons,
         provider=provider, workspace=workspace, trigger_microtick=trigger_microtick,
         required_gates=required_gates, docs_fasttrack=docs_fasttrack,
-        required_scenarios=required_scenarios, revision_verified=revision_verified,
+        required_scenarios=required_scenarios, revision_verified=revision_verified, quality=quality,
     )
-
-
-def _load_grade_file(path_str):
-    return _verify_store.load_grade_file(path_str)
 
 
 _GRADE_LISTS = _verify_store._GRADE_LISTS
@@ -1039,20 +1042,6 @@ def _diff_plan(project, iid, sha, workspace=""):
     )
 
 
-def _repo_root(path):
-    return _verify_store.repo_root(path)
-
-
-def _checkout_at(path, sha):
-    return _verify_store.checkout_at(path, sha)
-
-
-def _diff_files(path, target, sha):
-    import local_gates  # noqa: PLC0415
-
-    return _verify_store.diff_files(path, target, sha, local_gates_mod=local_gates)
-
-
 def _verify_tier_and_gates(a, gf):
     import verify_grade  # noqa: PLC0415
 
@@ -1065,10 +1054,6 @@ def verify_cli(args):
 
 def release_milestone(project, forge="gitlab"):
     return _forge.release_milestone(project, forge=forge, gl=_SELF)
-
-
-def _gl_mr_subfetches(project, base, mr):
-    return _forge.gl_mr_subfetches(project, base, mr, gl=_SELF)
 
 
 def mr_details(project, iid, forge="gitlab"):
@@ -1090,6 +1075,7 @@ def mr_reusable(mr, forge=None):
 
 
 _BRANCH_MISS: Any = object()
+BY_BRANCH_FOUND_TTL = 86400  # ... and a PR it found: the branch's next PR is in the open listing, which wins
 BY_BRANCH_CACHE_TTL = 300  # seconds to reuse by_branch() results (including None misses) while HEAD is unchanged
 
 
@@ -1112,13 +1098,18 @@ class MrCache(_forge.MrCache):
     def branch_key(forge, project, branch):
         return f"{forge}:{project}:{branch}"
 
+    def _branch_live(self, e: Any, now: float | None = None) -> bool:
+        if not isinstance(e, dict) or self.branch_ttl <= 0:
+            return False
+        limit = max(self.branch_ttl, BY_BRANCH_FOUND_TTL) if e.get("iid") else self.branch_ttl
+        return (now or time.time()) - float(e.get("at") or 0) <= limit
+
     def get_branch(self, forge, project, branch, head_sha):
         k = self.branch_key(forge, project, branch)
         with self.lock:
             self.branch_seen.add(k)
             e = self.branch_entries.get(k)
-            if (self.refresh or self.branch_ttl <= 0 or not head_sha or not isinstance(e, dict)
-                    or e.get("sha") != head_sha or time.time() - float(e.get("at") or 0) > self.branch_ttl):
+            if self.refresh or not head_sha or e is None or not self._branch_live(e) or e.get("sha") != head_sha:
                 self.branch_misses += 1
                 return _BRANCH_MISS
             self.branch_hits += 1
@@ -1149,9 +1140,7 @@ class MrCache(_forge.MrCache):
             merged.pop(k, None)
         merged.update(snap_written)
         now = time.time()
-        limit = max(self.branch_ttl, 0.0)
-        return {k: e for k, e in merged.items()
-                if isinstance(e, dict) and (limit <= 0 or now - float(e.get("at") or 0) <= limit)}
+        return {k: e for k, e in merged.items() if isinstance(e, dict) and (self.branch_ttl <= 0 or self._branch_live(e, now))}
 
     def save(self, prune=True, spare=()):
         with self.lock:
@@ -1176,7 +1165,7 @@ class MrCache(_forge.MrCache):
                     keep_b = {
                         k: e for k, e in snap_b_entries.items()
                         if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
-                        and isinstance(e, dict) and now - float(e.get("at") or 0) <= max(self.branch_ttl, 0.0)
+                        and self._branch_live(e, now)
                     }
                     out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
                 else:
@@ -1207,8 +1196,25 @@ def gh(*args):
     return _forge.gh_api(*args, gl=_SELF)
 
 
+def gh_live(project, numbers):
+    return _forge.gh_live(project, numbers, gl=_SELF)
+
+
 def gh_open_prs(project):
     return _forge.gh_open_prs(project, gl=_SELF)
+
+
+def gh_open_prs_with(project, number):
+    return _forge.gh_open_prs_with(project, number, gl=_SELF)
+
+
+def gh_branch_prs(project, branches, *, head_repo=""):
+    return _forge.gh_branch_prs(project, branches, head_repo=head_repo, gl=_SELF)
+
+
+def branch_cache_key(branch, head_repo=""):
+    """Cache key for branch -> PR lookups: scoped by fork head repo when pushing from a fork."""
+    return f"{head_repo.lower()}:{branch}" if head_repo else branch
 
 
 def mr_state(forge, project, iid):
@@ -1241,7 +1247,7 @@ def cascade_of(r, mr, ctx):
         got, change = stacks_mod.stranded(mr, edge, parent, hit, target or default)
         if got:
             got["branch_alive"] = alive is not False
-    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(mr, repo_merge_method(proj)):
+    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(mr, _lifecycle.mr_merge_method(repo_merge_method(proj), mr)):
         got, change = None, None  # a plain merge kept the parent's commits: nothing to drop
     if change is not False:
         ctx["changes"].append((k, change))
@@ -1284,7 +1290,8 @@ def stack_step(ws, mr):
     if hold := _mod("stacks").human_hold(mr, _me(), repo_bot(proj)):
         return "me", (f"{pref} merged and this now targets {target}: the cascade rebase force-pushes, which resets {hold}. "
                       "Rebase it now?"), rebase
-    onto = f"git rebase --onto origin/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase origin/{target}"
+    base_rem = ws.get("_base_remote") or "origin"
+    onto = f"git rebase --onto {base_rem}/{target} {c['parent_sha'][:12]}" if c.get("parent_sha") else f"git rebase {base_rem}/{target}"
     return "agent", f"Rebase Branch onto {target} (stack cascade: {pref} merged; `{onto}` drops its commits)", None
 
 
@@ -1299,14 +1306,6 @@ def linked_number(v):
 APPROVAL_RULES_TTL = _forge.APPROVAL_RULES_TTL
 APPROVAL_RULES_MISS_TTL = _forge.APPROVAL_RULES_MISS_TTL
 _APPROVAL_RULES_LOCK = _forge._APPROVAL_RULES_LOCK
-
-
-def _load_approval_rules(f):
-    return _forge.load_approval_rules(f)
-
-
-def _save_approval_rules(f, key, entry):
-    _forge.save_approval_rules(f, key, entry, state_dir_fn=_ensure_state_dir)
 
 
 def gh_branch_rules(project, branch):
@@ -1457,6 +1456,7 @@ def _change_lines(path, sha, target):
         if not base:
             return None
         diff = subprocess.run(["git", "-C", path, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                               "--src-prefix=a/", "--dst-prefix=b/",
                                "--submodule=short", base, sha, "--"],
                               capture_output=True, text=True, timeout=60, check=True).stdout
     except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
@@ -1514,7 +1514,8 @@ def _carry_verify(proj, mr, workspace):
     old, target = rec.get("sha") or "", mr.get("target_branch") or ""
     if rec.get("verdict") != "pass" or not head or not old or head.startswith(old) or old.startswith(head) or not target:
         return None
-    if not _same_change((workspace or {}).get("path"), old, head, f"origin/{target}"):
+    base_rem = (workspace or {}).get("_base_remote") or "origin"
+    if not _same_change((workspace or {}).get("path"), old, head, f"{base_rem}/{target}"):
         return None
     st = (mr.get("head_pipeline") or {}).get("status")
     if st in LIVE_PIPELINE:
@@ -1544,22 +1545,6 @@ def _check_verify(proj, mr, workspace=None):
     return _evaluator.check_verify(proj, mr, workspace, gl=_SELF)
 
 
-def _check_pipeline(mr):
-    return _evaluator.check_pipeline(mr)
-
-
-def _check_threads(mr):
-    return _evaluator.check_threads(mr, gl=_SELF)
-
-
-def _check_metadata(step, mr, ws, milestone):
-    return _evaluator.check_metadata(step, mr, ws, milestone, gl=_SELF)
-
-
-def _blocked_merge(mr, opts):
-    return _evaluator.blocked_merge(mr, opts)
-
-
 def _audited_merge(ws, mr, merge, *, full_send=False):
     return _evaluator.audited_merge(ws, mr, merge, full_send=full_send, gl=_SELF)
 
@@ -1574,22 +1559,6 @@ def _check_merge(mr, ws):
 
 def check(step, mr, ws, milestone):
     return _evaluator.check(step, mr, ws, milestone, gl=_SELF)
-
-
-def _step_result(proj, step, hit, name):
-    return _evaluator.step_result(proj, step, hit, name, gl=_SELF)
-
-
-def _parked_step(ws, mr):
-    return _evaluator.parked_step(ws, mr, gl=_SELF)
-
-
-def _goal_step(ws, milestone, name, steps):
-    return _evaluator.goal_step(ws, milestone, name, steps, gl=_SELF)
-
-
-def _review_step(mr, me):
-    return _evaluator.review_step(mr, me, gl=_SELF)
 
 
 def evaluate(ws, mr, milestone):
@@ -1685,9 +1654,13 @@ def upstream_gone(r):
     return p.stdout.strip() == "[gone]"
 
 
+BASE_NAMES = frozenset(("main", "master", "develop", "development", "dev", "trunk", "staging", "next"))
+# ponytail: long-lived branches known by name; ask the forge for its protected ones if a repo's own (release/1.x) gets confused
+
+
 def lookup_branch(r):
     """(head branch to find r's MR/PR by, whether a finished one found by that name is trusted). The branch it pushes to
-    (branch.<b>.merge) unless that's the default branch: a worktree made from origin/main tracks main, and a PR whose head
+    (branch.<b>.merge) unless that's the default branch or another base (BASE_NAMES): a worktree made from origin/main tracks main, and a PR whose head
     is main is never this workspace's (a fork's main could be one), so its own name, untrusted (holds_tip checks the
     commits). No upstream, or not local: its own name, trusted as always."""
     if not os.path.isdir(r.get("path") or ""):
@@ -1697,9 +1670,35 @@ def lookup_branch(r):
         upstream = entry[0].get(r["branch"], "")
     else:
         upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
-    if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), "main", "master"):
+    if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), *BASE_NAMES):
         return r["branch"], upstream == r["branch"]
     return upstream or r["branch"], True  # no upstream (or not a checkout git can read): its own name, as always
+
+
+def born_after(path, branch, ended, base=""):
+    """This checkout made `branch` after `ended` (ISO time, or unix ms), when an MR/PR found only by its name was merged or
+    closed: a reused name, not that change's branch. Never for one that pushes to its own remote branch (a merged PR checked
+    out later), nor when the time or the reflog entry that made the branch isn't known."""
+    pushes_to = ade_common.git(path, "config", f"branch.{branch}.merge").removeprefix("refs/heads/")
+    if not ended or pushes_to == branch or pushes_to and pushes_to not in (base, *BASE_NAMES):
+        return False
+    try:
+        at = ended / 1000 if isinstance(ended, int | float) else datetime.datetime.fromisoformat(ended).timestamp()
+    except ValueError:
+        return False
+    for ln in (ade_common.git(path, "reflog", "--date=unix", "--format=%gd%x09%gs", f"refs/heads/{branch}") or "").splitlines():
+        when, _, gs = ln.partition("\t")
+        if gs.startswith(("branch: Created", "branch: Reset")):  # newest first: when it was last (re)made
+            return int(when.rpartition("{")[2].rstrip("}")) > at
+    return False
+
+
+def strangers_fork(mr):
+    """Someone else's MR/PR from their fork: a branch name it shares with a workspace proves nothing."""
+    src = mr.get("source_project_id")
+    fork = mr.get("isCrossRepository") or mr.get("fork") or src and src != mr.get("target_project_id")
+    who = mr.get("author") or {}
+    return bool(fork) and (who.get("login") or who.get("username")) != _me()
 
 
 def holds_tip(r, mr):
@@ -1713,8 +1712,10 @@ def holds_tip(r, mr):
     would otherwise match. ponytail: no default branch: the tip only; reflogs expire
     (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
-    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b and
-                    ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/origin/{b}")), None)
+    base_rem = r.get("_base_remote") or (_same_host_base_remote(path) if os.path.isdir(path) else "origin")
+    rems = tuple(dict.fromkeys((base_rem, "origin")))
+    default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
+                    for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
     anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
                                       capture_output=True, timeout=30).returncode == 0
     off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
@@ -1994,7 +1995,9 @@ def screen(ws, terminals):
     except Exception:
         return None
     lines = tail.splitlines() if isinstance(tail, str) else [str(x) for x in tail]
-    seen = ade_common.agent_state(lines, ws["agent"].get("type") or terms[0].get("agentIdentity") or "")
+    agent_name = ws["agent"].get("type") or terms[0].get("agentIdentity") or ""
+    live = {"live_shells": bool(ws["agent"].get("shells"))} if pane and ws["agent"].get("shells_checked") else {}  # pane: terms holds only its terminal
+    seen = ade_common.agent_state(lines, agent_name, **live)
     shown = ade_common._trim_tail(lines)  # use the same view of the composer as the state classifier
     seen["spinner"] = ade_common.spinner_above(shown)  # agy's under a wrapped tray row: only this and the model see it
     rows = [x.rstrip() for x in shown if (t := x.strip()) and t.lower() != "? for shortcuts"]  # indents kept: see below
@@ -2498,8 +2501,8 @@ def agent_overlay(ws, terminals):
 
 def backfills_load():
     try:
-        return json.loads((STATE / "goal_backfill.json").read_text())
-    except (OSError, ValueError):
+        return {k: v for k, v in json.loads((STATE / "goal_backfill.json").read_text()).items() if isinstance(v, dict)}
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
@@ -2559,14 +2562,14 @@ def goal_with_backfill(comment, worktree_id, backfills, branch=None, linked_mr=N
     return goal or remembered.get("goal") or "", False
 
 
-FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected"})  # failures only a reachable forge returns
+FORGE_ANSWERED = frozenset({"not_found", "conflict", "rejected", "sso"})  # failures only a reachable forge returns
 # Carried forward as a blip; "missing" (glab/gh not on PATH) too: the repo's facts didn't change, this machine did.
 RETRYABLE_FORGE_CLASSES = frozenset({"rate_limit", "transient", "timeout", "network", "busy", "missing"})
 # A whole forge failing this way is down, not one repo gone; "busy" (every local forge slot taken) is this machine's queue.
 FORGE_OUTAGE_CLASSES = (RETRYABLE_FORGE_CLASSES - {"busy"}) | {"auth"}
 # Failures a repo's row rides out (carried, quiet) for stale_forge_max_secs when its forge isn't down: the blips, and an
 # auth failure on some repos only (a token renewed partway through a scan). The rest (404, rejected) are lasting at once.
-STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "other"}  # other: a forge reply nothing recognises (a proxy page)
+STALE_CLOCK_CLASSES = RETRYABLE_FORGE_CLASSES | {"auth", "disk_full", "ssh_mux", "other"}  # other: a forge reply nothing recognises (a proxy page)
 FORGE_TOOL_OF = {"gitlab": "glab", "github": "gh"}
 
 
@@ -2602,7 +2605,7 @@ def _sync_forge_outage_pings(pairs, failed):
             if key not in open_pings:
                 cls = _outage_class(classes)
                 why = SCAN_WHY.get(cls, "unreachable")
-                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else SCAN_FIX_CLASS.get(cls, "check your connection, then ↻")
+                fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else _class_fix(cls, tool) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True, dedupe=False)
@@ -2634,21 +2637,26 @@ def _outage_class(classes):
     return "auth" if "auth" in classes else next(c for c in classes if c in FORGE_OUTAGE_CLASSES)
 
 
-def _list_one_project(pair):
+def _list_one_project(pair, own=None):
     forge, proj = pair
     open_by_branch: dict = {}
     closes: dict = {}
     listed: dict = {}
     try:
         if forge == "github":
-            for pr in gh_open_prs(proj):
-                open_by_branch[(proj, pr["headRefName"])] = pr["number"]
+            prs, full = gh_open_prs_with(proj, own) if own else (None, None)
+            for pr in gh_open_prs(proj) if prs is None else prs:
+                if not strangers_fork(pr):
+                    open_by_branch[(proj, pr["headRefName"])] = pr["number"]
                 listed[(proj, pr["number"])] = pr
                 for i in pr.get("closingIssuesReferences") or []:
                     closes.setdefault((proj, i["number"]), pr["number"])
+            if full and (row := listed.get((proj, own))) and (row["updatedAt"], row["headRefOid"]) == (full["updated_at"], full["sha"]):
+                row["_full"] = full  # cached_mr_details() takes it from here
         else:
             for m in gl_all(f"projects/{pid(proj)}/merge_requests?state=opened"):
-                open_by_branch[(proj, m["source_branch"])] = m["iid"]
+                if not strangers_fork(m):
+                    open_by_branch[(proj, m["source_branch"])] = m["iid"]
                 listed[(proj, m["iid"])] = m
     except Exception as e:  # noqa: BLE001 - one project's outage must not blank every other project's rows
         cls = getattr(e, "_gl_class", None) or ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
@@ -2662,12 +2670,13 @@ def _list_one_project(pair):
     return pair, open_by_branch, closes, listed, milestone, None, None
 
 
-def list_projects(pairs, notify=False, strict=False):
+def list_projects(pairs, notify=False, strict=False, own=None):
     """One open-MR/PR listing per (forge, project), plus each one's release milestone. A project whose listing fails is
     recorded in `failed` ({(forge, project): class}), not fatal: the scan keeps going and that project's rows keep their last
     good state, flagged `_stale_forge` (or, for a lasting failure, an error row). When every listing fails it raises if the
     forge looks down (an outage class: auth, network, 429, 5xx, timeout, missing tool) or when `strict` (a one-workspace
-    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead."""
+    scan, e.g. the push gate's); a full scan where every repo 404s shows per-row errors instead.
+    own: the PR a one-workspace scan expects to need, read with GitHub's listing (gh_open_prs_with)."""
     ordered = sorted(pairs)
     use_pool = len(ordered) > 1
     if use_pool:
@@ -2675,7 +2684,7 @@ def list_projects(pairs, notify=False, strict=False):
         with ThreadPoolExecutor(max_workers=min(8, len(ordered))) as ex:
             results = list(ex.map(_list_one_project, ordered))
     else:
-        results = [_list_one_project(p) for p in ordered]
+        results = [_list_one_project(p, own) for p in ordered]
     open_by_branch: dict = {}
     closes: dict = {}
     milestones: dict = {}
@@ -2725,6 +2734,9 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         what = "PRs" if r.get("forge") == "github" else "MRs"
         action = reason or f"greenlight couldn't list this repo's {what}" + (
             f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
+        if cls == "sso" and not reason:
+            host, org = forge_host(r["project"]) or "github.com", r["project"].split("/")[0]
+            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run gh auth login"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         ls = _mod("lifestage")
         out["life"] = ls.now(ls.place(out), r["agent"]["state"], False, ls.block_of(out, roster or {}),
@@ -2763,7 +2775,7 @@ def pick_workspace(rows, target):
         [r for r in rows if r["id"] == t] or [r for r in rows if r["name"] == t] or \
         [r for r in rows if paths.get(r["id"]) and real.startswith(paths[r["id"]].rstrip(os.sep) + os.sep)]
     if not hits:
-        raise WorkspaceNotFound(f"no tracked workspace matches {t!r} (main checkouts, detached HEADs and untracked repos aren't scanned)")
+        raise WorkspaceNotFound(f"no tracked workspace matches {t!r} (not scanned: main checkouts, detached HEADs, untracked repos, and a worktree with no GitHub or GitLab remote and no goal)")
     if len(hits) > 1:
         raise WorkspaceNotFound(f"{t!r} matches {len(hits)} workspaces; pass its path or worktree id", ambiguous=True)
     return hits
@@ -2791,7 +2803,7 @@ def _write_last(result):
 # The types last.json's readers count on, by row section ("" is the row itself); an absent or null field is fine.
 _ROW_TYPES: dict[str, dict[str, Any]] = {
     "": dict.fromkeys(("name", "path", "branch", "project", "forge", "goal", "comment", "card", "_stale_class"), str)
-        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit", "campaign"), dict)
+        | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
     "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
@@ -3089,6 +3101,17 @@ def _scan_inputs(only=None):
     for t in term_list:
         terminals.setdefault(t["worktreeId"], []).append(t)
     projects = {w["repoId"]: fp for w in full.values() if (fp := forge_project(w.get("projectId")))}
+    # If an ADE (e.g. legacy Orca) reported origin's projectId for a local fork with gh-resolved = base, upgrade it to the base repo.
+    seen_rids: set[str] = set()
+    for w in full.values():
+        rid, wpath = w.get("repoId"), w.get("path")
+        if not rid or rid in seen_rids or not (wpath and os.path.isdir(wpath)):
+            continue
+        seen_rids.add(rid)
+        if (fo := ade_common.fork_origin(wpath)) and (fg := forge_for_host(fo[0])) == "github":
+            cur = projects.get(rid)
+            if cur is None or (cur[0] == fg and cur[1].lower() == fo[1].lower()):
+                projects[rid] = (fg, fo[3])
     seed_mains(projects)
     return wts, projects, terminals
 
@@ -3122,10 +3145,19 @@ def workspace_row(w, branch, forge, project, backfills):
                   **({"asking": ag["asking"]} if isinstance(ag.get("asking"), dict) else {}),  # the prompt it's stopped on
                   **({"shells": True, "out_at": w.get("lastOutputAt")} if ag.get("shells") else {}),  # its turn ended on background
                   # shells still running; out_at: the worktree's last output as this scan saw it (dash.live_state's hold)
+                  **({"shells_checked": True} if ag.get("shellsChecked") else {}),
                   "read_at": w.get("lastOutputAt"),  # what this scan read off the screen holds until the worktree prints again
                   "idle_h": w.get("lastOutputAt") and round((NOW_MS - w["lastOutputAt"]) / 3.6e6, 1)},
     }
     return row, superseded
+
+
+def _stopped_rebase(w, members):
+    """The rebase a branchless checkout is in the middle of. Full send's own workspaces only count on the branch they joined with."""
+    import fullsend  # noqa: PLC0415
+    path, wid = w.get("path"), w.get("worktreeId")
+    found = fullsend.interrupted(path, wid, members)
+    return found if found or fullsend.member(path, wid=wid, snapshot=members) else fullsend.rebasing(path)
 
 
 def _scan_rows(wts, projects, backfills, save=False):
@@ -3135,22 +3167,33 @@ def _scan_rows(wts, projects, backfills, save=False):
     rows, skipped, bases = [], 0, base_branches(wts)
     import fullsend  # noqa: PLC0415
     members = fullsend.members()
+    fork_by_repo: dict[str, tuple[str, str, str, str] | None] = {}
+    for w in wts:
+        rid, wpath = w.get("repoId"), w.get("path")
+        if rid and rid not in fork_by_repo and wpath and os.path.isdir(wpath):
+            fork_by_repo[rid] = ade_common.fork_origin(wpath)
     for w in wts:
         branch = (w.get("branch") or "").removeprefix("refs/heads/")
-        rebase = None if branch else fullsend.interrupted(w.get("path"), w.get("worktreeId"), members)
+        rebase = None if branch or w.get("isMainWorktree") else _stopped_rebase(w, members)
         if rebase:
             branch = rebase["branch"]
-        if w.get("isMainWorktree") or not branch or on_base(w, bases):
+        if w.get("isMainWorktree") or not branch or on_base({**w, "branch": branch}, bases):
             skipped += 1  # main checkouts, detached HEADs (cache trees), base-branch copies
             continue
         forge, project = projects.get(w["repoId"], ("", ""))
+        fo = fork_by_repo.get(w["repoId"])
+        hrepo, brem = (fo[1], fo[2]) if (fo and forge == "github" and fo[3].lower() == project.lower()) else ("", "")
         local = workbench.local_record(w, forge, save)
         if local:
-            forge, project = "", w.get("repo") or Path(w["repoId"]).name
+            forge, project = "", w.get("repo") or _repo_config.repo_name(w["repoId"])
         elif not forge:
             skipped += 1
             continue
         row, superseded = workspace_row(w, branch, forge, project, backfills)
+        if forge == "github":
+            row["_head_repo"] = hrepo  # always set (including "") so _row_head_repo avoids re-reading .git/config
+            if brem:
+                row["_base_remote"] = brem
         if rebase:
             working = (row.get("agent") or {}).get("state") == "working" or any(
                 a.get("state") == "working" for a in w.get("agents") or ())
@@ -3209,6 +3252,7 @@ def mr_summary(r, mr):
         "author": mr["author"].get("login") or mr["author"]["username"], "role": "author" if mr["author"]["username"] == _me() else "review",
         "fork": bool(mr.get("fork")) or (bool(mr.get("source_project_id")) and bool(mr.get("target_project_id"))
                                          and mr["source_project_id"] != mr["target_project_id"]),
+        **({"head_repo": mr["head_repo"]} if mr.get("head_repo") else {}),
         # Basement card byline: forge avatars, username on hover
         "by": _face(mr["author"]), "assignees": [_face(a) for a in mr.get("assignees") or []],
         # hex signals (dashboard): as of this scan
@@ -3230,32 +3274,59 @@ def mr_summary(r, mr):
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
 
+_BRANCH_TRUNCATED = object()
+
+
+def _row_head_repo(r):
+    """'owner/repo' of origin when r is a GitHub fork checkout (gh-resolved = base on another remote), else ''."""
+    if r.get("forge") != "github":
+        return ""
+    if "_head_repo" in r:
+        return r["_head_repo"] or ""
+    path = r.get("path") or ""
+    if path and os.path.isdir(path) and (fo := ade_common.fork_origin(path)) and fo[3].lower() == (r.get("project") or "").lower():
+        return fo[1]
+    return ""
+
+
 class RowScanner:
     """Finds each row's MR (listing first, then per-branch lookups) and evaluates its next step. Thread-safe per row."""
 
     def __init__(self, listing, cache, backfills, terminals, roster, save, prev_rows=None):
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
+        self.open_by_fork: dict[tuple[str, str, str], int] = {}
+        self.closes_by_fork: dict[tuple[str, str, int], int] = {}
+        for (proj, _iid), pr in self.listed.items():
+            if not isinstance(pr, dict) or pr.get("isCrossRepository") is not True:
+                continue
+            hr = _forge.gh_head_repo(pr).lower()
+            if not hr or not pr.get("headRefName"):
+                continue
+            self.open_by_fork.setdefault((proj, hr, pr["headRefName"]), pr["number"])
+            for i in pr.get("closingIssuesReferences") or []:
+                self.closes_by_fork.setdefault((proj, hr, i["number"]), pr["number"])
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
+        self.looked_up = {}  # {(project, head_repo_lower, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
-        self.newly_merged = []  # campaign members this scan saw merge (campaigns.rollup)
-        self.campaigns = None  # (campaigns.json as loaded, this scan's rows, the previous scan's): sync_closed's inputs
+
+    def _open_for(self, r, branch, head_repo=""):
+        if head_repo:
+            return self.open_by_fork.get((r["project"], head_repo.lower(), branch))
+        return self.open_by_branch.get((r["project"], branch))
 
     def persist(self):
-        """After keep() accepted this scan: only an accepted scan moves the stack graph and the campaigns on (a stale one
-        never re-pins a cascade)."""
+        """After keep() accepted this scan: only an accepted scan moves the stack graph on (a stale one never re-pins a cascade)."""
         if ctx := self.stack_ctx:
             stacks_mod = _mod("stacks")
             stacks_mod.update(lambda d: stacks_mod.observe(stacks_mod.apply(d, ctx["changes"]), ctx["listing"], ctx["scanned"]))
-        if self.campaigns and self.campaigns[0]["campaigns"]:
-            _, rows, prev_list = self.campaigns
-            camps_mod = _mod("campaigns")
-            camps_mod.update(lambda d: camps_mod.sync_closed(camps_mod.mark_merged(d, self.newly_merged), rows, prev_list))
 
     def closing(self, r, issue):
         """The open MR/PR that closes issue N ("Merge MR for #N")."""
         if r["forge"] == "github":
+            if head_repo := _row_head_repo(r):
+                return self.closes_by_fork.get((r["project"], head_repo.lower(), issue))
             return self.closes.get((r["project"], issue))
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
@@ -3263,42 +3334,83 @@ class RowScanner:
             return None
         return hits[0]["iid"] if hits else None
 
-    @staticmethod
-    def _by_branch_forge(r, branch):
+    def look_up_branches(self, rows):
+        """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
+        want: dict[tuple[str, str], set[str]] = {}
+        for r in rows:
+            if r["forge"] != "github" or r["linked_mr"]:
+                continue
+            head_repo = _row_head_repo(r)
+            branch = lookup_branch(r)[0]
+            if branch and self._open_for(r, branch, head_repo) is None and \
+                    self.cache.get_branch("github", r["project"], branch_cache_key(branch, head_repo), _local_head_sha(r)) is _BRANCH_MISS:
+                want.setdefault((r["project"], head_repo.lower()), set()).add(branch)
+        for (project, hr), branches in want.items():
+            if len(branches) > 1:
+                found = gh_branch_prs(project, branches, head_repo=hr)
+                self.looked_up |= {(project, hr, b): n for b, n in found.items()}
+
+    def _by_branch_forge(self, r, branch, head_repo=""):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
+            key = (r["project"], head_repo.lower(), branch)
+            if key in self.looked_up:
+                return self.looked_up[key]
+            if head_repo:
+                hits, truncated = _forge.gh_find_fork_prs(r["project"], branch, head_repo, first_only=True, gl=_SELF)
+                if hits:
+                    return hits[0]["number"]
+                return _BRANCH_TRUNCATED if truncated else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
 
-    def by_branch(self, r, branch, *, head_sha=None):
+    def by_branch(self, r, branch, *, head_sha=None, head_repo=""):
         """Newest MR/PR of any state whose source branch is this one, with TTL + HEAD-SHA caching (including None misses)."""
-        if (open_iid := self.open_by_branch.get((r["project"], branch))) is not None:
+        ckey = branch_cache_key(branch, head_repo)
+        if (open_iid := self._open_for(r, branch, head_repo)) is not None:
             if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
-                self.cache.invalidate_branch(r["forge"], r["project"], branch)
+                self.cache.invalidate_branch(r["forge"], r["project"], ckey)
             return open_iid
         if head_sha and self.cache is not None and hasattr(self.cache, "get_branch"):
-            cached = self.cache.get_branch(r["forge"], r["project"], branch, head_sha)
+            cached = self.cache.get_branch(r["forge"], r["project"], ckey, head_sha)
             if cached is not _BRANCH_MISS:
                 return cached
-        iid = self._by_branch_forge(r, branch)
+        iid = self._by_branch_forge(r, branch, head_repo)
+        if iid is _BRANCH_TRUNCATED:
+            return None  # truncated fork search: never poison the branch cache with a false miss
         if head_sha and self.cache is not None and hasattr(self.cache, "put_branch"):
-            self.cache.put_branch(r["forge"], r["project"], branch, head_sha, iid)
+            self.cache.put_branch(r["forge"], r["project"], ckey, head_sha, iid)
         return iid
+
+    def is_ours(self, r, mr, tracked):
+        """An MR/PR found only by its branch's name is this workspace's work: not a stranger's from their fork, nor an older
+        finished one whose name was reused."""
+        head_repo = _row_head_repo(r)
+        if head_repo:
+            if not _forge.gh_matches_head_repo(mr, head_repo) and not holds_tip(r, mr):
+                return False
+        elif strangers_fork(mr) and not holds_tip(r, mr):
+            return False
+        if mr.get("state") == "opened":
+            return True
+        return (tracked or holds_tip(r, mr)) and not born_after(
+            r["path"], r["branch"], mr.get("merged_at") or mr.get("closed_at"), r.get("_base_branch") or "")
 
     def find_mr(self, r):
         upstream, tracked = lookup_branch(r)
         gitlab = r["forge"] == "gitlab"
+        head_repo = _row_head_repo(r)
         named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
-        open_up = self.open_by_branch.get((r["project"], upstream))
-        open_br = self.open_by_branch.get((r["project"], r["branch"]))
+        open_up = self._open_for(r, upstream, head_repo)
+        open_br = self._open_for(r, r["branch"], head_repo)
         if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
             if open_up is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], upstream)
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(upstream, head_repo))
             if open_br is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], r["branch"])
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(r["branch"], head_repo))
         iid = r["linked_mr"] or open_up or open_br or (named and int(named[1]))
         if not iid and (m := re.search(r"!(\d+)" if gitlab else r"^(?:Review|Merge) #(\d+)", r["comment"])):  # old status line: "Thread !129 — dispatched …"
             iid = int(m[1])
@@ -3306,12 +3418,12 @@ class RowScanner:
             iid = self.closing(r, int(m[1]))
         by_name = not iid
         if by_name:
-            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r))
+            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r), head_repo=head_repo)
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
-        if by_name and not tracked and mr.get("state") != "opened" and not holds_tip(r, mr):
-            return None  # an older finished PR from a reused branch name, not this workspace's work
+        if by_name and not self.is_ours(r, mr, tracked):
+            return None
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
             mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
         if self.stack_ctx and mr.get("state") == "opened" and mr["author"]["username"] == _me():
@@ -3399,10 +3511,6 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
         p = prev_rows.get(r["id"])
         if p and p.get("goal") == r["goal"] and p.get("comment") == r["comment"] and p.get("_revisit"):
             r["_revisit"] = p["_revisit"]
-    prev_list = list(prev_rows.values())
-    camps_mod = _mod("campaigns")
-    camps = camps_mod.load()
-    camps_mod.annotate(rows, camps, prev_list)  # r["_campaign"]: a member's merge waits on its upstream ones
     down = down_forges({(r["forge"], r["project"]) for r in rows}, failed)
     stale = [stale_forge_row(r, _carry_forward(p, cls, d), cls, scanner.roster, since=_alone_since(p, d), down=d)
              for r in rows if (cls := failed.get((r["forge"], r["project"])))
@@ -3411,40 +3519,54 @@ def _evaluate_rows(rows, prev_rows, failed, scanner):
     heads_cache: dict[str, dict[str, str]] = {}
     branch_cache = _batch_repo_branch_info(live_rows, heads_out=heads_cache) if len(live_rows) > 1 else {}
 
-    def _eval_one(r):
+    @contextlib.contextmanager
+    def _branch_info_scope():
         prev_cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
         prev_heads = getattr(_SCAN_BRANCH_INFO, "heads_by_repo", None)
         _SCAN_BRANCH_INFO.by_repo = branch_cache
         _SCAN_BRANCH_INFO.heads_by_repo = heads_cache
         try:
-            return scanner.one(r)
+            yield
         finally:
             _SCAN_BRANCH_INFO.by_repo = prev_cache
             _SCAN_BRANCH_INFO.heads_by_repo = prev_heads
 
+    def _eval_one(r):
+        with _branch_info_scope():
+            return scanner.one(r)
+
     if len(live_rows) > 1:
         from concurrent.futures import ThreadPoolExecutor
+        with _branch_info_scope():
+            scanner.look_up_branches(live_rows)
         with ThreadPoolExecutor(min(8, len(live_rows))) as ex:
             rows = list(ex.map(_eval_one, live_rows)) + stale
     else:
         rows = [_eval_one(r) for r in live_rows] + stale
-    after_holds(rows, prev_list)  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
+    after_holds(rows, list(prev_rows.values()))  # a one-workspace scan (a micro-tick) sees #N in the last full scan's rows
     asking_holds(rows)
-    scanner.newly_merged = camps_mod.rollup(rows, camps, prev_list)  # r["campaign"]: its campaign's progress and its place in it
-    scanner.campaigns = (camps, rows, prev_list)
     return rows
+
+
+def _after_allows(r, nxt):
+    """Preparation steps that still run while an `(after #N)` dependency is open: reviews (asking the bot for one too), review fixes and verification fixes."""
+    step = nxt.get("step")
+    if step in ("review_bot", "reviewed", "threads"):
+        return True
+    return step == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix"
 
 
 def after_holds(rows, known=()):
     """A goal that says "(after #N)", "after #N merges" or "land #N first": while #N is another workspace's open MR in the same
-    repo, the row waits on it (owner dependency): nothing dispatched, and no "a dispatch didn't move it" question. Once #N
-    merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone. known: the last
-    scan's rows, for a scan of fewer workspaces; this scan's own rows win."""
+    repo, conflict work, a new verify, mark-ready and merge wait on it (owner dependency): nothing dispatched, and no "a
+    dispatch didn't move it" question. Reviews, review fixes (`threads`) and verification fixes still go out meanwhile. Once
+    #N merges (or its workspace is gone) the row goes on as its steps say. An agent at work here is left alone. known: the
+    last scan's rows, for a scan of fewer workspaces; this scan's own rows win."""
     seen = {(r.get("project"), (r.get("mr") or {}).get("iid")): r for r in [*known, *rows]}
     open_mrs = {k: r for k, r in seen.items() if (r.get("mr") or {}).get("state") == "opened"}
     for r in rows:
         nxt = r.get("next") or {}
-        if nxt.get("owner") in (None, "done", "parked", "working"):
+        if nxt.get("owner") in (None, "done", "parked", "working") or _after_allows(r, nxt):
             continue
         for m in AFTER_RE.finditer(r.get("goal") or ""):
             n = int(next(g for g in m.groups() if g))
@@ -3540,6 +3662,17 @@ def _save_scan(result, only, backfill_read, prune_candidates, after=None):
     return saved
 
 
+def _own_open_pr(rows):
+    """The number of the open GitHub PR a one-workspace scan's row had last time, or its linked one: None when there's none to expect."""
+    r = rows[0] if len(rows) == 1 else {}
+    if r.get("forge") != "github":
+        return None
+    mr = (_previous_scan()[1].get(r["id"]) or {}).get("mr") or {}
+    if linked := r.get("linked_mr"):
+        return None if mr.get("iid") == linked and mr.get("state") in ("merged", "closed") else linked
+    return mr.get("iid") if mr.get("state") == "opened" else None
+
+
 def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
@@ -3568,8 +3701,11 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
             _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
     with diag.span("scan_phase", name="listings", one=only is not None):
-        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None)
+        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None,
+                                                                             own=_own_open_pr(rows) if only is not None else None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
+    with diag.span("scan_phase", name="renew", one=only is not None):
+        _forge.gh_renew(mr_cache, listed, gl=_SELF)
     prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
@@ -3634,7 +3770,7 @@ def scan_clock_id():
             cid = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         except OSError:
             try:
-                cid = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
+                cid = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True,
                                      timeout=2, check=True).stdout.strip() or "unknown"
             except (OSError, subprocess.SubprocessError):
                 cid = "unknown"
@@ -3707,8 +3843,8 @@ def pinged(update=None):
     f = STATE / "pinged.json"
     if update is None:
         try:
-            return json.loads(f.read_text()) if f.exists() else {}
-        except (OSError, ValueError):
+            return dict(json.loads(f.read_text())) if f.exists() else {}
+        except (OSError, ValueError, TypeError):
             return {}
     _ensure_state_dir()
     tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -3731,7 +3867,55 @@ def _publication_changed(key, binding, reuse, started):
     return bool(stuck_moot(key, {"ts": started} | binding, row, {}))
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, extra=None, meta=None, infer_ws=True):
+def _same_text(text):
+    return text
+
+
+def with_repo(text, name, project, others):
+    """A question that starts with its workspace's name, with the repo after the name when other repos (`others`) have a workspace
+    of that name too: the app's answer quotes the question, so two alike would both be answered as the newest."""
+    if not isinstance(text, str) or not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+        return text
+    other_projects = [o if isinstance(o, str) else "" for o in (others or ())]
+    if not other_projects or not re.match(rf"{re.escape(name)}(?![\w/.-]| \()", text):
+        return text
+    short = project.rpartition("/")[2]
+    return f"{name} ({project if short in [o.rpartition('/')[2] for o in other_projects] else short}){text[len(name):]}"
+
+
+def without_repo(text, name, project):
+    """Inverse of with_repo(): strip a leading ` (repo)` qualifier added after `name`, if present."""
+    if not isinstance(text, str) or not isinstance(name, str) or not name or not isinstance(project, str) or not project:
+        return text
+    for repo in (project, project.rpartition("/")[2]):
+        if repo and text.startswith(prefix := f"{name} ({repo})"):
+            tail = text[len(prefix):]
+            if not re.match(r"[\w/.-]", tail):
+                return name + tail
+    return text
+
+
+def _which_repo(key, ws):
+    """(with_repo, without_repo) for the one scanned workspace a ping is about; any other ping's text stays as it is."""
+    rows = _mod("decisions").rows()
+    targets = {x for x in (key, *ws) if isinstance(x, str) and x}
+    matches = [r for r in rows if r.get("id") in targets]
+    if len(matches) != 1:
+        return _same_text, _same_text
+    r = matches[0]
+    rid, name, project = r["id"], r.get("name"), r.get("project")
+    others = [o.get("project") for o in rows if o.get("name") == name and o.get("id") != rid]
+    return (lambda text: with_repo(text, name, project, others)), (lambda text: without_repo(text, name, project))
+
+
+def _never_given(q):
+    """The question with no answer Greenlight may give for you, and a reason why it was asked."""
+    raw_why = q.get("asked_why")
+    why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
+    return q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+
+
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
@@ -3742,8 +3926,14 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
     _ensure_state_dir()
-    q = None
-    if reuse and reuse.get("acts"):
+    named, unname = _which_repo(key, ws)
+    text = named(text)
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    if q == "later":
+        return None
+    if q:  # answered already: nothing about it is asked, whatever the caller wanted
+        reuse, ask, never_auto, verbatim = None, False, False, False
+    elif reuse and reuse.get("acts"):
         q = ({f: reuse[f] for f in ("options", "shown", "acts")}
              | {"text": f"{text}\nOptions: {' | '.join(reuse['shown'])}", "raw": text, "auto": None,
                 "asked_why": {"reason": "never_auto" if never_auto else "reuse", "bar": None, "tree": ""}})
@@ -3762,10 +3952,9 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
             meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
-    if q and never_auto:
-        raw_why = q.get("asked_why")
-        why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
-        q = q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
+    if q:
+        q["text"] = named(q["text"])
+        q = _never_given(q) if never_auto else q
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):
@@ -3774,7 +3963,20 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, extra=extra, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+
+
+def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
+    """In YOLO mode, the answer to a question about one Full send workspace (scripts/yolo.py), or None to ask it as usual.
+    yours: you opened its answer window."""
+    if yours or (key or "").startswith("@undo:") or not _full_send_of([*([key] if key and not key.startswith("@") else []), *ws]):
+        return None
+    try:
+        yolo = _mod("yolo")
+        return yolo.question(text, key, ws, kind, ask, auto_ok) if yolo.on() else None
+    except Exception as e:  # noqa: BLE001 - the question still goes out
+        diag.event("ping", ping_kind=kind, op="yolo", err=type(e).__name__)
+        return None
 
 
 def _full_send_of(keys, *, generation=False):
@@ -3869,8 +4071,8 @@ def _composed_matches(q, saved, decisions_mod):
 
 def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
-    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind whose
-    outcome rate keeps it below tier 1 (autonomy.outcome_holds): that's asked."""
+    back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind its
+    record holds back (_outcome_held): that's asked."""
     decisions_mod = _mod("decisions")
     ev = ({"text": q["text"], "raw": q["raw"]} | ({"key": key} if key else {}) | ({"ws": display_ws} if display_ws else {})
           | ({"deadline": meta["deadline"]} if isinstance(meta, dict) and meta.get("deadline") else {})
@@ -3897,7 +4099,13 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
     late = ""
     if q["auto"] is not None and not _composed_matches(q, saved, decisions_mod):
         late = "scan_moved"  # the scan moved on or two same-named workspaces split between compose and the record
-    elif q["auto"] is not None and _outcome_held(rid, decisions_mod):
+        if q.get("yolo"):  # written for where it was: the next tick answers for where it is
+            with decisions_mod.book() as recs:
+                for r in recs:
+                    if r["id"] == rid:
+                        r["closed"] = "superseded"
+            return None
+    elif q["auto"] is not None and not q.get("yolo") and _outcome_held(rid, decisions_mod):
         late = "outcome_held"
     if late:
         q = q | {"auto": None}
@@ -3922,26 +4130,31 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
 
 
 def _outcome_held(rid, decisions_mod):
-    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate.
+    """Whether the kind the saved record rid has (what calibrate counts it under) is held below tier 1 by its outcome rate, or for
+    autonomy.PICK_KINDS by how often you take Full send's pick (most of those answers don't move the work on, yours included).
     The journal is read strictly: one that can't be read (or a record that isn't there) can't vouch for an answer."""
     try:
         recs = decisions_mod._read_strict(decisions_mod.file())
         rec_kind = next(r.get("kind") for r in recs if r.get("id") == rid)
-        return not isinstance(rec_kind, str) or not rec_kind or _mod("autonomy").outcome_holds(rec_kind, decisions_mod.calibrate(recs))
+        autonomy = _mod("autonomy")
+        if rec_kind in autonomy.PICK_KINDS:
+            return autonomy.pick_holds(rec_kind, recs)
+        return not isinstance(rec_kind, str) or not rec_kind or autonomy.outcome_holds(rec_kind, decisions_mod.calibrate(recs))
     except Exception as e:  # noqa: BLE001 - asked instead
         print(f"autonomy: {e}", file=sys.stderr)
         return True
 
 
-def _recover_auto(text, key, decisions_mod, autonomy_mod):
+def _recover_auto(text, key, decisions_mod, autonomy_mod, unname=_same_text):
     """Recover a committed auto answer whose outbox append failed, without making another decision."""
+    canon = unname(text)
     records = {r["id"]: r for r in decisions_mod.load()}
     for a in reversed(autonomy_mod.audit_log()):
         r = records.get(a.get("record"))
         if (a.get("act") == "auto" and not a.get("undone") and not a.get("cancelled") and a.get("key") == key
                 # a composed question's audit holds the text asks.py wrote, and the caller's text that earned the answer (a re-asked
                 # record keeps its first caller's raw)
-                and text in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw"))
+                and any(unname(c) == canon for c in (a.get("text"), a["raw"] if "raw" in a else r and r.get("raw")))
                 and a.get("ts", 0) > time.time() - FLAP and r and r.get("answer_via") == "auto"):
             if any(e.get("auto", {}).get("id") == a["id"] for e in outbox_events()):
                 return None
@@ -3962,10 +4175,11 @@ def _recover_auto(text, key, decisions_mod, autonomy_mod):
     return None
 
 
-def _asked_lately(text, key):
+def _asked_lately(text, key, unname=_same_text):
     """Why a keyed question isn't sent again now, or ""."""
     # A scan may ask the same workspace question again; don't repeatedly answer it for the user.
-    if any(e.get("key") == key and e.get("raw", e.get("text")) == text and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
+    canon = unname(text)
+    if any(e.get("key") == key and unname(e.get("raw", e.get("text"))) == canon and e.get("auto") and e.get("ts", 0) > time.time() - FLAP
            for e in outbox_events()):
         return f"{key} was answered for you in the last {FLAP // 3600}h"
     return ""
@@ -4021,7 +4235,7 @@ def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
     return {"asked": rid} if rid or ask else None
 
 
-def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta):
+def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta, named=_same_text):
     """Log the loop-breaker hold once and deliver the diagnostic ask with its actions (never auto-answered)."""
     if q and q.get("loop") and q["loop"] != autonomy_mod.loop_state(slug, ws=decision_ws, text=text):
         return None  # the loop changed while waiting for ping.lock, let the next tick ask from current state
@@ -4029,6 +4243,7 @@ def _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, aut
     diag_q = _mod("asks").diagnostic_ask(raw=text, loop=loop, ws=decision_ws)
     if diag_q["defer"]:
         return None
+    diag_q = diag_q | {"text": named(diag_q["text"])}
     return _send_composed(diag_q, key, display_ws, decision_ws, kind, delivery_meta)
 
 
@@ -4065,6 +4280,8 @@ def _checked_loop(prop, q, *args):
 
 def _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask):
     """Resolve loop hold, autonomy proposal, and Full send context for a ping."""
+    if q and q.get("yolo"):
+        return None, None, None, q
     if q and (q.get("loop") or ask or not slug):
         loop = q.get("loop") or (_loop_for_ping(None, slug, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
                                  if q.get("auto") is not None else None)
@@ -4127,7 +4344,7 @@ def _schedule_deadline_wake(decision_ws, deadline):
 
 
 def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                          decisions_mod, delivery_meta, trail, publication=None, extra=None, deadline=None, extra_meta=None, infer_ws=True):
+                          decisions_mod, delivery_meta, trail, publication=None, deadline=None, extra_meta=None, infer_ws=True):
     """Dedupe by situation fingerprint when allowed, then deliver the composed or plain question."""
     auto_valid_while = None
     key_s = str(key or "")
@@ -4152,7 +4369,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
                 _schedule_deadline_wake(decision_ws, match["deadline"])
             return done
     diag.event("ping", **trail)  # one trail event per ping: delivered here, or an early exit's outcome
-    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {}) | (extra or {})
+    meta = ((auto_valid_while or {}) | (extra_meta or {}) | (publication or {})
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
@@ -4166,24 +4383,24 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, extra=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
     tier 2: preselected in the app). proactive: only when autonomy.gate() lets it interrupt; held: returns {"held": gate}.
     ask: always ask, no proposal (an undo asking again)."""
     decisions_mod, autonomy_mod = _mod("decisions"), _mod("autonomy")
-    if key and not ask:
-        if back := _recover_auto(text, key, decisions_mod, autonomy_mod):
+    if key and not ask and not (q and q.get("yolo")):  # yolo.question counts its own tries
+        if back := _recover_auto(text, key, decisions_mod, autonomy_mod, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="recovered")
             return back
-        if why := _asked_lately(text, key):
+        if why := _asked_lately(text, key, unname=unname):
             diag.event("ping", ping_kind=_trail_kind(kind, decisions_mod), ws_n=len(ws or ()), proactive=proactive, ask=ask, outcome="skipped")
             print(f"skipped: {why}")
             return None
     names, raw_ws = scanned_names(), list(ws)
     own = [key] if key and not key.startswith("@") else []
-    display_ws = list(dict.fromkeys([names.get(w, w) for w in own + raw_ws]))
+    display_ws = list(dict.fromkeys([names.get(w) or w for w in own + raw_ws]))
     decision_ws = list(dict.fromkeys(own + raw_ws))
     slug = decisions_mod.slug(kind) if kind else None
     if proactive and not slug:
@@ -4200,7 +4417,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
     loop, fs, prop, q = _ping_proposal(q, slug, eff_kind, key, decision_ws, text, reuse, never_auto, autonomy_mod, ask)
     if loop:
         diag.event("ping", **trail)
-        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta)
+        return _send_loop_hold(loop, q, text, key, display_ws, decision_ws, slug, kind, autonomy_mod, delivery_meta, named=named)
     auto_failed = False
     if prop and prop["tier"] == 1:
         if done := _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
@@ -4208,6 +4425,8 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
             return done
         prop, auto_failed = None, True
     if q and q["auto"] is not None:
+        if q.get("yolo"):
+            delivery_meta = delivery_meta | {"delivery": "board"}  # no banner: the daily digest has it
         diag.event("ping", **trail)
         return _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta)
     deadline = _deadline_for_ping(eff_kind, text, q, key, decision_ws, ask, proactive, reuse, never_auto, publication, autonomy_mod, decisions_mod)
@@ -4216,7 +4435,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         trail = trail | {"delivery": "desk"}
         ev = ev | {"delivery": "desk", "deadline": deadline}
     return _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_ws, decision_ws, kind, ask,
-                                 decisions_mod, delivery_meta, trail, publication=publication, extra=extra, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
+                                 decisions_mod, delivery_meta, trail, publication=publication, deadline=deadline, extra_meta=meta, infer_ws=infer_ws)
 
 
 FLAP = 24 * 3600
@@ -4246,18 +4465,20 @@ def outbox_events():
     return events
 
 
-def scanned_names():
-    """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json)."""
-    f = STATE / "last.json"
-    try:
-        rows = json.loads(f.read_text()).get("rows", []) if f.exists() else []
-    except (OSError, ValueError):
-        rows = []
-    return {r["id"]: r["name"] for r in rows} | {r["name"]: r["name"] for r in rows}
+def scanned_names(rows=None):
+    """{name or id: name} for every workspace in the last scan (~/.greenlight/last.json), or in rows."""
+    by_id, by_name = {}, {}
+    for r in _mod("decisions").rows() if rows is None else rows:
+        rid, name = r.get("id"), r.get("name")
+        if name:
+            by_name[name] = name
+        if rid:
+            by_id[rid] = name or ""
+    return by_id | by_name
 
 
 def ping_cli(args):
-    """greenlight.py ping [--key K] [--kind KIND] [--ws W]... [--proactive] <text>: --ws takes a workspace name or id; an unknown one sends nothing."""
+    """greenlight.py ping [--key K] [--kind KIND] [--ws W]... [--proactive] <text>: --ws takes a workspace name or id; an unknown one sends nothing, unless the last scan is damaged."""
     key, kind, ws, proactive = None, None, [], False
     while len(args) > 1 and args[0] in ("--key", "--kind", "--ws", "--proactive"):
         if args[0] == "--proactive":
@@ -4272,8 +4493,9 @@ def ping_cli(args):
             ws.append(val)
     if not re.search(r"\nOptions: *\S.*\|", " ".join(args)):  # no buttons, only "Reply", in the app
         sys.exit("greenlight.py ping: end the text with a line `Options: first | second`; nothing sent")
-    names = scanned_names()
-    if unknown := [w for w in ws if w not in names]:
+    rows, whole = _mod("decisions").scan()  # one read: a scan saved in between must not vouch for the damaged one before it
+    names = scanned_names(rows)
+    if whole and (unknown := [w for w in ws if w not in names]):  # a damaged scan can't tell a typo: ask
         sys.exit(f"greenlight.py ping: unknown workspace {', '.join(unknown)} (not in the last scan); nothing sent")
     ping(" ".join(args), key, ws, kind, proactive)
 
@@ -4289,6 +4511,20 @@ def resolve(key, why, only=None):
             return
         keys = _mod("decisions").resolve(key, why, lambda delivered: outbox({"resolve": delivered, "why": why}))
         pinged({k: t for k, t in pinged().items() if k not in keys})
+
+
+def release_closed_key(key):
+    """Remove `key` from `pinged.json` under `ping.lock` only when no open record owns it (never closes a newly opened question)."""
+    _ensure_state_dir()
+    dec = _mod("decisions")
+    with (STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if any(r.get("key") == key and dec.is_open(r) for r in dec.load()):
+            return False
+        cur = pinged()
+        if key in cur:
+            pinged({k: t for k, t in cur.items() if k != key})
+        return True
 
 
 def grouped_moot(names, asked, rows):
@@ -4364,7 +4600,17 @@ def stuck_moot(key, rec, row, card):
             return "publication handoff changed"
         if (status := fullsend.relation(row)) in ("", "unknown"):
             return ""
-        return "" if key.startswith(fullsend.hold_key(row, local_gates.head_sha(row["path"]), status)) else "its local work changed"
+        head = local_gates.head_sha(row["path"])
+        if key.startswith(fullsend.hold_key(row, head, status)):
+            return ""
+        if fullsend.publish_answer_covers(row, rec, head, status):
+            return ""
+        return "its local work changed"
+    if ":rebase@" in key:
+        return working if row.get("rebase") else "the rebase is over"
+    if ":asked@" in key:
+        saved = asked().get(row.get("id")) or {}
+        return working if key.endswith(f"@{saved.get('ts')}") else "its agent's question was answered"
     moved = ""
     if mr.get("sha"):
         fork_sig, _ = _asked_fork(card, key)
@@ -4557,13 +4803,24 @@ def note(name, text):
 
 SCAN_TOOLS = {"glab": "GitLab", "gh": "GitHub", "wt": "Worktrunk", "orca": "Orca", "orca-ide": "Orca",
               "tmux": "tmux", "cmux": "cmux", "herdr": "herdr", "t3": "t3"}
-SCAN_WHY = {"auth": "login expired", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
-            "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
-            "transient": "server error", "permission": "permission denied"}
+SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "timed out", "network": "unreachable",
+            "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
+            "transient": "server error", "permission": "permission denied", "disk_full": "disk full",
+            "ssh_mux": "shared SSH connection failed"}
 SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
-SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
+SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
+SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
+                  "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
-                  "transient": "try ↻ again", "network": "check your connection, then ↻"}
+                  "transient": "try ↻ again", "network": "check your connection, then ↻",
+                  "disk_full": "free up disk space, then ↻", "ssh_mux": "try ↻ again"}
+
+
+def _class_fix(cls, tool, host=None):
+    """What to do about a failed scan of this class; GitHub's rate limit is hourly, GitLab's clears in minutes."""
+    if cls == "rate_limit" and tool == "gh" and (hold := forge_limit.held(host or forge_limit.HOST)):
+        return f"its hourly limit resets at {forge_limit.clock(hold['reset'])}, and Greenlight tries again then"
+    return (SCAN_FIX_LIMIT.get(tool) if cls == "rate_limit" else None) or SCAN_FIX_CLASS.get(cls, "")
 
 
 def _scan_error_newer(f, started_ns):
@@ -4581,20 +4838,8 @@ def _scan_error_newer(f, started_ns):
     return isinstance(pst, (int, float)) and not isinstance(pst, bool) and pst > started_ns / 1_000_000_000
 
 
-def scan_failed(e, started_ns=None):
-    """Why the last scan died, for the dashboard footer (scan_error.json); a newer scan that finishes removes it.
-    Only the tool, the error's class and the fix go in it: the message has argv (project paths)."""
-    f = STATE / "scan_error.json"
-    st_ns = started_ns if started_ns is not None else time.time_ns()
-    if e is None:
-        with contextlib.suppress(OSError):
-            _ensure_state_dir()
-            with (STATE / "scan_error.lock").open("a+") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if started_ns is not None and _scan_error_newer(f, st_ns):
-                    return
-                f.unlink(missing_ok=True)
-        return
+def scan_failure(e):
+    """A failure as scan_error.json holds it: {class, tool, msg, fix}, never the message (it has argv: project paths)."""
     if isinstance(e, subprocess.TimeoutExpired):
         cmd0 = getattr(e, "_gl_tool", None) or (e.cmd[0] if isinstance(e.cmd, (list, tuple)) and e.cmd else str(e.cmd or "").split(" ", 1)[0])
         cand = str(cmd0).rsplit("/", 1)[-1]
@@ -4616,10 +4861,26 @@ def scan_failed(e, started_ns=None):
     elif tool in ("orca", "orca-ide") and cls in ("network", "timeout", "not_found", "other"):
         fix = "check Orca is running, then ↻"
     else:
-        fix = SCAN_FIX_CLASS.get(cls, "")
-    out = {"ts": int(time.time()), "started": st_ns // 1_000_000_000, "started_ns": st_ns, "class": cls, "tool": tool,
-           "msg": f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed",
-           "fix": fix}
+        fix = _class_fix(cls, tool, getattr(e, "_gl_host", None))
+    msg = f"{SCAN_TOOLS[tool]} {why}" if tool else why if why != "failed" else "crashed"
+    return {"class": cls, "tool": tool, "msg": msg, "fix": fix}
+
+
+def scan_failed(e, started_ns=None):
+    """Why the last scan died, for the dashboard footer (scan_error.json); a newer scan that finishes removes it.
+    Only the tool, the error's class and the fix go in it: the message has argv (project paths)."""
+    f = STATE / "scan_error.json"
+    st_ns = started_ns if started_ns is not None else time.time_ns()
+    if e is None:
+        with contextlib.suppress(OSError):
+            _ensure_state_dir()
+            with (STATE / "scan_error.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if started_ns is not None and _scan_error_newer(f, st_ns):
+                    return
+                f.unlink(missing_ok=True)
+        return
+    out = {"ts": int(time.time()), "started": st_ns // 1_000_000_000, "started_ns": st_ns, **scan_failure(e)}
     with contextlib.suppress(OSError):  # the traceback still reaches stderr
         _ensure_state_dir()
         with (STATE / "scan_error.lock").open("a+") as lock:
@@ -4632,14 +4893,22 @@ def scan_failed(e, started_ns=None):
     return out
 
 
-def scan_cause(e, info):
+def scan_cause(e, info=None, what="scan failed"):
     """One line for a precheck whose scan died: scan_failed()'s summary and fix, then the error's last line
     (without run()'s argv prefix: it has project paths, and it pushed the summary out of auto.py's 200 chars)."""
-    text = str(e).partition(": ")[2] if getattr(e, "_gl_tool", None) is not None else str(e)
-    tail = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), type(e).__name__)
-    head = (info or {}).get("msg") or "crashed"
-    fix = (info or {}).get("fix")
-    return f"scan failed ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
+    info = scan_failure(e) if info is None else info
+    if (err := getattr(e, "_gl_err", None)) is not None:
+        text = err
+    elif isinstance(e, subprocess.TimeoutExpired):
+        text = f"timed out after {e.timeout}s"
+    else:
+        text = str(e)
+    fallback = f"exit {rc}" if (rc := getattr(e, "_gl_rc", None)) is not None else type(e).__name__
+    tail = next((ln.strip() for ln in reversed(text.splitlines())  # gh's own last line is a second way to sign in
+                 if ln.strip() and not ln.startswith("Alternatively,")), fallback)
+    head = info.get("msg") or "crashed"
+    fix = info.get("fix")
+    return f"{what} ({head}{f'; {fix}' if fix else ''}): {tail[:200]}"
 
 
 def scan_cli(cmd, workspace=None, reuse=True):
@@ -4658,6 +4927,8 @@ def scan_cli(cmd, workspace=None, reuse=True):
             except Exception as e:
                 if workspace is None:  # one workspace's repo failing isn't the fleet's: no dashboard footer for it
                     info = scan_failed(e, started_ns=scan_start_ns)
+                if getattr(e, "_gl_tool", None):  # glab or gh said no: its cause and fix, not a traceback (diag.py's hook)
+                    e._gl_cause = scan_cause(e, info or scan_failure(e)).replace("↻", "scan again")  # type: ignore[attr-defined]
                 raise
             finally:
                 _flight.span = None
@@ -4801,7 +5072,7 @@ def precheck_cli(res):
         import adopt
         n += len(adopt.plan(res["rows"], res.get("ts"))["create"])
     except Exception as e:
-        print(f"adopt plan failed: {e}", file=sys.stderr)
+        print(scan_cause(e, what="adopt plan failed"), file=sys.stderr)
     if not n and keep(res):  # no run follows its scan, so this is the freshest snapshot the dashboard will get
         _mark_scan_done(res)
     suffix = f" ({held} held awaiting user)" if held else ""
@@ -4823,6 +5094,34 @@ def precheck_cli(res):
     sys.exit(0 if n else 1)
 
 
+def _unknown_server(path):
+    """What to add to config.json when a repo's remote is on a server greenlight doesn't know, else None: its MRs never show."""
+    host, _ = ade_common.parse_remote_url(ade_common._primary_remote_url(path))
+    if not host or forge_for_host(host):
+        return None
+    return (f"{host} isn't a server Greenlight knows, so its pull or merge requests won't show. If it's your own GitLab or "
+            f'GitHub, add "forges": {{"{host}": "gitlab"}} (or "github") to {STATE / "config.json"}')
+
+
+def no_origin(path):
+    """What to do when a clone has remotes but none called origin, or one it fetches no branches from, else None: its MRs show,
+    but push, cleanup and adopt use origin's branches."""
+    names = ade_common.git(path, "remote").split()
+    if "origin" in names and not ade_common.git(path, "config", "--get-all", "remote.origin.fetch"):  # `git clone --bare` sets none
+        return ("it's a clone that fetches no branches from origin, which Greenlight compares and cleans up with: run "
+                "`git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'` and `git fetch origin` in it")
+    if not names or "origin" in names:
+        return None
+    called = f"its remote is called {names[0]}" if len(names) == 1 else f"none of its remotes ({', '.join(names)}) is called origin"
+    return (f"{called}, but Greenlight pushes, fetches and cleans up through origin: rename the one you push to with "
+            f"`git remote rename {names[0] if len(names) == 1 else '<name>'} origin`")
+
+
+def repo_hints(path):
+    """What a repo just added still needs before all of greenlight works in it."""
+    return [h for h in (_unknown_server(path), no_origin(path)) if h]
+
+
 def repos_cli(argv):
     """The native engine's repo registry (repos.json): list it, add by path, or rm by path or registered name. Exit code."""
     import ade_basement
@@ -4837,7 +5136,9 @@ def repos_cli(argv):
     for p in paths:
         try:
             if op == "add":
-                print(f"added {ade_basement.register(p)}")
+                print(f"added {(repo := ade_basement.register(p))}")
+                for hint in repo_hints(repo):
+                    print(f"  {hint}")
             else:
                 print(f"removed {ade_basement.unregister(p)}")
         except RuntimeError as e:
@@ -4986,7 +5287,24 @@ def _ade_launch_busy(cleaned):
     return ""
 
 
+def _ade_wants_help(raw_args):
+    if not raw_args or raw_args[0] == "help":
+        return True
+    args = iter(raw_args)
+    for a in args:
+        if a == "--":
+            return False
+        if a in ("--help", "-h"):
+            return True
+        if a.startswith("--") and "=" not in a and (a[2:] in ade_common.VALUE_FLAGS or a == "--change"):  # --change: stripped by without_change
+            next(args, None)
+    return False
+
+
 def _run_ade_cli(raw_args):
+    if _ade_wants_help(raw_args):
+        print(ade.HELP)
+        return
     if why := create_refused(raw_args):
         print(why, file=sys.stderr)
         sys.exit(3)
@@ -5005,9 +5323,7 @@ def _run_ade_cli(raw_args):
         except ade.Usage as e:  # a mistyped call (an agent's, usually): say what's missing, not a traceback
             print(f"greenlight.py ade: {e}", file=sys.stderr)
             sys.exit(2)
-        except RuntimeError as e:  # expected ADE refusal/failure on remove/launch: JSON error, not uncaught traceback
-            if cleaned[:2] not in (["worktree", "remove"], ["agent", "launch"]):
-                raise
+        except RuntimeError as e:  # an expected refusal or failure: a JSON error, not an uncaught traceback
             out = {"error": str(e) or type(e).__name__}
         if isinstance(out, dict):
             if blocked and not out.get("error"):
@@ -5019,8 +5335,15 @@ def _run_ade_cli(raw_args):
         sys.exit(1)
 
 
+# what these take, for the usage line when some of it is missing
+NEEDS = {"note": ("<workspace>", "<text>"), "resolve": ("<key>", "[why]"), "history": ("<workspace>",),
+         "signoff": ("<project>", "<iid|@branch>", "<stage>")}
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "scan"
+    if len(sys.argv) - 2 < sum(a.startswith("<") for a in NEEDS.get(cmd, ())):
+        usage_error(f"usage: greenlight.py {cmd} {' '.join(NEEDS[cmd])}")
     if cmd == "note":  # greenlight.py note <workspace> "<what happened>"
         note(sys.argv[2], " ".join(sys.argv[3:]))
         return
@@ -5060,6 +5383,8 @@ def main():
             so = signoffs()
             k = f"{sys.argv[2]}{sys.argv[3]}" if sys.argv[3].startswith("@") else f"{sys.argv[2]}#{sys.argv[3]}"
             so[k] = sorted(set(so.get(k, [])) | {sys.argv[4]})
+            from _gl import state_io  # noqa: PLC0415
+            state_io.set_aside(STATE / "signoffs.json")  # damaged, it read as empty
             tmp = (STATE / "signoffs.json").with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(json.dumps(so, indent=1))
             os.replace(tmp, STATE / "signoffs.json")
@@ -5108,6 +5433,15 @@ def _saved_for_report(gone=None):
         return _reportable((_drop_workspace_from_last(gone) if gone else None) or _saved_scan()[0])
 
 
+def no_workspaces():
+    """What an empty scan prints: silence would read as a broken setup, and this is a new user's first scan."""
+    import ade_basement  # noqa: PLC0415
+    if not ade_basement.saved():
+        return "no repos yet: `greenlight.py repos add <path>` registers one"
+    return ("no workspaces yet: each worktree of a registered repo is one, once the repo has a GitHub or GitLab remote or the worktree has a goal. "
+            "Make one with `wt switch --create <branch>` in the repo")
+
+
 def scan_main(argv):
     """scan / report / precheck (or no argument): scan, then print, report or gate on the result."""
     cmd, opts = scan_args(argv)
@@ -5131,6 +5465,8 @@ def scan_main(argv):
     if opts["json"]:
         print(json.dumps(res, indent=1))
         return
+    if not res["rows"]:
+        print(no_workspaces())
     for r in res["rows"]:
         mr = r["mr"].get("ref") or f"!{r['mr']['iid']}" if r.get("mr") else "-"
         print(f"{r['next']['owner']:10} {r['next']['step']:12} {mr:6} {r['name'][:40]:40} {r['next']['action'][:90]}")

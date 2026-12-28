@@ -108,13 +108,6 @@ def move_launch(r, pick, default=None, order=None, defer_agent=None):
     return agent, harness.interactive_flags(agent, r.get("path"), model, effort), available
 
 
-def fresh_verifier_agent(r, card):
-    """The Basement's Verify with no prompt pick: as orchestrate's own fresh verifier, an agent that didn't build the MR (the
-    card says who did, else the row's agent), the builder's only when no other is configured; one the scan saw out of tokens last."""
-    import orchestrate  # noqa: PLC0415 - orchestrate imports this module
-    return orchestrate.verifier_order(r, card or {}, greenlight.CONFIG.get("agents") or ["claude"])[0]
-
-
 def launch_flags(pick):
     """`agent launch`'s --model/--effort for a pick (nothing for an unset part: the harness's own default)."""
     _, m, e = pick or (None, None, None)
@@ -132,6 +125,7 @@ def _set_prompt_agent(repo, kind, raw):
     f = _agents_file(repo)
     with state_io.file_lock(f.parent.parent / f".{repo}.agents.lock"):
         d = prompt_agents(repo)
+        state_io.set_aside(f)  # damaged, it read as empty
         if o.get("model"):
             if not pick_of(o):
                 return "bad model id"
@@ -399,14 +393,15 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
 
 
 FULL_SEND_CI = ("Full send, a failure that isn't this change's (step 3: flaky, infra, or already broken on {target}): don't stop for me. "
-                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, rebase onto {target}, run the "
-                "failed job's own check, and push through the gate with `--force-with-lease`. Otherwise, if it's flaky or infra, retry "
+                "If {branch} is behind {target} and {target}'s latest pipeline passes the failed job, merge origin/{target} in "
+                "(rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack), run the "
+                "failed job's own check, and push through the gate (after a rebase, with `--force-with-lease`). Otherwise, if it's flaky or infra, retry "
                 "only the failed jobs, once (`gh run rerun <run id> --failed`; GitLab: `glab ci retry <job id>`). Once per commit: "
                 "if this commit's run was already retried, or {target} fails the same job, stop and say so.")
 
 
 def full_send_ci(text, branch, target):
-    """A full-send CI fix's unattended brief: the prompt's own 'retry only when I say so' becomes one rebase or retry when the
+    """A full-send CI fix's unattended brief: the prompt's own 'retry only when I say so' becomes one merge of the target or retry when the
     failure isn't the diff's (a red job nobody may retry otherwise sends every such member back to the user)."""
     for stop in ("don't retry jobs.", "Retry a flaky job only when I say so."):
         text = text.replace(stop, "")

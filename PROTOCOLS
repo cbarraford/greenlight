@@ -1,0 +1,4 @@
+# The app <-> backend command contracts this backend serves, one number per line (docs/UPDATES.md).
+# The app checks its own number is here before it runs a command. An incompatible change to a command's input or
+# output adds the next number and keeps the one before, still answered the old way, so either side can update first.
+1

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 import json
 import subprocess
 import tarfile
@@ -63,6 +64,23 @@ def test_collect_sync_files_and_tar_bytes(gl_home, git_repo, tmp_path):
     (plain / "run.xcresult" / "info").write_text("junk")
     plain_files = {str(f) for f in ios_bridge._collect_sync_files(plain)}
     assert plain_files == {"Sources/Main.swift"}
+
+
+def test_sync_mirrors_only_safe_symlinks(gl_home, git_repo, tmp_path):
+    repo = git_repo("ios-links")
+    outside = tmp_path / "secret.txt"
+    outside.write_text("private\n")
+    (repo / "App.swift").write_text("import SwiftUI\n")
+    (repo / "Alias.swift").symlink_to("App.swift")
+    (repo / "escape").symlink_to(os.path.relpath(outside, repo))
+    (repo / "absolute").symlink_to(repo / "App.swift")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+
+    blob = ios_bridge._tar_bytes(repo, ios_bridge._collect_sync_files(repo))
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+    assert members["Alias.swift"].issym() and members["Alias.swift"].linkname == "App.swift"
+    assert "escape" not in members and "absolute" not in members
 
 
 def test_sync_to_mac_rsync_and_tar_fallback(gl_home, tmp_path, monkeypatch):

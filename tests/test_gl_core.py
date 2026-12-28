@@ -101,7 +101,8 @@ def _fake_lifecycle_gl(tmp_path: Path, *, trusted: tuple[dict[str, Any] | None, 
         _mod=lambda _name: trust_mod,
         _repo_config=SimpleNamespace(read_repo=lambda _m: None),
         repo_main=lambda _p: None,
-        ade_common=SimpleNamespace(git=lambda *_a: "git@github.com:Org/Repo.git"),
+        ade_common=SimpleNamespace(git=lambda *_a: "git" + "@github.com:Org/Repo.git",
+                                   _primary_remote_url=lambda _p: "git" + "@github.com:Org/Repo.git"),
         _file_stat_key=lambda p: lifecycle.file_stat_key(p, stat_key_fn=lambda _p, st: (st.st_mtime_ns, st.st_size, st.st_ino)),
         _prompts_stat_key=lambda m: lifecycle.prompts_stat_key(m, stat_key_fn=lambda _p, st: (st.st_mtime_ns, st.st_size, st.st_ino)),
     )
@@ -152,6 +153,8 @@ def test_lifecycle_parse_format_options_and_validation(tmp_path: Path) -> None:
 
     # Validation errors
     assert not lifecycle.writes("acme", {"stages": []})
+    with pytest.raises(ValueError, match=r"digits and _ only: qa, my stage$"):
+        lifecycle.lifecycle_md("acme", {"stages": [{"key": "qa"}, {"key": "qa"}, {"key": "my stage"}, {"key": "merge"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "ci_green"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "merge"}, {"key": "post", "done": "check=x"}]})
     assert not lifecycle.writes("acme", {"stages": [{"key": "early", "done": "label=x"}, {"key": "mr_open"}]})
@@ -185,6 +188,9 @@ def test_lifecycle_options_helpers_and_urls() -> None:
     assert lifecycle.repo_human_approval({"human_approval": "false"}, require_human_approval=True) is False
     assert lifecycle.repo_human_approval({"no_human_approval": ""}, require_human_approval=True) is False
     assert lifecycle.repo_human_approval({}, require_human_approval=True) is True
+    for no in ("false", "no", "off", "0"):  # a flag written as off is off, not on because its name is there
+        assert lifecycle.repo_auto_opt({"automerge": no}, "auto_merge", config={"auto_merge": True}) is False
+        assert lifecycle.repo_human_approval({"no_human_approval": no}, require_human_approval=True) is True
 
     assert lifecycle.scp_url("git@github.com:Org/Repo.git") == "ssh://git@github.com/~/Org/Repo.git"
     assert lifecycle.scp_url("host:/abs/path") == "ssh://host/abs/path"
@@ -497,6 +503,32 @@ def test_evaluator_date_parsing_and_goal_clauses() -> None:
     assert evaluator.work_resumes_on("revisit 2099-01-05 for a status check") is None
 
 
+def test_a_merge_uses_a_method_the_repository_allows() -> None:
+    squash_only = {"viewerDefaultMergeMethod": "SQUASH", "mergeCommitAllowed": False, "squashMergeAllowed": True, "rebaseMergeAllowed": False}
+    every = dict.fromkeys(("mergeCommitAllowed", "squashMergeAllowed", "rebaseMergeAllowed"), True)
+    assert forge.gh_merge_methods(squash_only) == ["squash"]
+    assert forge.gh_merge_methods({**every, "viewerDefaultMergeMethod": "REBASE"}) == ["rebase", "merge", "squash"]
+    assert forge.gh_merge_methods({}) == []
+    ws = {"project": "acme/app", "forge": "github", "goal": "Ship it"}
+    base = {"iid": 1, "title": "Fix", "state": "opened", "detailed_merge_status": "mergeable", "target_branch": "main", "_default_branch": "main"}
+
+    def flag(allowed: list[str] | None, opts: dict[str, str], default: str = "merge") -> str:
+        gl = _fake_eval_gl(lifecycle_opts=lambda _p: opts, repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method=default))
+        owner, _, cmd = evaluator.check_merge({**base, **({} if allowed is None else {"_merge_methods": allowed})}, ws, gl=gl)
+        assert owner == "me"
+        return str(cmd[-1])
+
+    assert flag(["squash"], {}) == "--squash"  # the configured "merge" would be refused
+    assert flag(["rebase", "merge"], {}) == "--merge"  # allowed: the configured method stays
+    assert flag([], {}) == flag(None, {}) == "--merge"  # GitHub didn't say, or data from before this field
+    assert flag(["squash"], {"merge_method": "rebase"}) == "--squash"  # also when it's set for this repository
+    assert flag(["squash", "rebase"], {"merge_method": "rebase"}) == "--rebase"
+    assert flag(["squash"], {"merge_method": "bogus"}) == "--squash"
+    assert flag(["merge", "squash"], {}, " SQUASH") == "--squash"  # config.json's own value isn't checked when it loads
+    assert flag(["merge", "squash"], {}, "sqaush") == "--sqaush"  # a typo fails instead of merging some other way
+    assert flag(["squash"], {}, "HELP") == "--HELP"  # refused by gh; "--help" would exit 0 without merging
+
+
 def test_evaluator_intents_and_threads() -> None:
     mr = {"title": "Fix hold bug", "state": "opened", "_discussions": [
         {"notes": [
@@ -509,6 +541,9 @@ def test_evaluator_intents_and_threads() -> None:
     assert evaluator.awaiting_me(ds[0], me="alice") is True
     assert evaluator.thread_line(ds[0]) == 'bob, a.py:10: "fix this"'
     assert evaluator.publish_stop({"goal": "Merge !1: Fix hold bug (hold)"}, mr) is True
+    for n, words in ((1, "1 thread answered"), (2, "2 threads answered")):
+        gl = SimpleNamespace(unresolved=lambda _m, n=n: ds * n, awaiting_me=lambda _d: False)
+        assert evaluator.check_threads(mr, gl=gl) == ("reviewers", f"{words}, waiting on reviewer re-review", None)
 
     # Model-assisted intents with confirmation and resolved pause/builds_on
     decide_mod = SimpleNamespace(
@@ -614,7 +649,6 @@ def test_evaluator_checks_and_evaluate() -> None:
     assert evaluator.check_threads({**mr, "_discussions": disc_mine}, gl=gl)[0] == "agent"  # type: ignore[index]
     assert evaluator.check_threads({**mr, "_discussions": disc_wait}, gl=gl)[0] == "reviewers"  # type: ignore[index]
 
-    assert evaluator.check_merge(mr, {**ws_fresh, "_campaign": {"hold": "upstream"}}, gl=gl)[0] == "dependency"
     assert evaluator.check_merge({**mr, "target_branch": "side", "_base_mr": 4}, ws_fresh, gl=gl)[0] == "dependency"
     assert evaluator.check_merge({**mr, "target_branch": "side"}, ws_fresh, gl=gl)[0] == "me"
     assert evaluator.check_merge(mr, {**ws_fresh, "goal": "hold"}, gl=gl)[0] == "me"
@@ -631,7 +665,7 @@ def test_evaluator_checks_and_evaluate() -> None:
 # ---- gl_core.report ----------------------------------------------------------
 
 
-def test_report_html_text_and_history(tmp_path: Path) -> None:
+def test_report_html_and_history(tmp_path: Path) -> None:
     res = {
         "ts": 1700000000,
         "skipped": 2,
@@ -662,9 +696,9 @@ def test_report_html_text_and_history(tmp_path: Path) -> None:
     assert "file:///tmp/ev.html" in html_out
     assert "overlap: ws-2" in html_out
     assert "old-ws" in html_out
-
-    txt = report.format_text_summary(res)
-    assert txt == "ws-1 [me/merge]: merge it?"
+    assert "1 workspace tracked" in html_out
+    two = {**res, "rows": [res["rows"][0], {**res["rows"][0], "name": "ws-2"}]}
+    assert "2 workspaces tracked" in report.render_report(two, overlap_short_fn=lambda o: "")
 
     hf = report.append_note(tmp_path, "acme/ws-1", "deployed")
     assert hf == tmp_path / "history" / "acme__ws-1.md"
@@ -716,7 +750,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
         "data": {
             "viewer": {"login": "alice"},
             "repository": {
-                "defaultBranchRef": {"name": "main"},
+                "defaultBranchRef": {"name": "main"}, "viewerDefaultMergeMethod": "SQUASH", "squashMergeAllowed": True,
                 "pullRequest": {
                     "number": 11, "url": "https://github.com/acme/app/pull/11", "title": "PR 11", "body": "desc",
                     "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
@@ -763,6 +797,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
     assert forge.gh_required_approvals("acme/app", "main", gl=gl_fake) == 2  # cache hit
     pr = forge.gh_pr("acme/app", 11, gl=gl_fake)
     assert pr["detailed_merge_status"] == "mergeable" and pr["_approvals_required"] == 2
+    assert pr["_merge_methods"] == ["squash"]
 
     # GitLab mr_details + release_milestone + branch_exists
     gl_fake.gl = lambda path, host="": (
@@ -805,6 +840,7 @@ def test_forge_helpers_mr_cache_and_gh_pr(tmp_path: Path) -> None:
         ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": "REVIEW_REQUIRED", "isDraft": False}, "not_approved"),
         ({"state": "OPEN", "mergeStateStatus": "BLOCKED", "reviewDecision": None, "isDraft": False}, "blocked_status"),
         ({"state": "OPEN", "mergeStateStatus": "UNKNOWN", "reviewDecision": None, "isDraft": False}, "checking"),
+        ({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False, "isInMergeQueue": True}, "in_merge_queue"),
     ]:
         assert forge._gh_detailed_status(pr_in, False, "success")[0] == expected_st
     assert forge._gh_detailed_status({"state": "OPEN", "mergeStateStatus": "CLEAN", "reviewDecision": None, "isDraft": False}, None, "success")[0] == "checking"
@@ -823,3 +859,35 @@ def test_audited_merge_honors_fresh_peer_hold_from_verdict():
     mr = {"iid": 7, "sha": "a" * 40, "target_branch": "main"}
     owner, action, cmd = evaluator.audited_merge(ws, mr, ["gh", "pr", "merge", "7"], full_send=True, gl=gl)
     assert (owner, action, cmd) == ("dependency", "waiting on another host: buildbox already drives this PR", None)
+
+
+def test_merged_rows_outlive_their_workspace(tmp_path):
+    vs = {"acme/app#1": {"verdict": "pass", "quality": {"speed": {"state": "part", "note": "one list"}}, "unproven": ["no rig"]}}
+    row = lambda iid, day, **mr: {"name": f"w{iid}", "path": f"/w/{iid}", "project": "acme/app", "goal": "Ship it", "secret": "x",
+                                  "mr": {"iid": iid, "state": "opened", "merged_at": f"2026-12-{day}T00:00:00Z", "web_url": f"https://x/{iid}", **mr}}
+    save = lambda r, ms=None: verify_store.merged_save(r, ms, state=tmp_path, verifications_fn=lambda: vs)
+    assert verify_store.merged_rows(state=tmp_path) == []
+    assert save(row(1, 10)) and save(row(2, 12)) and save(row(1, 10), 1_796_947_200_000)  # saved twice: one row, dated by cleanup's look at the forge
+    assert not save(row(4, 13, role="review")) and not save({})
+    rows = verify_store.merged_rows(state=tmp_path)
+    assert [r["mr"]["iid"] for r in rows] == [2, 1], "newest first"
+    assert rows[1]["mr"]["merged_at"] == "2026-12-11T00:00:00Z" and rows[1]["mr"]["state"] == "merged" and "secret" not in rows[1]
+    assert rows[1]["mr"]["verify"]["quality"]["speed"]["state"] == "part" and rows[1]["mr"]["verify"]["unproven"] == ["no rig"]
+    assert "verify" not in rows[0]["mr"], "nothing recorded is not a pass"
+    vs.clear()  # cleaned up with it: the same MR's second workspace has no receipt to bring
+    assert save(row(1, 10), 1_796_947_200_000)
+    kept = {r["mr"]["iid"]: r["mr"] for r in verify_store.merged_rows(state=tmp_path)}
+    assert kept[1]["verify"]["phase"] == "pass" and kept[1]["verify"]["unproven"] == ["no rig"]
+    vs["acme/app#5"] = {"verdict": "pass", "sha": "a" * 40}
+    assert save(row(5, 14, sha="b" * 40)) and save(row(1, 10, sha="a" * 40))
+    assert verify_store.merged_rows(state=tmp_path)[0]["mr"]["verify"]["phase"] == "verify", "a pass on an earlier commit isn't one on what merged"
+    (tmp_path / "merged.json").write_text("{broken")
+    assert verify_store.merged_rows(state=tmp_path) == []
+
+
+def test_parse_quality():
+    assert verify_store.parse_quality(["speed=part: timed  one list", "security=none:no rig"]) == {
+        "speed": {"state": "part", "note": "timed one list"}, "security": {"state": "none", "note": "no rig"}}
+    for bad in ("speed=part", "speed=good:x", "taste=full:x", "speed"):
+        with pytest.raises(ValueError):
+            verify_store.parse_quality([bad])

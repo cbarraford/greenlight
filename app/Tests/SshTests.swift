@@ -48,13 +48,69 @@ func sshTest() -> Never {
     func said(_ c: Call) -> String { "\(c.out) rc \(c.result?.exitCode ?? -99) finishes \(c.finishes) replaced \(c.replaced) \(c.result?.stderrTail ?? "")" }
 
     // 1. The shared connection (SshMux)
-    let pool = SshMux()
+    let pool = SshMux(name: "rpc")
     sshRpcMux = pool
     func warm() -> Bool { guard let s = pool.acquire(host: host) else { return false }; pool.release(s); return true }  // acquire starts one when there's none
     let warmed = spin(until: warm), n0 = logins()
     let one = rpc("echo one"), two = rpc("echo two")
     check("ssh mux: commands run over one shared connection", warmed && one.out == ["one"] && two.out == ["two"] && logins() == n0,
           "warmed \(warmed) \(said(one)) \(said(two)) logins \(n0)→\(logins())")
+
+    // Two pools (term and rpc) for the same host must use distinct socket paths so one never unlinks the other (#986)
+    let termPool = SshMux(name: "term")
+    let termWarmed = spin(until: { guard let s = termPool.acquire(host: host) else { return false }; termPool.release(s); return true })
+    let rpcSlotCheck = pool.acquire(host: host), termSlotCheck = termPool.acquire(host: host)
+    let distinctSockets = rpcSlotCheck != nil && termSlotCheck != nil && rpcSlotCheck?.sockPath != termSlotCheck?.sockPath
+        && SshMux.socketReady(rpcSlotCheck?.sockPath ?? "") && SshMux.socketReady(termSlotCheck?.sockPath ?? "")
+    if let s = rpcSlotCheck { pool.release(s) }
+    if let s = termSlotCheck { termPool.release(s) }
+    let rpcSockPath = rpcSlotCheck?.sockPath ?? ""
+    termPool.stopAll()
+    let nAfterTermStop = logins(), stillWarm = rpc("echo still-warm")
+    check("ssh mux: term and rpc pools keep separate sockets and stopping one leaves the other warm (#986)",
+          termWarmed && distinctSockets && SshMux.socketReady(rpcSockPath) && stillWarm.out == ["still-warm"] && logins() == nAfterTermStop,
+          "termWarmed \(termWarmed) distinct \(distinctSockets) ready \(SshMux.socketReady(rpcSockPath)) \(said(stillWarm)) logins \(nAfterTermStop)→\(logins())")
+
+    // Direct (mux: false) RPCs must bypass ControlMaster auto in ssh_config and record cmd_bytes on ssh_exit (#986)
+    let netRoot = ((log as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+    let sshCfgPath = "\(netRoot)/ssh_config", userCmSock = "\(netRoot)/user-cm.sock"
+    if let origCfg = try? String(contentsOfFile: sshCfgPath, encoding: .utf8) {
+        let cmCfg = origCfg.replacingOccurrences(of: "Host \(host)\n",
+                                                 with: "Host \(host)\n  ControlMaster auto\n  ControlPath \(userCmSock)\n  ControlPersist 30\n")
+        try? cmCfg.write(toFile: sshCfgPath, atomically: true, encoding: .utf8)
+        defer {
+            try? origCfg.write(toFile: sshCfgPath, atomically: true, encoding: .utf8)
+            unlink(userCmSock)
+        }
+        // The user's own master, already up: ControlMaster=no alone would still go through it
+        let userMaster = Subprocess.runBounded(exe: sshBin, args: ["-o", "BatchMode=yes", host, "true"], timeout: 30)
+        let userUp = userMaster.succeeded && SshMux.socketReady(userCmSock)
+        defer { _ = Subprocess.runBounded(exe: sshBin, args: ["-O", "exit", host], timeout: 10) }
+        let nDirect = logins()
+        let directCmd = "echo direct-no-cm"
+        let directRpc = rpc(directCmd, mux: false)
+        Diag.q.sync {}
+        let diagLines = (try? String(contentsOf: Diag.url, encoding: .utf8))?.split(separator: "\n") ?? []
+        let lastSshExit = diagLines.reversed().compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+            .first { $0["kind"] as? String == "ssh_exit" }
+        let expectedBytes = remoteArgv(directCmd, on: host).1.last?.utf8.count
+        check("ssh direct: mux:false signs in by itself beside a live ssh_config ControlMaster and logs cmd_bytes on ssh_exit (#986)",
+              directRpc.out == ["direct-no-cm"] && directRpc.result?.exitCode == 0 && userUp && logins() == nDirect + 1
+              && (lastSshExit?["cmd_bytes"] as? Int) == expectedBytes,
+              "\(said(directRpc)) userUp \(userUp) logins \(nDirect)→\(logins()) cmd_bytes \(String(describing: lastSshExit?["cmd_bytes"])) expected \(String(describing: expectedBytes))")
+    } else {
+        check("ssh direct: readable loopback ssh_config", false, sshCfgPath)
+    }
+
+    // A host whose .bashrc prints, its last line left open: none of it reaches the command's reader, streamed or whole
+    _ = rpc("printf 'Welcome back\\n{\"motd\":1}\\nAgent pid 7' > ~/.startup-prints")
+    let split = rpc("echo one; echo two"), quiet = rpc("true")
+    var whole: RPCResult?
+    ex.run("echo '{\"ok\":1}'", on: host) { whole = $0 }
+    spin(until: { whole != nil })
+    _ = rpc("rm ~/.startup-prints")
+    check("ssh: what a host's startup files print is no part of an answer",
+          split.out == ["one", "two"] && quiet.out.isEmpty && whole?.stdout == "{\"ok\":1}\n", "\(said(split)) | \(said(quiet)) | \(whole?.stdout ?? "none")")
 
     machine("drop")  // nobody was using it: the next command must not notice
     let after = rpc("echo after")
@@ -270,6 +326,37 @@ func sshTest() -> Never {
     check("chat: a turn whose connection drops goes on there, and its reply arrives once", running && reconnecting && new.filter { $0.contains("Loopback reply.") }.count == 1
           && !new.contains { $0.contains("Lost the connection") }, "running \(running) reconnecting \(reconnecting) \(new)")
 
+    // 7b. An oversized --done payload (>256 KB) is bounded before hitting ssh mux packet / argv limits (#986)
+    let beforeHuge = c.msgs.count
+    c.doneSince = ["Denied: " + String(repeating: "x", count: 300_000)]
+    c.send("after oversized done")
+    spin(60, until: { c.run == nil && c.queue.isEmpty })
+    let afterHuge = c.msgs.dropFirst(beforeHuge).map(\.text)
+    check("chat: an oversized --done still succeeds over ssh instead of failing with exit 255 (#986)",
+          afterHuge.contains { $0.contains("Loopback reply.") } && !afterHuge.contains { $0.contains("Lost the connection") } && c.doneSince.isEmpty,
+          "\(afterHuge) doneSince \(c.doneSince.count)")
+
+    // 7c. Real ssh exit 255 distinguishes auth failure from a lost connection (#1127)
+    machine("refuse")
+    pool.retireAll()
+    let beforeRefused = c.msgs.count
+    c.send("while refused")
+    spin(30, until: { c.run == nil && c.queue.isEmpty })
+    let refusedMsg = c.msgs.dropFirst(beforeRefused).last?.text ?? ""
+    machine("allow")
+    machine("stop")
+    pool.retireAll()
+    let beforeStopped = c.msgs.count
+    c.send("while stopped")
+    spin(30, until: { c.run == nil && c.queue.isEmpty })
+    let stoppedMsg = c.msgs.dropFirst(beforeStopped).last?.text ?? ""
+    machine("start")
+    pool.retireAll()
+    check("chat: real ssh exit 255 reports auth failure on refused key and lost connection when host is down (#1127)",
+          refusedMsg == "SSH authentication to \(host) failed (exit 255)."
+          && stoppedMsg == "Lost the connection to \(host) (exit 255).",
+          "refused='\(refusedMsg)' stopped='\(stoppedMsg)'")
+
     // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
     let link = "\(there)/.claude/skills/greenlight", fm = FileManager.default
     let checkout = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
@@ -298,6 +385,40 @@ func sshTest() -> Never {
         ui.check(); spin(until: { ui.busy.isEmpty })
         let v = rpc("\(pyCmd(on: host))/update.py status")
         check("setup: and runs it from then on", ui.facts?.installed == true && v.out.joined().contains("main-1-abcdef0"), said(v))
+
+        // 9. Either side updated first: the host refuses a command from an app it can't serve, and the app updates only what's older
+        let made = out + "/greenlight-backend-main-2-abcdef0.tar.gz", mine = appProtocol, told = onMisfit
+        let next = Subprocess.runBounded(exe: "/usr/bin/env", args: ["python3", "-I", "-c", """
+            import pathlib, sys, tarfile
+            src, tmp, dst = sys.argv[1:]
+            tarfile.open(src).extractall(tmp, filter="data")
+            root, = pathlib.Path(tmp).iterdir()
+            (root / "PROTOCOLS").write_text((root / "PROTOCOLS").read_text() + "2\\n")
+            (root / "VERSION").write_text("main-2-abcdef0\\n")
+            with tarfile.open(dst, "w:gz") as t:
+                t.add(root, "greenlight-main-2-abcdef0")
+            """, ui.archive?.path ?? "", out + "/next", made], timeout: 60)
+        var turnedDown = [String]()
+        onMisfit = { turnedDown.append($0) }
+        let trees = "\(pyCmd(on: host))/dash.py trees", fits = rpc(trees)
+        appProtocol = 2
+        let ahead = rpc(trees)
+        ui.stage = .check; ui.check(); spin(until: { ui.busy.isEmpty })
+        check("compat: a newer app gets no answer from an older host, and offers to update it", fits.result?.exitCode == 0 && ahead.result?.exitCode == misfit && ahead.out.isEmpty
+              && turnedDown == [host] && ui.facts?.fit == .backendOld && ui.canInstall, "\(next.stderrTail) \(said(fits)) \(said(ahead)) \(turnedDown) \(String(describing: ui.facts))")
+        ui.archive = URL(fileURLWithPath: made)
+        ui.install(); spin(90, until: { ui.busy.isEmpty })
+        let both = rpc(trees)
+        appProtocol = 1
+        let behind = rpc(trees)
+        check("compat: once updated it serves the new app and the one before", ui.stage == .done && [both, behind].allSatisfy { $0.result?.exitCode == 0 },
+              "\(ui.error) \(ui.detail) \(said(both)) \(said(behind))")
+        appProtocol = 0
+        let old = rpc(trees)
+        ui.stage = .check; ui.check(); spin(until: { ui.busy.isEmpty })
+        check("compat: an app too old for the host is told to update, and leaves the host alone", old.result?.exitCode == misfit && ui.facts?.fit == .appOld && ui.facts?.serves == [1, 2] && !ui.canInstall,
+              "\(said(old)) \(String(describing: ui.facts))")
+        appProtocol = mine; onMisfit = told
     }
 
     c.modelFallbacks = keep

@@ -69,7 +69,7 @@ def test_doctor_fresh_install_non_claude_and_empty_automations(tmp_path, monkeyp
     monkeypatch.setattr(diag, "_cli", lambda name: name == "codex")
     monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "  1 01:00 /bin/zsh\n", ""))
     monkeypatch.setattr(diag.sys, "platform", "linux")
-    monkeypatch.setattr(diag, "_doctor_ade", lambda add: None)
+    monkeypatch.setattr(diag, "_doctor_ade", lambda add, quick=False: None)
     monkeypatch.setattr(diag, "_doctor_ios", lambda add, quick=False: None)
     res = diag.doctor(quick=True)
     checks = {c["check"]: c for c in res["checks"]}

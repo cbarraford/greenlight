@@ -12,7 +12,7 @@ struct DashboardWork {
         init?(_ row: [String: Any]) {
             guard row["built"] as? Bool == false, row["state"] as? String != "done",
                   let name = row["name"] as? String, let signature = row["sig"] as? String,
-                  name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return nil }
+                  isValidWorkspaceName(name) else { return nil }
             self.name = name
             self.signature = signature
             path = row["path"] as? String
@@ -186,7 +186,6 @@ struct SuggestTry {
         self.key = key; self.at = at; self.attempts = max(1, attempts)
     }
 }
-let suggestRetrySecs: TimeInterval = 600
 let suggestRetrySchedule: [TimeInterval] = [600, 1800, 7200]
 
 /// Exponential retry delay for repeated `dash.py suggest` attempts on the same key: 600s -> 1800s -> 7200s.
@@ -212,7 +211,7 @@ func backgroundSuggest(_ p: [String: Any]) -> (name: String, key: String)? {
     guard let name = p["name"] as? String, let key = p["suggest_key"] as? String ?? p["sig"] as? String, p["suggestion"] is NSNull,
           p["state"] as? String != "done",
           !["working", "waiting"].contains((p["agent"] as? [String: Any])?["state"] as? String ?? ""),
-          name.range(of: #"^[\w.@+/-]{1,200}$"#, options: .regularExpression) != nil else { return nil }
+          isValidWorkspaceName(name) else { return nil }
     if let mv = p["moves"] as? [Any], !mv.isEmpty, !(p["advice"] is NSNull) { return nil }
     return (name, key)
 }

@@ -12,6 +12,8 @@ import time
 import urllib.parse
 from unittest import mock
 
+import pytest
+
 import cleanup
 
 
@@ -327,6 +329,171 @@ def test_post_merge_lifecycle_steps(gl_home):
     assert _evaluate(world, od, _repo("acme/gizmos")) == ("keep", "MR !31 merged, still to do: deploy")
 
 
+def test_post_merge_rejects_stale_and_ambiguous_done_rows(gl_home):
+    """Issue #1051: post-merge completion requires exact project, forge, merged MR and head; keep on ambiguity."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    world = World([_mr(31, "merged", "old-deploy", sha="h31")])
+    world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    od = {"path": "/w/old-deploy", "branch": "refs/heads/old-deploy"}
+    rp = _repo("acme/gizmos")
+
+    def write_last(payload):
+        (cleanup.greenlight.STATE / "last.json").write_text(json.dumps(payload))
+        cleanup.clear_caches()
+
+    done_row = {
+        "path": "/w/old-deploy",
+        "project": "acme/gizmos",
+        "forge": "gitlab",
+        "branch": "old-deploy",
+        "mr": {"iid": 31, "state": "merged", "sha": "h31", "forge": "gitlab"},
+        "next": {"step": "done", "owner": "done"},
+    }
+
+    # Exact match allows cleanup
+    write_last({"rows": [done_row]})
+    assert _evaluate(world, od, rp) == ("candidate", "MR !31 merged")
+
+    # Stale !30 done row at reused path must NOT pass the lifecycle gate for !31
+    stale_30 = {**done_row, "mr": {"iid": 30, "state": "merged", "sha": "h30", "forge": "gitlab"}}
+    write_last({"rows": [stale_30]})
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # Mismatched or ambiguous rows must keep
+    bad_payloads = [
+        {"rows": [{"path": "/w/old-deploy", "next": {"step": "done", "owner": "done"}}]},  # path-only
+        {"rows": [{**done_row, "project": "acme/other"}]},  # wrong project
+        {"rows": [{**done_row, "forge": "github"}]},  # wrong forge
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "forge": "github"}}]},  # conflicting mr.forge
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "state": "opened"}}]},  # not merged
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "state": "closed"}}]},  # closed, not merged
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "sha": "h31-old"}}]},  # stale head sha
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "sha": ""}}]},  # missing head sha
+        {"rows": [{**done_row, "mr": {**done_row["mr"], "iid": 30}}]},  # another MR opened from the same head
+        {"rows": [{**done_row, "mr": None}]},  # no MR
+        {"rows": [{**done_row, "_stale_forge": True}]},  # carried-forward stale forge row
+        {"rows": [{**done_row, "local": {"state": "complete"}}]},  # local workspace row
+        {"rows": [{**done_row, "rebase": {"branch": "old-deploy"}}]},  # rebase row
+        {"rows": [{**done_row, "next": {"step": "deploy", "owner": "done"}}]},  # malformed next
+        {"rows": [{**done_row, "next": None}]},  # non-dict next
+        {"rows": [done_row, {**done_row, "path": "/w/old-deploy/", "next": {"step": "deploy", "owner": "me"}}]},  # duplicate path
+        {"rows": [done_row, stale_30]},  # duplicate path with stale twin
+        {"rows": None},  # malformed rows
+        [],  # non-dict last.json
+    ]
+    for payload in bad_payloads:
+        write_last(payload)
+        assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy"), payload
+
+    # Missing forge/mr arguments also fail closed
+    assert cleanup.post_merge_left("/w/old-deploy", "acme/gizmos") == "deploy"
+
+    # Missing head sha on live MR also fails closed
+    write_last({"rows": [done_row]})
+    world_no_sha = World([{**_mr(31, "merged", "old-deploy"), "sha": None}])
+    world_no_sha.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    assert _evaluate(world_no_sha, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "mr": {**done_row["mr"], "sha": None}}]})  # two unknown heads aren't a match
+    assert _evaluate(world_no_sha, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # A bool iid equals 1, but isn't MR !1
+    world_one = World([_mr(1, "merged", "old-deploy", sha="h31")])
+    world_one.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    write_last({"rows": [{**done_row, "mr": {**done_row["mr"], "iid": True}}]})
+    assert _evaluate(world_one, od, rp) == ("keep", "MR !1 merged, still to do: deploy")
+
+    # Multi-step post-merge: stale row keeps all steps; exact match reports the remaining step
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod. Done: `signoff`\n3. `smoke` — Smoke. Done: `label=smoke-ok`\n"
+    )
+    write_last({"rows": [{**stale_30, "next": {"step": "smoke", "owner": "agent"}}]})
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy, smoke")
+    write_last({"rows": [{**done_row, "next": {"step": "smoke", "owner": "agent"}}]})
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: smoke")
+
+    # GitLab rebase-before-merge: matches merged MR head sha, rejects pre-rebase sha
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    world_reb = World([_mr(31, "merged", "old-deploy", sha="h31-rebased")], versions={31: ["h31-rebased", "h31-local"]})
+    world_reb.tree("/w/old-deploy", tip="h31-local", merge="old-deploy", unpushed=True)
+    write_last({"rows": [{**done_row, "mr": {"iid": 31, "state": "merged", "sha": "h31-local", "forge": "gitlab"}}]})
+    assert _evaluate(world_reb, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "mr": {"iid": 31, "state": "merged", "sha": "h31-rebased", "forge": "gitlab"}}]})
+    assert _evaluate(world_reb, od, rp) == ("candidate", "MR !31 merged")
+
+    # GitHub forge matching
+    gh_world = _gh_world([_gh_pr(31, "MERGED", "old-deploy", head_oid="h31")])
+    gh_world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    gh_rp = _gh_repo("acme/gizmos")
+    write_last({"rows": [done_row]})  # gitlab row does not unlock github PR
+    assert _evaluate(gh_world, od, gh_rp) == ("keep", "MR #31 merged, still to do: deploy")
+    write_last({"rows": [{**done_row, "forge": "github", "mr": {"iid": 31, "state": "merged", "sha": "h31", "forge": "github"}}]})
+    assert _evaluate(gh_world, od, gh_rp) == ("candidate", "MR #31 merged")
+
+
+def test_post_merge_branch_signoff_integration(gl_home):
+    """Supported branch signoffs (`project@branch`) evaluated into last.json satisfy post_merge_left for the matching merged MR."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    me = cleanup.greenlight._me()
+    mr31 = {
+        "iid": 31,
+        "state": "merged",
+        "source_branch": "old-deploy",
+        "sha": "h31",
+        "author": {"username": me},
+    }
+    world = World([_mr(31, "merged", "old-deploy", sha="h31")])
+    world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
+    od = {"path": "/w/old-deploy", "branch": "refs/heads/old-deploy"}
+    rp = _repo("acme/gizmos")
+
+    def save_evaluated(ws_row, mr_obj):
+        nxt = cleanup.greenlight.evaluate(ws_row, mr_obj, None)
+        row = {
+            **ws_row,
+            "mr": {"iid": mr_obj["iid"], "state": mr_obj["state"], "sha": mr_obj["sha"],
+                   "source_branch": mr_obj["source_branch"], "forge": ws_row["forge"]},
+            "next": nxt,
+        }
+        (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+        cleanup.clear_caches()
+        return nxt
+
+    ws = {"path": "/w/old-deploy", "project": "acme/gizmos", "forge": "gitlab", "branch": "old-deploy", "goal": "Merge !31"}
+
+    # Without signoff, greenlight holds at deploy and cleanup keeps it
+    assert save_evaluated(ws, mr31)["step"] == "deploy"
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # Recording a branch signoff while last.json still holds stale !30 keeps !31 until !31 is evaluated
+    (cleanup.greenlight.STATE / "signoffs.json").write_text(json.dumps({"acme/gizmos@old-deploy": ["deploy"]}))
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": [{
+        **ws,
+        "mr": {"iid": 30, "state": "merged", "sha": "h30", "source_branch": "old-deploy", "forge": "gitlab"},
+        "next": {"step": "done", "owner": "done"},
+    }]}))
+    cleanup.clear_caches()
+    assert _evaluate(world, od, rp) == ("keep", "MR !31 merged, still to do: deploy")
+
+    # Once greenlight evaluates !31 with the branch signoff, cleanup accepts completion
+    assert save_evaluated(ws, mr31)["owner"] == "done"
+    assert _evaluate(world, od, rp) == ("candidate", "MR !31 merged")
+
+    # Local branch signoff (when local branch name differs from MR source_branch) also works
+    (cleanup.greenlight.STATE / "signoffs.json").write_text(json.dumps({"acme/gizmos@local-deploy": ["deploy"]}))
+    od_local = {"path": "/w/old-deploy", "branch": "refs/heads/local-deploy"}
+    ws_local = {**ws, "branch": "local-deploy"}
+    assert save_evaluated(ws_local, mr31)["owner"] == "done"
+    assert _evaluate(world, od_local, rp) == ("candidate", "MR !31 merged")
+
+
 def test_github_review_pr_states_and_mr_numbers(gl_home):
     # GitHub: someone else's open PR I approved counts as done for my review checkout; my own stays open
     r = object.__new__(cleanup.Repo)
@@ -571,17 +738,23 @@ def test_merged_removal_logs_the_forge_merge_time(gl_home, tmp_path, monkeypatch
     assert "merged_at" not in logged["stale"]
 
 
-def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("saved", [True, False])
+def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path, monkeypatch, capsys, saved):
     import sys
+
+    if not saved:  # the disk is full: the receipt is the only proof left, so it stays
+        monkeypatch.setattr(cleanup.greenlight, "merged_save", mock.Mock(side_effect=OSError("disk full")))
 
     state = cleanup.greenlight.STATE
     state.mkdir(parents=True, exist_ok=True)
     (state / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass"}, "octo/app#8": {"verdict": "fail"}}))
+    (state / "last.json").write_text(json.dumps({"rows": [{"name": "done", "path": "/w/done", "project": "octo/app", "goal": "Ship it", "mr": {
+        "iid": 7, "state": "opened", "title": "Ship it", "web_url": "https://x/7"}}]}))  # scanned before it merged
     rows = []
     for name, key in (("done", "octo/app#7"), ("closed", None)):
         (tmp_path / name).mkdir()
         rows.append({"id": name, "ids": [name], "name": name, "path": str(tmp_path / name), "tip": "tip", "branch": "b",
-                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key})
+                     "verdict": "candidate", "reason": "MR #7 merged" if key else "MR #8 closed", "verify_key": key, "merged_at": 1_796_947_200_000 if key else None, "repo": "app"})
     monkeypatch.setattr(cleanup, "scan", lambda: rows)
     monkeypatch.setattr(cleanup, "git", lambda _path, *args, **kw: "tip" if args[0] == "rev-parse" else "")
     monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
@@ -594,7 +767,34 @@ def test_removing_a_merged_workspace_drops_its_verify_receipt(gl_home, tmp_path,
     monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
     cleanup.main()
     assert all(r["removed"] for r in json.loads(capsys.readouterr().out))
+    if not saved:
+        assert "octo/app#7" in json.loads((state / "verify.json").read_text())
+        return
     assert json.loads((state / "verify.json").read_text()) == {"octo/app#8": {"verdict": "fail"}}  # a closed MR's stays
+    kept = cleanup.greenlight.merged_rows()  # Runway still lists the merge, with its link and what was proved
+    assert [(r["name"], r["repo"], r["mr"]["web_url"], r["mr"]["state"], r["mr"]["merged_at"], r["mr"]["verify"]["verdict"]) for r in kept] == [
+        ("done", "app", "https://x/7", "merged", "2026-12-11T00:00:00Z", "pass")]
+
+
+def test_a_verified_change_the_last_scan_missed_keeps_its_proof(gl_home):
+    gl = cleanup.greenlight
+    gl.STATE.mkdir(parents=True, exist_ok=True)
+    (gl.STATE / "merged.json").unlink(missing_ok=True)
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    mr = {"iid": 7, "ref": "#7", "forge": "github", "sha": "a" * 40, "title": "Ship it", "web_url": "https://x/7"}
+    (gl.STATE / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
+    known = {"name": "done", "path": "/w/done", "mr": mr}
+    seen = lambda: [(r["name"], r["mr"]["ref"], r["mr"]["web_url"], r["mr"]["title"], r["mr"]["verify"]["phase"]) for r in gl.merged_rows()]
+    assert gl.merged_save("octo/app", "7", 1_796_947_200_000, "app", known=known)
+    assert seen() == [("done", "#7", "https://x/7", "Ship it", "pass")]
+    # the forge's commit decides what the try-out covered, not the last scan's
+    scanned = {"project": "octo/app", "mr": {**mr, "pipeline": "success", "approvals": 1}}
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": [{**scanned, "name": "twin", "path": "/w/twin"}, {**scanned, "name": "done", "path": "/w/done"}]}))
+    assert gl.merged_save("octo/app", "7", None, "app", known=known) and seen()[0][-1] == "pass" and gl.merged_rows()[0]["mr"]["pipeline"] == "success"
+    assert gl.merged_save("octo/app", "7", None, "app", known={**known, "mr": {**mr, "sha": "b" * 40}}) and seen()[0][-1] == "verify"
+    assert seen()[0][0] == "done" and not {"pipeline", "approvals"} & gl.merged_rows()[0]["mr"].keys()  # nor what its checks covered
+    (gl.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    assert not gl.merged_save("octo/app", "8", None, "app", known=known)  # never verified: it may be someone else's, reviewed here
 
 
 def test_rescan_apply_backs_off_from_a_tick_and_holds_its_lock(gl_home, tmp_path, monkeypatch, capsys):
@@ -697,11 +897,45 @@ def _squashed_world(tmp_path, monkeypatch, conflict=False, body=False):
     return wt, rp
 
 
+def test_cleanup_keeps_the_forges_own_facts_of_what_merged(gl_home, tmp_path, monkeypatch, capsys):
+    """From the scan to the saved row: the last scan saw an older commit, still open, and the try-out was of that one."""
+    import sys
+
+    wt, rp = _squashed_world(tmp_path, monkeypatch)
+    pr = {**rp.mrs()[0], "title": "Add b", "web_url": "https://x/7"}
+    monkeypatch.setattr(rp, "mrs", lambda *a: [pr], raising=False)
+    rp.error = None
+    tree = {"id": str(wt), "path": str(wt), "repoId": "r", "repo": "app", "branch": "refs/heads/feat", "displayName": "feat", "isMainWorktree": False}
+    main = {"id": "m", "path": str(tmp_path / "other"), "repoId": "r", "repo": "app", "isMainWorktree": True}
+    removed = []
+    monkeypatch.setattr(cleanup, "orca", lambda *a: {"worktrees": [main, tree]} if a[1] == "list" else removed.append(a))
+    monkeypatch.setattr(cleanup, "Repo", lambda path: rp)
+    monkeypatch.setattr(cleanup, "_prefetch", lambda *a: None)
+    monkeypatch.setattr(cleanup, "busy_terminals", lambda: (set(), set()))
+    monkeypatch.setattr(cleanup, "still_busy", lambda _row: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **kw: None)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda _rows: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+    state = cleanup.greenlight.STATE
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "merged.json").unlink(missing_ok=True)
+    (state / "verify.json").write_text(json.dumps({"octo/app#7": {"verdict": "pass", "sha": "a" * 40}}))
+    (state / "last.json").write_text(json.dumps({"rows": [{"name": "feat", "path": str(wt), "project": "octo/app", "mr": {
+        "iid": 7, "sha": "a" * 40, "state": "opened", "pipeline": "success"}}]}))
+    cleanup.main()
+    assert removed, capsys.readouterr().out
+    row = cleanup.greenlight.merged_rows()[0]
+    assert (row["repo"], row["mr"]["title"], row["mr"]["web_url"], row["mr"]["ref"], row["mr"]["verify"]["phase"]) == ("app", "Add b", "https://x/7", "#7", "verify")
+    assert "pipeline" not in row["mr"]
+
+
 def test_squash_merged_workspace_is_a_candidate(gl_home, tmp_path, monkeypatch):
     wt, rp = _squashed_world(tmp_path, monkeypatch)
     w = {"id": str(wt), "path": str(wt), "branch": "refs/heads/feat"}
     assert _git(wt, "rev-list", "HEAD", "--not", "--remotes")  # the old check's "not on any remote"
     assert cleanup.evaluate(w, rp, set()) == ("candidate", "MR #7 merged")  # merge-tree: tree equals origin/main's
+    assert (w["merged_mr"]["ref"], w["merged_mr"]["iid"], w["merged_mr"]["forge"]) == ("#7", 7, rp.forge) and w["merged_mr"]["sha"]  # what Runway keeps of it
     assert w["verify_key"] == "octo/app#7"  # the receipt apply drops with it
 
     wt2, rp2 = _squashed_world(tmp_path / "c", monkeypatch, conflict=True)  # landed, but merge-tree can't show it: a human
@@ -779,6 +1013,19 @@ def test_last_turn_reads_every_transcript_shape(gl_home, tmp_path, monkeypatch):
     agy.write_text(json.dumps({"created_at": _iso(7000), "role": "user"}) + "\n" + json.dumps({"role": "meta"}) + "\n")
     os.utime(agy, (9000, 9000))
     assert cleanup._turn_ms(agy) == 7000 * 1000  # agy's own stamp, not the mtime
+
+
+def test_last_turn_reads_subagents_of_a_long_path(gl_home, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    # the folder Claude Code 2.1.358 made for this path
+    ws = "/private/tmp/gl-folder-name/" + "fix-\U0001f680" * 18 + "/" + "b" * 90
+    proj = tmp_path / ".claude/projects" / ("-private-tmp-gl-folder-name-" + "fix---" * 18 + "-" + "b" * 63 + "-j8yoxd")
+    (proj / "s1/subagents").mkdir(parents=True)
+    (proj / "s1.jsonl").write_text(json.dumps({"type": "user", "timestamp": _iso(5000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 5000 * 1000
+    (proj / "s1/subagents/agent-a.jsonl").write_text(json.dumps({"timestamp": _iso(6000)}) + "\n")
+    assert cleanup.last_turn_ms(ws) == 6000 * 1000
 
 
 def test_idle_since_reads_signed_head_moves(gl_home, tmp_path, monkeypatch):
@@ -1581,6 +1828,57 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     assert _evaluate(world, {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}, _gh_repo()) == ("candidate", "MR #20 merged")
     assert any(c[0] == "gh" for c in world.calls)
 
+    # 4b. The scheduler's tick keeps on a half-hour-old scan without asking (a one-workspace tick doesn't refresh the rest);
+    #     a workspace whose PR it merged itself, a merged one (even with an older opened mr_cache entry) and an older scan are still looked up
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_TICK", "1")
+    (gl_home / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+        "scans": 1,
+        "mrs": {
+            "github:octo/app#20": {
+                "at": now - 1800,
+                "mr": {"iid": 20, "state": "opened", "sha": "h20", "source_branch": "just-merged",
+                       "target_branch": "main", "author": {"username": cleanup.greenlight._me()}},
+            }
+        },
+        "branches": {},
+    }))
+    row = {"path": "/w/just-merged", "project": "octo/app", "forge": "github", "branch": "just-merged",
+           "next": {"step": "merge", "owner": "greenlight"},
+           "mr": {"iid": 20, "state": "opened", "role": "author", "sha": "h20", "target_branch": "main"}}
+    wt = {"path": "/w/just-merged", "branch": "refs/heads/just-merged", "linkedPR": 20}
+    for age, state, fresh, want in ((1800, "opened", "", "keep"), (1800, "opened", '["/w/just-merged"]', "candidate"),
+                                    (1800, "merged", "", "candidate"), (cleanup.TICK_SEED_AGE + 30, "opened", "", "candidate")):
+        (gl_home / "last.json").write_text(json.dumps({"ts": now - age, "rows": [row | {"mr": row["mr"] | {"state": state}}]}))
+        monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", fresh)
+        cleanup.clear_caches()
+        world.calls.clear()
+        assert _evaluate(world, wt, _gh_repo())[0] == want, (age, state, fresh)
+        assert any(c[0] == "gh" for c in world.calls) == (want == "candidate")
+
+    # 4c. A seeded no-PR fact always keeps without re-checking ancestry (a concurrent fetch advancing origin/main cannot turn it into a deletion)
+    world.tree("/w/wip-race", tip="wip-tip", merge="wip-race")
+    (gl_home / "last.json").write_text(json.dumps({
+        "ts": now - 1800,
+        "rows": [{"path": "/w/wip-race", "project": "octo/app", "forge": "github", "branch": "wip-race",
+                  "next": {"step": "freeform", "owner": "me"}, "mr": None}],
+    }))
+    cleanup.clear_caches()
+    world.calls.clear()
+    ancestry_calls = 0
+
+    def _advancing_ancestor(path, tip, base):
+        nonlocal ancestry_calls
+        ancestry_calls += 1
+        return ancestry_calls > 1  # False during seed check, True if anything re-checks after a concurrent fetch
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cleanup, "is_ancestor", _advancing_ancestor)
+        assert _evaluate(world, {"path": "/w/wip-race", "branch": "refs/heads/wip-race", "comment": "Goal met: done"}, _gh_repo()) == ("keep", "no MR/PR, branch not merged")
+    assert ancestry_calls == 1 and not any(c[0] == "gh" for c in world.calls)
+    (gl_home / cleanup.greenlight.MR_CACHE).unlink(missing_ok=True)
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_TICK", raising=False)
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS", raising=False)
+
     # 5. Cached merged PR in last.json still queries live so a newly opened follow-up PR on the same branch is never deleted
     pr_followup = _gh_pr(22, "OPEN", "just-merged", head_oid="h22") | {"author": {"login": "gh-me"}}
     world2 = _gh_world([pr_followup, pr_merged])
@@ -1594,3 +1892,29 @@ def test_cleanup_seed_safety_fallbacks(gl_home, monkeypatch):
     cleanup.clear_caches()
     assert _evaluate(world2, {"path": "/w/just-merged", "branch": "refs/heads/just-merged"}, _gh_repo()) == ("keep", "MR #22 is open")
     assert any(c[0] == "gh" for c in world2.calls)
+
+
+def test_a_reused_name_or_a_strangers_fork_never_deletes_the_workspace(gl_home, tmp_path, monkeypatch):
+    """An MR/PR found only by the branch's name counts when this checkout's branch is its work: not one merged before the
+    branch was made, nor a stranger's from their fork. A number the workspace names itself is always kept."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    monkeypatch.setattr(cleanup.greenlight, "gh", lambda *_a: [[]])  # the PR's commits: none known
+    wt, who = str(tmp_path / "wt"), ["-c", "user.name=tester", "-c", "user.email=tester"]
+    for a in (["init", "-q", "-b", "main", wt], ["-C", wt, *who, "commit", "-q", "--allow-empty", "-m", "base"],
+              ["-C", wt, "update-ref", "refs/remotes/origin/develop", "HEAD"], ["-C", wt, "checkout", "-q", "-b", "docs"]):
+        subprocess.run(["git", *a], check=True, capture_output=True)
+    tip = cleanup.git(wt, "rev-parse", "HEAD")
+    pr = {"label": "#7", "iid": 7, "sha": "old", "state": "merged", "merged_at": None, "target": "develop", "ended_at": None, "strangers": False}
+    rp = _repo()
+    rp.host = "github.com"
+
+    def verdict(m, **more):
+        rp.mrs = lambda branch, iids=(): [m]
+        return cleanup.evaluate({"id": wt, "path": wt, "branch": "refs/heads/docs", **more}, rp, set())[1]
+
+    old, later = 1_000, 32_503_680_000_000
+    assert "#7" not in verdict({**pr, "ended_at": old})
+    assert "#7" in verdict({**pr, "ended_at": later})
+    assert "#7" not in verdict({**pr, "ended_at": later, "strangers": True})
+    assert "#7" in verdict({**pr, "sha": tip, "state": "open", "strangers": True})  # its head is checked out here
+    assert "#7" in verdict({**pr, "ended_at": old}, linkedPR=7)

@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import hashlib
+import ipaddress
 import re
 import shlex
 import socket
@@ -83,7 +84,8 @@ def names_this_machine(name: str, *, get_hostname=None, get_addrinfo=None) -> bo
     me = gh().lower()
     if me and bare.split(".")[0] in (me, me.split(".")[0]):
         return True
-    with contextlib.suppress(OSError, UnicodeError):
+    with contextlib.suppress(OSError, ValueError):
+        ipaddress.ip_address(bare)  # only an address can match one, and the lookup takes over a minute on some Macs
         return bare in {a[4][0] for a in ga(gh(), None)}
     return False
 
