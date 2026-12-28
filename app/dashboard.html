@@ -6155,35 +6155,44 @@ function parseAskSections(parts, skipTitle = ""){
   return {facts, rest};
 }
 const ASK_DIRECTIVE_RE = /\b(?:please\s+(?:confirm|choose|approve|decide|pick|review|advise|tell\s+me|let\s+me\s+know)|confirm\s+(?:which|whether|if)|let\s+me\s+know\s+(?:which|whether|if|how|what))\b/i;
+const ABBREV_END_RE = /(?:^|[\s(,])(?:e\.g|i\.e|etc|vs|cf|dr|mr|mrs|ms|jr|sr|st|no|fig|approx|incl)\.$/i;
+const plainAsk = t => String(t || "").replace(/\*\*|`/g, "").replace(/\s*Next: none\.?\s*$/g, "").trim();
 function closingAskOf(text, p){
   const s = String(text || "").trim();
   if (!s) return "";
-  const cleanAsk = x => x.replace(/`[^`\n]*`/g, "").replace(/https?:\/\/\S+/gi, "").replace(/\?\./g, "");
-  const isAsk = x => { const clean = cleanAsk(x).trim(); return !!clean && (clean.includes("?") || ASK_DIRECTIVE_RE.test(clean)); };
+  const maskCode = x => x.replace(/```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+/gi, m => "X".repeat(m.length));
+  const isAsk = x => {
+    const clean = maskCode(x).replace(/\?\./g, "").trim();
+    return !!clean && (/[?？]/.test(clean) || ASK_DIRECTIVE_RE.test(clean));
+  };
   const pickSent = block => {
     const b = String(block || "").trim();
     if (!b || !isAsk(b)) return "";
-    // Mask inline code spans when locating sentence boundaries so `?` or `.` inside backticks never splits a sentence.
-    const masked = b.replace(/`[^`\n]*`/g, m => " ".repeat(m.length));
+    // Mask fenced/inline code and URLs before finding sentence boundaries so `. ? !` in code never splits a question.
+    const masked = maskCode(b);
     const sents = [];
     let start = 0;
-    for (const m of masked.matchAll(/(?<=[.!?])\s+/g)) {
-      const part = b.slice(start, m.index).trim();
+    for (const m of masked.matchAll(/([.!?？])(\s+)/g)) {
+      const idx = m.index, punct = m[1], nextCh = masked[idx + m[0].length] || "";
+      if (punct === ".") {
+        if (masked[idx - 1] === "." || ABBREV_END_RE.test(masked.slice(start, idx + 1)) || /[a-z]/.test(nextCh)) continue;
+      }
+      const part = b.slice(start, idx + 1).trim();
       if (part) sents.push(part);
-      start = m.index + m[0].length;
+      start = idx + m[0].length;
     }
     const tail = b.slice(start).trim();
     if (tail) sents.push(tail);
     if (sents.length > 1) {
       for (let i = sents.length - 1; i >= Math.max(0, sents.length - 2); i--) {
-        if (isAsk(sents[i])) return sents[i];
+        if (isAsk(sents[i])) return plainAsk(sents[i]);
       }
       return "";
     }
-    return b;
+    return plainAsk(b);
   };
   const kt = String(p?.agent?.asking?.text || "").trim();
-  if (kt && kt !== s && s.includes(kt)) {
+  if (kt && kt !== s && (s.includes(kt) || plainAsk(s).includes(plainAsk(kt)))) {
     const fromKt = pickSent(kt);
     if (fromKt && fromKt.length <= 500) return fromKt;
   }
@@ -6197,7 +6206,7 @@ function closingAskOf(text, p){
 function agentHeadline(text, fallback, p){
   const s = String(text || "").trim();
   if (!s) return fallback;
-  if (s.length <= 200 && !s.includes("\n")) return s;
+  if (s.length <= 200 && !s.includes("\n")) return plainAsk(s);
   return closingAskOf(s, p) || fallback;
 }
 function collapsibleNodes(text, key, limit, onToggle, cls = "rwybody"){
@@ -6226,7 +6235,7 @@ function runwayDecision(it, goal, first, titled = false){  // one decision, answ
   const fallbackCtx = p ? wsContextFacts(p, {title: name}) : arr(it.context);
   for (const [k, v] of fallbackCtx) if (!haveKeys.has(k.toLowerCase())) { facts.push([k, v]); haveKeys.add(k.toLowerCase()) }
   const agentRaw = it.tier === "agent" ? plain(it.text) : "", agentLong = it.tier === "agent" && (agentRaw.length > 200 || agentRaw.includes("\n"));
-  const headText = (land || it.tier === "drift") && p ? name : q ? plain(q.head) : it.tier === "agent" ? agentHeadline(agentRaw, name, p) : plain(it.title);
+  const headText = (land || it.tier === "drift") && p ? name : q ? plain(q.head) : it.tier === "agent" ? agentHeadline(it.text, name, p) : plain(it.title);
   const bodyBlocks = [];
   if (q) {
     const restKey = `rwy-rest:${expScope}`, showAllRest = !!ui.fullAsk[restKey];
@@ -7240,7 +7249,7 @@ function answerBox(p, onPage){
   const folds = lean && (lean !== full || full !== whole), val = o => menu ? o.key : o.label;
   const collapsedText = (lean || full).replace(/\n{2,}/g, "\n").trim();
   const rawAskHead = folds && !ui.afull && !menu ? closingAskOf(whole, p) : "";
-  const askHead = rawAskHead && !collapsedText.includes(rawAskHead) ? rawAskHead : "";
+  const askHead = rawAskHead && !plainAsk(collapsedText).includes(rawAskHead) ? rawAskHead : "";
   const reply = () => sendAnswer(p, st.draft, talking ? [...more, {who: "agent", text: q}] : null), busy = st.sending || sent, locked = busy || (talking && st.loading);  // in a chat, wait to know whether a picker is up
   const askSig = `${st.key || askKey(p)}\0${q}`, asker = JSON.stringify(askerOf(p)), ak = h32(askSig + asker), seenOpt = new Set();
   return Object.assign(h("div", {class:"abox"},
@@ -10295,7 +10304,7 @@ function dqRow(it, on, inRound){
   const brLine = it.bannerReason ? h("p", {class: "dqn", "data-banner-reason": "true"}, it.bannerReason) : null;
   const dqExpKey = `dq:${it.id}:${h32(String(it.sig || ""))}`, dqFull = !!ui.fullAsk[dqExpKey];
   const dqClip = it.text ? (it.code ? (it.text.length > 1600 ? {text: it.text.slice(0, 1599) + "…", cut: true} : {text: it.text, cut: false}) : clipProse(it.text, 550)) : {text: "", cut: false};
-  const dqAsk = !dqFull && dqClip.cut && !it.code && it.askHead && !dqClip.text.includes(it.askHead) ? it.askHead : "";
+  const dqAsk = !dqFull && dqClip.cut && !it.code && it.askHead && !plainAsk(dqClip.text).includes(it.askHead) ? it.askHead : "";
   return h("div", attrs, head,
     h("div", {class: "dqb"},
       it.context?.length ? h("div", {class: "dqctx"}, ...ctxNodes(it.context)) : null,

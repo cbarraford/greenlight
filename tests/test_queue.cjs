@@ -2132,6 +2132,22 @@ test("Decision Queue: shows workspace context, switches to composed ping when it
   const pLongClose = {...guardPuck, name: "long-close-q", path: "/w/long-close-q", agent: {state: "waiting", type: "codex", last: longClose, since: t0 * 1000}};
   await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pLongClose, t0]);
   assert.equal(await page.textContent("#dq .dqsel .dqask"), "Should I switch?", "Long closing paragraph promotes only its asking sentence in Decision Queue");
+
+  // Inline code (`go test ./... -race`), "e.g.", bold, and full-width ？ keep whole ask cleanly in .dqask; fenced code block does not promote
+  for (const [tag, askMd, expected] of [
+    ["code", "Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
+    ["abbrev", "Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
+    ["boldfw", "**Should we switch to block layout？**", "Should we switch to block layout？"],
+  ]) {
+    const body = "DQ_EDGE_OPEN: " + "Checked every branch and verified test logs carefully. ".repeat(14) + "\n\n" + askMd;
+    const pEdge = {...guardPuck, name: `dq-edge-${tag}`, path: `/w/dq-edge-${tag}`, agent: {state: "waiting", type: "codex", last: body, since: t0 * 1000}};
+    await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pEdge, t0]);
+    assert.equal(await page.textContent("#dq .dqsel .dqask"), expected, `Decision Queue keeps whole ask for ${tag}`);
+  }
+  const fenceBody = "DQ_FENCE_OPEN: " + "Checked every branch and verified test logs carefully. ".repeat(14) + "\n\n```js\nconst v = ok ? 1 : 2;\n```";
+  const pFenceQ = {...guardPuck, name: "dq-fence", path: "/w/dq-fence", agent: {state: "waiting", type: "codex", last: fenceBody, since: t0 * 1000}};
+  await page.evaluate(([p, t]) => { window.mc.update({ts: t, scanned: t, pucks: [p]}); window.mc.decisions({pings: [], approvals: []}); window.mc.queue(true) }, [pFenceQ, t0]);
+  assert.equal(await page.locator("#dq .dqsel .dqask").count(), 0, "Fenced code block containing ? must not become .dqask heading");
 });
 
 test("Issues #1126, #1128: acting on one same-named workspace does not hide its twin, and concurrent in-flight merges settle independently", async page => {

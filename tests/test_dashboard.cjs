@@ -12580,6 +12580,28 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     assert.equal(await rp.textContent(".rwyhead h1"), "One answer needed", "no duplicate raw+composed answer count after clearing draft");
     assert.equal(await rp.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when Runway draft is cleared");
     assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card on draft clear");
+
+    // 2a. Real rendered Runway cards preserve whole closing asks containing inline code (`go test ./... -race`, `git add . && git commit`, `ok ? a : b`), "e.g.", bold, and full-width ？ without mid-sentence cuts, and never promote a fenced code block
+    const rwyCases = [
+      ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
+      ["Should I run `git add . && git commit` before opening the PR?", "Should I run git add . && git commit before opening the PR?"],
+      ["Should I keep `ok ? a : b` or switch to an explicit branch?", "Should I keep ok ? a : b or switch to an explicit branch?"],
+      ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
+      ["Checks passed. `deploy` or rollback?", "deploy or rollback?"],
+      ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
+    ];
+    for (const [askMd, expectedHead] of rwyCases) {
+      const msg = "RUNWAY_CASE_OPEN: " + "Detailed audit findings before asking the final question. ".repeat(10) + "\n\n" + askMd;
+      const pCase = {...guardPuck, agent: {...guardPuck.agent, last: msg, asking: {agent: "codex", kind: "reply", text: askMd, cmd: ""}}};
+      await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pCase, t0 + 100]);
+      assert.equal(await rp.textContent(".rwycard h2"), expectedHead, `Runway rendered headline must keep whole ask for: ${askMd}`);
+    }
+    const fencedOnly = "FENCED_OPEN: " + "Detailed audit summary with no question. ".repeat(12) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
+    const pFence = {...guardPuck, agent: {...guardPuck.agent, last: fencedOnly, asking: undefined}};
+    await rp.evaluate(([p, t]) => { mc.decisions({pings: []}); mc.update({ts: t, scanned: t, pucks: [p]}) }, [pFence, t0 + 110]);
+    assert.equal(await rp.textContent(".rwycard h2"), "Guard verifiers against unsafe rm", "Fenced code block containing ? must not promote to Runway headline");
+    // Restore richPing state for subsequent checks
+    await rp.evaluate(([p, q, t]) => { mc.update({ts: t, scanned: t, pucks: [p]}); mc.decisions({pings: [q]}) }, [fsGuard, richPing, t0 + 120]);
     assert.equal(await rp.locator(".rwynext").count(), 0, "raw agent card is not duplicated under Next:");
     assert.match(await rp.textContent(".rwycard dl"), /Goal.*Distinct goal: keep verifier rm guards safe/);
     assert.match(await rp.textContent(".rwycard dl"), /PR.*#1160 \(draft\)/);
@@ -12703,6 +12725,20 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
   assert.equal(await page.evaluate(q => agentHeadline(q, "Fallback title", null), codeOptChain), "Fallback title");
   assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? I logged `foo? bar`.", "Fallback title", null)), "Should I switch?");
   assert.equal(await page.evaluate(() => agentHeadline("Intro.\n\nShould I switch? Tests passed. Build succeeded.", "Fallback title", null)), "Fallback title");
+
+  // Rendered Answer Sheet preserves asks with inline code, "e.g.", bold, and full-width ？ without mid-sentence cuts, and ignores fenced code blocks
+  for (const [askMd, expected] of [
+    ["Should I run `go test ./... -race` before pushing, or defer it?", "Should I run go test ./... -race before pushing, or defer it?"],
+    ["Should I keep the old layout, e.g. append, or switch to block?", "Should I keep the old layout, e.g. append, or switch to block?"],
+    ["**Should we ship the full-width layout？**", "Should we ship the full-width layout？"],
+  ]) {
+    const body = "SHEET_EDGE_OPEN: " + "Detailed audit coverage before the final question. ".repeat(34) + "\n\n" + askMd;
+    await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, body);
+    assert.equal(await page.textContent(".sheet .aqhead"), expected, `Answer Sheet keeps whole ask for: ${askMd}`);
+  }
+  const sheetFence = "SHEET_FENCE_OPEN: " + "Detailed audit summary with no question. ".repeat(34) + "\n\n```js\nconst x = ok ? 1 : 2;\n```";
+  await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, sheetFence);
+  assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Fenced code block containing ? must not become Answer Sheet heading");
   const withSignoff = "SIGNOFF_OPENING: " + "Detailed status summary covering every changed file. ".repeat(32) + "\n\nWaiting on your review.";
   await page.evaluate(q => { ui.afull = false; mc.asked({name: "guard-verifier-rm", kind: "prompt", question: q, options: []}) }, withSignoff);
   assert.equal(await page.locator(".sheet .aqhead").count(), 0, "Non-question closing sign-off must not be promoted to heading");
