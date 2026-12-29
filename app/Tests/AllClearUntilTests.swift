@@ -383,8 +383,10 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     let watchApproveEnd = ended(watchApprove, "I need to run a command.")
     let watchExpired = Run("watch"); watchExpired.watch = true
     let watchExpiredEnd = ended(watchExpired, "Old?\nOptions: Yes | No", questionStatus: "expired")
+    let watchExpiredClosed = c.waiting.isEmpty
     let watchAnswered = Run("watch"); watchAnswered.watch = true
     let watchAnsweredEnd = ended(watchAnswered, "Done?\nOptions: Yes | No", questionStatus: "already_answered")
+    let watchAnsweredClosed = c.waiting.isEmpty
     // The same repeats in a turn you started, whose fresh question does banner (askEnd): only their status silences them
     let expiredEnd = ended(Run("old"), "Old?\nOptions: Yes | No", questionStatus: "expired")
     let expiredClosed = c.waiting.isEmpty
@@ -401,6 +403,8 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
           && watchPlainEnd.banner == nil && watchPlainEnd.missed == 1
           && watchApproveEnd.banner != nil && watchApproveEnd.title == "Needs your approval: watch"
           && watchExpiredEnd.banner == nil && watchAnsweredEnd.banner == nil)
+    check("quiet: a background check's expired or already-answered repeat isn't queued again, as its fresh question is",
+          watchOptionsKept && watchExpiredClosed && watchAnsweredClosed)
     c.questions = []; c.msgs = []; c.lastBanner = nil; c.missed = 0
 
     // Dock badge matches the menu bar count through MenuBarCoordinator.updateStatusItem
