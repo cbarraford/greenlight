@@ -838,6 +838,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-2"
     let rVer3 = Run("in-flight", on: host)  // started before qVer2 was answered
     let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
+    let rVer3Approve = Run("in-flight-approve", on: host)  // and one that also waits for an approval
+    rVer3Approve.approvals = [Approval(id: "0123456789b0", tool: "Bash", what: "orca host list")]
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
     // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
@@ -848,7 +850,13 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                  text: exactVerText,
                  questionStatus: "saved", questionID: "ver-copy-3",
                  supersededQuestionIDs: ["ver-copy-2"])
-    let midTurnNoReply = mainC.lastBanner == nil  // already answered: nothing to say
+    let midTurnSilent = mainC.lastBanner == nil && mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true
+    // The same repeat on a turn that needs an approval still banners, and that banner mustn't offer a reply to the answered question
+    mainC.finish(rVer3Approve, ok: true,
+                 text: exactVerText,
+                 questionStatus: "saved", questionID: "ver-copy-3a",
+                 supersededQuestionIDs: ["ver-copy-2"])
+    let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
     mainC.finish(rVer3Reword, ok: true,
                  text: "Reminder: should I dispatch a fix so every verifier gets the safety rule?\nOptions: Yes, fix the verifiers | No",
@@ -861,9 +869,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rVer4, ok: true,
                  text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
                  questionStatus: "already_answered", questionID: nil)
-    let backendNoReply = mainC.lastBanner == nil
+    let backendSilent = mainC.lastBanner == nil && mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false
+    let rVer4Approve = Run("in-flight-backend-approve", on: host)
+    rVer4Approve.approvals = [Approval(id: "0123456789b1", tool: "Bash", what: "orca host list")]
+    mainC.finish(rVer4Approve, ok: true,
+                 text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
+                 questionStatus: "already_answered", questionID: nil)
+    let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
     let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
+    check("quiet: a repeat of a question you already answered posts no banner", midTurnSilent && backendSilent)
     // Different options on the same prompt stay independently open (exact repeats only)
     mainC.questions = []
     mainC.finish(Run("relabel-1", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "rl-1")
