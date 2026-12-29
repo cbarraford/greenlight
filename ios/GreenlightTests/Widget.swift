@@ -1124,7 +1124,7 @@ private extension Glance.Box {
         #expect(badRow.link == AppLink.loft.url)
 
         let a = try host("a")
-        let store = Store(vault: FakeVault(result: .success([a])), known: Known(name: "test-\(UUID().uuidString)"))
+        let store = Store(vault: StubVault(.success([a])), known: Known(name: "test-\(UUID().uuidString)"))
         defer { store.known.forgetAll() }
         #expect(store.open(.space(device: "a", id: "ws-123")) == nil)
         #expect(store.route == .space(Place(host: a.id, id: "ws-123")))
@@ -1151,6 +1151,14 @@ private extension Glance.Box {
         #expect(LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: nil))
         #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: t0))
         #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: false, nowLocked: true, existing: nil))
+
+        // Lazy @autoclosure skips Keychain lookup on lock transitions.
+        var reads = 0
+        func readExisting() -> Date? { reads += 1; return nil }
+        #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: false, nowLocked: true, existing: readExisting()))
+        #expect(reads == 0)
+        #expect(LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: readExisting()))
+        #expect(reads == 1)
     }
 
     @Test func runwayWireDecodeAndLiveAPI() async throws {
@@ -1267,7 +1275,7 @@ private extension Glance.Box {
         #expect(persisted["dev3"]?.questions == 1 && persisted["dev3"]?.runwayAt == now + 20)
         #expect(persisted["unpaired"] == nil)
 
-        // Direct mergeKnown also keeps newer fresh over older on-disk.
+        // Direct mergeKnown keeps newer fresh over older on-disk and merges runwayAt/questionsAt independently.
         let olderDisk: [String: RunwayGlance.Known] = [
             "dev1": .init(page: decoded, runwayAt: now, questions: 1, questionsAt: now)
         ]
@@ -1275,7 +1283,17 @@ private extension Glance.Box {
             "dev1": .init(page: decoded, runwayAt: now + 60, questions: 4, questionsAt: now + 60)
         ]
         let keepFresh = RunwayGlance.mergeKnown(olderDisk, newerFresh, activeDevices: ["dev1"])
-        #expect(keepFresh["dev1"]?.questions == 4 && keepFresh["dev1"]?.questionsAt == now + 60)
+        #expect(keepFresh["dev1"]?.questions == 4 && keepFresh["dev1"]?.questionsAt == now + 60 && keepFresh["dev1"]?.runwayAt == now + 60)
+
+        let splitDisk: [String: RunwayGlance.Known] = [
+            "dev1": .init(page: decoded, runwayAt: now + 90, questions: 1, questionsAt: now + 10)
+        ]
+        let splitFresh: [String: RunwayGlance.Known] = [
+            "dev1": .init(page: RunwayPage(stages: RunwayGlance.defaultStages, tracks: [], merged: []), runwayAt: now + 30, questions: 5, questionsAt: now + 80)
+        ]
+        let splitMerged = RunwayGlance.mergeKnown(splitDisk, splitFresh, activeDevices: ["dev1"])
+        #expect(splitMerged["dev1"]?.page?.tracks.count == 2 && splitMerged["dev1"]?.runwayAt == now + 90)
+        #expect(splitMerged["dev1"]?.questions == 5 && splitMerged["dev1"]?.questionsAt == now + 80)
     }
 
     @Test func runwayPartialFailuresStaleParkedAndDedup() throws {
@@ -1346,17 +1364,29 @@ private extension Glance.Box {
         #expect(bothGlance.heading == "One change ready for you")
         #expect(bothGlance.lockLines == ("1 ready for you", "2 on the way", .diamond))
 
-        // 7. Merged PR on host A drops stale track on host B; merged dedup keeps richest proof AND latest merge timestamp.
-        let staleTrackOnB = track("acme/shop #9", title: "Already merged", kind: .needs, stage: "Merge", pos: 0.9, pr: 9, at: sinceSecs + 100)
+        // 7. Merged PR on host A drops stale track on host B (even if track.at > merged.at due to clock skew);
+        // non-PR tracks with newer timestamps are kept; merged dedup keeps richest proof AND latest merge timestamp.
+        let staleTrackOnB = track("acme/shop #9", title: "Already merged", kind: .needs, stage: "Merge", pos: 0.9, pr: 9, at: sinceSecs + 600)
         let richOldMerge = RunwayPage.Merged(id: "acme/shop #9", pr: 9, ref: "#9", title: "Already merged", at: 0, checked: 7, part: 0, of: 7, summary: "All checked")
         let datedNewMerge = RunwayPage.Merged(id: "acme/shop #9", pr: 9, ref: "#9", title: "Already merged", at: sinceSecs + 500, checked: 5, part: 2, of: 7, summary: "Part")
+        let branchTrack = track("acme/shop feat", title: "Branch work", kind: .track, stage: "Build", pos: 0.1, pr: nil, at: sinceSecs + 600)
+        let olderBranchMerge = RunwayPage.Merged(id: "acme/shop feat", pr: nil, ref: "", title: "Old feat", at: sinceSecs + 200, checked: 7, part: 0, of: 7, summary: "All checked")
         let mergeDedup = RunwayGlance.look(
-            [(a, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [], merged: [richOldMerge]), []),
-             (b, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [staleTrackOnB], merged: [datedNewMerge]), [])],
+            [(a, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [], merged: [richOldMerge, olderBranchMerge]), []),
+             (b, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [staleTrackOnB, branchTrack], merged: [datedNewMerge]), [])],
             was: [:], since: since, at: now
         ).glance
-        #expect(mergeDedup.rows.isEmpty)
-        #expect(mergeDedup.mergedSince == 1 && mergeDedup.fullyCheckedSince == 1)
+        #expect(mergeDedup.rows.map(\.id) == ["acme/shop feat"])
+        #expect(mergeDedup.mergedSince == 2 && mergeDedup.fullyCheckedSince == 2)
+
+        // 7b. unread() sets asOf = nil for empty cache and falls back to `at` for undated legacy cache entries so they never appear calm.
+        let emptyUnread = RunwayGlance.unread(was: [:], since: since, at: now)
+        #expect(emptyUnread.asOf == nil && emptyUnread.attention == .unreachable)
+        let undatedKnown: [String: RunwayGlance.Known] = [
+            "a": .init(page: calmPage, runwayAt: nil, questions: 0, questionsAt: nil)
+        ]
+        let undatedUnread = RunwayGlance.unread(was: undatedKnown, since: since, at: now)
+        #expect(undatedUnread.asOf == now && undatedUnread.attention == .stale)
 
         // 8. shortClock keeps overnight (< 24h across midnight) time-only and omits year when older, independent of host TZ/locale.
         let cal = Calendar.current
