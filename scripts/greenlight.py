@@ -4064,7 +4064,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind in ("asked", "agent-stalled")))
     if q == "later":
         return None
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
