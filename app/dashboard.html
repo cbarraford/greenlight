@@ -4906,7 +4906,7 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
     if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host, ...undo});
     else post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...undo});
   }
-  if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(wsKey(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
+  if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(fsTwin(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
   if (on && OFFER.sent && OFFER.sent !== "[]") offerSync(true);  // sent from its page or the Runway: it leaves Chief's card at once
   return sent;
@@ -10064,7 +10064,7 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   const sent = fullSend(free.map(p => p.name), true, free), stop = seen ? land(one, from, up, free.map(hexKey)) : () => {};
   note("Sent to the Runway", `${sent.length === 1 ? sent[0] : nWs(sent.length)}: Chief drives ${sent.length === 1 ? "it" : "them"} to merge.${arr(o.trust).length ? ` ${trustSay(o.trust)}` : ""}`, false, {label: "Undo", go: () => {
     stop(true); fullSend(one.map(p => p.name), false, one, sent.to);
-    if (o.offer) { for (const p of free) OFFER.no.delete(wsKey(p)); offerKeep(); offerSync(true) }  // Chief's card comes back with them, a page open or not
+    if (o.offer) { for (const p of free) OFFER.no.delete(fsTwin(p)); offerKeep(); offerSync(true) }  // Chief's card comes back with them, a page open or not
     if (o.id) post({cmd: "sendBack", id: o.id});
     if (free.length === 1) ringBack(free[0].name);
   }});
@@ -10160,8 +10160,8 @@ const sendable = p => p.mr?.role !== "review" && !["review", "automation"].inclu
 const offerable = p => sendable(p) && !asksOf(p).length && !broken(p);  // and nothing on it needs you
 function offerSync(now){  // one card while something new is ready; quiet after "Not now" until there is. now: a button on it, which works from any view
   if (!ui.snap || !now && (ui.page || !shows("hex") || !onBoard())) return;
-  const seen = new Set(), ps = shown().filter(p => offerable(p) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))), up = ps.some(p => !OFFER.no.has(wsKey(p)));
-  const items = up ? ps.map(p => ({key: wsKey(p), name: p.name, word: `In ${RWY_STAGES[rwyHere(p).stage].toLowerCase()}`, on: !OFFER.no.has(wsKey(p))})) : [], sig = JSON.stringify(items);
+  const seen = new Set(), ps = shown().filter(p => offerable(p) && !seen.has(fsTwin(p)) && seen.add(fsTwin(p))), up = ps.some(p => !OFFER.no.has(fsTwin(p)));  // by workspace: whichever copy stands for it, your ticks hold
+  const items = up ? ps.map(p => ({key: fsTwin(p), name: p.name, word: `In ${RWY_STAGES[rwyHere(p).stage].toLowerCase()}`, on: !OFFER.no.has(fsTwin(p))})) : [], sig = JSON.stringify(items);
   if (sig === OFFER.sent) return;
   OFFER.sent = sig; OFFER.on = new Set(items.filter(x => x.on && !OFFER.off.has(x.key)).map(x => x.key)); post({cmd: "offer", items});
 }
@@ -10169,11 +10169,11 @@ function offerMarks(){  // the board's side of the chat: what Chief offers is ou
   const main = document.getElementById("main"), lit = OFFER.lit, on = lit || !ui.chat.open ? new Set() : OFFER.on;  // its card is in the chat
   main.classList.toggle("naming", !!lit);
   for (const el of main.querySelectorAll("[data-dock]")) {
-    const it = dkAt(el), ks = it ? (it.members || [it]).flatMap(copiesOf).map(wsKey) : [];
-    el.classList.toggle("offered", ks.some(k => on.has(k))); el.classList.toggle("named", !!lit && ks.some(k => lit.has(k)));
+    const it = dkAt(el), ps = it ? it.members || [it] : [];
+    el.classList.toggle("offered", ps.some(p => on.has(fsTwin(p)))); el.classList.toggle("named", !!lit && ps.flatMap(copiesOf).some(p => lit.has(wsKey(p))));
   }
 }
-const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(wsKey(p)) && sendable(p) && !broken(p) && !isActing(p)) };  // the card can be older than the board: one held, parked or crashed since stays
+const offered = keys => { const ks = new Set(arr(keys)); return arr(ui.snap?.pucks).filter(p => ks.has(fsTwin(p)) && sendable(p) && !broken(p) && !isActing(p) && ks.delete(fsTwin(p))) };  // the card can be older than the board: one held, parked or crashed since stays
 const SEND_PART = [/^build(ing)?$/, /^reviews?$/, /^(checks?|ci)$/, /^(try|trying|try(ing)? it out|testing)$/, /^merg(e|ing)$/];
 const SEND_SOME = /^(everything|all|(?:all )?(?:of )?(?:the |my )?(?:ones|workspaces|changes|them))(?: that(?:'s|’s| is| are))?(?: in (?:the )?(.+))?$/;
 function sendNamed(text){  // "send tile-cache and everything in review" → its workspaces, or null when it says anything else: that is Chief's to read

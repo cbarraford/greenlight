@@ -253,19 +253,21 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             var states: [String] = []
             let priorOnAnswer = c.onAnswer
             c.onAnswer = { _, _, state, _ in states.append(state) }
-            c.answer(again, "ok", send: false)
-            let out = c.answersOut.filter { $0.q.id == rq.id }, said = c.sendingWord(rq.id.uuidString)
-            c.onAnswer = { _, _, _, _ in }; c.answerRecorded(again, "ok")
-            check("answers: one its host has recorded isn't on its way to a page that opens then", !c.answersOut.contains { $0.q.id == rq.id } && c.sendingWord(rq.id.uuidString) == nil)
-            c.onAnswer = { _, _, state, _ in states.append(state) }
-            c.answerLanded(again, "ok", "done")  // the retry lands (decisions.py tick)
-            check("answers: a page that opens while one is on its way hears of it, and not once it landed", out.count == 1 && said?["state"] as? String == "sending"
-                  && said?["text"] as? String == "ok" && said?["id"] as? String == rq.id.uuidString && !c.answersOut.contains { $0.q.id == rq.id })
+            c.answer(again, "ok", send: false); c.answerLanded(again, "ok", "done")  // the retry lands (decisions.py tick)
             c.onAnswer = priorOnAnswer
             let landed = c.questions.first { $0.id == rq.id }
             retried = landed?.answer == "ok" && landed?.awayHeldAt == nil && states == ["done"]
         }
     }
+    c.ping(#"{"text": "ws-out: still on its way?\nOptions: ok | no", "key": "ws-out", "ping_kind": "agent-stuck"}"#)
+    if let oq = c.waiting.first(where: { $0.key == "ws-out" }) {
+        let id = oq.id.uuidString, words = { c.sendingWord(id) }
+        c.answer(oq, "ok", send: false); let out = words()
+        c.answerRecorded(oq, "ok"); let recorded = words()
+        c.answerLanded(oq, "ok", "done")
+        check("answers: a page that opens while one is on its way hears of it, and not once its host has it",
+              out?["state"] as? String == "sending" && out?["text"] as? String == "ok" && out?["id"] as? String == id && recorded == nil && words() == nil)
+    } else { check("answers: a page that opens while one is on its way hears of it", false) }
     if let gq = c.waiting.first(where: { $0.key == "ws-gone" }) {
         c.answer(gq, "ok", send: false)
         c.ping(#"{"resolve": "ws-gone", "why": "merged"}"#)  // the resolve lands while the answer is still sending

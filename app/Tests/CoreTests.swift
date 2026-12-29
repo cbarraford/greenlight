@@ -577,13 +577,17 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.sendAsking = "s5"; mainC.sendOpen = afterReturn.id; mainC.sendRead("send the notes", "s5", nil)
     check("runway: with the same question open since its Return, it's that question's answer", mainC.questions.first { $0.id == afterReturn.id }?.answer == "Send the notes")
     mainC.questions = []; mainC.msgs = msgsKept
-    let hadSent = sshLog.count, order = { sshLog.dropFirst(hadSent).filter { $0.remote.contains("chat.py send") }.map(\.stdin) + mainC.queue.map(\.text) }
-    mainC.input = "send the report to Ann"; mainC.sendRaw = mainC.input; mainC.sendAsking = "s6"
-    mainC.submit(); let twice = mainC.sendAfter
-    mainC.input = "Cancel that request"; mainC.submit(); let early = order().contains { $0.contains("Cancel that request") }
-    mainC.sendRead("send the report to Ann", "s6", nil)
-    let went = order().compactMap { t in ["send the report to Ann", "Cancel that request"].first { t.contains($0) } }
-    check("runway: a message sent while the page reads a “send …” reaches Chief after it (\(went))", twice == nil && !early && went == ["send the report to Ann", "Cancel that request"] && mainC.input.isEmpty && mainC.sendAfter == nil)
+    do {
+        let hadSent = sshLog.count, toChief = { sshLog.dropFirst(hadSent).filter { $0.remote.contains("chat.py send") }.map(\.stdin) + mainC.queue.map(\.text) }
+        mainC.input = "send the report to Ann"; mainC.sendRaw = mainC.input; mainC.sendAsking = "s6"
+        mainC.submit(); let twice = mainC.fileNote
+        mainC.input = "Cancel that request"; mainC.submit(); let held = toChief().isEmpty && mainC.input == "Cancel that request" && !mainC.fileNote.isEmpty
+        mainC.sendRead("send the report to Ann", "s6", nil); let first = toChief().count == 1 && mainC.input == "Cancel that request"
+        mainC.submit(); mainC.fileNote = ""
+        let went = toChief().compactMap { t in ["send the report to Ann", "Cancel that request"].first { t.contains($0) } }
+        check("runway: a message sent while the page reads a “send …” stays in the composer, so Chief never hears it first (\(went))",
+              twice.isEmpty && held && first && went == ["send the report to Ann", "Cancel that request"] && mainC.input.isEmpty)
+    }
     mainC.input = " send ws-q"; mainC.sendAsking = "s2"; mainC.sendRead(" send ws-q", "s2", "Sent.")
     check("runway: a “send …” with a leading space stays out of the history, as any message does", mainC.input.isEmpty && mainC.sent.first?.t != "send ws-q" && mainC.msgs.last?.text == "Sent.")
     // a board command dwim does alone while the pointing reply still runs: that reply opens its console but arms nothing (#350 review)

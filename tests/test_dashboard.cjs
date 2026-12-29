@@ -4094,7 +4094,7 @@ test("landing strip: R on the page of a copy whose workspace is already on the R
 });
 test("Chief offers: one you left unticked stays unlit through a scan, and nothing is lit with the chat closed", async page => {
   await upTo(page, 2, threeWs.slice(0, 2)); const lit = () => page.$$eval("#main .offered", es => es.map(e => e.dataset.name).sort());
-  assert.deepEqual(await lit(), ["ws-a", "ws-b"]); await page.evaluate(() => mc.offerPick([wsKey(puckOf("ws-b"))]));
+  assert.deepEqual(await lit(), ["ws-a", "ws-b"]); await page.evaluate(() => mc.offerPick([fsTwin(puckOf("ws-b"))]));
   await upTo(page, 3, [...threeWs.slice(0, 2), puck("ws-c", "C", "working")]); assert.deepEqual(await lit(), ["ws-b", "ws-c"]);
   await page.evaluate(() => mc.chat(false, 0)); assert.deepEqual(await lit(), []);
 });
@@ -4367,7 +4367,7 @@ test("landing strip: Undo of one sent before the second host's workspaces loaded
 });
 test("landing strip: Undo of one sent before its host was known, once the app has said which: it's back on the board at once", async page => {
   const at = h => ({...threeWs[0], ...(h && {_runHost: h}), path: `/${h}/ws-a`});
-  await upTo(page, 2, [at("")]); await page.evaluate(() => mc.offerSend([wsKey(puckOf("ws-a"))], "o1")); await upTo(page, 3, [at("local"), at("srv")]); await page.evaluate(() => mc.fullsend({ok: true, op: "on", name: "ws-a", host: "srv", full_send: true}));
+  await upTo(page, 2, [at("")]); await page.evaluate(() => mc.offerSend([fsTwin(puckOf("ws-a"))], "o1")); await upTo(page, 3, [at("local"), at("srv")]); await page.evaluate(() => mc.fullsend({ok: true, op: "on", name: "ws-a", host: "srv", full_send: true}));
   await page.click("#toast-act"); assert.deepEqual(await page.evaluate(() => [fsPucks().length, document.querySelectorAll("#main .cell[data-name='ws-a']").length > 0]), [0, true]); assert.ok((await posts(page, "offer")).pop().items.some(x => x.name === "ws-a"));
   await page.evaluate(() => mc.fullsend({ok: false, op: "off", name: "ws-a", host: "srv", error: "it hadn't gone"})); assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "nothing to take back: nothing held");
 });
@@ -4423,7 +4423,7 @@ test("landing strip: when its sheet turns to another question of the same worksp
   assert.deepEqual(await page.evaluate(() => [NEXT.tok.startsWith("agent\n"), justSwapped()]), [true, true]);
 });
 test("Chief offers: one held in a scan that came during a press stays, from the card and from the chat", async page => {
-  await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n)))), hold = {...threeWs[1], goal: "HOLD: not yet"};
+  await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => fsTwin(puckOf(n)))), hold = {...threeWs[1], goal: "HOLD: not yet"};
   const b = await page.locator("#bar").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + 3); await page.mouse.down(); await upTo(page, 3, [threeWs[0], hold]);
   await page.evaluate(ks => mc.offerSend(ks, "o1"), ks); assert.deepEqual(await fsOps(page), ["on ws-a"]);
   await upTo(page, 4, [threeWs[0], hold, {...threeWs[2], goal: "HOLD"}]); assert.equal(await tell(page, "send everything"), null); await page.mouse.up(); assert.deepEqual(await fsOps(page), ["on ws-a"]);
@@ -4483,8 +4483,14 @@ test("landing strip: when its sheet moves on to another question by itself, an a
   await page.keyboard.press("Escape"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
   await pingSaid(page, r1, "sent"); await page.waitForTimeout(50); assert.equal(await page.locator(".sheet").count(), 0); assert.deepEqual(await fsOps(page), ["on ws-a", "on ws-b"]);
 });
+test("Chief offers: one you unticked stays unticked when the other host's copy takes its place, and goes once", async page => {
+  const at = (n, h) => ({...threeWs[n], _runHost: h, path: `/${h}/${threeWs[n].name}`}), keys = async () => (await posts(page, "offer")).pop().items.map(x => [x.name, x.key]);
+  await upTo(page, 2, [at(0, "one"), at(0, "two"), at(1, "one")]); const was = await keys(); assert.deepEqual(was.map(x => x[0]), ["ws-a", "ws-b"]); await page.evaluate(k => mc.offerPick([k]), was[1][1]);
+  await upTo(page, 3, [at(0, "two"), at(1, "one")]); assert.deepEqual(await keys(), was, "the same key, so the app keeps its tick"); assert.deepEqual(await page.evaluate(() => [...OFFER.on]), [was[1][1]]);
+  await upTo(page, 4, [at(0, "one"), at(0, "two"), at(1, "one")]); await page.evaluate(k => mc.offerSend([k], "o1"), was[0][1]); assert.equal((await posts(page, "fullsend")).length, 1);
+});
 test("Chief offers: one that broke since the card was drawn stays", async page => {
-  await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n))));
+  await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => fsTwin(puckOf(n))));
   await upTo(page, 3, [threeWs[0], {...threeWs[1], state: "crashed"}]); await page.evaluate(ks => mc.offerSend(ks, "o1"), ks); assert.deepEqual(await fsOps(page), ["on ws-a"]);
 });
 test("landing strip: one answered on its page goes at once, before a scan has seen the answer", async page => {
@@ -4735,7 +4741,7 @@ test("Chief offers: only what needs nothing from you, once; Not now is quiet unt
   await up([...threeWs, ask], 4); assert.deepEqual(await last(), [], "it came back after Not now");
   await up([...threeWs, ask, {...puck("ws-new", "New", "working"), step: "s9"}], 5);
   assert.deepEqual(await last(), [...threeWs.map(p => [p.name, false]), ["ws-new", true]], "something new is ready: a card, with what you kept back unticked");
-  const key = await page.evaluate(() => wsKey(puckOf("ws-new")));
+  const key = await page.evaluate(() => fsTwin(puckOf("ws-new")));
   assert.match((await page.evaluate(k => mc.offerSend([k], "o1"), key)).reply, /^Sent\./);
   assert.deepEqual(await fsOps(page), ["on ws-new"]); assert.deepEqual(await last(), []);
 });

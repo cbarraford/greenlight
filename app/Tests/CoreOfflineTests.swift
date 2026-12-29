@@ -404,6 +404,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("runway: one you kept back starts unticked, and a new list keeps your ticks", first == ["k1"] && core.offerPicked == ["k2"])
         core.offered([items[1]]); core.offered(items)
         check("runway: one you unticked stays so when it leaves the card a while and comes back", core.offerPicked == ["k2"])
+        core.offerTick("k1", true); core.offered([items[1]])
+        core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, items[1]])  // sent by hand meanwhile, and taken back
+        check("runway: one you took back from the Runway comes back unticked", core.offerPicked == ["k2"])
         core.offered([]); core.offered(items)
         check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
         calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()

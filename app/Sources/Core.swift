@@ -141,8 +141,7 @@ final class Core: ObservableObject {
     @Published var attached: [Attached] = []
     @Published var offer: [RunwayOffer] = []  // what Chief offers to take to the Runway (RunwayOffer.swift), and what you unticked
     @Published var offerOff: Set<String> = []
-    var offerSeen: Set<String> = []  // every workspace this card has had
-    var sendRaw = "", sendAfter: String?  // the "send …" the page is reading, as typed, and what you sent since
+    var sendRaw = ""  // the "send …" the page is reading, as typed
     var offerSaid: [String: UUID] = [:], sendLit = false, sendAsking: String?, sendOpen: UUID?, offerAsking = false  // sendAsking: the "send …" the page is reading now, sendOpen: the question open at its Return; offerAsking: the card's Send, until the page answers
     var board: (() -> DashboardJS?)?  // this window's page
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
@@ -1747,9 +1746,8 @@ final class Core: ObservableObject {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines), fs = files
         guard !t.isEmpty || !fs.isEmpty else { return }  // files alone are a message
         if reading > 0 { return fileSays("Still reading your files: send in a moment.") }
-        if sendAsking != nil {  // the page still reads a "send …": this one goes after it, or Chief could hear them the wrong way round
-            if input != sendRaw && sendAfter == nil { sendAfter = input }
-            return
+        if sendAsking != nil {  // the page still reads a "send …": Chief could hear the two the wrong way round, so this one stays in the composer
+            return input == sendRaw && fs.isEmpty ? () : fileSays("Still reading your last message: send in a moment.")
         }
         if !sendSaid(input) { submitNow(input, fs) }
     }
@@ -2005,7 +2003,7 @@ final class Core: ObservableObject {
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
-        sendAsking = nil; sendAfter = nil  // a "send …" the page is still reading: it stays in the composer, never a message to the new conversation
+        sendAsking = nil  // a "send …" the page is still reading: it stays in the composer, never a message to the new conversation
         pointed = nil
         canvas.reset()  // a new conversation starts without the last one's canvas, its cards included (#208)
         dwimStore.cancelPlans()
