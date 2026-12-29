@@ -177,6 +177,7 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "host": "",
         "hosts": [],
+        "windowless_hosts": [],  # any of the hosts above with no desktop to open the app on
         "allow_workers": True,
         "remote_root": DEFAULT_REMOTE_ROOT,
         "max_slots": DEFAULT_MAX_SLOTS,
@@ -1826,6 +1827,12 @@ def _normalize_candidates(hosts: list[str], exclude: set[str] | frozenset[str] =
     return candidates
 
 
+def _windowless_hosts(cfg: dict[str, Any]) -> list[str]:
+    listed = cfg.get("windowless_hosts") or []
+    names = [listed] if isinstance(listed, str) else listed if isinstance(listed, list) else []  # one name as text still counts
+    return _normalize_candidates([n for x in names if (n := str(x).strip())])
+
+
 def select_remote_host(
     hosts: list[str], cfg: dict[str, Any], pool: str = "",
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
@@ -1834,6 +1841,10 @@ def select_remote_host(
     candidates = _normalize_candidates(hosts, exclude=exclude)
     if not candidates:
         return "local"
+    if needs_window and (no_desktop := _windowless_hosts(cfg)):
+        candidates = [h for h in candidates if h not in no_desktop]
+        if not candidates:
+            return ""  # not "local": a failover would run the app here
     if len(candidates) == 1 and not tryout_worker.is_worker_host(candidates[0]):
         return candidates[0]
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
@@ -1994,19 +2005,24 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
     hosts = configured_hosts(cfg)
     has_workers = any(tryout_worker.is_worker_host(h) for h in hosts)
-    if gates_need_mac and (len(hosts) > 1 or has_workers):
+    no_desktop = _windowless_hosts(cfg)
+    if gates_need_mac and (len(hosts) > 1 or has_workers or no_desktop):
         pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
-        if has_workers:
-            win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
-            picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
-        else:
-            picked = select_remote_host(hosts, cfg, pool=pool)
-        return picked or "local"
+        win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
+        picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
+        return picked or ("" if win_needed and no_desktop else "local")
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
     if gates_need_mac and plan["host"] == "local":
         return _resolve_host("", cfg, True)
     return validate_host(plan["host"])
+
+
+def _drop_windowed(gates: list[str], want_screenshots: bool) -> tuple[list[str], list[str]]:
+    """The gates that open no window, and a line for each thing no host can prove: the app never opens here instead."""
+    rest = [g for g in gates if not tryout_worker.needs_window([g])]
+    names = [f"gate `{g}`" for g in gates if g not in rest] + (["screenshots"] if want_screenshots else [])
+    return rest, [f"{n} not run: no test host with a desktop could take it (see tryout.windowless_hosts)" for n in names]
 
 
 def _select_windowless_split_host(
@@ -2291,14 +2307,20 @@ def run_tryout(
     committed = lifestage.committed_tree(root, sha)
     cached_map, pending = _resolve_cached_gates(root, sha, built_in, tree_hash, base_sha, use_cache,
                                                eff_reuse_ci and bool(committed and tree_hash == committed), cfg)
-    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
+    shots = want_screenshots
+    no_desktop: list[str] = []
+    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
+    if not chosen_host:
+        pending, no_desktop = _drop_windowed(pending, shots)
+        shots = False
+        chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
     with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:
         try:
             bundle = _execute_pending_gates(
                 chosen_host, root, local_out, pending, tier, remote_root, cfg,
-                gates_override, False, want_screenshots, eff_fail_fast,
+                gates_override, False, shots, eff_fail_fast,
                 had_mac_gates=had_mac_gates, budget_secs=budget_secs,
                 explicit_host=bool(host),
             )
@@ -2314,6 +2336,8 @@ def run_tryout(
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
     bundle = _merge_cached_into_bundle(bundle, built_in, cached_map)
+    if no_desktop:
+        bundle["unproven"] = [*(bundle.get("unproven") or ()), *no_desktop]
     if local_checks:
         remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
         _append_local_checks(bundle, root, local_checks, sha, base, remaining)
@@ -2740,12 +2764,24 @@ def _run_remote_with_failover(
     if not candidates:
         return res
     fallback = select_remote_host(candidates, cfg, pool=rem_pool, needs_window=rem_win)
+    lost: list[str] = []
+    if not fallback and _windowless_hosts(cfg):
+        rem_gates, lost = _drop_windowed(rem_gates, rem_shots)
+        rem_shots = rem_fuzz = False
+        fallback = select_remote_host(candidates, cfg, pool=_pool_for_gates(rem_gates, False, False)) if rem_gates else ""
+    if lost:
+        res = {**res, "ok": False, "unproven": [*(res.get("unproven") or ()), *lost]}
     if not fallback or fallback in tried:
         return res
     safe_reason = reason if reason in ALLOWED_REROUTE_REASONS else "unknown"
     diag.event("tryout", op="reroute", reason=safe_reason)
     try:
-        nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
+        # A lone desktop host is picked unprobed: if it's down too, go on, so a windowless one still gets its jobs.
+        nxt = _run_remote_with_failover(
+            fallback, candidates, root, local_out, rem_gates, tier, remote_root, cfg, rem_fuzz, rem_shots,
+            fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout, slot_wait_secs=slot_wait_secs,
+            budget_secs=_rem_budget(), allow_failover=bool(_windowless_hosts(cfg)),
+        )
     except SlotTimeout as e:
         total_wait = _wait_secs(res) + e.wait_secs
         merged = (
@@ -2756,7 +2792,8 @@ def _run_remote_with_failover(
         tel = {**(merged.get("telemetry") or {}), "wait_secs": round(total_wait, 1)}
         merged = {**merged, "ok": False, "telemetry": tel}
         raise SlotTimeout(str(e), total_wait, partial=merged) from e
-    return _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
+    merged = _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
+    return {**merged, "ok": False} if lost else merged
 
 
 def _build_parser() -> argparse.ArgumentParser:
