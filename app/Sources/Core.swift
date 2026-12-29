@@ -648,6 +648,8 @@ final class Core: ObservableObject {
     var answersOut: [(q: Question, text: String)] {
         questions.compactMap { q in q.answer.flatMap { t in answersSending[q.id].flatMap { $0.closed == nil && !answersRecorded.contains(q.id) ? (q, t) : nil } } }
     }
+    /// mc.answerState's word that this question's answer is on its way; nil when none is.
+    func sendingWord(_ id: String) -> [String: Any]? { answersOut.first { $0.q.id.uuidString == id }.map { answerPayload($0.q, $0.text, "sending", nil) } }
     private var answersRecorded = Set<UUID>()  // their host has them ("sent"): only Chief's turn about them is still to come
     /// mc.answerState's argument.
     func answerPayload(_ q: Question, _ text: String, _ state: String, _ why: String?) -> [String: Any] {

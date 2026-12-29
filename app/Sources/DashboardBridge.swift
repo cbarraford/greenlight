@@ -51,16 +51,16 @@ extension App {
         if fsRuns[key] == nil { fsRuns[key] = []; start() } else { fsRuns[key]?.append(start) }
     }
 
-    /// The host a full send on or off goes to: a twin's own when the page names one (both hosts have the workspace), else where the name lives.
+    /// Where a full send on or off goes: a twin's own host when the page names one (both hosts have the workspace), else where the name lives.
     /// An Undo that names none goes where that page's send went; nil once that send failed: there's nothing to take back.
-    func fullSendHost(_ op: String, _ name: String, named: String?, undo: Bool, page: ObjectIdentifier, fallback: String) -> String? {
-        if let named { return named }
-        if undo { return fsSentTo[fsSentKey(name, page)] }
-        let h = workspaceHost(name: name, fallback: fallback)
-        if op == "on" { fsSentTo[fsSentKey(name, page)] = h }
-        return h
+    func fullSendTo(_ op: String, _ name: String, named: String?, undo: Bool, page: ObjectIdentifier, fallback: String) -> SentTo? {
+        if let named { return SentTo(named) }
+        let key = "\(UInt(bitPattern: page))\n\(name)"
+        if undo { return fsSentTo[key].flatMap { $0.failed ? nil : $0 } }
+        let to = SentTo(workspaceHost(name: name, fallback: fallback))
+        if op == "on" { fsSentTo[key] = to }
+        return to
     }
-    func fsSentKey(_ name: String, _ page: ObjectIdentifier) -> String { "\(UInt(bitPattern: page))\n\(name)" }
 
     func dashMessage(_ b: [String: Any], from: WKWebView) {
         guard let rawCmd = b["cmd"] as? String else { return }
@@ -98,7 +98,7 @@ extension App {
             }
             pushBuilds(); pushPicks(from)
             for c in target.isPrimary ? [greenlight] : [greenlight, target.core] {
-                for a in c.answersOut { from.dashboardJS.answerState(c.answerPayload(a.q, a.text, "sending", nil)) }
+                for a in c.answersOut { c.sendingWord(a.q.id.uuidString).map { from.dashboardJS.answerState($0) } }
             }
             if from === web(showing: "hex") { greenlight.attached = [] }  // a reloaded hive starts with an empty dock
             dashSync.resetSurface()  // tick sends the code font and the bell
@@ -184,8 +184,8 @@ extension App {
                 greenlight.recordPingOpen(q, via: "board")
                 dismiss ? greenlight.answer(q, "(dismissed)", send: false) : greenlight.answer(q, text, replyTo: target.isPrimary ? nil : target.core)
             } else {  // closed or answered elsewhere first: the queue hears it now, not after its give-up timer (not counted as answered)
-                let stale: [String: Any] = ["id": id, "ws": [String](), "state": "stale", "why": "already closed"]
-                webs.forEach { $0.dashboardJS.answerState(stale) }
+                let said = greenlight.sendingWord(id) ?? target.core.sendingWord(id) ?? ["id": id, "ws": [String](), "state": "stale", "why": "already closed"]
+                webs.forEach { $0.dashboardJS.answerState(said) }
             }
             invalidateScopedSurfaces(); tick()  // re-push even when it was already answered elsewhere, so the page drops its "Sending…"
 
@@ -445,19 +445,19 @@ extension App {
                     from.dashboardJS.fullsend(["ok": false, "name": name, "error": badNameErr])
                     return
                 }
-                let named = resolvePageHost(rawHost), page = ObjectIdentifier(from)
                 let notGone = { (h: String) in from.dashboardJS.fullsend(["ok": false, "op": op, "name": name, "host": h, "error": "it hadn't gone, so there was nothing to undo"]) }
-                guard let h = fullSendHost(op, name, named: named, undo: undo, page: page, fallback: winHost) else { return notGone(winHost) }
+                guard let to = fullSendTo(op, name, named: resolvePageHost(rawHost), undo: undo, page: ObjectIdentifier(from), fallback: winHost) else { return notGone(winHost) }
+                let h = to.host
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
                 inOrder("\(h)\n\(name)") { [weak self] next in
-                    if undo, named == nil, self?.fullSendHost(op, name, named: nil, undo: true, page: page, fallback: winHost) == nil { next(); return notGone(h) }  // its send failed while this waited
+                    if undo, to.failed { next(); return notGone(h) }  // its send failed while this waited
                     defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
                         defer { next() }
                         chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
                         var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
                         obj["host"] = h  // which twin changed
                         guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
-                            if op == "on", named == nil, let self { self.fsSentTo[self.fsSentKey(name, page)] = nil }
+                            if op == "on" { to.failed = true }
                             from.dashboardJS.fullsend(obj)
                             return  // only the asker's toast
                         }

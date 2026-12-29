@@ -11372,6 +11372,7 @@ window.mc = {
     if (!targets.length) return;
     let chatFocus = false;
     for (const st of targets) {
+      if (r.error && st.sent && !st.chat) { st.loading = st.suggesting = false; continue }  // answered before it loaded: nothing is missing
       if (st.suggesting && !st.loading && !r.suggest && (r.error || r.kind === "prompt")) {  // the second ask: the reply suggestions, after the message already showed (a failed one keeps it)
         st.suggesting = false;
         if (!r.error && st.resp && st.resp.kind === "prompt" && !arr(st.resp.options).length) st.resp = {...st.resp, options: arr(r.options)};

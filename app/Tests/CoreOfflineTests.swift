@@ -438,18 +438,19 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let held = ran; done[0]()
         let after = ran; done[1]()
         check("runway: an Undo waits for its own send to finish, and holds no other workspace up", held == ["on", "other"] && after == ["on", "other", "off"] && app.fsRuns["h\na"] == nil)
-        let mine = NSObject(), other = NSObject(), at = ObjectIdentifier(mine)
+        let mine = NSObject(), other = NSObject()
         app.wsHostByName["ws-u"] = "srv"
-        let went = app.fullSendHost("on", "ws-u", named: nil, undo: false, page: at, fallback: "srv")
+        let to = { (op: String, named: String?, undo: Bool, page: NSObject) in app.fullSendTo(op, "ws-u", named: named, undo: undo, page: ObjectIdentifier(page), fallback: "srv") }
+        let went = to("on", nil, false, mine)
         app.wsHostByName["ws-u"] = "local"  // the second host loaded, with one of that name
-        let theirs = app.fullSendHost("on", "ws-u", named: nil, undo: false, page: ObjectIdentifier(other), fallback: "srv")
-        check("runway: an Undo goes to the host its page's send went to, whoever has the name by then",
-              went == "srv" && theirs == "local" && app.fullSendHost("off", "ws-u", named: nil, undo: true, page: at, fallback: "srv") == "srv"
-              && app.fullSendHost("off", "ws-u", named: nil, undo: false, page: at, fallback: "srv") == "local"
-              && app.fullSendHost("off", "ws-u", named: "local", undo: true, page: at, fallback: "srv") == "local")
-        app.fsSentTo[app.fsSentKey("ws-u", at)] = nil  // as when it failed
-        check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", app.fullSendHost("off", "ws-u", named: nil, undo: true, page: at, fallback: "srv") == nil
-              && app.fullSendHost("off", "ws-u", named: nil, undo: true, page: ObjectIdentifier(other), fallback: "srv") == "local")
+        let theirs = to("on", nil, false, other)
+        check("runway: an Undo goes to the host its page's send went to, whoever has the name by then", went?.host == "srv" && theirs?.host == "local"
+              && to("off", nil, true, mine)?.host == "srv" && to("off", nil, false, mine)?.host == "local" && to("off", "local", true, mine)?.host == "local")
+        let undone = to("off", nil, true, mine), again = to("on", nil, false, mine)  // sent, undone and sent again, all before the first has an answer
+        went?.failed = true
+        check("runway: an Undo of a send that failed goes nowhere, and a later send's still goes", undone?.failed == true && to("off", nil, true, mine) === again && again != nil)
+        again?.failed = true
+        check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", to("off", nil, true, mine) == nil && to("off", nil, true, other)?.host == "local")
     }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)

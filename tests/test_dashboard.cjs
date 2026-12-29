@@ -4375,6 +4375,10 @@ test("landing strip: an answer that went through counts, though loading its ques
   await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => sendAnswer(puckOf("ws-a"), "Go"));
   await page.evaluate(() => { mc.asked({name: "ws-a", error: "timeout"}); mc.answered({name: "ws-a", ok: true}) }); await page.waitForTimeout(2000); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]);
 });
+test("landing strip: loading a question fails after its answer went through: that answer stands", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1], puck("ws-c", "C", "waiting")]); await tell(page, "send ws-a ws-b ws-c"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => { sendAnswer(puckOf("ws-a"), "Go"); mc.answered({name: "ws-a", ok: true}); mc.asked({name: "ws-a", error: "timeout"}) });
+  await page.waitForFunction(() => ui.answering === "ws-c"); await page.evaluate(() => { sendAnswer(puckOf("ws-c"), "Go"); mc.answered({name: "ws-c", ok: true}) }); await page.waitForTimeout(50); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b", "on ws-c"]);
+});
 test("Tell Chief: a name two repos have stays Chief's to read once one of them has gone", async page => {
   const other = {...threeWs[0], path: "/other/ws-a", project: "x/other", repo: "other"};
   await upTo(page, 2, [threeWs[0], other]); assert.equal(await tell(page, "send ws-a"), null); await upTo(page, 3, [{...threeWs[0], full_send: true}, other]); assert.equal(await tell(page, "send ws-a", "m2"), null); assert.deepEqual(await fsOps(page), []);
