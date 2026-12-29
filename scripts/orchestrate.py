@@ -392,13 +392,13 @@ def fork_entry(r, card, *, s=None):
         return legacy, forks[legacy]
     if cur.startswith("verified-push@") and pr_sha and fullsend.is_member(r):
         base = f"verified@{pr_sha}"
-        if base in forks:
+        if isinstance(forks.get(base), dict) and forks[base].get("choice") == FORK[-1]:
             return base, forks[base]
     if cur.startswith("verified@") and pr_sha and may_push(r) and any(k.startswith("verified-push@") for k in forks):
         local = head(r)
         if local and local != pr_sha:
             push_key = f"verified-push@{local}:{pr_sha}"
-            if push_key in forks:
+            if isinstance(forks.get(push_key), dict) and forks[push_key].get("choice") == FORK[-1]:
                 return push_key, forks[push_key]
     return None, None
 
@@ -2187,10 +2187,9 @@ def _load_cached_fork(r, card, s, records):
 def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation, *, push_fork=False):
     """Resolve a non-mechanical agent fork via cached verdict, user answer, full-send rejudge, or decide_choice."""
     cached, answered, records = _load_cached_fork(r, card, s, records)
-    is_push_fork = push_fork or bool(cached and cached.get("push_fork"))
     repeated = _same_conflict(r, card) if generation else None
     if limit := _retry_limit(r, s, cached, answered, attempts, repeated):
-        return {"do": "fork", "sig": s, "why": limit["why"], "verdict": _tag_push_fork(limit, is_push_fork)}, False, records
+        return {"do": "fork", "sig": s, "why": limit["why"], "verdict": _tag_push_fork(limit, push_fork)}, False, records
     if cached and cached["choice"] == FORK[-1] and answered and answered.get("choice") == 0:
         via = answered.get("answer_via")
         provider = "auto" if via == "auto" else "deadline" if via == "deadline" else "user"
@@ -2200,7 +2199,7 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation,
         why = (f"your '{cached['choice']}' didn't move it either" if cached.get("provider") == "user" else
                f"greenlight's judged '{cached['choice']}' didn't move it either")
         cached = _tag_push_fork({"choice": FORK[-1], "picked": None, "confidence": None, "provider": "rule",
-                                 "why": why, "human_only": bool(generation), "ts": int(time.time()), **ci_mark(r)}, is_push_fork)
+                                 "why": why, "human_only": bool(generation), "ts": int(time.time()), **ci_mark(r)}, push_fork)
     if cached and (cached.get("rejudged") or cached.get("dial_released")) and not cached.get("done") and answered and answered.get("choice") != 0:
         cached = {**cached, "choice": FORK[-1], "provider": "user", "done": True, "why": "the user left it"}
         if judge:
@@ -2217,7 +2216,8 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation,
         return {"do": "skip", "why": "the full-send model didn't answer; it's asked again in a few minutes",
                 "recheck_at": stale["rejudge_at"] + REJUDGE_EVERY}, False, records
     if not cached:
-        cached, skip_act = _judge_new_fork(r, card, nxt, s, why, stale, generation, push_fork=is_push_fork)
+        rejudge_push = push_fork or bool(stale and stale.get("push_fork") and not latest)
+        cached, skip_act = _judge_new_fork(r, card, nxt, s, why, stale, generation, push_fork=rejudge_push)
         if skip_act is not None:
             return skip_act, False, records
     consumed = cached["choice"] != FORK[-1] and not cached.get("done")
@@ -2501,6 +2501,8 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                 c["steward_last_agent_state"] = "working"
             if verdict:
                 saved_v = verdict | {"done": True}
+                if s.startswith("verified@") and pending.get("role") != "push":
+                    saved_v.pop("push_fork", None)
                 if s.startswith("verified@") and not saved_v.get("push_fork") and _legacy_push_only_dispatches(c, s):
                     saved_v["for_verify"] = True
                 c["forks"][s] = saved_v

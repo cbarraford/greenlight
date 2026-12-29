@@ -1310,6 +1310,59 @@ def test_round3_regressions_fullsend_parked_verify_dirty_push_forks_and_peer_lef
         assert act_after["do"] == "dispatch" and act_after["sig"] == f"verified@{pr_sha}", (dispatch_sig, act_after)
 
 
+def test_rereview3_regressions_done_retry_bridge_and_verifier_push_fork_carryover(signed_in_agents, branch, gl_home, monkeypatch):
+    """Cover Re-review #3 findings: fork_entry bridges only FORK[-1] verdicts, and push_fork never carries onto a real verifier failure."""
+    import fullsend
+
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    ws_state.observe(r)
+    now = int(time.time())
+
+    # 1. Full send done "dispatch again" verdict at verified@P must NOT stall a verified-push@L:P turn
+    fullsend.set_member(str(branch), "v", "v", True, wid=r["id"], branch="feat")
+    _commit_ahead(branch, "a.py")
+    local_sha = _git(branch, "rev-parse", "HEAD")
+    greenlight.remember_ask(r["id"], "Which option should I pick?", now * 1000)
+    card = ws_state.load("v")
+    card["forks"] = {
+        f"verified@{pr_sha}": {"choice": orchestrate.FORK[0], "done": True, "provider": "user", "ts": now - 60},
+    }
+    ws_state.save(card)
+    assert orchestrate.sig(r) == f"verified-push@{local_sha}:{pr_sha}"
+    assert orchestrate.fork_entry(r, ws_state.load("v")) == (None, None)
+    act_push = orchestrate.plan([r], {}, judge=False)[0]
+    assert act_push["do"] == "dispatch" and act_push["sig"] == f"verified-push@{local_sha}:{pr_sha}", act_push
+
+    # 2. Retried diverged push launches a real verifier; when that verifier stalls, its fork must NOT inherit push_fork
+    fullsend.set_member(str(branch), "v", "v", False)
+    greenlight.remember_ask(r["id"], None, now * 1000)
+    _git(branch, "reset", "-q", "--hard", f"{pr_sha}~1")
+    _commit_ahead(branch, "div.py")
+    assert orchestrate.local_ahead(r) is None
+    card = ws_state.load("v")
+    card["dispatches"] = [
+        {"ts": now - 300, "agent": "claude", "step": "verified", "sig": f"verified@{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "verify", "pending": False, "judged": True},
+        {"ts": now - 900, "agent": "agy", "step": "verified", "sig": f"verified-push@{local_sha}:{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "push", "pending": False},
+    ]
+    card["forks"] = {
+        f"verified@{pr_sha}": {"choice": orchestrate.FORK[0], "done": True, "provider": "user", "push_fork": True, "ts": now - 400},
+    }
+    ws_state.save(card)
+    act_esc = orchestrate.plan([r], {}, judge=True)[0]
+    assert act_esc["do"] == "fork" and act_esc["verdict"]["choice"] == orchestrate.FORK[-1], act_esc
+    assert not act_esc["verdict"].get("push_fork"), act_esc
+    # Once the user leaves that verifier fork and resets to pr_sha, it stays parked (never dropped as a push fork)
+    verdict = act_esc["verdict"] | {"done": True, "provider": "user", "ping_key": "@stuck:v:ver2"}
+    assert orchestrate.set_fork("v", f"verified@{pr_sha}", verdict)
+    _git(branch, "reset", "-q", "--hard", pr_sha)
+    rec_v2 = {"key": "@stuck:v:ver2", "ts": now, "step": "verified", "sha": pr_sha}
+    assert orchestrate.parked(r, {"v": ws_state.load("v")}, [rec_v2])
+    assert not orchestrate.fork_superseded(r, ws_state.load("v")["forks"][f"verified@{pr_sha}"], [rec_v2], card=ws_state.load("v"), s=f"verified@{pr_sha}")
+    assert greenlight.stuck_moot("@stuck:v:ver2", rec_v2, r, ws_state.load("v")) == ""
+
+
 def test_verified_dispatch_under_hold_still_pushes_first(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = {**_row(branch), "goal": "Merge #1: tool (hold)"}
