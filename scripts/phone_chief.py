@@ -37,6 +37,7 @@ TIDY_SECS = 3  # a runner tidies up for about 0.1 s after its reply; nothing new
 OVER = frozenset({"done", "failed"})
 BUSY = {"did": "busy", "why": "Chief is still on your last message."}
 LOST = "This reply stopped before it finished."
+STOPPED = "Stopped"  # chat.py's word for it, for a runner stopped before it could say so
 NOT_STARTED = {"did": "failed", "why": "Chief couldn't be started on the host."}
 LISTS = ("messages", "ids", "denied", "stopped_untaken")  # what thread.json holds
 OWN = frozenset({"model", "accepted", "took"})  # of a turn, for this module only
@@ -132,6 +133,11 @@ def _log(tid: str) -> Path:
     return folder() / "turns" / f"{tid}.jsonl"
 
 
+def _stop_mark(tid: str) -> Path:
+    """There once stop() goes after this turn: a runner killed as it starts writes nothing, and its message may be forgotten (_unspent)."""
+    return _log(tid).with_suffix(".stopped")
+
+
 def _logs() -> set[Path]:
     return set((folder() / "turns").glob("*.jsonl"))
 
@@ -214,7 +220,7 @@ def read_turn(tid: str) -> dict[str, Any]:
     # "start" comes before the CLI is even launched. With no word on how it ended, a model may still be at it.
     took = took or bool(done and done.get("ok")) or done is None and not alive and bool(model)
     if done is None and not alive:
-        words = "\n\n".join(p for p in (words, LOST) if p)
+        words, options = (STOPPED, []) if _stop_mark(tid).exists() else ("\n\n".join(p for p in (words, LOST) if p), options)
     return {"turn": tid, "rev": len(events) + (state in OVER), "state": state, "text": words, "status": status if state == "running" else "",
             "steps": list(steps.values())[-MAX_STEPS:], "options": options, "approvals": items if done else [], "model": model, "accepted": accepted,
             "took": took}
@@ -503,13 +509,23 @@ def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", pai
         w = _worker(doc)
         if only is not None and w != only:
             return {"did": "stopped"}  # it ended by itself
-        if not _quick("stop"):
-            return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         worker_revoked = _author_revoked(w or "", known)
+        last = doc["messages"][-1] if doc["messages"] else {}
+        turn = last["turn"] if last.get("turn") and not last.get("reply") else None
+        if turn:
+            with contextlib.suppress(OSError):  # before it's killed: a phone that follows it reads how it ended without a lock
+                _stop_mark(turn).touch(mode=0o600)
+        ok = False
+        try:
+            ok = _quick("stop") and (not turn or _stop_turn(turn))
+        finally:
+            if not ok and turn and not last.get("stopped") and _alive(turn):  # it goes on, and may yet end some other way
+                with contextlib.suppress(OSError):
+                    _stop_mark(turn).unlink()
+        if not ok:
+            return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         for m in doc["messages"][-1:]:
-            running = bool(m.get("turn") and not m.get("reply"))
-            if running and not _stop_turn(m["turn"]):
-                return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
+            running = turn is not None
             if only is not None or (running and worker_revoked):
                 m["stopped"] = "revoked"  # untaken answers from a revoked phone reopen instead of closing
             elif running and m.get("stopped") != "revoked":

@@ -446,6 +446,90 @@ def test_removing_a_phone_stops_its_work(srv, chief, how, monkeypatch):  # noqa:
     assert say(srv, kept, "Hello", "message-2").code == 200 and settled(srv, kept)  # and Chief is free for the others
 
 
+@pytest.fixture
+def slow_start(chief, monkeypatch):
+    """Call it, and each runner from then on is held before it writes its first line."""
+    monkeypatch.setenv("PYTHONPATH", str(chief))
+    return lambda first="": (chief / "sitecustomize.py").write_text(f"import sys, time\nif '_run' in sys.orig_argv: {first}time.sleep(60)\n")
+
+
+def followed(srv, token, turn):  # noqa: F811
+    """A phone following the turn from now on: a function that gives what it was told in the end."""
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(call(srv, "GET", f"/v1/chief/turns/{turn}?after=0", token=token)))
+    t.start()
+    time.sleep(0.3)
+    return lambda: t.join(10) or (got[0].doc["state"], got[0].doc["text"])
+
+
+@pytest.mark.parametrize("how", ["revoked", "stopped"])
+def test_a_turn_ended_while_its_runner_starts_says_stopped(srv, chief, slow_start, how):  # noqa: F811
+    slow_start()
+    lost, kept = paired(srv, "Lost"), paired(srv, "Kept")
+    turn = working(srv, lost)
+    told = followed(srv, kept, turn)
+    if how == "revoked":
+        assert phone_api.main(["revoke", device_of(lost)]) == 0
+    else:
+        assert call(srv, "POST", "/v1/chief/stop", {}, kept).doc == {"did": "stopped"}
+    assert settled(srv, kept, "failed", 20)["reply"]["text"] == "Stopped" and told() == ("failed", "Stopped")
+    assert phone_chief._events(turn) == [] and heard(chief) == []  # it never got to say so itself
+    assert call(srv, "POST", "/v1/chief/clear", {}, kept).code == 200
+    assert list((phone_chief.folder() / "turns").glob(f"{turn}*")) == []
+
+
+def test_an_approval_stopped_while_its_runner_starts_says_stopped(srv, chief, slow_start):  # noqa: F811
+    """It is forgotten and asked again at once, so only its turn is left to say how it ended."""
+    token = paired(srv)
+    say(srv, token, "add a task", "message-1")
+    m = settled(srv, token)
+    slow_start()
+    assert decide(srv, token, "approve-1", m["id"], [m["reply"]["approvals"][0]["id"]], True).code == 200
+    told = followed(srv, token, settled(srv, token, "running")["reply"]["turn"])
+    assert call(srv, "POST", "/v1/chief/stop", {}, token).doc == {"did": "stopped"}
+    assert told() == ("failed", "Stopped")
+    [m] = messages(srv, token)
+    assert (m["decided"], m["why"]) == (None, "Stopped") and len(heard(chief)) == 1
+
+
+def test_a_second_stop_that_fails_leaves_the_first_ones_word(srv, chief, slow_start, monkeypatch):  # noqa: F811
+    ready = chief / "ready"
+    slow_start(f"import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({str(ready)!r}, 'w').close(); ")  # still there when the second one comes
+    token = paired(srv)
+    turn = working(srv, token)
+    end = time.monotonic() + 30
+    while not ready.exists():
+        assert time.monotonic() < end, "its runner never came up"
+        time.sleep(0.02)
+    assert phone_chief.stop() == {"did": "stopped"} and phone_chief._alive(turn)
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "CHAT", chief / "missing.py")
+        assert phone_chief.stop()["did"] == "failed"
+    os.killpg(json.loads(phone_chief._log(turn).with_suffix(".json").read_text())["pid"], 9)
+    assert settled(srv, token, "failed")["reply"]["text"] == "Stopped"
+
+
+def test_a_stop_that_cannot_even_start_leaves_no_mark(srv, chief, monkeypatch):  # noqa: F811
+    token = paired(srv)
+    turn = working(srv, token)
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief.sys, "executable", str(chief / "missing"))
+        with pytest.raises(OSError):
+            phone_chief.stop()
+    assert phone_chief._alive(turn) and not phone_chief._stop_mark(turn).exists()
+
+
+def test_a_stopped_reply_keeps_no_choices(home):  # noqa: F811
+    log = phone_chief._log("b" * 32)
+    log.parent.mkdir(parents=True)
+    log.write_text(json.dumps({"e": "text", "delta": "Run it?\nOptions: Yes | No"}) + "\n")
+    os.utime(log, (1, 1))
+    assert phone_chief.LOST in phone_chief.read_turn("b" * 32)["text"]
+    phone_chief._stop_mark("b" * 32).touch()
+    r = phone_chief.read_turn("b" * 32)
+    assert (r["text"], r["options"]) == ("Stopped", [])
+
+
 def test_removing_a_phone_leaves_another_phones_work(srv, chief):  # noqa: F811
     lost, kept = paired(srv, "Lost"), paired(srv, "Kept")
     say(srv, lost, "Hi", "message-1")
@@ -477,7 +561,7 @@ def test_a_removed_phones_work_that_cannot_be_stopped_is_said_and_tried_again(sr
         m.setattr(phone_chief, "CHAT", chief / "missing.py")
         assert phone_api.main(["revoke", dev]) == 2 and "Revoked, but what Chief is doing" in capsys.readouterr().err
         assert phone_api.main(["revoke", dev]) == 2 and "No paired phone has that id, and what Chief is doing" in capsys.readouterr().err
-        assert phone_chief._alive(turn)
+        assert phone_chief._alive(turn) and not phone_chief._stop_mark(turn).exists()
     assert phone_api.main(["revoke", dev]) == 1  # gone already, and this time its work goes too
     assert phone_chief.worker() is None
 
