@@ -107,7 +107,7 @@ def verifier_entry(e: dict[str, Any], *, build_kinds: Any = ()) -> bool:
     launched = m[1] if m else e.get("kind")
     if launched == "verify" or launched in build_kinds:
         return bool(launched == "verify")
-    return bool(e.get("step") == "verified" and not str(e.get("sig") or "").startswith(("verified-fix", "verified-push")))
+    return bool(e.get("step") == "verified" and not str(e.get("sig") or "").startswith(("verified-fix", "verified-push", "publish@")))
 
 
 def build_entry(e: dict[str, Any], *, build_kinds: Any = ()) -> bool:

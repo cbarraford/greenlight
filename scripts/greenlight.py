@@ -4617,7 +4617,13 @@ def stuck_moot(key, rec, row, card):
         fork_sig, _ = _asked_fork(card, key)
         if fork_sig and "@" in fork_sig:
             import orchestrate  # noqa: PLC0415
-            moved = _moved_to(fork_sig, orchestrate.sig(row))
+            now_sig = orchestrate.sig(row)
+            if orchestrate.legacy_push_fork_key(card, now_sig, mr["sha"]) == fork_sig:
+                moved = ""
+            elif orchestrate._legacy_push_only_fork(card, fork_sig) and orchestrate._push_head_cleared(row):
+                moved = "situation changed: unpushed commit resolved"
+            else:
+                moved = _moved_to(fork_sig, now_sig)
         else:
             moved = _moved_to(f"{rec.get('step') or ''}@{rec.get('sha') or ''}", f"{nxt.get('step') or ''}@{mr['sha']}")
     if key.endswith(":dirty-ahead"):
@@ -4968,7 +4974,9 @@ def asking_holds(rows):
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
             if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
-                v = card["forks"][orchestrate.sig(r)]
+                _, v = orchestrate.fork_entry(r, card)
+                if not v:
+                    continue
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}
                 left = decision.get("answered")
@@ -5015,10 +5023,10 @@ def _held_stuck_agent(row, card, records, steward=False):
     forks = card.get("forks")
     if not isinstance(forks, dict) or not forks:
         return False
-    cached = forks.get(orchestrate.sig(row))
+    fork_key, cached = orchestrate.fork_entry(row, card)
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
-    if orchestrate.fork_superseded(row, cached, records):
+    if orchestrate.fork_superseded(row, cached, records, card=card, s=fork_key):
         return False
     pkey = cached.get("ping_key")
     if not pkey:

@@ -1948,9 +1948,7 @@ def attempt_sig(row, sha=None):
     step = (row.get("next") or {}).get("step") or ""
     if step == "freeform":
         return f"freeform:{digest(row.get('goal') or '')}"
-    if step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("push"):
-        step = "verified-push"
-    elif step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+    if step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         step = "verified-fix"  # the builder's fix of a verdict, as orchestrate.sig keys it
     s = (row.get("mr") or {}).get("sha") if sha is None else sha
     return f"{step}@{s or ''}"
@@ -1974,11 +1972,9 @@ def died_on_quota(d, row, dispatches=None):
 
 
 def is_verified_push(d):
-    """True when dispatch record `d` was a push-only turn during step `verified` (not Full send `publish@`)."""
+    """True when dispatch record `d` was a push-only turn during step `verified`."""
     sig_s = str(d.get("sig") or "")
-    return sig_s.startswith("verified-push@") or (
-        d.get("step") == "verified" and d.get("role") == "push" and not sig_s.startswith("publish@")
-    )
+    return sig_s.startswith("verified-push@") or (sig_s.startswith("verified@") and d.get("role") == "push")
 
 
 def _push_moved_on(d, kind, at, head, v, dispatches, same):
@@ -2008,7 +2004,7 @@ def moved_on(d, row, dispatches=()):
     same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
-    if kind == "verified-push" or (kind == "verified" and d.get("role") == "push"):
+    if is_verified_push(d):
         return _push_moved_on(d, kind, at, head, v, dispatches, same)
     if kind == "publish":  # publish@<local head>:<PR sha>:<target>: it landed once the PR is off the sha it saw
         pr = at.split(":")[1] if at.count(":") >= 1 else ""
@@ -2024,11 +2020,11 @@ def moved_on(d, row, dispatches=()):
     return False
 
 
-def _local_work_v2(path: str, mr_sha: str) -> dict:
-    """Single-fork fast path using `git status --porcelain=v2 --branch`."""
+def _local_work_checked(path: str, mr_sha: str) -> tuple[dict, bool]:
+    """Single-fork fast path using `git status --porcelain=v2 --branch`. Returns `(local, confirmed)`."""
     out = git(path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
     if out is None:
-        return {}
+        return {}, False
     dirty, head, ab_ahead = 0, "", None
     for ln in out.splitlines():
         if ln.startswith("# branch.oid "):
@@ -2040,7 +2036,7 @@ def _local_work_v2(path: str, mr_sha: str) -> dict:
                 ab_ahead = int(parts[0][1:])
         elif ln and not ln.startswith("#"):
             dirty += 1
-    ahead = 0
+    ahead, confirmed = 0, True
     if mr_sha:
         if head and head != mr_sha:
             cnt = (git(path, "rev-list", "--count", f"{mr_sha}..HEAD") or "").strip()
@@ -2048,9 +2044,15 @@ def _local_work_v2(path: str, mr_sha: str) -> dict:
                 ahead = int(cnt)
             else:
                 ahead = ab_ahead if ab_ahead is not None else 1
+                confirmed = False
     elif ab_ahead is not None:
         ahead = ab_ahead
-    return {"dirty": dirty, "ahead": ahead} if (dirty or ahead) else {}
+    return ({"dirty": dirty, "ahead": ahead} if (dirty or ahead) else {}), confirmed
+
+
+def _local_work_v2(path: str, mr_sha: str) -> dict:
+    """Single-fork fast path using `git status --porcelain=v2 --branch`."""
+    return _local_work_checked(path, mr_sha)[0]
 
 
 def local_work(path, mr_sha=""):
@@ -2188,6 +2190,15 @@ def _worktree_pane_activity(row, live_agents=None):
     return any_working, any_active
 
 
+def _is_resolved_push_attempt(d, local):
+    """True when a failed push attempt at step `verified` is confirmed cleared by local git inspection."""
+    if is_verified_push(d):
+        return not local.get("ahead")
+    if d.get("step") == "verified" and str(d.get("sig") or "").startswith("publish@"):
+        return not local.get("ahead") and not local.get("dirty")
+    return False
+
+
 def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agents=None):
     """Completed attempts for row's current stage, and whether it is stuck (1 on same commit or 2 on same step)."""
     nxt = row.get("next") or {}
@@ -2209,14 +2220,16 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
         return None
     if check_local and row.get("path"):
         lkey = (row["path"], sha)
-        if local_cache is not None and lkey in local_cache:
+        has_push = any(is_verified_push(d) or (d.get("step") == "verified" and str(d.get("sig") or "").startswith("publish@")) for d in failed)
+        confirmed = False
+        if local_cache is not None and lkey in local_cache and not (has_push and not local_cache[lkey].get("ahead")):
             local = local_cache[lkey]
         else:
-            local = local_work(row.get("path"), sha)
+            local, confirmed = _local_work_checked(row["path"], sha or "")
             if local_cache is not None:
                 local_cache[lkey] = local
-        if not local.get("ahead") and os.path.isdir(str(row["path"])):
-            failed = [d for d in failed if not is_verified_push(d)]
+        if confirmed and has_push:
+            failed = [d for d in failed if not _is_resolved_push_attempt(d, local)]
             if not failed:
                 return None
     else:

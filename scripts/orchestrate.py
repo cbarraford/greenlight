@@ -318,15 +318,60 @@ def _verified_push_turn(r):
     verify = (r.get("mr") or {}).get("verify") or {}
     if verify.get("push"):
         return True
-    if verify.get("phase") == "fix" or fullsend.is_member(r) or not may_push(r):
+    if verify.get("phase") == "fix" or (fullsend.is_member(r) and not open_question(r)) or not may_push(r):
         return False
     ahead = local_ahead(r)
     return bool(ahead and ahead[1])
 
 
-def _verified_push_dispatch(d):
-    """True when dispatch record `d` was a push-only turn during step `verified`."""
-    return ws_state.is_verified_push(d)
+def _push_head_cleared(r):
+    """True only when git confirms zero commits ahead of the PR head (at or behind it).
+    Diverged branches, missing PR heads, and git errors return False (fail closed)."""
+    path, sha = r.get("path"), (r.get("mr") or {}).get("sha")
+    if not path or not sha or not os.path.isdir(path):
+        return False
+    import local_gates  # noqa: PLC0415
+    out = local_gates._git(path, "rev-list", "--count", f"{sha}..HEAD")
+    return out is not None and out.strip() == "0"
+
+
+def _push_pr_sha(d):
+    _, _, at = str(d.get("sig") or "").partition("@")
+    return at.split(":", 1)[1] if ":" in at else at
+
+
+def _same_sha(a, b):
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
+def _legacy_push_only_fork(card, key):
+    """True when `key` is a `verified@<sha>` fork whose recorded dispatches at that key are all legacy `role='push'`."""
+    if not key.startswith("verified@") or key not in (card.get("forks") or {}):
+        return False
+    prior = [d for d in card.get("dispatches") or [] if d.get("sig") == key]
+    return bool(prior) and all(d.get("role") == "push" for d in prior)
+
+
+def legacy_push_fork_key(card, s, pr_sha=""):
+    """When `s` is a `verified-push@` turn and `card` holds a legacy `verified@<pr>` push fork, return that key."""
+    if not (s.startswith("verified-push@") and pr_sha):
+        return None
+    legacy = f"verified@{pr_sha}"
+    return legacy if _legacy_push_only_fork(card, legacy) else None
+
+
+def fork_entry(r, card, *, s=None):
+    """Return `(fork_key, verdict)` for row `r`, falling back to a legacy `verified@<pr>` push fork while ahead."""
+    forks = card.get("forks") if isinstance(card, dict) else None
+    if not isinstance(forks, dict) or not forks:
+        return None, None
+    cur = sig(r) if s is None else s
+    if cur in forks:
+        return cur, forks[cur]
+    pr_sha = (r.get("mr") or {}).get("sha") or ""
+    if legacy := legacy_push_fork_key(card, cur, pr_sha):
+        return legacy, forks[legacy]
+    return None, None
 
 
 def _same_situation(d, s, pr_sha=""):
@@ -341,20 +386,28 @@ def _same_situation(d, s, pr_sha=""):
     return not (s.startswith("verified@") and d.get("role") == "push")
 
 
-def _dispatch_moved_on(d, r, dispatches, *, ahead=_UNSET):
-    """Whether dispatch `d` moved on or had its push precondition resolved (commit landed or dropped)."""
+def _dispatch_moved_on(d, r, dispatches, *, cleared=_UNSET):
+    """Whether dispatch `d` moved on or had its push precondition resolved (commit landed or confirmed dropped)."""
     if ws_state.moved_on(d, r, dispatches):
         return True
-    if _verified_push_dispatch(d):
-        if ((r.get("mr") or {}).get("verify") or {}).get("push"):
-            return False
+    if ws_state.is_verified_push(d):
         if not may_push(r):
             return True
-        cur_ahead = local_ahead(r) if ahead is _UNSET else ahead
-        return not cur_ahead
+        return _push_head_cleared(r) if cleared is _UNSET else bool(cleared)
     if str(d.get("sig") or "").startswith("publish@") and d.get("step") == "verified" and fullsend.is_member(r):
         return fullsend.relation(r) in ("synchronized", "behind")
     return False
+
+
+def _verified_push_drifted(r, a):
+    """True when a verified turn's local-push state changed between plan() and act_one()."""
+    if a.get("publish") or a.get("repair_push") or (r.get("next") or {}).get("step") != "verified":
+        return False
+    planned = str(a.get("sig") or "")
+    live = sig(r)
+    if (planned.startswith("verified-push@") or live.startswith("verified-push@")) and live != planned:
+        return True
+    return bool(fullsend.is_member(r) and not open_question(r) and may_push(r) and local_ahead(r))
 
 
 def sig(r):
@@ -394,7 +447,9 @@ def ci_superseded(r, f, records):
     return bool((c := ci_jobs(r)) and c != f["ci"])  # f is keyed by sig(r): a ci_green verdict
 
 
-def fork_superseded(r, f, records, *, allow_conflict_reset=True):
+def fork_superseded(r, f, records, *, allow_conflict_reset=True, card=None, s=None):
+    if f and card and s and _legacy_push_only_fork(card, s) and _push_head_cleared(r):
+        return True
     if f and f.get("conflict_target") and _conflict_turn(r) and fullsend.is_member(r):
         if not allow_conflict_reset:
             return False
@@ -408,10 +463,13 @@ def drop_superseded(r, s, f, card):
     answered its question since the tick read the journal (checked after the close, which never closes an answered one), the card changed,
     or a write failed."""
     try:
+        legacy_push = _legacy_push_only_fork(card, s) and _push_head_cleared(r)
         if f.get("ping_key") in greenlight.pinged():
-            reason = "the conflict target changed" if f.get("conflict_target") else "the CI run it asked about was re-run and failed again: a new situation"
+            reason = ("the unpushed commit was dropped; ready to verify" if legacy_push else
+                      "the conflict target changed" if f.get("conflict_target") else
+                      "the CI run it asked about was re-run and failed again: a new situation")
             greenlight.resolve(f["ping_key"], reason)
-        if _human_verdict(f, ws_state.decision_records()):
+        if not legacy_push and _human_verdict(f, ws_state.decision_records()):
             return False
         return set_fork(r["card"], s, None, ws_state.fork_token(card))
     except Exception:  # noqa: BLE001 - the outbox or the card couldn't be written: the verdict stays, so the next tick retries
@@ -422,9 +480,10 @@ def keyed(rows, migrate=True):
     return ws_state.keyed(rows, migrate=migrate)
 
 
-def fork(r, card):
+def fork(r, card, *, s=None):
     """Why this dispatch needs judgment, or None when it's mechanical."""
-    s, step = sig(r), r["next"]["step"]
+    s = sig(r) if s is None else s
+    step = r["next"]["step"]
     pr_sha = (r.get("mr") or {}).get("sha") or ""
     ci = ci_mark(r).get("ci")
     # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
@@ -435,8 +494,16 @@ def fork(r, card):
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
     if same:
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
-    ahead = local_ahead(r) if step == "verified" and any(_verified_push_dispatch(d) for d in card["dispatches"]) else _UNSET
-    if sum(d.get("step") == step and not _dispatch_moved_on(d, r, card["dispatches"], ahead=ahead)
+    has_vpush = step == "verified" and any(ws_state.is_verified_push(d) for d in card["dispatches"])
+    cleared = _push_head_cleared(r) if has_vpush else _UNSET
+    if has_vpush and not s.startswith("verified-push@") and may_push(r) and not cleared:
+        stuck_push = [d for d in card["dispatches"]
+                      if ws_state.is_verified_push(d) and _same_sha(_push_pr_sha(d), pr_sha)
+                      and not ws_state.moved_on(d, r, card["dispatches"])
+                      and not ws_state.died_on_quota(d, r, card["dispatches"])]
+        if stuck_push:
+            return f"a {stuck_push[0]['agent']} dispatch for this same situation ({stuck_push[0]['sig']}) didn't move it"
+    if sum(d.get("step") == step and not _dispatch_moved_on(d, r, card["dispatches"], cleared=cleared)
            and not ws_state.died_on_quota(d, r, card["dispatches"])
            for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
         return f"{MAX_SAME_STEP - 1} dispatches for step {step} haven't passed it"
@@ -1918,8 +1985,18 @@ def parked(r, cards, records):
             and (hold["sha"], hold.get("target")) == (mr.get("sha"), mr.get("target_branch"))
             and _review_plan({**r, "_deferred": ""}, card, hold["sha"], hold.get("target"), records)["do"] == "skip"):
         return True
-    v = (card.get("forks") or {}).get(sig(r)) or {}
-    if not (v.get("done") and v.get("choice") == FORK[-1]):
+    forks = card.get("forks") or {}
+    if not forks:
+        return False
+    s = sig(r)
+    fork_key, v = fork_entry(r, card, s=s)
+    if not v and fullsend.is_member(r) and s.startswith("verified-push@"):
+        legacy = f"verified@{mr.get('sha') or ''}"
+        if legacy in forks:
+            fork_key, v = legacy, forks[legacy]
+    if not (v and v.get("done") and v.get("choice") == FORK[-1]):
+        return False
+    if fork_superseded(r, v, records, card=card, s=fork_key):
         return False
     answered = fork_answer(v, records)
     return (not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
@@ -2024,7 +2101,8 @@ def _before_nonagent(r, card, nxt, records):
 
 def _plan_nonagent(r, card, nxt, records):
     """Plan a non-agent step: check awaiting-nonagent interrupted forks and mechanical greenlight cmds."""
-    prior_question = card.get("forks", {}).get(sig(r)) or {}
+    forks = card.get("forks") or {}
+    prior_question = forks.get(sig(r)) or {} if forks else {}
     if prior_question.get("awaiting_nonagent"):
         if records is None:
             records = ws_state.decision_records()
@@ -2053,7 +2131,7 @@ def _plan_nonagent(r, card, nxt, records):
 
 def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation):
     """Resolve a non-mechanical agent fork via cached verdict, user answer, full-send rejudge, or decide_choice."""
-    cached = card["forks"].get(s)
+    _, cached = fork_entry(r, card, s=s)
     if cached and cached.get("ping_key") and records is None:
         records = ws_state.decision_records()
     if cached and cached.get("ping_key"):
@@ -2181,14 +2259,17 @@ def _emit_quota_handoff(r, name, to_agent, outcome, *, reason="rate_limit", mode
 
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
-    s, why = sig(r), fork(r, card)
+    s = sig(r)
+    why = fork(r, card, s=s)
     attempts = _attempts(r, card, s, generation)
-    if (f := card["forks"].get(s)) and (generation or f.get("ci")) and f.get("ping_key") and records is None:
+    fork_key, f = fork_entry(r, card, s=s)
+    if f and (generation or f.get("ci")) and f.get("ping_key") and records is None:
         records = ws_state.decision_records()
-    if fork_superseded(r, f, records or [], allow_conflict_reset=attempts < MAX_AUTO_ATTEMPTS):
-        if judge and not drop_superseded(r, s, f, card):
+    if f and fork_superseded(r, f, records or [], allow_conflict_reset=attempts < MAX_AUTO_ATTEMPTS, card=card, s=fork_key):
+        if judge and not drop_superseded(r, fork_key, f, card):
             return {"do": "skip", "why": "the prior decision changed or could not be retired, check again next tick"}, False, records
-        card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != s}}
+        card = {**card, "forks": {k: v for k, v in card["forks"].items() if k != fork_key}}
+        fork_key, f = fork_entry(r, card, s=s)
     if pending := next((d for d in card["dispatches"] if d.get("pending")), None):
         return _plan_pending_interrupted(r, card, pending), False, records
     if (hpane := _handoff_pane_key(r)) and any(
@@ -2229,11 +2310,11 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     token_switch = (
         latest and "out of tokens" in nxt["action"] and nxt.get("agent")
         and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if _same_situation(d, s, pr_sha)}
-        and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1])
+        and not (f and f["choice"] == FORK[-1])
     )
     if token_switch and attempts < MAX_AUTO_ATTEMPTS:
         return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
-    if not why and (card["forks"].get(s) or attempts):
+    if not why and (f or attempts):
         why = "an earlier verdict for this situation is still in effect"
     if not why:
         return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
@@ -2370,6 +2451,8 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                 c["steward_last_agent_state"] = "working"
             if verdict:
                 c["forks"][s] = verdict | {"done": True}
+                if legacy := legacy_push_fork_key(c, s, (r.get("mr") or {}).get("sha") or ""):
+                    c["forks"].pop(legacy, None)
         else:
             return False  # assignment changed while Orca was accepting the launch
         ws_state.save(c)
@@ -3910,6 +3993,8 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         if rate_limit_handoff:
             _emit_quota_handoff(r, name, r["next"].get("agent"), "stale_skipped")
         return err_out
+    if v and _verified_push_drifted(r, a):
+        return [f"left {name}: local commits changed since scan; dispatch needs a fresh plan"]
     if v and v.get("dial_released"):
         expected = ws_state.fork_token(cards[key]) if key in cards else None
         if expected is not None and ws_state.fork_token(ws_state.load(key)) != expected:
@@ -3949,11 +4034,13 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
         return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, None, [], supersede_peers, peers)
     if a.get("generation") and _conflict_turn(r) and fullsend.relation(r) not in ("synchronized", "behind"):
         return [f"left {name}: local work changed before conflict recovery"]
+    if _verified_push_drifted(r, a):
+        return [f"left {name}: local commits changed since scan; dispatch needs a fresh plan"]
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
         return early
-    if not v and (dispatch_role(r) == "push") != str(a.get("sig") or "").startswith("verified-push@"):
-        a = {**a, "sig": sig(r)}
+    if dispatch_role(r) == "push" and sig(r) != str(a.get("sig") or ""):
+        return [f"left {name}: local commits changed since scan; dispatch needs a fresh plan"]
     if handoff_pane:
         r = {**r, "_handoff_pane": handoff_pane}
     return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers)
