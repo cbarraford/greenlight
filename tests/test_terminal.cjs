@@ -2444,7 +2444,7 @@ test("tab icon: Claude's ✳ title, tmux's ⌬ for codex (not shown in the name)
   assert.equal((await lastSave(page)).tabs[0].manual, true);
 });
 
-test("alerts: Claude's spinner line going away in a tab you're not on marks it Finished and says nothing", async page => {
+test("alerts: Claude's spinner line going away in a tab you're not on marks it Finished and says nothing; read as a question, one toast whose Show opens it", async page => {
   const id = (await posts(page, "open"))[0].id, feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [id, s]);
   await page.evaluate(() => newTab()); await page.waitForTimeout(200);
   await feed("\x1b]0;✳ Fix it\x07\r\n❯ Write a poem… (2 lines)\r\n"); await page.waitForTimeout(700);
@@ -2459,6 +2459,19 @@ test("alerts: Claude's spinner line going away in a tab you're not on marks it F
   assert.deepEqual(await page.evaluate(id => [panes.get(id).bell, panes.get(id).why], id), [true, "Finished"], "its tab says so");
   assert.equal((await page.textContent("#shead .wait")).trim(), "1");
   assert.equal((await posts(page, "notify")).length, 0); assert.ok(await page.$eval("#toast", t => t.hidden), "no toast either");
+  // the same turn end read as a question: the window has focus, so a toast, not a notification, and its Show goes to that tab
+  await page.click("#shead .wait"); assert.equal(await page.evaluate(() => cur.focus.id), id);
+  assert.ok(await page.$eval("#shead .wait", w => w.hidden), "visited: nothing waits");
+  await page.evaluate(() => newTab()); await page.waitForTimeout(200);
+  await feed("✶\x1b[CSkedaddling…\r\n"); await page.waitForTimeout(700);
+  await feed("\x1b[1A\x1b[2K✻ Churned for 3s · done\r\n"); await page.waitForTimeout(1100);
+  assert.equal((await posts(page, "turn")).length, 2);
+  await page.evaluate(s => term.turn({session: s, state: "waiting_for_user", prob: 0.9}), ask.session); await page.waitForTimeout(100);
+  assert.equal((await posts(page, "notify")).length, 0, "the window has focus: a toast, not a notification");
+  assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent + "|" + t.querySelector("button").textContent), "Local is asking a question|Show");
+  assert.equal((await page.textContent("#shead .wait")).trim(), "1");
+  await page.click("#toast button:has-text('Show')");
+  assert.equal(await page.evaluate(() => cur.focus.id), id, "Show opens the tab that asks");
 });
 
 test("alerts: finished and says are silent, focused or not; an agent that can't go on right after still notifies, once", async page => {
@@ -2764,8 +2777,8 @@ test("alerts: restored background tabs fire finished and waiting alerts from bac
   assert.deepEqual(asks1.map(a => a.session), ["mc-bg-work"], "saved working pane that finished triggers turn check at restore");
   await page.evaluate(() => term.turn({session: "mc-bg-work", state: "finished", prob: 0.9}));
   assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent), "", "finished: no toast");
-  const bells = () => page.evaluate(() => [...panes.values()].filter(p => p.bell && p.why === "Finished").length);
-  assert.equal(await bells(), 1);
+  const marked = async () => [(await page.textContent("#shead .wait")).trim(), await page.evaluate(() => [...panes.values()].filter(p => p.bell).map(p => [p.session, p.why]))];
+  assert.deepEqual(await marked(), ["1", [["mc-bg-work", "Finished"]]], "the header counts it");
   // repeated done polls do not re-trigger turn or ping
   await page.evaluate(t => term.workspaces({trees: t, panes: {
     "mc-bg-work": {state: "done", title: "✳ Fix login"},
@@ -2774,7 +2787,8 @@ test("alerts: restored background tabs fire finished and waiting alerts from bac
   const asks2 = await posts(page, "turn");
   assert.deepEqual(asks2.map(a => a.session), ["mc-bg-work", "mc-bg-other"], "working -> done on background tab triggers turn once; done -> done does not");
   await page.evaluate(() => term.turn({session: "mc-bg-other", state: "finished", prob: 0.9}));
-  assert.equal(await bells(), 2);
+  assert.deepEqual(await marked(), ["2", [["mc-bg-work", "Finished"], ["mc-bg-other", "Finished"]]]);
+  assert.equal((await posts(page, "notify")).length, 0, "and nothing pops up");
   // waiting state pings once and does not repeat on subsequent polls
   await page.evaluate(t => term.workspaces({trees: t, panes: {"mc-bg-other": {state: "waiting", title: "✳ Review PR"}}}), TREES.trees);
   await page.evaluate(() => { const p = [...panes.values()].find(x => x.session === "mc-bg-other"); p.bell = false; pinged.clear(); render() });
@@ -2801,7 +2815,7 @@ test("alerts: with greenlight on a server, a restored @local background tab is d
   assert.deepEqual(mac, ["idle", true, "Asking"], "the Mac's reading labels the alert");
   assert.equal(await page.evaluate(() => [...panes.values()].find(x => x.session === "mc-mini-bg").st), "work", "another host's pane: no backend state applies");
   await page.evaluate(() => term.turn({session: "mc-host-bg", state: "finished", prob: 0.9}));
-  assert.equal(await page.evaluate(() => [...panes.values()].filter(p => p.bell).length), 2);
+  assert.equal((await page.textContent("#shead .wait")).trim(), "2", "the header counts both");
   await page.close();
 });
 

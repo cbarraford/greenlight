@@ -3328,23 +3328,34 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.eval("dashboard", "dqClose(true)")
         print("ok  away hours: two held become one round-up at 08:00; clicking it opens the Decision Queue with them; the Desk one waits there unreplayed")
 
-        # #688: a scheduled Desk round fires silently; an older round banner still opens that round
+        # #688: a scheduled Desk round fires silently: Center's round line opens it, with its slot and settled count
+        for k in keys[:3]:  # their banners would hold that line
+            cli("resolve", k, "uitest done")
+        ui1.wait_for("dashboard", "!['away-one', 'away-two', 'away-three'].some(t => JSON.stringify(dqItems()).includes(t))", timeout=20)
         ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
         rs = ui1.action("deskRound", times=["04:00"], settled=2)
         pending = rs.get("pendingRound")
         assert rs["ok"] and pending and pending["slot"].endswith(" 04:00") and pending["settled"] == 2 and rs["lastBanner"] is None, rs
         st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
         assert st["flushed"] == 0 and st["lastBanner"] is None, f"a round posts no banner, then or later: {st}"
-        rb = {"pingKind": "round", "round": {"slot": pending["slot"], "settled": 2}}  # one still in Notification Center from before
+
+        def round_open(slot: str) -> str:
+            return (f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {json.dumps(slot)} && ui.dq.round.settled === 2 "
+                    "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')")
+
+        round_line = '.bar button.deskline[data-state="round"]'
         ui1.eval("dashboard", "ui.dq.open && dqClose(true)")
-        time.sleep(0.4)
-        assert ui1.action("bannerClick", info=rb)["ok"]
-        slot_js = json.dumps(pending["slot"])
-        ui1.wait_for("dashboard", f"ui.dq.open && ui.dq.round && ui.dq.round.slot === {slot_js} && ui.dq.round.settled === 2 "
-                     "&& (document.querySelector('#dq[data-mode=\"round\"] .dqm')?.textContent || '').includes('2 settled without you')",
-                     timeout=10)
+        ui1.wait_for("dashboard", f"(document.querySelector({json.dumps(round_line)})?.textContent || '').includes('04:00 round')", timeout=10)
+        assert ui1.native_click("dashboard", round_line)["ok"]
+        ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        print("ok  away hours: a scheduled round posts no banner; clicking an older one opens #dq on that round with settled=2")
+        # a round banner posted before this change can still sit in Notification Center: its click opens its own round
+        older = pending["slot"].replace(" 04:00", " 03:30")
+        time.sleep(0.4)
+        assert ui1.action("bannerClick", info={"pingKind": "round", "round": {"slot": older, "settled": 2}})["ok"]
+        ui1.wait_for("dashboard", round_open(older), timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        print("ok  away hours: a scheduled round posts no banner; a real click on Center's round line opens #dq on it with settled=2, as an older banner does")
     finally:
         for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
             try:
