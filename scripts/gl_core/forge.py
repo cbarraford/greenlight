@@ -281,7 +281,29 @@ def gl_mr_subfetches(project: str, base: str, mr: dict[str, Any], *, gl: Any) ->
     return res, need_failed, need_checks
 
 
-def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str) -> None:
+def _blocker_project(b_mr: dict[str, Any], mr: dict[str, Any], project: str) -> str:
+    """Project path of a GitLab blocking MR: same project when project_ids match, else references/web_url."""
+    b_pid, m_pid = b_mr.get("project_id"), mr.get("project_id")
+    if b_pid is not None and m_pid is not None and b_pid == m_pid:
+        return project
+    refs = b_mr.get("references")
+    if isinstance(refs, dict) and isinstance(refs.get("full"), str) and "!" in refs["full"]:
+        return refs["full"].rsplit("!", 1)[0]
+    url = b_mr.get("web_url")
+    if isinstance(url, str) and "/-/merge_requests/" in url:
+        head = url.split("/-/merge_requests/", 1)[0]
+        if "://" in head:
+            _, _, rest = head.partition("://")
+            if "/" in rest:
+                return rest.split("/", 1)[1]
+    if b_pid is not None and m_pid is not None and b_pid != m_pid:
+        return ""
+    return project
+
+
+def _apply_gl_subfetches(
+    mr: dict[str, Any], res: dict[str, Any], need_failed: bool, need_checks: bool, me: str, project: str = "",
+) -> None:
     mr["_discussions"] = res["discussions"]
     ap = res["approvals"]
     mr["_approved_by"] = [a["user"]["username"] for a in ap.get("approved_by", [])]
@@ -306,9 +328,15 @@ def _apply_gl_subfetches(mr: dict[str, Any], res: dict[str, Any], need_failed: b
             for j in res["failed_jobs"] if not j.get("allow_failure")
         ]
     if "blocks" in res:
-        mr["_blocked_by"] = [
-            b["blocking_merge_request"]["iid"] for b in res["blocks"]
-            if b["blocking_merge_request"]["state"] == "opened"
+        open_blocks = [
+            bmr for b in res["blocks"]
+            if isinstance(b, dict) and isinstance(bmr := b.get("blocking_merge_request"), dict)
+            and bmr.get("state") == "opened" and bmr.get("iid") is not None
+        ]
+        mr["_blocked_by"] = [bmr["iid"] for bmr in open_blocks]
+        mr["_blocked_by_refs"] = [
+            [proj, bmr["iid"]] for bmr in open_blocks
+            if (proj := _blocker_project(bmr, mr, project))
         ]
 
 
@@ -319,7 +347,7 @@ def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dic
     mr = gl.gl(base)
     if mr["state"] == "opened":
         res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
-        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me())
+        _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me(), project=project)
     return mr
 
 

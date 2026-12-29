@@ -558,6 +558,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_api.py` | opt-in server for the iPhone app: pair and revoke phones, open questions out, answers in, on loopback behind `tailscale serve` (`check`, `pair`, `revoke`, `install`; see [docs/iphone.md](docs/iphone.md)) |
 | `scripts/phone_answers.py` | what a paired phone may see and answer; merges, sign-offs, promotions, verdicts and trust stay on the Mac |
 | `scripts/phone_push.py` | tells paired phones, straight through Apple's push service, that a question holds you up or has closed; no question text in the push |
+| `scripts/attention.py` | the one rule for when a question interrupts you: work is stuck behind it, or all full-send work has stopped |
 | `scripts/away.py` | your away hours, shared by the Mac app, every host and the phone |
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
 | `scripts/phone_runway.py` | the phone's Runway: Chief's tracks over five stages, recent step moves, and merged changes with recorded proof |
