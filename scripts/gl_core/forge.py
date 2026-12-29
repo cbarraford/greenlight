@@ -343,7 +343,11 @@ def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dic
     base = f"projects/{gl.pid(project)}/merge_requests/{iid}"
     mr = gl.gl(base)
     if mr["state"] == "opened":
-        res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
+        try:
+            res, need_failed, need_checks = gl_mr_subfetches(project, base, mr, gl=gl)
+        except Exception as e:
+            e._gl_subfetch = True  # type: ignore[attr-defined]
+            raise
         _apply_gl_subfetches(mr, res, need_failed, need_checks, gl._me(), project=project)
     return mr
 
@@ -518,14 +522,24 @@ class MrCache:
                 os.replace(tmp, self.file)
 
 
-def cached_mr_details(project: str, iid: Any, forge: str, listed: Any, cache: Any, *, mr_details_fn: Any) -> dict[str, Any]:
+def cached_mr_details(
+    project: str,
+    iid: Any,
+    forge: str,
+    listed: Any,
+    cache: Any,
+    *,
+    mr_details_fn: Any,
+    full: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     fp = mr_fingerprint(listed) if cache is not None else None
     if cache is not None and listed is None and forge == "github":
         fp = MERGED_FP
-    full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
+    listed_full = listed.pop("_full", None) if isinstance(listed, dict) else None  # strip one-workspace pre-fetched PR from listing row
+    pre = listed_full or full
     if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
         return hit
-    mr = full or mr_details_fn(project, iid, forge)
+    mr = pre or mr_details_fn(project, iid, forge)
     if cache is not None and fp and (fp != MERGED_FP or mr.get("state") == "merged"):
         cache.put(forge, project, iid, fp, mr)
     return mr

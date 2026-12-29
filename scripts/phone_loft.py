@@ -308,18 +308,23 @@ def loft(snap: dict[str, Any], questions: list[dict[str, Any]], now: float | Non
             "shipped": sorted(shipped.values(), key=lambda s: -s["at"])[:8], "decided": sorted(decided, key=lambda d: -d["at"]), "confidence": fullsend.confidence_info()["zone"]}
 
 
-_lock = threading.Lock()
+_lock = threading.Lock()  # held while a snapshot is built
 _last: tuple[float, dict[str, Any]] = (0, {})
 
 
 def board() -> dict[str, Any]:
-    """The board's snapshot, at most FRESH_SECS old. It reads the worktrees and their terminals, so requests take turns."""
+    """The board's snapshot, FRESH_SECS old, or older while the next one is built: it reads the worktrees and their terminals, which can
+    take many seconds, and only one request does that. The very first ones wait for it."""
     global _last  # noqa: PLW0603
-    with _lock:
+    if not _lock.acquire(blocking=not _last[1]):
+        return _last[1]
+    try:
         if not _last[1] or time.monotonic() - _last[0] > FRESH_SECS:
             with usage.nonblocking():  # an agent's usage is fetched beside it, never waited for
                 _last = (time.monotonic(), snapshot())
         return _last[1]
+    finally:
+        _lock.release()
 
 
 def current() -> dict[str, Any]:

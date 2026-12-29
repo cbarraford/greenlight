@@ -1918,3 +1918,14 @@ def test_a_reused_name_or_a_strangers_fork_never_deletes_the_workspace(gl_home, 
     assert "#7" not in verdict({**pr, "ended_at": later, "strangers": True})
     assert "#7" in verdict({**pr, "sha": tip, "state": "open", "strangers": True})  # its head is checked out here
     assert "#7" in verdict({**pr, "ended_at": old}, linkedPR=7)
+
+
+def test_branch_listing_spares_only_live_open_detail(gl_home, monkeypatch):
+    world = World([_mr(1), _mr(2, "opened", author="peer")])
+    monkeypatch.setattr(cleanup, "run", world.run)
+    monkeypatch.setattr(cleanup.blocking, "cached", dict)
+    assert _repo().mrs("b", [1, 2])[0]["state"] == "open"
+    calls = [cmd[-1] for cmd in world.calls]
+    assert len(calls) == 3 and calls[1].endswith("/1") and calls[2].endswith("/2/approvals")
+    world.approvals[2] = [cleanup.ME]
+    assert _repo().mrs("b", [2])[0]["state"] == "approved by me"

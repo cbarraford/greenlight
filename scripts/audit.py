@@ -60,6 +60,7 @@ from urllib.parse import quote, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bins  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl.redaction import (  # noqa: E402
     CLIPPED_CREDENTIAL_RE,
     EMAIL_RE as EMAIL_RE,
@@ -632,7 +633,10 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
         return {"ok": False, "failed": [], "checks": {}, "error": "unclosed private-key marker: cannot safely audit"}
     t = cfg()["threshold"]
     qs, ev = _contract_questions(checks, goal=goal, diff=diff, safe_old_diff=safe_old_diff, replies=replies, outbound=outbound)
-    ans = ask(state, qs)
+    # The push gate and the merge audit judge one goal and diff, so they share decide's cached answer: the questions hold both.
+    # SafeToPublish is asked in calls of its own (ALONE), on each one's own outbound text. A refresh ("retry") asks anew.
+    shared = checks == MERGE_CHECKS and state.get("action") in ("push", "merge") and "retry" not in state
+    ans = ask({"cwd": state.get("cwd"), "action": "branch"} if shared else state, qs)
     scope = _scope_review(state, qs, ans, t, full_send, enabled=scope_review)
     failed = []
     for k, r in ans.items():
@@ -1983,6 +1987,9 @@ def _checked_merge_peer_hold(forge, project, iid):
 def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     """Run the forge merge only while its head, target and target commit still match the audited pair and card baseline."""
     import greenlight  # noqa: PLC0415
+    if phone_origin.here():
+        print(f"AUDIT ERROR {phone_origin.WHY}")
+        return 4
     repo_ref = greenlight.forge_repo(project)
     valid = (["gh", "pr", "merge", str(iid), "-R", repo_ref] if forge == "github" else
              ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"])

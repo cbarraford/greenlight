@@ -46,6 +46,7 @@ def srv(home):
     s = phone_api.Server(0)
     threading.Thread(target=s.serve_forever, args=(0.01,), daemon=True).start()
     yield s
+    s.stopped.set()
     s.shutdown()
     s.server_close()
 
@@ -507,8 +508,10 @@ def act(aid, label, say="Go."):
     ("trust", act("o0", "Yes")), ("trust-prompt", act("o0", "Yes")), ("brand-new-kind", act("tell", "Retry it")), (None, act("tell", "Retry it")),
     ("verified", act("accept", "It's fine")), ("agent-stuck", act("made-up", "Go")), ("agent-stuck", act("tell", "Merge it")),
     ("agent-stuck", act("tell", "Approve it")), ("agent-stuck", act("tell", "Trust this folder")),
+    ("agent-stuck", act("tell", "Land it")), ("asked", act("o0", "Push it to main")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr merge 1")), ("agent-stuck", act("tell", "Finish", "Then merge the PR.")),
     ("agent-stuck", act("tell", "Finish", "Push with --no-verify")),
+    ("agent-stuck", act("tell", "Finish", "Push it to main")),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 --approve")),
     ("agent-stuck", act("tell", "Finish", 'Run gh pr review 1 --body "Looks good, thanks" --approve')),
     ("agent-stuck", act("tell", "Finish", "Run gh pr review 1 -a")),
@@ -565,10 +568,13 @@ def test_merge_step_stays_on_mac(srv):
 
 
 def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
-    q, token = ask(), paired(srv)
+    """What Chief may act on goes to Chief (below). A question about money never does, however the answer would be carried out."""
+    q, token = ask(question="Pay $10 for more runs, or try the job again?"), paired(srv)
     shown = listed(srv, token)[0]
     assert shown["typed_held"] == phone_answers.NEEDS_CHIEF
+    assert phone_answers.NEEDS_CHIEF != phone_answers.ON_MAC
     assert send(srv, token, shown, "Do something else").code == 403
+    assert send(srv, token, shown, "Do something else").doc["why"] == phone_answers.NEEDS_CHIEF
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
     assert send(srv, token, shown, "Retry it").doc["why"] == phone_answers.NEEDS_CHIEF
     assert rec_of(q["id"])["answer"] is None
@@ -577,13 +583,46 @@ def test_an_answer_chief_must_act_on_is_held_for_now(srv, monkeypatch):
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, False))
     r_race = send(srv, token, shown, "Retry it")
     assert (r_race.code, r_race.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
+    assert "chief" not in rec_of(q["id"])
+    assert r_race.doc["why"] == phone_answers.NEEDS_CHIEF
+    # Nor when it's back on by the time land() asks again: no tick was promised this answer
+    flips = iter([True, False])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, True))
+    again = send(srv, token, shown, "Retry it")
+    assert (again.code, again.doc["did"]) == (403, "held") and rec_of(q["id"])["answer"] is None
+    assert again.doc["why"] == phone_answers.NEEDS_CHIEF
+
+
+def test_an_answer_chief_must_act_on_is_recorded_for_chief(srv, monkeypatch):
+    token = paired(srv)
+
+    def asked(n):
+        q = ask(key=f"@t:{n}", question=f"The nightly job {n} failed three times. Run it again?")
+        return q, next(s for s in listed(srv, token) if s["id"] == q["id"])
+
+    def for_chief(q, r, answer):
+        assert (r.code, r.doc["did"]) == (200, "chief")
+        assert rec_of(q["id"])["chief"] == {"state": "waiting"} and rec_of(q["id"])["answer"] == answer
+    q, shown = asked(1)
+    assert shown["typed_held"] is None
+    for_chief(q, send(srv, token, shown, "Do something else"), "Do something else")
+    q, shown = asked(2)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    for_chief(q, send(srv, token, shown, "Retry it"), "Retry it")
+    # If orchestrator flips off between held() and land(), no tick would carry it out, so Chief does
+    q, shown = asked(3)
+    flips = iter([True, False])
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: next(flips, False))
+    for_chief(q, send(srv, token, shown, "Retry it"), "Retry it")
     # Answering while enabled, then retrying after orchestrator is disabled, still returns the 200 tick result
+    q, shown = asked(4)
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
     first = send(srv, token, shown, "Retry it")
     assert (first.code, first.doc["did"]) == (200, "tick")
     monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
     retry = send(srv, token, shown, "Retry it")
     assert (retry.code, retry.doc) == (first.code, first.doc)
+    assert "chief" not in rec_of(q["id"])
 
 
 # ---- off by default, and setup
@@ -663,6 +702,49 @@ def test_the_service_stops_when_turned_off_and_restarts_on_new_code(home, monkey
         else:
             stamp["v"] = ("a", 2)
         assert out.result(timeout=5) == code
+
+
+def test_the_service_reads_whether_it_is_on_once(home, monkeypatch):
+    """A second read could meet a file half written since the first."""
+    (home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "port": free_port()}}))
+    monkeypatch.setattr(phone_api, "get_section", lambda _: {})  # what a broken file reads as
+    monkeypatch.setattr(phone_api, "Server", lambda port: (_ for _ in ()).throw(InterruptedError(port)))
+    with pytest.raises(InterruptedError):
+        phone_api.serve(True)
+
+
+@pytest.mark.parametrize("broken", ["", "[]", '{"phone": {"ena', None])
+def test_a_config_caught_half_written_is_not_turning_it_off(home, monkeypatch, broken):
+    f = home / "config.json"
+    on = json.dumps({"phone": {"enabled": True, "port": free_port()}})
+
+    def damage():
+        f.unlink(missing_ok=True) if broken is None else f.write_text(broken)
+    monkeypatch.setattr(phone_api, "WATCH_SECS", 0.05)
+    monkeypatch.setattr(phone_api, "_code_stamp", lambda: ("a", 1))
+    damage()
+    with ThreadPoolExecutor(1) as pool:
+        out = pool.submit(phone_api.serve, True)  # it starts while the file is broken, and waits
+        time.sleep(0.2)
+        assert not out.done()
+        f.write_text(on)
+        time.sleep(0.3)
+        damage()
+        time.sleep(0.3)
+        assert not out.done()
+        f.write_text('{"phone": {"enabled": false}}')
+        assert out.result(timeout=5) == 0
+
+
+def test_installing_warns_about_what_would_break_later(tmp_path, monkeypatch):
+    script = tmp_path / "scripts" / "phone_api.py"
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(phone_api.shutil, "which", lambda name: "/bin/claude" if name == "claude" else None)
+    assert phone_api._install_warnings(script) == []
+    (tmp_path / ".git").rmdir()
+    (tmp_path / ".git").write_text("gitdir: x")
+    monkeypatch.setattr(phone_api.shutil, "which", lambda name: None)
+    assert len(phone_api._install_warnings(script)) == 2
 
 
 def test_foreground_serve_ignores_code_updates_and_code_stamp_tracks_nested_scripts(home, tmp_path, monkeypatch):
@@ -890,6 +972,7 @@ if __name__ == "__main__":
     out = {"ok": bool(os.environ.get("PASSES")), "log": "the.log", "result_bundle": os.environ.get("BUNDLE", ""), **json.loads(os.environ.get("RESULT", "{}"))}
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
+    SIM.with_name("argv").write_text(" ".join(sys.argv[1:]))
     if where := os.environ.get("GL_ENV"):
         Path(where).write_text(json.dumps([sys.argv, os.environ["TEST_RUNNER_GL_CONTROL"], os.environ["TEST_RUNNER_GL_CONTROL2"]]))
     SIM.write_text("booted")
@@ -904,7 +987,8 @@ def _fixture_checkout(tmp_path, **env):
     repo, co = Path(__file__).resolve().parent.parent, tmp_path / "checkout"
     for d in ("tests", "scripts", "ios", "bin", "../temp"):
         (co / d).mkdir(parents=True)
-    shutil.copy(repo / "tests/ios_fixture.py", co / "tests")
+    for f in ("ios_fixture.py", "chief_standin.py", "voice_standin.py"):
+        shutil.copy(repo / "tests" / f, co / "tests")
     for f in (repo / "scripts").iterdir():
         if f.name not in ("ios.py", "__pycache__"):
             (co / "scripts" / f.name).symlink_to(f)
@@ -958,6 +1042,73 @@ def test_ios_fixture_cleans_up_when_it_is_killed(tmp_path, how):
         _eventually(lambda pid=pid: not _running(pid))
 
 
+def test_ios_fixture_keeps_its_folder_until_its_hosts_have_ended(tmp_path):
+    """They outlive a run that is killed alone, and write in it as they stop: a file put there while it was being deleted left it behind."""
+    co, env = _fixture_checkout(tmp_path)
+    p = subprocess.Popen([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, start_new_session=True)
+    try:
+        _eventually((tmp_path / "simulator").exists)
+        os.killpg(p.pid, signal.SIGSTOP)  # the hosts are slow to end
+        p.kill()
+        p.wait(30)
+        _eventually((tmp_path / "deleted").exists)  # the simulator doesn't wait for them
+        time.sleep(1)
+        [folder] = (tmp_path / "temp").glob("gl-phone-*")
+        assert {"studio", "mini"} <= {f.name for f in (folder / "0").iterdir()}
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+        with contextlib.suppress(FileNotFoundError):
+            for pid in map(int, (tmp_path / "pids").read_text().split()):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+    _eventually(lambda: not folder.exists(), 10)  # less than the cleanup waits for a host that hangs
+
+
+@pytest.mark.parametrize("host", ["busy(60)", "atexit.register(busy, 60)"], ids=["starting", "stopping"])
+def test_ios_fixture_ends_when_stopped_while_a_host_is_busy(tmp_path, host):
+    """The run waits for the cleanup, which waits for the hosts: one the run forgot to stop would wait for the run."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    with (co / "tests/voice_standin.py").open("a") as f:  # only a host loads it
+        f.write(f"""
+import atexit, os, sys, time
+from pathlib import Path
+def busy(secs):
+    Path(os.environ["SIM"]).with_name("busy").touch()
+    time.sleep(secs)
+if "studio" in sys.argv:
+    {host}
+""")
+    p = subprocess.Popen([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, start_new_session=True)
+    try:
+        _eventually((tmp_path / "busy").exists)
+        time.sleep(0.2)
+        p.terminate()
+        assert p.wait(20) == 128 + signal.SIGTERM
+        assert not list((tmp_path / "temp").glob("gl-phone-*"))
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid, signal.SIGKILL)
+
+
+def test_ios_fixture_ends_when_stopped_as_a_host_starts(tmp_path):
+    """The SIGTERM comes before the run has the host in hand."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    (co / "stopped.py").write_text("""
+import os, runpy, signal, subprocess
+class Popen(subprocess.Popen):
+    def __init__(self, args, **kw):
+        super().__init__(args, **kw)
+        if "--host-worker" in args:
+            os.kill(os.getpid(), signal.SIGTERM)
+subprocess.Popen = Popen
+runpy.run_path("tests/ios_fixture.py", run_name="__main__")
+""")
+    p = subprocess.run([sys.executable, "stopped.py"], cwd=co, env=env, capture_output=True, text=True, check=False, timeout=20)
+    assert p.returncode == 128 + signal.SIGTERM, p.stderr
+    assert (tmp_path / "cleaned").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
+
+
 @pytest.mark.parametrize("passes", ["", "1"])
 def test_ios_fixture_reports_a_run_whose_shots_cant_be_read(tmp_path, passes):
     bundle = tmp_path / "run.xcresult"
@@ -992,6 +1143,12 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
     (co / "bin/xcrun").write_text(f"#!/bin/sh\n{xcrun}\n")
     p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--shots", str(tmp_path / "shots")], cwd=co, env=env, capture_output=True, text=True, check=False)
     assert p.returncode == 1 and '"log": "the.log"' in p.stdout and f"iPhone tests failed: {said}" in p.stderr
+
+
+def test_ios_fixture_gives_one_stuck_test_its_own_limit(tmp_path):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
+    subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, check=False)
+    assert "--each-test-secs 1200 --suite-secs 10800" in (tmp_path / "argv").read_text()
 
 
 def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):

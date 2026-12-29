@@ -63,6 +63,7 @@ import bins  # noqa: E402
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl import config_store as _config_store, proc as _proc, repo_config as _repo_config  # noqa: E402
 from _gl import forge_limit  # noqa: E402
 from gl_core import (  # noqa: E402
@@ -175,6 +176,8 @@ OWNERS = _evaluator.OWNERS
 
 def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
     # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is tried `limit_tries` times
+    if phone_origin.held_run(cmd):
+        raise RuntimeError(phone_origin.WHY)
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
     if sub == "api" and "graphql" in cmd:
         sub = "graphql"  # GitHub counts these against another hourly allowance than the rest of `gh api`
@@ -941,6 +944,8 @@ def verify_triage(project, iid, sha, provable, rig_only=None):
 
 
 def verify_answer(project, iid, sha, act, by):
+    if act == "accept" and phone_origin.here():
+        return False
     return _verify_store.verify_answer(project, iid, sha, act, by, state=STATE, verifications_fn=verifications)
 
 
@@ -1178,8 +1183,8 @@ class MrCache(_forge.MrCache):
                     raise
 
 
-def cached_mr_details(project, iid, forge, listed, cache):
-    return _forge.cached_mr_details(project, iid, forge, listed, cache, mr_details_fn=mr_details)
+def cached_mr_details(project, iid, forge, listed, cache, full=None):
+    return _forge.cached_mr_details(project, iid, forge, listed, cache, mr_details_fn=mr_details, full=full)
 
 
 GH_PR_QUERY = _forge.GH_PR_QUERY
@@ -3313,7 +3318,7 @@ def _row_head_repo(r):
 class RowScanner:
     """Finds each row's MR (listing first, then per-branch lookups) and evaluates its next step. Thread-safe per row."""
 
-    def __init__(self, listing, cache, backfills, terminals, roster, save, prev_rows=None):
+    def __init__(self, listing, cache, backfills, terminals, roster, save, prev_rows=None, prefetched=None):
         self.open_by_branch, self.closes, self.milestones, self.listed = listing
         self.open_by_fork: dict[tuple[str, str, str], int] = {}
         self.closes_by_fork: dict[tuple[str, str, int], int] = {}
@@ -3328,6 +3333,7 @@ class RowScanner:
                 self.closes_by_fork.setdefault((proj, hr, i["number"]), pr["number"])
         self.cache, self.backfills, self.terminals, self.roster, self.save = cache, backfills, terminals, roster, save
         self.prev_rows = prev_rows or {}
+        self.prefetched = prefetched or {}
         self.looked_up = {}  # {(project, head_repo_lower, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
@@ -3442,7 +3448,18 @@ class RowScanner:
             iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r), head_repo=head_repo)
         if not iid:
             return None
-        mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
+        listed_row = self.listed.get((r["project"], iid))
+        pre = self.prefetched.get((r["project"], iid))
+        if pre is not None:
+            if listed_row is not None:
+                same = listed_row is pre or (
+                    (fp := mr_fingerprint(listed_row)) is not None and fp == mr_fingerprint(pre)
+                )
+            else:
+                same = pre.get("state") != "opened"
+            if not same:
+                pre = None
+        mr = cached_mr_details(r["project"], iid, r["forge"], listed_row, self.cache, full=pre)
         if by_name and not self.is_ours(r, mr, tracked):
             return None
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
@@ -3700,6 +3717,91 @@ def _own_open_pr(rows):
     return mr.get("iid") if mr.get("state") == "opened" else None
 
 
+def _gitlab_candidate_mr(r, prev_r):
+    """Candidate (iid, kind, upstream) for a single-workspace GitLab scan without listing the project.
+    Only bare `mr-N` review branches (not suffixed `mr-N-<slug>`) use the named shortcut, and only when no local
+    remote-tracking ref `origin/mr-N` exists (so a pushed branch opening its own MR falls back to the listing)."""
+    upstream, _ = lookup_branch(r)
+    if linked := r.get("linked_mr"):
+        return linked, "linked", upstream
+    prev_mr = prev_r.get("mr") or {}
+    if (prev_r.get("forge") == "gitlab" and prev_r.get("project") == r["project"]
+            and prev_r.get("branch") == r["branch"] and prev_mr.get("state") == "opened"
+            and type(prev_mr.get("iid")) is int and prev_mr.get("source_branch") == upstream):
+        return prev_mr["iid"], "branch", upstream
+    if named := re.fullmatch(r"mr-(\d+)", r["branch"]):
+        remote = r.get("_base_remote") or "origin"
+        pushed = bool(r.get("path") and os.path.isdir(r["path"])
+                      and ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{r['branch']}"))
+        if not pushed:
+            return int(named[1]), "named", upstream
+    comment = AFTER_RE.sub("", PAUSE_ON_MR_RE.sub("", r.get("comment") or ""))
+    if m := re.search(r"!(\d+)", comment):
+        return int(m[1]), "branch", upstream
+    return None, None, upstream
+
+
+def _has_stack_edge(project, iid):
+    """Whether stacks.json remembers `iid` as a child or parent in this GitLab project."""
+    stacks_mod = _mod("stacks")
+    edges = stacks_mod.load().get("edges") or {}
+    prefix = stacks_mod.key("gitlab", project, "")
+    return stacks_mod.key("gitlab", project, iid) in edges or any(
+        k.startswith(prefix) and e.get("parent") == iid for k, e in edges.items()
+    )
+
+
+def _targeted_gitlab_matches(r, mr, kind, upstream):
+    """True when `mr` can skip the project-wide open-MR listing without changing resolution (and is not stacked).
+    Known limit: an unpushed bare `mr-N` review branch accepts open `!N` until the next full scan if another MR
+    from `source_branch=mr-N` was opened elsewhere."""
+    opened = mr.get("state") == "opened"
+    if opened and mr.get("target_branch") != r["_base_branch"]:
+        return False
+    if kind == "linked":
+        return True
+    if not opened:
+        return False
+    if kind == "named":
+        return upstream == r["branch"] or (mr.get("source_branch") == upstream and not strangers_fork(mr))
+    return mr.get("source_branch") == upstream and not strangers_fork(mr)
+
+
+def _targeted_gitlab_listing(rows, previous):
+    """Targeted single-workspace GitLab fetch: skip `merge_requests?state=opened` when one MR answers safely.
+    Runs with strict=True semantics (outside RowScanner.one): forge failures (including MR subfetch 404s) propagate.
+    Returns `(listing_tuple_or_None, prefetched)`: when listing_tuple is None, `_scan` falls back to `list_projects`."""
+    if len(rows) != 1 or rows[0]["forge"] != "gitlab":
+        return None, {}
+    r = rows[0]
+    proj, prev_r = r["project"], previous.get(r["id"]) or {}
+    if not r.get("_base_branch") or prev_r.get("stack"):
+        return None, {}
+    iid, kind, upstream = _gitlab_candidate_mr(r, prev_r)
+    if not iid or _has_stack_edge(proj, iid):
+        return None, {}
+    try:
+        mr = mr_details(proj, iid, "gitlab")
+    except Exception as e:
+        if getattr(e, "_gl_class", None) == "not_found" and not getattr(e, "_gl_subfetch", False):
+            return None, {}  # gone repo (list_projects strict=True raises 404) or stale/bogus MR ref on a live repo
+        raise
+    prefetched = {(proj, iid): mr}
+    if not _targeted_gitlab_matches(r, mr, kind, upstream):
+        return None, prefetched
+    milestones: dict[str, Any] = {}
+    if ("milestone" in lifecycle(proj)[1] and mr.get("state") == "opened"
+            and not mr.get("milestone") and (mr.get("author") or {}).get("username") == _me()):
+        try:
+            milestones[proj] = release_milestone(proj, "gitlab")
+        except Exception:
+            milestones[proj] = None
+    opened = mr.get("state") == "opened"
+    ob = {(proj, mr["source_branch"]): iid} if opened and mr.get("source_branch") and not strangers_fork(mr) else {}
+    ls = {(proj, iid): mr} if opened else {}
+    return (ob, {}, milestones, ls, {}), prefetched
+
+
 def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
@@ -3727,16 +3829,22 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         if r.get("rebase"):
             _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
+    prev, prev_rows = _previous_scan()
     with diag.span("scan_phase", name="listings", one=only is not None):
-        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None,
-                                                                             own=_own_open_pr(rows) if only is not None else None)
+        targeted, prefetched = _targeted_gitlab_listing(rows, prev_rows) if only is not None else (None, {})
+        if targeted is not None:
+            open_by_branch, closes, milestones, listed, failed = targeted
+            scanned_pairs = set()
+        else:
+            open_by_branch, closes, milestones, listed, failed = list_projects(
+                pairs, notify=only is None, strict=only is not None, own=_own_open_pr(rows) if only is not None else None)
+            scanned_pairs = pairs
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     with diag.span("scan_phase", name="renew", one=only is not None):
         _forge.gh_renew(mr_cache, listed, gl=_SELF)
-    prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
-                         _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
-    scanner.stack_ctx = stack_context(listed, failed, pairs)
+                         _mod("lifestage").blocks(), save, prev_rows=prev_rows, prefetched=prefetched)  # blocks(): MRs someone is waiting on me for
+    scanner.stack_ctx = stack_context(listed, failed, scanned_pairs)  # a partial listing cannot prune other edges
     with diag.span("scan_phase", name="evaluate", one=only is not None):
         rows = _evaluate_rows(rows, prev_rows, failed, scanner) + local_rows
     hid = set()  # scratch rows hidden, not removed: never "removed" in the report
@@ -3956,7 +4064,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind in ("asked", "agent-stalled")))
     if q == "later":
         return None
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
@@ -4645,7 +4753,13 @@ def stuck_moot(key, rec, row, card):
         fork_sig, _ = _asked_fork(card, key)
         if fork_sig and "@" in fork_sig:
             import orchestrate  # noqa: PLC0415
-            moved = _moved_to(fork_sig, orchestrate.sig(row))
+            now_sig = orchestrate.sig(row)
+            if orchestrate.legacy_push_fork_cleared(row, card, fork_sig):
+                moved = "situation changed: unpushed commit resolved"
+            elif orchestrate.fork_entry(row, card, s=now_sig)[0] == fork_sig:
+                moved = ""
+            else:
+                moved = _moved_to(fork_sig, now_sig)
         else:
             moved = _moved_to(f"{rec.get('step') or ''}@{rec.get('sha') or ''}", f"{nxt.get('step') or ''}@{mr['sha']}")
     if key.endswith(":dirty-ahead"):
@@ -4996,7 +5110,9 @@ def asking_holds(rows):
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
             if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
-                v = card["forks"][orchestrate.sig(r)]
+                _, v = orchestrate.fork_entry(r, card)
+                if not v:
+                    continue
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}
                 left = decision.get("answered")
@@ -5041,12 +5157,12 @@ def _held_stuck_agent(row, card, records, steward=False):
     if ws_state.would_reset(card, row):
         return False
     forks = card.get("forks")
-    if not isinstance(forks, dict):
+    if not isinstance(forks, dict) or not forks:
         return False
-    cached = forks.get(orchestrate.sig(row))
+    fork_key, cached = orchestrate.fork_entry(row, card)
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
-    if orchestrate.fork_superseded(row, cached, records):
+    if orchestrate.fork_superseded(row, cached, records, card=card, s=fork_key):
         return False
     pkey = cached.get("ping_key")
     if not pkey:
@@ -5416,6 +5532,7 @@ def main():
     if cmd == "repos":  # greenlight.py repos [list | add <path>... | rm <path>...]: the native engine's repos.json
         sys.exit(repos_cli(sys.argv[2:]))
     if cmd == "signoff":  # greenlight.py signoff <project> <iid|@branch> <stage>: the user signed off a custom stage
+        phone_origin.refuse()
         _ensure_state_dir()
         with (STATE / "signoffs.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -5429,6 +5546,7 @@ def main():
             os.replace(tmp, STATE / "signoffs.json")
         return
     if cmd == "verify":  # greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> --sha S [--summary T] ...
+        phone_origin.refuse()
         verify_cli(sys.argv[2:])
         return
     if cmd == "ios":  # greenlight.py ios <doctor|inspect|new|bootstrap|sim|build|test|run|ui|snap|crashes|device|cleanup> ...
