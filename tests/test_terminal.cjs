@@ -2475,11 +2475,24 @@ test("alerts: finished and says are silent, focused or not; an agent that can't 
   await waiting(); assert.deepEqual(await kinds(), ["agent-waiting"], "the bell a silent finish left doesn't swallow it, nor does the 10 s limit");
   await feed("\x1b]9;still here\x07"); await waiting();
   assert.deepEqual(await kinds(), ["agent-waiting"], "told once: the same bell doesn't tell you again");
-  // a bare bell: this Mac's or the server's agent gets a reading that says which; another host's doesn't, so it still notifies
-  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = p.wait = false; pinged.clear() }, id);
-  await feed("\x1b]0;✳ Fix it\x07\x07".replace("✳", "\xe2\x9c\xb3")); assert.deepEqual(await kinds(), ["agent-waiting"], "a bell greenlight will read: silent");
+  // a bare bell on an idle pane: this Mac's or the server's agent asks for a turn reading (silent on finished, notifies on rate_limited); another host notifies right away
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = p.wait = false; p.st = "idle"; pinged.clear() }, id);
+  const turnsBefore = (await posts(page, "turn")).length;
+  await feed("\x1b]0;✳ Fix it\x07\x07".replace("✳", "\xe2\x9c\xb3"));
+  assert.deepEqual(await kinds(), ["agent-waiting"], "a bare bell greenlight will read stays silent until classified");
+  const turnsAfter = await posts(page, "turn");
+  assert.equal(turnsAfter.length, turnsBefore + 1, "an idle pane's bare bell requests a turn classification");
+  assert.equal(turnsAfter.at(-1).session, session);
+  await page.evaluate(s => term.turn({session: s, state: "rate_limited", prob: 0.9}), session);
+  assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting"], "rate-limited reading after an idle bare bell notifies");
+  // a throttled alert inside the 10 s window must not set p.told so a subsequent syncPanes waiting poll after 10 s still notifies
+  await page.evaluate(id => { const p = panes.get(id); p.bell = false; p.wait = false; pinged.set(id, Date.now()); ping(p, "is asking", "Q2", "Asking") }, id);
+  assert.equal(await page.evaluate(id => panes.get(id).told, id), false, "throttled alert leaves p.told false");
+  assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting"], "throttled alert did not notify");
+  await page.evaluate(([id, t, s]) => { pinged.set(id, Date.now() - 15e3); term.workspaces({trees: t, panes: {[s]: {state: "waiting", agent: "claude", msg: "Q2"}}}) }, [id, TREES.trees, session]);
+  assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting"], "after throttle expires, syncPanes waiting still notifies");
   await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; pinged.clear(); p.tab.ws = "@elsewhere" }, id);
-  await feed("\x07"); assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting"], "a bell nobody reads: it may be a question");
+  await feed("\x07"); assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting", "agent-waiting"], "a bell nobody reads: it may be a question");
 });
 
 test("working: 80-col truncated Claude footers below ❯ stay idle while real spinners and subagent trays above stay work", async page => {
@@ -5694,6 +5707,7 @@ test("project filter scopes Needs you, Working, and header waiting badge to in-v
   assert.equal(await page.locator("#tree .s-need").count(), 0, "Needs you hides out-of-project panes");
   assert.equal(await page.locator("#tree .s-work").count(), 0, "Working hides out-of-project panes");
   assert.equal(await page.locator("#shead .wait").isHidden(), true, "header wait badge hides out-of-project bells");
+  assert.equal((await posts(page, "badge")).length, 0, "terminal no longer posts Dock badge commands");
   // An Alpha pane finishing appears in Needs you and clicking header wait badge jumps to it, not Beta's
   await page.evaluate(id => {
     term.feed(id, btoa(`\x1b]7501;state=working:app=claude\x1b\\`));
