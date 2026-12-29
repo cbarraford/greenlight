@@ -632,7 +632,10 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
         return {"ok": False, "failed": [], "checks": {}, "error": "unclosed private-key marker: cannot safely audit"}
     t = cfg()["threshold"]
     qs, ev = _contract_questions(checks, goal=goal, diff=diff, safe_old_diff=safe_old_diff, replies=replies, outbound=outbound)
-    ans = ask(state, qs)
+    # The push gate and the merge audit judge one goal and diff, so they share decide's cached answer: the questions hold both.
+    # SafeToPublish is asked in calls of its own (ALONE), on each one's own outbound text. A refresh ("retry") asks anew.
+    shared = checks == MERGE_CHECKS and state.get("action") in ("push", "merge") and "retry" not in state
+    ans = ask({"cwd": state.get("cwd"), "action": "branch"} if shared else state, qs)
     scope = _scope_review(state, qs, ans, t, full_send, enabled=scope_review)
     failed = []
     for k, r in ans.items():

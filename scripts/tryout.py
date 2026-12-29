@@ -2281,7 +2281,7 @@ def _append_local_checks(bundle, root, checks, sha, base, budget):
     import local_gates  # noqa: PLC0415
 
     result = local_gates.run(root, phase="verify", target=base.removeprefix("origin/"), sha=sha, gates=checks, budget=budget)
-    ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": r["result"],
+    ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": local_gates.outcome(r),
             "rc": r["rc"], "secs": r.get("secs", 0), "cached": r["cached"]} for r in result["ran"]]
     absent = [g["name"] for g in checks if not any(r["name"] == g["name"] for r in ran)]
     bundle["gates"] = [*(bundle.get("gates") or ()), *ran]
