@@ -77,47 +77,61 @@ struct Glance: Codable, Hashable, Sendable {
         let at: Date
     }
 
+    static let widgetKind = "answers"
+
     /// Shared persistence for widget cache and answer feedback across the app and widget extension processes.
     struct Box: Sendable {
-        let loadKnown: @Sendable () -> [String: Known]
+        enum KeychainRead: Equatable, Sendable { case data(Data), notFound, failed }
+
+        let loadKnown: @Sendable () -> [String: Known]?
         let saveKnown: @Sendable ([String: Known]) -> Void
         let loadReply: @Sendable () -> Reply?
         let saveReply: @Sendable (Reply) -> Void
         let clearReply: @Sendable () -> Void
 
-        /// Shared Keychain storage (same access group as `Vault`), with one-time fallback to legacy `known.json`.
+        /// Shared Keychain storage (same access group as `Vault`), with one-time migration from legacy `known.json`.
         static let shared = Box.keychain(service: "greenlight", prefix: "widget-", legacyKnownFile: defaultKnownFile)
 
-        static func keychain(service: String = "greenlight", prefix: String = "widget-", legacyKnownFile: URL? = nil) -> Box {
+        static func keychain(
+            service: String = "greenlight",
+            prefix: String = "widget-",
+            legacyKnownFile: URL? = nil,
+            read: @escaping @Sendable (String, String) -> KeychainRead = { readKeychain(service: $0, account: $1) },
+            write: @escaping @Sendable (Data, String, String) -> Bool = { writeKeychain($0, service: $1, account: $2) },
+            delete: @escaping @Sendable (String, String) -> Void = { deleteKeychain(service: $0, account: $1) }
+        ) -> Box {
             let knownAccount = prefix + "known"
             let replyAccount = prefix + "reply"
             return Box(
                 loadKnown: {
-                    if let data = readKeychain(service: service, account: knownAccount),
-                       let decoded = try? JSONDecoder().decode([String: Known].self, from: data) {
+                    switch read(service, knownAccount) {
+                    case .data(let data):
+                        return (try? JSONDecoder().decode([String: Known].self, from: data)) ?? [:]
+                    case .notFound:
+                        guard let legacyKnownFile,
+                              let data = try? Data(contentsOf: legacyKnownFile),
+                              let decoded = try? JSONDecoder().decode([String: Known].self, from: data) else { return [:] }
                         return decoded
+                    case .failed:
+                        return nil
                     }
-                    guard let legacyKnownFile,
-                          let data = try? Data(contentsOf: legacyKnownFile),
-                          let decoded = try? JSONDecoder().decode([String: Known].self, from: data) else { return [:] }
-                    return decoded
                 },
                 saveKnown: { known in
-                    if let data = try? JSONEncoder().encode(known) {
-                        writeKeychain(data, service: service, account: knownAccount)
+                    guard let data = try? JSONEncoder().encode(known) else { return }
+                    if write(data, service, knownAccount), let legacyKnownFile {
+                        try? FileManager.default.removeItem(at: legacyKnownFile)
                     }
                 },
                 loadReply: {
-                    guard let data = readKeychain(service: service, account: replyAccount) else { return nil }
+                    guard case .data(let data) = read(service, replyAccount) else { return nil }
                     return try? JSONDecoder().decode(Reply.self, from: data)
                 },
                 saveReply: { reply in
-                    if let data = try? JSONEncoder().encode(reply) {
-                        writeKeychain(data, service: service, account: replyAccount)
-                    }
+                    guard let data = try? JSONEncoder().encode(reply) else { return }
+                    _ = write(data, service, replyAccount)
                 },
                 clearReply: {
-                    deleteKeychain(service: service, account: replyAccount)
+                    delete(service, replyAccount)
                 }
             )
         }
@@ -147,7 +161,7 @@ struct Glance: Codable, Hashable, Sendable {
             deleteKeychain(service: service, account: prefix + "reply")
         }
 
-        private static func readKeychain(service: String, account: String) -> Data? {
+        private static func readKeychain(service: String, account: String) -> KeychainRead {
             let query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
@@ -155,11 +169,14 @@ struct Glance: Codable, Hashable, Sendable {
                 kSecReturnData: true,
             ]
             var out: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess else { return nil }
-            return out as? Data
+            let code = SecItemCopyMatching(query as CFDictionary, &out)
+            if code == errSecItemNotFound { return .notFound }
+            guard code == errSecSuccess, let data = out as? Data else { return .failed }
+            return .data(data)
         }
 
-        private static func writeKeychain(_ data: Data, service: String, account: String) {
+        @discardableResult
+        private static func writeKeychain(_ data: Data, service: String, account: String) -> Bool {
             let query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
@@ -170,9 +187,14 @@ struct Glance: Codable, Hashable, Sendable {
                 kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             ]
             let code = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-            if code == errSecItemNotFound {
-                SecItemAdd(query.merging(attrs) { $1 } as CFDictionary, nil)
+            if code == errSecSuccess { return true }
+            guard code == errSecItemNotFound else { return false }
+            let added = SecItemAdd(query.merging(attrs) { $1 } as CFDictionary, nil)
+            if added == errSecSuccess { return true }
+            if added == errSecDuplicateItem {
+                return SecItemUpdate(query as CFDictionary, attrs as CFDictionary) == errSecSuccess
             }
+            return false
         }
 
         private static func deleteKeychain(service: String, account: String) {
@@ -226,49 +248,56 @@ struct Glance: Codable, Hashable, Sendable {
 
     /// Builds timeline entries from the latest refresh and any active button-answer feedback.
     static func timeline(
-        hosts: [Host]?,
+        loadHosts: @Sendable () -> [Host]? = { try? Vault().load().get() },
         box: Box = .shared,
         clock: @Sendable () -> Date = { .now },
         fetch: @Sendable ([Host]) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0) }
     ) async -> [(date: Date, glance: Glance)] {
         let initialReply = box.loadReply()
         let startNow = clock()
-        let currentDevices = hosts.map { Set($0.map(\.device)) }
+        var hosts = loadHosts()
+        let startDevices = hosts.map { Set($0.map(\.device)) }
         var base: Glance
         var activeReply = initialReply
 
         if let reply = initialReply,
-           let currentDevices,
-           reply.hostDevices == currentDevices,
+           let startDevices,
+           reply.hostDevices == startDevices,
            reply.feedback.active(at: startNow),
            startNow.timeIntervalSince(reply.at) < 2,
            let kept = reply.glance {
             base = kept
         } else {
-            let was = box.loadKnown()
-            if let hosts, let currentDevices {
-                let fetched = await fetch(hosts)
-                let latestReply = box.loadReply()
-                if latestReply?.id != initialReply?.id {
-                    // An interactive answer completed while our fetch was in flight; never overwrite its newer state.
-                    activeReply = latestReply
-                    if let latest = latestReply, latest.hostDevices == currentDevices, let kept = latest.glance {
+            let loadedWas = box.loadKnown()
+            let was = loadedWas ?? [:]
+            if let initialHosts = hosts {
+                let fetched = await fetch(initialHosts)
+                // Revalidate pairings after network I/O so an unpair mid-fetch never resurrects a removed host.
+                hosts = loadHosts()
+                if let latestHosts = hosts {
+                    let latestDevices = Set(latestHosts.map(\.device))
+                    let latestReply = box.loadReply()
+                    if latestReply?.id != initialReply?.id,
+                       let latest = latestReply,
+                       latest.hostDevices == latestDevices,
+                       let kept = latest.glance {
+                        // An interactive answer completed while our fetch was in flight; keep its newer snapshot.
+                        activeReply = latest
                         base = kept
                     } else {
-                        let now = clock()
-                        let freshKnown = box.loadKnown().filter { currentDevices.contains($0.key) }
-                        let reached = Set(fetched.compactMap { $0.questions == nil ? nil : $0.host.device })
-                        var g = Glance(paired: !hosts.isEmpty)
-                        for h in hosts where !reached.contains(h.device) {
-                            if let old = freshKnown[h.device] { g.asOf = min(g.asOf ?? old.at, old.at) } else { g.asOf = g.asOf ?? now }
+                        if latestReply?.id != initialReply?.id { activeReply = latestReply }
+                        let byDevice = Dictionary(fetched.map { ($0.host.device, $0.questions) }) { _, b in b }
+                        let validFetched = latestHosts.map { (host: $0, questions: byDevice[$0.device] ?? nil) }
+                        let latestLoadedWas = box.loadKnown()
+                        let currentWas = (latestLoadedWas ?? was).filter { latestDevices.contains($0.key) }
+                        let (glance, known) = look(validFetched, was: currentWas, at: clock())
+                        if (latestLoadedWas ?? loadedWas) != nil || validFetched.allSatisfy({ $0.questions != nil }) {
+                            box.saveKnown(known)
                         }
-                        g.add(freshKnown, reached: reached)
-                        base = g
+                        base = glance
                     }
                 } else {
-                    let (glance, known) = look(fetched, was: was, at: clock())
-                    box.saveKnown(known)
-                    base = glance
+                    base = unread(was: box.loadKnown() ?? was)
                 }
             } else {
                 base = unread(was: was)
@@ -301,7 +330,7 @@ struct Glance: Codable, Hashable, Sendable {
         send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a) },
         fetch: @Sendable ([Host], String?) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0, first: $1) }
     ) async -> Feedback {
-        let was = box.loadKnown()
+        let was = box.loadKnown() ?? [:]
         func finish(
             _ tone: Feedback.Tone,
             _ words: String,
@@ -376,7 +405,7 @@ struct Glance: Codable, Hashable, Sendable {
         case .changed:
             return finish(.note, "The question changed, so your answer wasn't sent.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts)
         case .closed:
-            return finish(.note, "Already settled, so your answer wasn't sent.", duration: 10, scope: .host(device), glance: glance, hosts: hosts)
+            return finish(.note, "That question was already settled, so your answer wasn't sent.", duration: 10, scope: .host(device), glance: glance, hosts: hosts)
         case .held(let why):
             return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts)
         }
@@ -450,9 +479,27 @@ struct AnswerQuestionIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
-        await Glance.answer(device: device, questionID: questionID, seen: seen, choice: choice)
-        WidgetCenter.shared.reloadTimelines(ofKind: "answers")
+        _ = await execute()
         return .result()
+    }
+
+    @discardableResult
+    func execute(
+        box: Glance.Box = .shared,
+        clock: @Sendable () -> Date = { .now },
+        passcodeRefusal: @Sendable () -> String? = { Passcode.refusal },
+        loadHosts: @Sendable () -> Result<[Host], Vault.LoadError> = { Vault().load() },
+        send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a) },
+        fetch: @Sendable ([Host], String?) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0, first: $1) },
+        reload: @Sendable (String) -> Void = { WidgetCenter.shared.reloadTimelines(ofKind: $0) }
+    ) async -> Glance.Feedback {
+        let fb = await Glance.answer(
+            device: device, questionID: questionID, seen: seen, choice: choice,
+            box: box, clock: clock, passcodeRefusal: passcodeRefusal,
+            loadHosts: loadHosts, send: send, fetch: fetch
+        )
+        reload(Glance.widgetKind)
+        return fb
     }
 }
 
@@ -521,21 +568,21 @@ struct Face: View {
     }
 
     /// Up to two open answers for the medium widget, keeping Chief's pick visible when it sits further down the list.
-    static func visibleOptions(for q: Question) -> [Question.Option] {
-        let open = q.options.filter { $0.held == nil }
-        guard open.count > 2,
+    static func visibleOptions(for q: Question, open: [Question.Option]? = nil) -> [Question.Option] {
+        let choices = open ?? q.options.filter { $0.held == nil }
+        guard choices.count > 2,
               let pickLabel = q.offered?.choice,
-              let pickIndex = open.firstIndex(where: { $0.label == pickLabel }),
+              let pickIndex = choices.firstIndex(where: { $0.label == pickLabel }),
               pickIndex >= 2 else {
-            return Array(open.prefix(2))
+            return Array(choices.prefix(2))
         }
-        return [open[0], open[pickIndex]]
+        return [choices[0], choices[pickIndex]]
     }
 
     private func mediumQuestion(_ pick: Glance.Pick) -> some View {
         let q = pick.question
         let open = q.options.filter { $0.held == nil }
-        let shown = Self.visibleOptions(for: q)
+        let shown = Self.visibleOptions(for: q, open: open)
         let extra = open.count - shown.count
         let pickLabel = q.offered?.choice
         let hasPick = shown.contains { $0.label == pickLabel }

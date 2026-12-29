@@ -529,7 +529,7 @@ enum API {
     /// Sends an answer using the `id` and `seen` shown on screen or in a widget.
     static func answer(_ h: Host, id: String, seen: String, _ answer: String) async throws(Trouble) -> Outcome {
         let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, clean != ".", clean != ".." else { throw Trouble.refused("That question link isn't valid.") }
+        guard !clean.isEmpty, clean != ".", clean != ".." else { throw Trouble.refused("That question isn't valid.") }
         let url = h.url.appending(component: "v1").appending(component: "questions").appending(component: clean).appending(component: "answer")
         let (code, data, _) = try await call("POST", url, token: h.token, body: ["seen": seen, "answer": answer])
         let f = try? JSONDecoder().decode(Fault.self, from: data)

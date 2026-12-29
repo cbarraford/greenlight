@@ -3,7 +3,7 @@ import WidgetKit
 
 @main struct GreenlightWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "answers", provider: Provider()) { e in
+        StaticConfiguration(kind: Glance.widgetKind, provider: Provider()) { e in
             FamilyFace(glance: e.glance)
                 .widgetURL(e.glance.link)
                 .containerBackground(Color.canvas, for: .widget)
@@ -52,14 +52,14 @@ struct Provider: TimelineProvider {
         let fallback = placeholder(in: context)
         if context.isPreview { return completion(fallback) }
         Task {
-            let entries = await Glance.timeline(hosts: try? Vault().load().get())
+            let entries = await Glance.timeline()
             completion(entries.first.map { Entry(date: $0.date, glance: $0.glance) } ?? fallback)
         }
     }
 
     func getTimeline(in _: Context, completion: @escaping @Sendable (Timeline<Entry>) -> Void) {
         Task {
-            let raw = await Glance.timeline(hosts: try? Vault().load().get())
+            let raw = await Glance.timeline()
             let entries = raw.map { Entry(date: $0.date, glance: $0.glance) }
             let next = (entries.first?.date ?? Date.now).addingTimeInterval(15 * 60)
             completion(Timeline(entries: entries, policy: .after(next)))

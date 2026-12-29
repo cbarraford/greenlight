@@ -6,8 +6,9 @@ import WidgetKit
 @testable import Greenlight
 
 @MainActor @Suite struct WidgetFace {
-    private func host(_ id: String) throws -> Host {
-        try JSONDecoder().decode(Host.self, from: Data(#"{"url":"https://\#(id).example.ts.net","name":"\#(id)","token":"t","device":"\#(id)"}"#.utf8))
+    private func host(_ id: String, url: URL? = nil, name: String? = nil) throws -> Host {
+        let addr = url?.absoluteString ?? "https://\(id).example.ts.net"
+        return try JSONDecoder().decode(Host.self, from: Data(#"{"url":"\#(addr)","name":"\#(name ?? id)","token":"t","device":"\#(id)"}"#.utf8))
     }
     private func question(_ about: String, asked: Int, id: String? = nil, seen: String = "f", text: String = "?",
                           options: [Question.Option] = [], suggest: Question.Suggestion? = nil, typedHeld: String? = "") throws -> Question {
@@ -103,7 +104,7 @@ import WidgetKit
             return .json(200, #"{"questions":[{"id":"q-known","seen":"s","kind":"asked","question":"?","asked":10,"workspace":"w","worktree_id":null,"goal":"Sign-in","step":null,"mr":null,"typed_held":"","options":[]}]}"#)
         }
         defer { srv.stop() }
-        let a = try JSONDecoder().decode(Host.self, from: Data(#"{"url":"\#(srv.url.absoluteString)","name":"studio","token":"t","device":"a"}"#.utf8))
+        let a = try host("a", url: srv.url, name: "studio")
         let vault = StubVault(.failure(.unavailable))
         let store = testStore(vault)
         defer { store.known.forgetAll() }
@@ -136,10 +137,23 @@ import WidgetKit
     @Test func answerIntentRequiresUnlockAndIsNotDiscoverable() async throws {
         #expect(AnswerQuestionIntent.authenticationPolicy == .requiresLocalDeviceAuthentication)
         #expect(AnswerQuestionIntent.isDiscoverable == false)
-        defer { Glance.Box.clearKeychain(prefix: "widget-") }
-        let intent = AnswerQuestionIntent(device: "missing-\(UUID().uuidString)", questionID: "q", seen: "s", choice: "Yes")
-        _ = try await intent.perform()
-        #expect(Glance.Box.shared.loadReply()?.feedback.tone == .note)
+        let prefix = "widget-intent-test-\(UUID().uuidString)-"
+        let box = Glance.Box.keychain(prefix: prefix)
+        defer { Glance.Box.clearKeychain(prefix: prefix) }
+        let reloaded = NSLock()
+        nonisolated(unsafe) var kinds: [String] = []
+        let intent = AnswerQuestionIntent(device: "missing", questionID: "q", seen: "s", choice: "Yes")
+        let fb = await intent.execute(
+            box: box,
+            passcodeRefusal: { nil },
+            loadHosts: { .success([]) },
+            send: { _, _, _, _ in .recorded },
+            fetch: { _, _ in [] },
+            reload: { kind in reloaded.withLock { kinds.append(kind) } }
+        )
+        #expect(fb.tone == .note && fb.words.contains("no longer paired"))
+        #expect(box.loadReply()?.feedback == fb)
+        #expect(reloaded.withLock { kinds } == [Glance.widgetKind])
     }
 
     @Test func visibleOptionsKeepChiefsPickWhenThirdOrLater() throws {
@@ -151,6 +165,12 @@ import WidgetKit
         ]
         let qNoPick = try question("Sign-in", asked: 10, id: "q1", options: opts)
         #expect(Face.visibleOptions(for: qNoPick).map(\.label) == ["First", "Second"])
+
+        let qFirstPick = try question("Sign-in", asked: 10, id: "q1a", options: opts, suggest: .init(choice: "First", agree: 4, count: 5))
+        #expect(Face.visibleOptions(for: qFirstPick).map(\.label) == ["First", "Second"])
+
+        let qSecondPick = try question("Sign-in", asked: 10, id: "q1b", options: opts, suggest: .init(choice: "Second", agree: 4, count: 5))
+        #expect(Face.visibleOptions(for: qSecondPick).map(\.label) == ["First", "Second"])
 
         let qThirdPick = try question("Sign-in", asked: 10, id: "q2", options: opts, suggest: .init(choice: "Third", agree: 4, count: 5))
         #expect(Face.visibleOptions(for: qThirdPick).map(\.label) == ["First", "Third"])
@@ -243,7 +263,7 @@ import WidgetKit
 
         await log.reset()
         clock.advance(by: 0.5)
-        let entries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { hosts in await log.recordFetch(hosts, nil); return [(a, [q2])] })
+        let entries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { hosts in await log.recordFetch(hosts, nil); return [(a, [q2])] })
         #expect(await log.fetched.isEmpty)  // < 2s fast path reuses cached glance
         #expect(entries.count == 2)
         #expect(entries[0].glance.feedback?.tone == .sent)
@@ -252,14 +272,14 @@ import WidgetKit
         #expect(entries[1].glance.oldest?.question.id == "q2")
 
         // Fast path is invalidated if hosts change (unpairing drops cached glance & feedback).
-        let unpairedNow = await Glance.timeline(hosts: [], box: box, clock: { clock.now }, fetch: { _ in [] })
+        let unpairedNow = await Glance.timeline(loadHosts: { [] }, box: box, clock: { clock.now }, fetch: { _ in [] })
         #expect(unpairedNow.count == 1)
         #expect(unpairedNow[0].glance.words == "Pair a host")
         #expect(unpairedNow[0].glance.feedback == nil)
 
         // Expired reply is cleaned up once `now >= until`.
         clock.advance(by: 5)
-        let afterExpiry = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q2])] })
+        let afterExpiry = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, [q2])] })
         #expect(afterExpiry.count == 1 && afterExpiry[0].glance.feedback == nil)
         #expect(box.loadReply() == nil)
 
@@ -287,13 +307,13 @@ import WidgetKit
         )
         #expect(await log.count == 1)
         #expect(changed.tone == .note && changed.words.contains("changed"))
-        let changedEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q1New])] })
+        let changedEntries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, [q1New])] })
         #expect(changedEntries[0].glance.oldest?.question.seen == "s1-new")
         #expect(changedEntries[0].glance.feedback?.words.contains("changed") == true)
 
         // After the 2s fast path, if another question is now oldest, the q1 note doesn't attach to q2.
         clock.advance(by: 3)
-        let otherQEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q2])] })
+        let otherQEntries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, [q2])] })
         #expect(otherQEntries.count == 1 && otherQEntries[0].glance.oldest?.question.id == "q2")
         #expect(otherQEntries[0].glance.feedback == nil)
 
@@ -333,7 +353,7 @@ import WidgetKit
 
         // 6. Unreachable & notRunning: honest uncertain wording, doesn't re-fetch dead host, preserves As of & full 10s note after 10s timeout.
         box.clearReply()
-        _ = await Glance.timeline(hosts: [a], box: box, clock: { clock.now.addingTimeInterval(-300) }, fetch: { _ in [(a, [q1])] })
+        _ = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now.addingTimeInterval(-300) }, fetch: { _ in [(a, [q1])] })
         await log.reset()
         let tBeforeTimeout = clock.now
         let unreachable = await Glance.answer(
@@ -347,7 +367,7 @@ import WidgetKit
         #expect(await log.fetched.isEmpty)  // sole unreachable host is not re-fetched
         #expect(unreachable.tone == .note && unreachable.words.contains("may not have arrived"))
         #expect(unreachable.until == tBeforeTimeout.addingTimeInterval(20))  // 10s timeout + full 10s display
-        let downEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, nil)] })
+        let downEntries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, nil)] })
         #expect(downEntries.count == 2)
         #expect(downEntries[0].glance.oldest?.reachable == false)
         #expect(downEntries[0].glance.asOf != nil)
@@ -365,7 +385,20 @@ import WidgetKit
         #expect(await log.fetched.first?.0 == ["b"])  // only other host fetched, never dead host `a`
         #expect(notRunning.tone == .note && notRunning.words.contains("may not have arrived"))
 
-        // 7. Revoked host (.unpaired): removes revoked host from cached known instead of lingering.
+        // 7. Revoked host (.unpaired): removes revoked host from cached known and still fetches remaining hosts.
+        await log.reset()
+        let revokedWithOther = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil },
+            loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ throws(Trouble) in throw .unpaired },
+            fetch: { hosts, first in await log.recordFetch(hosts, first); return [(b, [q2])] }
+        )
+        #expect(await log.fetched.first?.0 == ["b"])
+        #expect(revokedWithOther.tone == .note && revokedWithOther.words.contains("no longer knows"))
+        #expect(box.loadKnown()?["a"] == nil && box.loadKnown()?["b"]?.oldest?.id == "q2")
+
         await log.reset()
         let revoked = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
@@ -377,12 +410,12 @@ import WidgetKit
         )
         #expect(await log.fetched.isEmpty)
         #expect(revoked.tone == .note && revoked.words.contains("no longer knows"))
-        #expect(box.loadKnown()["a"] == nil)
+        #expect(box.loadKnown()?["a"] == nil)
 
         // 8. adjustedWas + Glance.add: host A had 2 questions, answers q1, then A drops off while B has q2 -> B's question is shown, not hidden!
         let q1b = try question("Sign-in 2", asked: 30, id: "q1b", seen: "s1b", text: "Second on A?", options: opts)
         box.clearReply()
-        _ = await Glance.timeline(hosts: [a, b], box: box, clock: { clock.now }, fetch: { _ in [(a, [q1, q1b]), (b, [q2])] })
+        _ = await Glance.timeline(loadHosts: { [a, b] }, box: box, clock: { clock.now }, fetch: { _ in [(a, [q1, q1b]), (b, [q2])] })
         _ = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
             box: box, clock: { clock.now },
@@ -391,7 +424,7 @@ import WidgetKit
             send: { _, _, _, _ in .recorded },
             fetch: { _, _ in [(a, nil), (b, [q2])] }
         )
-        let afterPartial = await Glance.timeline(hosts: [a, b], box: box, clock: { clock.now }, fetch: { _ in [(a, nil), (b, [q2])] })
+        let afterPartial = await Glance.timeline(loadHosts: { [a, b] }, box: box, clock: { clock.now }, fetch: { _ in [(a, nil), (b, [q2])] })
         #expect(afterPartial[1].glance.count == 2)
         #expect(afterPartial[1].glance.oldest?.device == "b")
         #expect(afterPartial[1].glance.oldest?.question.id == "q2")
@@ -410,7 +443,7 @@ import WidgetKit
         )
         #expect(await log.count == 0)
         #expect(noPass.tone == .note && noPass.words == Passcode.missing)
-        let noPassEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q1])] })
+        let noPassEntries = await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in [(a, [q1])] })
         #expect(noPassEntries.count == 2 && noPassEntries[0].glance.feedback?.words == Passcode.missing)
 
         await log.reset()
@@ -467,7 +500,7 @@ import WidgetKit
 
         let gate = SyncGate()
         let staleFetch = Task {
-            await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in
+            await Glance.timeline(loadHosts: { [a] }, box: box, clock: { clock.now }, fetch: { _ in
                 await gate.arriveAndWait()
                 return [(a, [q1])]  // stale pre-answer list
             })
@@ -487,8 +520,120 @@ import WidgetKit
         #expect(entries.count == 2)
         #expect(entries[0].glance.feedback == newer)
         #expect(entries[1].glance.oldest?.question.id == "q2")
-        #expect(box.loadKnown()["a"]?.oldest?.id == "q2")  // not overwritten with stale q1
+        #expect(box.loadKnown()?["a"]?.oldest?.id == "q2")  // not overwritten with stale q1
         #expect(box.loadReply()?.feedback == newer)  // newer reply was not deleted
+    }
+
+    @Test func timelineRaceFallbacksAndMidFetchUnpair() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "widget-race-fb-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try host("a")
+        let q1 = try question("Sign-in", asked: 10, id: "q1", seen: "s1")
+        let q2 = try question("Export", asked: 20, id: "q2", seen: "s2")
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_800_000_000))
+
+        // 1. Passcode refusal (glance == nil) landing mid-fetch on an empty cache still uses and saves fetched results.
+        let box1 = Glance.Box.files(known: dir.appending(path: "k1.json"), reply: dir.appending(path: "r1.json"))
+        let gate1 = SyncGate()
+        let fetch1 = Task {
+            await Glance.timeline(loadHosts: { [a] }, box: box1, clock: { clock.now }, fetch: { _ in
+                await gate1.arriveAndWait()
+                return [(a, [q2])]
+            })
+        }
+        await gate1.waitForArrival()
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box1, clock: { clock.now },
+            passcodeRefusal: { Passcode.missing }, loadHosts: { .success([a]) },
+            send: { _, _, _, _ in .recorded }, fetch: { _, _ in [] }
+        )
+        await gate1.release()
+        let entries1 = await fetch1.value
+        #expect(entries1.count == 2)
+        #expect(entries1[0].glance.feedback?.words == Passcode.missing)
+        #expect(entries1[0].glance.oldest?.question.id == "q2")
+        #expect(box1.loadKnown()?["a"]?.oldest?.id == "q2")
+
+        // 2. Expired reply cleared by another timeline mid-fetch on an empty cache still uses and saves fetched results.
+        let box2 = Glance.Box.files(known: dir.appending(path: "k2.json"), reply: dir.appending(path: "r2.json"))
+        box2.saveReply(Glance.Reply(id: UUID(), feedback: .init(tone: .sent, words: "old", until: clock.now.addingTimeInterval(-5)), glance: nil, hostDevices: nil, at: clock.now.addingTimeInterval(-10)))
+        let gate2 = SyncGate()
+        let fetch2 = Task {
+            await Glance.timeline(loadHosts: { [a] }, box: box2, clock: { clock.now }, fetch: { _ in
+                await gate2.arriveAndWait()
+                return [(a, [q2])]
+            })
+        }
+        await gate2.waitForArrival()
+        box2.clearReply()
+        await gate2.release()
+        let entries2 = await fetch2.value
+        #expect(entries2.count == 1)
+        #expect(entries2[0].glance.oldest?.question.id == "q2")
+        #expect(box2.loadKnown()?["a"]?.oldest?.id == "q2")
+
+        // 3. Unpairing host A while a slow timeline fetch is in flight never resurrects host A.
+        let box3 = Glance.Box.files(known: dir.appending(path: "k3.json"), reply: dir.appending(path: "r3.json"))
+        let hostsLock = NSLock()
+        nonisolated(unsafe) var liveHosts: [Host] = [a]
+        let gate3 = SyncGate()
+        let fetch3 = Task {
+            await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box3, clock: { clock.now }, fetch: { _ in
+                await gate3.arriveAndWait()
+                return [(a, [q1])]
+            })
+        }
+        await gate3.waitForArrival()
+        hostsLock.withLock { liveHosts = [] }
+        await gate3.release()
+        let entries3 = await fetch3.value
+        #expect(entries3.count == 1)
+        #expect(entries3[0].glance.words == "Pair a host")
+        #expect(entries3[0].glance.oldest == nil)
+        #expect(box3.loadKnown()?.isEmpty == true)
+    }
+
+    @Test func legacyKnownFileMigratesOnceAndTransientReadFailureDoesNotClobber() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "widget-legacy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let legacyFile = dir.appending(path: "known.json")
+        let a = try host("a")
+        let q1 = try question("Export", asked: 10, id: "q1")
+        let q2 = try question("Sign-in", asked: 20, id: "q2")
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let legacyKnown = Glance.look([(a, [q1])], was: [:], at: t0).known
+        try JSONEncoder().encode(legacyKnown).write(to: legacyFile)
+
+        // 1. Keychain .notFound falls back to legacyKnownFile; first saveKnown retires legacyKnownFile and Keychain wins thereafter.
+        let prefix = "widget-legacy-test-\(UUID().uuidString)-"
+        defer { Glance.Box.clearKeychain(prefix: prefix) }
+        let box = Glance.Box.keychain(prefix: prefix, legacyKnownFile: legacyFile)
+        #expect(box.loadKnown()?["a"]?.oldest?.id == "q1")
+        #expect(FileManager.default.fileExists(atPath: legacyFile.path))
+
+        let updatedKnown = Glance.look([(a, [q2])], was: [:], at: t0 + 60).known
+        box.saveKnown(updatedKnown)
+        #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
+        #expect(box.loadKnown()?["a"]?.oldest?.id == "q2")
+
+        // 2. Transient Keychain .failed read does NOT resurrect legacyKnownFile and does NOT overwrite Keychain when host is offline.
+        try JSONEncoder().encode(legacyKnown).write(to: legacyFile)
+        let writeLock = NSLock()
+        nonisolated(unsafe) var writeCount = 0
+        let failingBox = Glance.Box.keychain(
+            prefix: prefix,
+            legacyKnownFile: legacyFile,
+            read: { _, _ in .failed },
+            write: { _, _, _ in writeLock.withLock { writeCount += 1 }; return true },
+            delete: { _, _ in }
+        )
+        #expect(failingBox.loadKnown() == nil)
+        _ = await Glance.timeline(loadHosts: { [a] }, box: failingBox, clock: { t0 + 120 }, fetch: { _ in [(a, nil)] })
+        #expect(writeLock.withLock { writeCount } == 0)
     }
 
     @Test func widgetAnswerAndTimelineOverRealHTTPAndKeychain() async throws {
@@ -514,13 +659,15 @@ import WidgetKit
             return .json(404, "{}")
         }
         defer { srv.stop() }
-        let a = try JSONDecoder().decode(Host.self, from: Data(#"{"url":"\#(srv.url.absoluteString)","name":"studio","token":"t","device":"a"}"#.utf8))
+        let a = try host("a", url: srv.url, name: "studio")
 
-        // Path-segment safety: `/` in id is percent-encoded; `..` is refused locally without hitting the server.
+        // Path-segment safety: `/` in id is percent-encoded; empty, `.`, and `..` are refused locally without hitting the server.
         let encoded = try await API.answer(a, id: "a/b", seen: "s", "Retry it")
         #expect(encoded == .recorded)
-        await #expect(throws: Trouble.self) {
-            _ = try await API.answer(a, id: "..", seen: "s", "Retry it")
+        for bad in ["", " ", ".", ".."] {
+            await #expect(throws: Trouble.self) {
+                _ = try await API.answer(a, id: bad, seen: "s", "Retry it")
+            }
         }
 
         // Full default API.answer + API.questions path over LocalHTTP and shared Keychain Box.
@@ -535,7 +682,7 @@ import WidgetKit
         let body = try JSONDecoder().decode([String: String].self, from: post.body)
         #expect(body == ["seen": "s1", "answer": "Retry it"])
 
-        let entries = await Glance.timeline(hosts: [a], box: box)
+        let entries = await Glance.timeline(loadHosts: { [a] }, box: box)
         #expect(entries.count == 2)
         #expect(entries[0].glance.feedback?.tone == .sent)
         #expect(entries[1].glance.count == 0)
@@ -629,7 +776,7 @@ import WidgetKit
         let box = Glance.Box.files(known: file, reply: dir.appending(path: "reply.json"))
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
-        let entries = await Glance.timeline(hosts: nil, box: box)
+        let entries = await Glance.timeline(loadHosts: { nil }, box: box)
         let locked = try #require(entries.first?.glance)
         #expect((locked.words, locked.about, locked.asOf) == ("1 answer needed", "Export", t0))
         #expect(locked.detail?.hasPrefix("As of ") == true && locked.detail?.contains("waiting") == false)

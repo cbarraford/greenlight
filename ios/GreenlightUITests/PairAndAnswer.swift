@@ -465,7 +465,7 @@ import XCTest
     }
 
     func testWidgetLinksOpenQuestionSettledAndLoftWithoutAnswering() throws {
-        let q1 = try host.ask("job", mins: 20)
+        _ = try host.ask("job", mins: 20)
         let q2 = try host.ask("long", mins: 5)
         launch()
         try pair()
@@ -488,6 +488,5 @@ import XCTest
         // Opening the Loft link returns to Loft with the remaining question.
         app.open(try XCTUnwrap(URL(string: "greenlight://loft")))
         title("One answer needed")
-        _ = q1
     }
 }
