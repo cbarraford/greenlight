@@ -355,6 +355,9 @@ def test_planner_pure_logic():
     assert planner.verifier_entry({"role": "verify"})
     assert planner.build_entry({"role": "build"})
     assert not planner.verifier_entry({"step": "verified", "sig": "verified-fix@abc"})
+    for push_sig in ("verified-push@aaa:bbb", "publish@aaa:bbb:ccc"):
+        assert not planner.verifier_entry({"step": "verified", "sig": push_sig})
+        assert not planner.build_entry({"step": "verified", "sig": push_sig})
 
     canon = lambda a: {"antigravity": "agy"}.get(a, a)
     assert planner.as_listed("agy", ["antigravity", "claude"], canonical_fn=canon) == "antigravity"
