@@ -4599,6 +4599,33 @@ test("landing strip: a workspace on two hosts stays when either copy crashes aft
   const s = ask("q3"); await bells(page, s); await page.evaluate(() => { runwaySend([puckOf("ws-a")]) }); await redis(page, s); await bells(page); await pingSaid(page, s, "sending", "sent");
   await page.waitForTimeout(100); assert.ok((await fsOps(page)).includes("on ws-a"), "it had crashed before it was asked");
 });
+test("landing strip: one you sent by itself and took back stays, when the question it was waiting behind is answered or closed", async page => {
+  const a = puck("ws-a", "A", "waiting"), rest = threeWs.slice(1, 3), q = ping("q1", ["ws-a"]), undone = ["on ws-b", "off ws-b"];
+  const undo = async () => { await page.click("#toast-act"); assert.deepEqual(await fsOps(page), undone) };
+  await upTo(page, 2, [a, ...rest]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox"); await tell(page, "send ws-b", "m2"); await undo();
+  await page.focus(".sheet .abox textarea"); await page.keyboard.press("Escape"); await page.waitForTimeout(100); assert.deepEqual(await fsOps(page), undone, "closed");
+  await page.reload(); await upTo(page, 2, threeWs); await bells(page, q); await page.evaluate(q => ansPost(q, "Redis"), q); await bells(page); await pingSaid(page, q, "sending"); await tell(page, "send ws-a ws-b");
+  await page.evaluate(() => { __posts.length = 0 }); await page.click("#main .cell[data-name='ws-b']", {modifiers: ["Meta"]}); await undo();
+  await pingSaid(page, q, "sent"); await page.waitForTimeout(100); assert.deepEqual(await fsOps(page), [...undone, "on ws-a"], "answered");
+});
+test("landing strip: a question swapped in its sheet, behind a page, doesn't hold back a choice on that page", async page => {
+  const q = ping("q1", ["ws-b"], {text: "Which?\n\nIf you pick:\n- Redis: Fast.\n- Postgres: Safe."});
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), ...threeWs.slice(1)]); await bells(page, q); await tell(page, "send ws-a"); await page.waitForSelector(".sheet .abox");
+  await page.evaluate(() => { openPuck(puckOf("ws-b")); ui.answerAt = Date.now() + 5000 }); await page.click(".wp .aopts button >> text=Redis");
+  assert.deepEqual((await posts(page, "answerPing")).map(m => m.id), ["q1"]);
+});
+test("landing strip: sending the one that's asked about again still names what stopped at its trust prompt, and one sent again since isn't named", async page => {
+  const t = trustOn(puck("ws-t", "T", "waiting")), a = puck("ws-a", "A", "waiting"), closing = async () => { await page.focus(".sheet .abox textarea"); await page.keyboard.press("Escape"); await page.waitForTimeout(100) };
+  await upTo(page, 2, [t, a]); await tell(page, "send ws-t ws-a"); await page.waitForSelector(".sheet .abox"); await tell(page, "send ws-a", "m2"); await closing();
+  assert.match(await page.locator(".toast").innerText(), /ws-t: answer its trust prompt/); assert.deepEqual(await fsOps(page), []);
+  await page.reload(); await upTo(page, 2, [t, a]); await tell(page, "send ws-t ws-a"); await page.waitForSelector(".sheet .abox"); await upTo(page, 3, [puck("ws-t", "T", "working"), a]); await tell(page, "send ws-t", "m2"); await closing();
+  assert.deepEqual(await fsOps(page), ["on ws-t"]); assert.doesNotMatch(await page.locator(".toast").innerText(), /trust prompt/);
+});
+test("landing strip: a window made smaller keeps the toast's Undo in it", async page => {
+  await resizeTo(page, 1200, 800); await upTo(page, 2, threeWs); await page.click("#main .cell[data-name='ws-a']", {modifiers: ["Meta"]}); await page.waitForSelector("#toast-act"); await resizeTo(page, 480, 468);
+  const [r, w] = await page.evaluate(() => [document.querySelector(".toast").getBoundingClientRect().right, innerWidth]); assert.ok(r <= w, `${r} of ${w}`);
+  await page.click("#toast-act"); assert.deepEqual(await fsOps(page), ["on ws-a", "off ws-a"]);
+});
 test("Chief offers: Not now holds however long the list is", async page => {
   await page.evaluate(() => { for (let i = 0; i < 6000; i++) OFFER.no.add("old" + i); offerKeep() }); await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.offerNo());
   assert.equal(await page.evaluate(() => OFFER.no.has("old0") && JSON.parse(localGet("offerNo")).length === 5000), true); assert.deepEqual((await posts(page, "offer")).pop().items, []);

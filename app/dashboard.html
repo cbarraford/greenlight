@@ -4886,6 +4886,7 @@ const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(B
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
 function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows' own hosts, parked there or not; off, the send's own sent.to. Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
   const undo = exact && !on && {undo: true};  // the app knows where this page's send went, and whether it failed
+  if (on && NEXT.k) { const went = new Set(rows.filter(Boolean).map(fsTwin)); NEXT.ps = NEXT.ps.filter(p => !went.has(fsTwin(p))) }  // sent by itself: a send still waiting on a question lets it go, or an Undo of this one wouldn't last
   const sent = [], to = sent.to = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
@@ -7445,7 +7446,7 @@ function pingBox(q, name){
     err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
     h("p", {class:"aq", id:"ap-q-" + pk, tabindex:"-1"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
-      Object.assign(h("button", {id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => !justSwapped() && go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
+      Object.assign(h("button", {id: optId(o), class: st.sentText === o ? "on" : null, disabled: st.sending, onclick: () => go(o)}, i < 9 ? h("kbd", {}, String(i + 1)) : null,
         h("span", {class:"ot"}, h("span", {class:"lt"}, h("b", {class:"lbl"}, o), best && !i ? h("span", {class:"tag"}, "Recommended") : null), does[o] ? h("span", {class:"det"}, does[o]) : null, best && !i ? h("span", {class:"det"}, h("b", {}, "Why: "), best) : null)), {_focusKey: `${pSig}\0opt\0${o}`})))
       : opts.length ? h("div", {class:"pchips", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
       Object.assign(h("button", {id: optId(o), class: i ? "" : "first", disabled: st.sending, onclick: () => go(o)}, o), {_focusKey: `${pSig}\0opt\0${o}`}))) : null,
@@ -10052,11 +10053,12 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
   if (!ps.length && was.length) { note("Nothing sent", `${o.title || was[0].name} left the board.`); return {sent: 0, asks: []} }
   const free = ps.filter(p => !fsOn(p));
   if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
+  if (NEXT.o?.trust) NEXT.o = {...NEXT.o, trust: NEXT.o.trust.filter(n => !free.some(p => p.name === n))};  // sent again: its trust prompt isn't an earlier send's to name
   const asks = o.answered ? [] : free.flatMap(asksOf);
   if (asks.length) {
     const held = new Set(asks.map(x => fsTwin(x.p)));
     const tws = new Set(free.map(fsTwin)), waiting = NEXT.k ? nextLive().filter(p => !tws.has(fsTwin(p))) : [];  // one send at a time: what an earlier one still holds goes along
-    askNext([...waiting, ...free], {...(waiting.length && NEXT.o), ...o}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
+    askNext([...waiting, ...free], {...(waiting.length ? NEXT.o : {trust: NEXT.o?.trust}), ...o}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
     return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks, waits: !!NEXT.k};
   }
   const twins = new Set(), one = free.filter(p => !twins.has(fsTwin(p)) && twins.add(fsTwin(p)));  // a lane and an Undo per workspace, not per copy
@@ -11541,7 +11543,7 @@ let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => afterPress(() => {  // a press right after a resize keeps its click too
     if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
     else renderMain();
-    footer(); stripSync();
+    footer(); stripSync(); syncToast();
   }), 60);
 });
 syncTimers();
