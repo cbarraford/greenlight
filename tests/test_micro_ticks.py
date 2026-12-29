@@ -352,6 +352,28 @@ def test_workspace_tick_only_clears_the_observed_idle_timer(gl_home, tmp_path, m
     assert guardrails._load_watch() == {a["id"]: timers[a["id"]]}
 
 
+def test_a_repeated_stall_ping_keeps_tick_json_parseable(gl_home, tmp_path, monkeypatch, capsys):
+    row = _row("a", _ws(tmp_path, "a"), next={"step": "ci_green", "owner": "ci", "action": "wait for CI"})
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *args, **kw: (0, ""))
+    monkeypatch.setattr(orchestrate.greenlight, "orca", lambda *args: {"worktrees": []})
+
+    def stall(*_a, **_kw):  # the watchdog's own question, asked again within a day
+        orchestrate.greenlight.ping("a: stalled agent", "@watchdog:a", [row["id"]], "agent-stalled", ask=True)
+        return ["escalated stalled agent on a"]
+
+    monkeypatch.setattr(orchestrate.guardrails, "watchdog", stall)
+    monkeypatch.setattr(orchestrate.sys, "argv", ["orchestrate.py", "tick", "--json"])
+    stall()
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        orchestrate.main()
+    said = capsys.readouterr()
+    assert json.loads(said.out)["phases"]["watchdog"] == {"ok": True, "done": ["escalated stalled agent on a"]}
+    assert "already asked" in said.err
+
+
 def test_tick_workspace_that_finished_runs_cleanup(gl_home, tmp_path):
     a = _ws(tmp_path, "a")
     done = {"step": "done", "owner": "done", "action": "MR merged: cleanup.py removes it"}

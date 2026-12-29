@@ -7002,3 +7002,15 @@ def test_recovered_main_ambiguous_update_failure_pings_after_closed_outage(first
     res2 = orchestrate._resume_base(row, row["name"], action)
     assert res2 == [f"left {row['name']}: branch update needs attention after CI recovery"]
     assert len([e for e in greenlight.outbox_events() if e.get("key") == update_key]) == 1
+
+    # It stays open while the head is the one it was asked about, or a scan can't tell, and closes once the head changes.
+    later = time.time() + 5
+    new_head = {**row, "mr": {**row["mr"], "sha": "f" * 40}}
+    greenlight.close_stale([row], scan_started=later)
+    greenlight.close_stale([{**new_head, "_stale_forge": True}], scan_started=later)
+    greenlight.close_stale([new_head], scan_started=time.time() - 60)  # a scan that began before the question
+    greenlight.close_stale([new_head], scan_started=later, scanned_ids={"another"})
+    assert update_key in greenlight.pinged()
+    greenlight.close_stale([new_head], scan_started=later)
+    closed = next(d for d in decisions.load() if d.get("key") == update_key)
+    assert update_key not in greenlight.pinged() and closed["closed"] == "resolved: head moved to ffffffffffff", closed

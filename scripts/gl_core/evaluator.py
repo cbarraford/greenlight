@@ -55,6 +55,14 @@ BUILDS_ON_WAIT_RE = re.compile(
     rf"\bwait(?:ing)?\s+(?:for|until)\s+(?P<wait>(?:both|all|\d+|{_DEP_REF})[^.;\n]*?\b(?:merg\w*|land\w*)\b(?:,?\s*then\s+rebase\b[^.;\n]*)?)[.!]?",
     re.I,
 )
+_DEP_REFS = rf"(?:both\s+)?{_DEP_REF}(?:\s*(?:,\s*(?:and\s+)?|\band\s+|&\s*){_DEP_REF})*"
+_DEP_LANDS = rf"{_DEP_REFS}\s+(?:to\s+)?(?:(?:is|are|has|have|be|been|gets?|got)\s+)*(?:merge[ds]?|land(?:s|ed)?)\b"
+_DEPENDS_RE = re.compile(  # "once !9 is green" or "waiting on !9 CI" may well be about its own MR: those need a merge or a landing
+    rf"\b(?:builds?\s+on|depend(?:s|ing)?\s+on|blocked\s+(?:on|by)|stacked\s+on|on\s+top\s+of)\s+(?:{_DEP_LANDS}|{_DEP_REFS})"
+    rf"|\b(?:after|once|until|wait(?:s|ing)?\s+(?:for|on))\s+{_DEP_LANDS}(?:\s+(?:and|&)\s+{_DEP_LANDS})*"
+    rf"|\(after\s+{_DEP_REFS}\s*\)",
+    re.I,
+)
 VERIFY_MAX_ROUNDS = 3
 
 
@@ -202,6 +210,14 @@ def work_resumes_on(text: str, *, when_fn: Any = when) -> str | None:
 def paused_on_mr(text: str | None) -> int | None:
     """The MR number a goal pauses work on (`pause until !12 merges`), or None."""
     m = PAUSE_ON_MR_RE.search(text or "")
+    return int(m[1]) if m else None
+
+
+def own_mr_ref(text: str | None) -> int | None:
+    """The first `!N` a GitLab workspace's comment names as its own MR, skipping the ones it only waits for: `(after !5)`."""
+    for clause in (_DEPENDS_RE, PAUSE_ON_MR_RE, AFTER_RE):  # whole lists first: the other two stop at one ref
+        text = clause.sub(" ", text or "")
+    m = re.search(r"!(\d+)", text or "")
     return int(m[1]) if m else None
 
 
