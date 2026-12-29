@@ -4119,13 +4119,17 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
     const t = await pg.$$eval("#card .cskip", x => x.map(e => e.textContent)); await pg.keyboard.press("Escape"); return t };
   assert.equal(await rowBell(page), 1, "its row has a bell");
   assert.deepEqual(await why(page), ["Didn't mergeconflicts with main"], "its card says why");
-  const later = await boot(page.context().browser(), await page.evaluate(() => snapObj()), "", w([], "none", "s2"));
+  const kept = await lastSave(page), later = await boot(page.context().browser(), kept, "", w([], "none", "s2"));
   assert.deepEqual([await rowBell(later), await why(later)], [1, ["Didn't mergeconflicts with main"]], "a restart keeps it: that head isn't tried again");
   assert.deepEqual(later._errs, []); await later.close();
+  const bad = await boot(page.context().browser(), {...kept, mergeNo: {"/w/ar": {sha: "s2", error: {toString: null}}}}, "", w([], "none", "s2"));
+  assert.deepEqual([await rowBell(bad), await why(bad), bad._errs], [0, [], []], "a damaged entry is ignored"); await bad.close();
   await page.evaluate(t => term.workspaces(t), merged);
   assert.deepEqual([await rowBell(page), await why(page)], [0, []], "merged after all: gone");
   await page.evaluate(t => term.workspaces(t), w([], "none", "s3"));
   assert.deepEqual([await rowBell(page), await why(page)], [0, []], "a new head: gone");
+  await page.evaluate(() => term.tree({op: "auto-merge", path: "/w/ar", error: "too late"}));
+  assert.deepEqual([await rowBell(page), await why(page)], [0, []], "an answer for the old head doesn't mark the new one");
   // one you started, after auto-run tried the same workspace: you're waiting on it, so it answers in a dialog
   await page.evaluate(() => term.tree({op: "merge", path: "/w/ar", error: "conflicts with main"}));
   await page.waitForFunction(() => !$("dlg").hidden && $("dlg").textContent.includes("conflicts with main"));

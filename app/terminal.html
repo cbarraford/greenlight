@@ -3429,7 +3429,8 @@ function readyDone(o){
 function mergeDone(o){
   if (o.op === "auto-merge") {  // merged: the board says so. Not merged: its row and card say so until its MR moves on, over nothing you're typing in
     if (!o.error) return;
-    mergeNo = Object.fromEntries([...Object.entries(mergeNo).filter(([p]) => p !== o.path), [o.path, {sha: wsInfo(o.path)?.mr?.sha || "", error: String(o.error).slice(0, 300)}]].slice(-50));
+    const at = `${o.path}|merge|`, sha = autoDone.findLast(k => k.startsWith(at))?.slice(at.length);  // the head it tried: a scan may have moved the row on since
+    if (sha) mergeNo = Object.fromEntries([...Object.entries(mergeNo).filter(([p]) => p !== o.path), [o.path, {sha, error: String(o.error).slice(0, 300)}]].slice(-50));
     save(); render(); cardSync(o.path);
     return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: `Didn't merge ${wsName(o.path)}`, body: o.error});
   }
@@ -7138,8 +7139,8 @@ window.term = {
 let MAIN = q.get("main") === "1";
 const DEV = q.get("dev") || "";
 let autoDone = [];  // "path|kind|sha" tried; saved with the layout
-let mergeNo = {};  // path → {sha, error}: an auto-run's merge that failed, on the head it tried; saved with the layout, since no head is tried twice
-const mergeFail = w => { const f = w?.mr?.state === "opened" && Object.hasOwn(mergeNo, w.path) && mergeNo[w.path]; return f && f.sha === (w.mr.sha || "") ? String(f.error) : "" };
+let mergeNo = {};  // path → {sha, error}: an auto-run's merge that failed, on the head it tried; saved with the layout, since no head is tried twice (one that comes back still has it)
+const mergeFail = w => { const f = w?.mr?.state === "opened" && Object.hasOwn(mergeNo, w.path) && mergeNo[w.path]; return f && typeof f.error === "string" && f.sha === w.mr.sha ? f.error : "" };
 const AUTO_NAME = {ci: () => "Fix CI", conflicts: () => "Fix conflicts", review: () => "Review", threads: x => `Resolve ${x.n} thread${x.n > 1 ? "s" : ""}`};
 const tabBusy = t => paneOf(t).some(p => Date.now() - (p.out || 0) < 5000);  // output in the last 5s: Claude Code's TUI animates its spinner while it works, tool calls included, and goes quiet when idle (its title doesn't change). ponytail: a pane tailing a log reads busy
 function autoRun(){
