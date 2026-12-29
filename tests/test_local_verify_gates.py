@@ -867,6 +867,197 @@ def test_verified_dispatch_pushes_when_local_is_ahead_and_clean(signed_in_agents
     assert ws_state.load("v")["dispatches"][0]["agent"] == "claude"
 
 
+def test_dropped_push_turn_does_not_block_real_verify_as_repeat(signed_in_agents, branch, gl_home, monkeypatch):
+    """PR #1225: push-only dispatch at verified -> user drops commit, branch resets to PR head -> real verifier runs."""
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    _commit_ahead(branch)
+    local_sha = _git(branch, "rev-parse", "HEAD")
+    ws_state.observe(r)
+    # Tick 1: plan + act dispatches the push-only job (no verifier ran)
+    act1 = orchestrate.plan([r], {}, judge=False)[0]
+    assert act1["do"] == "dispatch" and act1["sig"] == f"verified-push@{local_sha}:{pr_sha}", act1
+    out1, launched1 = _act_verified(r)
+    assert out1 and "Push 1 local commit via the gate (no verifier ran)" in out1[0], out1
+    assert len(launched1) == 1
+    d1 = ws_state.load("v")["dispatches"][0]
+    assert d1["role"] == "push" and d1["sig"] == f"verified-push@{local_sha}:{pr_sha}", d1
+    # Push gate blocked it; user chose to drop the commit; agent reset back to PR head and stopped.
+    _git(branch, "reset", "-q", "--hard", pr_sha)
+    assert orchestrate.local_ahead(r) is None
+    card = ws_state.load("v")
+    card["dispatches"][0]["ts"] = int(time.time()) - 600
+    ws_state.save(card)
+    # Tick 2: no verifier has run on pr_sha — fork() must NOT treat the resolved push job as a failed verify
+    assert orchestrate.fork(r, ws_state.load("v")) is None
+    assert orchestrate.failed_dispatches(r, ws_state.load("v")) is None
+    assert ws_state.stage_attempts(ws_state.load("v"), r, check_local=True) is None
+    act2 = orchestrate.plan([r], {}, judge=False)[0]
+    assert act2["do"] == "dispatch" and act2["sig"] == f"verified@{pr_sha}", act2
+    out2, launched2 = _act_verified(r)
+    assert launched2 and "independent verifier" in launched2[0][1] and "Push 1 local commit" not in out2[0], (out2, launched2)
+    # Once the real verifier ran on pr_sha, moved_on() credits the prior push even without check_local
+    after = ws_state.load("v")
+    assert ws_state.moved_on(after["dispatches"][1], r, after["dispatches"])
+
+
+def test_failed_push_turn_with_commit_still_unpushed_is_caught_as_repeat(signed_in_agents, branch, gl_home, monkeypatch):
+    """A push-only dispatch that leaves the same commit unpushed still triggers repeat guard and MAX_SAME_STEP."""
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    _commit_ahead(branch, "a.py")
+    sha1 = _git(branch, "rev-parse", "HEAD")
+    ws_state.observe(r)
+    out1, _ = _act_verified(r)
+    assert out1 and "Push 1 local commit" in out1[0], out1
+    card = ws_state.load("v")
+    card["dispatches"][0]["ts"] = int(time.time()) - 600
+    ws_state.save(card)
+    # Same commit still unpushed: repeat guard MUST catch it
+    why = orchestrate.fork(r, ws_state.load("v"))
+    assert why and "didn't move it" in why and f"verified-push@{sha1}:{pr_sha}" in why, why
+    assert orchestrate.failed_dispatches(r, ws_state.load("v")) is not None
+    att = ws_state.stage_attempts(ws_state.load("v"), r, check_local=True)
+    assert att and att["stuck"], att
+    act_repeat = orchestrate.plan([r], {}, judge=False)[0]
+    assert act_repeat["do"] == "fork" and "didn't move it" in act_repeat["why"], act_repeat
+    # Stale stuck-push question stays open while sha1 is unpushed, and closes automatically if sha1 is dropped
+    stuck_sig = act_repeat["sig"]
+    card = ws_state.load("v")
+    card["forks"][stuck_sig] = {"choice": orchestrate.FORK[-1], "done": True, "ping_key": "@stuck:v", "ts": int(time.time()) - 300}
+    ws_state.save(card)
+    rec = {"key": "@stuck:v", "ts": int(time.time()) - 300, "step": "verified", "sha": pr_sha}
+    assert greenlight.stuck_moot("@stuck:v", rec, r, ws_state.load("v")) == ""
+    assert greenlight._held_stuck_agent(r, ws_state.load("v"), [rec])
+    # A new local commit (sha2) gets a fresh push attempt; if that also stays unpushed and a 3rd commit lands, MAX_SAME_STEP catches it
+    _commit_ahead(branch, "b.py")
+    assert greenlight.stuck_moot("@stuck:v", rec, r, ws_state.load("v"))  # old push question superseded by new local commit
+    assert orchestrate.fork(r, ws_state.load("v")) is None
+    out2, _ = _act_verified(r)
+    assert out2 and "Push 2 local commits" in out2[0], out2
+    card = ws_state.load("v")
+    for d in card["dispatches"]:
+        d["ts"] = int(time.time()) - 600
+    ws_state.save(card)
+    _commit_ahead(branch, "c.py")
+    why_cap = orchestrate.fork(r, ws_state.load("v"))
+    assert why_cap and "2 dispatches for step verified haven't passed it" in why_cap, why_cap
+    # Dropping all local commits resets to pr_sha: resolved pushes no longer trip MAX_SAME_STEP and old stuck question is moot
+    _git(branch, "reset", "-q", "--hard", pr_sha)
+    assert greenlight.stuck_moot("@stuck:v", rec, r, ws_state.load("v"))
+    assert orchestrate.fork(r, ws_state.load("v")) is None
+
+
+def test_resolved_push_turns_do_not_consume_max_same_step_or_hide_real_verify_repeats(signed_in_agents, branch, gl_home, monkeypatch):
+    """Resolved/landed pushes don't eat MAX_SAME_STEP, while real verify repeats on the same commit still fork."""
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    ws_state.observe(r)
+    now = int(time.time())
+    # 1 older failed verify at an earlier PR sha + 1 resolved push at current pr_sha (local is clean at pr_sha)
+    card = ws_state.load("v")
+    card["dispatches"] = [
+        {"ts": now - 400, "agent": "agy", "step": "verified", "sig": f"verified-push@deadbeef:{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "push", "pending": False},
+        {"ts": now - 800, "agent": "claude", "step": "verified", "sig": "verified@00001111", "sha": "00001111", "mr_iid": 1, "role": "verify", "pending": False},
+    ]
+    ws_state.save(card)
+    assert orchestrate.fork(r, ws_state.load("v")) is None  # only 1 unresolved verify (< MAX_SAME_STEP - 1)
+    # Landed push (PR head moved off its sha): moved_on is True even without git checks
+    moved_row = {**r, "mr": {**r["mr"], "sha": "11112222"}}
+    assert ws_state.moved_on(card["dispatches"][0], moved_row, card["dispatches"])
+    # Real verify repeat on pr_sha (even after a resolved push) is still caught
+    card["dispatches"].insert(1, {"ts": now - 600, "agent": "codex", "step": "verified", "sig": f"verified@{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "verify", "pending": False})
+    ws_state.save(card)
+    why = orchestrate.fork(r, ws_state.load("v"))
+    assert why and "codex" in why and "didn't move it" in why, why
+
+
+def test_legacy_verified_push_dispatch_record_respects_role_both_ways(signed_in_agents, branch, gl_home, monkeypatch):
+    """Cards recorded before verified-push@ (sig=verified@<sha>, role=push) don't block verify once dropped, but still catch unpushed repeats."""
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    ws_state.observe(r)
+    now = int(time.time())
+    card = ws_state.load("v")
+    card["dispatches"] = [
+        {"ts": now - 30, "agent": "agy", "step": "verified", "sig": f"verified@{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "push", "pending": False},
+    ]
+    ws_state.save(card)
+    # Commit already dropped -> no repeat, no settling wait on the finished push, real verify dispatches immediately
+    assert orchestrate.fork(r, ws_state.load("v")) is None
+    assert orchestrate.plan([r], {}, judge=False)[0]["do"] == "dispatch"
+    assert ws_state.stage_attempts(ws_state.load("v"), r, check_local=True) is None
+    # Commit still unpushed -> legacy role=push record STILL catches the repeat
+    _commit_ahead(branch)
+    card = ws_state.load("v")
+    card["dispatches"][0]["ts"] = now - 600
+    ws_state.save(card)
+    why = orchestrate.fork(r, ws_state.load("v"))
+    assert why and "a agy dispatch for this same situation" in why and "didn't move it" in why, why
+
+
+def test_act_one_syncs_dispatch_sig_when_local_ahead_changes_between_plan_and_act(signed_in_agents, branch, gl_home, monkeypatch):
+    """If local commits appear or disappear between plan() and act_one(), the recorded sig matches the actual turn."""
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    _commit_ahead(branch)
+    local_sha = _git(branch, "rev-parse", "HEAD")
+    ws_state.observe(r)
+    # Plan saw verified@pr_sha, then a local commit appeared before act_one
+    live = {"worktreeId": r["id"], "branch": "feat", "linkedPR": 1, "comment": "", "agents": []}
+    with mock.patch.object(orchestrate, "live_worktree", return_value=live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), \
+            mock.patch.object(greenlight, "note"), \
+            mock.patch.object(orchestrate, "prebake_tryout", return_value=None), \
+            mock.patch.object(orchestrate, "launch"):
+        orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": f"verified@{pr_sha}"}, {})
+    d = ws_state.load("v")["dispatches"][0]
+    assert d["role"] == "push" and d["sig"] == f"verified-push@{local_sha}:{pr_sha}", d
+    # Reverse race: plan saw verified-push@..., then local commit was dropped before act_one
+    _git(branch, "reset", "-q", "--hard", pr_sha)
+    with mock.patch.object(orchestrate, "live_worktree", return_value=live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), \
+            mock.patch.object(greenlight, "note"), \
+            mock.patch.object(orchestrate, "prebake_tryout", return_value=None), \
+            mock.patch.object(orchestrate, "launch"):
+        orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": f"verified-push@{local_sha}:{pr_sha}"}, {})
+    d2 = ws_state.load("v")["dispatches"][0]
+    assert d2["role"] == "verify" and d2["sig"] == f"verified@{pr_sha}", d2
+
+
+def test_full_send_parked_verified_row_keeps_verified_sig_when_ahead(branch, gl_home, monkeypatch):
+    """Full send handles ahead commits via _recover_local; sig() keeps verified@<sha> so parked() stays parked."""
+    import fullsend
+
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    ws_state.observe(r)
+    fullsend.set_member(str(branch), "v", "v", True, wid=r["id"], branch="feat")
+    _commit_ahead(branch)
+    assert orchestrate.sig(r) == f"verified@{pr_sha}"
+    card = ws_state.load("v")
+    card["forks"][f"verified@{pr_sha}"] = {"choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "ts": int(time.time()) + 10}
+    ws_state.save(card)
+    assert orchestrate.parked(r, {"v": ws_state.load("v")}, [])
+    # A dropped Full send publish@ dispatch at verified does not count toward MAX_SAME_STEP once synchronized
+    _git(branch, "reset", "-q", "--hard", pr_sha)
+    card = ws_state.load("v")
+    now = int(time.time())
+    card["dispatches"] = [
+        {"ts": now - 400, "agent": "claude", "step": "verified", "sig": f"publish@deadbeef:{pr_sha}:base", "sha": pr_sha, "mr_iid": 1, "role": "push", "pending": False},
+        {"ts": now - 800, "agent": "codex", "step": "verified", "sig": "verified@00001111", "sha": "00001111", "mr_iid": 1, "role": "verify", "pending": False},
+    ]
+    ws_state.save(card)
+    assert orchestrate.fork(r, ws_state.load("v")) is None
+
+
 def test_verified_dispatch_under_hold_still_pushes_first(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = {**_row(branch), "goal": "Merge #1: tool (hold)"}

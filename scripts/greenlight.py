@@ -5013,7 +5013,7 @@ def _held_stuck_agent(row, card, records, steward=False):
     if ws_state.would_reset(card, row):
         return False
     forks = card.get("forks")
-    if not isinstance(forks, dict):
+    if not isinstance(forks, dict) or not forks:
         return False
     cached = forks.get(orchestrate.sig(row))
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):

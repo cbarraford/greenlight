@@ -1948,7 +1948,9 @@ def attempt_sig(row, sha=None):
     step = (row.get("next") or {}).get("step") or ""
     if step == "freeform":
         return f"freeform:{digest(row.get('goal') or '')}"
-    if step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
+    if step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("push"):
+        step = "verified-push"
+    elif step == "verified" and ((row.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         step = "verified-fix"  # the builder's fix of a verdict, as orchestrate.sig keys it
     s = (row.get("mr") or {}).get("sha") if sha is None else sha
     return f"{step}@{s or ''}"
@@ -1971,24 +1973,50 @@ def died_on_quota(d, row, dispatches=None):
     return dispatches is None or next((x for x in dispatches if harness.canonical(x.get("agent")) == agent), None) is d
 
 
+def is_verified_push(d):
+    """True when dispatch record `d` was a push-only turn during step `verified` (not Full send `publish@`)."""
+    sig_s = str(d.get("sig") or "")
+    return sig_s.startswith("verified-push@") or (
+        d.get("step") == "verified" and d.get("role") == "push" and not sig_s.startswith("publish@")
+    )
+
+
+def _push_moved_on(d, kind, at, head, v, dispatches, same):
+    """A `verified` push-only turn moved on once the PR head left it, a verifier ran on it, or a verdict landed there."""
+    pr = at.split(":", 1)[1] if kind == "verified-push" and ":" in at else at
+    if bool(pr and head) and not same(pr, head):
+        return True
+    if not pr:
+        return False
+    t = int(d.get("ts") or 0)
+    seen = [int(ts or 0) for s, ts in [(v.get("sha"), v.get("ts")), *(v.get("checked") or [])] if same(pr, s)]
+    verifies = [int(x.get("ts") or 0) for x in dispatches
+                if x.get("role") != "push" and str(x.get("sig") or "").startswith("verified@")
+                and same(pr, str(x.get("sig") or "").partition("@")[2])]
+    return any(e > t for e in (*seen, *verifies))
+
+
 def moved_on(d, row, dispatches=()):
     """A `verified` dispatch that moved the verify -> fix -> re-verify loop on, so it's no repeat: a verifier whose verdict was
     recorded after it was sent, with no other verifier sent to its commit between (the receipt, or its `checked` history, has a
     verdict there; with none left, after a `reset` or on a receipt older than `checked`, a fix for that commit stands in for it),
-    or a fixer whose commit landed (the head moved off it). VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps
-    counting each dispatch."""
+    a push-only turn whose commit landed or was followed by verification, or a fixer whose commit landed (the head moved off it).
+    VERIFY_MAX_ROUNDS bounds that loop instead. Every other step keeps counting each dispatch."""
     kind, _, at = str(d.get("sig") or "").partition("@")
     mr = row.get("mr") or {}
     head, v = mr.get("sha") or "", mr.get("verify") or {}
     same = lambda a, b: bool(a and b) and (a.startswith(b) or b.startswith(a))  # noqa: E731 - a short sha names its commit too
     if kind == "verified-fix":
         return bool(at and head) and not same(at, head)
+    if kind == "verified-push" or (kind == "verified" and d.get("role") == "push"):
+        return _push_moved_on(d, kind, at, head, v, dispatches, same)
     if kind == "publish":  # publish@<local head>:<PR sha>:<target>: it landed once the PR is off the sha it saw
         pr = at.split(":")[1] if at.count(":") >= 1 else ""
         return bool(pr and head) and not same(pr, head)
     if kind == "verified" and at:
         t = int(d.get("ts") or 0)  # a verdict or fix stamped before this dispatch, or in its second, says nothing about it (a re-send that recorded nothing)
-        stamps = lambda sig: [int(x.get("ts") or 0) for x in dispatches if x.get("sig") == sig]  # noqa: E731
+        stamps = lambda sig: [int(x.get("ts") or 0) for x in dispatches  # noqa: E731
+                              if x.get("sig") == sig and not (sig.startswith("verified@") and x.get("role") == "push")]
         seen = [int(ts or 0) for s, ts in [(v.get("sha"), v.get("ts")), *(v.get("checked") or [])] if same(at, s)]  # the receipt + the ones it replaced
         # a verdict at the commit answers (a fix sent off an older one excuses nothing); with none left, a fixer there stands in for it.
         # Each credits one verifier, the newest sent there before it: it can't tell which one recorded
@@ -2086,7 +2114,8 @@ def reset_attempts(card_key, *, step=None):
         c["dispatches"] = [d for d in c.get("dispatches") or []
                            if d.get("pending") or (step and d.get("step") != step)]
         if step:
-            c["forks"] = {k: v for k, v in (c.get("forks") or {}).items() if not k.startswith((f"{step}@", f"{step}-fix@")) and k != step}
+            c["forks"] = {k: v for k, v in (c.get("forks") or {}).items()
+                          if not k.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) and k != step}
         else:
             c["forks"] = {}
         append_activity(c, f"Reset stage attempts{f' for {step}' if step else ''}", kind="attempt", step=step or "")
@@ -2178,14 +2207,6 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
     failed = [d for d in (non_aborted[1:] if any_active else non_aborted) if not moved_on(d, row, dispatches)]
     if not failed:
         return None
-    count = len(failed)
-    here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
-    same_sha = sum(here)
-    counted_here = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, dispatches)]  # listed, but a quota death never makes it stuck
-    stuck = False if any_working else bool(any(counted_here) or len(counted_here) >= 2)
-    nxt_agent = nxt.get("agent")
-    if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
-        stuck = False
     if check_local and row.get("path"):
         lkey = (row["path"], sha)
         if local_cache is not None and lkey in local_cache:
@@ -2194,8 +2215,20 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
             local = local_work(row.get("path"), sha)
             if local_cache is not None:
                 local_cache[lkey] = local
+        if not local.get("ahead") and os.path.isdir(str(row["path"])):
+            failed = [d for d in failed if not is_verified_push(d)]
+            if not failed:
+                return None
     else:
         local = {}
+    count = len(failed)
+    here = [d.get("sig") == cur_sig or bool(sha and d.get("sha") == sha) for d in failed]
+    same_sha = sum(here)
+    counted_here = [h for d, h in zip(failed, here, strict=True) if not died_on_quota(d, row, dispatches)]  # listed, but a quota death never makes it stuck
+    stuck = False if any_working else bool(any(counted_here) or len(counted_here) >= 2)
+    nxt_agent = nxt.get("agent")
+    if stuck and count == 1 and "out of tokens" in (nxt.get("action") or "") and nxt_agent and nxt_agent not in {d.get("agent") for d in failed}:
+        stuck = False
     last = failed[0]
     summary_text = ((card.get("failed_approaches") or [""])[0] or card.get("current_hypothesis") or (row.get("agent") or {}).get("last") or "")
     summary_text = " ".join(str(summary_text).split())[:160]

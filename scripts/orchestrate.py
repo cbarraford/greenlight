@@ -308,15 +308,70 @@ def merge_agent_blocks(live, r, *, allow_verified_ready=False):
     )
 
 
+_UNSET = object()
+
+
+def _verified_push_turn(r):
+    """True when a `verified` row will run a push-only turn rather than a fresh verifier."""
+    if (r.get("next") or {}).get("step") != "verified":
+        return False
+    verify = (r.get("mr") or {}).get("verify") or {}
+    if verify.get("push"):
+        return True
+    if verify.get("phase") == "fix" or fullsend.is_member(r) or not may_push(r):
+        return False
+    ahead = local_ahead(r)
+    return bool(ahead and ahead[1])
+
+
+def _verified_push_dispatch(d):
+    """True when dispatch record `d` was a push-only turn during step `verified`."""
+    return ws_state.is_verified_push(d)
+
+
+def _same_situation(d, s, pr_sha=""):
+    """Whether dispatch `d` represents situation `s`, keeping push-only turns separate from fresh verifiers
+    (including legacy cards where push turns were recorded under `verified@<sha>` with `role='push'`)."""
+    if s.startswith("verified-push@"):
+        if d.get("sig") == s:
+            return True
+        return bool(pr_sha and d.get("role") == "push" and d.get("sig") == f"verified@{pr_sha}")
+    if d.get("sig") != s:
+        return False
+    return not (s.startswith("verified@") and d.get("role") == "push")
+
+
+def _dispatch_moved_on(d, r, dispatches, *, ahead=_UNSET):
+    """Whether dispatch `d` moved on or had its push precondition resolved (commit landed or dropped)."""
+    if ws_state.moved_on(d, r, dispatches):
+        return True
+    if _verified_push_dispatch(d):
+        if ((r.get("mr") or {}).get("verify") or {}).get("push"):
+            return False
+        if not may_push(r):
+            return True
+        cur_ahead = local_ahead(r) if ahead is _UNSET else ahead
+        return not cur_ahead
+    if str(d.get("sig") or "").startswith("publish@") and d.get("step") == "verified" and fullsend.is_member(r):
+        return fullsend.relation(r) in ("synchronized", "behind")
+    return False
+
+
 def sig(r):
     """The situation a dispatch is for: the step at a commit (a free-form goal: the goal itself)."""
     nxt = r["next"]
     if nxt["step"] == "freeform":
         return f"freeform:{ws_state.digest(r.get('goal') or '')}"
     step = nxt["step"]
+    pr_sha = (r.get("mr") or {}).get("sha") or ""
+    if _verified_push_turn(r):
+        local = head(r)
+        if local and pr_sha and local != pr_sha:
+            return f"verified-push@{local}:{pr_sha}"
+        return f"verified-push@{pr_sha or local}"
     if step == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") == "fix":
         step = "verified-fix"  # the builder fixing a verdict at this commit is a new situation, not a repeat of the verifier that gave it
-    return f"{step}@{(r.get('mr') or {}).get('sha') or head(r)}"
+    return f"{step}@{pr_sha or head(r)}"
 
 
 def ci_jobs(r):
@@ -370,16 +425,19 @@ def keyed(rows, migrate=True):
 def fork(r, card):
     """Why this dispatch needs judgment, or None when it's mechanical."""
     s, step = sig(r), r["next"]["step"]
+    pr_sha = (r.get("mr") or {}).get("sha") or ""
     ci = ci_mark(r).get("ci")
     # a CI fix that re-ran its jobs keeps the head: a re-run that failed again is new, not a repeat (MAX_SAME_STEP still bounds it)
-    same = [d for d in card["dispatches"] if d.get("sig") == s and not (ci and d.get("ci") and d["ci"] != ci)
+    same = [d for d in card["dispatches"] if _same_situation(d, s, pr_sha) and not (ci and d.get("ci") and d["ci"] != ci)
             and not ws_state.died_on_quota(d, r, card["dispatches"])]  # a run that ran out of quota proved nothing about the situation
     nxt_agent = r["next"].get("agent")
     if same and "out of tokens" in r["next"]["action"] and nxt_agent and nxt_agent not in {d["agent"] for d in same}:
         return None  # the agent we sent hit its limit mid-task: the next one takes it (SKILL.md), no judgment needed
     if same:
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
-    if sum(d.get("step") == step and not ws_state.moved_on(d, r, card["dispatches"]) and not ws_state.died_on_quota(d, r, card["dispatches"])
+    ahead = local_ahead(r) if step == "verified" and any(_verified_push_dispatch(d) for d in card["dispatches"]) else _UNSET
+    if sum(d.get("step") == step and not _dispatch_moved_on(d, r, card["dispatches"], ahead=ahead)
+           and not ws_state.died_on_quota(d, r, card["dispatches"])
            for d in card["dispatches"]) >= MAX_SAME_STEP - 1:
         return f"{MAX_SAME_STEP - 1} dispatches for step {step} haven't passed it"
     return None
@@ -2010,7 +2068,7 @@ def _plan_agent_fork(r, card, nxt, s, why, judge, records, attempts, generation)
         via = answered.get("answer_via")
         provider = "auto" if via == "auto" else "deadline" if via == "deadline" else "user"
         cached = {**cached, "choice": FORK[0], "provider": provider, "done": False, "why": f"{provider} chose dispatch again"}
-    latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
+    latest = next((d for d in card["dispatches"] if _same_situation(d, s, (r.get("mr") or {}).get("sha") or "")), None)
     if cached and cached.get("done") and cached["choice"] != FORK[-1] and latest and latest.get("judged"):
         why = (f"your '{cached['choice']}' didn't move it either" if cached.get("provider") == "user" else
                f"greenlight's judged '{cached['choice']}' didn't move it either")
@@ -2150,7 +2208,8 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
             if relation != "ahead":
                 why = "Waiting to compare the checkout with the PR head before retrying CI"
                 return {"do": "skip", "why": why, "checkout_wait": True}, False, records
-    latest = next((d for d in card["dispatches"] if d.get("sig") == s), None)
+    pr_sha = (r.get("mr") or {}).get("sha") or ""
+    latest = next((d for d in card["dispatches"] if _same_situation(d, s, pr_sha)), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
             "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
         return _waiting_for_slot(recovery, "recent dispatch still settling"), False, records
@@ -2169,7 +2228,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
             return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
     token_switch = (
         latest and "out of tokens" in nxt["action"] and nxt.get("agent")
-        and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if d.get("sig") == s}
+        and nxt["agent"] not in {d.get("agent") for d in card["dispatches"] if _same_situation(d, s, pr_sha)}
         and not (card["forks"].get(s) and card["forks"][s]["choice"] == FORK[-1])
     )
     if token_switch and attempts < MAX_AUTO_ATTEMPTS:
@@ -2260,7 +2319,7 @@ def failed_dispatches(r, card):
     d = card["dispatches"][0] if card["dispatches"] else None
     if not d or d.get("pending") or d.get("judged") or (r.get("agent") or {}).get("state") == "working" or r["next"]["owner"] != "agent":
         return None
-    if d.get("step") != r["next"]["step"] or time.time() - d.get("ts", 0) < 120 or ws_state.moved_on(d, r, card["dispatches"]):
+    if d.get("step") != r["next"]["step"] or time.time() - d.get("ts", 0) < 120 or _dispatch_moved_on(d, r, card["dispatches"]):
         return None
     return d
 
@@ -3893,6 +3952,8 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
         return early
+    if not v and (dispatch_role(r) == "push") != str(a.get("sig") or "").startswith("verified-push@"):
+        a = {**a, "sig": sig(r)}
     if handoff_pane:
         r = {**r, "_handoff_pane": handoff_pane}
     return _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, rate_limit_handoff, gate, tryout_failed, supersede_peers, peers)
