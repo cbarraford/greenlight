@@ -3722,13 +3722,12 @@ def _act_fork_ask_user(r, name, a, key, ref, v, expected):
     nonagent = r["next"]["owner"] != "agent"
     said = ""
     if v.get("human_only"):  # only you read this one: a model answering for you keeps judging on the facts alone
-        import asks  # noqa: PLC0415
         with contextlib.suppress(Exception):
             said = asks._read_whole_said(r["path"])
     sent_ping = greenlight.ping(
         f"{name}: {a['why']}. Next step: {str(r['next'].get('action') or '').strip()} {url}"
-        + (f"\n\nIts agent's last message:\n{said}\n" if said else "")
-        + ("" if nonagent else "\nShould Greenlight send another agent to retry this step or leave it paused?")
+        + ("" if nonagent else ("\n\n" if said else "\n") + "Should Greenlight send another agent to retry this step or leave it paused?")
+        + (f"\n\n{asks.SAID}{said}" if said else "")  # last: whatever follows it reads as the agent's words
         + ("\nOptions: continue | leave it" if nonagent else "\nOptions: dispatch again | leave it"),
         key=ping_key, ws=[r["id"]], kind="agent-stuck", dedupe="open", **({"ask": True} if v.get("human_only") else {}),
     )

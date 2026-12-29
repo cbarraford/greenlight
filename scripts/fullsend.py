@@ -849,7 +849,7 @@ def hold_question(row, status, head, tried=0, blocked="", waiting=False):
         whole = asks._read_whole_said(row["path"])
     whole = whole or str(ag.get("said") or ag.get("last") or "").strip()
     said = (whole if whole and (not pt or asks.contains_said(whole, pt)) else pt) or (row.get("rebase") or {}).get("question") or ""
-    parts += [f"Its agent's last message:\n{said}" if said else "", mr.get("web_url") or ""]
+    parts += [mr.get("web_url") or "", asks.SAID + said if said.strip() else ""]  # the quote last: whatever follows it reads as the agent's words
     return "\n\n".join(p for p in parts if p) + f"\nOptions: {options}"
 
 

@@ -12877,6 +12877,46 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     const rwyFullText = await rp.textContent(".rwycard");
     assert.ok(rwyFullText.includes(longGoal370), "Runway expanded Goal carries entire >300-char goal");
     for (const f of findings8) assert.ok(rwyFullText.includes(f), `Runway expanded findings include full finding: ${f.slice(0, 40)}`);
+    // The real text of a hold and of a human-only fork (no model writer) with verifier defects and a long agent message: the list is a row
+    // of its own, the PR link stays a link, and neither is inside the agent's words.
+    const quotedAsk = (kind, said) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "dash-quoted-"));
+      try {
+        execFileSync("python3", ["-c", `
+import json, pathlib, sys
+sys.path.insert(0, "scripts")
+import asks, dash, decisions, fullsend, greenlight, orchestrate
+kind, said, home = sys.argv[1:]
+row = {"id": "w1", "name": "guard-verifier-rm", "path": home, "card": "guard", "branch": "b", "project": "octo/greenlight", "forge": "github", "goal": "Keep rm guards safe",
+       "agent": {"state": "done", "type": "codex"}, "next": {"owner": "agent", "step": "verified", "action": "Fix the defects"},
+       "mr": {"iid": 1160, "ref": "#1160", "sha": "abc1234567", "target_branch": "main", "web_url": "https://github.com/octo/greenlight/pull/1160",
+              "verify": {"sha": "abc1234567", "verdict": "fail", "round": 3, "defects": ["DEFECT_ONE hides the last row"], "unproven": ["UNPROVEN_TWO on a phone"]}}}
+pathlib.Path(home, "last.json").write_text(json.dumps({"rows": [row]}))
+dash.last_said = lambda *a, **k: said
+asks._ask_model = lambda *a, **k: None
+orchestrate.set_fork = lambda *a, **k: True
+if kind == "fork":
+    orchestrate._act_fork_ask_user(row, row["name"], {"why": "stuck twice", "sig": "s"}, "guard", "#1160", {"human_only": True, "ping_key": "@k"}, None)
+else:
+    greenlight.ping(fullsend.hold_question(row, "diverged", "deadbeef"), "@k", ["w1"], "agent-stuck", ask=True, verbatim=kind == "verbatim", dedupe=False)
+d = decisions.load()[-1]
+pathlib.Path(home, "out.json").write_text(json.dumps({"text": d["question"], "options": d.get("shown") or d.get("options") or []}))
+`, kind, said, home], {encoding: "utf8", cwd: path.join(__dirname, ".."), env: {...process.env, GREENLIGHT_HOME: home}, stdio: ["ignore", "ignore", "pipe"]});
+        return JSON.parse(fs.readFileSync(path.join(home, "out.json"), "utf8"));
+      } finally { fs.rmSync(home, {recursive: true, force: true}) }
+    };
+    const quotedSaid = "QUOTE_OPEN: rebased onto main. " + "Checked another caller of the guard. ".repeat(30) + "All safe.\n\nQUOTE_END: waiting to push.";
+    for (const [i, kind] of ["plain", "verbatim", "fork"].entries()) {
+      const q = quotedAsk(kind, quotedSaid);
+      await rp.evaluate(q => mc.decisions({pings: [q]}), {id: `q-quoted-${kind}`, key: "@k", kind: "agent-stuck", ws: ["guard-verifier-rm"], ts: t0 + 109 + i / 10, ...q});
+      const dd = k => rp.locator(".rwycard dt", {hasText: k}).locator("xpath=following-sibling::dd[1]");
+      assert.equal(await dd("The verifier's list").textContent(), "- DEFECT_ONE hides the last row\n- UNPROVEN_TWO on a phone", `${kind}: the verifier's list is its own row, shown before any Show more`);
+      const agent = dd("Its agent's last message");
+      await agent.locator(".rwyexp").click();
+      assert.equal(await agent.locator(".rwybody").textContent(), quotedSaid, `${kind}: only the agent's words are under its name`);
+      if (kind === "fork") assert.match(await rp.textContent(".rwycard .rwyask"), /Should Greenlight send another agent/);
+      else assert.deepEqual(await rp.locator(".rwycard .rwyask > p a").evaluateAll(as => as.map(a => a.getAttribute("href"))), ["https://github.com/octo/greenlight/pull/1160"], `${kind}: the PR link is clickable`);
+    }
     // Workspace with NO PR and a 180-char goal: Goal row stays visible and whole (never clipped away because title === goal) at 1280 and 900 px
     const noPrGoal = "NO_PR_GOAL_OPEN: Migrate every background scanner worker to structured JSON spans while preserving backward-compatible diagnostic logs across all macOS and Linux hosts cleanly. NO_PR_GOAL_END.";
     assert.ok(noPrGoal.length > 170);

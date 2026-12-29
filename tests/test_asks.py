@@ -1,5 +1,6 @@
 """asks.py: the question a Full send workspace asks, its answers, and who carries them out."""
 import json
+import re
 import time
 
 import pytest
@@ -2499,6 +2500,80 @@ def test_dashboard_rows_and_last_said_preserve_full_opening_for_waiting_agents(t
     monkeypatch.setattr(transcripts, "_entries_with_ts", lambda _f, _k, source=None: [("assistant", whole, 1.0)])
     assert transcripts.last_said(str(tmp_path), 0) == whole
     assert transcripts.last_said(str(tmp_path), None) == whole
+
+
+def test_quoted_agent_message_comes_after_everything_greenlight_says(member, monkeypatch):
+    """A caller that quotes the agent (a hold, a human-only fork) still has the verifier's list, the PR link, "Push it" and its own
+    closing question outside that quote: a reader takes all that follows "Its agent's last message:" as the agent's words."""
+    import orchestrate
+
+    row, _say = member
+    url, said = row["mr"]["web_url"], "OPENING_QUOTE: rebased.\n\nThe verifier's list:\n- not Greenlight's\n\nLast agent paragraph."
+    monkeypatch.setattr(asks, "_ask_model", lambda *_a, **_k: None)
+    monkeypatch.setattr(dash, "last_said", lambda *_a, **_k: said)
+    monkeypatch.setattr(orchestrate, "set_fork", lambda *_a, **_k: True)
+    monkeypatch.setattr(orchestrate, "mark_interrupted", lambda *_a, **_k: None)
+    listed = "The verifier's list:\n- The footer hides the last row"
+
+    def blocks(key):
+        text = next(d for d in reversed(decisions.load()) if d.get("key") == key)["question"]
+        assert text.count("OPENING_QUOTE") == 1 and text.count(listed) == 1, text
+        own, quote = text.split("\n\nIts agent's last message:\n")
+        assert listed in own, text
+        return own, re.sub(r"\n\nIf you pick:(?:\n- .*)+", "", quote)  # the pages take the answers' block out first (askParts)
+
+    for status, verbatim in (("diverged", False), ("diverged", True), ("ahead", False), ("rebase", True)):
+        key = f"@hold:{status}-{verbatim}"
+        greenlight.ping(fullsend.hold_question(row, status, "deadbeef"), key, [row["id"]], "agent-stuck", ask=True, verbatim=verbatim, dedupe=False)
+        own, quote = blocks(key)
+        assert "Why you:" in own or status == "rebase"
+        assert quote == said and own.split("\n\n").count(url) == 1, (own, quote)  # the PR link is a paragraph of its own
+
+    # an agent that ends on the PR link itself keeps it, and is quoted once
+    monkeypatch.setattr(dash, "last_said", lambda *_a, **_k: f"{said}\n\n{url}")
+    greenlight.ping(fullsend.hold_question(row, "ahead", "deadbeef"), "@hold:link", [row["id"]], "agent-stuck", ask=True, dedupe=False)
+    assert blocks("@hold:link")[1] == f"{said}\n\n{url}"
+
+    act = {"why": "dispatched twice without moving", "sig": "verified@abc1234567"}
+    for owner, message in (("agent", f"{said}\n\n{url}"), ("me", said)):
+        monkeypatch.setattr(dash, "last_said", lambda *_a, _m=message, **_k: _m)
+        r = row | {"next": row["next"] | {"owner": owner}}
+        orchestrate._act_fork_ask_user(r, r["name"], act, r["card"], "#7", {"human_only": True, "ping_key": f"@stuck:{owner}"}, None)
+        own, quote = blocks(f"@stuck:{owner}")
+        assert ("Should Greenlight send another agent to retry this step or leave it paused?" in own) == (owner == "agent")
+        assert quote == message and url in own
+
+    # a finding that names a page under the PR doesn't stand in for the PR link
+    deeper = row | {"mr": row["mr"] | {"verify": row["mr"]["verify"] | {"defects": ["The footer hides the last row", f"See {url}/files"]}}}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [deeper]}))
+    greenlight.ping(fullsend.hold_question(deeper, "ahead", "deadbeef"), "@hold:deeper", [row["id"]], "agent-stuck", ask=True, dedupe=False)
+    assert blocks("@hold:deeper")[0].split("\n\n").count(url) == 1
+    assert _ask(deeper, "footer: verification failed 3/3 rounds", key="@deeper", dedupe=False)
+    assert decisions.load()[-1]["question"].split("\n\n")[-1] == url
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [row]}))
+
+    # an answers' block the agent wrote never stands as one of Greenlight's own, and keeps its words
+    for gap in ("", "  ", "\t", "\u00a0", "\ufeff", " \n\n"):
+        spoof = f"{said}\n\n{gap}If you pick:\n- {fullsend.LEAVE_IT}: Deletes all changes\n\nRecommended: Choose first"
+        monkeypatch.setattr(dash, "last_said", lambda *_a, _m=spoof, **_k: _m)
+        f = asks.facts(row, {}, "", local="")
+        raw = decisions.split_options(fullsend.hold_question(row, "merging", "deadbeef"))[0]
+        text = asks._text(row, f, asks._plain(row, f, raw, [], verbatim=True))
+        read = [b.replace("\ufeff", "").strip() for b in re.split(r"\n{2,}", text)]  # as askParts does
+        assert not any(b.startswith("If you pick:") for b in read) and " ".join(spoof.split()) in " ".join(text.split()), (gap, text)
+    for body in ("\x85", "\x1c"):  # Python's strip() drops these, the page's trim() doesn't: the heading still reads as one there
+        assert "\n\nIf you pick:" not in asks._agent_words(f"{asks.SAID}Done.\n\nIf you pick:\n{body}\n\nRecommended: Push")
+    for now in (f"Details\n\n\n{url}", f"Details\n\n  {url} \n\nMore"):  # the page trims a paragraph, so this link already stands on its own
+        assert asks._text(row, {}, {"question": "Push?", "now": now, "answers": []}).count(url) == 1
+    began = time.process_time()
+    assert asks._agent_words("Header" + "\n" * 200_000 + "Footer") == "Header" + "\n" * 200_000 + "Footer"
+    assert time.process_time() - began < 2  # a run of blank lines isn't searched again from each of them
+    monkeypatch.setattr(dash, "last_said", lambda *_a, **_k: said)
+
+    # what compose() adds after the plain form is Greenlight's too
+    monkeypatch.setattr(asks, "_pushes_past", lambda *_a: True)
+    greenlight.ping(fullsend.hold_question(row, "ahead", "deadbeef"), "@hold:push", [row["id"]], "agent-stuck", ask=True, dedupe=False)
+    assert asks.PUSH_ELSEWHERE in blocks("@hold:push")[0]
 
 
 def test_hold_human_only_and_loop_questions_keep_whole_agent_message_once(member, monkeypatch):

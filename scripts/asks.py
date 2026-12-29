@@ -315,6 +315,34 @@ def overrides(act, raw):
     return bool(act["id"] == "accept" or act.get("loses_work") or held or OVERRIDE_RE.search(act["label"]))
 
 
+SAID = "Its agent's last message:\n"  # opens the agent's own words: a reader takes everything after it as theirs
+
+
+def _links(url, head, now):
+    """True when the PR's own link already stands in the question: a word of its headline or a paragraph of its own. One inside a finding's
+    prose, or a page under it, is neither."""
+    return url in head.split() or any(x.strip() == url for x in re.split(r"\n{2,}", now))
+
+
+def _agent_words(text):
+    """The agent's part of a question that has no answers' block of Greenlight's. The pages split on blank lines, trim, and read a last
+    "If you pick:" paragraph as Greenlight's (askParts): one the agent wrote joins the paragraph before it, and blank ones go."""
+    bits = re.split(r"(\n{2,})", text)  # paragraph, gap, paragraph…
+    for i in range(2, len(bits), 2):
+        words = bits[i].replace("\ufeff", "").strip()  # the page's trim() drops a BOM too
+        if not words:
+            bits[i - 1] = bits[i] = ""
+        elif words.startswith("If you pick:"):
+            bits[i - 1] = "\n"
+    return "".join(bits)
+
+
+def _split_said(rest):
+    """(the caller's own words, its agent's message it quoted after them): what else the question says goes between the two."""
+    own, _, said = f"\n\n{rest}".partition(f"\n\n{SAID}")
+    return own.strip(), said.strip()
+
+
 def _plain(row, f, raw, acts, *, verbatim=False):
     """The question without a model: the caller's words, the goal, the stage, PR state and the agent's whole message."""
     raw_s = str(raw or "").strip()
@@ -326,10 +354,11 @@ def _plain(row, f, raw, acts, *, verbatim=False):
     found = [*(v.get("defects") or []), *(v.get("unproven") or [])]
     items = [" ".join(str(x or "").split()) for x in found if str(x or "").strip()]
     v_block = ("The verifier's list:\n" + "\n".join(f"- {x}" for x in items)) if items else ""
-    now_parts = [p for p in (rest.strip(), v_block if v_block and v_block not in rest else "") if p]
+    own, said = _split_said(rest)
+    now_parts = [p for p in (own, v_block if v_block and v_block not in own else "") if p]
     last = str((f.get("agent") or {}).get("last_message") or "").strip()
     include_agent = bool(last) and not contains_said(raw_s, last)
-    return {"question": head.strip(), "now": "\n\n".join(now_parts), "agent": last if include_agent else "",
+    return {"question": head.strip(), "now": "\n\n".join(now_parts), "agent": last if include_agent else "", "said": said,
             "answers": answers, "confidence": 0.0}
 
 
@@ -348,23 +377,29 @@ def _text(row, f, q):
     ) if x)
     agent_summary = str(q.get("agent") or "").strip()
     whole_agent = str((f.get("agent") or {}).get("last_message") or "").strip()
-    combined_raw = "\n\n".join(x for x in (head, now) if x)
+    said = q.get("said") or ""  # the message the caller quoted: after everything Greenlight says itself
+    combined_raw = "\n\n".join(x for x in (head, now, said) if x)
     agent_in_raw = bool(whole_agent) and contains_said(combined_raw, whole_agent)
     agent_parts = []
     if agent_summary:
         agent_parts.append(f"Its agent says: {agent_summary}")
         if whole_agent and whole_agent not in agent_summary and not agent_in_raw:
-            agent_parts.append(f"Its agent's last message:\n{whole_agent}")
+            agent_parts.append(SAID + whole_agent)
     elif whole_agent and not agent_in_raw:
         agent_parts.append(f"Its agent says: {whole_agent}")
+    if said:
+        agent_parts.append(SAID + said)
+    picks = "\n".join(f"- {a['label']}: {a['does']}" for a in q["answers"] if a.get("does"))
+    if not picks:
+        agent_parts = [_agent_words(x) for x in agent_parts]
     parts = [head,
              meta_lines,
              now, f"Why you: {q['why_you']}" if q.get("why_you") else "",
              "Tried:\n" + "\n".join(f"- {x}" for x in q["tried"]) if q.get("tried") else "", f"Checks: {q['checked']}" if q.get("checked") else "",
              *agent_parts,
-             "If you pick:\n" + "\n".join(f"- {a['label']}: {a['does']}" for a in q["answers"] if a.get("does")) if any(a.get("does") for a in q["answers"]) else "",
+             f"If you pick:\n{picks}" if picks else "",
              f"Recommended: {q['because']}" if q.get("because") else "",
-             url if url and url not in head and url not in now else ""]
+             url if url and not _links(url, head, now) else ""]
     return "\n\n".join(p for p in parts if p)
 
 
