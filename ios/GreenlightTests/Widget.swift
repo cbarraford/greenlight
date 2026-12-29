@@ -1251,14 +1251,31 @@ private extension Glance.Box {
         let cached = await RunwayGlance.ask(nil, file: file, since: since, now: now + 60)
         #expect(cached.rows.count == 2 && cached.asOf == now)
 
-        let olderKnown: [String: RunwayGlance.Known] = [
-            "dev1": .init(page: decoded, runwayAt: now, questions: 0, questionsAt: now)
+        // Concurrent refresh during ask: newer on-disk entry survives, unpaired device is pruned, and missing-from-fresh active device is kept.
+        let hOther = Host(url: srv.url, name: "other", token: "tok", device: "dev3")
+        _ = await RunwayGlance.ask([h1, hOther], file: file, since: since, now: now) { _ in
+            let concurrent: [String: RunwayGlance.Known] = [
+                "dev1": .init(page: decoded, runwayAt: now + 30, questions: 3, questionsAt: now + 30),
+                "dev3": .init(page: decoded, runwayAt: now + 20, questions: 1, questionsAt: now + 20),
+                "unpaired": .init(page: decoded, runwayAt: now + 40, questions: 9, questionsAt: now + 40),
+            ]
+            try? JSONEncoder().encode(concurrent).write(to: file, options: [.atomic])
+            return [(h1, decoded, []), (hOther, nil, nil)]
+        }
+        let persisted = try JSONDecoder().decode([String: RunwayGlance.Known].self, from: Data(contentsOf: file))
+        #expect(persisted["dev1"]?.questions == 3 && persisted["dev1"]?.questionsAt == now + 30)
+        #expect(persisted["dev3"]?.questions == 1 && persisted["dev3"]?.runwayAt == now + 20)
+        #expect(persisted["unpaired"] == nil)
+
+        // Direct mergeKnown also keeps newer fresh over older on-disk.
+        let olderDisk: [String: RunwayGlance.Known] = [
+            "dev1": .init(page: decoded, runwayAt: now, questions: 1, questionsAt: now)
         ]
-        let newerKnown: [String: RunwayGlance.Known] = [
-            "dev1": .init(page: decoded, runwayAt: now + 30, questions: 2, questionsAt: now + 30)
+        let newerFresh: [String: RunwayGlance.Known] = [
+            "dev1": .init(page: decoded, runwayAt: now + 60, questions: 4, questionsAt: now + 60)
         ]
-        let merged = RunwayGlance.mergeKnown(newerKnown, olderKnown, activeDevices: ["dev1"])
-        #expect(merged["dev1"]?.questions == 2 && merged["dev1"]?.questionsAt == now + 30)
+        let keepFresh = RunwayGlance.mergeKnown(olderDisk, newerFresh, activeDevices: ["dev1"])
+        #expect(keepFresh["dev1"]?.questions == 4 && keepFresh["dev1"]?.questionsAt == now + 60)
     }
 
     @Test func runwayPartialFailuresStaleParkedAndDedup() throws {
@@ -1341,16 +1358,16 @@ private extension Glance.Box {
         #expect(mergeDedup.rows.isEmpty)
         #expect(mergeDedup.mergedSince == 1 && mergeDedup.fullyCheckedSince == 1)
 
-        // 8. shortClock keeps overnight (< 24h across midnight) time-only and omits year when older.
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        // 8. shortClock keeps overnight (< 24h across midnight) time-only and omits year when older, independent of host TZ/locale.
+        let cal = Calendar.current
         let late = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 23, minute: 30)))
         let morning = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 7, minute: 0)))
         let twoDaysLater = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 12, minute: 0)))
         let overnight = RunwayGlance.shortClock(late, relativeTo: morning)
-        #expect(!overnight.contains("2026") && !overnight.contains("Dec"))
+        #expect(overnight == late.formatted(date: .omitted, time: .shortened))
         let older = RunwayGlance.shortClock(late, relativeTo: twoDaysLater)
-        #expect(!older.contains("2026") && older.contains("28"))
+        #expect(older == late.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
+        #expect(!older.contains("2026"))
 
         // 9. VoiceOver privacy redaction omits change title on locked screens.
         let row = try #require(parkedGlance.rows.first { $0.id == "r #2" })

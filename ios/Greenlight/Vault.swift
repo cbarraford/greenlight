@@ -83,8 +83,8 @@ struct LastLooked: Sendable {
     }
 
     /// Whether unlocking the app should initialize the baseline when none has been recorded yet.
-    static func shouldRecordOnUnlock(wasLocked: Bool, nowLocked: Bool, existing: Date?) -> Bool {
-        wasLocked && !nowLocked && existing == nil
+    static func shouldRecordOnUnlock(wasLocked: Bool, nowLocked: Bool, existing: @autoclosure () -> Date?) -> Bool {
+        wasLocked && !nowLocked && existing() == nil
     }
 
     @discardableResult func clear() -> Bool {

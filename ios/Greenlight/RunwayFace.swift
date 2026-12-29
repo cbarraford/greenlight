@@ -157,7 +157,8 @@ struct RunwayGlance: Codable, Hashable, Sendable {
 
     /// Locked Keychain fallback: what was known, with its oldest timestamp.
     static func unread(was: [String: Known], since: Date, at: Date = .now) -> RunwayGlance {
-        var glance = RunwayGlance(since: since, asOf: was.values.compactMap(\.oldestAt).min(), at: at)
+        let oldest = was.values.compactMap(\.oldestAt).min() ?? (was.isEmpty ? nil : at)
+        var glance = RunwayGlance(since: since, asOf: oldest, at: at)
         glance.add(was, since: since, now: at)
         return glance
     }
@@ -241,7 +242,7 @@ struct RunwayGlance: Codable, Hashable, Sendable {
         for (device, entry) in sorted {
             guard let page = entry.page else { continue }
             for t in page.tracks {
-                if let merged = bestMerged[t.id], merged.at == 0 || t.at <= merged.at { continue }
+                if let merged = bestMerged[t.id], t.pr != nil || merged.at == 0 || t.at <= merged.at { continue }
                 if let cur = bestTrack[t.id] {
                     let curKey = (cur.track.kind.rank, -cur.track.pos, -cur.track.at, cur.device)
                     let newKey = (t.kind.rank, -t.pos, -t.at, device)
