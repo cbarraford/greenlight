@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
@@ -116,7 +117,8 @@ def _make_handler(phone_api):
         blind = False
         refuse = False
         slow_until = 0.0
-        late_until = 0.0
+        late = False
+        parked: ClassVar[set[int]] = set()  # the threads whose answer `late` holds
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
@@ -156,8 +158,11 @@ def _make_handler(phone_api):
         def _reply(self, code, obj, etag=""):
             if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
                 raise ConnectionResetError
-            if self.command == "GET" and self.path == "/v1/chief":
-                time.sleep(max(0.0, Handler.late_until - time.time()))
+            if Handler.late and code == 200 and self.command == "GET" and self.path == "/v1/chief":
+                Handler.parked.add(threading.get_ident())
+                while Handler.late:
+                    time.sleep(0.02)
+                Handler.parked.discard(threading.get_ident())
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError
@@ -226,7 +231,8 @@ class Control:
         self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.blind = self.handler_cls.refuse = False
-        self.handler_cls.slow_until = self.handler_cls.late_until = 0.0
+        self.handler_cls.slow_until = 0.0
+        self.handler_cls.late = False
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
@@ -385,9 +391,9 @@ class Control:
         """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
         self.handler_cls.blind = on == "yes"
 
-    def late(self, secs="8", **_):
-        """What the host says of Chief's conversation from now on, to a phone it knew when asked, arrives only after `secs`."""
-        self.handler_cls.late_until = time.time() + float(secs)
+    def late(self, on="yes", **_):
+        """What the host says of a changed conversation with Chief waits from now on, though the phone was let in; or is let go."""
+        self.handler_cls.late = on == "yes"
 
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""
@@ -426,7 +432,7 @@ class Control:
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "read": self.voice.read,
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "parked": len(self.handler_cls.parked), "read": self.voice.read,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
                 "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}

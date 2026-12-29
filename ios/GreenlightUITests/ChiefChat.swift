@@ -236,15 +236,17 @@ import XCTest
     func testALateLookBringsNothingBackFromAHostThatLetGo() throws {
         try chief()
         see(text("Ask about your goals"))
-        try host("late", ["secs": "12"])
-        let armed = Date.now
+        relaunch(["-timeout", "60"])
+        app.tabBars.buttons["Chief"].tap()
+        see(text("Ask about your goals"))
+        try host("late")
         write("Is it green?")
-        try until("Chief heard it") { try host.heard == 1 }
-        RunLoop.current.run(until: .now + 1)
+        try until("the regular look and the one after sending both wait") { try host.parked == 2 }
         try host("revoke")
         see(app.buttons["Pair again…"])
-        XCTAssertLessThan(Date.now.timeIntervalSince(armed), 12, "too slow to prove anything")
-        RunLoop.current.run(until: armed + 15)
+        try host("late", ["on": "no"])
+        try until("both are answered") { try host.parked == 0 }
+        RunLoop.current.run(until: .now + 2)
         XCTAssertFalse(text("You: Is it green?").exists)
         XCTAssertFalse(app.buttons["Start over"].exists)
     }
