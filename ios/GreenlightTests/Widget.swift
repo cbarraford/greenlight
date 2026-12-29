@@ -1152,12 +1152,14 @@ private extension Glance.Box {
         #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: t0))
         #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: false, nowLocked: true, existing: nil))
 
-        // Lazy @autoclosure skips Keychain lookup on lock transitions.
+        // Lazy @autoclosure skips Keychain lookup on lock transitions (evaluate outside #expect so Swift Testing doesn't eagerly capture arguments).
         var reads = 0
         func readExisting() -> Date? { reads += 1; return nil }
-        #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: false, nowLocked: true, existing: readExisting()))
+        let onLock = LastLooked.shouldRecordOnUnlock(wasLocked: false, nowLocked: true, existing: readExisting())
+        #expect(!onLock)
         #expect(reads == 0)
-        #expect(LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: readExisting()))
+        let onUnlock = LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: readExisting())
+        #expect(onUnlock)
         #expect(reads == 1)
     }
 
