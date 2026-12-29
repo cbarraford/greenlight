@@ -82,6 +82,13 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
         var workspace: String?  // Space.id; an older host sends none
         var driven: Bool?       // by Chief; the same
         var project: String? = nil
+
+        /// The same but for its project, which Store fills in from another host's copy when this one's host is older.
+        func isCopy(_ other: Part) -> Bool {
+            var mine = self
+            mine.project = other.project
+            return mine == other
+        }
     }
     // var: what Store joins from every host's copy
     var id: String, title: String

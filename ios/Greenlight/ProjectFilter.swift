@@ -7,7 +7,7 @@ struct ProjectFilterBar: View {
     @State private var picking = false
 
     var body: some View {
-        if store.showProjectPicker {
+        if store.showProjectPicker || picking {  // the open list stays, though unticking a project may leave nothing to pick from
             VStack(alignment: .leading, spacing: DS.Space.s8) {
                 Button { picking = true } label: {
                     HStack(spacing: DS.Space.s8) {

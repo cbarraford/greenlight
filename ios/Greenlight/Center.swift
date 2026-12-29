@@ -112,7 +112,7 @@ struct Center: View {
     }
 
     @ViewBuilder private var empty: some View {
-        if store.isProjectFiltered {
+        if store.isProjectFiltered, !store.hosts.isEmpty {
             FilteredEmpty(icon: "hex", title: "No workspaces in \(store.projectFilterLabel)", detail: "Try another project or show all projects.")
         } else {
             VStack(alignment: .leading, spacing: DS.Space.s4) {

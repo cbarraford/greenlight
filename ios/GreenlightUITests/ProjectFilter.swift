@@ -130,6 +130,70 @@ import XCTest
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'bill-tax, '")).firstMatch.exists)
     }
 
+    func testLaterSkipsHiddenQuestionsAndUnpairingTheLastHostOffersPairing() throws {
+        try host("board", ["name": "projects"])
+        try host("ask", ["name": "job", "id": "a1-1", "mins": "30", "workspace": "shop-cart", "repo": "acme/shop", "question": "First shop question?"])
+        try host("ask", ["name": "job", "id": "a2-1", "mins": "20", "workspace": "bill-tax", "repo": "acme/billing", "question": "Billing question?"])
+        try host("ask", ["name": "job", "id": "a3-1", "mins": "10", "workspace": "shop-cart", "repo": "acme/shop", "question": "Second shop question?"])
+        launch()
+        try pair()
+        title("Three answers needed")
+        openPicker()
+        tick("acme/shop")
+        app.buttons["Done"].tap()
+        title("Two answers needed")
+
+        app.buttons["Details for First shop question?"].tap()
+        see(app.staticTexts["1 of 2"])
+        app.buttons["Later"].tap()
+        see(app.staticTexts["2 of 2"])
+        see(text("Second shop question?"))
+        app.buttons["Later"].tap()
+        title("Two answers needed")
+
+        app.buttons["Hosts"].tap()
+        app.buttons["Unpair studio"].tap()
+        app.buttons["Unpair"].firstMatch.tap()
+        see(app.buttons["Pair a host…"])
+        app.navigationBars.buttons.firstMatch.tap()
+        app.tabBars.buttons["Center"].tap()
+        see(text("No host paired"))
+        XCTAssertFalse(text("No workspaces in").exists)
+    }
+
+    func testTheListStaysOpenAndAnEmptyProjectSaysSo() throws {
+        try host("board", ["name": "projects_b"])  // one project
+        let id = try host("ask", ["name": "job", "id": "a1-1", "repo": "acme/empty", "question": "Is anyone here?"])["id"] as? String
+        launch()
+        try pair()
+        title("One answer needed")
+        openPicker()
+        tick("acme/empty")
+        app.buttons["Done"].tap()
+
+        // Nothing but its question is in the project, so Center says so, and one tap shows everything again.
+        app.tabBars.buttons["Center"].tap()
+        see(text("No workspaces in acme/empty"))
+        shot("filter-empty")
+        app.buttons["project-filter-clear"].tap()
+        see(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'docs-guide, '")).firstMatch)
+
+        // Once the question is answered, unticking its project leaves one project: the open list must not close by itself.
+        openPicker()
+        tick("acme/empty")
+        app.buttons["Done"].tap()
+        try host("answer", ["id": try XCTUnwrap(id), "text": "Retry it"])
+        app.tabBars.buttons["Loft"].tap()
+        title("Nothing needs you in acme/empty")
+        openPicker()
+        tick("acme/empty")
+        XCTAssertFalse(app.buttons["Done"].waitForNonExistence(timeout: 3))
+        see(app.buttons["project-option-all"])
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["project-filter"].waitForNonExistence(timeout: 10), "one project needs no filter")
+        title("Nothing needs you")
+    }
+
     func testProjectFilterReadsWellInAllLooks() throws {
         try host("board", ["name": "projects"])
         try host("ask", ["name": "job", "id": "a1-1", "workspace": "bill-tax", "repo": "acme/billing", "question": "Retry the billing tax job?"])
@@ -144,7 +208,7 @@ import XCTest
         var found: [String] = []
         for (look, args) in Self.looks {
             relaunch(args)
-            title("Nothing needs you")
+            title("Nothing needs you in acme/shop")
             see(text("1 question hidden"))
             shot("filter-loft-" + look)
             found += try audit("filter-loft", look, wide: true, known: readable())

@@ -225,6 +225,9 @@ struct Draft {
         return "\(selectedProjects.count) projects"
     }
 
+    /// The heading of a page with nothing waiting. It speaks only for the projects shown.
+    var nothingNeedsYou: String { isProjectFiltered ? "Nothing needs you in \(projectFilterLabel)" : "Nothing needs you" }
+
     var projectFilterSummary: String {
         if selectedProjects.isEmpty { return "All projects" }
         return selectedProjects.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.joined(separator: ", ")
@@ -242,6 +245,11 @@ struct Draft {
     }
 
     var filteredAsked: [Asked] { isProjectFiltered ? asked.filter { matchesProjects($0.q.allProjects) } : asked }
+    /// The questions "Later" goes through from this one. One the filter hides (opened from a notification) is among them all, and so are those after it.
+    func queue(for id: String, everyProject: Bool = false) -> (asked: [Asked], every: Bool) {
+        let shown = filteredAsked, every = everyProject || !shown.contains { $0.id == id }
+        return (every ? asked : shown, every)
+    }
     var hiddenAskedCount: Int { asked.count - filteredAsked.count }
     func askedCount(in project: String) -> Int { asked.count { $0.q.allProjects.contains(project) } }
     func projectNote(for project: String) -> (text: String, urgent: Bool) {
@@ -263,7 +271,7 @@ struct Draft {
     // ---- the Loft, across hosts
 
     /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
-    var loadingGoals: Bool { goals.isEmpty && awaitingGoals }
+    var loadingGoals: Bool { filteredGoals.isEmpty && awaitingGoals }
     /// Every host's goals are here: only then does an empty list say there are none.
     var knowsGoals: Bool { hosts.allSatisfy { $0.loft != nil && !$0.loftPage.failed && $0.trouble == nil } }
     /// A host's goals are still to come.
@@ -348,7 +356,7 @@ struct Draft {
 
     /// The workspace a part's row opens, on the host this copy of it came from.
     func place(_ p: Goal.Part, of goal: String) -> Place? {
-        guard let id = p.workspace, let c = copies(goal).first(where: { $0.goal.parts?.contains(p) == true }) else { return nil }
+        guard let id = p.workspace, let c = copies(goal).first(where: { $0.goal.parts?.contains { $0.isCopy(p) } == true }) else { return nil }
         return Place(host: c.host.id, id: id)
     }
 
@@ -389,7 +397,7 @@ struct Draft {
                 }
             }
         }
-        return byKey.values.sorted { ($0.what.at, $0.what.what, $0.what.workspace) > ($1.what.at, $1.what.what, $1.what.workspace) }
+        return byKey.values.sorted { ($0.what.at, $0.what.what, $0.what.workspace, $0.what.goal, $0.what.why) > ($1.what.at, $1.what.what, $1.what.workspace, $1.what.goal, $1.what.why) }
     }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (ChiefDraft(host: host, text: text), .chief) }
@@ -552,6 +560,7 @@ struct Draft {
     private func forget(_ h: Host) {
         known.forget(h)
         held.removeAll { $0.host == h.id }
+        selectedProjects.formIntersection(availableProjects)  // its projects' names go with it
     }
 
     // ---- questions

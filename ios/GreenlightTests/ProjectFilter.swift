@@ -174,14 +174,14 @@ import Testing
 
         let loftNew = try decode(LoftPage.self, #"""
         {"goals":[{"id":"shop #1","title":"Shared","project":"acme/shop","kind":"track","say":"Going","progress":{"done":1,"of":2,"unit":"steps"},"driven":1,"moved":20,"asks":[],
-                   "parts":[{"id":"shop #1","title":"Shared","project":"acme/shop","kind":"track","say":"Going"}]}],
+                   "parts":[{"id":"shop #1","title":"Shared","project":"acme/shop","kind":"track","say":"Going","workspace":"ws-new"}]}],
          "shipped":[{"id":"shop #9","title":"Shipped","project":"acme/shop","at":100}],
          "decided":[{"what":"Kept format","why":"Safe","goal":"Shared","workspace":"w1","project":"acme/shop","at":50}],
          "confidence":"auto"}
         """#)
         let loftOld = try decode(LoftPage.self, #"""
         {"goals":[{"id":"shop #1","title":"Shared","kind":"needs","say":"Waiting","progress":{"done":1,"of":2,"unit":"steps"},"driven":1,"moved":25,"asks":[],
-                   "parts":[{"id":"shop #1","title":"Shared","kind":"needs","say":"Waiting"}]}],
+                   "parts":[{"id":"shop #1","title":"Shared","kind":"needs","say":"Waiting","workspace":"ws-old"}]}],
          "shipped":[{"id":"shop #9","title":"Shipped","at":120}],
          "decided":[{"what":"Kept format","why":"Safe","goal":"Shared","workspace":"w1","at":50}],
          "confidence":"auto"}
@@ -204,11 +204,111 @@ import Testing
 
         let store = makeStore([older, newer], known: known)
         #expect(store.goals.count == 1 && store.goals[0].project == "acme/shop" && store.goals[0].kind == .needs)
-        #expect(store.parts("shop #1").first?.project == "acme/shop")
+        let part = try #require(store.parts("shop #1").first)
+        #expect(part.project == "acme/shop")
+        #expect(store.place(part, of: "shop #1") == Place(host: older.id, id: "ws-old"), "its row still opens the workspace on the older host")
         #expect(store.shipped.count == 1 && store.shipped[0].project == "acme/shop")
         #expect(store.decided.count == 1 && store.decided[0].what.project == "acme/shop", "older host copy deduplicates without losing project")
         #expect(store.runwayTracks.count == 1 && store.runwayTracks[0].track.project == "acme/shop")
         #expect(store.runwayMerged.count == 1 && store.runwayMerged[0].project == "acme/shop")
+    }
+
+    private func questions(_ projects: [String?]) throws -> [Question] {
+        try projects.enumerated().map { i, p in
+            try decode(Question.self, #"{"id":"q\#(i)","seen":"s","question":"Q\#(i)?","asked":\#(i),"options":[]\#(p.map { #","project":"\#($0)""# } ?? "")}"#)
+        }
+    }
+
+    @Test @MainActor func laterStaysInTheQueueItStartedIn() throws {
+        let h = host("studio", "d1"), known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        known.keep(try questions(["acme/a", "acme/b", "acme/c", "acme/b"]), "questions", h)
+        let store = makeStore([h], known: known), ids = store.asked.map(\.id)
+        store.toggleProject("acme/b")
+
+        let shown = store.queue(for: ids[1])
+        #expect(shown.asked.map(\.id) == [ids[1], ids[3]] && !shown.every, "a hidden question is never next")
+        let hidden = store.queue(for: ids[0])  // from a notification
+        #expect(hidden.asked.map(\.id) == ids && hidden.every)
+        let next = store.queue(for: ids[1], everyProject: hidden.every)  // the next one is shown too, and the queue goes on
+        #expect(next.asked.map(\.id) == ids && next.every)
+    }
+
+    @Test @MainActor func projectNoteSaysTheMostPressingThing() throws {
+        let h = host("studio", "d1"), known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        known.keep(try questions(["acme/one", "acme/two", "acme/two"]), "questions", h)
+        func goal(_ id: String, _ project: String) -> String {
+            #"{"id":"\#(id)","title":"G","project":"\#(project)","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":1,"asks":[]}"#
+        }
+        known.keep(try decode(LoftPage.self, #"{"goals":[\#([goal("g1", "acme/two"), goal("g2", "acme/goal"), goal("g3", "acme/goals"), goal("g4", "acme/goals")].joined(separator: ","))],"shipped":[],"decided":[],"confidence":"auto"}"#), "loft", h)
+        func space(_ id: String, _ project: String) -> String {
+            #"{"id":"\#(id)","name":"\#(id)","title":"W","project":"\#(project)","ref":"","url":"","state":"quiet","agent":"none","next":""}"#
+        }
+        known.keep(try decode(BoardPage.self, #"{"workspaces":[\#([space("w1", "acme/goal"), space("w2", "acme/space"), space("w3", "acme/spaces"), space("w4", "acme/spaces")].joined(separator: ","))]}"#), "board", h)
+        let store = makeStore([h], known: known)
+        let notes = ["one", "two", "goal", "goals", "space", "spaces", "gone"].map { store.projectNote(for: "acme/" + $0) }
+        #expect(notes.map(\.text) == ["1 answer needed", "2 answers needed", "1 goal", "2 goals", "1 workspace", "2 workspaces", "No active items"])
+        #expect(notes.map(\.urgent) == [true, true, false, false, false, false, false])
+    }
+
+    @Test @MainActor func searchFindsAProjectByName() throws {
+        let h = host("studio", "d1"), known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        known.keep(try questions(["acme/billing"]), "questions", h)
+        known.keep(try decode(RunwayPage.self, #"""
+        {"stages":["Build"],"tracks":[{"id":"t1","project":"acme/billing","workspace":"w","pr":1,"ref":"#1","title":"Track","kind":"track","say":"Going","waiting":false,"stage":"Build","pos":0.1,"back":false,"at":10,"since":5,"asked_at":0,"moves":[]}],
+         "merged":[{"id":"m1","project":"acme/billing","pr":2,"ref":"#2","title":"Merge","at":100,"checked":1,"part":0,"of":1,"summary":"All checked"}]}
+        """#), "runway", h)
+        let store = makeStore([h], known: known)
+        let asked = try #require(store.asked.first), track = try #require(store.runwayTracks.first), merged = try #require(store.runwayMerged.first)
+        for (query, found) in [("acme/billing", true), ("acme/shop", false)] {
+            #expect(Runway.matchesQuestion(asked, headline: "", query: query) == found)
+            #expect(Runway.matchesTrack(track, since: 0, query: query) == found)
+            #expect(Runway.matchesMerged(merged, query: query) == found)
+        }
+    }
+
+    @Test @MainActor func anEmptyPageSpeaksOnlyForTheProjectsShown() throws {
+        let h = host("studio", "d1"), slow = host("mini", "d2"), known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        known.keep(try questions(["acme/b"]), "questions", h)
+        known.keep(LoftPage(goals: [], shipped: [], decided: [], confidence: "auto"), "loft", h)
+        known.keep(try decode(RunwayPage.self, #"{"stages":["Build"],"tracks":[],"merged":[]}"#), "runway", h)
+        let store = makeStore([h], known: known)
+        store.toggleProject("acme/a")
+        #expect(Loft.title(store) == "Nothing needs you in acme/a" && Runway.title(store) == "Nothing needs you in acme/a")
+
+        // Goals of another project from one host don't end the wait for the other host's.
+        known.keep(try decode(LoftPage.self, #"{"goals":[{"id":"g","title":"G","project":"acme/b","kind":"track","say":"Going","progress":{"done":0,"of":1,"unit":"steps"},"driven":1,"moved":1,"asks":[]}],"shipped":[],"decided":[],"confidence":"auto"}"#), "loft", h)
+        let two = makeStore([h, slow], known: known)
+        #expect(two.selectedProjects == ["acme/a"] && two.loadingGoals)
+        two.clearProjectFilter()
+        #expect(!two.loadingGoals)
+    }
+
+    @Test func aChoiceThatCantBeSavedLeavesTheOneBefore() throws {
+        let known = Known(name: "test-" + UUID().uuidString), file = known.root.appending(path: "projects")
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        try FileManager.default.createDirectory(at: file.appending(path: "in the way"), withIntermediateDirectories: true)  // nothing can be written over it
+        known.saveSelectedProjects(["acme/a", "acme/b"])
+        #expect(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    /// Project names are what a host said, so they go with it. What another host also has stays chosen.
+    @Test @MainActor func unpairingForgetsItsProjects() async throws {
+        let srv = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
+        defer { srv.stop() }
+        let leaving = Host(url: srv.url, name: "studio", token: "t", device: "d1"), staying = host("mini", "d2")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        known.keep(try questions(["acme/secret", "acme/shared"]), "questions", leaving)
+        known.keep(try questions(["acme/shared"]), "questions", staying)
+        let store = makeStore([leaving, staying], known: known)
+        store.toggleProject("acme/secret")
+        store.toggleProject("acme/shared")
+        await store.unpair(leaving)
+        #expect(store.selectedProjects == ["acme/shared"] && known.selectedProjects == ["acme/shared"])
     }
 }
 

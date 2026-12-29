@@ -55,7 +55,7 @@ import SwiftUI
 }
 
 enum Screen: Hashable {
-    case answer(String)  // Store.Asked.id
+    case answer(String, everyProject: Bool = false)  // Store.Asked.id; whether "Later" goes on past the project filter
     case goal(String)    // Goal.id
     case hosts
     case space(Place), terminal(Place)
@@ -116,7 +116,7 @@ struct Root: View {
             .navigationDestination(for: Screen.self) { screen in
                 Group {
                     switch screen {
-                    case .answer(let id): Answer(id: id, path: path).id(id)  // each question starts with no words of its own
+                    case .answer(let id, let every): Answer(id: id, everyProject: every, path: path).id(id)  // each question starts with no words of its own
                     case .goal(let id): GoalPage(id: id, path: path)
                     case .hosts: Hosts { pairing = PairRequest() }
                     case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }

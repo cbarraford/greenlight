@@ -74,9 +74,7 @@ struct Known: Sendable {
             return
         }
         ready()
-        if (try? JSONEncoder().encode(now).write(to: projectsFile, options: .atomic)) == nil {
-            try? FileManager.default.removeItem(at: projectsFile)
-        }
+        try? JSONEncoder().encode(now).write(to: projectsFile, options: .atomic)  // with no room, the choice saved before stays
     }
 }
 

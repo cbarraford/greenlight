@@ -6,6 +6,7 @@ struct Answer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var size
     let id: String
+    var everyProject = false  // its queue is every open question, though a project filter is on
     @Binding var path: [Screen]
     @State private var chosen: String?
     @State private var visible = false
@@ -33,8 +34,8 @@ struct Answer: View {
             if let place {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Later") {
-                        let rest = queue.dropFirst(place + 1)
-                        if let next = rest.first, !path.isEmpty { path[path.count - 1] = .answer(next.id) } else { dismiss() }
+                        let q = queue
+                        if let next = q.asked.dropFirst(place + 1).first, !path.isEmpty { path[path.count - 1] = .answer(next.id, everyProject: q.every) } else { dismiss() }
                     }
                 }
                 .sharedBackgroundVisibility(.hidden)  // plain words on the page's own colour, not on glass
@@ -50,16 +51,15 @@ struct Answer: View {
         }
     }
 
-    /// The visible queue this question came from: the filtered list when it's in it, else all open questions (e.g. from a notification).
-    private var queue: [Store.Asked] {
-        let filtered = store.filteredAsked
-        return filtered.contains(where: { $0.id == id }) ? filtered : store.asked
-    }
+    private var queue: (asked: [Store.Asked], every: Bool) { store.queue(for: id, everyProject: everyProject) }
 
     /// Where it stands among the open questions, when there's more than one.
-    private var place: Int? { queue.count > 1 ? queue.firstIndex { $0.id == id } : nil }
+    private var place: Int? {
+        let asked = queue.asked
+        return asked.count > 1 ? asked.firstIndex { $0.id == id } : nil
+    }
 
-    private var count: String? { place.map { "\($0 + 1) of \(queue.count)" } }
+    private var count: String? { place.map { "\($0 + 1) of \(queue.asked.count)" } }
 
     private var typed: String { words.trimmingCharacters(in: .whitespacesAndNewlines) }
 

@@ -290,7 +290,7 @@ struct Runway: View {
             if tNeeds > 0 { return tNeeds == 1 ? "One change needs you" : "\(tNeeds) changes need you" }
             if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
             if look > 0 { return "Chief needs nothing from you" }
-            return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
+            return store.knowsRunway && store.knowsGoals ? store.nothingNeedsYou : "No questions that it knows of"
         }
         // Chief isn't driving any track: judge all goals, matching renderRunway in app/dashboard.html.
         let gMove = allGoals.count { $0.kind == .move }, gOff = allGoals.count { $0.kind == .off }, gNeeds = allGoals.count { $0.kind == .needs }
@@ -298,7 +298,7 @@ struct Runway: View {
         if gOff > 0 { return gOff == 1 ? "One goal off track" : "\(gOff) goals off track" }
         if gNeeds > 0 { return gNeeds == 1 ? "One goal needs you" : "\(gNeeds) goals need you" }
         if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
-        return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
+        return store.knowsRunway && store.knowsGoals ? store.nothingNeedsYou : "No questions that it knows of"
     }
 
     static func subtitle(tracks: [Store.RunwayItem], merged: [RunwayPage.Merged], goals: [Goal] = [], knowsRunway: Bool = true, since: Double) -> String? {
