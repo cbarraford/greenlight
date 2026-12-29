@@ -277,6 +277,21 @@ def test_probe_and_wait_healthy(server):
     assert h["ok"] is False and h["error"] == "server exited" and h["tries"] == 3
 
 
+def test_a_probe_that_reads_its_own_request_back_keeps_waiting():
+    """What a probe of a free port gets when the kernel connects it to itself: not a crash, just not healthy yet."""
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+        def echo():
+            conn, _ = srv.accept()
+            with conn:
+                conn.sendall(conn.recv(4096))
+
+        thread = threading.Thread(target=echo, daemon=True)
+        thread.start()
+        got = web_env.probe(f"http://127.0.0.1:{srv.getsockname()[1]}/index.html")
+        thread.join(5)
+    assert got == {"ok": False, "status": 0, "error": "BadStatusLine"}
+
+
 def test_a_timeout_says_what_is_wrong(monkeypatch):
     import dash
 

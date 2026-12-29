@@ -2007,6 +2007,7 @@ def fork_answer(v, records):
 
 
 def _human_verdict(v, records):
+    v = _with_auto_id(v, records)  # here, so the scan's hold and the planner agree: an undone answer's question is yours
     if v.get("auto_id") and (fork_record(v, records) or {}).get("key") == f"@undo:{v['auto_id']}":
         return True
     ans = fork_answer(v, records)
@@ -5001,7 +5002,9 @@ def tick(workspace=None, generation=None):
     except Exception as e:  # noqa: BLE001 - one answer that can't be carried out never stops the tick
         out["phases"]["answers"] = {"ok": False, "error": str(e)[:200]}
     try:  # before `me` and the plan: a stalled agent's workspace is the user's this tick
-        out["phases"]["watchdog"] = {"ok": True, "done": guardrails.watchdog(mine, cards, OPTS, full=whole, skip=held_ids)}
+        with contextlib.redirect_stdout(sys.stderr):  # a ping's "skipped: …" line never lands in tick --json's stdout
+            stalled = guardrails.watchdog(mine, cards, OPTS, full=whole, skip=held_ids)
+        out["phases"]["watchdog"] = {"ok": True, "done": stalled}
     except Exception as e:  # noqa: BLE001 - a watchdog failure never stops the tick
         out["phases"]["watchdog"] = {"ok": False, "error": str(e)[:200]}
     try:
