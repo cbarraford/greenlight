@@ -29,7 +29,7 @@ extension Space.State {
         }
     }
 
-    /// Plain count phrase used by headers and VoiceOver.
+    /// Plain count phrase used by the Center widget's chips and VoiceOver.
     func countLabel(_ n: Int) -> String {
         switch self {
         case .needs: n == 1 ? "1 needs you" : "\(n) need you"
@@ -88,13 +88,15 @@ extension EnvironmentValues {
     @Entry var widgetMonochrome = false
 }
 
-/// One workspace hex: full (in-app board, with pulse), named (large widget, static), or compact (small widget, static icon only).
+/// One workspace hex: full (in-app board, with pulse), named (large widget, static), compact (small widget, static), or badge (accessibility list row).
 struct Hex: View {
-    enum Style { case app, widgetNamed, widgetCompact }
+    enum Style { case app, widgetNamed, widgetCompact, widgetBadge }
 
     @Environment(\.accessibilityReduceMotion) private var still
     @Environment(\.widgetRenderingMode) private var renderingMode
     @Environment(\.widgetMonochrome) private var monochrome
+    @Environment(\.redactionReasons) private var redactions
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var pulses = 0
 
     let space: Space
@@ -108,7 +110,7 @@ struct Hex: View {
         let core = content(bare: bare)
             .multilineTextAlignment(.center)
             .foregroundStyle(fullColor ? look.ink : Color.ink)
-            .padding(.horizontal, style == .app ? DS.Space.s8 : DS.Space.s4)
+            .padding(.horizontal, style == .app ? DS.Space.s8 : style == .widgetBadge ? DS.Space.s2 : DS.Space.s4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
                 if fullColor {
@@ -150,22 +152,38 @@ struct Hex: View {
             }
         case .widgetNamed:
             VStack(spacing: DS.Space.s2) {
-                Icon(space.state.icon, 14)
+                if space.state == .ci {
+                    HStack(spacing: DS.Space.s2) {
+                        Image(ds: space.state.icon, size: 12).accessibilityHidden(true)
+                        Text("CI").type(DS.TypeRole.caption, 600).dynamicTypeSize(.large)
+                    }
+                } else {
+                    Image(ds: space.state.icon, size: 14).accessibilityHidden(true)
+                }
                 Text(space.name)
                     .type(DS.TypeRole.caption, 600)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
                     .privacySensitive()
             }
         case .widgetCompact:
-            Icon(space.state.icon, 16)
+            if space.state == .ci {
+                VStack(spacing: 0) {
+                    Image(ds: space.state.icon, size: textSize.isAccessibilitySize ? 14 : 12).accessibilityHidden(true)
+                    Text("CI").type(DS.TypeRole.caption, 600).dynamicTypeSize(.large)
+                }
+            } else {
+                Image(ds: space.state.icon, size: textSize.isAccessibilitySize ? 18 : 16).accessibilityHidden(true)
+            }
+        case .widgetBadge:
+            Image(ds: space.state.icon, size: 12).accessibilityHidden(true)
         }
     }
 
     private func accessibilityText(bare: Bool) -> String {
         switch style {
         case .app: "\(space.name), \(bare ? "no PR" : space.ref), \(space.state.words). \(space.title)"
-        case .widgetNamed, .widgetCompact: "\(space.name), \(space.state.words)"
+        case .widgetNamed, .widgetCompact, .widgetBadge:
+            redactions.contains(.privacy) ? space.state.words : "\(space.name), \(space.state.words)"
         }
     }
 }
@@ -219,7 +237,8 @@ struct Comb: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
         guard !subviews.isEmpty else { return }
         let (w, h, _) = cellSize(count: subviews.count, in: ProposedViewSize(bounds.size))
-        let usedW = CGFloat(columns) * w + CGFloat(columns - 1) * gap
+        let rowCols = min(subviews.count, columns)
+        let usedW = CGFloat(rowCols) * w + CGFloat(max(0, rowCols - 1)) * gap
         let offsetX = fitHeight ? max(0, (bounds.width - usedW) / 2) : 0
         for (i, v) in subviews.enumerated() {
             let c = frame(for: i, w: w, h: h)
