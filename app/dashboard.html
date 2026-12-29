@@ -2464,7 +2464,8 @@ const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ?
 function askTargets(r, pick){
   const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
   const hit = all.filter(([, st]) => pick(st));
-  return hit.length ? hit : all;
+  const own = r.host ? hit.filter(([, st]) => st.host === r.host) : [];  // one sent before its host was known waits for its own word
+  return own.length ? own : hit.length ? hit : all;
 }
 const isActing = p => !!(p && wsKey(p) in ui.acting);
 function relift(){
@@ -4884,6 +4885,7 @@ const repoOf = p => String(p.repo || p.project || "").split("/").pop();
 const fsWhere = p => [p.mr && p.mr.iid ? mrRef(p.mr) : null, repoOf(p)].filter(Boolean).join(" · ");
 const toView = v => { ui.page = null; ui.view = v; localSet("view", v); render() };
 function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows' own hosts, parked there or not; off, the send's own sent.to. Hand to Chief (on) or back to the board; optimistic until the app answers (mc.fullsend) and a snapshot agrees. rows: names' pucks, in order (an on's twin, a back's twins)
+  const undo = exact && !on && {undo: true};  // the app knows where this page's send went, and whether it failed
   const sent = [], to = sent.to = [], ws = new Set();  // sent: a name per workspace posted (an on whose working twin is already Chief's has nothing to send)
   for (const [i, n] of names.entries()) {
     // back to the board: each host's twin of its row goes back on its own host (a name alone reaches one, and the other's row would come back)
@@ -4901,8 +4903,8 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
     ui.fsing[n] = on;
     const kept = (hosts.length || on || !exact) && ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold. An Undo that names no host holds them all until the app's word
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
-    if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
-    else post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...(exact && !on && {undo: true})});  // undo: the app knows where this page's send went
+    if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host, ...undo});
+    else post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...undo});
   }
   if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(wsKey(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
@@ -11413,7 +11415,7 @@ window.mc = {
         st.sent = true; st.draft = ""; st.typed = r.since;  // the agent's state start when the text went in
         st.chat = {thread: arr(st.chat && st.chat.thread).concat(st.pend).slice(-CHAT_MAX), at: Date.now()};
       }
-      else { st.sent = true; st.err = null; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
+      else { st.sent = true; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
     for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) x.bad = !!r.error;
     NEXT.busy = false; nextHeard();

@@ -52,12 +52,12 @@ extension App {
     }
 
     /// Where a full send on or off goes: a twin's own host when the page names one (both hosts have the workspace), else where the name lives.
-    /// An Undo that names none goes where that page's send went; nil once that send failed: there's nothing to take back.
+    /// An Undo that names none goes where that page's send went. Nil once the send it takes back failed: another window's may have gone since.
     func fullSendTo(_ op: String, _ name: String, named: String?, undo: Bool, page: ObjectIdentifier, fallback: String) -> SentTo? {
-        if let named { return SentTo(named) }
-        let key = "\(UInt(bitPattern: page))\n\(name)"
-        if undo { return fsSentTo[key].flatMap { $0.failed ? nil : $0 } }
-        let to = SentTo(workspaceHost(name: name, fallback: fallback))
+        let key = "\(UInt(bitPattern: page))\n\(name)\n\(named ?? "")"
+        if undo, let to = fsSentTo[key] { return to.failed ? nil : to }
+        if undo, named == nil { return nil }
+        let to = SentTo(named ?? workspaceHost(name: name, fallback: fallback))
         if op == "on" { fsSentTo[key] = to }
         return to
     }

@@ -39,7 +39,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let dashStream = DashboardStreamCoordinator()
     var checkIn = CheckInTracker()
     var fsConfQueue = FullSendConfQueue()
-    /// One full send on, and the host it went to. A page's last one that named no host (sent before the second host loaded) is kept: its Undo goes there, whoever has the name by then.
+    /// One full send on, and the host it went to. Each page's last one is kept for its Undo, by the host it named: none, when it was sent before the second host loaded, and its Undo goes where it went.
     final class SentTo { let host: String; var failed = false; init(_ host: String) { self.host = host } }
     var fsSentTo = [String: SentTo]()
     var fsRuns = [String: [() -> Void]]()  // full send on and off for one workspace, in the order they were asked: an Undo never overtakes its send

@@ -451,6 +451,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("runway: an Undo of a send that failed goes nowhere, and a later send's still goes", undone?.failed == true && to("off", nil, true, mine) === again && again != nil)
         again?.failed = true
         check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", to("off", nil, true, mine) == nil && to("off", nil, true, other)?.host == "local")
+        let namedOn = to("on", "srv", false, mine), namedOff = to("off", "srv", true, mine); namedOn?.failed = true
+        check("runway: an Undo that names its host goes nowhere either once its send failed, and after a relaunch goes where it says",
+              namedOff?.failed == true && to("off", "srv", true, mine) == nil && to("off", "srv", true, other)?.host == "srv")
     }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)

@@ -4260,7 +4260,7 @@ test("landing strip: closing one's sheet doesn't send another past its second pa
 test("landing strip: dropped again while its answer is on the way, the strip closes", async page => {
   const q = ping("q1", ["ws-a"]);
   await upTo(page, 2, threeWs); await page.evaluate(q => ansPost(q, "Redis"), q); await pingSaid(page, q, "sending"); await tell(page, "send ws-a"); await fsDrag(page, "#main .cell[data-name='ws-a']"); await page.mouse.up();
-  await page.waitForTimeout(50); assert.deepEqual(await page.evaluate(() => [document.body.classList.contains("stripon"), document.querySelectorAll("#strip .slane.drop").length]), [false, 0]);
+  await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), [], "nothing went, this one or another"); assert.deepEqual(await page.evaluate(() => [document.body.classList.contains("stripon"), document.querySelectorAll("#strip .slane.drop").length]), [false, 0]);
 });
 test("landing strip: a trust prompt set aside earlier is named when the last one left comes to one too", async page => {
   await upTo(page, 2, [trustOn(puck("ws-t", "T", "waiting")), puck("ws-a", "A", "waiting")]); await page.evaluate(() => { runwaySend(ui.snap.pucks) }); await page.waitForSelector(".sheet .abox");
@@ -4378,6 +4378,22 @@ test("landing strip: an answer that went through counts, though loading its ques
 test("landing strip: loading a question fails after its answer went through: that answer stands", async page => {
   await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1], puck("ws-c", "C", "waiting")]); await tell(page, "send ws-a ws-b ws-c"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => { sendAnswer(puckOf("ws-a"), "Go"); mc.answered({name: "ws-a", ok: true}); mc.asked({name: "ws-a", error: "timeout"}) });
   await page.waitForFunction(() => ui.answering === "ws-c"); await page.evaluate(() => { sendAnswer(puckOf("ws-c"), "Go"); mc.answered({name: "ws-c", ok: true}) }); await page.waitForTimeout(50); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b", "on ws-c"]);
+});
+test("landing strip: one host's answer went through: the other's, sent before its host was known, is still on its way", async page => {
+  const at = (h, st) => ({...puck("ws-a", "A", st), ...(h && {_runHost: h}), path: `/${h}/ws-a`});
+  await upTo(page, 2, [at("", "waiting")]); await page.evaluate(() => { askState(puckOf("ws-a")); sendAnswer(puckOf("ws-a"), "Go") });
+  await upTo(page, 3, [at("local", "working"), at("srv", "waiting")]); await page.evaluate(() => { const p = ui.snap.pucks.find(x => x._runHost === "srv"); askState(p); ui.ask[wsKey(p)].sending = true });
+  assert.deepEqual(await page.evaluate(() => { mc.answered({name: "ws-a", host: "srv", ok: true}); return Object.values(ui.ask).map(st => [st.host || "", !!st.sending]).sort() }), [["", true], ["srv", false]]);
+  assert.equal(await page.evaluate(() => { mc.answered({name: "ws-a", host: "local", ok: true}); return Object.values(ui.ask).some(st => st.sending) }), false, "its own word still reaches it");
+});
+test("landing strip: an answer's sheet doesn't close on the agent's next question, though that is still loading", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => sendAnswer(puckOf("ws-a"), "Go"));
+  const p = puck("ws-a", "A", "waiting"); await upTo(page, 3, [{...p, agent: {...p.agent, last: "And which port?", since: (p.agent.since || 0) + 5}}, threeWs[1]]); await page.evaluate(() => mc.answered({name: "ws-a", ok: true}));
+  await page.waitForTimeout(2100); assert.deepEqual([await page.evaluate(() => ui.answering), await fsOps(page)], ["ws-a", []]);
+});
+test("landing strip: an Undo says it is one, also when it names its host", async page => {
+  await upTo(page, 2, [{...threeWs[0], _runHost: "srv"}]); await tell(page, "send ws-a"); await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host, !!m.undo]), [["on", "srv", false], ["off", "srv", true]]);
 });
 test("Tell Chief: a name two repos have stays Chief's to read once one of them has gone", async page => {
   const other = {...threeWs[0], path: "/other/ws-a", project: "x/other", repo: "other"};
