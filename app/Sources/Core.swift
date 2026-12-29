@@ -721,6 +721,7 @@ final class Core: ObservableObject {
             let whereNow = q.inQueue ? "in the Decision Queue" : "on its workspace card"
             msgs.append(Msg(.note, "\(why). The question is back \(whereNow).\nQuestion: \(q.text)\nYour answer: \(text)"))
             onAnswer(q, text, "failed", why)
+            if let r = q.interrupt?.reason, q.awayHeldAt == nil, q.bannerReason != r.banner { notify(for: q) }  // it came while the answer was on its way
         }
     }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
@@ -1449,6 +1450,7 @@ final class Core: ObservableObject {
         for i in questions.indices where questions[i].id == q.id && questions[i].answer == text {
             questions[i].answer = nil
             if questions[i].awayHeldAt == nil { questions[i].awayHeldAt = q.awayHeldAt }
+            if questions[i].interrupt != nil && questions[i].interrupt != q.interrupt { notify(for: questions[i]) }  // it came while the answer was on its way
         }
         if let b = held?.banner, q.awayHeldAt != nil, !heldBanners.contains(where: { $0.questionID == q.id }) {
             heldBanners.append(b)  // its own banner, not a rebuild
@@ -1530,6 +1532,7 @@ final class Core: ObservableObject {
             var reopened = core.questions[idx]
             reopened.answer = nil
             reopened.deferredToRound = true
+            reopened.interrupt = nil
             reopened.bannerReason = nil
             reopened.bannerShortReason = nil
             core.questions[idx] = reopened
@@ -2616,9 +2619,10 @@ final class Core: ObservableObject {
                 if let d = j["delivery"] as? String { q.delivery = normalizeDelivery(d) }  // today's policy for its kind (#636)
                 if let pk = j["ping_kind"] as? String { q.kind = Self.normalizePingKind(pk, key: newKey) }
                 q.deadline = Self.parseDeadline(j["deadline"])
-                q.deferredToRound = q.interrupt == nil ? true : nil  // quiet reopen posts no banner: waits in Decision Queue / next round (#650)
-                q.bannerReason = q.interrupt?.reason.banner
-                q.bannerShortReason = q.interrupt?.reason.short
+                q.deferredToRound = true  // quiet reopen posts no banner: waits in Decision Queue / next round (#650)
+                q.interrupt = nil  // its host starts over too, and says so again if work is still stuck
+                q.bannerReason = nil
+                q.bannerShortReason = nil
                 if q.ws?.isEmpty ?? true, let w = (j["ws"] as? [String])?.filter({ !$0.isEmpty }), !w.isEmpty {
                     q.ws = w  // a board ping lives on its cards; never move one that already names its own
                 }
@@ -2666,7 +2670,7 @@ final class Core: ObservableObject {
         closeSending(where: sameOpen, as: "(superseded)")
         unmarkEarlierSends(where: sameOpen)
         for i in questions.indices where questions[i].answer == nil && sameOpen(questions[i]) {
-            if questions[i].interrupt != nil { interrupted = questions[i] }
+            if questions[i].interrupt != nil && questions[i].kind == pk && deadline == nil { interrupted = questions[i] }  // another kind of question: its host weighs it afresh
             questions[i].answer = "(superseded)"
             questions[i].awayHeldAt = nil
             heldBanners.removeAll { $0.questionID == questions[i].id }
@@ -3454,6 +3458,7 @@ final class Core: ObservableObject {
                 due.append(q)
             }
             qs[i].awayHeldAt = nil; changed = true
+            if let r = q.interrupt?.reason { qs[i].bannerReason = r.banner; qs[i].bannerShortReason = r.short }  // a round-up's questions say why too
         }
         if changed { questions = qs }  // one write, not one per question
         let byQuestion = Dictionary(heldBanners.compactMap { b in b.questionID.map { ($0, b) } }, uniquingKeysWith: { _, b in b })
@@ -3562,7 +3567,7 @@ final class Core: ObservableObject {
         let interrupt = qIdx.flatMap { questions[$0].interrupt }  // its host weighed it already: no budget, and this is what it says
         let isAlways = interrupt != nil || alwaysInterruptSet.contains(pk) || (qIdx.map { questions[$0].budgetExempt == true } == true)
         let overBudget = budget && !isAlways && bannerBudget >= 0 && bannerBudgetUsed(on: budgetNow, calendar: budgetCal) >= bannerBudget
-        if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway, workspaces: ws, pingHost: pingHost) {
+        if let why = asked ?? bannerSuppression(pk, delivery: policy, away: !bypassAway && !passive, workspaces: ws, pingHost: pingHost) {  // passive: nothing to hold, and held it would sound in the morning
             let reholding = asked == nil && why == "away"
             if let id {
                 let isHeld = heldBanners.contains(where: { $0.id == id })

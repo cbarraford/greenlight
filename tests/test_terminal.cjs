@@ -4065,6 +4065,9 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   assert.equal((await posts(page, "notify")).length, 0);
   await page.evaluate(t => term.workspaces(t), pushed(w([ci]), "s1"));  // idle, greenlight has seen it all, still failing: needs you
   assert.match((await posts(page, "notify")).pop().title, /^Fix CI · !7 needs you$/);
+  // the Mac app shows no banner for it, so its tab has to say so: a bell in the sidebar, and its reason
+  assert.deepEqual(await page.evaluate(() => paneOf(tabs.find(t => t.auto)).map(p => [p.bell, p.why])), [[true, "Stopped"]], "a stopped run is marked");
+  assert.ok(await page.$$eval('#side svg[data-icon="bell"], #side svg[data-icon="bell-fill"]', x => x.length), "and the sidebar draws the bell");
   const run = w([], "none", "s2"); run.trees[0].mr.pipeline = "running";
   await page.evaluate(t => term.workspaces(t), run);  // CI running on the fix: not done yet
   assert.equal(await page.evaluate(() => tabs.filter(t => t.auto).length), 1);
@@ -4094,9 +4097,12 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent), "Merged !7 into main", "a toast, not a dialog");
   assert.ok(await page.$eval("#dlg", d => d.hidden));
   await page.evaluate(() => { $("toast").hidden = true });
-  await page.evaluate(() => { autoMerge.add("/w/ar"); term.tree({op: "auto-merge", path: "/w/ar", error: "conflicts with main"}) });
-  const no = (await posts(page, "notify")).pop(); assert.deepEqual([no.kind, no.title, no.body], ["auto-merge", "Didn't merge ar", "conflicts with main"], "a merge that fails is told");
-  assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("toast").hidden]), [true, true], "a notification, not a dialog or a toast");
+  // nothing pops up outside the page for these, so each failure has to show in it: an auto-run's merge, and one you started after auto-run tried the same workspace
+  for (const op of ["auto-merge", "merge"]) {
+    await page.evaluate(op => term.tree({op, path: "/w/ar", error: `${op}: conflicts with main`}), op);
+    await page.waitForFunction(op => !$("dlg").hidden && $("dlg").textContent.includes(`${op}: conflicts with main`), op);
+    await page.keyboard.press("Escape"); await page.waitForSelector("#dlg[hidden]", {state: "attached"});
+  }
   assert.deepEqual((await lastSave(page)).autoDone, ["/w/ar|ci|s1", "/w/ar|merge|s2"]);
 }, "?main=1");
 

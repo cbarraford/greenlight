@@ -63,7 +63,29 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     interrupt("r3", "blocking", 2)
     check("interrupt: one whose answer is being sent doesn't notify and remembers why",
           c.lastBanner == nil && c.questions.first { $0.record == "r3" }?.interrupt?.stuck == 2)
+    if let q = c.questions.first(where: { $0.record == "r3" }) {
+        var asked = q; asked.interrupt = nil  // as it was when you answered
+        c.answerBack(asked, "Yes", "failed", "offline")
+        check("interrupt: the answer fails, so the question is back and notifies", open("ws-c").count == 1 && shown() == q.id.uuidString)
+        c.lastBanner = nil
+        if let i = c.questions.firstIndex(where: { $0.id == q.id }) { c.questions[i].answer = "Yes" }
+        c.answerBack(q, "Yes", "failed", "offline")
+        check("interrupt: one you had already been told about comes back in silence", open("ws-c").count == 1 && c.lastBanner == nil)
+    }
     sshOverride = priorSSH
+    // …or Greenlight quit while sending it, and the next launch finds it never landed
+    reset(); ask("ws-h", "r9")
+    func reopenedAtLaunch() {
+        guard let i = c.questions.firstIndex(where: { $0.record == "r9" }) else { return }
+        c.questions[i].answer = "Yes"; c.questions[i].sending = PendingAnswer(since: at(13), heldAt: nil)
+        if c.questions[i].interrupt == nil { interrupt("r9", "blocking", 2) }
+        c.lastBanner = nil
+        c.reopenUnsent([c.questions[i].id], open: [["id": "r9"]], on: "")
+    }
+    reopenedAtLaunch()
+    check("interrupt: an answer lost in a quit brings the question back and notifies", open("ws-h").count == 1 && shown() == open("ws-h")[0].id.uuidString)
+    reopenedAtLaunch()
+    check("interrupt: after a quit, one you had already been told about comes back in silence", open("ws-h").count == 1 && c.lastBanner == nil)
 
     // Asked again under a new record: the new one takes the old notification's place without popping up; its host won't say it twice
     reset(); ask("ws-d", "r4"); interrupt("r4", "blocking", 2); c.lastBanner = nil
@@ -72,12 +94,42 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     check("interrupt: a question asked anew inherits the interrupt quietly",
           heir.count == 1 && heir[0].record == "r5" && heir[0].interrupt?.stuck == 2 && shown() == heir[0].id.uuidString && c.lastBanner?["passive"] as? Bool == true)
 
+    // …at night too, and it isn't held to sound in the morning
+    clock = at(4); c.lastBanner = nil; ask("ws-d", "r5b", text: "Use the old API after all?")
+    let quietly = c.lastBanner?["passive"] as? Bool == true && open("ws-d").first?.awayHeldAt == nil
+    clock = at(9); c.lastBanner = nil
+    check("interrupt: one that inherits it in away hours makes no sound after them", quietly && c.flushAwayHeld() == 0 && c.lastBanner == nil)
+    clock = at(14)
+    // …but another kind of question under the same key is weighed afresh by its host
+    c.ping(#"{"text": "CI is down. Wait?\nOptions: Yes | No", "key": "ws-d", "record": "r5c", "ws": ["ws-d"], "ping_kind": "ci-outage", "delivery": "banner"}"#)
+    check("interrupt: another kind of question doesn't inherit it", open("ws-d").count == 1 && open("ws-d")[0].interrupt == nil && c.lastBanner == nil)
+
+    // Resolved, then reopened: its host starts over, so the old reason goes until it interrupts again
+    reset(); ask("ws-g", "r8"); interrupt("r8", "blocking", 2)
+    c.ping(#"{"resolve": "ws-g", "why": "green"}"#); c.lastBanner = nil
+    c.ping(#"{"reopen": "ws-g", "key": "ws-g", "record": "r8", "ping_kind": "agent-waiting", "delivery": "board"}"#)
+    let again = c.questions.first { $0.key == "ws-g" && $0.answer == nil }  // not `waiting`: a board question is only on its card
+    check("interrupt: a reopened question loses the old reason and its place among the urgent",
+          again != nil && again?.interrupt == nil && again?.bannerReason == nil && again?.deferredToRound == true && again?.deliveryPolicy == "board" && c.lastBanner == nil)
+    interrupt("r8", "blocking", 1)
+    check("interrupt: a reopened question notifies when its host says so again", shown() == again?.id.uuidString && open("ws-g").first?.interrupt?.stuck == 1)
+
     // Away hours hold it; the morning shows it whatever the old daily budget says
     reset(); c.bannerBudget = 0; clock = at(4); ask("ws-e", "r6"); interrupt("r6", "stopped", 0)
     let night = c.lastBanner == nil && open("ws-e").first?.awayHeldAt != nil
     clock = at(9); let flushed = c.flushAwayHeld()
     check("interrupt: held in away hours, shown after them even with the daily budget spent",
           night && flushed == 1 && shown() == open("ws-e").first?.id.uuidString && open("ws-e").first?.bannerReason == "All full-send work has stopped")
+    // …several as one notification, and each question still says why
+    reset(); clock = at(4)
+    for (key, rec, why) in [("ws-i", "r10", "blocking"), ("ws-j", "r11", "stopped")] { ask(key, rec); interrupt(rec, why, 2) }
+    clock = at(9); let both = c.flushAwayHeld()
+    check("interrupt: two held in away hours each keep their reason after them",
+          both == 2 && open("ws-i").first?.bannerShortReason == "2 stuck behind it" && open("ws-j").first?.bannerShortReason == "all work stopped")
+    // Quiet drops the notification; the question stays marked, at night too, so it's there once Quiet is off
+    reset(); clock = at(4); ud.set(true, forKey: "quiet"); ask("ws-k", "r12"); interrupt("r12", "blocking", 2)
+    check("interrupt: Quiet drops the notification and keeps the mark", c.lastBanner == nil && open("ws-k").first?.isBannerWaiting == true)
+    ud.removeObject(forKey: "quiet")
     clock = at(14); c.bannerBudget = 3
 
     // A background check's question is silent; one Chief asks in a turn you started still notifies
