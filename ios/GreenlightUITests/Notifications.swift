@@ -34,7 +34,7 @@ import XCTest
         XCTAssertTrue(ready, "SpringBoard never came back")
     }
 
-    /// A failed step doesn't end the test here, so a restart that recorded one isn't ready either, and the next `setUp` tries again.
+    /// A restart that recorded a failure isn't ready either, whether or not that ended it early, and the next `setUp` tries again.
     override func tearDown() {
         continueAfterFailure = true
         let failures = testRun?.totalFailureCount
@@ -51,21 +51,22 @@ import XCTest
 
     /// An app launched before it's back can freeze XCTest for good, and it counts as running well before then, so this waits for the Home
     /// Screen's icons. Not with `activate`: that fails the test after 30 seconds, which a busy Mac can take, and can't be retried.
-    /// One look at the icons can time out too, after a minute or two, and that would end the test: here it only means looking again.
+    /// Nor with `waitForExistence`: a look that times out inside XCTest ends the test, and one it was told to expect passes without its
+    /// steps. A snapshot that times out only throws, so this can look again.
     private func restartSpringBoard() -> Bool {
+        app.terminate()  // one on a call outlives SpringBoard, and the next launch can then fail to end it ("Host is down")
         phone.terminate()
         guard phone.wait(for: .runningForeground, timeout: 120) else { return false }
-        let stops = continueAfterFailure
-        continueAfterFailure = true  // or a look that times out ends the test, expected or not
-        defer { continueAfterFailure = stops }
-        let mayFail = XCTExpectedFailure.Options()
-        mayFail.isStrict = false
         let end = Date.now + 240
-        var back = false
-        while !back && Date.now < end {
-            XCTExpectFailure("a busy SpringBoard", options: mayFail) { back = phone.icons.firstMatch.waitForExistence(timeout: 20) }
+        while Date.now < end {
+            if let screen = try? phone.snapshot(), Self.hasIcon(screen) { return true }
+            Thread.sleep(forTimeInterval: 1)
         }
-        return back
+        return false
+    }
+
+    private static func hasIcon(_ e: any XCUIElementSnapshot) -> Bool {
+        e.elementType == .icon || e.children.contains(where: hasIcon)
     }
 
     func testAnswerFromTheLockScreen() throws {
