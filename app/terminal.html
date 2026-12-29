@@ -3431,7 +3431,7 @@ function mergeDone(o){
     merging.delete(o.path);  // merged: the board says so. Not merged: its row and card say so until its MR moves on, over nothing you're typing in
     if (!o.error) return;
     const k = autoDone.findLast(k => String(k).startsWith(`${o.path}|merge|`));  // the head it tried: a scan may have moved the row on since
-    if (k) mergeNo = Object.fromEntries([...Object.entries(mergeNo), [k, String(o.error).slice(0, 300)]].slice(-50));
+    if (k) mergeNo = Object.fromEntries([...Object.entries(mergeNo).filter(([x]) => autoDone.includes(x)), [k, String(o.error).slice(0, 300)]]);  // as long as its try is remembered
     save(); render(); cardSync(o.path);
     return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: `Didn't merge ${wsName(o.path)}`, body: o.error});
   }
