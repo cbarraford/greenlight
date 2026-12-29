@@ -2007,6 +2007,7 @@ def fork_answer(v, records):
 
 
 def _human_verdict(v, records):
+    v = _with_auto_id(v, records)  # here, so the scan's hold and the planner agree: an undone answer's question is yours
     if v.get("auto_id") and (fork_record(v, records) or {}).get("key") == f"@undo:{v['auto_id']}":
         return True
     ans = fork_answer(v, records)

@@ -5166,6 +5166,7 @@ def _held_stuck_agent(row, card, records, steward=False):
     fork_key, cached = orchestrate.fork_entry(row, card)
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
+    cached = orchestrate._with_auto_id(cached, records)
     if orchestrate.fork_superseded(row, cached, records, card=card, s=fork_key):
         return False
     pkey = cached.get("ping_key")
@@ -5174,7 +5175,7 @@ def _held_stuck_agent(row, card, records, steward=False):
     since = cached.get("ts", 0)
     if not _is_num(since):
         return False
-    answered = orchestrate.fork_answer(orchestrate._with_auto_id(cached, records), records)
+    answered = orchestrate.fork_answer(cached, records)
     if orchestrate.stale_for_full_send(row, cached, answered):
         return False  # the planner needs an agent-owned row to rejudge a pre-enrollment question
     return not (answered and answered.get("choice") == 0)

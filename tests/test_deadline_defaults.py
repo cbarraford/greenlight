@@ -555,8 +555,10 @@ def test_an_undone_dispatch_again_whose_launch_was_held_back_waits_on_you(dl_env
     ping_key = f"@stuck:ws-fork:{sig}"
     greenlight.ping("ws-fork: stalled.\nOptions: dispatch again | leave it", key=ping_key, ws=["ws-fork"], kind="agent-stuck")
     rec = decisions.load()[-1]
+    r["mr"]["failed_jobs"] = [{"name": "test", "id": 101}]
     card = ws_state.load("ws-fork")
-    card["forks"] = {sig: {"choice": orchestrate.FORK[-1], "done": True, "ping_key": ping_key, "why": "it stalled", "ts": rec["ts"] - 1}}
+    card["forks"] = {sig: {"choice": orchestrate.FORK[-1], "done": True, "ping_key": ping_key, "why": "it stalled", "ts": rec["ts"] - 1,
+                           **orchestrate.ci_mark(r)}}
     ws_state.save(card)
     dl_at = rec["deadline"]["at"]
     asks.run_answers([r], now=dl_at)
@@ -565,6 +567,8 @@ def test_an_undone_dispatch_again_whose_launch_was_held_back_waits_on_you(dl_env
     if reply:
         with decisions.book() as recs:
             decisions.settle(next(x for x in recs if x["key"] == f"@undo:{aid}"), reply, "inbox", at=dl_at + 90)
+    r["mr"]["failed_jobs"][0]["id"] = 202  # CI ran again: the question is still yours, for the planner too
+    assert not orchestrate.fork_superseded(r, card["forks"][sig], decisions.load(), card=card, s=sig)
     greenlight.asking_holds([r])
     assert r["next"]["owner"] == owner, r["next"]
     if said:

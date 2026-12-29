@@ -235,11 +235,15 @@ heads()
 p = workspace("gl-waits")
 PRS.update({n: ("opened", f"{n:040x}") for n in (5, 6, 129)})
 for text in ("Fix the parser (after !5)", "Fix the parser (after !5, !6)", "Depends on MR !5 and !6: fix the parser", "Fix the parser; blocked by !5",
-             "Fix the parser once !5 merges", "Pause until !5 merges", "Wait for both !5 and !6 to merge, then rebase"):
+             "Fix the parser once !5 merges", "Pause until !5 merges", "Wait for both !5 and !6 to merge, then rebase",
+             "Fix the parser after !5 merges and !6 lands", "Pause until !5 is merged and !6 merges",
+             "Fix the parser; don't merge until !5 lands", "Pause until CI is fixed and !5 merges", "Land !5 first"):
     assert scanner().find_mr(row("gl-waits", p, forge="gitlab") | {"comment": text, "goal": text}) is None, text
 PRS.update({"gl-waits": 26, 26: ("merged", git(p, "rev-parse", "HEAD"))})
 assert scanner().find_mr(row("gl-waits", p, forge="gitlab") | {"comment": "Fix the parser (after !5)"})["iid"] == 26
-for text in ("Thread !129 — dispatched 2026-01-02", "Merge !129 (after !5)", "Pause until !5 merges. Merge !129", "(after !5) Review !129: fix"):
+for text in ("Thread !129 — dispatched 2026-01-02", "Merge !129 (after !5)", "Pause until !5 merges. Merge !129", "(after !5) Review !129: fix",
+             "Wait for !5 to merge, then rebase !129", "Pause until !5 merges and merge !129", "Once !5 merges, !129 can go",
+             "Waiting on !129 CI", "Once !129 is green, merge it", "Wait for 2 approvals on !129, then merge"):
     assert scanner().find_mr(row("gl-waits", p, forge="gitlab") | {"comment": text})["iid"] == 129, text
 heads()
 
