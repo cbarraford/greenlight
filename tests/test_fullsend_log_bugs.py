@@ -280,6 +280,89 @@ def test_stop_merged_agents_handles_agy_working_and_waiting():
     assert ("send-keys", "-t", "%11", "C-c") not in sent
 
 
+def _outdated_row(**over):
+    """A working agy verifier (launched 11 s after its dispatch) on a head that conflicts with main, and its card."""
+    sent = 1_798_473_890
+    r = {
+        "id": "id-ws", "name": "ws", "card": "ws", "path": "/w/ws", "project": "octo/app", "forge": "github", "branch": "ws",
+        "goal": "Merge #1170: ws", "comment": "", "linked_mr": None, "life": {"at": "3.3"},
+        "mr": {"iid": 1170, "state": "opened", "ref": "#1170", "sha": "9c7985b8", "conflicts": True, "title": "ws",
+               "web_url": "https://example.test/pr/1170", "source_branch": "ws", "target_branch": "main"},
+        "agent": {"state": "working", "type": "antigravity", "pane_key": "basement:%4166", "created": (sent + 11) * 1000, "last": ""},
+        "next": {"step": "no_conflicts", "owner": "working", "action": "Rebase Branch (merge conflicts)"},
+    }
+    dispatch = {"ts": sent, "agent": "agy", "step": "verified", "role": "verify", "source": "orchestrate", "sha": "9c7985b8"}
+    for k, v in over.items():
+        if k == "dispatch":
+            dispatch |= v
+        elif isinstance(v, dict):
+            r[k] = r[k] | v
+        else:
+            r[k] = v
+    return r, {"ws": {"dispatches": [dispatch]}}
+
+
+def _stop_outdated(r, cards, info="mc-1234abcd\t0"):
+    sent = []
+
+    def fake_tmux(*args):
+        if args[0] == "display-message":
+            return info
+        sent.append(args)
+        return ""
+
+    with mock.patch.object(ade_basement, "tmux", side_effect=fake_tmux), mock.patch.object(orchestrate, "log"):
+        return orchestrate._stop_outdated_verifiers([r], cards), sent
+
+
+@pytest.mark.parametrize("owner", ["working", "me"])  # `me`: the watchdog called it stalled first
+def test_conflict_ends_the_verifier_of_the_old_head(owner):
+    """The session is ended, not sent keys: agy ignores Escape and C-c while it waits on a background command."""
+    r, cards = _outdated_row(next={"owner": owner})
+    assert _stop_outdated(r, cards) == (["ws"], [("kill-session", "-t", "=mc-1234abcd")])
+
+
+@pytest.mark.parametrize("over", [
+    {"dispatch": {"role": "build"}},  # may hold unpushed work
+    {"dispatch": {"role": "push"}},
+    {"dispatch": {"sha": "a42749eb"}},  # sent to another head
+    {"dispatch": {"pending": True}},
+    {"dispatch": {"source": "center"}},  # the user started it
+    {"agent": {"type": "claude"}},  # another agent than the one dispatched
+    {"agent": {"created": (1_798_473_890 + 9847) * 1000}},  # a later session of the same agent
+    {"agent": {"created": None}},
+    {"agent": {"state": "waiting"}},
+    {"agent": {"state": "done"}},
+    {"agent": {"pane_key": None}},
+    {"mr": {"conflicts": False}},
+    {"mr": {"conflicts": None}},  # GitHub hasn't said yet
+    {"mr": {"sha": ""}, "dispatch": {"sha": ""}},
+    {"next": {"step": "verified"}},
+    {"_mr_inconclusive": True},
+    {"_stale_forge": True},
+    {"hostId": "remote-peer"},
+], ids=str)
+def test_conflict_leaves_every_other_agent_alone(over):
+    r, cards = _outdated_row(**over)
+    assert _stop_outdated(r, cards) == ([], [])
+
+
+@pytest.mark.parametrize("info", ["mc-1234abcd\t1", "mc-mxuser123456\t0", ""])  # attached, the user's own tab, gone
+def test_conflict_never_ends_a_session_in_use_or_not_ours(info):
+    r, cards = _outdated_row()
+    assert _stop_outdated(r, cards, info) == ([], [])
+
+
+def test_conflict_fix_is_dispatched_once_the_verifier_is_gone(monkeypatch):
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
+    monkeypatch.setattr(orchestrate, "backfill_goal", lambda *a, **k: None)
+    r, _ = _outdated_row()
+    assert not [a for a in orchestrate.plan([r], {}, judge=False) if a["do"] == "dispatch"]
+    r, _ = _outdated_row(agent={"state": "done"}, next={"owner": "agent"})
+    acts = orchestrate.plan([r], {}, judge=False)
+    assert [(a["do"], a.get("step") or r["next"]["step"]) for a in acts] == [("dispatch", "no_conflicts")], acts
+
+
 def test_emit_fallback_and_emit_quota_dedupe(monkeypatch):
     """Rapid duplicate model_fallback and same-provider emit_quota events are collapsed."""
     events = []

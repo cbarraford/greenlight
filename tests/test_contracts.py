@@ -594,3 +594,11 @@ def test_every_script_starts_with_pythonsafepath():
     scripts = [str(p) for p in sorted((ROOT / "scripts").glob("*.py")) if "__main__" in p.read_text()]
     p = subprocess.run([sys.executable, "-c", probe, *scripts], capture_output=True, text=True, env=os.environ | {"PYTHONSAFEPATH": "1"}, timeout=120)
     assert len(scripts) > 50 and (p.returncode, p.stdout) == (0, ""), p.stdout + p.stderr[-1500:]
+
+
+def test_the_apps_button_note_is_the_one_python_looks_for():
+    """decisions.button_prompt keeps a dashboard button's prompt from answering a question: it must know the app's own words."""
+    import decisions
+    note = re.search(r'^let buttonNote = "(.*)\\n"$', _read("app/Sources/StageProtocol.swift"), re.M)
+    assert note
+    assert decisions.button_prompt(note[1] + "\nWhy is lamp stuck?") and decisions.reply_of(note[1] + "\nWhy?") == "Why?"

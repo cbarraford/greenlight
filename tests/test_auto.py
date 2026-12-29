@@ -1090,3 +1090,101 @@ def test_precheck_output_that_is_not_text(tmp_path):
     while not done.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert done.exists()
+
+
+def test_failed_orchestrator_runs_attention_check_and_superseded_phone_push_stays_live(gl_home, monkeypatch):
+    """A failed orchestrator's auto.execute() runs attention.check() itself; a second failure supersedes the ping
+    and phone_push.tick() quietly hands the phone the live question id (and retracts the dead one) without a second buzz."""
+    import attention
+    import decisions
+    import fullsend
+    import greenlight
+    import peers
+    import phone_answers
+    import phone_api
+    import phone_push
+
+    key = gl_home / "push.p8"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(key)],
+                   check=True, capture_output=True)
+    key.chmod(0o600)
+    (gl_home / "config.json").write_text(json.dumps({
+        "away": {"enabled": True, "start": 0, "end": 0, "tz": "UTC", "interrupt": [], "at": 1},
+        "phone": {"enabled": True, "push": {"key": str(key), "key_id": "KEY1234567", "team_id": "TEAM123456"}},
+    }))
+    (gl_home / "last.json").write_text(json.dumps({"rows": [{
+        "id": "w1", "name": "ws1", "path": "/w/1", "project": "acme/app", "forge": "github", "branch": "b1", "goal": "",
+        "next": {"owner": "agent", "step": "ci_green", "action": ""},
+        "mr": {"iid": 1, "ref": "#1", "state": "opened", "target_branch": "main"},
+    }]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    monkeypatch.setattr(fullsend, "members", dict)
+    monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: r["id"] == "w1" or None)
+    monkeypatch.setattr(peers, "read_cache", lambda: {"peers": {}})
+    monkeypatch.setattr(phone_push, "_quiet", {})
+    monkeypatch.setattr(phone_push, "_jwt", ("", 0.0, ""))
+
+    sent = []
+    monkeypatch.setattr(phone_push, "_curl", lambda u, h, b: (sent.append((u, h, json.loads(b))) or (200, "")))
+    with phone_api._devices(write=True) as doc:
+        doc["devices"] = [{"id": "phone1", "name": "iPhone", "hash": "x", "paired": time.time(), "seen": time.time()}]
+    assert phone_push.register(phone_api._devices, "phone1", {"token": "ab" * 32, "topic": "com.example.app", "sandbox": True})
+
+    auto.save({
+        "orch": {"schedule": "*/10 * * * *", "kind": "orchestrator", "enabled": True},
+        "weekly": {"schedule": "0 9 * * 1", "prompt": "check", "precheck": "exit 2", "enabled": True},
+    })
+    worked = attention._worked_file()
+    worked.parent.mkdir(parents=True, exist_ok=True)
+    worked.touch()
+    stale = time.time() - attention.STOPPED_SECS - 600
+    os.utime(worked, (stale, stale))
+
+    # Non-orchestrator failure does not invoke attention.check().
+    real_check = attention.check
+    check_calls = []
+    monkeypatch.setattr(attention, "check", lambda *a, **kw: (check_calls.append(1), real_check(*a, **kw))[1])
+    auto.execute("weekly")
+    outbox = gl_home / "outbox.jsonl"
+    interrupts = [e for e in map(json.loads, outbox.read_text().splitlines()) if "interrupt" in e]
+    assert check_calls == [] and interrupts == []
+
+    # Run 1: orchestrator fails -> auto.execute() itself runs attention.check() and interrupts with "stopped".
+    outcomes = iter([("tick crashed #1", 1), ("tick crashed #2", 1), ("tick ok", 0)])
+    monkeypatch.setattr(auto, "orchestrator", lambda a, log: next(outcomes))
+    auto.execute("orch")
+    assert len(check_calls) == 1
+    recs = [r for r in decisions.load() if r.get("key") == "@auto-fail:orch"]
+    assert len(recs) == 1 and recs[0].get("attention", {}).get("why") == "stopped"
+    q1 = recs[0]["id"]
+    interrupts = [e for e in map(json.loads, outbox.read_text().splitlines()) if "interrupt" in e]
+    assert [(e["interrupt"], e["why"], e["stuck"]) for e in interrupts] == [(q1, "stopped", 0)]
+
+    phone_push.tick(phone_api._devices)
+    assert len(sent) == 1 and sent[0][2]["question"] == q1 and sent[0][2]["aps"]["sound"] == "default"
+    assert sent[0][1]["apns-priority"] == "10" and sent[0][1]["apns-collapse-id"] == q1
+
+    # Run 2: orchestrator fails again -> q1 is superseded by q2; no second outbox interrupt, and phone_push
+    # quietly swaps the phone's notification to live q2 (matching GET /v1/questions) and retracts dead q1.
+    auto.execute("orch")
+    recs = [r for r in decisions.load() if r.get("key") == "@auto-fail:orch"]
+    assert len(recs) == 2 and recs[0]["closed"] == "superseded" and decisions.is_open(recs[1])
+    q2 = recs[1]["id"]
+    assert q2 != q1
+    interrupts = [e for e in map(json.loads, outbox.read_text().splitlines()) if "interrupt" in e]
+    assert len(interrupts) == 1  # no second interruption on outbox
+
+    phone_push.tick(phone_api._devices)
+    assert len(sent) == 3
+    _, upd_headers, upd_body = sent[1]
+    assert upd_body["question"] == q2 and "sound" not in upd_body["aps"] and upd_body["aps"]["interruption-level"] == "passive"
+    assert (upd_headers["apns-push-type"], upd_headers["apns-priority"], upd_headers["apns-collapse-id"]) == ("alert", "5", q1)
+    assert sent[2][2]["closed"] == [q1]
+    assert q2 in [q["id"] for q in phone_answers.questions()]
+    phone_push.tick(phone_api._devices)
+    assert len(sent) == 3  # idempotent on the next tick
+
+    # Run 3: orchestrator recovers -> resolves @auto-fail:orch and retracts live q2.
+    auto.execute("orch")
+    phone_push.tick(phone_api._devices)
+    assert len(sent) == 4 and sent[3][2]["closed"] == [q2]

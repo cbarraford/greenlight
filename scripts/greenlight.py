@@ -2587,6 +2587,28 @@ def _retryable_forge_error(e):
     return False, None
 
 
+def _sync_open_outage(key, cls, open_pings):
+    """Decide whether a down forge needs a (re-)ping for `cls`, and downgrade an open auth ping when `cls` is no longer auth."""
+    if key not in open_pings:
+        return True
+    with contextlib.suppress(Exception):
+        dmod = _mod("decisions")
+        recs = dmod.load()
+        last = next((r for r in reversed(recs) if r.get("key") == key), None)
+        if last is None:
+            return False
+        was = last.get("outage_class")
+        if cls == "auth":
+            return was != "auth"
+        if was != cls and dmod.is_open(last):
+            with dmod.book() as live:
+                for r in reversed(live):
+                    if r.get("id") == last.get("id") and dmod.is_open(r):
+                        r["outage_class"] = cls
+                        break
+    return False
+
+
 def _sync_forge_outage_pings(pairs, failed):
     """Send one keyed ping (@gitlab-down / @github-down) when every project on a forge fails to list in a full scan,
     and resolve it on the first full scan where that forge responds again. Uses ask=True, dedupe=False + pinged() check
@@ -2602,13 +2624,13 @@ def _sync_forge_outage_pings(pairs, failed):
         classes = [failed[p] for p in fpairs if p in failed]
         answered = len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)  # a listing or a 4xx got through
         if forge_down(classes, len(fpairs)):
-            if key not in open_pings:
-                cls = _outage_class(classes)
+            cls = _outage_class(classes)
+            if _sync_open_outage(key, cls, open_pings):
                 why = SCAN_WHY.get(cls, "unreachable")
                 fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else _class_fix(cls, tool) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
-                    ping(text, key=key, kind="forge-outage", ask=True, dedupe=False)
+                    ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta={"outage_class": cls})
         elif key in open_pings and answered:  # busy slots, a missing glab or a local crash alone prove nothing
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
@@ -2806,7 +2828,7 @@ _ROW_TYPES: dict[str, dict[str, Any]] = {
         | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
-    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
+    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str), "blocked_by": list},
     "agent": {"state": str},
 }
 _SCAN_TYPES: dict[str, Any] = {"rows": list, "row_patches": list, "dashboard_merges": list, "scan_id": str, "scan_clock_id": str,
@@ -3270,6 +3292,7 @@ def mr_summary(r, mr):
         "reviewed_base": mr.get("_reviewed_base"),  # and {last_review_base}: GitLab's only, a GitHub review carries none
         "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
         "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
+        **({"blocked_by": [[p, i] for p, i in mr["_blocked_by_refs"]]} if mr.get("_blocked_by_refs") else {}),
         "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
