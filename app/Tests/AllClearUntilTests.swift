@@ -326,11 +326,12 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     c.finish(stoppingRun, ok: true, text: "Stopped?\nOptions: Retry | Drop")
     let stopQ = c.waiting.last
     let stopDeferred = stopQ?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty && c.lastBanner == nil
+    check("#650 Core.finish(): defers chat questions when popoverShown or r.stopping without posting banner or lighting needs-you",
+          openPopDeferred && stopDeferred)
     let stopPlainRun = Run("chat-stop-plain"); stopPlainRun.stopping = true
     c.finish(stopPlainRun, ok: true, text: "Want me to look?", questionStatus: "saved")
     let stopPlainClean = c.msgs.last?.asksPlainly == false && c.lastBanner == nil
-    check("#650 Core.finish(): defers chat questions when popoverShown or r.stopping without posting banner or lighting needs-you",
-          openPopDeferred && stopDeferred && stopPlainClean)
+    check("quiet: a turn you stopped isn't marked as asking and posts no banner", stopPlainClean)
 
     // Silence is the promise: a finished reply and an idle check-in are news Center holds; only a turn that can't go on without you banners
     func ended(_ r: Run, ok: Bool = true, _ text: String, questionStatus: String? = nil) -> (title: String?, banner: String?, missed: Int) {

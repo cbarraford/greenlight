@@ -840,7 +840,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
-    // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no banner; reworded repeat stays open
+    // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
     mainC.lastBanner = nil
     let prevQuietMid = ud.bool(forKey: "quiet"); ud.set(false, forKey: "quiet")
     let prevPopMid = mainC.popoverShown; mainC.popoverShown = { false }
@@ -855,7 +855,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                  questionStatus: "saved", questionID: "ver-copy-3b")
     let midTurnRewordKeptOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-3b"
     mainC.questions = []
-    // Backend already_answered status also drops options without marking questionExpired and without a banner
+    // Backend already_answered status also drops options without marking questionExpired and without reply-enabled banner
     mainC.lastBanner = nil
     let rVer4 = Run("in-flight-backend", on: host)
     mainC.finish(rVer4, ok: true,
@@ -971,7 +971,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let finishNotifiedAfterPreRetire = didRetire && waitingSnapshots == [0, 1]
         && mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "pre-retire-2"
     mainC.onQuestionsChanged = {}; mainC.onResolveRecord = { _, _, _, _, _, _, _ in }
-    check("core: repeated chat questions supersede older copies, mid-turn repeats post no banner, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
+    check("core: repeated chat questions supersede older copies, mid-turn repeats drop reply banners, delayed/failed-queued cases preserve open questions, views/inbox filter cleanly, and outbox resolve_record retires pings and L1 chat questions",
           ver1Superseded && ver1BannerRetracted && onlyOneVerifierOpen && verifierZeroOpen
           && midTurnSuppressed && midTurnRewordKeptOpen && backendAlreadyHandled && relabelledKeptSeparate && delayedDidNotSuppressFresh && queuedFailedReopened
           && distinctKept && exactRepeatDeduped

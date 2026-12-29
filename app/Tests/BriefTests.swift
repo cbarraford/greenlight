@@ -82,7 +82,9 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let morningChatOk = c.msgs.last?.text == "**Morning brief** — Nothing needs you; 4 merged overnight." && c.missed == 1
     check("brief: morning brief fires at first round even when empty, appends to chat, counts as missed, posts no banner, deduplicates, spends no budget",
           firedMorning == "morning" && repeatMorning == nil && runnerCalls.count == 1
-          && morningChatOk && morningSilent && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
+          && morningChatOk
+          && morningSilent
+          && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
 
     // Mid-day round fires neither brief nor handoff
     c.lastBanner = nil
@@ -149,8 +151,9 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.deliverBrief(sample, now: tMorning, calendar: cal)
     let silentWhenVoiceOff = c.voice.lastSpoken.isEmpty
     c.speakBriefs = false
-    check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; its headline leads the stage; resets chiefDrew",
-          silentWhenSettingOff && spokeWhenSettingOn && headlineLeads && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
+    check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; resets chiefDrew",
+          silentWhenSettingOff && spokeWhenSettingOn && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
+    check("brief voice: the brief's headline leads the voice stage", headlineLeads)
 
     // 4b. Stale completion & mid-flight briefsEnabled=false guard; launch catch-up survives transient failure
     c.resetBriefRuntimeState()
