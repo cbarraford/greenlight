@@ -1892,22 +1892,85 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         await refreshTask.value
         #expect(Runway.title(s7) == "Nothing needs you")
 
-        // 7. Failed /v1/runway (e.g. older host 404) never prints "Chief isn't driving anything yet."
-        let noRunway = try LocalHTTP(
-            loft: { _ in loftJSON([goalJSON("shop #40", "track", driven: 1)]) },
+        // 7. Each guard on "Chief isn't driving anything yet." holds on its own:
+        // (a) failed /v1/runway with driven=0 goals -> nil
+        let failedRunwayUndriven = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #40", "track", driven: 0)]) },
             runway: { _ in .json(404, "{}") }
         ) { _ in .json(200, #"{"questions":[]}"#) }
-        defer { noRunway.stop() }
-        let s8 = testStore(StubVault(.success([Host(url: noRunway.url, name: "studio", token: "t", device: "d")])))
+        // (b) successful empty /v1/runway with driven=1 goal -> nil
+        let emptyRunwayDriven = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #41", "track", driven: 1)]) },
+            runway: { _ in self.runwayResp([]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        // (c) heading never undercounts when more driven goals are ready than ready tracks (1 ready track, 3 ready driven goals)
+        let threeReady = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "move", driven: 1), goalJSON("shop #2", "move", driven: 1), goalJSON("shop #3", "move", driven: 1)]) },
+            runway: { _ in self.runwayResp([
+                self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "A", kind: "move"),
+                self.trackJSON(id: "shop #2", pr: 2, ref: "#2", title: "B", kind: "track"),
+                self.trackJSON(id: "shop #3", pr: 3, ref: "#3", title: "C", kind: "track"),
+            ]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { failedRunwayUndriven.stop(); emptyRunwayDriven.stop(); threeReady.stop() }
+        let s8 = testStore(StubVault(.success([Host(url: failedRunwayUndriven.url, name: "studio", token: "t", device: "d")])))
         await s8.refresh()
-        #expect(!s8.knowsRunway)
-        #expect(Runway.subtitle(tracks: s8.runwayTracks, merged: s8.runwayMerged, goals: s8.goals, knowsRunway: s8.knowsRunway, since: 1000) == nil)
+        #expect(!s8.knowsRunway && Runway.subtitle(tracks: s8.runwayTracks, merged: s8.runwayMerged, goals: s8.goals, knowsRunway: s8.knowsRunway, since: 1000) == nil)
+        let s9 = testStore(StubVault(.success([Host(url: emptyRunwayDriven.url, name: "studio", token: "t", device: "d")])))
+        await s9.refresh()
+        #expect(s9.knowsRunway && Runway.subtitle(tracks: s9.runwayTracks, merged: s9.runwayMerged, goals: s9.goals, knowsRunway: s9.knowsRunway, since: 1000) == nil)
+        let s10 = testStore(StubVault(.success([Host(url: threeReady.url, name: "studio", token: "t", device: "d")])))
+        await s10.refresh()
+        #expect(Runway.title(s10) == "3 goals ready for you")
+    }
+
+    @Test @MainActor func runwayReportsAgeWhenCachedLoftIsSlowOrFails() async throws {
+        let oldDate = Date.now.addingTimeInterval(-3 * 3600)
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        let savedLoft = try JSONDecoder().decode(LoftPage.self, from: Data(#"{"goals":[{\#(goalJSON("shop #1", "move", driven: 1).dropFirst())],"shipped":[],"decided":[],"confidence":"bold"}"#.utf8))
+
+        // Slow /v1/loft while /v1/runway and /v1/questions already answered: runwayAsOf surfaces the stale cached Loft age.
+        let loftGate = AsyncGate()
+        let slowSrv = try LocalHTTP(
+            loft: { _ in loftGate.blockRequest(); return loftJSON([]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #9", pr: 9, ref: "#9", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { loftGate.openAll(); slowSrv.stop() }
+        let h1 = Host(url: slowSrv.url, name: "studio", token: "t", device: "d1")
+        known.keep(savedLoft, "loft", h1, at: oldDate)
+        let s1 = Store(vault: StubVault(.success([h1])), known: known, every: .seconds(600))
+        let task = Task { await s1.refresh() }
+        try await loftGate.waitEntered()
+        for _ in 0..<200 where !s1.hasFreshRunway || s1.unheard { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(s1.runwayAsOf != nil, "stale cached Loft must surface its age while /v1/loft is slow")
+        loftGate.open()
+        await task.value
+        #expect(s1.runwayAsOf == nil)
+
+        // Failing /v1/loft over a stale cached Loft still surfaces its age via runwayAsOf.
+        let failSrv = try LocalHTTP(
+            loft: { _ in .json(500, "{}") },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #9", pr: 9, ref: "#9", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { failSrv.stop() }
+        let h2 = Host(url: failSrv.url, name: "studio", token: "t", device: "d2")
+        known.keep(savedLoft, "loft", h2, at: oldDate)
+        let s2 = Store(vault: StubVault(.success([h2])), known: known, every: .seconds(600))
+        await s2.refresh()
+        #expect(s2.runwayAsOf != nil, "failing /v1/loft over cached goals must surface the stale age")
     }
 
     @Test @MainActor func hasFreshRunwayRequiresFreshRunwayFetchNotJustFreshQuestions() async throws {
+        let runwayCalls = Counter()
         let srv = try LocalHTTP(
             loft: { _ in loftJSON([]) },
-            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #5", pr: 5, ref: "#5", title: "Cached")]) }
+            runway: { _ in
+                if runwayCalls.next() == 1 {
+                    return LocalHTTP.Resp.json(200, #"{"stages":["Build","Review","Check","Try it out","Merge"],"tracks":[\#(self.trackJSON(id: "shop #5", pr: 5, ref: "#5", title: "Cached"))],"merged":[]}"#, headers: [("ETag", #""rwy-1""#)])
+                }
+                return LocalHTTP.Resp(status: 304, headers: [("ETag", #""rwy-1""#)], body: Data())
+            }
         ) { _ in .json(200, #"{"questions":[]}"#) }
         let known = Known(name: "test-" + UUID().uuidString)
         defer { srv.stop(); try? FileManager.default.removeItem(at: known.root) }
@@ -1918,6 +1981,9 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(first.hasFreshRunway)
         first.rest()
         #expect(!first.hasFreshRunway, "backgrounding clears Runway freshness until /v1/runway answers again")
+        // Resuming with 304 Not Modified restores hasFreshRunway.
+        await first.refresh()
+        #expect(first.hasFreshRunway, "304 on /v1/runway after rest() restores freshness")
 
         // Fresh questions + cached Runway + failing /v1/runway must NOT count as fresh Runway.
         let badRunway = try LocalHTTP(loft: { _ in loftJSON([]) }, runway: { _ in .json(500, "{}") }) { _ in .json(200, #"{"questions":[]}"#) }

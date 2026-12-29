@@ -95,8 +95,9 @@ struct Runway: View {
 
         if let done = store.done { Done(notice: done) }
         Troubles(from: \.runwaySince, pair: pair)
-        ForEach(store.hosts.filter { $0.runwayPage.failed && $0.trouble == nil }) { h in
-            Text("Runway on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+        ForEach(store.hosts.filter { ($0.runwayPage.failed || $0.loftPage.failed) && $0.trouble == nil }) { h in
+            Text(h.runwayPage.failed ? "Runway on \(h.host.name) didn't load. Greenlight keeps trying." : "The goals on \(h.host.name) didn't load. Greenlight keeps trying.")
+                .type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
         }
         if !searching {
             ForEach(store.held) { NotSent(held: $0) }
@@ -275,12 +276,12 @@ struct Runway: View {
             let tMove = items.count { $0.kind == .move }, gMove = driven.count { $0.kind == .move }
             let tOff = items.count { $0.kind == .off }, gOff = driven.count { $0.kind == .off }
             let tNeeds = items.count { $0.kind == .needs || $0.kind == .parked }, gNeeds = driven.count { $0.kind == .needs }
+            if gMove > tMove { return gMove == 1 ? "One goal ready for you" : "\(gMove) goals ready for you" }
             if tMove > 0 { return tMove == 1 ? "One change ready for you" : "\(tMove) changes ready for you" }
-            if gMove > 0 { return gMove == 1 ? "One goal ready for you" : "\(gMove) goals ready for you" }
+            if gOff > tOff { return gOff == 1 ? "One goal off track" : "\(gOff) goals off track" }
             if tOff > 0 { return tOff == 1 ? "One change off track" : "\(tOff) changes off track" }
-            if gOff > 0 { return gOff == 1 ? "One goal off track" : "\(gOff) goals off track" }
+            if gNeeds > tNeeds { return gNeeds == 1 ? "One goal needs you" : "\(gNeeds) goals need you" }
             if tNeeds > 0 { return tNeeds == 1 ? "One change needs you" : "\(tNeeds) changes need you" }
-            if gNeeds > 0 { return gNeeds == 1 ? "One goal needs you" : "\(gNeeds) goals need you" }
             if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
             if look > 0 { return "Chief needs nothing from you" }
             return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"

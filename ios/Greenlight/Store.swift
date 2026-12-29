@@ -35,8 +35,8 @@ struct Draft {
         var id: URL { host.id }
         /// When all that the Loft shows of it was last known to be right.
         var since: Date? { [updated, loftPage.updated].compactMap(\.self).min() }
-        /// When all that Runway shows of it was last known to be right.
-        var runwaySince: Date? { [updated, runwayPage.updated].compactMap(\.self).min() }
+        /// When all that Runway shows of it (including goals that inform its heading) was last known to be right.
+        var runwaySince: Date? { [updated, runwayPage.updated, loftPage.updated].compactMap(\.self).min() }
 
         /// As this phone last knew it.
         init(host: Host, known: Known) {
