@@ -105,9 +105,9 @@ def _login_expired(row: Row, outage_classes: dict[str, str] | None = None) -> bo
 
 
 def _peer_owners() -> dict[str, list[str]]:
-    """{peer: the owners of its open full-send workspaces}, as last listed."""
+    """{peer: the owners of its open full-send workspaces}, as last listed. A stalled agent's is yours there too."""
     import peers  # noqa: PLC0415 - as peers does with greenlight: only a check needs it
-    return {p: [str(r.get("owner") or "") for r in got.get("rows") or () if isinstance(r, dict) and r.get("full_send") and r.get("owner") not in OVER]
+    return {p: ["me" if r.get("stalled") else str(r.get("owner") or "") for r in got.get("rows") or () if isinstance(r, dict) and r.get("full_send") and r.get("owner") not in OVER]
             for p, got in peers.read_cache()["peers"].items() if isinstance(got, dict)}
 
 
@@ -192,9 +192,17 @@ def _eligible(rec: Row) -> bool:
     return decisions.is_open(rec) and rec.get("via") == "ping" and not rec.get("deadline") and rec.get("kind") in KNOWN_PING_KINDS
 
 
+def stalled(recs: list[Row]) -> set[str]:
+    """The workspaces with an open question about a stalled agent. The watchdog makes them yours in its tick's own rows only:
+    the saved scan still says the agent works, or that one is wanted."""
+    return {i for r in recs if r.get("kind") == "agent-stalled" and _eligible(r) for i in _ids(r)}
+
+
 def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, list[str]], now: float) -> list[Row]:
     """Mark the questions that interrupt now, and return them."""
-    mine = [r for r in rows if r.get("id") and _open(r) and fullsend.entry(r, snapshot=members)]
+    held = stalled(recs)
+    mine = [{**r, "next": {**(r.get("next") or {}), "owner": "me"}} if r["id"] in held else r
+            for r in rows if r.get("id") and _open(r) and fullsend.entry(r, snapshot=members)]
     outage_classes = {
         f: str(r["outage_class"]) for r in recs
         if _eligible(r) and r.get("kind") == "forge-outage" and isinstance(r.get("outage_class"), str)

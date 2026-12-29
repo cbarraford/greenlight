@@ -1848,9 +1848,7 @@ def select_remote_host(
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
-    candidates = _normalize_candidates(hosts, exclude=exclude)
-    if not candidates:
-        return "local"
+    candidates = _normalize_candidates(hosts, exclude=exclude) or ["local"]  # held to the rule below like any other
     if needs_window and (no_desktop := _windowless_hosts(cfg)):
         candidates = [h for h in candidates if h not in no_desktop]
         if not candidates:

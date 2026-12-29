@@ -301,11 +301,20 @@ struct ScreenWindows: View, Looked {
     }
 }
 
+/// The dot a `DotField`'s rings go out from: random for each field, and kept as fractions of the grid so a resize can't put it outside.
+final class DotStart: ObservableObject {
+    private let x, y: Double
+    init(x: Double = .random(in: 0..<1), y: Double = .random(in: 0..<1)) { self.x = x; self.y = y }
+    func dot(cols: Int, rows: Int) -> (col: Int, row: Int) { (Int(x * Double(cols)), Int(y * Double(rows))) }
+}
+
 /// Dots a slow wave goes through while Chief thinks, before its first step: as tall as the card stack that takes its place.
 struct DotField: View, Looked {
+    @StateObject private var start: DotStart  // not @State: see Config.swift
     @Environment(\.accessibilityReduceMotion) private var sysStill
     @Environment(\.reduceMotionOverride) private var stillOverride
     private var still: Bool { stillOverride ?? sysStill }
+    init(start: @autoclosure @escaping () -> DotStart = DotStart()) { _start = StateObject(wrappedValue: start()) }
     var body: some View {
         let rest = state(DS.Palette.borderHover), lit = state(DS.Palette.statusWorkingSolid)
         Group {
@@ -318,11 +327,12 @@ struct DotField: View, Looked {
         SwiftUI.Canvas { g, size in
             let step: CGFloat = 14, cols = Int(size.width / step), rows = Int(size.height / step)
             let left = (size.width - CGFloat(cols - 1) * step) / 2, top = (size.height - CGFloat(rows - 1) * step) / 2
+            let from = start.dot(cols: cols, rows: rows), origin = CGPoint(x: left + CGFloat(from.col) * step, y: top + CGFloat(from.row) * step)
             for i in 0..<max(0, cols) {
                 for j in 0..<max(0, rows) {
                     let p = CGPoint(x: left + CGFloat(i) * step, y: top + CGFloat(j) * step)
-                    let far = hypot(p.x - size.width / 2, (p.y - size.height / 2) * 1.6)  // taller than round: the field is low and wide, and only the curve makes it a ring
-                    let w = pow(max(0, cos(far / 22 - t.truncatingRemainder(dividingBy: 2 * .pi / 2.4) * 2.4)), 3)  // rings going out from the middle
+                    let far = hypot(p.x - origin.x, (p.y - origin.y) * 1.6)  // taller than round: the field is low and wide, and only the curve makes it a ring
+                    let w = pow(max(0, cos(far / 22 - t.truncatingRemainder(dividingBy: 2 * .pi / 2.4) * 2.4)), 3)  // rings going out from the start dot
                     let r = 1.25 + 1.5 * w, dot = Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
                     g.fill(dot, with: .color(rest))
                     if w > 0.05 { g.fill(dot, with: .color(lit.opacity(w))) }

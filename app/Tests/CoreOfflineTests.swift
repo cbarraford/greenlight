@@ -226,6 +226,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               [st(0, 5), failStep, closedOk, st(25, nil)].map(\.state.label) == ["Done", "Failed", "No result", "Running"])
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         check("a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
+        let corner = DotStart(x: 0, y: 0), far = DotStart(x: 1.0.nextDown, y: 1.0.nextDown)
+        check("dot field: the start is always one of the grid's dots, after a resize too",
+              corner.dot(cols: 25, rows: 9) == (0, 0) && far.dot(cols: 25, rows: 9) == (24, 8) && far.dot(cols: 5, rows: 3) == (4, 2) && far.dot(cols: 0, rows: 0) == (0, 0))
+        let starts = (0..<200).map { _ in DotStart().dot(cols: 25, rows: 9) }
+        check("dot field: each new field picks its start at random, across and down",
+              Set(starts.map(\.col)).count > 5 && Set(starts.map(\.row)).count > 3 && starts.allSatisfy { (0..<25).contains($0.col) && (0..<9).contains($0.row) })
     }
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
