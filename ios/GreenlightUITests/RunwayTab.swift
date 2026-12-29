@@ -23,13 +23,15 @@ import XCTest
         see(text("The nightly job failed twice"))
         see(text("On the way"))
 
-        // Tracks appear in earliest-stage-first order: Build (#50) before Review (#41) before Merge (#19).
+        // Tracks appear in earliest-stage-first order: Build (#50) before Review (#41) before Check (#35, moved) before Merge (#19).
         let build = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'runway-track' AND label CONTAINS '#50'")).firstMatch
         let sentBack = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'runway-track' AND label CONTAINS 'Sent back to Review'")).firstMatch
+        let moved = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'runway-track' AND label CONTAINS '#35' AND label CONTAINS 'moved since'")).firstMatch
         let parked = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'runway-track' AND label CONTAINS 'Parked'")).firstMatch
         let ready = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'runway-track' AND label CONTAINS '#19'")).firstMatch
         see(build)
         see(sentBack)
+        see(moved)
         see(parked)
         see(ready)
         XCTAssertLessThan(build.frame.minY, sentBack.frame.minY)

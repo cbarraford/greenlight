@@ -39,26 +39,19 @@ struct Runway: View {
         .background(Color.canvas)
         .refreshable { await store.refresh() }
         .toolbarTitleDisplayMode(.inline)
-        .onAppear { peekVisit() }
+        .onAppear { recordVisit() }
         .task(id: liveVisit) {
             guard liveVisit else { return }
-            recordVisit(fresh: true)
+            recordVisit()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
-                if !Task.isCancelled, liveVisit { recordVisit(fresh: true) }
+                if !Task.isCancelled, liveVisit { recordVisit() }
             }
         }
-        .onChange(of: phase) { was, now in
-            if was == .active, now != .active, store.floor == .runway { touchOnLeave() }
-        }
-        .onChange(of: store.floor) { was, now in
-            if was == .runway, now != .runway, phase == .active { touchOnLeave() }
-        }
-        .onDisappear { touchOnLeave() }
         .onChange(of: trimmedQuery) { _, _ in showAllMergedMatches = false }
     }
 
-    private func peekVisit() {
+    private func recordVisit() {
         let now = Date.now.timeIntervalSince1970
         let visit = Self.looked(now: now, seen: lastSeen, since: lastSince, fresh: store.hasFreshRunway)
         lookedSince = visit.since
@@ -66,23 +59,6 @@ struct Runway: View {
             lastSince = visit.since
             lastSeen = visit.seen
         }
-    }
-
-    private func recordVisit(fresh: Bool) {
-        let now = Date.now.timeIntervalSince1970
-        let visit = Self.looked(now: now, seen: lastSeen, since: lastSince, fresh: fresh)
-        lookedSince = visit.since
-        if visit.save {
-            lastSince = visit.since
-            lastSeen = visit.seen
-        }
-    }
-
-    /// Keeps `lastSeen` at the end of a fresh visit (not arrival time), without ever advancing while offline.
-    private func touchOnLeave() {
-        guard store.hasFreshRunway, lastSince > 0 else { return }
-        let now = floor(Date.now.timeIntervalSince1970)
-        if now > lastSeen { lastSeen = now }
     }
 
     @ViewBuilder private var content: some View {
@@ -155,7 +131,7 @@ struct Runway: View {
             if let at = store.runwayAsOf {
                 Text(store.offline ? "Showing what \(store.hosts.count == 1 ? "it" : "they") knew \(ago(at))" : store.loading ? "This is from \(ago(at)). Checking now." : "Some of this is from \(ago(at))")
                     .type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
-            } else if !searching, let sub = Self.subtitle(tracks: tracks, merged: merged, goals: goals, since: since) {
+            } else if !searching, let sub = Self.subtitle(tracks: tracks, merged: merged, goals: goals, knowsRunway: store.knowsRunway, since: since) {
                 Text(sub).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
             }
         }
@@ -284,7 +260,7 @@ struct Runway: View {
         return (from, save ? floor(now) : seen, save)
     }
 
-    /// What Runway comes to (DESIGN.md §10.19a). Never says less than a track, parked change, question, or undriven goal under it, and never changes while searching.
+    /// What Runway comes to (DESIGN.md §10.19a). Never says less than a track, parked change, question, or urgent goal (driven or undriven) under it, and never changes while searching.
     static func title(_ store: Store, asked: [Store.Asked]? = nil, tracks: [Store.RunwayItem]? = nil, goals: [Goal]? = nil) -> String {
         if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
         let openAsked = asked ?? store.asked
@@ -293,17 +269,21 @@ struct Runway: View {
         if !store.hosts.isEmpty, store.hosts.allSatisfy({ $0.trouble == .unpaired }) { return store.hosts.count == 1 ? "Pair your host again" : "Pair your hosts again" }
         let items = (tracks ?? store.runwayTracks).map(\.track)
         let allGoals = goals ?? store.goals
-        let look = allGoals.count { $0.driven == 0 && ($0.kind == .needs || $0.kind == .off || $0.kind == .move) }
+        let look = allGoals.count { $0.driven == 0 && $0.kind.urgent }
         if !items.isEmpty {
-            let move = items.count { $0.kind == .move }
-            let off = items.count { $0.kind == .off }
-            let needs = items.count { $0.kind == .needs || $0.kind == .parked }
-            if move > 0 { return move == 1 ? "One change ready for you" : "\(move) changes ready for you" }
-            if off > 0 { return off == 1 ? "One change off track" : "\(off) changes off track" }
-            if needs > 0 { return needs == 1 ? "One change needs you" : "\(needs) changes need you" }
-            if store.awaitingRunway { return "Checking your hosts" }
+            let driven = allGoals.filter { $0.driven > 0 }
+            let tMove = items.count { $0.kind == .move }, gMove = driven.count { $0.kind == .move }
+            let tOff = items.count { $0.kind == .off }, gOff = driven.count { $0.kind == .off }
+            let tNeeds = items.count { $0.kind == .needs || $0.kind == .parked }, gNeeds = driven.count { $0.kind == .needs }
+            if tMove > 0 { return tMove == 1 ? "One change ready for you" : "\(tMove) changes ready for you" }
+            if gMove > 0 { return gMove == 1 ? "One goal ready for you" : "\(gMove) goals ready for you" }
+            if tOff > 0 { return tOff == 1 ? "One change off track" : "\(tOff) changes off track" }
+            if gOff > 0 { return gOff == 1 ? "One goal off track" : "\(gOff) goals off track" }
+            if tNeeds > 0 { return tNeeds == 1 ? "One change needs you" : "\(tNeeds) changes need you" }
+            if gNeeds > 0 { return gNeeds == 1 ? "One goal needs you" : "\(gNeeds) goals need you" }
+            if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
             if look > 0 { return "Chief needs nothing from you" }
-            return store.knowsRunway ? "Nothing needs you" : "No questions that it knows of"
+            return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
         }
         // Chief isn't driving any track: judge all goals, matching renderRunway in app/dashboard.html.
         let gMove = allGoals.count { $0.kind == .move }, gOff = allGoals.count { $0.kind == .off }, gNeeds = allGoals.count { $0.kind == .needs }
@@ -311,10 +291,10 @@ struct Runway: View {
         if gOff > 0 { return gOff == 1 ? "One goal off track" : "\(gOff) goals off track" }
         if gNeeds > 0 { return gNeeds == 1 ? "One goal needs you" : "\(gNeeds) goals need you" }
         if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
-        return store.knowsRunway ? "Nothing needs you" : "No questions that it knows of"
+        return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
     }
 
-    static func subtitle(tracks: [Store.RunwayItem], merged: [RunwayPage.Merged], goals: [Goal] = [], since: Double) -> String? {
+    static func subtitle(tracks: [Store.RunwayItem], merged: [RunwayPage.Merged], goals: [Goal] = [], knowsRunway: Bool = true, since: Double) -> String? {
         var bits: [String] = []
         let total = tracks.count
         let free = tracks.count { $0.track.kind == .track }
@@ -323,7 +303,7 @@ struct Runway: View {
                 ? "Chief has the other \(free == 1 ? "change" : "\(free) changes")"
                 : "Chief has \(total == 1 ? "the one change" : total == 2 ? "both changes" : "all \(total) changes")"
             bits.append(has + ".")
-        } else if total == 0, !goals.isEmpty {
+        } else if total == 0, knowsRunway, !goals.isEmpty, !goals.contains(where: { $0.driven > 0 }) {
             bits.append("Chief isn't driving anything yet.")
         }
         let landed = merged.count { $0.at > since }
@@ -332,7 +312,7 @@ struct Runway: View {
             let parts = [landed > 0 ? "\(landed) merged" : nil, went > 0 ? "\(went) moved forward" : nil].compactMap(\.self)
             bits.append(parts.joined(separator: " and ") + " since you last looked.")
         }
-        let look = goals.count { $0.driven == 0 && ($0.kind == .needs || $0.kind == .off || $0.kind == .move) }
+        let look = goals.count { $0.driven == 0 && $0.kind.urgent }
         if look > 0, total > 0 {
             bits.append("\(look) \(look == 1 ? "goal" : "goals") without Chief could use a look.")
         }
@@ -363,9 +343,9 @@ struct Runway: View {
         return matches([m.title, m.ref, "merged", m.summary] + proofWords, query: query)
     }
 
-    /// "Today", "Yesterday", weekday within a week, else short month & day (e.g. "Oct 12"), matching Mac's `fsDay`.
+    /// "Today", "Yesterday", weekday within a week, else short month & day (plus year when different).
     nonisolated static func mergedDay(_ at: Double, now: Date = .now, in calendar: Calendar = .current, locale: Locale = .current) -> String {
-        guard at.isFinite, at > 0, abs(at) < 4_102_444_800 else { return "" }
+        guard at.isFinite, at > 0, at < 4_102_444_800 else { return "" }
         let then = Date(timeIntervalSince1970: at)
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: then), to: calendar.startOfDay(for: now)).day ?? 0
         if days < 1 { return "Today" }
@@ -376,13 +356,10 @@ struct Runway: View {
             let idx = cal.component(.weekday, from: then) - 1
             return cal.weekdaySymbols.indices.contains(idx) ? cal.weekdaySymbols[idx] : ""
         }
-        let fmt = DateFormatter()
-        fmt.calendar = calendar
-        fmt.timeZone = calendar.timeZone
-        fmt.locale = locale
         let sameYear = calendar.component(.year, from: then) == calendar.component(.year, from: now)
-        fmt.setLocalizedDateFormatFromTemplate(sameYear ? "MMMd" : "yMMMd")
-        return fmt.string(from: then)
+        var style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).locale(locale).month(.abbreviated).day()
+        if !sameYear { style = style.year() }
+        return style.format(then)
     }
 
     /// Compact elapsed duration ("12m", "2h", "3d"), matching app/dashboard.html's `dur`. Safe on extreme/non-finite timestamps.
@@ -501,12 +478,11 @@ struct TrackRow: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityText(status: lines.status, had: lines.had, moved: prog.moved))
+        .accessibilityLabel(Self.accessibilityLabel(track: t, hostName: item.host.name, showHost: showHost, moved: prog.moved, status: lines.status, had: lines.had, since: since, now: now))
         .accessibilityIdentifier("runway-track")
     }
 
-    private func accessibilityText(status: String, had: String, moved: Bool) -> String {
-        let t = item.track
+    nonisolated static func accessibilityLabel(track t: RunwayPage.Track, hostName: String, showHost: Bool, moved: Bool, status: String, had: String, since: Double, now: Date) -> String {
         var parts: [String] = []
         if !t.ref.isEmpty { parts.append(t.ref) }
         parts.append(t.title)
@@ -514,7 +490,7 @@ struct TrackRow: View {
         if moved { parts.append("moved since \(ago(Date(timeIntervalSince1970: since), now: now))") }
         parts.append(status)
         if !had.isEmpty { parts.append("With Chief \(had)") }
-        if showHost { parts.append("on \(item.host.name)") }
+        if showHost { parts.append("on \(hostName)") }
         return parts.joined(separator: ", ")
     }
 }
@@ -638,7 +614,7 @@ private struct MergedRow: View {
         let meta = size.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: DS.Space.s4))
             : AnyLayout(HStackLayout(alignment: .center, spacing: DS.Space.s8))
-        let when = merged.at > 0 ? Runway.mergedDay(merged.at, now: now) : ""
+        let when = Runway.mergedDay(merged.at, now: now)
         return VStack(alignment: .leading, spacing: DS.Space.s4) {
             HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
                 if !merged.ref.isEmpty {

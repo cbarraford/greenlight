@@ -59,6 +59,7 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
         case needs, off, move, track, quiet, done
         init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
         var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
+        var urgent: Bool { self == .needs || self == .off || self == .move }
     }
     struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
     /// One of its workspaces. A PR open in two is one part.

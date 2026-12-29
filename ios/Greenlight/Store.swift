@@ -49,8 +49,8 @@ struct Draft {
         }
     }
 
-    /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
-    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
+    /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this. `fresh`: answered since foregrounding. `seq` goes up on each fetch, so an older one ending last is dropped.
+    struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, fresh = false, seq = 0 }
 
     /// A change Chief is driving, and the host it's on.
     struct RunwayItem: Identifiable, Hashable {
@@ -295,11 +295,10 @@ struct Draft {
 
     // ---- Runway, across hosts
 
-    var loadingRunway: Bool { runwayTracks.isEmpty && runwayMerged.isEmpty && awaitingRunway }
     var knowsRunway: Bool { hosts.allSatisfy { $0.runway != nil && !$0.runwayPage.failed && $0.trouble == nil } }
     var awaitingRunway: Bool { hosts.contains { $0.runway == nil && !$0.runwayPage.failed && $0.trouble == nil } }
-    /// At least one host has answered with fresh Runway data since the app opened (not only cached offline data).
-    var hasFreshRunway: Bool { hosts.contains { $0.fresh && $0.trouble == nil && $0.runway != nil } }
+    /// At least one host has answered `/v1/runway` since the app opened or resumed (not only cached offline data or fresh questions).
+    var hasFreshRunway: Bool { hosts.contains { $0.runwayPage.fresh && !$0.runwayPage.failed && $0.trouble == nil && $0.runway != nil } }
 
     var runwayStages: [String] {
         hosts.compactMap(\.runway?.stages).first { $0.count == 5 } ?? ["Build", "Review", "Check", "Try it out", "Merge"]
@@ -471,7 +470,14 @@ struct Draft {
     }
 
     /// Nothing here counts as current until its host has been asked again.
-    func rest() { for i in hosts.indices { hosts[i].fresh = false } }
+    func rest() {
+        for i in hosts.indices {
+            hosts[i].fresh = false
+            hosts[i].loftPage.fresh = false
+            hosts[i].runwayPage.fresh = false
+            hosts[i].boardPage.fresh = false
+        }
+    }
 
     /// A push names a question this phone hasn't got from its host yet: it's on its way, not settled.
     func doubt(_ host: URL, unlessKnown id: String) {
@@ -518,9 +524,9 @@ struct Draft {
         guard let i = hosts.firstIndex(where: { $0.host == was.host }), hosts[i].round == was.round, hosts[i][keyPath: at].seq == seq else { return }
         if case .success(let new) = got { known.keep(new?.0, name, was.host) }
         switch got {
-        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, seq: seq)
-        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated) = (false, .now)
-        case .failure: hosts[i][keyPath: at].failed = true
+        case .success(let new?): hosts[i][keyPath: at] = Paged(page: new.0, etag: new.etag, updated: .now, fresh: true, seq: seq)
+        case .success(nil): (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].updated, hosts[i][keyPath: at].fresh) = (false, .now, true)
+        case .failure: (hosts[i][keyPath: at].failed, hosts[i][keyPath: at].fresh) = (true, false)
         }
     }
 
