@@ -197,8 +197,16 @@ import XCTest
         phone.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'NotificationShortLookView' AND label CONTAINS %@", words)).firstMatch
     }
 
+    /// The screen once it stops moving, or as it is after 10 looks: iOS slides a notification in, slowly on a busy Mac, and it counts as there from the start.
     private func attach(_ name: String) {
-        let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        var now = XCUIScreen.main.screenshot()
+        for _ in 0..<10 {
+            Thread.sleep(forTimeInterval: 1)
+            let last = now.pngRepresentation
+            now = XCUIScreen.main.screenshot()
+            if now.pngRepresentation == last { break }
+        }
+        let a = XCTAttachment(screenshot: now)
         (a.name, a.lifetime) = ("shot-" + name, .keepAlways)
         add(a)
     }

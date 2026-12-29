@@ -77,8 +77,8 @@ forgotten. Do this again for each host.
 
 ## Notifications
 
-A phone gets a push when a question starts to hold you up: one whose kind raises a banner on the Mac (Settings › Notifications), outside
-your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
+A phone gets a push when only you can answer a question and work is stuck behind it: another workspace waits on it, or all full-send work
+has stopped. One reminder follows if more gets stuck; your away hours hold both. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
 phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
 
 Touch and hold a notification to answer it. The phone asks you to unlock it first, and Greenlight doesn't ask for Face ID again: anyone holding your
@@ -171,4 +171,4 @@ Chief has to act on, such as one in your own words.
 make test-ios   # unit and UI tests in a simulator, against a real phone server with a throwaway GREENLIGHT_HOME
 ```
 
-`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots. With your own `GL_BUNDLE_ID`, `ios.py crashes` needs `--bundle-id`.
+`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots. `--workers 2` spreads the test classes over two simulators: about a quarter faster, but it takes the whole Mac, and the first push tests can fail on a simulator that has just started. With your own `GL_BUNDLE_ID`, `ios.py crashes` needs `--bundle-id`.

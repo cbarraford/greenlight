@@ -8,6 +8,7 @@ import json
 import os
 import plistlib
 import struct
+import subprocess
 import sys
 import tarfile
 import threading
@@ -203,6 +204,120 @@ def test_select_remote_host_respects_day_night_lock_power_and_switch(env):
         assert tryout.configured_hosts(cfg) == ["mini"]
         with mock.patch.object(tryout, "_probe_host_slot", side_effect=probe_with_mini(mini_busy_all)):
             assert tryout.select_remote_host(["mini", "worker:macbook"], cfg, pool="ios", needs_window=False) == "mini"
+
+
+def test_windowless_hosts_take_no_jobs_that_open_the_app(env):
+    _, tryout, _ = env
+    hosts = ["mini", "spare"]
+    cfg = {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"], "allow_workers": False, "max_slots": 1}
+    probes = {
+        "mini": {"host": "mini", "reachable": True, "busy": True},
+        "spare": {"host": "spare", "reachable": True, "busy": False},
+    }
+    with mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a: probes[h]), \
+         mock.patch.object(tryout, "_is_this_machine", return_value=False):
+        def pick(gates, shots=False):
+            return tryout._pick_run_host("", {"host": "mini"}, cfg, gates, gates, shots, False)
+
+        assert pick(["test-ios"]) == pick(["typecheck"]) == "spare"
+        assert pick(["test-ui"]) == pick(["typecheck", "test-ui"]) == pick(["typecheck"], shots=True) == "mini"
+        for listed, host in (("spare", "mini"), ([" spare ", " "], "mini"), (True, "spare")):  # hand-written config
+            assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": listed}, pool="gui", needs_window=True) == host
+        # A failover with only such hosts left finds none, rather than running the app on this machine.
+        assert tryout.select_remote_host(["spare"], cfg, pool="gui", needs_window=True) == ""
+        assert tryout.select_remote_host(hosts, {**cfg, "windowless_hosts": []}, pool="gui", needs_window=True) == "spare"
+    # On that Mac itself its name becomes "local": a failover there finds no host either.
+    with mock.patch.object(tryout, "_is_this_machine", side_effect=lambda h: h == "spare"):
+        assert tryout.select_remote_host(["local"], cfg, pool="gui", needs_window=True) == ""
+
+
+def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_path):
+    _, tryout, _ = env
+    cfg = {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"], "allow_workers": False}
+    ran = []
+
+    def remote(target, _r, _o, gates, *_a, **_k):
+        ran.append((target, gates))
+        if target != "spare":
+            return {"ok": False, "gates": [], "telemetry": {"ssh_rc": 255}}
+        return {"ok": True, "gates": [{"name": g, "ok": True} for g in gates]}
+
+    def run(gates, shots=False, hosts=("mini", "spare")):
+        ran.clear()
+        return tryout._run_remote_with_failover("mini", list(hosts), tmp_path, tmp_path / "out", gates, "macos", "~/x", cfg, False, shots)
+
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=remote), \
+         mock.patch.object(tryout, "exec_local", side_effect=AssertionError("ran the app here")), \
+         mock.patch.object(tryout, "_is_this_machine", return_value=False):
+        b = run(["test-ui"])
+        assert ran == [("mini", ["test-ui"])] and b["ok"] is False and "gate `test-ui` not run" in b["unproven"][0]
+        assert run(["test-ios"])["ok"] and ran == [("mini", ["test-ios"]), ("spare", ["test-ios"])]
+        # A mixed batch: the jobs that open no windows still move, and what can't is said, not passed.
+        b = run(["typecheck", "test-ui"], shots=True)
+        assert ran == [("mini", ["typecheck", "test-ui"]), ("spare", ["typecheck"])]
+        assert b["ok"] is False and [g["name"] for g in b["gates"]] == ["typecheck"]
+        assert [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`", "screenshots"]
+        # The same with a second desktop that is down too.
+        b = run(["typecheck", "test-ui"], hosts=("mini", "desk2", "spare"))
+        assert ran == [("mini", ["typecheck", "test-ui"]), ("desk2", ["typecheck", "test-ui"]), ("spare", ["typecheck"])]
+        assert b["ok"] is False and [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`"]
+
+
+@pytest.mark.parametrize("here, day_worker", [(False, False), (True, False), (False, True)])
+def test_with_no_desktop_on_any_host_the_app_opens_nowhere(env, tmp_path, monkeypatch, here, day_worker):
+    home, tryout, tw = env
+    (home / "config.json").write_text(json.dumps({"tryout": {"host": "spare", "windowless_hosts": ["spare"], "allow_workers": day_worker}}))
+    if day_worker:  # a Mac that takes no app jobs by day is no desktop either
+        _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=False)
+        assert tryout.configured_hosts(tryout.load_config(tmp_path)) == ["spare", "worker:macbook"]
+        monkeypatch.setattr(tryout, "_probe_host_slot", lambda h, _r, _p, _m, win: {
+            "host": h, "reachable": True, "busy": False, "eligible": h == "spare" or not win})
+    monkeypatch.delenv("GREENLIGHT_TRYOUT_HOST", raising=False)
+    ran = []
+
+    def fake(where, gates, shots):
+        ran.append((where, gates, shots))
+        return {"ok": True, "gates": [{"name": g, "ok": True} for g in gates], "unproven": []}
+
+    def run(**kw):
+        ran.clear()
+        return tryout.run_tryout(cwd=tmp_path, use_cache=False, reuse_ci=False, want_screenshots=True, out_dir=str(tmp_path / "out"), **kw)
+
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=lambda h, _r, _o, g, _t, _rr, _c, _f, shots, **_k: fake(h, g, shots)), \
+         mock.patch.object(tryout, "exec_local", side_effect=lambda **k: fake("local", k["gates"], k["want_screenshots"])), \
+         mock.patch.object(tryout, "_is_this_machine", return_value=here):
+        b = run(gates_override=["typecheck", "test-ui"])
+        assert ran == [("local" if here else "spare", ["typecheck"], False)]
+        assert [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`", "screenshots"]
+        assert run(gates_override=["test-ui"], require=True)["ok"] is False and not ran
+
+
+@pytest.mark.parametrize("host, listed", [("local", "local"), ("localhost", "localhost"), ("", "local")])
+def test_the_command_line_never_opens_the_app_on_this_machine_when_it_has_no_desktop(tmp_path, host, listed):
+    """`local` is no name in the list of hosts to pick from: it's what's left when that list is empty."""
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    (home / "config.json").write_text(json.dumps({"tryout": {
+        "host": host, "windowless_hosts": [listed], "allow_workers": False, "min_free_gb": 0.01}}))
+    (repo / "Makefile").write_text("lint test-ui:\n\t@echo $@ >> ../ran\n")
+    child = {k: v for k, v in os.environ.items() if not k.startswith(("GREENLIGHT_", "GIT_"))}
+    child.update(HOME=str(home), GREENLIGHT_HOME=str(home))
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+        subprocess.run([*git, *args], env=child, check=True)
+
+    def run(gates):
+        p = subprocess.run([sys.executable, str(SCRIPTS / "tryout.py"), "run", "--cwd", str(repo), "--gates", gates, "--require",
+                            "--no-cache", "--out", str(tmp_path / "out")], env=child, capture_output=True, text=True, timeout=120)
+        return p.returncode, json.loads((tmp_path / "out" / "bundle.json").read_text()), p.stderr
+
+    rc, b, err = run("test-ui")
+    assert rc == 1 and not (tmp_path / "ran").exists(), err
+    assert b["ok"] is False and not b["gates"] and "tryout.windowless_hosts" in b["unproven"][0]
+    rc, b, err = run("lint,test-ui")  # what opens no window still runs here
+    assert rc == 1 and (tmp_path / "ran").read_text().split() == ["lint"], err
+    assert [g["name"] for g in b["gates"]] == ["lint"] and "gate `test-ui` not run" in b["unproven"][0]
 
 
 # ---- 4. 08:30 mid-job cutoff: windowed stops & reroutes, windowless finishes ----
