@@ -610,6 +610,40 @@ def test_cli_on_and_off_take_a_worktree_path(gl_home: Path, tmp_path: Path, caps
     assert fullsend.main(["off", str(wt)]) == 0 and not fullsend.members()
 
 
+@pytest.mark.parametrize("arg", ["{wt}", "{wt}/", "octo/fix#12"])
+def test_cli_off_takes_the_path_of_a_workspace_the_scan_dropped(arg: str, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    wt = tmp_path / "octo" / "fix#12"
+    wt.mkdir(parents=True)
+    row = _row(str(wt))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", "ws-7")["steward"]
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}))
+    wt.rmdir()
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    assert fullsend.main(["on", str(wt)]) == 1 and fullsend.members()  # only `off` works without a scan row
+    capsys.readouterr()
+    assert fullsend.main(["off", arg.format(wt=wt)]) == 0 and not fullsend.members()
+    out = json.loads(capsys.readouterr().out)
+    assert (out["name"], out["full_send"], out["steward"]) == ("ws-7", False, False)
+    assert out["activity"][0]["summary"] == "Returned to the board"
+    assert not ws_state.load("ws-7")["steward"]
+    assert fullsend.main(["off", str(wt)]) == 1  # nobody there any more
+
+
+def test_cli_off_by_path_leaves_a_new_workspace_of_that_name_alone(gl_home: Path, tmp_path: Path) -> None:
+    fullsend.set_member(str(tmp_path / "old"), "ws-7", "ws-7", True, wid="wt-old", branch="b7")
+    row = _row(str(tmp_path / "new"))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    ws_state.set_steward("ws-7", True, row=row)
+    before = ws_state.load("ws-7")
+    assert fullsend.main(["off", str(tmp_path / "old")]) == 0 and not fullsend.members()
+    assert ws_state.load("ws-7") == before and before["steward"]
+
+
 def test_cli_off_works_from_a_deleted_worktree(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                capsys: pytest.CaptureFixture[str]) -> None:
     """A shell left in a removed worktree can still take its card out of full send, once the scan has dropped the row."""
