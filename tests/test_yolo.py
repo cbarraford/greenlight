@@ -276,6 +276,10 @@ def test_push_goes_past_only_the_objection_answered_for_this_commit(env):
 
 def _gh(calls, login="acme", found="[]"):
     def run(gh, *args, text="", cwd=None, timeout=60):
+        if args[:2] == ("issue", "list") and any("create" in c[0] for c in calls):  # the forge remembers what was made
+            made = next(t for c, t in calls if "create" in c)
+            calls.append((args, text))
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"url": "https://github.com/acme/repo/issues/7", "body": made}]), stderr="")
         calls.append((args, text))
         out = {"api": login, "list": found, "create": "https://github.com/acme/repo/issues/7"}.get(args[0] if args[0] == "api" else args[1], "ok")
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
@@ -292,6 +296,7 @@ def forge(env, monkeypatch):
     monkeypatch.setattr(audit, "contracts", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(diag, "gh_run", _gh(calls))
     monkeypatch.setattr(env.yolo, "_public", lambda items: [i for i in items if "invoices" not in i["text"]])
+    monkeypatch.setattr(env.yolo, "_worth", lambda items: [i for i in items if "wording" not in i["text"]])
     return SimpleNamespace(calls=calls, diag=diag, monkeypatch=monkeypatch)
 
 
@@ -305,6 +310,41 @@ def test_leftovers_become_one_issue_after_the_verdict(env, forge):
     env.yolo.later(env.row, ["Another nit"])
     env.yolo.file_issues([env.row])
     assert [a[1] for a, _ in forge.calls if a[0] == "issue" and a[1] in ("create", "comment")] == ["create", "comment"]
+
+
+def test_every_pr_adds_to_the_one_open_list(env, forge):
+    env.row["mr"]["verify"] = {"verdict": "pass"}
+    env.yolo.later(env.row, ["Footer overlaps the button"])
+    env.yolo.file_issues([env.row])
+    env.row["mr"] |= {"iid": 43}
+    env.yolo.later(env.row, ["Search hangs on an empty query"])
+    assert env.yolo.file_issues([env.row]) == ["https://github.com/acme/repo/issues/7"]
+    args, body = forge.calls[-1]
+    assert args[1] == "comment" and "#43" in body and "- [ ] Search hangs" in body and "Footer" not in body
+    assert all("open" in a for a, _ in forge.calls if a[:2] == ("issue", "list"))  # a closed list gets nothing more: nobody would see it
+
+
+def test_what_is_too_small_is_dropped_and_said_so(env, forge, monkeypatch):
+    import autonomy
+    monkeypatch.setattr(autonomy, "audit_log", list)
+    env.row["mr"]["verify"] = {"verdict": "pass"}
+    env.yolo.later(env.row, ["Reword the wording of a comment"])
+    assert env.yolo.file_issues([env.row]) == []
+    assert not [a for a, _ in forge.calls if a[1] in ("create", "comment")]
+    assert "Left out as too small\n- https://github.com/acme/repo/pull/42: Reword" in env.yolo.digest([env.row], time.time() - 60)
+    n = len(forge.calls)
+    assert env.yolo.file_issues([env.row]) == [] and len(forge.calls) == n  # settled: not judged again
+
+
+def test_a_private_follow_up_stays_in_the_digest_until_done(env, monkeypatch):
+    import autonomy
+    monkeypatch.setattr(autonomy, "audit_log", lambda: [{"act": "auto", "provider": "fullsend", "ts": time.time() + 90, "ws": ["ws"], "choice": "Go on"}])
+    env.yolo.later(env.row, ["Token is logged"])
+    text = env.yolo.digest([env.row], time.time() + 60)  # an older day's
+    assert "Private follow-ups (1)" in text
+    assert env.yolo.done({"nope"}) == 0
+    assert env.yolo.done({text.partition("Token is logged (security) [")[2][:6]}) == 1
+    assert "Token is logged" not in env.yolo.digest([env.row], time.time() + 60)
 
 
 def test_nothing_is_filed_on_someone_elses_repo_or_past_the_leak_check(env, forge):
@@ -327,6 +367,8 @@ def test_only_what_a_model_clears_goes_public(env, monkeypatch):
     monkeypatch.setattr(harness, "ask", lambda *a, **k: "")
     with pytest.raises(OSError):
         env.yolo._public(items)
+    with pytest.raises(OSError):
+        env.yolo._worth(items)
 
 
 def test_ping_routes_to_yolo_and_the_dial_turns_it_off(env, monkeypatch):
