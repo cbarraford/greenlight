@@ -100,7 +100,7 @@ struct Draft {
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
-    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted()) } } }
+    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted(), was: oldValue.sorted()) } } }
     private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
@@ -195,21 +195,24 @@ struct Draft {
 
     func clearProjectFilter() { selectedProjects = [] }
 
-    /// Every project seen across all paired hosts (Loft, Runway, Center, questions and held answers).
-    var availableProjects: [String] {
+    /// Every project one host named (Loft, Runway, Center, questions and answers waiting for it).
+    private func projects(of h: HostState) -> Set<String> {
         var found: Set<String> = []
         func add(_ raw: String?) { if let name = Self.cleanProject(raw) { found.insert(name) } }
-        for h in hosts {
-            for q in h.questions { q.allProjects.forEach { found.insert($0) } }
-            for g in h.loft?.goals ?? [] { g.allProjects.forEach { found.insert($0) } }
-            for s in h.loft?.shipped ?? [] { add(s.project) }
-            for d in h.loft?.decided ?? [] { add(d.project) }
-            for t in h.runway?.tracks ?? [] { add(t.project) }
-            for m in h.runway?.merged ?? [] { add(m.project) }
-            for w in h.boardPage.page?.workspaces ?? [] { add(w.project) }
-        }
-        for item in held { item.q.allProjects.forEach { found.insert($0) } }
-        return found.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        for q in h.questions { found.formUnion(q.allProjects) }
+        for g in h.loft?.goals ?? [] { found.formUnion(g.allProjects) }
+        for s in h.loft?.shipped ?? [] { add(s.project) }
+        for d in h.loft?.decided ?? [] { add(d.project) }
+        for t in h.runway?.tracks ?? [] { add(t.project) }
+        for m in h.runway?.merged ?? [] { add(m.project) }
+        for w in h.boardPage.page?.workspaces ?? [] { add(w.project) }
+        for item in held where item.host == h.id { found.formUnion(item.q.allProjects) }
+        return found
+    }
+
+    /// Every project the paired hosts name.
+    var availableProjects: [String] {
+        hosts.reduce(into: Set<String>()) { $0.formUnion(projects(of: $1)) }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     /// Projects listed in the picker: all known projects plus any remembered selection so it can always be unticked.
@@ -247,8 +250,9 @@ struct Draft {
     var filteredAsked: [Asked] { isProjectFiltered ? asked.filter { matchesProjects($0.q.allProjects) } : asked }
     /// The questions "Later" goes through from this one. One the filter hides (opened from a notification) is among them all, and so are those after it.
     func queue(for id: String, everyProject: Bool = false) -> (asked: [Asked], every: Bool) {
-        let shown = filteredAsked, every = everyProject || !shown.contains { $0.id == id }
-        return (every ? asked : shown, every)
+        if everyProject { return (asked, true) }
+        let shown = filteredAsked
+        return shown.contains { $0.id == id } ? (shown, false) : (asked, true)
     }
     var hiddenAskedCount: Int { asked.count - filteredAsked.count }
     func askedCount(in project: String) -> Int { asked.count { $0.q.allProjects.contains(project) } }
@@ -271,7 +275,7 @@ struct Draft {
     // ---- the Loft, across hosts
 
     /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
-    var loadingGoals: Bool { filteredGoals.isEmpty && awaitingGoals }
+    var loadingGoals: Bool { awaitingGoals && filteredGoals.isEmpty }
     /// Every host's goals are here: only then does an empty list say there are none.
     var knowsGoals: Bool { hosts.allSatisfy { $0.loft != nil && !$0.loftPage.failed && $0.trouble == nil } }
     /// A host's goals are still to come.
@@ -543,9 +547,10 @@ struct Draft {
             hostNotices[host] = "Your iPhone couldn't remove \(host.name) from its saved pairings. Try again."
             return
         }
+        let named = hosts.first { $0.host == host }.map { projects(of: $0) } ?? []
         hosts = remaining
         dropDrafts(host.id)
-        forget(host)
+        forget(host, named: named)
         pruneQuestionState()
         if !told {
             hostNotices[host] = "\(host.name) couldn't be told, so it still lists this iPhone. Take it off there with phone_api.py revoke."
@@ -557,10 +562,15 @@ struct Draft {
     /// A new pairing is a new phone to the host, so it can't tell that a message was sent before.
     private func dropDrafts(_ host: URL) { drafts = drafts.filter { $0.key.host != host } }
 
-    private func forget(_ h: Host) {
+    /// Drops what a host said. `named`: its projects, which leave your choice unless another host has them too.
+    private func forget(_ h: Host, named: Set<String>) {
         known.forget(h)
         held.removeAll { $0.host == h.id }
-        selectedProjects.formIntersection(availableProjects)  // its projects' names go with it
+        if hosts.allSatisfy({ $0.trouble == .unpaired }) {
+            clearProjectFilter()  // also a chosen project that no page names any more: it was one of theirs
+        } else {
+            selectedProjects = selectedProjects.subtracting(named.subtracting(availableProjects))
+        }
     }
 
     // ---- questions
@@ -804,12 +814,13 @@ struct Draft {
 
     private func markUnpaired(_ host: Host) {
         if let i = hosts.firstIndex(where: { $0.host == host }) {
+            let named = projects(of: hosts[i])  // none when it says so again
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
             (hosts[i].loftPage, hosts[i].runwayPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), Paged(), nil)
             hosts[i].round += 1
-            forget(host)
+            forget(host, named: named)
         }
         pruneQuestionState()
     }

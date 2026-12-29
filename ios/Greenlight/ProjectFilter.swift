@@ -71,7 +71,7 @@ struct HiddenQuestionsNotice: View {
                 .accessibilityIdentifier("hidden-questions-show-all")
         }
         .padding(.horizontal, DS.Space.s12)
-        .padding(.vertical, DS.Space.s4)
+        .padding(.vertical, size.isAccessibilitySize ? DS.Space.s8 : DS.Space.s4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(DS.Palette.statusNeedsBg), in: .rect(cornerRadius: DS.Radius.md))
         .overlay(RoundedRectangle(cornerRadius: DS.Radius.md).strokeBorder(Color(DS.Palette.statusNeedsBorder)))

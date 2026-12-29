@@ -291,15 +291,19 @@ import Testing
         let known = Known(name: "test-" + UUID().uuidString), file = known.root.appending(path: "projects")
         defer { try? FileManager.default.removeItem(at: known.root) }
         try FileManager.default.createDirectory(at: file.appending(path: "in the way"), withIntermediateDirectories: true)  // nothing can be written over it
-        known.saveSelectedProjects(["acme/a", "acme/b"])
+        known.saveSelectedProjects(["acme/a", "acme/b"], was: ["acme/a"])
         #expect(FileManager.default.fileExists(atPath: file.path))
+        known.saveSelectedProjects(["acme/b"], was: ["acme/a", "acme/b"])
+        #expect(!FileManager.default.fileExists(atPath: file.path), "a forgotten host's project can't come back after a restart")
     }
 
     /// Project names are what a host said, so they go with it. What another host also has stays chosen.
     @Test @MainActor func unpairingForgetsItsProjects() async throws {
         let srv = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
         defer { srv.stop() }
-        let leaving = Host(url: srv.url, name: "studio", token: "t", device: "d1"), staying = host("mini", "d2")
+        let other = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
+        defer { other.stop() }
+        let leaving = Host(url: srv.url, name: "studio", token: "t", device: "d1"), staying = Host(url: other.url, name: "mini", token: "t", device: "d2")
         let known = Known(name: "test-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: known.root) }
         known.keep(try questions(["acme/secret", "acme/shared"]), "questions", leaving)
@@ -307,8 +311,36 @@ import Testing
         let store = makeStore([leaving, staying], known: known)
         store.toggleProject("acme/secret")
         store.toggleProject("acme/shared")
+        store.toggleProject("acme/idle")  // nothing in it now, on any host
         await store.unpair(leaving)
-        #expect(store.selectedProjects == ["acme/shared"] && known.selectedProjects == ["acme/shared"])
+        #expect(store.selectedProjects == ["acme/shared", "acme/idle"] && known.selectedProjects == ["acme/idle", "acme/shared"])
+        await store.unpair(staying)
+        #expect(!store.isProjectFiltered && known.selectedProjects.isEmpty, "no host is left to have named it")
+    }
+
+    /// A revoked host is asked again and again. Only what it named goes, once.
+    @Test @MainActor func aRevokedHostDropsOnlyItsOwnProjects() async throws {
+        let srv = try LocalHTTP { _ in .json(401, #"{"error":"unpaired"}"#) }
+        defer { srv.stop() }
+        let revoked = Host(url: srv.url, name: "studio", token: "t", device: "d1"), staying = host("mini", "d2")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        known.keep(try questions(["acme/secret"]), "questions", revoked)
+        known.keep(try questions(["acme/shared"]), "questions", staying)
+        let store = makeStore([revoked, staying], known: known)
+        for p in ["acme/secret", "acme/shared", "acme/idle"] { store.toggleProject(p) }
+        for _ in 0..<2 {
+            await store.refreshQuestions(revoked)
+            #expect(store.hosts[0].trouble == .unpaired && store.selectedProjects == ["acme/shared", "acme/idle"])
+        }
+    }
+
+    @Test @MainActor func decisionsMadeAtOnceKeepTheirOrder() throws {
+        let h = host("studio", "d1"), known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        let rows = [("b", "x"), ("a", "z"), ("c", "x"), ("a", "y")].map { #"{"what":"Kept it","why":"\#($0.1)","goal":"\#($0.0)","workspace":"w","at":5}"# }
+        known.keep(try decode(LoftPage.self, #"{"goals":[],"shipped":[],"decided":[\#(rows.joined(separator: ","))],"confidence":"auto"}"#), "loft", h)
+        #expect(makeStore([h], known: known).decided.map { $0.what.goal + $0.what.why } == ["cx", "bx", "az", "ay"])
     }
 }
 
