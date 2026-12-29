@@ -4289,6 +4289,25 @@ test("Chief offers: one sent from its own page leaves the card", async page => {
   assert.deepEqual((await posts(page, "offer")).pop().items.map(x => x.name), ["ws-b"]);
   await page.evaluate(() => { mc.offerPick([]); openPage("ws-b") }); await page.click("#wp-fullsend"); assert.deepEqual((await posts(page, "offer")).pop().items, [], "with nothing ticked");
 });
+test("landing strip: word of an answer and another question, both held by a press, are read together: the question is asked", async page => {
+  const q = ping("q1", ["ws-b"]);
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => sendAnswer(puckOf("ws-a"), "Go")); await page.waitForTimeout(50);
+  const b = await page.locator("#ahead").boundingBox(); await page.mouse.move(b.x + 5, b.y + 5); await page.mouse.down(); await page.evaluate(() => mc.answered({name: "ws-a", ok: true})); await bells(page, q); await page.mouse.up(); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), []); await redis(page, q); await pingSaid(page, q, "sent"); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]);
+});
+for (const [what, asks] of [["Greenlight's question", null], ["a trust prompt", trustOn(puck("ws-b", "B", "waiting"))], ["its agent's question", puck("ws-b", "B", "waiting")]])
+  test(`landing strip: closing one's sheet by a click doesn't send another past what came during it: ${what}`, async page => {
+    await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox");
+    const b = await page.locator(".sheet .shd button[aria-label='Close']").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+    if (asks) await upTo(page, 3, [puck("ws-a", "A", "waiting"), asks]); else await bells(page, ping("q1", ["ws-b"]));
+    await page.mouse.up(); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []); assert.notEqual(await page.evaluate(() => ui.answering), "ws-a");
+  });
+test("Chief offers: one held in a scan that came during a press stays, from the card and from the chat", async page => {
+  await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n)))), hold = {...threeWs[1], goal: "HOLD: not yet"};
+  const b = await page.locator("#bar").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + 3); await page.mouse.down(); await upTo(page, 3, [threeWs[0], hold]);
+  await page.evaluate(ks => mc.offerSend(ks, "o1"), ks); assert.deepEqual(await fsOps(page), ["on ws-a"]);
+  await upTo(page, 4, [threeWs[0], hold, {...threeWs[2], goal: "HOLD"}]); assert.equal(await tell(page, "send everything"), null); await page.mouse.up(); assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
 test("landing strip: a question that came in during the click is asked first", async page => {
   const q = ping("q1", ["ws-a"]), b = await (async () => { await upTo(page, 2, threeWs); return page.locator("#main .cell[data-name='ws-a']").boundingBox() })();
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.keyboard.down("Meta"); await page.mouse.down(); await bells(page, q); await page.mouse.up(); await page.keyboard.up("Meta"); await page.waitForTimeout(50);

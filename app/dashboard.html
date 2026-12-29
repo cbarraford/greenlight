@@ -9990,7 +9990,9 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
 /* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
    with it goes when the questions are done with; closing one unanswered leaves it on the board */
 function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
-  const was = NEXT, asks = new Map(), of = p => asks.get(fsTwin(p)); hideCard();
+  const was = NEXT; takeOwed(); if (NEXT !== was) return;  // a question held by a press is asked too. If taking them moved this on, that's done
+  ps = ps.map(p => ui.puckByKey?.get(wsKey(p)) || p).filter(p => !fsOn(p));
+  const asks = new Map(), of = p => asks.get(fsTwin(p)); hideCard();
   for (const p of ps) if (!of(p)) { const xs = asksIn(ps, fsTwin(p)); asks.set(fsTwin(p), xs); nextSaw(xs, seen) }
   const trust = [...asks.values()].flat().filter(x => x.trust).map(x => x.p);
   if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
@@ -11321,12 +11323,12 @@ window.mc = {
     render();
   },
   sendMatch(text){ const ps = sendNamed(text); OFFER.lit = ps && new Set(ps.map(wsKey)); offerMarks(); return ps ? ps.length : 0 },  // as it's typed in the chat
-  sendSay(text, id, by){ const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
+  sendSay(text, id, by){ takeOwed(); const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
   offerPick(keys){ OFFER.on = new Set(arr(keys)); OFFER.off = new Set(JSON.parse(OFFER.sent || "[]").map(x => x.key).filter(k => !OFFER.on.has(k))); offerMarks() },
   offerNo(){ for (const x of JSON.parse(OFFER.sent || "[]")) OFFER.no.add(x.key); offerKeep(); offerSync(true); render() },
   offerSend(keys, id){  // the ones left unticked stay, and aren't offered again
     for (const x of JSON.parse(OFFER.sent || "[]")) if (!arr(keys).includes(x.key)) OFFER.no.add(x.key);
-    offerKeep(); const ps = offered(keys), r = ps.length ? sendReply(ps, {id, offer: true}) : {reply: "They are no longer on the board."};
+    takeOwed(); offerKeep(); const ps = offered(keys), r = ps.length ? sendReply(ps, {id, offer: true}) : {reply: "They are no longer on the board."};
     offerSync(true); return r;
   },
   transcript(r){ gotOut(r) },  // All output's pages

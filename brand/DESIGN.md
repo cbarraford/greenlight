@@ -718,6 +718,7 @@ The board is Greenlight's signature view: one hex per workspace, sized by urgenc
   - A drag adds an empty lane, "Drop to send". Over it, the strip is `accent.subtle` with an `accent.ring` foot.
   - ⌘-click, R, a drop, "send …" in the chat and Chief's offer all play the same landing: the hex flies to its lane, touches down and rolls to its stage. Several leave one after the other.
   - One that asks you something opens its question instead, and lands once you answer.
+  - With a page over the board, or on another view, there is nothing to land on: only the toast says it went.
   - No hover card opens on a hex that slid under a still pointer.
   - Reduced motion: nothing flies or slides; the lanes fade in (150ms).
 - **Offered and named:** a hex Chief offers (§10.17), or one "send …" names, has a 2px `accent.solid` outline just outside its body, drawn once in 260ms. While you type a "send …", the rest dim to 40%. It is its own line; the hover, focus and picked outline is 4px over it, so it still shows.
