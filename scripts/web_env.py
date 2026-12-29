@@ -24,6 +24,7 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -492,7 +493,9 @@ def probe(url: str, timeout: float = 3.0) -> dict[str, Any]:
             code = int(r.status)
     except urllib.error.HTTPError as e:
         code = int(e.code)
-    except (urllib.error.URLError, OSError, ValueError) as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+        # HTTPException: not an HTTP answer. A probe of a free port in the kernel's ephemeral range can connect to itself
+        # and read its own request back.
         return {"ok": False, "status": 0, "error": type(e).__name__}
     return {"ok": 200 <= code < 400, "status": code}
 

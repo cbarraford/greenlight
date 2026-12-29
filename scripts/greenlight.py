@@ -3431,7 +3431,9 @@ class RowScanner:
             if open_br is not None:
                 self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(r["branch"], head_repo))
         iid = r["linked_mr"] or open_up or open_br or (named and int(named[1]))
-        if not iid and (m := re.search(r"!(\d+)" if gitlab else r"^(?:Review|Merge) #(\d+)", r["comment"])):  # old status line: "Thread !129 — dispatched …"
+        if not iid and gitlab:
+            iid = _evaluator.own_mr_ref(r["comment"])  # old status line: "Thread !129 — dispatched …"
+        elif not iid and (m := re.search(r"^(?:Review|Merge) #(\d+)", r["comment"])):
             iid = int(m[1])
         if not iid and (m := ISSUE_GOAL_RE.match(r["goal"])):  # a sent plan: the MR/PR that closes its issue
             iid = self.closing(r, int(m[1]))
@@ -3727,9 +3729,8 @@ def _gitlab_candidate_mr(r, prev_r):
                       and ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{r['branch']}"))
         if not pushed:
             return int(named[1]), "named", upstream
-    comment = AFTER_RE.sub("", PAUSE_ON_MR_RE.sub("", r.get("comment") or ""))
-    if m := re.search(r"!(\d+)", comment):
-        return int(m[1]), "branch", upstream
+    if own := _evaluator.own_mr_ref(r.get("comment")):
+        return own, "branch", upstream
     return None, None, upstream
 
 
@@ -4849,7 +4850,7 @@ def _holds_undo(row, key):
 
 
 def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned_ids=None):
-    """Evaluate `valid_while` predicates on open keyed and keyless records, plus `@drift:`/`@rereview:`/`@watchdog:`."""
+    """Evaluate `valid_while` predicates on open keyed and keyless records, plus the prefixes evaluate_prefix_row knows."""
     pv = _mod("ping_validity")
     all_open = [r for r in _mod("decisions").load() if _mod("decisions").is_open(r)]
     reopened_keys = {str(r["key"]) for r in all_open if r.get("user_reopened") and r.get("key")}
@@ -4858,7 +4859,7 @@ def _close_stale_with_predicates(rows, open_pings, by_key, scan_started, scanned
         if key in reopened_keys or key.startswith(("@stuck:", "@trust:", "@undo:")):
             continue
         rec = by_rec_key.get(key)
-        if key.startswith(("@drift:", "@rereview:", "@watchdog:")):
+        if key.startswith(("@drift:", "@rereview:", "@watchdog:", "@ci-update:")):
             wid = (rec or {}).get("worktree_id") or ((rec or {}).get("valid_while") or {}).get("ws_id")
             if scanned_ids is not None and wid and wid not in scanned_ids:
                 continue
@@ -5107,9 +5108,10 @@ def asking_holds(rows):
                 _, v = orchestrate.fork_entry(r, card)
                 if not v:
                     continue
+                v = orchestrate._with_auto_id(v, records)  # an undone automatic answer: its re-ask is the question
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}
-                left = decision.get("answered")
+                left = orchestrate.fork_answer(v, records)
                 r["next"] = {**r["next"], "owner": "me", "cmd": None, "asked": decision.get("key") or v.get("ping_key") or "",
                              "action": f"you left it: {why}" if left else f"waiting on your answer: {why}"}
 
@@ -5156,6 +5158,7 @@ def _held_stuck_agent(row, card, records, steward=False):
     fork_key, cached = orchestrate.fork_entry(row, card)
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
+    cached = orchestrate._with_auto_id(cached, records)
     if orchestrate.fork_superseded(row, cached, records, card=card, s=fork_key):
         return False
     pkey = cached.get("ping_key")
