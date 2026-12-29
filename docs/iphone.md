@@ -224,6 +224,7 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 - **See** the open questions on that host, and what each answer does.
 - **See** your goals there and how each stands, the questions and workspaces of each, what shipped lately, and what Chief decided in the last day.
 - **See** Runway: what needs you on top, a five-stage track (Build, Review, Check, Try it out, Merge) for each change Chief is driving, and recent merges with what was checked, which you can hide or search.
+- **Filter by project** across Loft, Runway and Center, picking one or more projects across all paired hosts (or **All projects**). While filtered, a banner shows how many open questions are hidden in other projects; items from an older host with no project stay visible, and Chief, notifications and widgets stay unfiltered.
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.
@@ -266,6 +267,7 @@ Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a 
   adds the key. The sound of a call goes to that service; the host stores none of it. Revoking the phone ends its call within seconds.
 - What a host last said is kept in the app's own files, which iOS encrypts and keeps locked until the phone's first unlock after a restart. They're
   in no backup and go when you unpair the host or it revokes the phone. They never hold a token, a terminal's text or what an agent's menu asks.
+  A project you filter by goes with its host too. If nothing there named it any more, its name stays in the list until you untick it or no host is left.
 - The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.
 
 ## Test the app
