@@ -91,7 +91,19 @@ struct Root: View {
         }
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
-        .task(id: phase) { if phase == .active { await store.follow() } }
+        .task(id: phase) {
+            if phase == .active { await store.follow() }
+        }
+        .onChange(of: phase) { was, now in
+            if GreenlightApp.argument("vault") == nil, (now == .background || now == .inactive), was == .active, !Lock.shared.isShut {
+                LastLooked().record()
+            }
+        }
+        .onChange(of: Lock.shared.isShut) { was, now in
+            if GreenlightApp.argument("vault") == nil, was, !now, LastLooked().load() == nil {
+                LastLooked().record()
+            }
+        }
         .task(id: Lock.shared.isShut ? [] : reachable) {  // a host just paired, or back after it was away, hears it too
             guard !Lock.shared.isShut, !reachable.isEmpty else { return }  // iOS's question about notifications would come up over the lock
             await push.register()
@@ -109,6 +121,7 @@ struct Root: View {
             switch target {
             case .loft: (store.floor, loft) = (.loft, [])
             case .answer(let id): (store.floor, loft) = (.loft, [.answer(id)])
+            case .space(let place): (store.floor, center) = (.center, [.space(place)])
             }
         }
         .onOpenURL { url in

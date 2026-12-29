@@ -198,7 +198,7 @@ answer waits on the phone, under "Not sent yet", and goes the next time the app 
 it. It goes only if its question is still open and still says the same. Otherwise it's dropped, and the app says so. **Take it back** drops it
 yourself. Messages to an agent or to Chief don't wait: the app says one didn't arrive, and you send it again.
 
-## The widget
+## The widgets
 
 **Answers needed** goes on the Lock Screen or the Home Screen, and shows how many questions are waiting and what the oldest one holds up.
 Tapping any size opens that question in Greenlight, or the Loft when nothing is waiting. In the medium size on the Home Screen, it shows the
@@ -210,6 +210,14 @@ last count and when that was (and in the medium size, the last known question wi
 was none, it says **Can't promise quiet** and names the host, or says how many aren't answering, because a question there wouldn't reach you.
 No notification comes with it. The smallest sizes show only the count or an icon, or only the first line. iOS hides what it holds up, the
 question and its answers while the phone is locked if you turn that off in Settings › Face ID & Passcode.
+
+**Runway** goes on the Home Screen (medium or large) or the Lock Screen (rectangular). It shows Runway's heading and up to three changes in
+medium or five in large across the five stages (Build, Review, Check, Try it out, Merge), with a darker stretch on each track for progress
+since you last used Greenlight (stored in the shared Keychain group) and a shape-distinct dot (diamond when a change needs you, red dot when
+off track, hollow ring when sent back, plain dot otherwise). When more changes exist than fit, those needing you or off track take priority,
+followed by those closest to merging, kept in earliest-stage-first order. The large size adds each change's status and how many merged and
+were fully checked since you last looked. Tapping a change opens its workspace; tapping anywhere else opens Greenlight. Change names are
+marked privacy-sensitive, and an unreachable host shows its last known state with an "As of" time.
 
 ## Take a phone off
 
