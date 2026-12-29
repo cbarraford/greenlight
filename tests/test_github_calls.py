@@ -436,3 +436,57 @@ def test_the_trail_tells_graphql_from_rest(gl_home, monkeypatch):
     for cmd in (["gh", "api", "graphql"], ["gh", "api", "--hostname", "h", "graphql"], ["gh", "api", "repos/o/r"], ["gh", "pr", "view"]):
         greenlight.run(cmd)
     assert subs == ["graphql", "graphql", "api", "pr"]
+
+
+def test_targeted_scan_leaves_unrelated_stack_edges_alone(gl_home, monkeypatch):
+    row = {"forge": "gitlab", "project": "a/b", "linked_mr": 8, "_base_branch": "main",
+           "id": "work", "name": "work", "path": str(gl_home), "branch": "topic"}
+    mr = {"iid": 8, "target_branch": "main", "source_branch": "topic", "state": "opened", "sha": "a",
+          "updated_at": "now", "author": {"username": "peer"}}
+    monkeypatch.setattr(greenlight, "_scan_inputs", lambda *_: ([], {}, {}))
+    monkeypatch.setattr(greenlight, "_scan_rows", lambda *_, **kw: ([row], 0, {}))
+    monkeypatch.setattr(greenlight, "lookup_branch", lambda _: ("topic", True))
+    monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("", ["milestone"]))
+    monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: pytest.fail("redundant listing"))
+    assert not greenlight._linked_gitlab([row], {})
+    monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("", []))
+    assert not greenlight._linked_gitlab([row], {"work": {"stack": {"children": 1}}})
+    assert not greenlight._linked_gitlab([row | {"linked_mr": None}], {})
+    calls = []
+    def details(*args):
+        calls.append(args)
+        return mr.copy()
+
+    def evaluate(rows, prev, failed, scanner):
+        result = scanner.find_mr(rows[0])
+        assert bool(scanner.stack_ctx["scanned"]) == (mr["target_branch"] != "main")
+        return [result]
+
+    monkeypatch.setattr(greenlight, "mr_details", details)
+    real_evaluate = greenlight._evaluate_rows
+    monkeypatch.setattr(greenlight, "_evaluate_rows", evaluate)
+    monkeypatch.setattr(greenlight, "_finish_rows", lambda rows, *_: rows)
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr]
+    assert len(calls) == 1
+    mr["sha"] = "new"
+    mr["state"] = "closed"
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr]
+    mr.update(state="opened", target_branch="parent")
+    monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: ({}, {}, {}, {("a/b", 8): mr}, {}))
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr]
+    assert len(calls) == 3
+    row.update(goal="feature", comment="feature", agent={"state": "idle", "idle_h": 1})
+    monkeypatch.setattr(greenlight, "_evaluate_rows", real_evaluate)
+    def limited(*args):
+        err = RuntimeError("429")
+        vars(err).update(_gl_tool="glab", _gl_class="rate_limit")
+        raise err
+
+    monkeypatch.setattr(greenlight, "mr_details", limited)
+    merge = {"step": "merge", "owner": "greenlight", "action": "merge it", "cmd": ["glab", "mr", "merge", "8"]}
+    seeded = row | {"mr": {"iid": 8, "sha": "old", "ref": "!8", "state": "opened", "role": "author"}, "next": merge, "_base_next": merge}
+    (greenlight.STATE / "last.json").write_text(json.dumps({"rows": [seeded]}))
+    assert greenlight._previous_scan()[1]["work"]["next"]["cmd"]  # the old answer could be acted on
+    stale = greenlight._scan(save=False, only="work")["rows"][0]
+    assert stale["mr"]["sha"] == "old" and stale["_stale_forge"] and stale["_stale_class"] == "rate_limit"
+    assert "cmd" not in stale["next"] and "cmd" not in stale["_base_next"]

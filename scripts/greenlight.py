@@ -3330,6 +3330,7 @@ class RowScanner:
         self.prev_rows = prev_rows or {}
         self.looked_up = {}  # {(project, head_repo_lower, branch): PR number or None}: look_up_branches()
         self.prune_candidates = []
+        self.targeted = False
         self.stack_ctx = None  # stack_context(): this scan's stack graph, for cascade_of
 
     def _open_for(self, r, branch, head_repo=""):
@@ -3443,6 +3444,10 @@ class RowScanner:
         if not iid:
             return None
         mr = cached_mr_details(r["project"], iid, r["forge"], self.listed.get((r["project"], iid)), self.cache)
+        if self.targeted and mr.get("state") == "opened" and mr.get("target_branch") != r["_base_branch"]:
+            pairs = {(r["forge"], r["project"])}
+            self.open_by_branch, _, _, listing, failed = list_projects(pairs, strict=True)
+            self.stack_ctx = stack_context(listing, failed, pairs)
         if by_name and not self.is_ours(r, mr, tracked):
             return None
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
@@ -3700,6 +3705,15 @@ def _own_open_pr(rows):
     return mr.get("iid") if mr.get("state") == "opened" else None
 
 
+def _linked_gitlab(rows, previous):
+    """Only a linked MR is unambiguous without a listing. Keep known stacks on the project graph."""
+    if len(rows) != 1 or rows[0]["forge"] != "gitlab" or not rows[0].get("linked_mr"):
+        return False
+    r = rows[0]
+    return bool(r.get("_base_branch") and not previous.get(r["id"], {}).get("stack")
+                and "milestone" not in lifecycle(r["project"])[1])
+
+
 def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     scan_started_ns = time.monotonic_ns()
     started = int(time.time())  # wall clock, for the dashboard: a scan that began after an action can show its result
@@ -3727,16 +3741,21 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
         if r.get("rebase"):
             _rebase_question(r, terminals)
     pairs = {(r["forge"], r["project"]) for r in rows}
+    prev, prev_rows = _previous_scan()
     with diag.span("scan_phase", name="listings", one=only is not None):
-        open_by_branch, closes, milestones, listed, failed = list_projects(pairs, notify=only is None, strict=only is not None,
-                                                                             own=_own_open_pr(rows) if only is not None else None)
+        targeted = only is not None and _linked_gitlab(rows, prev_rows)
+        if targeted:
+            open_by_branch, closes, milestones, listed, failed = {}, {}, {}, {}, {}
+        else:
+            open_by_branch, closes, milestones, listed, failed = list_projects(
+                pairs, notify=only is None, strict=only is not None, own=_own_open_pr(rows) if only is not None else None)
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     with diag.span("scan_phase", name="renew", one=only is not None):
         _forge.gh_renew(mr_cache, listed, gl=_SELF)
-    prev, prev_rows = _previous_scan()
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows)  # blocks(): MRs someone is waiting on me for
-    scanner.stack_ctx = stack_context(listed, failed, pairs)
+    scanner.targeted = targeted
+    scanner.stack_ctx = stack_context(listed, failed, set() if targeted else pairs)  # a partial listing cannot prune other edges
     with diag.span("scan_phase", name="evaluate", one=only is not None):
         rows = _evaluate_rows(rows, prev_rows, failed, scanner) + local_rows
     hid = set()  # scratch rows hidden, not removed: never "removed" in the report
