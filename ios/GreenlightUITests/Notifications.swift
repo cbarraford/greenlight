@@ -58,7 +58,7 @@ import XCTest
         lock()
         try host.ask("job")
         let n = notification("The nightly job failed twice")
-        settle(n)
+        see(n, 30)
         attach("push-lock")
         open(n)
         XCTAssertTrue(phone.buttons["Leave it"].exists)
@@ -167,7 +167,7 @@ import XCTest
         XCUIDevice.shared.press(.home)
         try host.ask("merge")
         let n = notification("on your Mac")
-        settle(n)
+        see(n, 30)
         attach("push-merge")
         n.tap()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
@@ -197,13 +197,16 @@ import XCTest
         phone.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'NotificationShortLookView' AND label CONTAINS %@", words)).firstMatch
     }
 
-    /// XCTest's own wait, for the second it takes before it looks: iOS slides the notification in, and `see` would picture it halfway.
-    private func settle(_ n: XCUIElement) {
-        XCTAssertTrue(n.waitForExistence(timeout: 30), "the notification never showed\n\(phone.debugDescription)")
-    }
-
+    /// The screen once it stops moving, or as it is after 10 looks: iOS slides a notification in, slowly on a busy Mac, and it counts as there from the start.
     private func attach(_ name: String) {
-        let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        var now = XCUIScreen.main.screenshot()
+        for _ in 0..<10 {
+            Thread.sleep(forTimeInterval: 1)
+            let last = now.pngRepresentation
+            now = XCUIScreen.main.screenshot()
+            if now.pngRepresentation == last { break }
+        }
+        let a = XCTAttachment(screenshot: now)
         (a.name, a.lifetime) = ("shot-" + name, .keepAlways)
         add(a)
     }
