@@ -2,13 +2,14 @@ import Live
 import SwiftUI
 
 /// Live Chat: what you said, Chief's answer in large type, its choices as buttons, and what the call is doing.
-struct LiveChat<Choices: View>: View {
+struct LiveChat<Tabs: View, Choices: View>: View {
     let call: Call
     let line: ChatLine?
     let next: String?  // said while Chief was on something else: it goes once that's done
     @Binding var words: String
     let note: String?, going: Bool
     let send: () -> Void
+    @ViewBuilder let tabs: () -> Tabs
     @ViewBuilder let choices: (Turn, ChatLine) -> Choices
     @Environment(\.dynamicTypeSize) private var size  // at the largest sizes the words and buttons get the needles' room
     @State private var typing = false
@@ -23,6 +24,8 @@ struct LiveChat<Choices: View>: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, DS.Space.s4)
+            tabs()
+                .padding(.horizontal, DS.Space.s16)
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.Space.s16) { said }
                     .frame(maxWidth: .infinity, alignment: .leading).padding(DS.Space.s16)

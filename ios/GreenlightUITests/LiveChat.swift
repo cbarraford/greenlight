@@ -343,4 +343,42 @@ import XCTest
         }
         XCTAssertEqual(found, [])
     }
+
+    /// Live Chat shows the tab strip and switches tabs without hanging up, notifying the voice service so conversations don't mix.
+    func testSwitchingTabsDuringLiveChatStaysConnectedAndTellsVoiceService() throws {
+        try host("add_tab", ["title": "Deploy"])
+        try call()
+        try state("Listening")
+        see(app.buttons["chief-tab-main"])
+        see(app.buttons["chief-tab-tab-1"])
+        try host("say", ["words": "Where are we?"])
+        see(app.buttons["Leave it"])
+        try until("first answer read out") { try read.count == 1 }
+
+        // Switch to Tab 2 without hanging up
+        app.buttons["chief-tab-tab-1"].tap()
+        title("Live Chat")
+        try state("Listening")
+        try until("voice service notified of tab switch", 10) {
+            let sw = (try host("state")["switches"] as? [String]) ?? []
+            return sw.contains { $0.contains("Deploy") }
+        }
+        shot("live-tab-switch")
+
+        // Speak in the new tab -> goes to Tab 2's Chief and gets read aloud
+        try host("say", ["words": "Hello from live tab two"])
+        try until("second tab answer read out", 15) { try read.count == 2 }
+        title("Live Chat")
+
+        // Chief itself switches back to Main mid-call -> Live Chat follows without hanging up and tells the voice service
+        try host("select_tab", ["id": "main"])
+        try until("Live Chat follows Chief's tab selection", 15) {
+            let sw = (try host("state")["switches"] as? [String]) ?? []
+            return app.buttons["chief-tab-main"].isSelected && sw.count >= 2
+        }
+        title("Live Chat")
+        app.buttons["End"].tap()
+        title("Chief")
+        see(app.buttons["Leave it"])
+    }
 }

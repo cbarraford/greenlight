@@ -29,6 +29,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
     private var waiting = false
     @ObservationIgnored private var open = Set<String>()  // Gemini's calls: each needs an answer or an end
     @ObservationIgnored private var current: String?      // the hand-off the next answer is read under
+    @ObservationIgnored private var lastDelegation: String?  // kept across tab switches so consecutive GPT-Live tab switches can still send notices without allowing stale playback
     @ObservationIgnored private var takes = 0
     @ObservationIgnored private var mutes = 0
     @ObservationIgnored private var quiet = 0.0  // seconds of silence so far
@@ -86,7 +87,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
         over = .ended(why)
         live.close()
         sound?.stop()
-        (open, current, waiting, speaking) = ([], nil, false, false)
+        (open, current, lastDelegation, waiting, speaking) = ([], nil, nil, false, false)
     }
 
     public func mute(_ on: Bool) {
@@ -115,6 +116,20 @@ extension LiveAPI { var voice: String { defaultVoice } }
         current = nil
         sound?.hush()
         hushed()
+    }
+
+    /// Switched to another Chief chat tab without hanging up: stop speaking the old tab's answer, close any open calls
+    /// from the old tab, and notify the voice service so conversations don't mix.
+    public func switchTab(to title: String) {
+        guard over == nil else { return }
+        let prev = current ?? lastDelegation
+        hush()
+        for id in Array(open) { finish(id) }
+        heard = ""
+        unread = false
+        if let note = live.api.switchTab(prev, title) {
+            live.send(note)
+        }
     }
 
     /// Chief is at work on something you tapped or typed, not said.
@@ -162,6 +177,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
         // said before or during a mute, a second call for words the first one took, or nothing: nobody will answer it
         guard !muted, m == mutes, takes == t, !words.isEmpty else { return finish(id) }
         if holds, let old = current { finish(old) }  // you asked for something else: the old answer goes unread
+        if !holds { lastDelegation = id }
         (heard, takes, current, waiting, hushing) = ("", takes + 1, id, true, false)
         asked = Request(n: takes, words: words)
     }
@@ -192,7 +208,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
     private func moveIfIdle() { if moving, fresh, !unread, !speaking, heard.isEmpty, open.isEmpty { resume() } }
     /// What you've said so far stays: the rest of a sentence the connection dropped in could mean the opposite without it.
     func resume() {
-        (moving, unread, fresh, resumed, open, current, speaking) = (false, false, false, Date(), [], nil, false)
+        (moving, unread, fresh, resumed, open, current, lastDelegation, speaking) = (false, false, false, Date(), [], nil, nil, false)
         live.resume()
     }
 

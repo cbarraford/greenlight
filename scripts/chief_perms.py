@@ -48,7 +48,8 @@ GIT_READS = ("log", "status", "diff", "show", "branch", "rev-parse")
 SCRIPT_READS = ("dash.py board", "dash.py forge", "ws_state.py show", "ws_state.py brief", "ws_state.py top",
                 "diag.py summary", "diag.py errors", "diag.py tail", "diag.py doctor", "diag.py bench", "diag.py version",
                 "placement.py list", "greenlight.py scan", "greenlight.py ade --help", "peers.py boards", "peers.py locate",
-                "tasks.py list", "tasks.py show", "brief.py show")
+                "tasks.py list", "tasks.py show", "brief.py show",
+                "chat_tabs.py list", "chat_tabs.py add", "chat_tabs.py close", "chat_tabs.py rename", "chat_tabs.py select")
 # These read every workspace on the host, panes included: a window scoped to some of them has to ask
 HOST_READS = ("greenlight.py ade repo list", "greenlight.py ade worktree list", "greenlight.py ade worktree ps",
               "greenlight.py ade terminal list", "greenlight.py ade terminal read")

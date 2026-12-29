@@ -550,6 +550,7 @@ extension App {
         l.core.cancelPlans()
         for work in l.core.launchWorks.values { work.cancel() }
         l.core.launchWorks.removeAll(); l.core.toastListeners.removeAll()
+        l.core.closeAllSecondaryTabs()
         let h = l.core.chatHost, p = hostPaths(for: h)
         ssh("\(l.core.chief(on: h)) stop; \(l.core.chief(on: h)) new; cd \(shellPath(p.home)) && rm -rf chat-\(l.id)", on: h)
         if h != host {

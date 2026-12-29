@@ -1,26 +1,42 @@
 import Live
 import SwiftUI
 
-/// Chief: this phone's own conversation, one per host. A reply streams in, with its choices as buttons and what needs your OK to allow or deny.
+/// Chief: tabs of Chief conversations per paired host, synced with the Mac app. A reply streams in, with its choices as buttons and what needs your OK to allow or deny.
 struct Chief: View {
     @Environment(Store.self) private var store
     let pair: () -> Void
     static let chosenKey = "chief-host"
     @AppStorage(chosenKey) private var chosen = ""
-    @State private var words: [URL: String] = [:]   // what you're writing, to each host's Chief
-    @State private var unsure: [URL: Saying] = [:]  // sent, with no word back: the same again keeps its id
-    @State private var undecided: [URL: Decision] = [:]
+    @State private var words: [URL: [String: String]] = [:]   // what you're writing, per host and tab
+    @State private var unsure: [URL: [String: Saying]] = [:]  // sent, with no word back: the same again keeps its id
+    @State private var undecided: [URL: [String: Decision]] = [:]
+    @State private var selectedTab: [URL: String] = [:]       // selected tab per host
 
     var body: some View {
         let host = store.chiefHost(chosen)
         Group {
-            if let host { Talk(host: host, words: Binding { words[host.id] ?? "" } set: { words[host.id] = $0 }, unsure: $unsure[host.id], undecided: $undecided[host.id], chosen: $chosen, pair: pair).id(host.host) } else { none }
+            if let host {
+                Talk(
+                    host: host,
+                    selectedTab: Binding { selectedTab[host.id] ?? "main" } set: { selectedTab[host.id] = $0 },
+                    tabWords: Binding { words[host.id] ?? [:] } set: { words[host.id] = $0 },
+                    tabUnsure: Binding { unsure[host.id] ?? [:] } set: { unsure[host.id] = $0 },
+                    tabUndecided: Binding { undecided[host.id] ?? [:] } set: { undecided[host.id] = $0 },
+                    chosen: $chosen,
+                    pair: pair
+                ).id(host.host)
+            } else { none }
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
         .onChange(of: store.draft, initial: true) {
             guard let d = store.draft else { return }
-            (chosen, words[d.host], store.draft) = (d.host.absoluteString, [words[d.host] ?? "", d.text].filter { !$0.isEmpty }.joined(separator: "\n\n"), nil)
+            chosen = d.host.absoluteString
+            let tab = selectedTab[d.host] ?? "main"
+            var map = words[d.host] ?? [:]
+            map[tab] = [map[tab] ?? "", d.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            words[d.host] = map
+            store.draft = nil
         }
     }
 
@@ -35,45 +51,68 @@ struct Chief: View {
     }
 }
 
-/// The conversation on one host.
+/// The conversations on one host, organized into shared tabs.
 private struct Talk: View {
     @Environment(Store.self) private var store
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var size
     let host: Store.HostState
-    @Binding var words: String
-    @Binding var unsure: Saying?
-    @Binding var undecided: Decision?
+    @Binding var selectedTab: String
+    @Binding var tabWords: [String: String]
+    @Binding var tabUnsure: [String: Saying]
+    @Binding var tabUndecided: [String: Decision]
     @Binding var chosen: String
     let pair: () -> Void
-    @State private var lines: [ChatLine]?
-    @State private var etag: String?
-    @State private var updated: Date?      // when they were last known to be right
-    @State private var note: String?
-    @State private var going: Saying?       // on its way
+    @State private var tabs: [ChatTab] = [.main]
+    @State private var tabLines: [String: [ChatLine]] = [:]
+    @State private var tabEtags: [String: String] = [:]
+    @State private var tabUpdated: [String: Date] = [:]
+    @State private var tabNote: [String: String] = [:]
+    @State private var tabGoing: [String: Saying] = [:]
+    @State private var tabDeciding: [String: Bool] = [:]
+    @State private var tabQueued: [String: String] = [:]
+    @State private var seenReplyAt: [String: Double] = [:]
+    @State private var lastSelectSeq = 0
+    @State private var tabsBooted = false
+    @State private var mutatingTab = false
     @State private var trouble: Trouble?    // why the conversation couldn't be read
-    @State private var deciding = false
     @State private var clearing = false
     @State private var beat = 0             // goes up to look at once, not at the next refresh
 
     @State private var voice: String?       // the Live Chat provider this host is set up with
     @State private var dialing = false
     @State private var call: Call?
-    @State private var queued: String?      // said while Chief was still on something else
     @State private var mine: String?        // what this phone asked last in the call: only its answer is read out
+    @State private var mineTab: String?     // which tab `mine` was asked in
     @State private var tries = 0            // goes up with each: the same one sent again may be over before the screen is drawn
 
     /// What `.task` runs for: a new one starts over.
-    private struct Beat: Hashable { let phase: ScenePhase, beat: Int, reached: Bool }
+    private struct Beat: Hashable { let phase: ScenePhase, beat: Int, reached: Bool, tab: String }
+    private var lines: [ChatLine]? { tabLines[selectedTab] }
+    private var updated: Date? { tabUpdated[selectedTab] }
+    private var note: String? { tabNote[selectedTab] }
+    private var going: Saying? { tabGoing[selectedTab] }
+    private var deciding: Bool { tabDeciding[selectedTab] == true }
+    private var queued: String? { tabQueued[selectedTab] }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
+    private var wordsBinding: Binding<String> {
+        Binding { tabWords[selectedTab] ?? "" } set: { tabWords[selectedTab] = $0 }
+    }
 
     /// What this phone asked last in a call, once nothing more will come for it: its reply is whole, or it was lost.
     private var answer: ChatLine? {
-        guard let mine else { return nil }
+        guard let mine, mineTab == selectedTab else { return nil }
         return lines?.last { $0.id.hasSuffix(mine) && ($0.reply?.over == true || $0.lost != nil) }
     }
 
     private var busy: Bool { going != nil || deciding }
+
+    private func cacheKey(_ tab: String) -> String { tab == "main" ? "chief" : "chief-\(tab)" }
+
+    private func hasNewAnswer(_ t: ChatTab) -> Bool {
+        guard t.id != selectedTab, !t.asking, !t.running, t.reply_at > 0 else { return false }
+        return t.reply_at > (seenReplyAt[t.id] ?? 0)
+    }
 
     /// Why the conversation may be an old one, and how old. By the message field: the conversation is scrolled to its end, so nobody would see it above.
     @ViewBuilder private var standing: some View {
@@ -107,20 +146,31 @@ private struct Talk: View {
     var body: some View {
         Group {
             if let call {
-                LiveChat(call: call, line: lines?.last, next: queued, words: $words, note: note, going: going != nil, send: typed) { r, l in progress(r, l, last: true) }
+                LiveChat(call: call, line: lines?.last, next: queued, words: wordsBinding, note: note, going: going != nil, send: typed, tabs: { tabStrip }) { r, l in progress(r, l, last: true) }
                     .toolbar(.hidden, for: .navigationBar, .tabBar)
             } else { chat }
         }
-        .task(id: Beat(phase: phase, beat: beat, reached: host.trouble == nil)) {  // a host that's back is asked at once, whatever still waits for its answer
+        .task(id: Beat(phase: phase, beat: beat, reached: host.trouble == nil, tab: selectedTab)) {  // a host that's back is asked at once, whatever still waits for its answer
             guard phase == .active else { return }
-            if lines == nil, let was = store.known.last([ChatLine].self, "chief", host.host) { (lines, updated) = was }
+            let tab = selectedTab
+            if !tabsBooted, let keptTabs = store.known.last([ChatTab].self, "chief-tabs", host.host), !keptTabs.page.isEmpty {
+                tabs = keptTabs.page
+            }
+            if tabLines[tab] == nil, let was = store.known.last([ChatLine].self, cacheKey(tab), host.host) {
+                tabLines[tab] = was.page
+                tabUpdated[tab] = was.at
+            }
             while !Task.isCancelled {
-                await refresh()
-                if running != nil, trouble != .unreachable, trouble != .notRunning { await follow() } else { try? await Task.sleep(for: store.every) }
+                await refresh(tab: selectedTab)
+                if running != nil, trouble != .unreachable, trouble != .notRunning { await follow(tab: selectedTab) } else { try? await Task.sleep(for: store.every) }
             }
         }
         .task(id: "\(phase) \(host.trouble == nil)") { if phase == .active, voice == nil { voice = try? await API.voice(host.host) } }
-        .onChange(of: host.trouble == .unpaired, initial: true) { if host.trouble == .unpaired { (lines, etag, updated) = (nil, nil, nil) } }  // as the store forgets its pages
+        .onChange(of: host.trouble == .unpaired, initial: true) {
+            if host.trouble == .unpaired {
+                tabLines = [:]; tabEtags = [:]; tabUpdated = [:]; tabs = [.main]; selectedTab = "main"; lastSelectSeq = 0; tabsBooted = false
+            }
+        }  // as the store forgets its pages
         .onChange(of: running == nil) { was, over in
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
@@ -130,15 +180,16 @@ private struct Talk: View {
         .task(id: dialing) { if dialing { await dial(); dialing = false } }
         .onChange(of: call?.phase) {
             guard case .ended(let why) = call?.phase else { return }
-            if let queued { keep(queued) }  // it never went
-            (call, queued, note) = (nil, nil, why ?? note)
+            if let q = tabQueued.removeValue(forKey: selectedTab) { keep(q, inTab: selectedTab) }  // it never went
+            (call, mine, mineTab) = (nil, nil, nil)
+            if let why { tabNote[selectedTab] = why }
             UIApplication.shared.isIdleTimerDisabled = false
         }
         .onChange(of: phase) { if phase == .background { dialing = false; call?.end() } }  // no microphone behind a locked screen
         .onDisappear {
             call?.end()
-            if let queued { keep(queued) }  // another host's Talk may take this one's place, and then nothing above runs
-            queued = nil
+            for (tab, q) in tabQueued { keep(q, inTab: tab) }
+            tabQueued = [:]
             UIApplication.shared.isIdleTimerDisabled = false
         }
     }
@@ -163,14 +214,14 @@ private struct Talk: View {
         }
         .defaultScrollAnchor(lines?.isEmpty == false ? .bottom : .top)
         .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
-        .id(lines?.isEmpty != false)  // the anchor counts when a scroll view first appears, so a conversation gets one of its own, also after an empty one
+        .id("\(selectedTab)-\(lines?.isEmpty != false)")  // the anchor counts when a scroll view first appears, so each tab and non-empty chat gets its own
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
                 VStack(spacing: 0) {
                     standing
-                    Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, busy: deciding, stop: running == nil ? nil : { stop(lines?.last?.id) }) {
-                        Task { await send(words) }
+                    Composer(prompt: "Ask Chief", words: wordsBinding, note: note, going: going != nil, busy: deciding, stop: running == nil ? nil : { stop(lines?.last?.id) }) {
+                        Task { await send(tabWords[selectedTab] ?? "") }
                     }
                 }
             }
@@ -178,7 +229,7 @@ private struct Talk: View {
         .safeAreaInset(edge: .top) { head }
         .toolbar(.hidden, for: .navigationBar)
         .confirmationDialog("Start over with Chief?", isPresented: $clearing, titleVisibility: .visible) {
-            Button("Start over", role: .destructive) { act("clear", "Couldn't start over. Try again.") }
+            Button("Start over", role: .destructive) { act("clear", "Couldn't start over. Try again.", inTab: selectedTab) }
         } message: { Text("This conversation is forgotten on \(host.host.name). Your goals and workspaces stay as they are.") }
     }
 
@@ -189,10 +240,23 @@ private struct Talk: View {
                 VStack(alignment: .leading, spacing: DS.Space.s8) { name; actions }
             }
             if store.hosts.count > 1 { HostMenu(hosts: store.hosts.map(\.host), at: host.host, picked: chosen, chosen: $chosen).equatable() }
+            if host.trouble != .unpaired { tabStrip }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8)
         .background(Color.canvas)
+    }
+
+    private var tabStrip: some View {
+        ChiefTabStrip(
+            tabs: tabs,
+            selected: selectedTab,
+            hasNewAnswer: hasNewAnswer,
+            canMutate: host.trouble == nil && !mutatingTab,
+            select: { selectTab($0) },
+            add: { addTab() },
+            close: { closeTab($0) }
+        )
     }
 
     private var name: some View {
@@ -309,78 +373,158 @@ private struct Talk: View {
         .accessibilityIdentifier("approval")
     }
 
+    // ---- Tabs
+
+    private func selectTab(_ id: String) {
+        guard id != selectedTab, let target = tabs.first(where: { $0.id == id }) else { return }
+        let oldTab = selectedTab
+        if let call {
+            if let q = tabQueued.removeValue(forKey: oldTab) { keep(q, inTab: oldTab) }
+            (mine, mineTab) = (nil, nil)
+            call.switchTab(to: target.title)
+        }
+        selectedTab = id
+        seenReplyAt[id] = max(seenReplyAt[id] ?? 0, target.reply_at)
+        if tabLines[id] == nil, let was = store.known.last([ChatLine].self, cacheKey(id), host.host) {
+            tabLines[id] = was.page
+            tabUpdated[id] = was.at
+        }
+        beat += 1
+    }
+
+    private func addTab() {
+        guard !mutatingTab else { return }
+        mutatingTab = true
+        Task {
+            defer { mutatingTab = false }
+            do throws(Trouble) {
+                let res = try await API.addChatTab(host.host)
+                guard store.paired(host.host) else { return }
+                let existing = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
+                tabs = res.tabs.map { existing[$0.id] ?? $0 }
+                store.keep(tabs, "chief-tabs", host.host)
+                seenReplyAt[res.tab.id] = 0
+                selectTab(res.tab.id)
+            } catch {
+                tabNote[selectedTab] = said(error, "couldn't add a tab.")
+            }
+        }
+    }
+
+    private func closeTab(_ id: String) {
+        guard !mutatingTab, tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
+        mutatingTab = true
+        let nextTab = id == selectedTab ? tabs[idx > 0 ? idx - 1 : 1].id : selectedTab
+        Task {
+            defer { mutatingTab = false }
+            do throws(Trouble) {
+                let remaining = try await API.closeChatTab(host.host, id)
+                guard store.paired(host.host) else { return }
+                let existing = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
+                tabs = remaining.map { existing[$0.id] ?? $0 }
+                store.keep(tabs, "chief-tabs", host.host)
+                if id == selectedTab {
+                    let pick = tabs.contains(where: { $0.id == nextTab }) ? nextTab : (tabs.first?.id ?? "main")
+                    selectTab(pick)
+                }
+                tabLines.removeValue(forKey: id)
+                tabEtags.removeValue(forKey: id)
+                tabUpdated.removeValue(forKey: id)
+                tabNote.removeValue(forKey: id)
+                tabGoing.removeValue(forKey: id)
+                tabDeciding.removeValue(forKey: id)
+                tabQueued.removeValue(forKey: id)
+                tabWords.removeValue(forKey: id)
+                tabUnsure.removeValue(forKey: id)
+                tabUndecided.removeValue(forKey: id)
+                seenReplyAt.removeValue(forKey: id)
+                beat += 1
+            } catch {
+                tabNote[selectedTab] = said(error, "couldn't close that tab.")
+            }
+        }
+    }
+
     // ---- Live Chat
 
     /// The host is asked again which service it has: that can have changed since this screen opened.
     private func dial() async {
         do throws(Trouble) { voice = try await API.voice(host.host) } catch {
-            if !Task.isCancelled { note = said(error, "Live Chat didn't start.") }
+            if !Task.isCancelled { tabNote[selectedTab] = said(error, "Live Chat didn't start.") }
             return
         }
         guard !Task.isCancelled else { return }
-        guard let voice else { note = "Live Chat is no longer set up on \(host.host.name)."; return }
+        guard let voice else { tabNote[selectedTab] = "Live Chat is no longer set up on \(host.host.name)."; return }
         let silent = GreenlightApp.argument("live-silent") != nil  // the simulator has no microphone to grant
         guard let c = Call(kind: voice, at: host.host.url.appending(path: "v1/live"), token: host.host.token, silent: silent) else {
-            note = "This app doesn't know this host's voice service. Update the app."
+            tabNote[selectedTab] = "This app doesn't know this host's voice service. Update the app."
             return
         }
-        (call, note) = (c, nil)
+        call = c
+        tabNote[selectedTab] = nil
         UIApplication.shared.isIdleTimerDisabled = true
         Task { await c.start() }
     }
 
     /// Something you said or typed in a call. While Chief is still on the last thing, it waits its turn, and that reply isn't read out.
     private func heard(_ words: String) {
+        let tab = selectedTab
         let word = words.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
         let choice = running == nil && lines?.last?.reply?.options.contains { $0.lowercased() == word } == true
         if ["stop", "stop it", "stop that", "cancel", "cancel that", "never mind", "nevermind"].contains(word), !choice {
-            queued = nil
+            tabQueued[tab] = nil
             call?.hush()
             guard busy else {
-                if running != nil { stop(lines?.last?.id) }
+                if running != nil { stop(lines?.last?.id, inTab: tab) }
                 return
             }
             let sent = mine
             Task {
-                while busy { try? await Task.sleep(for: .milliseconds(50)) }  // a message on its way has to arrive to be stopped
-                await refresh()
+                while tabGoing[tab] != nil || tabDeciding[tab] == true { try? await Task.sleep(for: .milliseconds(50)) }  // a message on its way has to arrive to be stopped
+                await refresh(tab: tab)
                 // one that never arrived needs no stop, and what came after it isn't what you meant
-                if trouble == nil, let sent, lines?.last?.id.hasSuffix(sent) != true { return }
-                stop(sent)
+                if trouble == nil, let sent, tabLines[tab]?.last?.id.hasSuffix(sent) != true { return }
+                stop(sent, inTab: tab)
             }
         } else if running != nil || busy {
-            queued = [queued, words].compactMap(\.self).joined(separator: " ")
-        } else { tell(words) }
+            tabQueued[tab] = [tabQueued[tab], words].compactMap(\.self).joined(separator: " ")
+        } else { tell(words, inTab: tab) }
     }
 
     private func typed() {
-        let said = words
-        words = ""
+        let tab = selectedTab
+        let said = tabWords[tab] ?? ""
+        tabWords[tab] = ""
         heard(said)
     }
 
     /// Said, tapped or typed: Chief gets it the same way. In a call, what went wrong is read out too, and the words are kept.
-    private func tell(_ text: String) {
-        guard let m = begin(text) else { return }
+    private func tell(_ text: String, inTab targetTab: String? = nil) {
+        let tab = targetTab ?? selectedTab
+        guard let m = begin(text, inTab: tab) else { return }
         let inCall = call != nil, asked = call?.asked  // it may be over before the host has answered, or you may have asked for more
         call?.wait()
         Task {
-            guard let why = await post(m), inCall else { return }  // not `note`: a stop that came through meanwhile clears that
-            keep(text)
-            call?.answer(why, last: queued == nil && call?.asked == asked)
+            guard let why = await post(m, inTab: tab), inCall else { return }  // not `note`: a stop that came through meanwhile clears that
+            keep(text, inTab: tab)
+            if selectedTab == tab {
+                call?.answer(why, last: tabQueued[tab] == nil && call?.asked == asked)
+            }
         }
     }
 
     /// Back in the message field, after what's there: it's yours to send.
-    private func keep(_ text: String) {
-        if words != text { words = words.isEmpty ? text : words + "\n\n" + text }
+    private func keep(_ text: String, inTab tab: String) {
+        let cur = tabWords[tab] ?? ""
+        if cur != text { tabWords[tab] = cur.isEmpty ? text : cur + "\n\n" + text }
     }
 
     /// What waited goes once Chief is free.
     private func next() {
-        guard call != nil, let text = queued, !busy, running == nil else { return }
-        queued = nil
-        tell(text)
+        let tab = selectedTab
+        guard call != nil, let text = tabQueued[tab], !busy, running == nil else { return }
+        tabQueued[tab] = nil
+        tell(text, inTab: tab)
     }
 
     private func answered() {
@@ -394,63 +538,100 @@ private struct Talk: View {
 
     // ---- talking to the host
 
-    private func refresh() async {
+    private func refresh(tab targetTab: String? = nil) async {
+        let tab = targetTab ?? selectedTab
         do throws(Trouble) {
-            let new = try await API.chief(host.host, etag: etag)
+            let new = try await API.chief(host.host, tab: tab, etag: tabEtags[tab])
             guard !Task.isCancelled, store.paired(host.host) else { return }
-            store.keep(new?.0.messages, "chief", host.host)
             if let new {
-                (lines, etag) = (new.0.messages, new.etag)
-                if let d = undecided, lines?.first(where: { $0.id == d.asked })?.decided != nil {  // it did arrive
-                    undecided = nil
-                    if note?.hasSuffix(Self.unheard) == true { note = nil }
+                let actualTab = new.0.tab ?? tab
+                if let hostTabs = new.0.tabs, !hostTabs.isEmpty {
+                    let wasBooted = tabsBooted
+                    if !wasBooted {
+                        tabsBooted = true
+                        for t in hostTabs { seenReplyAt[t.id] = t.reply_at }
+                        lastSelectSeq = new.0.select_seq ?? 0
+                    }
+                    tabs = hostTabs
+                    store.keep(hostTabs, "chief-tabs", host.host)
+                    if let active = hostTabs.first(where: { $0.id == actualTab }), actualTab == selectedTab {
+                        seenReplyAt[actualTab] = max(seenReplyAt[actualTab] ?? 0, active.reply_at)
+                    }
+                    if wasBooted, let seq = new.0.select_seq, seq > lastSelectSeq, let wanted = new.0.selected,
+                       hostTabs.contains(where: { $0.id == wanted }) {
+                        lastSelectSeq = seq
+                        if wanted != selectedTab { selectTab(wanted) }
+                    }
                 }
+                if actualTab != tab, tab == selectedTab {
+                    let fallbackTitle = tabs.first(where: { $0.id == actualTab })?.title ?? "Main"
+                    if let call { call.switchTab(to: fallbackTitle) }
+                    selectedTab = actualTab
+                }
+                tabLines[actualTab] = new.0.messages
+                tabEtags[actualTab] = new.etag
+                store.keep(new.0.messages, cacheKey(actualTab), host.host)
+                if let d = tabUndecided[actualTab], tabLines[actualTab]?.first(where: { $0.id == d.asked })?.decided != nil {  // it did arrive
+                    tabUndecided[actualTab] = nil
+                    if tabNote[actualTab]?.hasSuffix(Self.unheard) == true { tabNote[actualTab] = nil }
+                }
+            } else {
+                store.keep(nil as [ChatLine]?, cacheKey(tab), host.host)
             }
-            (trouble, updated) = (nil, .now)
+            trouble = nil
+            tabUpdated[selectedTab] = .now
+            tabUpdated[tab] = .now
         } catch {
             if !Task.isCancelled { trouble = error }
         }
     }
 
     /// The reply as it's written: the host answers each time there's more.
-    private func follow() async {
-        while let r = running, !Task.isCancelled {
+    private func follow(tab: String) async {
+        while selectedTab == tab, let r = tabLines[tab]?.last?.reply, !r.over, !Task.isCancelled {
             let got: Turn?
-            do throws(Trouble) { got = try await API.turn(host.host, r.turn, after: r.rev) } catch {
+            do throws(Trouble) { got = try await API.turn(host.host, r.turn, tab: tab, after: r.rev) } catch {
                 try? await Task.sleep(for: .seconds(1))
                 return
             }
-            guard let got, !Task.isCancelled, let i = lines?.lastIndex(where: { $0.reply?.turn == got.turn }) else { return }
-            lines?[i].reply = got
-            (etag, updated) = (nil, .now)
-            if got.over { store.keep(lines, "chief", host.host) }  // the next look may never come
+            guard let got, !Task.isCancelled, let i = tabLines[tab]?.lastIndex(where: { $0.reply?.turn == got.turn }) else { return }
+            tabLines[tab]?[i].reply = got
+            tabEtags[tab] = nil
+            tabUpdated[tab] = .now
+            if got.over { store.keep(tabLines[tab], cacheKey(tab), host.host) }  // the next look may never come
         }
     }
 
-    private func send(_ text: String, lost: String? = nil) async { if let m = begin(text, lost: lost) { _ = await post(m) } }
+    private func send(_ text: String, lost: String? = nil, inTab targetTab: String? = nil) async {
+        let tab = targetTab ?? selectedTab
+        if let m = begin(text, lost: lost, inTab: tab) { _ = await post(m, inTab: tab) }
+    }
 
     /// Takes the one place there is for a message on its way, at once: a second tap finds it taken.
-    private func begin(_ text: String, lost: String? = nil) -> Saying? {
+    private func begin(_ text: String, lost: String? = nil, inTab tab: String) -> Saying? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, !text.isEmpty else { return nil }
-        let m = Saying.next(text, after: unsure, lost: lost)
-        (going, note, mine, tries) = (m, nil, m.id, tries + 1)
+        guard tabGoing[tab] == nil, tabDeciding[tab] != true, !text.isEmpty else { return nil }
+        let m = Saying.next(text, after: tabUnsure[tab], lost: lost, tab: tab)
+        tabGoing[tab] = m
+        tabNote[tab] = nil
+        (mine, mineTab, tries) = (m.id, tab, tries + 1)
         return m
     }
 
     /// Why it didn't go, or may not have.
-    private func post(_ m: Saying) async -> String? {
+    private func post(_ m: Saying, inTab tab: String) async -> String? {
         let why: String?
-        defer { going = nil }
+        defer { tabGoing[tab] = nil }
         do throws(Trouble) {
             why = try await API.chief(host.host, "send", m)
-            (note, unsure) = (why, nil)
-            if why == nil, words.trimmingCharacters(in: .whitespacesAndNewlines) == m.text { words = "" }
-            await refresh()  // so what waits for this reply sees that there is one
+            tabNote[tab] = why
+            tabUnsure[tab] = nil
+            if why == nil, (tabWords[tab] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == m.text { tabWords[tab] = "" }
+            await refresh(tab: tab)  // so what waits for this reply sees that there is one
         } catch {
-            unsure = m
+            tabUnsure[tab] = m
             why = said(error, "this may not have arrived. Send it again: Chief gets it once.")
-            note = why
+            tabNote[tab] = why
         }
         beat += 1
         return why
@@ -459,31 +640,40 @@ private struct Talk: View {
     private static let unheard = "your answer may not have arrived. This shows it once it has."
 
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
-        guard !busy else { return }
-        let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
-        (deciding, mine, tries) = (true, d.id, tries + 1)
+        let tab = selectedTab
+        guard tabGoing[tab] == nil, tabDeciding[tab] != true else { return }
+        let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes, tab: tab).after(tabUndecided[tab])
+        tabDeciding[tab] = true
+        (mine, mineTab, tries) = (d.id, tab, tries + 1)
         Task {
             do throws(Trouble) {
-                note = try await API.chief(host.host, "decide", d)
-                undecided = nil
+                tabNote[tab] = try await API.chief(host.host, "decide", d)
+                tabUndecided[tab] = nil
             } catch {
-                undecided = d
-                note = said(error, Self.unheard)
+                tabUndecided[tab] = d
+                tabNote[tab] = said(error, Self.unheard)
             }
-            await refresh()
-            deciding = false
+            await refresh(tab: tab)
+            tabDeciding[tab] = false
             beat += 1
         }
     }
 
     /// Only that message: what was asked since goes on.
-    private func stop(_ id: String?) { act("stop", "Couldn't stop it. Try again.", id.map { ["of": $0] } ?? [:]) }
+    private func stop(_ id: String?, inTab targetTab: String? = nil) {
+        let tab = targetTab ?? selectedTab
+        var body: [String: String] = ["tab": tab]
+        if let id { body["of"] = id }
+        act("stop", "Couldn't stop it. Try again.", body, inTab: tab)
+    }
 
     /// "stop" or "clear".
-    private func act(_ op: String, _ otherwise: String, _ body: [String: String] = [:]) {
+    private func act(_ op: String, _ otherwise: String, _ body: [String: String] = [:], inTab tab: String) {
+        var payload = body
+        if payload["tab"] == nil { payload["tab"] = tab }
         Task {
-            do throws(Trouble) { note = try await API.chief(host.host, op, body) } catch { note = otherwise }
-            etag = nil
+            do throws(Trouble) { tabNote[tab] = try await API.chief(host.host, op, payload) } catch { tabNote[tab] = otherwise }
+            tabEtags[tab] = nil
             beat += 1
         }
     }
@@ -494,6 +684,86 @@ private struct Talk: View {
         case .unpaired: "\(host.host.name) no longer knows this iPhone. Pair it again."
         case .refused(let why): why
         }
+    }
+}
+
+/// Shared horizontal tab strip for Chief typed chat and Live Chat (DESIGN.md §10.6, 44pt iOS touch targets).
+private struct ChiefTabStrip: View {
+    let tabs: [ChatTab]
+    let selected: String
+    let hasNewAnswer: (ChatTab) -> Bool
+    let canMutate: Bool
+    let select: (String) -> Void
+    let add: () -> Void
+    let close: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: DS.Space.s4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DS.Space.s8) {
+                    ForEach(tabs) { tab in
+                        pill(tab)
+                    }
+                }
+            }
+            if canMutate, tabs.count < 12 {
+                Button(action: add) {
+                    Icon("plus", 16)
+                        .foregroundStyle(Color.ink)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New tab")
+                .accessibilityIdentifier("chief-tab-add")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chief-tab-strip")
+    }
+
+    private func pill(_ tab: ChatTab) -> some View {
+        let isSelected = tab.id == selected
+        let fresh = hasNewAnswer(tab)
+        let badge = tab.asking ? ", has open question" : tab.running ? ", working" : fresh ? ", new answer" : ""
+        return HStack(spacing: 0) {
+            Button { select(tab.id) } label: {
+                HStack(spacing: DS.Space.s4) {
+                    if tab.asking {
+                        Icon("needs", 12).foregroundStyle(Color.needs)
+                    } else if tab.running {
+                        Icon("working", 12).foregroundStyle(Color(DS.Palette.statusWorkingFg))
+                    } else if fresh {
+                        Circle().fill(Color.go).frame(width: 7, height: 7).accessibilityHidden(true)
+                    }
+                    Text(tab.title)
+                        .type(DS.TypeRole.label, isSelected ? 600 : 500)
+                        .foregroundStyle(isSelected ? Color.ink : Color.muted)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, DS.Space.s12)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(tab.title)\(badge)")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityIdentifier("chief-tab-\(tab.id)")
+
+            if isSelected, tabs.count > 1, canMutate {
+                Button { close(tab.id) } label: {
+                    Icon("close", 12)
+                        .foregroundStyle(Color.muted)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close \(tab.title)")
+                .accessibilityIdentifier("chief-tab-close-\(tab.id)")
+            }
+        }
+        .background(isSelected ? Color.surface : Color.clear, in: .rect(cornerRadius: DS.Radius.sm))
+        .overlay(RoundedRectangle(cornerRadius: DS.Radius.sm).strokeBorder(isSelected ? Color.edge : Color.hairline))
     }
 }
 

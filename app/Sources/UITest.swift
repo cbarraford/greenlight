@@ -632,6 +632,11 @@ final class UITestServer {
                     "lastChatRole": app.greenlight.msgs.last?.role.rawValue ?? "",
                     "lastChatFailed": app.greenlight.msgs.last?.failed ?? false,
                     "lastChatCanvas": app.greenlight.msgs.last?.canvas ?? false,
+                    "activeChatTab": app.greenlight.activeTabID,
+                    "chatTabs": app.greenlight.tabs.map { t -> [String: Any] in
+                        ["id": t.id, "title": t.title, "running": app.greenlight.tabIsRunning(t.id),
+                         "asking": app.greenlight.tabHasOpenQuestion(t.id), "newAnswer": app.greenlight.tabHasNewAnswer(t.id)]
+                    },
                     "canvasShown": app.greenlight.canvas.has, "canvasCollapsed": app.greenlight.canvas.collapsed,
                     "pointed": app.greenlight.pointed.map { ["name": $0.name, "typed": $0.typed != nil, "moved": $0.moved ?? ""] } ?? [:],  // Core.point's agent
                     "pendingApproval": app.greenlight.hasPendingApproval,

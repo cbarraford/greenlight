@@ -22,7 +22,7 @@ from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
-SUITE_SECS = 12600  # the ~122 UI tests need headroom on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+SUITE_SECS = 13200  # the ~128 UI tests need headroom on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
 SHOW_SECS = (15, 30)  # how long a screen may take: normally, and at most. The phone waits 40 for more of a reply, so one that needed a second ask still fails
 EACH_TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
@@ -267,7 +267,7 @@ def _make_handler(phone_api):
                 Handler.fail_path = ""
                 self._reply(503, {"error": "down"})
                 return
-            if self.path == "/v1/chief":
+            if self.path.split("?", 1)[0] == "/v1/chief":
                 time.sleep(max(0.0, Handler.slow_until - time.time()))
             super().do_GET()
 
@@ -286,19 +286,20 @@ def _make_handler(phone_api):
             super().do_POST()
 
         def _reply(self, code, obj, etag=""):
-            if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
+            base = self.path.split("?", 1)[0]
+            if Handler.blind and self.command == "GET" and base == "/v1/chief":
                 raise ConnectionResetError
             # A cached questions list is fresh only after the host replies, including a 304.
-            page = self.command == "GET" and (code == 200 or (code == 304 and self.path == "/v1/questions"))
-            failed_send = self.command == "POST" and self.path == "/v1/chief/send" and code == 500
-            if self.path == Handler.late_path and (page or failed_send):
+            page = self.command == "GET" and (code == 200 or (code == 304 and base == "/v1/questions"))
+            failed_send = self.command == "POST" and base == "/v1/chief/send" and code == 500
+            if Handler.late_path and Handler.late_path in (self.path, base) and (page or failed_send):
                 Handler.parked.add(threading.get_ident())
                 try:
-                    while Handler.late_path == self.path:
+                    while Handler.late_path in (self.path, base):
                         time.sleep(0.02)
                 finally:
                     Handler.parked.discard(threading.get_ident())
-            if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
+            if Handler.cut_next and self.command == "GET" and base == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError
             if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
@@ -403,13 +404,16 @@ class Control:
 
     def quiet(self):
         """End what Chief is doing: it writes in the folder about to be emptied."""
+        import chat_tabs  # noqa: PLC0415
         import phone_chief  # noqa: PLC0415
         self.go()
         with contextlib.suppress(OSError):  # a test that failed may have left it so
             self.unreadable(on="no")
-        phone_chief.stop()
+        all_tabs = [t["id"] for t in chat_tabs.load()]
+        for tid in all_tabs:
+            phone_chief.stop(tab_id=tid)
         end = time.monotonic() + 10
-        while time.monotonic() < end and any(phone_chief._alive(f.stem) for f in phone_chief.folder().glob("turns/*.json")):
+        while time.monotonic() < end and any(phone_chief._alive(f.stem, tid) for tid in all_tabs for f in phone_chief.folder(tid).glob("turns/*.json")):
             time.sleep(0.05)
         for f in ("go", "heard"):
             (self.claude / f).unlink(missing_ok=True)
@@ -594,6 +598,26 @@ class Control:
         out, self.pushed = self.pushed, []
         return {"pushes": out}
 
+    def add_tab(self, title="", select="", **_):
+        """Add a shared Chief chat tab on the host (as the Mac app or Chief would)."""
+        import chat_tabs  # noqa: PLC0415
+        return chat_tabs.add(title=title or None, select=select == "yes")
+
+    def rename_tab(self, id, title, **_):  # noqa: A002
+        """Rename a shared Chief chat tab on the host (as Chief would)."""
+        import chat_tabs  # noqa: PLC0415
+        return chat_tabs.rename(id, title)
+
+    def select_tab(self, id, **_):  # noqa: A002
+        """Select a shared Chief chat tab on the host (as Chief would)."""
+        import chat_tabs  # noqa: PLC0415
+        return chat_tabs.select(id)
+
+    def close_tab(self, id, **_):  # noqa: A002
+        """Close a shared Chief chat tab on the host (as the Mac app or Chief would)."""
+        import chat_tabs  # noqa: PLC0415
+        return chat_tabs.close(id)
+
     def state(self, **_):
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
         f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
@@ -601,6 +625,7 @@ class Control:
         with self.handler_cls.hold_lock:
             holding_n = len(self.handler_cls.holding)
         return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "holding": holding_n, "parked": len(self.handler_cls.parked), "read": self.voice.read,
+                "switches": self.voice.switches,
                 "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
                 "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}

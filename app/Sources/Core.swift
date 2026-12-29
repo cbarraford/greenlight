@@ -104,22 +104,34 @@ final class Core: ObservableObject {
     }
     /// This chat's context meter in UserDefaults: the main chat keeps the old keys, a second window's chat has its own.
     var meterKeys: (context: String, window: String) { session == 0 ? ("context", "window") : ("context-\(session)", "window-\(session)") }
+    /// Shared Chief chat tabs on `chatHost` (primary window syncs with host `chat-tabs.json`; secondary L1 windows keep window-local tabs).
+    @Published var tabs: [ChatTabInfo] = [ChatTabInfo.mainDefault()]
+    @Published var activeTabID: String = ChatTabInfo.mainID
+    @Published var tabsRev = 0
+    @Published var addingTab = false
+    var hostTabs: [String: [ChatTabInfo]] = [:]
+    var activeTabByHost: [String: String] = [:]
+    var tabSelectSeqByHost: [String: Int] = [:]
+    var tabStates: [String: ChatTabState] = [:]
+    var localNextTab = 1
+    var switchingTabs = false
+
     /// The host this Chief runs on: the default server (`host`), or `"local"` for a project that needs the Mac.
     @Published var chatHost: String = host { didSet { questionCache = nil } }
     let chromeLook = ChromeLook()
     private(set) var questionsRev = 0
-    private(set) var approvalsRev = 0
+    var approvalsRev = 0
     private(set) var pucksRev = 0
     var closed = false  // true once closeL1 tears down a second window's Core, so in-flight deliver() callbacks fall back to greenlight
     private var shownCache: [Msg]?
-    private var questionCache: [UUID: Question]?
+    var questionCache: [UUID: Question]?
     let persistQ = DispatchQueue(  // internal: a test queues an older write on it
        label: "greenlight.persist", qos: .utility)
-    private var transcriptSaveWork: DispatchWorkItem?
+    var transcriptSaveWork: DispatchWorkItem?
     private var questionsSaveWork: DispatchWorkItem?
-    private var draftSaveWork: DispatchWorkItem?
-    private var scrollSaveWork: DispatchWorkItem?
-    func chief(on h: String) -> String { chatCmdFor(session: session, on: h) }
+    var draftSaveWork: DispatchWorkItem?
+    var scrollSaveWork: DispatchWorkItem?
+    func chief(on h: String, tab: String? = nil) -> String { chatCmdFor(session: session, tab: tab ?? activeTabID, on: h) }
     var chief: String { chief(on: chatHost) }
     var light: ([String], Bool) -> Void = { delegate.pick($0, open: $1) }  // the hexes a reply is about, lit in this chat's dashboard; true: open the lone one's card
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }  // Chief's [open: URL]: a forge page in the default browser
@@ -149,7 +161,7 @@ final class Core: ObservableObject {
         didSet {
             shownCache = nil
             questionCache = nil
-            saveTranscript()
+            if !switchingTabs { saveTranscript() }
         }
     }
     /// The conversation without the transcript's greeting note: the chat's empty state says it (the chat and voice mode's transcript).
@@ -159,9 +171,9 @@ final class Core: ObservableObject {
         shownCache = s
         return s
     }
-    private func saveTranscript() {  // coalesced off-main write (sync under --unittest so tests read immediately)
+    func saveTranscript() {  // coalesced off-main write (sync under --unittest so tests read immediately)
         let snapshot = msgs.suffix(300).map(\.saved)
-        let url = transcriptFile
+        let url = currentTranscriptFile()
         if unittest {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
@@ -212,9 +224,11 @@ final class Core: ObservableObject {
         if let w = transcriptSaveWork {
             w.cancel(); transcriptSaveWork = nil
             let latest = msgs.suffix(300).map(\.saved)
-            try? FileManager.default.createDirectory(at: transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? JSONEncoder().encode(latest).write(to: transcriptFile, options: .atomic)
+            let url = currentTranscriptFile()
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? JSONEncoder().encode(latest).write(to: url, options: .atomic)
         }
+        flushBackgroundTabTranscripts()
         questionsSaveWork?.cancel(); questionsSaveWork = nil
         if questionsChanged {  // whether or not a save is pending: the queue's last write may be older
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
@@ -657,7 +671,7 @@ final class Core: ObservableObject {
         ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": q.targetWorkspaces, "q": q.text, "text": text, "options": q.options, "state": state,
          "why": why as Any? ?? NSNull()].merging(hostFields(q)) { $1 }
     }
-    private func settleAnswer(_ id: UUID) { answersRecorded.remove(id); answersSending.removeValue(forKey: id); unmarkSending(id) }
+    func settleAnswer(_ id: UUID) { answersRecorded.remove(id); answersSending.removeValue(forKey: id); unmarkSending(id) }
     /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
     private func unmarkSending(_ id: UUID) {
         launchPending.remove(id)
@@ -745,7 +759,7 @@ final class Core: ObservableObject {
     func answerRecorded(_ q: Question, _ text: String) { answersRecorded.insert(q.id); onAnswer(q, text, "sent", nil) }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
-    private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
+    func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
         for (id, a) in answersSending where a.closed == nil && questions.contains(where: { $0.id == id && $0.answer != nil && match($0) }) {
             answersSending[id] = (a.banner, closed, a.at)
         }
@@ -1353,7 +1367,7 @@ final class Core: ObservableObject {
 
     /// Retires any open chat duplicate listed in `supersededIDs` or matching `target` verbatim on `h`, retracting its banners.
     @discardableResult
-    private func supersedeChatDuplicates(matching target: Question, on h: String, supersededIDs: Set<String> = []) -> Bool {
+    func supersedeChatDuplicates(matching target: Question, on h: String, supersededIDs: Set<String> = []) -> Bool {
         retireOpenQuestions(where: { q in
             !q.ping && q.id != target.id && sameHost(askedOn(q), h)
                 && (q.decisionID.map { supersededIDs.contains($0) } == true || Self.sameExactChatQuestion(q, target))
@@ -1416,7 +1430,7 @@ final class Core: ObservableObject {
             let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
             onAnswer(q, text, "sending", nil)
             if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
-            (chatTarget ?? self).send(msg, shown: text, on: on, answering: Answering(q: q, text: text, owner: chatTarget == nil ? nil : self))
+            (chatTarget ?? self).send(msg, shown: text, on: on, answering: Answering(q: q, text: text, owner: chatTarget == nil ? nil : self), tab: q.ping ? nil : q.tabID)
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
     }
@@ -1480,7 +1494,7 @@ final class Core: ObservableObject {
     private func dismissal(_ q: Question, _ reason: String = "dismissed", ordinal: Bool = false) -> [String: Any] {
         let same = questions.filter { !$0.ping && ($0.answer == nil || $0.id == q.id) && $0.text == q.text && sameHost(askedOn($0), askedOn(q)) }
         let number = ordinal ? (same.firstIndex { $0.id == q.id } ?? 0) + 1 : 0
-        return ["text": q.text, "key": q.key as Any? ?? NSNull(), "ping": q.ping, "chat": session == 0 ? "" : "chat-\(session)", "reason": reason,
+        return ["text": q.text, "key": q.key as Any? ?? NSNull(), "ping": q.ping, "chat": chatDirName(session: session, tab: q.tabID ?? activeTabID), "reason": reason,
                 "decision_id": q.decisionID as Any? ?? NSNull(), "ordinal": number]
     }
     /// The inbox's Clear all: dismisses every waiting question currently shown in the inbox without sending (never silently clearing hidden other-project questions).
@@ -1674,7 +1688,7 @@ final class Core: ObservableObject {
         guard !m.options.isEmpty else { return nil }
         if let cache = questionCache { return cache[m.id] }
         var map = [UUID: Question]()
-        let chatQs = questions.filter { !$0.ping }
+        let chatQs = questions.filter { !$0.ping && ($0.tabID ?? ChatTabInfo.mainID) == activeTabID }
         if !chatQs.isEmpty {
             var lastByHost = [String: Msg]()
             var used = Set<UUID>()
@@ -1866,15 +1880,23 @@ final class Core: ObservableObject {
     }
 
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
+    /// tab: the tab this message belongs to (nil: the currently selected tab).
     func send(_ text: String, shown: String? = nil, files fs: [ChatFile] = [], spoken: Bool = false, on target: String? = nil, call: String? = nil,
-              answering: Answering? = nil) {
+              answering: Answering? = nil, tab targetTab: String? = nil) {
         active()
+        if let t = targetTab, t != activeTabID, tabs.contains(where: { $0.id == t }) {
+            sendToBackgroundTab(t, text: text, shown: shown, on: target, answering: answering)
+            return
+        }
         if answering == nil { retractChatBanners() }
         newerMessage()  // a newer message: the user moved on, or told Chief themselves
         let h = target ?? chatHost
         if run != nil || clearingCount(on: h) > 0 { queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering)); return }  // after Clear's `new`: it deletes attachments
         expireApprovals(as: "expired_replaced", save: false, only: { sameHost($0.host ?? chatHost, h) })
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
+        if answering == nil && !(shown?.isEmpty ?? false) {
+            autoTitleTabIfNeeded(activeTabID, message: shown ?? text, on: chatHost)
+        }
         msgs.append(Msg(.you, you))
         if !sameHost(h, chatHost) {  // the asking host's Chief gets the bare reply decisions.heard matches: not this chat's hexes, focus, --done or --only
             msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked."))
@@ -1942,11 +1964,11 @@ final class Core: ObservableObject {
     // and the watch have only these. nil: every project (none picked, or no window up: you're in the menubar alone). App.pickScope.
     var scope: () -> String? = { nil }
     var chatSend: String { chatSend(on: chatHost) }
-    func chatSend(on h: String, scoped: Bool = true) -> String {
+    func chatSend(on h: String, scoped: Bool = true, tab: String? = nil) -> String {
         let only = (scoped ? scope() : nil).map { " --only \(shellQuote($0))" } ?? ""
         let fbs = fallbackCLIArgs(activeChatFallbacks, explicit: modelFallbacks != nil)
         let peers = isLocalHost(h) && !isLocalHost(host) ? "GREENLIGHT_PEERS=\(shellQuote(host)) " : ""  // Chief on the Mac sees the server's workspaces (peers.py, #292)
-        return "\(peers)\(chief(on: h)) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
+        return "\(peers)\(chief(on: h, tab: tab)) send --model \(shellQuote(model)) --effort \(shellQuote(effort))\(fbs) --name \(shellQuote(name))" + only + (verbose ? " --verbose" : "")
     }
     var pucks: [[String: Any]] = [] { didSet { pucksRev &+= 1 } }  // the latest snapshot's workspaces
     var picks = 0  // the newest highlight asked for
@@ -1998,10 +2020,10 @@ final class Core: ObservableObject {
         start(Run("Compact context", on: chatHost), "\(chief) compact --model \(shellQuote(model))" + only, tellDone: false, stdin: "")
     }
 
-    @Published private var clearingByHost = [String: Int]()  // per-host `chat.py new`s in flight: an offline old host never blocks the new one
+    @Published var clearingByHost = [String: Int]()  // per-host `chat.py new`s in flight: an offline old host never blocks the new one
     var clearing: Int { clearingCount(on: chatHost) }
     func clearingCount(on targetHost: String) -> Int { clearingByHost[hostNorm(targetHost)] ?? 0 }
-    private(set) var chatEpoch = 0  // bumped on clear/switchProject so late DWIM replies don't land in the new chat
+    var chatEpoch = 0  // bumped on clear/switchProject so late DWIM replies don't land in the new chat
 
     private func resetLocalState(keepQueue: Bool, clearAttached: Bool, note: String) {
         chatEpoch += 1
@@ -2027,7 +2049,7 @@ final class Core: ObservableObject {
         focusSent = ""  // the new conversation hasn't heard where you are
         picks += 1; light([], false)  // nor lit anything
         if voice.on { voice.wait("Listening", note); if !keepQueue { voice.dropPending() }; voice.turnsGone() }
-        questions.removeAll { !$0.ping && $0.answer == nil }  // their conversation is gone
+        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == activeTabID && sameHost(askedOn($0), chatHost) }  // this tab's conversation is gone
         retractChatBanners()
         heldBanners.removeAll { $0.freeform }  // its turns' held banners too: a reply would reach the new conversation
         let chats = Set(questions.filter { !$0.ping }.map(\.id))  // an answer to its question still queued: a failure leaves it closed, unheld
@@ -2037,10 +2059,10 @@ final class Core: ObservableObject {
         context = 0; window = 0  // the next harness reports its own window
     }
 
-    private func sendNew(on targetHost: String) {
-        let key = hostNorm(targetHost)
+    private func sendNew(on targetHost: String, tab: String? = nil) {
+        let key = hostNorm(targetHost), tid = tab ?? activeTabID
         clearingByHost[key, default: 0] += 1
-        executor.run("\(chief(on: targetHost)) new", on: targetHost) { [weak self] _ in
+        executor.run("\(chief(on: targetHost, tab: tid)) new", on: targetHost) { [weak self] _ in
             guard let self else { return }
             let left = max(0, (self.clearingByHost[key] ?? 1) - 1)
             self.clearingByHost[key] = left == 0 ? nil : left
@@ -2051,22 +2073,29 @@ final class Core: ObservableObject {
 
     func clear(keepQueue: Bool = false) {
         resetLocalState(keepQueue: keepQueue, clearAttached: false, note: "Context cleared. New conversation.")
+        resetAutoTitleIfNeeded(activeTabID, on: chatHost)
         sendNew(on: chatHost)
     }
 
     /// Startup host sync: updates which host Chief uses for the restored project without wiping its saved transcript.
     func syncChatHost(_ targetHost: String) {
+        let oldHost = chatHost
         chatHost = targetHost
+        switchTabsHost(from: oldHost, to: targetHost)
         syncConnected()
     }
 
     /// Switching project in the project selector clears the chat context and starts a fresh chat on that project's host.
     func switchProject(to targetHost: String, label projectLabel: String) {
         let oldHost = run?.runHost ?? chatHost
+        let oldTab = activeTabID
+        if !sameHost(oldHost, targetHost) {
+            chatHost = targetHost
+            switchTabsHost(from: oldHost, to: targetHost)
+        }
         resetLocalState(keepQueue: false, clearAttached: true, note: switchProjectNote(project: projectLabel, host: targetHost))
-        chatHost = targetHost
         syncConnected()
-        sendNew(on: oldHost)
+        sendNew(on: oldHost, tab: oldTab)
         if !sameHost(targetHost, oldHost) { sendNew(on: targetHost) }
     }
 
@@ -2075,7 +2104,7 @@ final class Core: ObservableObject {
         guard let r = run, !r.stopping else { return }
         r.stopping = true
         r.status = "Stopping"; r.thinking = false
-        executor.run("\(chief(on: r.runHost)) stop", on: r.runHost)
+        executor.run("\(chief(on: r.runHost, tab: r.tabID)) stop", on: r.runHost)
     }
 
     /// tellDone: a chat turn (all but Compact) takes the buttons pressed since the last one (acted) as chat.py's --done, kept
@@ -2088,7 +2117,10 @@ final class Core: ObservableObject {
     }
 
     private func start(_ r: Run, _ remote: String, tellDone: Bool = true, stdin: String) {
+        r.tabID = activeTabID
+        r.originHost = chatHost
         run = r
+        tabsRev &+= 1
         var remote = remote
         if tellDone && !doneSince.isEmpty {
             let bounded = Core.boundDone(doneSince)
@@ -2101,10 +2133,13 @@ final class Core: ObservableObject {
         log(.chief, name, .status, r.watch ? "watch: \(r.question)" : r.checkIn ? "check-in: \(r.question)" : "asked: \(r.question)")
         if !r.watch && !r.checkIn { voice.began(r) }
         proc = executor.stream(remote, on: r.runHost, stdin: stdin, mux: true, onReplace: { [weak self] p in
-            if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
-        }, onLine: { [weak self] l in self?.event(l, r) }, onFinish: { [weak self] result in
-            guard let self, self.run === r, !r.gotDone else { return }
-            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
+            guard let self else { return }
+            if r.tabID == self.activeTabID && self.run === r { self.proc = p }
+            else if let bg = self.tabStates[self.tabStateKey(r.tabID, on: r.originHost)], bg.run === r { bg.proc = p }
+            else if p.isRunning { p.terminate() }
+        }, onLine: { [weak self] l in self?.routeRunEvent(l, r) }, onFinish: { [weak self] result in
+            guard let self, !r.gotDone else { return }
+            self.routeRunLost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
@@ -2128,34 +2163,42 @@ final class Core: ObservableObject {
     /// and `send` streamed the same lines), so a refollow neither logs nor speaks anything twice.
     private func followTurn(_ r: Run, _ id: String) {
         r.seen = 0
-        proc = executor.stream("\(chief(on: r.runHost)) follow \(shellQuote(id))", on: r.runHost, mux: true, onReplace: { [weak self] p in
-            if self?.run === r { self?.proc = p } else if p.isRunning { p.terminate() }
+        proc = executor.stream("\(chief(on: r.runHost, tab: r.tabID)) follow \(shellQuote(id))", on: r.runHost, mux: true, onReplace: { [weak self] p in
+            guard let self else { return }
+            if r.tabID == self.activeTabID && self.run === r { self.proc = p }
+            else if let bg = self.tabStates[self.tabStateKey(r.tabID, on: r.originHost)], bg.run === r { bg.proc = p }
+            else if p.isRunning { p.terminate() }
         }, onLine: { [weak self] l in
             guard Core.turnLine(l) != nil else { return }  // counted as event() counts them
             r.seen += 1
             guard r.seen > r.applied else { return }
             r.refollows = 0  // something new: the connection works again
-            self?.event(l, r)
+            self?.routeRunEvent(l, r)
         }, onFinish: { [weak self] result in
-            guard let self, self.run === r, !r.gotDone else { return }
+            guard let self, !r.gotDone else { return }
             if result.exitCode == 3 {  // pruned, or cleared from another window: nothing to wait for
-                self.finish(r, ok: false, text: r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost)).")
+                let goneText = r.resumed ? "The reply that was running when Greenlight quit is gone." : "This reply is no longer on \(hostDisplayName(r.runHost))."
+                if r.tabID == self.activeTabID && self.run === r {
+                    self.finish(r, ok: false, text: goneText)
+                } else if let bg = self.tabStates[self.tabStateKey(r.tabID, on: r.originHost)], bg.run === r {
+                    self.finishBackgroundRun(r, in: bg, ok: false, text: goneText)
+                }
                 return
             }
-            self.lost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
+            self.routeRunLost(r, result.exitCode, stderrClass: Core.exitStderrClass(result.stderrTail, code: result.exitCode))
         })
     }
 
     /// A whole JSON object, as `follow` writes every line: a piece cut off by a drop (ssh hands over its last bytes at exit) or
     /// a stray line isn't one, so it isn't counted, and a refollow sends the line whole.
-    private static func turnLine(_ l: String) -> [String: Any]? {
+    static func turnLine(_ l: String) -> [String: Any]? {
         l.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
     /// The connection ended before the reply. Quitting: the turn goes on, and the next launch follows it. A dropped connection:
     /// the turn still runs on the host, so follow it again (five tries, backing off from refollowDelay: about a minute) before
     /// calling it lost; even then its id stays, so the next launch picks the reply up.
-    private func lost(_ r: Run, _ code: Int32, stderrClass: String) {
+    func lost(_ r: Run, _ code: Int32, stderrClass: String) {
         if Core.quitting { return }
         if let id = r.turnId, !r.stopping, r.refollows < 5 {
             let wait = Core.refollowDelay * Double(1 << r.refollows)
@@ -2255,7 +2298,7 @@ final class Core: ObservableObject {
         }
     }
 
-    private func event(_ l: String, _ r: Run) {
+    func event(_ l: String, _ r: Run) {
         guard run === r, let j = Core.turnLine(l) else { return }
         if j["e"] as? String != "turn" { r.applied += 1 }  // the turn's own lines, as `follow` sends them again (seen)
         guard let e = j["e"] as? String else { return }
@@ -2437,6 +2480,7 @@ final class Core: ObservableObject {
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
             q.host = r.runHost  // retain the asking host when this window later switches projects
+            q.tabID = r.tabID
             q.rows = st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
@@ -2472,6 +2516,7 @@ final class Core: ObservableObject {
         }
         run = nil
         tps = 0
+        tabsRev &+= 1
         if ok && !r.stopping && !r.watch && !r.checkIn {
             if let w = st.console {
                 let up = w == centerMark  // up leaves a draft where it is, so only keys since hold it
@@ -2621,6 +2666,7 @@ final class Core: ObservableObject {
             if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             syncAway(with: h)
+            syncTabs(with: h)
             return
         }
         setSeen(seen(h) + 1, h)
@@ -2629,6 +2675,14 @@ final class Core: ObservableObject {
         if j["away"] != nil {  // away hours changed on your phone, or on another Mac
             struct Line: Decodable { let away: SharedAway }
             if let l = try? JSONDecoder().decode(Line.self, from: d) { meetAway(l.away, from: h) }
+            return
+        }
+        if j["chat_tabs"] != nil || j["chat_tab_select"] != nil {  // chat tabs changed on your phone, another Mac, or by Chief
+            struct Line: Decodable { let chat_tabs: [ChatTabInfo]?; let chat_tab_select: ChatTabSelect? }
+            if let l = try? JSONDecoder().decode(Line.self, from: d) {
+                if let list = l.chat_tabs { meetTabs(list, from: h) }
+                if let sel = l.chat_tab_select { meetTabSelection(sel, from: h) }
+            }
             return
         }
         let mine = { (q: Question) in q.ping && sameHost(self.askedOn(q), h) }  // a line only touches the pings its own host sent

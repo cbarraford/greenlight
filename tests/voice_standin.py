@@ -40,10 +40,10 @@ class Voice:
         threading.Thread(target=self._run, daemon=True).start()
 
     def reset(self):
-        """`read`: what it was told to read aloud. `refuse`: turn the next caller away. `down`: the host can't reach it."""
+        """`read`: what it was told to read aloud. `switches`: tab switch notes sent mid-call. `refuse`: turn the next caller away. `down`: the host can't reach it."""
         self.hang_up()
         self._idle.wait(5)
-        self.read, self.refuse, self.down, self.asked, self.gemini, self.calls = [], False, False, 0, False, set()
+        self.read, self.switches, self.refuse, self.down, self.asked, self.gemini, self.calls = [], [], False, False, 0, False, set()
 
     def connect(self, provider):
         self.gemini, self.calls = provider.name == "Gemini", set()
@@ -124,14 +124,23 @@ class Voice:
             elif e["type"] == "session.start":
                 self._send(type="session.started")
             elif e["type"] == "session.instructions.append":
-                self.read.append(SAY.search(e["content"])[1])
-                for sound in (LOUD, bytes(48000)):  # then a second of silence
-                    self._send(type="session.output_audio.delta", delta=base64.b64encode(sound).decode())
+                m = SAY.search(e["content"])
+                if m:
+                    self.read.append(m[1])
+                    for sound in (LOUD, bytes(48000)):  # then a second of silence
+                        self._send(type="session.output_audio.delta", delta=base64.b64encode(sound).decode())
+                else:
+                    self.switches.append(e["content"])
 
     def _gemini(self, e):
         """It reads an answer only under a call that's still open, and closes the call at the last one."""
         if "setup" in e:
             self._send(setupComplete={})
+        if cc := e.get("clientContent"):
+            for t in cc.get("turns") or []:
+                for p in t.get("parts") or []:
+                    if txt := p.get("text"):
+                        self.switches.append(txt)
         for r in e.get("toolResponse", {}).get("functionResponses", []):
             if r["id"] not in self.calls:
                 continue

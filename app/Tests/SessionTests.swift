@@ -401,7 +401,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         w.layoutIfNeeded()
 
-        let sv = findScrollViews(view).first
+        let sv = findScrollViews(view).max(by: { $0.bounds.height < $1.bounds.height })
         let tallDocH = sv?.documentView?.bounds.height ?? 0
         let tallClipY = sv?.contentView.bounds.origin.y ?? 0
 
@@ -684,7 +684,7 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         RunLoop.main.run(until: Date().addingTimeInterval(0.35))
         w.layoutIfNeeded()
 
-        let sv = findScrollViews(view).first
+        let sv = findScrollViews(view).max(by: { $0.bounds.height < $1.bounds.height })
         let docH = sv?.documentView?.bounds.height ?? 0
         let visH = sv?.contentView.bounds.height ?? 0
         let maxY = max(0, docH - visH)

@@ -665,6 +665,8 @@ struct ChatView: View, Looked {
         VStack(spacing: 0) {
             header
             rule
+            ChatTabStrip(c: c)
+            rule
             ZStack(alignment: .top) {
             Group {  // settings cover the dashboard pane: App.settingsHost
             StageOr(v: c.voice) { StageView(v: c.voice, c: c) } chat: {

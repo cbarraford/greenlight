@@ -20,9 +20,9 @@ from pathlib import Path
 from typing import Any
 
 import auto
+import chat_tabs
 import decisions
 import phone_origin
-import _gl.paths as paths
 import _gl.state_io as state_io
 from chat_core.approvals import APPROVAL_TTL
 
@@ -36,6 +36,7 @@ START_GRACE = 10  # a turn whose runner isn't on file yet
 TIDY_SECS = 3  # a runner tidies up for about 0.1 s after its reply; nothing new is started until it's gone
 OVER = frozenset({"done", "failed"})
 BUSY = {"did": "busy", "why": "Chief is still on your last message."}
+GONE = {"did": "gone", "why": "That tab was closed."}
 LOST = "This reply stopped before it finished."
 STOPPED = "Stopped"  # chat.py's word for it, for a runner stopped before it could say so
 NOT_STARTED = {"did": "failed", "why": "Chief couldn't be started on the host."}
@@ -52,8 +53,19 @@ HALF = re.compile(r"\[[a-z]*\Z|(?:^|\n)[ \t]*`{0,3}(?:o|op|opt|opti|optio|option
 _tries: dict[str, int] = {}  # of an answer no model took
 
 
-def folder() -> Path:
-    return paths.state_path("chat-phone")
+def folder(tab_id: str | None = None) -> Path:
+    return chat_tabs.phone_dir(tab_id or chat_tabs.MAIN_ID)
+
+
+def _target_tab(tab_id: str | None) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate and resolve a mutating operation's target tab. None tab_id uses the host's first tab."""
+    if tab_id is not None:
+        if not chat_tabs.valid_id(tab_id):
+            raise ValueError("Unknown tab id.")
+        if not chat_tabs.has_tab(tab_id):
+            return None, dict(GONE)
+        return tab_id, None
+    return chat_tabs.resolve(None)[0], None
 
 
 def _whole(doc: Any) -> bool:
@@ -106,18 +118,20 @@ def _unspent(doc: dict[str, Any]) -> None:
 
 
 @contextlib.contextmanager
-def _thread() -> Iterator[dict[str, Any]]:
-    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, by?, about?, turn?, reply?, lost?, decided?, why?, stopped?, denied?}],
+def _thread(tab_id: str = chat_tabs.MAIN_ID) -> Iterator[dict[str, Any]]:
+    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, by?, about?, turn?, reply?, reply_at?, lost?, decided?, why?, stopped?, denied?}],
     "ids": [...], "denied": [...]}. A message being started holds the lock, so one still `starting` here was cut off by a restart."""
-    folder().mkdir(mode=0o700, parents=True, exist_ok=True)
-    f = folder() / "thread.json"
-    with state_io.file_lock(folder() / "thread.lock"):
+    root = folder(tab_id)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    f = root / "thread.json"
+    with state_io.file_lock(root / "thread.lock"):
         doc = _load(f)
         for m in doc["messages"]:
             if m.pop("starting", None):
                 m["lost"] = "unsure"
-            if m.get("turn") and not m.get("reply") and (r := read_turn(m["turn"]))["state"] in OVER:
+            if m.get("turn") and not m.get("reply") and (r := read_turn(m["turn"], tab_id))["state"] in OVER:
                 m["reply"] = r
+                m["reply_at"] = round(time.time(), 3)
         _unspent(doc)
         try:
             yield doc
@@ -129,23 +143,23 @@ def _thread() -> Iterator[dict[str, Any]]:
 
 # ---- a reply, from its turn's log
 
-def _log(tid: str) -> Path:
-    return folder() / "turns" / f"{tid}.jsonl"
+def _log(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> Path:
+    return folder(tab_id) / "turns" / f"{tid}.jsonl"
 
 
-def _stop_mark(tid: str) -> Path:
+def _stop_mark(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> Path:
     """There once stop() goes after this turn: a runner killed as it starts writes nothing, and its message may be forgotten (_unspent)."""
-    return _log(tid).with_suffix(".stopped")
+    return _log(tid, tab_id).with_suffix(".stopped")
 
 
-def _logs() -> set[Path]:
-    return set((folder() / "turns").glob("*.jsonl"))
+def _logs(tab_id: str = chat_tabs.MAIN_ID) -> set[Path]:
+    return set((folder(tab_id) / "turns").glob("*.jsonl"))
 
 
-def _alive(tid: str) -> bool:
+def _alive(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> bool:
     """chat.runner_alive, for this folder: chat.py fixes its own when it's imported."""
     try:
-        rec = json.loads(_log(tid).with_suffix(".json").read_text())
+        rec = json.loads(_log(tid, tab_id).with_suffix(".json").read_text())
         pid = int(rec["pid"])
         if rec.get("birth"):
             cur = auto.process_start(pid)
@@ -153,14 +167,14 @@ def _alive(tid: str) -> bool:
         return state_io.pid_alive(pid)
     except (OSError, ValueError, KeyError, TypeError):
         with contextlib.suppress(OSError):
-            return time.time() - _log(tid).stat().st_mtime < START_GRACE
+            return time.time() - _log(tid, tab_id).stat().st_mtime < START_GRACE
         return False
 
 
-def _events(tid: str) -> list[dict[str, Any]]:
+def _events(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> list[dict[str, Any]]:
     # ponytail: the whole log each time; keep an offset per turn if long verbose ones get slow
     try:
-        raw = _log(tid).read_bytes()
+        raw = _log(tid, tab_id).read_bytes()
     except OSError:
         return []
     out = []
@@ -184,14 +198,22 @@ def clean(text: str, live: bool = False) -> tuple[str, list[str]]:
     return re.sub(r"\n{3,}", "\n\n", words)[:MAX_REPLY], options
 
 
-def read_turn(tid: str) -> dict[str, Any]:
+def _is_alive(tid: str, tab_id: str) -> bool:
+    return _alive(tid) if tab_id == chat_tabs.MAIN_ID else _alive(tid, tab_id)
+
+
+def _is_running(doc: dict[str, Any], tab_id: str) -> bool:
+    return _running(doc) if tab_id == chat_tabs.MAIN_ID else _running(doc, tab_id)
+
+
+def read_turn(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> dict[str, Any]:
     """{turn, rev, state: running|done|failed, text, status, steps: [{title, ok}], options, approvals: [{id, tool, what, held}]}.
     `rev` grows with the log. What a command printed stays on the host."""
-    alive = _alive(tid)  # before the log: one that ends between the two is read once more, not called lost
+    alive = _is_alive(tid, tab_id)  # before the log: one that ends between the two is read once more, not called lost
     text, status, model, accepted, took, done = "", "", "", False, False, None
     steps: dict[str, dict[str, Any]] = {}
     items: list[dict[str, Any]] = []
-    events = _events(tid)
+    events = _events(tid, tab_id)
     for e in events:
         kind = e.get("e")
         took = took or kind in ("text", "step")
@@ -220,7 +242,7 @@ def read_turn(tid: str) -> dict[str, Any]:
     # "start" comes before the CLI is even launched. With no word on how it ended, a model may still be at it.
     took = took or bool(done and done.get("ok")) or done is None and not alive and bool(model)
     if done is None and not alive:
-        words, options = (STOPPED, []) if _stop_mark(tid).exists() else ("\n\n".join(p for p in (words, LOST) if p), options)
+        words, options = (STOPPED, []) if _stop_mark(tid, tab_id).exists() else ("\n\n".join(p for p in (words, LOST) if p), options)
     return {"turn": tid, "rev": len(events) + (state in OVER), "state": state, "text": words, "status": status if state == "running" else "",
             "steps": list(steps.values())[-MAX_STEPS:], "options": options, "approvals": items if done else [], "model": model, "accepted": accepted,
             "took": took}
@@ -230,37 +252,79 @@ def _public(r: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in r.items() if k not in OWN}
 
 
-def _shown(m: dict[str, Any]) -> dict[str, Any]:
-    r = m.get("reply") or (read_turn(m["turn"]) if m.get("turn") else None)
+def _shown(m: dict[str, Any], tab_id: str = chat_tabs.MAIN_ID) -> dict[str, Any]:
+    r = m.get("reply") or (read_turn(m["turn"], tab_id) if m.get("turn") else None)
     return {"id": m["id"], "kind": m["kind"], "text": m["text"], "at": m["at"], "about": m.get("about") or "", "lost": m.get("lost"), "decided": m.get("decided"),
             "why": m.get("why"), "reply": _public(r) if r else None}
 
 
-def thread() -> dict[str, Any]:
-    with _thread() as doc:
-        return {"messages": [_shown(m) for m in doc["messages"]]}
+def _tab_state(tab: dict[str, Any]) -> dict[str, Any]:
+    """Summary of one tab for the tab strip: running, asking (open options or pending approval), and latest finished reply_at."""
+    tid = str(tab["id"])
+    f = folder(tid) / "thread.json"
+    running, asking, reply_at = False, False, 0.0
+    if f.exists():
+        with _thread(tid) as doc:
+            running = _is_running(doc, tid)
+            last = doc["messages"][-1] if doc["messages"] else {}
+            r = last.get("reply") or {}
+            asking = _asking(doc, tid) or (r.get("state") == "done" and bool(r.get("options")) and not last.get("stopped"))
+            for m in reversed(doc["messages"]):
+                if m.get("reply"):
+                    raw_at = m.get("reply_at") or m.get("at") or 0
+                    reply_at = float(raw_at) if isinstance(raw_at, int | float) else 0.0
+                    break
+    return {"id": tid, "title": str(tab["title"]), "running": running, "asking": asking, "reply_at": reply_at}
+
+
+def thread(tab_id: str | None = None) -> dict[str, Any]:
+    tid, tabs = chat_tabs.resolve(tab_id)
+    sel, seq = chat_tabs.selection()
+    with _thread(tid) as doc:
+        msgs = [_shown(m, tid) for m in doc["messages"]]
+    return {"tab": tid, "tabs": [_tab_state(t) for t in tabs], "selected": sel, "select_seq": seq, "messages": msgs}
 
 
 def waiting() -> str | None:
-    """The message whose reply waits for you to allow something, if one does."""
-    if not (folder() / "thread.json").exists():  # looked at every few seconds, also on a host nobody chats with
-        return None
-    with _thread() as doc:
-        m = doc["messages"][-1] if doc["messages"] else {}
-        return str(m["id"]) if not m.get("decided") and any(not i["held"] for i in (m.get("reply") or {}).get("approvals") or []) else None
+    """The message whose reply waits for you to allow something, if one does (across all tabs)."""
+    for t in chat_tabs.load():
+        tid = str(t["id"])
+        if not (folder(tid) / "thread.json").exists():  # looked at every few seconds, also on a host nobody chats with
+            continue
+        with _thread(tid) as doc:
+            m = doc["messages"][-1] if doc["messages"] else {}
+            if not m.get("decided") and any(not i["held"] for i in (m.get("reply") or {}).get("approvals") or []):
+                mid = str(m["id"])
+                return mid if tid == chat_tabs.MAIN_ID else f"{tid}:{mid}"
+    return None
 
 
-def wait(tid: str, after: int, stopped: threading.Event, secs: float = 20) -> dict[str, Any] | None:
+def _turn_tab(tid: str, tab_id: str | None) -> str | None:
+    if tab_id is not None:
+        if not chat_tabs.valid_id(tab_id):
+            raise ValueError("Unknown tab id.")
+        return tab_id if _log(tid, tab_id).exists() else None
+    for t in chat_tabs.load():
+        cand = str(t["id"])
+        if _log(tid, cand).exists():
+            return cand
+    return None
+
+
+def wait(tid: str, after: int, stopped: threading.Event, secs: float = 20, tab_id: str | None = None) -> dict[str, Any] | None:
     """The turn once it's past `after`, or as it is when `secs` are up. None: no such turn (cleared, or too old)."""
+    owner = _turn_tab(tid, tab_id)
+    if owner is None:
+        return None
     end, was, looked = time.monotonic() + secs, -1, 0.0
     while True:
         try:
-            size, now = _log(tid).stat().st_size, time.monotonic()
+            size, now = _log(tid, owner).stat().st_size, time.monotonic()
         except FileNotFoundError:
             return None
         over = now >= end or stopped.is_set()
         if size != was or over or now - looked > 2:  # nothing is written when a runner dies, so look now and then
-            was, looked, r = size, now, read_turn(tid)
+            was, looked, r = size, now, read_turn(tid, owner)
             if r["rev"] > after or r["state"] in OVER or over:
                 return _public(r)
         stopped.wait(0.15)
@@ -268,15 +332,15 @@ def wait(tid: str, after: int, stopped: threading.Event, secs: float = 20) -> di
 
 # ---- what the phone does
 
-def _chat(*args: str) -> subprocess.Popen[str]:
-    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_ONLY"} | {"CHAT_DIR": str(folder()), phone_origin.ENV: "phone"}
+def _chat(*args: str, tab_id: str = chat_tabs.MAIN_ID) -> subprocess.Popen[str]:
+    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_ONLY"} | {"CHAT_DIR": str(folder(tab_id)), phone_origin.ENV: "phone"}
     return subprocess.Popen([sys.executable, str(CHAT), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
 
 
-def _spawn(body: str, args: list[str]) -> str:
+def _spawn(body: str, args: list[str], tab_id: str = chat_tabs.MAIN_ID) -> str:
     """Start a turn; its id. Its runner is a process of its own, which outlives `chat.py send` and this server."""
-    had = _logs()
-    p = _chat("send", *args)
+    had = _logs(tab_id)
+    p = _chat("send", *args, tab_id=tab_id)
     timed_out = threading.Event()
 
     def give_up() -> None:
@@ -299,20 +363,20 @@ def _spawn(body: str, args: list[str]) -> str:
     with contextlib.suppress(ValueError):
         if (first := json.loads(line)).get("e") == "turn":
             return str(first["id"])
-    if timed_out.is_set() or _logs() - had:
+    if timed_out.is_set() or _logs(tab_id) - had:
         raise TimeoutError("it didn't say whether it started")
     raise OSError("it gave no turn id")
 
 
-def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -> dict[str, Any]:
+def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str], tab_id: str = chat_tabs.MAIN_ID) -> dict[str, Any]:
     """Under the lock: write the message down, then start its turn. One that can't start is as if it was never sent."""
     denied = doc["denied"]
     doc["messages"] = [*doc["messages"], m | {"at": int(time.time()), "starting": True}][-KEEP:]
     doc["ids"] = [*doc["ids"], m["id"]][-KEEP_IDS:]
-    state_io.write_private_atomic(folder() / "thread.json", json.dumps(doc))  # dying after this line leaves it unsure, never sent twice
+    state_io.write_private_atomic(folder(tab_id) / "thread.json", json.dumps(doc))  # dying after this line leaves it unsure, never sent twice
     m = doc["messages"][-1]
     try:
-        m["turn"] = _spawn(body, [*args, *(["--done", "\n".join(denied)] if denied else [])])
+        m["turn"] = _spawn(body, [*args, *(["--done", "\n".join(denied)] if denied else [])], tab_id=tab_id)
         m["denied"], doc["denied"] = denied, []
     except TimeoutError:
         m["lost"] = "unsure"  # its runner may be going: never sent twice by itself
@@ -323,29 +387,29 @@ def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -
     return {"did": "sent"}
 
 
-def _tidied() -> None:
+def _tidied(tab_id: str = chat_tabs.MAIN_ID) -> None:
     """Give the runner of a reply that's in the moment it needs to go. Not under the lock: reading and Stop don't wait for this."""
-    if not (folder() / "thread.json").exists():
+    if not (folder(tab_id) / "thread.json").exists():
         return
-    with _thread() as doc:
+    with _thread(tab_id) as doc:
         turns = [m for m in doc["messages"][-3:] if m.get("turn")]
     end = time.monotonic() + TIDY_SECS
-    while all(m.get("reply") for m in turns) and any(_alive(m["turn"]) for m in turns) and time.monotonic() < end:
+    while all(m.get("reply") for m in turns) and any(_is_alive(m["turn"], tab_id) for m in turns) and time.monotonic() < end:
         time.sleep(0.02)
 
 
-def _running(doc: dict[str, Any]) -> bool:
+def _running(doc: dict[str, Any], tab_id: str = chat_tabs.MAIN_ID) -> bool:
     # _thread has just read each reply, so one without is still going, whatever its runner did since; and after its reply the runner tidies up (_tidied)
-    return any(m.get("turn") and (not m.get("reply") or _alive(m["turn"])) for m in doc["messages"][-3:])
+    return any(m.get("turn") and (not m.get("reply") or _is_alive(m["turn"], tab_id)) for m in doc["messages"][-3:])
 
 
-def _asking(doc: dict[str, Any]) -> bool:
+def _asking(doc: dict[str, Any], tab_id: str = chat_tabs.MAIN_ID) -> bool:
     """Whether the last reply waits for an OK that can still be given: a turn started now would take that away."""
     m = doc["messages"][-1] if doc["messages"] else {}
     if m.get("decided") or not any(not i["held"] for i in (m.get("reply") or {}).get("approvals") or []):
         return False
     try:
-        return time.time() - _log(m["turn"]).stat().st_mtime < APPROVAL_TTL
+        return time.time() - _log(m["turn"], tab_id).stat().st_mtime < APPROVAL_TTL
     except OSError:
         return False
 
@@ -355,16 +419,16 @@ PairedLock = Callable[[], contextlib.AbstractContextManager[PairedView]]
 
 
 @contextlib.contextmanager
-def _locked_thread(paired: PairedLock | None) -> Iterator[tuple[dict[str, Any], Container[str] | None, Container[str] | None]]:
+def _locked_thread(paired: PairedLock | None, tab_id: str = chat_tabs.MAIN_ID) -> Iterator[tuple[dict[str, Any], Container[str] | None, Container[str] | None]]:
     """Take phone.lock (SH) -> thread.lock (EX), snapshot paired sets, release phone.lock while holding thread.lock.
     Yields (doc, active_ids, known_ids) where active_ids checks callers and known_ids includes historical `was` ids."""
     if paired is None:
-        with _thread() as doc:
+        with _thread(tab_id) as doc:
             yield doc, None, None
         return
     with contextlib.ExitStack() as thread_stack:
         with paired() as val:
-            doc = thread_stack.enter_context(_thread())
+            doc = thread_stack.enter_context(_thread(tab_id))
             active, known = val if isinstance(val, tuple) else (val, val)
         yield doc, active, known
 
@@ -378,25 +442,37 @@ def _author_revoked(by: str, known: Container[str] | None) -> bool:
 
 
 def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None, by: str = "",
-         paired: PairedLock | None = None) -> dict[str, Any]:
+         paired: PairedLock | None = None, tab_id: str | None = None) -> dict[str, Any]:
     """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent;
     "revoked": `by` was unpaired before Chief could take it. `by`: the phone it's from, when `mid` doesn't start with it."""
-    _tidied()
-    with _locked_thread(paired) as (doc, active, _known):
+    tid, err = _target_tab(tab_id)
+    if err or tid is None:
+        return err or dict(GONE)
+    _tidied(tid)
+    first_msg = False
+    with _locked_thread(paired, tid) as (doc, active, _known):
         if mid in doc["ids"]:
             return {"did": "sent"}
         if active is not None and by not in active:
             return {"did": "revoked"}
-        if _running(doc) or kind == "answer" and _asking(doc):
+        if _is_running(doc, tid) or kind == "answer" and _asking(doc, tid):
             return dict(BUSY)
-        return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})}, body if body is not None else text, [])
+        first_msg = kind == "you" and not doc["messages"]
+        res = _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})},
+                     body if body is not None else text, [], tab_id=tid)
+    if first_msg and res.get("did") == "sent":
+        chat_tabs.rename(tid, text, auto=True)
+    return res
 
 
-def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
+def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", paired: PairedLock | None = None, tab_id: str | None = None) -> dict[str, Any]:
     """Allow or deny what Chief was refused in its reply to `asked`: exactly the calls the phone showed, once, for one more turn."""
+    tid, err = _target_tab(tab_id)
+    if err or tid is None:
+        return err or dict(GONE)
     if yes:
-        _tidied()
-    with _locked_thread(paired) as (doc, active, _known):
+        _tidied(tid)
+    with _locked_thread(paired, tid) as (doc, active, _known):
         if mid in doc["ids"]:
             return {"did": "sent"}
         if not _caller_ok(by, active):
@@ -405,7 +481,7 @@ def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", pai
         items = [i for i in (m.get("reply") or {}).get("approvals") or [] if not i["held"]]
         if m.get("id") != asked or m.get("decided") or not items or sorted(ids) != sorted(i["id"] for i in items):
             return {"did": "changed", "why": "Chief isn't waiting for that any more. Ask again if you still want it."}
-        if yes and _running(doc):
+        if yes and _is_running(doc, tid):
             return dict(BUSY)
         what = [i["what"] for i in items]
         m.pop("why", None)
@@ -418,15 +494,15 @@ def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", pai
         body = (f"(Greenlight, not typed by the user: they approved what your last turn was denied: {', '.join(f'`{w}`' for w in what)}. An approved command Greenlight "
                 "has already run for you, its output below; any other approved call is allowed for this turn only: make it now as it was. Then carry on with what they asked.)")
         model = ["--model", m["reply"]["model"]] if m["reply"].get("model") else []
-        res = _start(doc, {"id": mid, "kind": "allowed", "text": "\n".join(what)}, body, ["--approve", ",".join(ids), *model])
+        res = _start(doc, {"id": mid, "kind": "allowed", "text": "\n".join(what)}, body, ["--approve", ",".join(ids), *model], tab_id=tid)
         if res["did"] == "failed":
             del m["decided"]
         return res
 
 
-def _quick(cmd: str) -> bool:
+def _quick(cmd: str, tab_id: str = chat_tabs.MAIN_ID) -> bool:
     """Run one of chat.py's commands that isn't a turn. False: it didn't do it."""
-    with _chat(cmd) as p:
+    with _chat(cmd, tab_id=tab_id) as p:
         try:
             p.communicate(timeout=START_SECS)
         except subprocess.TimeoutExpired:
@@ -434,11 +510,11 @@ def _quick(cmd: str) -> bool:
     return p.returncode == 0
 
 
-def _worker(doc: dict[str, Any]) -> str | None:
+def _worker(doc: dict[str, Any], tab_id: str = chat_tabs.MAIN_ID) -> str | None:
     """The phone Chief is working for: the one that sent the last message, or allowed it, until its turn is over or was stopped.
     One that never said whether it started (`lost`) may be going too."""
     m = doc["messages"][-1] if doc["messages"] else {}
-    if not m or m.get("stopped") or m.get("reply") and not _alive(m["turn"]):
+    if not m or m.get("stopped") or m.get("reply") and not _is_alive(m["turn"], tab_id):
         return None
     if by := m.get("by"):
         return str(by)
@@ -451,25 +527,25 @@ def _worker(doc: dict[str, Any]) -> str | None:
     return None
 
 
-def worker() -> str | None:
-    if not (folder() / "thread.lock").exists() and not (folder() / "thread.json").exists():
+def worker(tab_id: str = chat_tabs.MAIN_ID) -> str | None:
+    if not (folder(tab_id) / "thread.lock").exists() and not (folder(tab_id) / "thread.json").exists():
         return None
-    with _thread() as doc:
-        return _worker(doc)
+    with _thread(tab_id) as doc:
+        return _worker(doc, tab_id)
 
 
-def _cancelled(tid: str) -> bool:
+def _cancelled(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> bool:
     try:
-        active = json.loads((folder() / "turn.active").read_text())
+        active = json.loads((folder(tab_id) / "turn.active").read_text())
         return active.get("turn") == tid and bool(active.get("cancelled"))
     except (OSError, ValueError):
         return False
 
 
-def _kill_booting(tid: str) -> bool:
+def _kill_booting(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> bool:
     """Signal a runner's own process group only after verifying pid, birth time, and group leader identity."""
     try:
-        rec = json.loads(_log(tid).with_suffix(".json").read_text())
+        rec = json.loads(_log(tid, tab_id).with_suffix(".json").read_text())
         pid, birth = int(rec["pid"]), rec.get("birth")
         if pid <= 0 or not birth:
             return False
@@ -488,25 +564,29 @@ def _kill_booting(tid: str) -> bool:
     return True
 
 
-def _stop_turn(tid: str) -> bool:
+def _stop_turn(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> bool:
     """Ensure a runner that was still booting before chat.py wrote turn.active is stopped. False: still live and not cancelled."""
-    if not _alive(tid) or any(e.get("e") == "done" for e in _events(tid)) or _cancelled(tid):
+    if not _is_alive(tid, tab_id) or any(e.get("e") == "done" for e in _events(tid, tab_id)) or _cancelled(tid, tab_id):
         return True
-    if not _events(tid):
-        killed = _kill_booting(tid)
-        if not _events(tid):
+    if not _events(tid, tab_id):
+        killed = _kill_booting(tid, tab_id)
+        if not _events(tid, tab_id):
             return killed
-    return _quick("stop")  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
+    return _quick("stop", tab_id=tab_id)  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
 
 
-def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
+def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", paired: PairedLock | None = None,
+         tab_id: str | None = None) -> dict[str, Any]:
     """Stop the last message's reply. `of`: only if that message goes by one of these ids. `only`: just what this phone started."""
-    with _locked_thread(paired) as (doc, active, known):  # held throughout, or this could stop a turn that started meanwhile
+    tid, err = _target_tab(tab_id)
+    if err or tid is None:
+        return err or dict(GONE)
+    with _locked_thread(paired, tid) as (doc, active, known):  # held throughout, or this could stop a turn that started meanwhile
         if not _caller_ok(by, active):
             return {"did": "revoked"}
         if of and (not doc["messages"] or doc["messages"][-1]["id"] not in of):
             return {"did": "stopped"}
-        w = _worker(doc)
+        w = _worker(doc, tid)
         if only is not None and w != only:
             return {"did": "stopped"}  # it ended by itself
         worker_revoked = _author_revoked(w or "", known)
@@ -514,14 +594,14 @@ def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", pai
         turn = last["turn"] if last.get("turn") and not last.get("reply") else None
         if turn:
             with contextlib.suppress(OSError):  # before it's killed: a phone that follows it reads how it ended without a lock
-                _stop_mark(turn).touch(mode=0o600)
+                _stop_mark(turn, tid).touch(mode=0o600)
         ok = False
         try:
-            ok = _quick("stop") and (not turn or _stop_turn(turn))
+            ok = _quick("stop", tab_id=tid) and (not turn or _stop_turn(turn, tid))
         finally:
-            if not ok and turn and not last.get("stopped") and _alive(turn):  # it goes on, and may yet end some other way
+            if not ok and turn and not last.get("stopped") and _is_alive(turn, tid):  # it goes on, and may yet end some other way
                 with contextlib.suppress(OSError):
-                    _stop_mark(turn).unlink()
+                    _stop_mark(turn, tid).unlink()
         if not ok:
             return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         for m in doc["messages"][-1:]:
@@ -533,15 +613,18 @@ def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", pai
     return {"did": "stopped"}
 
 
-def clear(*, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
+def clear(*, by: str = "", paired: PairedLock | None = None, tab_id: str | None = None) -> dict[str, Any]:
     """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
-    _tidied()
-    with _locked_thread(paired) as (doc, active, known):
+    tid, err = _target_tab(tab_id)
+    if err or tid is None:
+        return err or dict(GONE)
+    _tidied(tid)
+    with _locked_thread(paired, tid) as (doc, active, known):
         if not _caller_ok(by, active):
             return {"did": "revoked"}
-        if _running(doc):  # its log goes, and with it whether a model has the answer it carries
+        if _is_running(doc, tid):  # its log goes, and with it whether a model has the answer it carries
             return dict(BUSY)
-        if not _quick("new"):
+        if not _quick("new", tab_id=tid):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:
             if m["kind"] == "answer" and m.get("reply") and not m["reply"]["took"]:
@@ -550,14 +633,15 @@ def clear(*, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
                 elif m["id"] not in doc["stopped_untaken"]:
                     doc["stopped_untaken"] = [*doc["stopped_untaken"], m["id"]][-KEEP_IDS:]
         doc["messages"], doc["denied"] = [], []
+    chat_tabs.reset_auto_title(tid)
     return {"did": "cleared"}
 
 
 # ---- answers Chief acts on
 
-def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None) -> bool | None:
+def _heard(mid: str, tab_id: str = chat_tabs.MAIN_ID, *, by: str = "", paired: PairedLock | None = None) -> bool | None:
     """Whether an answer sent before got to a model. None: not known yet. One that didn't is forgotten, to be sent again."""
-    with _locked_thread(paired) as (doc, _active, known):
+    with _locked_thread(paired, tab_id) as (doc, _active, known):
         m: dict[str, Any] = next((m for m in doc["messages"] if m["id"] == mid), {})
         if not m.get("turn"):
             if mid in doc["stopped_untaken"] and _author_revoked(by, known):
@@ -565,7 +649,7 @@ def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None) -> bool 
                 _forget(doc, mid)
                 return False
             return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
-        r = m.get("reply") or read_turn(m["turn"])
+        r = m.get("reply") or read_turn(m["turn"], tab_id)
         if r["state"] == "running":
             return None
         if r["took"]:
@@ -595,14 +679,15 @@ def relay(paired: PairedLock) -> None:
     live = bool(r.get("answer") and not r.get("undone"))
     reopen = False
     if live:
+        tid = chat_tabs.resolve(None)[0]
         mid = f"answer-{r['id']}-{r['answered_ns']}"
         by = str(r.get("device") or "")
-        heard = _heard(mid, by=by, paired=paired)
+        heard = _heard(mid, tid, by=by, paired=paired)
         if heard is None:
             return
         if heard is False:
             body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
-            did = send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=by, paired=paired)["did"]
+            did = send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=by, paired=paired, tab_id=tid)["did"]
             if did == "failed":
                 raise OSError("Chief couldn't be started")
             if did != "revoked":

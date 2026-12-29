@@ -2133,4 +2133,36 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(third.hosts[0].trouble == .unpaired && third.runwayTracks.isEmpty)
         #expect(known.last(RunwayPage.self, "runway", revHost) == nil)
     }
+
+    @Test func chiefChatTabsAPIAddListAndClose() async throws {
+        let srv = try LocalHTTP { req in
+            if req.method == "POST", req.path == "/v1/chief/tabs" {
+                return .json(200, #"{"did":"created","tab":{"id":"tab-1","title":"Tab 2"},"tabs":[{"id":"main","title":"Main"},{"id":"tab-1","title":"Tab 2"}]}"#)
+            }
+            if req.method == "DELETE", req.path == "/v1/chief/tabs/tab-1" {
+                return .json(200, #"{"did":"closed","tabs":[{"id":"main","title":"Main"}]}"#)
+            }
+            if req.path.hasPrefix("/v1/chief") {
+                return .json(200, #"{"tab":"tab-1","selected":"tab-1","select_seq":2,"tabs":[{"id":"main","title":"Main","running":true,"asking":false,"reply_at":0},{"id":"tab-1","title":"Tab 2","running":false,"asking":true,"reply_at":123.5}],"messages":[]}"#)
+            }
+            return .json(200, #"{"questions":[]}"#)
+        }
+        defer { srv.stop() }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+
+        let created = try await API.addChatTab(host)
+        #expect(created.tab.id == "tab-1" && created.tabs.map(\.id) == ["main", "tab-1"])
+
+        let got = try #require(try await API.chief(host, tab: "tab-1", etag: nil))
+        #expect(got.0.tab == "tab-1" && got.0.selected == "tab-1" && got.0.select_seq == 2 && got.0.tabs?.count == 2)
+        #expect(got.0.tabs?[0].running == true && got.0.tabs?[1].asking == true && got.0.tabs?[1].reply_at == 123.5)
+
+        let remaining = try await API.closeChatTab(host, "tab-1")
+        #expect(remaining.map(\.id) == ["main"])
+
+        let s1 = Saying.next("Hi", after: nil, tab: "tab-1")
+        let s2 = Saying.next("Hi", after: s1, tab: "tab-1")
+        let s3 = Saying.next("Hi", after: s1, tab: "main")
+        #expect(s1.id == s2.id && s1.id != s3.id)
+    }
 }
