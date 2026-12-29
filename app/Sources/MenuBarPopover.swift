@@ -122,22 +122,50 @@ func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) 
     return (type ? "Answer…" : "Open", type ? .inbox(q.id) : (q.about.map { .open($0) } ?? .inbox(q.id)))
 }
 
-/// Whether the Glance can truthfully show the "Nothing needs you" view (no pending Desk round, waiting prompt, or needs/blocked chips).
+/// Status line shown instead of "All clear" when the Desk is `.clear` yet Needs or Blocked chips are non-zero.
+struct GlanceAttentionLine: Equatable { let glyph: String; let line: String; let detail: String; let crashed: Bool }
+func glanceAttentionLine(counts: GlanceCounts) -> GlanceAttentionLine? {
+    if counts.blocked > 0 && counts.needs > 0 {
+        return GlanceAttentionLine(glyph: "crashed-fill", line: "\(counts.needs) need you · \(counts.blocked) blocked",
+                                   detail: "Open Greenlight Center to review blocked and waiting workspaces.", crashed: true)
+    }
+    if counts.blocked > 0 {
+        let noun = counts.blocked == 1 ? "workspace is" : "workspaces are"
+        return GlanceAttentionLine(glyph: "crashed-fill", line: "\(counts.blocked) \(noun) blocked",
+                                   detail: "Open Greenlight Center to check what stopped.", crashed: true)
+    }
+    if counts.needs > 0 {
+        let noun = counts.needs == 1 ? "workspace needs" : "workspaces need"
+        return GlanceAttentionLine(glyph: "needs-fill", line: "\(counts.needs) \(noun) you",
+                                   detail: "Open Greenlight Center to review what needs you.", crashed: false)
+    }
+    return nil
+}
+
+/// Whether the Glance can truthfully show the quiet/connecting view (no pending Desk round, waiting prompt, or needs/blocked chips).
 func glanceShowsQuiet(desk: DeskStatus, prompt: GlancePrompt?, counts: GlanceCounts) -> Bool {
-    desk.state == .clear && prompt == nil && counts.needs == 0 && counts.blocked == 0
+    desk.state == .clear && prompt == nil && glanceAttentionLine(counts: counts) == nil
 }
 
-/// Subtitle under "Nothing needs you": never promises an alert when Quiet, away hours, or an unconfirmed machine restricts it.
-func glanceQuietSubtitle(quiet: Bool, awayUntil: String?, connecting: [String]) -> String {
-    if quiet { return "Quiet is on, so I’ll hold notifications in the inbox." }
-    if !connecting.isEmpty { return "Waiting for \(glanceNames(connecting)) to answer before I can promise quiet." }
-    if let away = awayUntil { return "Away hours until \(away) — only urgent alerts will break in." }
-    return "You’ll hear from me if that changes."
+/// Headline and subtitle for the quiet/connecting view: never says "Nothing needs you" while a machine hasn't answered,
+/// and never promises an alert under Quiet or away hours.
+func glanceQuietCopy(quiet: Bool, awayUntil: String?, connecting: [String]) -> (title: String, subtitle: String) {
+    if !connecting.isEmpty {
+        let names = glanceNames(connecting)
+        let tail = quiet
+            ? "Waiting for \(names) to answer. Quiet is on, so notifications stay in the inbox."
+            : "Waiting for \(names) to answer before I can promise quiet."
+        return ("Still connecting", tail)
+    }
+    if quiet { return ("Nothing needs you", "Quiet is on, so I’ll hold notifications in the inbox.") }
+    if let away = awayUntil { return ("Nothing needs you", "Away hours until \(away). Only always-interrupt alerts can break in.") }
+    return ("Nothing needs you", "You’ll hear from me if that changes.")
 }
 
-/// Large option lists or long questions scroll inside a bounded container so answers and controls never clip offscreen.
+/// Large option lists or long/multi-line questions scroll inside a bounded container so answers and controls never clip offscreen.
 func glanceQuestionScrolls(_ q: Question) -> Bool {
     q.options.count > 4 || q.label.1.count > 400
+        || q.label.1.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count > 12
 }
 
 /// Machines in a sentence: "one", "one and two", "one, two and three".
@@ -215,7 +243,9 @@ struct GlanceView: View {
             if let q = topQuestion { question(q, more: visibleWaiting.filter { $0.id != q.id }.count) }
             if !g.lost.isEmpty { cantSee }
             else if topQuestion == nil {
-                if glanceShowsQuiet(desk: g.desk, prompt: g.prompt, counts: g.counts) { allQuiet } else { deskLine }
+                if g.desk.state != .clear || g.prompt != nil { deskLine }
+                else if let note = glanceAttentionLine(counts: g.counts) { attentionLine(note) }
+                else { allQuiet }
             }
             strip
             if topQuestion == nil {
@@ -234,8 +264,9 @@ struct GlanceView: View {
     // MARK: the promise: nothing needs you, or why greenlight can't say so
 
     var allQuiet: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s8) {
-            headline("Nothing needs you", glanceQuietSubtitle(quiet: c.quiet, awayUntil: g.desk.awayUntil, connecting: g.connecting.map(\.name)))
+        let copy = glanceQuietCopy(quiet: c.quiet, awayUntil: g.desk.awayUntil, connecting: g.connecting.map(\.name))
+        return VStack(alignment: .leading, spacing: DS.Space.s8) {
+            headline(copy.title, copy.subtitle)
             VStack(alignment: .leading, spacing: 0) {
                 let n = Core.outboxHosts.count
                 if g.connecting.isEmpty {
@@ -246,7 +277,24 @@ struct GlanceView: View {
                 }
                 proof("done-fill", "Handled without you today", "\(c.handledToday)")
             }
-        }.accessibilityElement(children: .contain).accessibilityLabel("Nothing needs you")
+        }
+        .background(UITestTag(id: g.connecting.isEmpty ? "glance:quiet" : "glance:connecting"))
+        .accessibilityElement(children: .contain).accessibilityLabel(copy.title)
+    }
+
+    private func attentionLine(_ note: GlanceAttentionLine) -> some View {
+        HStack(spacing: DS.Space.s8) {
+            Image(ds: note.glyph, size: 12).foregroundColor(note.crashed ? StatusInk.crashed : StatusInk.needs).accessibilityHidden(true)
+            Text(note.line)
+                .font(ds(DS.TypeRole.label).monospacedDigit()).fontWeight(.semibold)
+                .foregroundColor(fg).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)
+        .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(note.crashed ? DS.Palette.statusCrashedBg : DS.Palette.statusNeedsBg, dark: isDark)))
+        .background(UITestTag(id: "glance:attention"))
+        .help(note.detail)
+        .accessibilityElement(children: .combine).accessibilityLabel("\(note.line). \(note.detail)")
     }
 
     var cantSee: some View {
@@ -380,23 +428,13 @@ struct GlanceView: View {
             if glanceQuestionScrolls(q) {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: DS.Space.s8) {
-                        Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
-                        if let s = q.suggest {
-                            Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
-                                .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
-                        }
-                        ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
-                            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
-                        }
+                        questionBody(q, said, lineLimit: nil)
+                        answerChips(q, opts)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(height: 240)
                 HStack(spacing: DS.Space.s8) { questionTrailing(q) }
             } else {
-                Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(14).fixedSize(horizontal: false, vertical: true)
-                if let s = q.suggest {
-                    Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
-                        .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
-                }
+                questionBody(q, said, lineLimit: 14)
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: DS.Space.s8) { answers(q, opts) }
                     VStack(alignment: .leading, spacing: DS.Space.s8) { answers(q, opts) }
@@ -431,10 +469,23 @@ struct GlanceView: View {
         }.accessibilityElement(children: .contain).accessibilityLabel("Waiting agent prompt")
     }
 
-    @ViewBuilder func answers(_ q: Question, _ opts: [String]) -> some View {
-        ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
-            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
+    @ViewBuilder private func questionBody(_ q: Question, _ said: String, lineLimit: Int?) -> some View {
+        Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(lineLimit).fixedSize(horizontal: false, vertical: true)
+        if let s = q.suggest {
+            Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
+                .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    @ViewBuilder private func answerChips(_ q: Question, _ opts: [String]) -> some View {
+        ForEach(Array(opts.enumerated()), id: \.offset) { idx, o in
+            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
+                .background(UITestTag(id: "glance:ans:\(idx)"))
+        }
+    }
+
+    @ViewBuilder func answers(_ q: Question, _ opts: [String]) -> some View {
+        answerChips(q, opts)
         questionTrailing(q)
     }
 

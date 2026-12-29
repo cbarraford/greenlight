@@ -126,17 +126,31 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           && !glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(needs: 1))
           && !glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(blocked: 1))
           && !glanceShowsQuiet(desk: .empty, prompt: GlancePrompt(name: "w", mr: nil, text: "?", idleHours: nil), counts: GlanceCounts()))
-    check("glance quiet subtitle: never promises an alert under Quiet, away hours, or unconfirmed hosts",
-          glanceQuietSubtitle(quiet: false, awayUntil: nil, connecting: []) == "You’ll hear from me if that changes."
-          && glanceQuietSubtitle(quiet: true, awayUntil: nil, connecting: []).contains("Quiet is on")
-          && !glanceQuietSubtitle(quiet: true, awayUntil: nil, connecting: []).contains("You’ll hear")
-          && glanceQuietSubtitle(quiet: false, awayUntil: "09:00", connecting: []).contains("09:00")
-          && glanceQuietSubtitle(quiet: false, awayUntil: nil, connecting: ["mini"]).contains("mini"))
+    let attBlocked = glanceAttentionLine(counts: GlanceCounts(blocked: 1))
+    let attNeeds = glanceAttentionLine(counts: GlanceCounts(needs: 2))
+    let attBoth = glanceAttentionLine(counts: GlanceCounts(needs: 1, blocked: 2))
+    check("glance attention line: replaces 'All clear' with concrete blocked/needs wording when Desk is clear",
+          glanceAttentionLine(counts: GlanceCounts(working: 3)) == nil
+          && attBlocked?.line == "1 workspace is blocked" && attBlocked?.crashed == true
+          && attNeeds?.line == "2 workspaces need you" && attNeeds?.crashed == false
+          && attBoth?.line == "1 need you · 2 blocked" && attBoth?.crashed == true)
+    let qNormal = glanceQuietCopy(quiet: false, awayUntil: nil, connecting: [])
+    let qQuiet = glanceQuietCopy(quiet: true, awayUntil: nil, connecting: [])
+    let qAway = glanceQuietCopy(quiet: false, awayUntil: "09:00", connecting: [])
+    let qConn = glanceQuietCopy(quiet: false, awayUntil: nil, connecting: ["mini"])
+    let qConnQuiet = glanceQuietCopy(quiet: true, awayUntil: nil, connecting: ["mini"])
+    check("glance quiet copy: never says 'Nothing needs you' while connecting and never promises alerts under Quiet/away",
+          qNormal.title == "Nothing needs you" && qNormal.subtitle == "You’ll hear from me if that changes."
+          && qQuiet.title == "Nothing needs you" && qQuiet.subtitle.contains("Quiet is on") && !qQuiet.subtitle.contains("You’ll hear")
+          && qAway.title == "Nothing needs you" && qAway.subtitle.contains("09:00") && qAway.subtitle.contains("always-interrupt")
+          && qConn.title == "Still connecting" && qConn.subtitle.contains("mini")
+          && qConnQuiet.title == "Still connecting" && qConnQuiet.subtitle.contains("mini") && qConnQuiet.subtitle.contains("Quiet is on"))
     let qScrollOpts = Question(text: "Pick one", options: (1...8).map { "Option \($0)" }, ping: true, key: "ws-1")
     let qScrollText = Question(text: String(repeating: "Long context line. ", count: 30), options: ["Yes", "No"], ping: true, key: "ws-1")
-    check("glance question scrolling: flat for <=4 short options, bounded scroll for >4 options or long text",
+    let qScrollLines = Question(text: (1...14).map { "L\($0)" }.joined(separator: "\n"), options: ["Yes", "No"], ping: true, key: "ws-1")
+    check("glance question scrolling: flat for <=4 short options, bounded scroll for >4 options, long text, or >12 lines",
           !glanceQuestionScrolls(qShort) && !glanceQuestionScrolls(qMany)
-          && glanceQuestionScrolls(qScrollOpts) && glanceQuestionScrolls(qScrollText))
+          && glanceQuestionScrolls(qScrollOpts) && glanceQuestionScrolls(qScrollText) && glanceQuestionScrolls(qScrollLines))
 
     let t1 = Date(timeIntervalSince1970: 1_000_000)
     func gone(_ name: String, _ n: Int) -> LostHost { LostHost(key: name, name: name, since: t1, working: n) }
@@ -216,9 +230,23 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
         check("glance render: open in \(from), flipped to \(to), it draws as one opened in \(to) (\(n) pixels differ)", n == 0)
     }
 
-    // Large option set + long question stays bounded so answers and bottom controls remain reachable on small displays
+    // Blocked-only workspace with .clear desk renders attention banner (never "All clear" or "Nothing needs you")
     let savedQuestions = c.questions
-    defer { c.questions = savedQuestions }
+    defer { c.questions = savedQuestions; g.picked = nil; g.update(pucks: [], asked: []) }
+    g.picked = nil
+    c.questions = []
+    g.update(pucks: [["name": "ws-boom", "state": "crashed"]], asked: [])
+    let attHost = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
+    let attWin = NSWindow(contentRect: NSRect(origin: .zero, size: attHost.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+    attWin.contentView = attHost
+    attHost.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date() + 0.1)
+    let hasAttTag = UITestServer.firstView(in: attWin, where: { $0.identifier?.rawValue == "glance:attention" }) != nil
+    let hasQuietTag = UITestServer.firstView(in: attWin, where: { $0.identifier?.rawValue == "glance:quiet" }) != nil
+    attWin.contentView = nil
+    check("glance render: blocked workspace with clear desk renders glance:attention instead of quiet/All clear", hasAttTag && !hasQuietTag)
+
+    // Large option set + long question stays bounded so answers and bottom controls remain reachable on small displays
+    g.update(pucks: [], asked: [])
     let bigQ = Question(text: String(repeating: "Should we migrate this service right now?\n", count: 16),
                         options: (1...20).map { "Choice \($0)" }, ping: true, key: "ws-big")
     c.questions = [bigQ]
@@ -226,6 +254,5 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
     let bigHost = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
     let bigHeight = bigHost.fittingSize.height
     check("glance render: 20-option long question stays bounded in height (\(Int(bigHeight))pt)", bigHeight >= 300 && bigHeight <= 680)
-    g.picked = nil
 }
 
