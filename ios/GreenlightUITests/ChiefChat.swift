@@ -301,8 +301,14 @@ import XCTest
         func turn(_ from: String, to: String) throws {
             app.buttons["Host: \(from)"].tap()
             let choice = app.buttons[to]
-            try until("the host menu can be tapped") { choice.exists && choice.isHittable }
-            choice.tap()
+            // A hosted simulator can give an open menu's row no hit point, however long this waits, though its frame is right. So tap the frame, once it is still.
+            var spot = CGRect.null
+            try until("the host menu is open and still") {
+                let last = spot
+                spot = choice.exists ? choice.frame : .null
+                return !spot.isEmpty && spot == last
+            }
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: spot.midX, dy: spot.midY)).tap()
             see(app.buttons["Host: \(to)"])
         }
         see(app.buttons["Host: studio"])
