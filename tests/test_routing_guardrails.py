@@ -1679,3 +1679,96 @@ def test_fast_samples_accumulate_cpu_without_counting_sleep(watch, monkeypatch):
         job["cpu"]["2"] = cpu
         assert not guardrails.watchdog([_working()], {}, OPTS_W, now=t)
     assert guardrails._load_watch()["id-ws"]["changed"] == 1002
+
+
+def test_job_progress_ignores_launch_shell_wrappers_only():
+    # Single-child bare-shell wrapper between pane root and harness is ignored
+    kids = {10: [(11, "0:00.05", "/bin/bash -lic cd -- /wt || exit 1; claude --go")],
+            11: [(12, "0:02.00", "claude --go")]}
+    assert guardrails._job_progress(10, "claude", kids) == {"cpu": {}, "waits": []}
+    # A subshell spawned under the harness is still counted as a running job
+    kids[12] = [(13, "0:00.10", "/bin/bash -c sleep 60")]
+    assert guardrails._job_progress(10, "claude", kids) == {"cpu": {"13": 0}, "waits": []}
+    # A wrapper shell with a sibling child alongside the harness fails closed (not ignored)
+    sibling = {10: [(11, "0:00.05", "/bin/zsh -lic cd -- /wt; claude")],
+               11: [(12, "0:02.00", "claude"), (13, "0:00.01", "sleep 60")]}
+    assert "11" in guardrails._job_progress(10, "claude", sibling)["cpu"]
+    # A wrapper shell that does not reach the expected harness is not ignored
+    no_agent = {10: [(11, "0:00.05", "/bin/bash -lic sleep 60")], 11: [(12, "0:00.01", "sleep 60")]}
+    assert guardrails._job_progress(10, "claude", no_agent) == {"cpu": {"11": 0, "12": 0}, "waits": []}
+
+
+_WRAPPER_SHELLS = [
+    c for c in (("/bin/bash", ".bashrc", ""), ("/bin/zsh", ".zshrc", "trap ':' EXIT\n"))
+    if os.path.exists(c[0])
+]
+
+
+@pytest.mark.parametrize(("shell", "rc_name", "rc_body"), _WRAPPER_SHELLS)
+def test_real_launch_stall_retries_with_wrapper_shell(gl_home, tmp_path, monkeypatch, shell, rc_name, rc_body):
+    import secrets
+    import shutil
+    import fullsend
+    import yolo
+
+    sleep_bin = shutil.which("sleep")
+    assert shutil.which("tmux") and sleep_bin, "requires tmux and sleep"
+    sock = f"gl-test-wd-{os.getpid()}-{secrets.token_hex(3)}"
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / rc_name).write_text(rc_body)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_claude = bindir / "claude"
+    fake_claude.symlink_to(sleep_bin)
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "init", "-q", "-b", "ws", str(wt)], check=True)
+    (wt / "a").write_text("1\n")
+    subprocess.run(["git", "-C", str(wt), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "init"], check=True)
+    (wt / "a").write_text("uncommitted\n")
+    (wt / "new").write_text("untracked\n")
+    for k, v in {"HOME": str(home), "ZDOTDIR": str(home), "SHELL": shell,
+                 "PATH": f"{bindir}:{os.environ.get('PATH', '')}"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(ade_basement, "outside", lambda _path: None)
+    monkeypatch.setattr(ade_basement, "_wait_trust_prompt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ade_basement.last_agent, "note", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ade_basement.harness, "interactive", lambda *_a, **_kw: [str(fake_claude), "300"])
+    monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"], "ade": "basement"})
+    monkeypatch.setattr(yolo, "on", lambda *_: True)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_kw: "")
+    try:
+        term = ade_basement.launch(str(wt), "claude", "do it")["terminal"]
+        wid = next(t["worktreeId"] for t in greenlight.orca("terminal", "list", "--limit", "100")["terminals"]
+                   if t.get("handle") == term["handle"])
+        r = row("ws", path=str(wt)) | {"id": wid, "card": "ws"}
+        fullsend.set_member(str(wt), "ws", "ws", True, wid=wid, branch="ws")
+        sig = orchestrate.sig(r)
+        assignment = orchestrate.record_dispatch(r, sig)
+        monkeypatch.setattr(orchestrate, "LAST_LAUNCH", dict(term))
+        assert orchestrate.record_dispatch(r, sig, "claude", expected=assignment)
+        w = {**r, "agent": {"state": "working", "type": "claude", "pane_key": term["handle"], "last": ""},
+             "next": {**r["next"], "owner": "working"}, "_base_next": {"owner": "agent"}}
+        deadline = time.monotonic() + 10
+        card = ws_state.load("ws")
+        job = None
+        while time.monotonic() < deadline:
+            job = guardrails._read_job(w, card, term | {"worktreeId": wid}, {})
+            if job and ade_basement._runs_harness(job["root"], "claude"):
+                job = guardrails._read_job(w, card, term | {"worktreeId": wid}, {})
+                break
+            time.sleep(0.1)
+        assert job and ade_basement._runs_harness(job["root"], "claude")
+        if rc_body:
+            assert guardrails._launch_wrappers(job["root"], "claude", guardrails._jobs())
+        assert job["cpu"] == {} and job["waits"] == [], job
+        t0 = time.time()
+        out = [guardrails.watchdog([dict(w)], {}, {"watchdog_minutes": 90}, now=t0 + dt) for dt in (0, 60, 5600, 5660)]
+        assert out[2] == ["ended stalled agent on ws for one retry"], out
+        assert len(ws_state.load("ws").get("stall_retries", [])) == 1
+        assert not greenlight.pinged()
+        assert (wt / "a").read_text() == "uncommitted\n" and (wt / "new").read_text() == "untracked\n"
+    finally:
+        subprocess.run([ade_basement.tmux_bin(), "-L", sock, "kill-server"], capture_output=True)

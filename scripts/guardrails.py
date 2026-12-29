@@ -389,10 +389,36 @@ def _infra_tool(argv):
     return False
 
 
+def _launch_wrappers(root, agent, kids):
+    """Single-child bare-shell wrappers between `root` (the pane's /bin/sh) and the harness process."""
+    import external  # noqa: PLC0415
+    import osc  # noqa: PLC0415
+    wrappers: set[int] = set()
+    seen, cur = {root}, root
+    while True:
+        children = kids.get(cur, [])
+        if len(children) != 1:
+            return set()
+        pid, _, args = children[0]
+        if pid in seen:
+            return set()
+        seen.add(pid)
+        argv = args.split()
+        if not argv:
+            return set()
+        if external.agent_of(argv) == agent:
+            return wrappers
+        if not osc.is_bare_shell(argv[0]):
+            return set()
+        wrappers.add(pid)
+        cur = pid
+
+
 def _job_progress(root, agent, kids):
-    """Time spent by tools, excluding the harness itself (redrawing a spinner is work for it)."""
+    """Time spent by tools, excluding the launch shell wrapper and the harness itself (redrawing a spinner is work for it)."""
     import external  # noqa: PLC0415
     import session_reaper  # noqa: PLC0415
+    wrappers = _launch_wrappers(root, agent, kids)
     active, waits, seen, todo = {}, [], set(), [(root, False)]
     while todo:
         parent, nested = todo.pop()
@@ -407,7 +433,8 @@ def _job_progress(root, agent, kids):
             todo.append((pid, nested or infra))
             if infra and not nested:
                 waits.append(pid)  # only the outer job's exit signals completion
-            if (external.agent_of(argv) == agent or os.path.basename(argv[0]) in session_reaper.IDLE_HELPER_COMMS
+            if (pid in wrappers or external.agent_of(argv) == agent
+                    or os.path.basename(argv[0]) in session_reaper.IDLE_HELPER_COMMS
                     or session_reaper._is_mcp_server({"argv": argv})):
                 continue
             active[str(pid)] = external.etime_secs(cpu.partition(".")[0]) or 0
