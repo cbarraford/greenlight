@@ -285,7 +285,7 @@ List it in `tryout.hosts` in `config.json`, beside the main one in `tryout.host`
 "tryout": {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"]}
 ```
 
-When no host with a desktop can take the other jobs, they don't run and are reported as unproven. Naming a host with `--host` skips this rule.
+When no host with a desktop can take the other jobs, they don't run and are reported as unproven. The rule covers the machine you run it on too: list it by name or as `local`. Naming a host with `--host` skips this rule.
 
 ### Use your Mac as a second test host
 

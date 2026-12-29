@@ -8,6 +8,7 @@ import json
 import os
 import plistlib
 import struct
+import subprocess
 import sys
 import tarfile
 import threading
@@ -289,6 +290,34 @@ def test_with_no_desktop_on_any_host_the_app_opens_nowhere(env, tmp_path, monkey
         assert ran == [("local" if here else "spare", ["typecheck"], False)]
         assert [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`", "screenshots"]
         assert run(gates_override=["test-ui"], require=True)["ok"] is False and not ran
+
+
+@pytest.mark.parametrize("host, listed", [("local", "local"), ("localhost", "localhost"), ("", "local")])
+def test_the_command_line_never_opens_the_app_on_this_machine_when_it_has_no_desktop(tmp_path, host, listed):
+    """`local` is no name in the list of hosts to pick from: it's what's left when that list is empty."""
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    (home / "config.json").write_text(json.dumps({"tryout": {
+        "host": host, "windowless_hosts": [listed], "allow_workers": False, "min_free_gb": 0.01}}))
+    (repo / "Makefile").write_text("lint test-ui:\n\t@echo $@ >> ../ran\n")
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+        subprocess.run([*git, *args], check=True)
+    child = {k: v for k, v in os.environ.items() if not k.startswith(("GREENLIGHT_", "GIT_"))}
+    child.update(HOME=str(home), GREENLIGHT_HOME=str(home))
+
+    def run(gates):
+        p = subprocess.run([sys.executable, str(SCRIPTS / "tryout.py"), "run", "--cwd", str(repo), "--gates", gates, "--require",
+                            "--no-cache", "--out", str(tmp_path / "out")], env=child, capture_output=True, text=True, timeout=120)
+        return p.returncode, json.loads((tmp_path / "out" / "bundle.json").read_text()), p.stderr
+
+    rc, b, err = run("test-ui")
+    assert rc == 1 and not (tmp_path / "ran").exists(), err
+    assert b["ok"] is False and not b["gates"] and "tryout.windowless_hosts" in b["unproven"][0]
+    rc, b, err = run("lint,test-ui")  # what opens no window still runs here
+    assert rc == 1 and (tmp_path / "ran").read_text().split() == ["lint"], err
+    assert [g["name"] for g in b["gates"]] == ["lint"] and "gate `test-ui` not run" in b["unproven"][0]
 
 
 # ---- 4. 08:30 mid-job cutoff: windowed stops & reroutes, windowless finishes ----
