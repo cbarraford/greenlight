@@ -1694,6 +1694,42 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               Core.bannersBlocked(.denied, .banner) && Core.bannersBlocked(.authorized, .none)
               && !Core.bannersBlocked(.authorized, .banner) && !Core.bannersBlocked(.notDetermined, .none)
               && shownOnAppear && clearedOnActive)
+        let copyValueSel = NSSelectorFromString("accessibilityValue")
+        func allText(_ node: AnyObject) -> [String] {
+            var out: [String] = []
+            if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty {
+                out.append(v)
+            } else if let obj = node as? NSObject, obj.responds(to: copyValueSel),
+                      let v = obj.perform(copyValueSel)?.takeUnretainedValue() as? String, !v.isEmpty {
+                out.append(v)
+            }
+            if let l = node.accessibilityLabel?(), !l.isEmpty { out.append(l) }
+            if let t = node.accessibilityTitle?(), !t.isEmpty { out.append(t) }
+            for ch in (node.accessibilityChildren?() as? [AnyObject]) ?? [] { out += allText(ch) }
+            return out
+        }
+        let autCopyOK = spin(until: {
+            autHost.layoutSubtreeIfNeeded()
+            let t = allText(autHost).joined(separator: "\n")
+            return t.contains("counted in the round summary") && !t.contains("round banner")
+                && t.contains("in Center's chat.") && !t.contains("as one notification")
+        })
+        struct AutoRunHost: View {
+            @ObservedObject var c: Core
+            var body: some View { VStack(alignment: .leading) { SettingsView(c: c).autoRun }.frame(width: 640) }
+        }
+        let arHost = NSHostingView(rootView: AutoRunHost(c: everyC))
+        let arWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+        arWin.contentView = arHost
+        arWin.orderBack(nil)
+        defer { arWin.orderOut(nil) }
+        let arCopyOK = spin(until: {
+            arHost.layoutSubtreeIfNeeded()
+            let t = allText(arHost).joined(separator: "\n")
+            return t.contains("only if it needs you") && !t.contains("finishes or needs you")
+        })
+        check("notifications: Settings copy matches silent-news behavior (no round banner, brief notification, or auto-run finished claims)",
+              autCopyOK && arCopyOK)
     }
     try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
 
