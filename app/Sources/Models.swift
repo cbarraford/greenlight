@@ -1018,13 +1018,14 @@ struct DeskStatus: Equatable {
     let line: String
     let detail: String
     let nextRound: String?
+    let awayUntil: String?
     let workingCount: Int
     let roundDecisions: Int
     let bannerWaiting: Int
     let budgetLeft: Int?
     let budgetTotal: Int
 
-    static let empty = DeskStatus(state: .clear, line: "All clear", detail: "", nextRound: nil,
+    static let empty = DeskStatus(state: .clear, line: "All clear", detail: "", nextRound: nil, awayUntil: nil,
                                   workingCount: 0, roundDecisions: 0, bannerWaiting: 0, budgetLeft: nil, budgetTotal: -1)
 }
 
@@ -1118,7 +1119,7 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
         let line = hasShort ? "\(head) · \(short!)" : "\(head)\(workingSuffix)"
         let full = topBannerReason?.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = (full.map { !$0.isEmpty } == true ? full! : budgetDetail)
-        return DeskStatus(state: .bannerWaiting, line: line, detail: detail, nextRound: nextRound,
+        return DeskStatus(state: .bannerWaiting, line: line, detail: detail, nextRound: nextRound, awayUntil: awayUntil,
                           workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: banners,
                           budgetLeft: budgetLeft, budgetTotal: budgetTotal)
     }
@@ -1127,13 +1128,13 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
         let slotTime = slot.split(separator: " ").last.map(String.init) ?? slot
         if pendingDecisions > 0 {
             let line = "\(pendingDecisions) \(pendingDecisions == 1 ? "decision" : "decisions") in the \(slotTime) round"
-            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
+            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime, awayUntil: awayUntil,
                               workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
                               budgetLeft: budgetLeft, budgetTotal: budgetTotal)
         }
         if pendingRoundSettled > 0 {
             let line = "\(slotTime) round · \(pendingRoundSettled) settled without you"
-            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime,
+            return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: slotTime, awayUntil: awayUntil,
                               workingCount: working, roundDecisions: 0, bannerWaiting: 0,
                               budgetLeft: budgetLeft, budgetTotal: budgetTotal)
         }
@@ -1149,27 +1150,33 @@ func deskStatus(workingCount: Int, bannerWaiting: Int, topBannerShortReason: Str
         } else {
             line = "\(pendingDecisions) \(noun) on the Desk\(workingSuffix)"
         }
-        return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: nextRound,
+        return DeskStatus(state: .roundPending, line: line, detail: budgetDetail, nextRound: nextRound, awayUntil: awayUntil,
                           workingCount: working, roundDecisions: pendingDecisions, bannerWaiting: 0,
                           budgetLeft: budgetLeft, budgetTotal: budgetTotal)
     }
 
     let until = nextRound ?? awayUntil
     let line = until.map { "All clear until \($0)\(workingSuffix)" } ?? "All clear\(workingSuffix)"
-    return DeskStatus(state: .clear, line: line, detail: budgetDetail, nextRound: until,
+    return DeskStatus(state: .clear, line: line, detail: budgetDetail, nextRound: until, awayUntil: awayUntil,
                       workingCount: working, roundDecisions: 0, bannerWaiting: 0,
                       budgetLeft: budgetLeft, budgetTotal: budgetTotal)
 }
 
 /// A machine that stopped answering: what its agents ask can't reach you, so silence proves nothing until it's back.
 struct LostHost: Equatable { let key: String; let name: String; let since: Date; let working: Int }
+/// A machine we haven't confirmed answering yet (connecting at launch, after wake, or during a brief drop).
+struct HostRef: Equatable { let key: String; let name: String }
 
-/// What the notification of a question says: the question as its title when it fits there, and what greenlight would pick.
+/// What the notification of a question says: the question as its title when it fits there, its workspace/MR scope, and what greenlight would pick.
 func bannerWords(_ q: Question, name: String) -> (title: String, body: String) {
-    let text = q.label.1, pick = q.suggest.map { "I’d say “\($0.choice)”." }
+    let (mr, text) = q.label, pick = q.suggest.map { "I’d say “\($0.choice)”." }
     guard let pick else { return (name, q.text) }
-    let fits = text.count <= 48 && !text.contains("\n")
-    return fits ? (text, pick) : (q.title(name), "\(text)\n\(pick)")
+    let scope: String? = q.about.map { ws in mr.map { "\(ws) \($0)" } ?? ws }
+        ?? q.ws.flatMap { $0.isEmpty ? nil : $0.joined(separator: ", ") }
+    let fits = text.count <= 48 && !text.contains(where: \.isNewline)
+    return fits
+        ? (text, scope.map { "\($0) · \(pick)" } ?? pick)
+        : (scope ?? q.title(name), "\(text)\n\(pick)")
 }
 
 /// The answers a question's notification offers itself, the suggested one first. macOS shows two at most, so three or more get none:
@@ -1221,6 +1228,11 @@ func menuBarTitle(devName: String?, chiefElapsed: String?, bannerWaiting: Int) -
         return dev + (bannerWaiting > 0 ? " \(elapsed) · \(bannerWaiting)" : " \(elapsed)")
     }
     return dev + (bannerWaiting > 0 ? " \(bannerWaiting)" : "")
+}
+
+/// Change-detection key for the status bar icon and fixed/variable width; includes whether `badgeCount` is zero even when `.lost` masks `.needs`.
+func menuBarStatusKey(markState: MenuBarMarkState, chiefRunning: Bool, badgeCount: Int) -> String {
+    "\(markState)|\(chiefRunning)|\(badgeCount == 0)"
 }
 
 /// Tracks user check-ins (glance opens and app activations) to measure check-ins per day and short no-action checks (#650).

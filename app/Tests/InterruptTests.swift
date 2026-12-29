@@ -54,46 +54,145 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     check("interrupt: an unknown reason, an unknown question and a missing reason stay silent", c.lastBanner == nil && open("ws-b").first?.interrupt == nil)
 
     // What the notification says and the answers it offers
-    func asked(_ text: String, _ options: [String], pick: String? = nil) -> Question {
-        var q = Question(text: text, options: options, ping: true, key: "ws-1")
+    func asked(_ text: String, _ options: [String], pick: String? = nil, key: String? = "ws-1") -> Question {
+        var q = Question(text: text, options: options, ping: true, key: key)
         q.suggest = pick.map { Suggest(choice: $0, prob: 0.9, count: 7, agree: 6) }
         return q
     }
     let short = bannerWords(asked("Drop the old orders table?", ["Yes", "No"], pick: "No"), name: "Greenlight")
-    let long = bannerWords(asked(String(repeating: "Drop it? ", count: 12), ["Yes", "No"], pick: "No"), name: "Greenlight")
+    let shortMR = bannerWords(asked("auth-fix (!91): Rebase on main?", ["Yes", "No"], pick: "Yes", key: "auth-fix"), name: "Greenlight")
+    let shortGlobal = bannerWords(asked("Drop the old orders table?", ["Yes", "No"], pick: "No", key: nil), name: "Greenlight")
+    let long = bannerWords(asked("auth-fix (!91): " + String(repeating: "Drop it? ", count: 12), ["Yes", "No"], pick: "No", key: "auth-fix"), name: "Greenlight")
+    let crlf = bannerWords(asked("Line one?\r\nLine two?", ["Yes", "No"], pick: "No"), name: "Greenlight")
     let bare = bannerWords(asked("Drop it?", ["Yes", "No"]), name: "Greenlight")
-    check("notification words: a short question is the title and the pick its body; a long one goes under its workspace; no pick changes nothing",
-          short.title == "Drop the old orders table?" && short.body == "I’d say “No”."
-          && !long.title.hasPrefix("Drop") && long.body.hasPrefix("Drop it?") && long.body.hasSuffix("\nI’d say “No”.")
+    check("notification words: short suggested leads with the question and keeps workspace/MR scope; long and CRLF go under scope; no pick changes nothing",
+          short.title == "Drop the old orders table?" && short.body == "ws-1 · I’d say “No”."
+          && shortMR.title == "Rebase on main?" && shortMR.body == "auth-fix !91 · I’d say “Yes”."
+          && shortGlobal.title == "Drop the old orders table?" && shortGlobal.body == "I’d say “No”."
+          && long.title == "auth-fix !91" && long.body.hasPrefix("Drop it?") && long.body.hasSuffix("\nI’d say “No”.")
+          && crlf.title == "ws-1" && crlf.body.contains("\r\n")
           && bare.title == "Greenlight" && bare.body == "Drop it?")
     check("notification answers: two at most, the pick first; three or more, or none, get no buttons",
           bannerAnswers(asked("?", ["Yes", "No"], pick: "No")) == ["No", "Yes"] && bannerAnswers(asked("?", ["Yes", "No"])) == ["Yes", "No"]
           && bannerAnswers(asked("?", ["OK"])) == ["OK"] && bannerAnswers(asked("?", ["A", "B", "C"], pick: "A")).isEmpty && bannerAnswers(asked("?", [])).isEmpty)
+    check("notification category plan: single source of truth for canReply and <3 options",
+          BannerCategory.plan(for: asked("?", ["Yes", "No"]), canReply: false) == nil
+          && BannerCategory.plan(for: asked("?", ["A", "B", "C"]), canReply: true) == nil
+          && BannerCategory.plan(for: asked("?", []), canReply: true)?.id == BannerCategory.plain
+          && BannerCategory.plan(for: asked("?", ["Yes", "No"], pick: "No"), canReply: true)?.answers == ["No", "Yes"])
     let cat = BannerCategory.category(["No", "Yes"])
-    check("notification answers: each is a button that leaves the app where it is, then Reply",
+    check("notification answers: each is a button that leaves the app where it is, then Reply, with collision-free IDs",
           cat.actions.map(\.identifier) == ["answer.0", "answer.1", "reply"] && cat.actions.prefix(2).map(\.title) == ["No", "Yes"]
-          && cat.actions.allSatisfy { !$0.options.contains(.foreground) } && cat.identifier != BannerCategory.id(["Yes", "No"]) && BannerCategory.id([]) == BannerCategory.plain)
+          && cat.actions.allSatisfy { !$0.options.contains(.foreground) } && cat.identifier != BannerCategory.id(["Yes", "No"])
+          && BannerCategory.id(["A\u{1f}B"]) != BannerCategory.id(["A", "B"]) && BannerCategory.id([]) == BannerCategory.plain)
+    // Category coordinator: launch serialization, fresh-install plain wait, concurrent identical options, and bounded pruning
+    do {
+        var now = Date(timeIntervalSince1970: 2_000_000)
+        var loadDone: ((Set<String>, [UNNotificationCategory]) -> Void)?
+        var savedSets: [Set<String>] = []
+        var scheduled: [(TimeInterval, () -> Void)] = []
+        var posted: [String] = []
+        let coord = BannerCategoryCoordinator(
+            load: { loadDone = $0 },
+            save: { savedSets.append(Set($0.map(\.identifier))) },
+            now: { now },
+            schedule: { delay, work in scheduled.append((delay, work)) }
+        )
+        let keptOld = BannerCategory.category(["OldA", "OldB"])
+        coord.install()
+        // Enqueue while install() is still reading delivered notifications: must not overwrite macOS categories early
+        coord.enqueue(answers: ["Yes", "No"]) { posted.append("q1") }
+        let noEarlySave = savedSets.isEmpty && posted.isEmpty
+        loadDone?(Set([keptOld.identifier]), [keptOld])  // fresh install: plain wasn't registered yet, keptOld is still shown
+        let mergedPreserved = savedSets.count == 1
+            && savedSets[0].contains(keptOld.identifier)
+            && savedSets[0].contains(BannerCategory.id(["Yes", "No"]))
+            && savedSets[0].contains(BannerCategory.plain)
+            && scheduled.count == 1 && abs(scheduled[0].0 - BannerCategoryCoordinator.settleDelay) < 0.001
+        // Second identical-option question arriving 0.05s later must also wait the remaining 0.25s, never posting early
+        now = now.addingTimeInterval(0.05)
+        coord.enqueue(answers: ["Yes", "No"]) { posted.append("q2") }
+        let secondWaits = posted.isEmpty && scheduled.count == 2 && abs(scheduled[1].0 - 0.25) < 0.001
+        // Fresh-install plain notification during the settle window also waits
+        coord.enqueue(answers: []) { posted.append("plain") }
+        let plainWaits = posted.isEmpty && scheduled.count == 3 && abs(scheduled[2].0 - 0.25) < 0.001
+        // Once past settleDelay, another identical-option notification posts synchronously
+        now = now.addingTimeInterval(0.30)
+        coord.enqueue(answers: ["Yes", "No"]) { posted.append("q3") }
+        let readyImmediate = posted == ["q3"]
+        for (_, work) in scheduled { work() }
+        // Bounded pruning keeps total categories <= maxCategories once earlier registrations settle, while preserving plain
+        for i in 0..<(BannerCategoryCoordinator.maxCategories + 10) {
+            now = now.addingTimeInterval(1.0)
+            coord.enqueue(answers: ["Opt\(i)"]) {}
+        }
+        let bounded = coord.knownIDs.count <= BannerCategoryCoordinator.maxCategories && coord.knownIDs.contains(BannerCategory.plain)
+        check("banner category coordinator: serializes install, waits on concurrent identical options and fresh plain, prunes cache",
+              noEarlySave && mergedPreserved && secondWaits && plainWaits && readyImmediate && posted == ["q3", "q1", "q2", "plain"] && bounded)
+    }
     let main = Core(session: 0)  // the chat an answer goes to: only its notifications offer any
     main.awayCalendar = cal; main.awayClock = { clock }
     main.ping("#start 0")
     main.ping(#"{"text": "Use it?\nOptions: Yes | No", "key": "ws-n", "record": "r9", "ws": ["ws-n"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
     main.ping(#"{"interrupt": "r9", "why": "blocking", "stuck": 2}"#)
-    check("notification answers: the notification carries its question's answers", main.lastBanner?["answers"] as? [String] == ["Yes", "No"])
+    let qnID = main.waiting.first { $0.key == "ws-n" }?.id
+    let gen1 = main.currentBannerGen("ws-n")
+    let stillValid = main.shouldDeliverBanner(id: "ws-n", gen: gen1, questionID: qnID)
+    // Superseding banner on the same workspace key invalidates gen1 so a delayed earlier post cannot overwrite it
+    main.ping(#"{"interrupt": "r9", "why": "reminder", "stuck": 3}"#)
+    let gen2 = main.currentBannerGen("ws-n")
+    let supersededStale = !main.shouldDeliverBanner(id: "ws-n", gen: gen1, questionID: qnID)
+        && main.shouldDeliverBanner(id: "ws-n", gen: gen2, questionID: qnID)
+    // Retracting the banner invalidates gen2 so a delayed post cannot resurrect it even while the question stays waiting
+    main.retractBanners(["ws-n"])
+    let retractedStale = !main.shouldDeliverBanner(id: "ws-n", gen: gen2, questionID: qnID) && main.waiting.contains(where: { $0.id == qnID })
+    check("notification answers: carries answers and invalidates delayed post on supersede or retract",
+          main.lastBanner?["answers"] as? [String] == ["Yes", "No"] && stillValid && supersededStale && retractedStale)
+    // Core.handledToday counts auto-answered questions from today only (excludes yesterday and user-answered/undone)
+    let today = Date(), yesterday = Calendar.current.date(byAdding: .day, value: -1, to: today) ?? today.addingTimeInterval(-86400)
+    var qAutoToday = Question(text: "Auto today?", options: ["Yes"], ping: true, ts: today, key: "h1"); qAutoToday.auto = "Yes"
+    var qAutoYest = Question(text: "Auto yesterday?", options: ["Yes"], ping: true, ts: yesterday, key: "h2"); qAutoYest.auto = "Yes"
+    var qUserToday = Question(text: "User today?", options: ["Yes"], ping: true, ts: today, key: "h3"); qUserToday.answer = "Yes"
+    main.questions = [qAutoToday, qAutoYest, qUserToday]
+    check("handledToday: counts today's auto-handled questions only", main.handledToday == 1)
     main.questions = []
 
-    // A machine that stopped answering
-    let realNow = Core.outboxNow, t0 = Date()
+    // A machine that stopped answering, unconfirmed connecting grace, hidden pucks, and retryLostHosts
+    let realNow = Core.outboxNow, t0 = Date().addingTimeInterval(-600)
     Core.outboxNow = { t0 }; Core.outboxGrace = 30
     c.lastBanner = nil; c.loseHost(secs: 10)
-    let brief = c.lostHosts()
+    let brief = c.lostHosts(), briefConnecting = c.connectingHosts()
     c.loseHost(secs: 360)
-    c.pucks = [["name": "a", "state": "working"], ["name": "b", "state": "working"], ["name": "c", "state": "idle"]]
-    let lost = c.lostHosts()
-    check("lost machine: not while a dropped connection may still come back, then with since when and who was working there; never a notification",
-          brief.isEmpty && lost.count == 1 && lost[0].since == t0.addingTimeInterval(-360) && lost[0].working == 2 && c.lastBanner == nil)
-    c.ping("#start 0")
-    check("lost machine: found again as soon as it answers", c.lostHosts().isEmpty)
-    c.pucks = []; Core.outboxNow = realNow; Core.outboxGrace = 0
+    c.pucks = [
+        ["name": "a", "state": "working"],
+        ["name": "b", "state": "working"],
+        ["name": "parked", "state": "working", "hidden": true],
+        ["name": "c", "state": "idle"],
+    ]
+    let lost = c.lostHosts(), lostConnecting = c.connectingHosts()
+    check("lost machine: brief drop stays in connectingHosts, past grace moves to lostHosts ignoring hidden pucks; never a notification",
+          brief.isEmpty && briefConnecting.count == 1
+          && lost.count == 1 && lostConnecting.isEmpty
+          && lost[0].since == t0.addingTimeInterval(-360) && lost[0].working == 2 && c.lastBanner == nil)
+    // Wake grace moves a lost host back to connecting (not confirmed answering) until grace passes or #start arrives
+    c.outboxWoke()
+    let wakeLost = c.lostHosts(), wakeConnecting = c.connectingHosts()
+    check("lost machine: wake grace keeps an unconfirmed host in connectingHosts rather than reporting it answering",
+          wakeLost.isEmpty && wakeConnecting.count == 1)
+    Core.outboxNow = { t0.addingTimeInterval(35) }
+    var retriedHosts: [String] = []
+    sshOverride = { _, h, _, onLine, _ in
+        retriedHosts.append(hostNorm(h))
+        onLine("#start 0 0")
+        return Process()
+    }
+    c.retryLostHosts()
+    let recoveredAfterRetry = retriedHosts == [hostNorm(host)] && c.lostHosts().isEmpty && c.connectingHosts().isEmpty
+    retriedHosts = []
+    c.retryLostHosts()  // no lost hosts left: should not re-spawn tailOutbox
+    check("retryLostHosts: reconnects lost host via tailOutbox and is a no-op once answering", recoveredAfterRetry && retriedHosts.isEmpty)
+    sshOverride = priorSSH
+    c.pucks = []; Core.outboxNow = realNow; Core.outboxGrace = 0; c.ping("#start 0")
 
     // Answered before the interrupt arrives
     interrupt("r2", "blocking", 2); c.lastBanner = nil

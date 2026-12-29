@@ -639,6 +639,9 @@ final class UITestServer {
                     "attached": app.greenlight.attached.map(\.id),  // the main chat's context dock, as the page's "context" post left it
                     "inboxOpen": app.greenlight.inboxOpen,
                     "inboxConfirm": app.greenlight.inboxConfirm,
+                    "inboxFocusID": app.greenlight.inboxFocus?.id.uuidString ?? "",
+                    "glanceVisible": UITestServer.glanceWin?.isVisible ?? false,
+                    "glancePicked": app.glance.picked?.uuidString ?? "",
                     "waitingCount": app.greenlight.waiting.count,
                     "scopedWaitingCount": app.greenlight.scopedWaiting.count,
                     "appScopedWaitingCount": app.greenlight.appScopedWaiting.count,
@@ -1890,9 +1893,10 @@ extension UITestServer {
         UITestServer.glanceWin?.orderOut(nil)
         app.syncGlance()
         let host = NSHostingView(rootView: GlanceView(c: app.greenlight, v: app.greenlight.voice, g: app.glance) { [weak app] a in
-            let keepOpen: Bool
-            switch a { case .quiet, .answer, .retry: keepOpen = true; default: keepOpen = false }
-            if !keepOpen { UITestServer.glanceWin?.orderOut(nil) }  // a tap closes it, as it closes the popover
+            if !a.keepsGlanceOpen {
+                UITestServer.glanceWin?.orderOut(nil)  // a tap closes it, as it closes the popover
+                app?.glance.picked = nil
+            }
             app?.glanceDid(a)
         })
         host.sizingOptions = [.intrinsicContentSize]

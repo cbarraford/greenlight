@@ -3440,7 +3440,7 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     glance on that question with every answer; a machine that stops answering changes the icon and nothing else; the glance's
     question, quiet and can't-see states, light and dark."""
     run = uuid.uuid4().hex[:6]
-    keys = [f"@silence-{n}-{run}" for n in ("two", "many")]
+    keys = [f"@silence-{n}-{run}" for n in ("two", "many", "free1", "free2")]
     box, scan = ui1.home / "outbox.jsonl", ui1.home / "last.json"
     orig = scan.read_text()
 
@@ -3449,11 +3449,16 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
 
-    def ask(key: str, text: str, options: str) -> dict:
+    def ask(key: str, text: str, options: str = "") -> dict:
         """A question whose host says it can't wait: its notification."""
         ui1.action("lastBanner", clear=True)
-        cli("ping", "--key", key, "--kind", "goal", f"{text}\nOptions: {options}")
-        rec = [e for e in map(json.loads, box.read_text().splitlines()) if e.get("key") == key and e.get("record")][-1]["record"]
+        if options:
+            cli("ping", "--key", key, "--kind", "goal", f"{text}\nOptions: {options}")
+            rec = [e for e in map(json.loads, box.read_text().splitlines()) if e.get("key") == key and e.get("record")][-1]["record"]
+        else:
+            rec = f"free-{uuid.uuid4().hex[:8]}"
+            with open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "text": text, "key": key, "record": rec, "ping_kind": "goal", "delivery": "banner"}) + "\n")
         with open(box, "a") as f:
             f.write(json.dumps({"ts": time.time(), "interrupt": rec, "why": "blocking", "stuck": 2}) + "\n")
         got: dict = {}
@@ -3499,10 +3504,33 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         assert "answers" not in b, "three or more answers don't fit a notification"
         r = ui1.action("bannerClick", info=b, glance=True)
         assert r["answered"] is False and r["glance"] == b["questionID"], r
-        # CSV, JSON, Parquet, Excel, Answer/Open, Later
+        # CSV (#0), JSON (#1), Parquet (#2), Excel (#3), Open (#4), Later (#5)
         assert len(shoot("question")) == quiet + 6, "the glance shows every answer, Open and Later"
-        cli("resolve", keys[1], "uitest done")
-        wait_state(ui1, lambda s: s["waitingCount"] == 0, "resolved", timeout=20)
+        # Real click on Later (#5): closes the glance, clears picked, and keeps the question waiting
+        press(ui1, "click:GlanceView#5@glance", timeout=5)
+        st = wait_state(ui1, lambda s: not s["glanceVisible"] and s["glancePicked"] == "" and s["waitingCount"] == 1,
+                        "Later closes glance and keeps question waiting", timeout=10)
+        assert st["waitingCount"] == 1, st
+        # Re-open from notification and real-click the 4th option (Excel, #3): settles the question with Excel
+        assert ui1.action("bannerClick", info=b, glance=True)["glance"] == b["questionID"]
+        press(ui1, "click:GlanceView#3@glance", timeout=5)
+        st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"],
+                        "4th option clicked in glance settles question", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[1]][-1] == "Excel", st["inbox"]
+
+        # Two freeform questions: clicking the 2nd's notification then Answer… (#0) focuses the 2nd question in the inbox
+        _b1 = ask(keys[2], "First freeform question?")
+        b2 = ask(keys[3], "Second freeform question?")
+        assert ui1.action("bannerClick", info=b2, glance=True)["glance"] == b2["questionID"]
+        press(ui1, "click:GlanceView#0@glance", timeout=5)
+        st = wait_state(ui1, lambda s: s["inboxOpen"] and s["inboxFocusID"] == b2["questionID"],
+                        "Answer… focuses the clicked freeform question in the inbox", timeout=15)
+        assert st["inboxFocusID"] == b2["questionID"], st
+        ui1.action("closeInbox")
+        for k in (keys[2], keys[3]):
+            with open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
+        wait_state(ui1, lambda s: s["waitingCount"] == 0, "freeform questions resolved", timeout=20)
 
         ui1.action("lastBanner", clear=True)
         assert ui1.action("loseHost", secs=10)["lost"] == [], "a dropped connection gets time to come back"
@@ -3510,9 +3538,10 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         st = ui1.state()
         assert st["menuBarMark"] == "lost" and st["menuBarCount"] == 0 and ui1.action("lastBanner")["info"] is None, st["menuBarMark"]
         assert len(shoot("cant-see")) == quiet + 1, "Try again"
-        ui1.action("loseHost", secs=0)
-        wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "answering again: the mark is back", timeout=10)
-        print("ok  silence: answered on the notification, a click opens the glance on it, a lost machine only changes the icon; glance shot in 3 states")
+        # Real click on Try again (#0): exercises retryLostHosts -> tailOutbox -> #start recovery
+        press(ui1, "click:GlanceView#0@glance", timeout=5)
+        wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "Try again reconnects and restores the mark", timeout=15)
+        print("ok  silence: answered on notification, Later/4th-option/Answer…/Try again real clicks, glance shot in 3 states")
     finally:
         scan.write_text(orig)
         poke_stream(ui1)
@@ -3521,6 +3550,8 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         for k in keys:
             with contextlib.suppress(Exception):
                 cli("resolve", k, "uitest done")
+            with contextlib.suppress(Exception), open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
 
 
 def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
