@@ -21,6 +21,16 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     let options: [Option]
     var suggest: Suggestion?
     var typed_held: String?  // why it can't be answered in your own words
+    var project: String? = nil
+    var projects: [String]? = nil
+
+    /// Every distinct non-empty project name this question belongs to (empty when host-wide or from an older host).
+    var allProjects: [String] {
+        var seen = Set<String>()
+        return ((projects ?? []) + [project].compactMap { $0 })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
 
     /// What Chief would pick, and how often you picked the same: `agree` of the last `count` like it.
     struct Suggestion: Codable, Hashable, Sendable {
@@ -45,9 +55,13 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
 
 /// One host's goals, what shipped and what Chief decided there (scripts/phone_loft.py).
 struct LoftPage: Codable, Hashable, Sendable {
-    struct Shipped: Codable, Identifiable, Hashable, Sendable { let id: String, title: String, at: Double }
+    struct Shipped: Codable, Identifiable, Hashable, Sendable {
+        let id: String, title: String, at: Double
+        var project: String? = nil
+    }
     struct Decided: Codable, Identifiable, Hashable, Sendable {
         let what: String, why: String, goal: String, workspace: String, at: Double
+        var project: String? = nil
         var id: Self { self }
     }
     let goals: [Goal], shipped: [Shipped], decided: [Decided], confidence: String
@@ -67,6 +81,14 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
         let id: String, title: String, kind: Kind, say: String
         var workspace: String?  // Space.id; an older host sends none
         var driven: Bool?       // by Chief; the same
+        var project: String? = nil
+
+        /// The same but for its project, which Store fills in from another host's copy when this one's host is older.
+        func isCopy(_ other: Part) -> Bool {
+            var mine = self
+            mine.project = other.project
+            return mine == other
+        }
     }
     // var: what Store joins from every host's copy
     var id: String, title: String
@@ -77,8 +99,17 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     var moved: Double
     let asks: [String]          // Question.id
     var parts: [Part]?          // most urgent first; an older host sends none
+    var project: String? = nil
 
     var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
+
+    /// Distinct non-empty project names on this goal or its parts (empty from an older host).
+    var allProjects: [String] {
+        var seen = Set<String>()
+        return ([project] + (parts ?? []).map(\.project))
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
 }
 
 /// One host's Runway: Chief's tracks over five stages, step moves and recent merges (scripts/phone_runway.py).
@@ -111,6 +142,7 @@ struct RunwayPage: Codable, Hashable, Sendable {
         let since: Double
         let asked_at: Double
         let moves: [Move]
+        var project: String? = nil
 
         var clampedPos: Double { pos.isFinite ? min(max(pos, 0), 1) : 0.05 }
 
@@ -150,6 +182,7 @@ struct RunwayPage: Codable, Hashable, Sendable {
         let of: Int
         let summary: String
         var proof: [Proof]?
+        var project: String? = nil
 
         /// One mark per quality in order; bounded so malformed payloads never over-allocate.
         var marks: [Proof.State] {
