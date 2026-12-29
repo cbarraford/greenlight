@@ -37,7 +37,9 @@ def _questions(diff: str) -> list[dict]:
     qs, ev = audit._contract_questions(("tests_not_weakened",), goal="g", diff=diff)
     assert len(qs) == len(audit.diff_contexts("g", diff)), "one question per part"
     assert [q["question"] for q in qs.values()] == [QUESTION] * len(qs), "every part is asked the same question"
-    assert list(ev) == list(qs) and set(ev.values()) <= {"", audit.test_signals(diff)}, "a block reports the whole diff's facts, or none"
+    sig = audit.test_signals(diff)
+    assert ev == {k: sig if sig.partition("\n")[0] in q["context"] else "" for k, q in qs.items()}, \
+        "what a block reports is still about the whole diff, on each part that is told the count"
     return list(qs.values())
 
 

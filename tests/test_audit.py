@@ -460,11 +460,11 @@ flag = """diff --git a/tests/test_argv.py b/tests/test_argv.py
 """
 assert audit.test_signals(flag) == "Test files: 0 assertion lines removed, 1 added."  # the word is in a flag's name: no test is skipped
 assert "Skip/only added:" in audit.test_signals(flag.rstrip() + ' or pytest.skip("unavailable")\n')
-# Another flag with the word in its name skips no test either: a string is data, whatever it spells.
-assert "Skip/only added:" not in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--skip"))
-assert "Skip/only added:" not in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--dangerously-skip-permissions-tests"))
-assert "Skip/only added:" not in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--custom--dangerously-skip-permissions"))
-assert "Skip/only added:" not in audit.test_signals(flag.replace("--dangerously-skip-permissions", "---dangerously-skip-permissions"))
+# Another flag with the word in its name skips no test either (a string is data), and hides no real skip on its line.
+for _flag in ("--skip", "--dangerously-skip-permissions-tests", "--custom--dangerously-skip-permissions", "---dangerously-skip-permissions"):
+    _flagged = flag.replace("--dangerously-skip-permissions", _flag)
+    assert audit.test_signals(_flagged) == "Test files: 0 assertion lines removed, 1 added.", _flag
+    assert "Skip/only added:" in audit.test_signals(_flagged.rstrip() + ' or pytest.skip("unavailable")\n'), _flag
 # Mere occurrences of "skip" in strings, comments, identifiers, or options with skip=false are not skipped tests.
 for _benign_path, _benign_line in (
     ("tests/test_argv.py", '    assert "--skip" not in argv'),
