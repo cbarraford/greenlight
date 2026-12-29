@@ -88,6 +88,20 @@ def test_resolve_card_key_path_skips_damaged_rows_and_refuses_two_matches(gl_hom
         ws_state.resolve_card_key(str(wt), rows=[linked, row])
 
 
+def test_resolve_card_key_reads_a_path_ending_in_a_number_as_a_path_first(gl_home, tmp_path, monkeypatch):
+    for name in ("fix#12", "fix!12"):
+        (tmp_path / "spaces" / "octo" / name).mkdir(parents=True)
+    rows = [{"id": "hash", "name": "hash", "path": str(tmp_path / "spaces/octo/fix#12")},
+            {"id": "bang", "name": "bang", "path": str(tmp_path / "spaces/octo/fix!12")},
+            {"id": "mr", "name": "mr", "path": str(tmp_path / "mr"), "forge": "github", "project": "octo/fix", "mr": {"iid": 12}}]
+    monkeypatch.chdir(tmp_path / "spaces")
+    assert ws_state.resolve_card_key("octo/fix#12", rows=rows)[1]["id"] == "hash"
+    assert ws_state.resolve_card_key("octo/fix!12", rows=rows)[1]["id"] == "bang"
+    assert ws_state.resolve_card_key("octo/fix#12", project="octo/fix", rows=rows)[1]["id"] == "mr"  # --project says it's an MR
+    monkeypatch.chdir(tmp_path)  # no such folder here: the MR
+    assert ws_state.resolve_card_key("octo/fix#12", rows=rows)[1]["id"] == "mr"
+
+
 def test_resolve_card_key_and_current_key(gl_home):
     rows = [
         {"id": "id-1", "name": "feat-a", "forge": "github", "project": "octo/app", "mr": {"iid": 11}},

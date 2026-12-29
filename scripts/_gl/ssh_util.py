@@ -64,10 +64,13 @@ def ssh_run(
     control_sock: Path,
     timeout: int = 300,
     input_bytes: bytes | None = None,
+    stdin: int | None = None,
     context: str = "SSH",
 ) -> subprocess.CompletedProcess[bytes]:
     argv = [*ssh_base(host, control_sock=control_sock, context=context), remote_cmd]
     try:
+        if stdin is not None:
+            return subprocess.run(argv, stdin=stdin, capture_output=True, timeout=timeout)
         return subprocess.run(argv, input=input_bytes, capture_output=True, timeout=timeout)
     except FileNotFoundError:
         return subprocess.CompletedProcess(argv, 127, b"", b"ssh: command not found")

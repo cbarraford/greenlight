@@ -2582,6 +2582,31 @@ def _retryable_forge_error(e):
     return False, None
 
 
+def _sync_open_outage(key, cls, open_pings):
+    """How a down forge is (re-)asked about for `cls`: "ask", "quiet" (an open expired-login question whose login fix no longer
+    helps is replaced without a banner) or None (what was asked stands)."""
+    if key not in open_pings:
+        return "ask"
+    with contextlib.suppress(Exception):
+        dmod = _mod("decisions")
+        recs = dmod.load()
+        last = next((r for r in reversed(recs) if r.get("key") == key), None)
+        if last is None:
+            return None
+        was = last.get("outage_class")
+        if cls == "auth":
+            return "ask" if was != "auth" else None
+        if was == "auth":  # a new record, not new words on this one: an answer names its question by its words
+            return "quiet" if dmod.is_open(last) else None
+        if was != cls and dmod.is_open(last):
+            with dmod.book() as live:
+                for r in reversed(live):
+                    if r.get("id") == last.get("id") and dmod.is_open(r):
+                        r["outage_class"] = cls
+                        break
+    return None
+
+
 def _sync_forge_outage_pings(pairs, failed):
     """Send one keyed ping (@gitlab-down / @github-down) when every project on a forge fails to list in a full scan,
     and resolve it on the first full scan where that forge responds again. Uses ask=True, dedupe=False + pinged() check
@@ -2597,13 +2622,13 @@ def _sync_forge_outage_pings(pairs, failed):
         classes = [failed[p] for p in fpairs if p in failed]
         answered = len(classes) < len(fpairs) or any(c in FORGE_ANSWERED for c in classes)  # a listing or a 4xx got through
         if forge_down(classes, len(fpairs)):
-            if key not in open_pings:
-                cls = _outage_class(classes)
+            cls = _outage_class(classes)
+            if how := _sync_open_outage(key, cls, open_pings):
                 why = SCAN_WHY.get(cls, "unreachable")
                 fix = SCAN_FIX_AUTH.get(tool, "") if cls == "auth" else _class_fix(cls, tool) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
-                    ping(text, key=key, kind="forge-outage", ask=True, dedupe=False)
+                    ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta={"outage_class": cls}, quiet=how == "quiet")
         elif key in open_pings and answered:  # busy slots, a missing glab or a local crash alone prove nothing
             with contextlib.suppress(Exception):
                 resolve(key, f"{label} is responding again")
@@ -2801,7 +2826,7 @@ _ROW_TYPES: dict[str, dict[str, Any]] = {
         | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
-    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str)},
+    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str), "blocked_by": list},
     "agent": {"state": str},
 }
 _SCAN_TYPES: dict[str, Any] = {"rows": list, "row_patches": list, "dashboard_merges": list, "scan_id": str, "scan_clock_id": str,
@@ -3265,6 +3290,7 @@ def mr_summary(r, mr):
         "reviewed_base": mr.get("_reviewed_base"),  # and {last_review_base}: GitLab's only, a GitHub review carries none
         "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
         "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
+        **({"blocked_by": known} if (known := [[p, i] for p, i in mr.get("_blocked_by_refs") or () if p]) else {}),
         "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
@@ -3916,13 +3942,14 @@ def _never_given(q):
     return q | {"auto": None, "asked_why": why | ({"reason": "never_auto"} if not why.get("reason") else {})}
 
 
-def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True):
+def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_ok=False, reuse=None, never_auto=False, verbatim=False, dedupe=True, publication=None, meta=None, infer_ws=True, quiet=False):
     """Serialize the decision, audit and outbox path across concurrent scans. A question about a Full send workspace goes out as
     asks.compose writes it. auto_ok: its first option may be given for you though it's an `ask`. reuse: a record whose answers this repeats.
     never_auto: an `ask` whose written answers are never given for you either (you opened its answer window: asks.write_for).
     verbatim: ask the original question directly so a model cannot paraphrase or omit findings.
     dedupe: when True (default), collapse repeated pings with the same situation fingerprint into the existing record;
-    when "open", dedupe only into open or auto-resolved records (never mute against dismissed/cleared records)."""
+    when "open", dedupe only into open or auto-resolved records (never mute against dismissed/cleared records).
+    quiet: no banner, for new words on a question you already have."""
     ask = ask or never_auto or verbatim
     dedupe = False if (key or "").startswith("@undo:") else dedupe
     started = int(time.time())
@@ -3964,7 +3991,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
             return {"superseded": True}
         if publication and q:
             q["binding"] = publication
-        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname)
+        return _ping(text, key, ws, kind, proactive, ask, q, publication=publication, reuse=bool(reuse), never_auto=never_auto or verbatim, dedupe=dedupe, meta=meta, infer_ws=infer_ws, named=named, unname=unname, quiet=quiet)
 
 
 def _yolo_question(text, key, ws, kind, ask, auto_ok, yours):
@@ -4384,7 +4411,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
     return res
 
 
-def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text):
+def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, *, publication=None, reuse=False, never_auto=False, dedupe=True, meta=None, infer_ws=True, named=_same_text, unname=_same_text, quiet=False):
     """ws: the workspaces (names) it's about; a workspace key counts as one. The app lifts their hexes until it's answered.
     kind: the sort of question, for the decision record (decisions.py); guessed from the key or the lifecycle step when not given.
     A kind autonomy.py knows gets its proposal (tier 1: answered for you and returned as {"auto": option, "id": audit id};
@@ -4411,6 +4438,7 @@ def _ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, q=None, 
         return {"held": g}
     eff_kind = slug or decisions_mod.kind_of(kind, key, decisions_mod.situations(decision_ws, text))
     policy = delivery_policy(eff_kind)
+    policy = "desk" if quiet and policy == "banner" else policy
     ping_kind = _outbox_kind(kind, key, decision_ws, text, decisions_mod, resolved=eff_kind)
     trail = {"ping_kind": ping_kind, "ws_n": len(ws or ()), "proactive": proactive, "ask": ask, "delivery": policy}
     delivery_meta = {"delivery": policy, "ping_kind": ping_kind} | ({"kind": eff_kind} if eff_kind else {})

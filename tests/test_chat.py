@@ -2292,6 +2292,7 @@ def test_attached_files_reach_the_agent(tmp_path, monkeypatch):
     heard = []
     monkeypatch.setattr(chat.decisions, "heard", lambda text, **kw: heard.append(text))
     monkeypatch.setattr(chat, "board_note", lambda *a: "")
+    monkeypatch.setattr(chat, "open_questions_note", lambda *a: "")
     fake = tmp_path / "claude"
     fake.write_text(FAKE)
     fake.chmod(0o755)
@@ -4979,6 +4980,8 @@ def chief_stream(gl_home, monkeypatch):
         if text.endswith("hit limit") and engine == "codex":
             return None, "You've hit your weekly limit"
         norm.reply = "Deploy to staging?\nOptions: Yes | No" if text.endswith("ask me") else "blue chosen"
+        if re.search(r"(Yes|No), [^\n]*\Z", text):  # an answer in the user's own words: Chief marks what it answers
+            norm.reply = "".join(f"[question: answered {i}]\n" for i in re.findall(r"(?m)^- ([0-9a-f]+-[0-9a-f]+): ", text)) + norm.reply
         if "(Greenlight's watch" in text:
             norm.reply = "(nothing)"
         norm.pending_done = dict(e="done", ok=True, text=norm.reply, context=100)

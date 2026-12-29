@@ -7,7 +7,10 @@ side of the same (its SshMux, SSHExecutor and Core) is `--sshtest`, app/Tests/Ss
 """
 import json
 import os
+import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -262,3 +265,32 @@ def test_nothing_is_left_running(net):
         return False
     ssh_loopback._wait("the command to end", gone, 5)
     assert not net.root.exists()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+def test_a_killed_tryout_leaves_the_test_macs_queue(net, tmp_path, sig):
+    """2026-12-28: a stopped verifier's iPhone run kept its place in the test Mac's queue, its ssh orphaned on this side."""
+    alpha, ws, near = net["alpha"], tmp_path / "ws", net.root / "near"  # near: a ControlPath under tmp_path is too long
+    shutil.copytree(ssh_loopback.ROOT / "scripts", ws / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+    near.mkdir()
+    queue = alpha.home / "gl-tryout/locks/ios"
+    queue.mkdir(parents=True)
+    ahead = queue / "wait-1.json"  # this live process is first in line, so the run only ever queues
+    ahead.write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "ahead"}))
+    code = ("import sys; from pathlib import Path; import tryout; "
+            "tryout._run_remote_tryout('alpha', Path(sys.argv[1]), Path(sys.argv[2]), ['test-ios'], 'swift', '~/gl-tryout', {}, False, False)")
+    env = {**os.environ, "HOME": str(near), "GREENLIGHT_HOME": str(near / ".greenlight"), "PATH": f"{net.ssh.parent}:{os.environ['PATH']}",
+           "PYTHONPATH": str(ssh_loopback.ROOT / "scripts")}
+    with subprocess.Popen([sys.executable, "-c", code, str(ws), str(tmp_path / "out")], env=env, stdin=subprocess.DEVNULL) as client:
+        try:
+            ssh_loopback._wait("the run to queue", lambda: client.poll() is not None or len(list(queue.glob("wait-*.json"))) == 2, 60)
+            mine = next(f for f in queue.glob("wait-*.json") if f != ahead)
+            pid = json.loads(mine.read_text())["pid"]
+            time.sleep(1)
+            assert mine.exists(), "a run whose client is alive keeps its place"
+        finally:
+            client.send_signal(sig)
+    ssh_loopback._wait("the run to leave the queue", lambda: not mine.exists())
+    ssh_loopback._wait("the run to exit", lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0)
+    ssh_loopback._wait("its tree to go", lambda: not list((alpha.home / "gl-tryout/mirrors").iterdir()))
+    assert ahead.exists(), "only its own place goes"

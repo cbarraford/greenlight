@@ -326,8 +326,11 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     c.finish(stoppingRun, ok: true, text: "Stopped?\nOptions: Retry | Drop")
     let stopQ = c.waiting.last
     let stopDeferred = stopQ?.deferredToRound == true && c.appScopedBannerWaiting.isEmpty && c.lastBanner == nil
+    let stopPlainRun = Run("chat-stop-plain"); stopPlainRun.stopping = true
+    c.finish(stopPlainRun, ok: true, text: "Want me to look?", questionStatus: "saved")
+    let stopPlainClean = c.msgs.last?.asksPlainly == false && c.lastBanner == nil
     check("#650 Core.finish(): defers chat questions when popoverShown or r.stopping without posting banner or lighting needs-you",
-          openPopDeferred && stopDeferred)
+          openPopDeferred && stopDeferred && stopPlainClean)
 
     // Silence is the promise: a finished reply and an idle check-in are news Center holds; only a turn that can't go on without you banners
     func ended(_ r: Run, ok: Bool = true, _ text: String, questionStatus: String? = nil) -> (title: String?, banner: String?, missed: Int) {
@@ -339,24 +342,32 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     let idle = Run("What to work on next"); idle.checkIn = true
     let idleEnd = ended(idle, "Next?\nOptions: ws-a | ws-b")
     let idleQuiet = c.appScopedBannerWaiting.isEmpty && c.waiting.count == 1
+    let idlePlainAsk = Run("What to work on next"); idlePlainAsk.checkIn = true
+    let idlePlainAskEnd = ended(idlePlainAsk, "Where should I start?", questionStatus: "saved")
     let idleFail = Run("What to work on next"); idleFail.checkIn = true
     let idleFailEnd = ended(idleFail, ok: false, "The host went away.")
-    check("quiet: a finished reply and an idle check-in (even failed) wait in Center with no banner",
-          plainEnd.banner == nil && plainEnd.missed == 1 && idleEnd.banner == nil && idleEnd.missed == 1 && idleQuiet && idleFailEnd.banner == nil)
+    check("quiet: a finished reply and an idle check-in (even plain-asking or failed) wait in Center with no banner",
+          plainEnd.banner == nil && plainEnd.missed == 1 && idleEnd.banner == nil && idleEnd.missed == 1 && idleQuiet
+          && idlePlainAskEnd.banner == nil && idleFailEnd.banner == nil)
     let askEnd = ended(Run("pick"), "Which one?\nOptions: Alpha | Beta")
+    let plainAskEnd = ended(Run("gate"), "Want me to look at the gate?", questionStatus: "saved")
+    let plainAskFreeform = c.lastBanner?["freeform"] as? Bool == true
     let failEnd = ended(Run("ship it"), ok: false, "The host went away.")
     let stuck = Run("list hosts"); stuck.approvals = [Approval(id: "0123456789ad", tool: "Bash", what: "orca host list")]
     let approveEnd = ended(stuck, "I need to run a command.")
     let idleApprove = Run("What to work on next"); idleApprove.checkIn = true
     idleApprove.approvals = [Approval(id: "0123456789ae", tool: "Bash", what: "orca host list")]
     let idleApproveEnd = ended(idleApprove, "I need to run a command.")
-    check("quiet: a reply that asks, failed, or waits for approval (including on a check-in) still banners with accurate titles",
+    check("quiet: a reply that asks (with or without options), failed, or waits for approval (including on a check-in) still banners with accurate titles",
           askEnd.banner?.hasPrefix("Which one?") == true && askEnd.title == "\(c.name) asks: pick"
+          && plainAskEnd.banner == "Want me to look at the gate?" && plainAskEnd.title == "\(c.name) asks: gate" && plainAskFreeform
           && failEnd.banner != nil && failEnd.title == "Didn't finish: ship it"
           && approveEnd.banner != nil && approveEnd.title == "Needs your approval: list hosts"
           && idleApproveEnd.banner != nil && idleApproveEnd.title == "Needs your approval: What to work on next")
     let watchFresh = Run("watch"); watchFresh.watch = true
     let watchFreshEnd = ended(watchFresh, "Should I merge #123?")
+    let watchPlain = Run("watch"); watchPlain.watch = true
+    let watchPlainEnd = ended(watchPlain, "Should I merge #123?", questionStatus: "saved")
     let watchApprove = Run("watch"); watchApprove.watch = true
     watchApprove.approvals = [Approval(id: "0123456789af", tool: "Bash", what: "orca host list")]
     let watchApproveEnd = ended(watchApprove, "I need to run a command.")
@@ -366,6 +377,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     let watchAnsweredEnd = ended(watchAnswered, "Done?\nOptions: Yes | No", questionStatus: "already_answered")
     check("quiet: a background check's question posts no banner, fresh or repeated; its approval does",
           watchFreshEnd.banner == nil && watchFreshEnd.missed == 1
+          && watchPlainEnd.banner == nil && watchPlainEnd.missed == 1
           && watchApproveEnd.banner != nil && watchApproveEnd.title == "Needs your approval: watch"
           && watchExpiredEnd.banner == nil && watchAnsweredEnd.banner == nil)
     c.questions = []; c.msgs = []; c.lastBanner = nil; c.missed = 0

@@ -255,7 +255,9 @@ class Control:
         with self.decisions.book() as recs:
             rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
-            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
+            ts = rec["ts"] - 60 * int(mins)
+            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": ts,
+                    "attention": {"why": "blocking", "ts": ts, "stuck": [], "origin": qid}}
             if workspace:
                 rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
             recs.append(rec)
@@ -455,9 +457,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shots", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="")
+    # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
+    ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
     ap.add_argument("--janitor", metavar="PROJECT", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.workers < 1:
+        ap.error("--workers must be at least 1")
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -475,16 +481,15 @@ def _run(a: argparse.Namespace) -> int:
     janitor, owned_root = _start_janitor(project, a.keep)
     r: dict = {"ok": False}
     try:
-        studio_home = _make_owned_home(owned_root, "studio")
-        mini_home = _make_owned_home(owned_root, "mini")
-        w1, url1 = _spawn_host_worker("studio", studio_home)
-        workers.append(w1)
-        w2, url2 = _spawn_host_worker("mini", mini_home)
-        workers.append(w2)
-        real_env["TEST_RUNNER_GL_CONTROL"] = url1
-        real_env["TEST_RUNNER_GL_CONTROL2"] = url2
+        for env, label in (("TEST_RUNNER_GL_CONTROL", "studio"), ("TEST_RUNNER_GL_CONTROL2", "mini")):
+            urls = []
+            for i in range(a.workers):  # a pair of hosts for each simulator
+                w, url = _spawn_host_worker(label, _make_owned_home(owned_root / str(i), label))
+                workers.append(w)
+                urls.append(url)
+            real_env[env] = ",".join(urls)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
         if a.shots and r.get("result_bundle"):
             try:
                 export_shots(r["result_bundle"], a.shots)
