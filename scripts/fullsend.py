@@ -305,6 +305,25 @@ def remove_if_same(path, expected):
     return True
 
 
+def remove_at(folder):
+    """Remove the member whose worktree is, or was, the folder at this path. Returns its entry, or None when there is none."""
+    import ws_state  # noqa: PLC0415
+    real = ws_state._real_path(folder)
+    entry = None
+    for _ in range(5):  # an entry rewritten since it was read (a rebase's record) is read again
+        try:
+            now = members(strict=entry is not None)  # after a failed removal, a file that can't be read isn't one it has left
+        except OSError as e:
+            raise ValueError(f"{folder}: can't read fullsend.json, so it may still be on. Try again") from e
+        hit = next(((p, m) for p, m in now.items() if real and ws_state._real_path(p) == real), None)
+        if hit is None:
+            return entry  # not None once seen: a prune took it out meanwhile, so it was this one that was meant
+        entry = hit[1]
+        if remove_if_same(*hit):  # puts Steward back too, only on that workspace's own card
+            return entry
+    raise ValueError(f"{folder}: its full send entry keeps changing, so it's still on. Try again")
+
+
 def _rebase_done(record, row):
     """True once the PR head has moved past the recorded rebase (pushed result or advanced off its original remote)."""
     mr_sha = (row.get("mr") or {}).get("sha")
@@ -333,7 +352,7 @@ def is_over(key, entry, row):
     return bool(entry.get("local", True)) and not os.path.exists(key)
 
 
-def prune(rows):
+def prune(rows, *, targeted=None):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
@@ -341,11 +360,20 @@ def prune(rows):
 
     with _lock():
         data = load()
-        gone = [k for k, v in data["members"].items() if is_over(k, v, by_path.get(k))]
+        gone = []
+        for k, v in data["members"].items():
+            row = by_path.get(k)
+            if row and (row.get("_stale_forge") or row.get("_mr_inconclusive") or row.get("rebase")):
+                continue
+            if targeted is not None and (not row or targeted.get(k) != v or not _same(v, row.get("id"), _branch(row))
+                                         or (row.get("mr") or {}).get("state") not in ("closed", "merged")):
+                continue
+            if is_over(k, v, row):
+                gone.append(k)
         removed = [data["members"].pop(k) for k in gone]
         cleaned = False
         for k, v in data["members"].items():
-            if "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
+            if targeted is None and "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
                 v.pop("rebase", None)
                 cleaned = True
         if gone or cleaned:

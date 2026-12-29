@@ -3,6 +3,9 @@
 Read by Codex, Antigravity (`agy`), and other `AGENTS.md` harnesses; Claude Code reads it through `CLAUDE.md`, Gemini CLI through `GEMINI.md`.
 The user-facing docs are `README.md` (setup, layout, tests) and `SKILL.md` (how the skill runs).
 
+**Before you design, add, remove or change how something behaves, read [`PHILOSOPHY.md`](PHILOSOPHY.md)**: one page on which
+option wins when two both work. A direct request beats it; if the two conflict, do what was asked and name the belief in the PR.
+
 ## Troubleshooting: read the diagnostic trail first
 
 When something misbehaves (a failed scan, an automation that keeps failing, a slow or crashing app), query the trail
@@ -78,7 +81,7 @@ make perf-gate   # benchmarks' operation counts against tests/perf_baseline.json
 make fuzz-smoke  # concurrent writers on the shared state files, and parser fuzz (PR CI)
 ```
 
-- **Enable local git hooks once per clone:** `make setup-hooks` (activates `.githooks/pre-commit` and `.githooks/pre-push`). They run only lint, type and safety checks, never the test suites: run those yourself. Never pass `--no-verify` to bypass hooks.
+- **Enable local git hooks once per clone:** `make setup-hooks` (activates `.githooks/pre-commit` and `.githooks/pre-push`). They run only lint, type and safety checks, never the test suites: run those yourself. Pre-push reuses the push gate's `make lint` pass when the commit, main and the tools are the same. Never pass `--no-verify` to bypass hooks.
 - **Automated agent hooks:** Claude Code (`.claude/settings.json`), Antigravity (`.agents/hooks.json`) and Codex (`.codex/hooks.json`, after project trust and `/hooks` review) use `scripts/agent_hook.py` to block Git hook bypass, deleting the real `~/.greenlight`, and unsafe recursive `rm` (variable-built paths without `set -u` and `${VAR:?}`, command-substituted paths, and root/top-level paths) before shell commands and check edits. Greenlight also attaches the rm guard to every Claude interactive and headless `claude -p` tool launch (`scripts/harness.py`) and to global Codex/Antigravity hooks (`scripts/hook_setup.py`). Antigravity also checks dirty tracked files on Stop. The Git hooks apply to every harness after `make setup-hooks`.
 - **Acceptance scenarios for `app/` changes:** before writing any code, pin 3–5 with `python3 ~/.claude/skills/greenlight/scripts/lifestage.py scenarios --set "..." --set "..." --set "..."` (one call: it replaces the list). Write them from the goal: each is one thing a user does and what they must then see. The verifier tries every one, and the push gate refuses a branch that changes `app/Sources`, `app/web` or the pages' HTML and JS with fewer than three.
 - **UI / `app/` changes:** Also run the `--uitest` suite and screenshots on the test Mac, never on the machine you're on: `python3 scripts/tryout.py run --gates test-ui,test-webkit --screenshots` sends them to `config.json`'s `tryout.host` (e.g. `mini`) even from a Mac, and `macos_app.py` launches go to `macos.mac_host`. Run `make test-ui` or `scripts/uitest.py` directly only on that host. For OS-level HID checks (`⌘V` paste, Finder drag-drop, notifications), use `scripts/vm_test.sh`. Off a Mac (e.g. on a Linux server), `make typecheck` (when the branch changes Swift) and `make test-swift` run on `tryout.host` and fail when it can't be reached; `make build` / `restart` work only on a Mac.

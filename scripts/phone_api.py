@@ -46,12 +46,15 @@ import bins
 import diag
 import phone_answers
 import phone_center
+import phone_chief
+import phone_live
 import phone_loft
 import phone_push
+import phone_runway
 import update
 import _gl.paths as paths
 import _gl.state_io as state_io
-from _gl.config_store import get_section
+from _gl.config_store import config_path, get_section
 from _gl.quick_http import LoginRateLimiter, QuickHTTPServer, is_allowed_host
 
 API = 1
@@ -67,20 +70,32 @@ OWNER_RETRY = 60  # and how long until Tailscale is asked again when it didn't s
 SEEN_EVERY = 60  # how often a phone's "last seen" is written
 WATCH_SECS = 15
 PUSH_SECS = 5
+RELAY_SECS = 2
+RELAY_RETRY = 30
 UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
 UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
 CENTER_PATH = re.compile(r"/v1/center/([0-9a-f]{16})(/terminal|/tell)?")
-STATUS = {"tick": 200, "sent": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409}
+CHIEF_PATH = re.compile(r"/v1/chief/(send|decide|stop|clear)")
+TURN_PATH = re.compile(r"/v1/chief/turns/([0-9a-f]{32})")
+STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200, "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
+
+
+def _section() -> dict[str, Any]:
+    """config.json's "phone". Raises while the file is missing or half written: that isn't somebody turning it off."""
+    whole = json.loads(config_path().read_text())  # read once: a second read could meet a half-written file and call it "off"
+    if not isinstance(whole, dict):
+        raise ValueError("config.json isn't an object")
+    cfg = whole.get("phone")
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def _is_enabled() -> bool:
-    cfg = get_section("phone")
-    return isinstance(cfg, dict) and cfg.get("enabled") is True
+    return _section().get("enabled") is True
 
 
-def settings() -> dict[str, Any]:
-    cfg = get_section("phone")
+def settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = get_section("phone") if cfg is None else cfg
     cfg = cfg if isinstance(cfg, dict) else {}
     port = cfg.get("port", PORT)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -245,6 +260,7 @@ class Server(QuickHTTPServer):
         self.tries = LoginRateLimiter()
         self.pair_lock = threading.Lock()
         self.updated = False
+        self.calls = phone_live.Calls()
         self.stopped = threading.Event()
         self.confirm: Callable[[str, str], None] | None = None  # how somebody here is asked about a new phone (serve)
         super().__init__(("127.0.0.1", port), Handler)
@@ -276,7 +292,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _refuse(self, code: int, error: str, why: str) -> None:
         self.close_connection = True  # its body may still be unread
-        self._reply(code, {"error": error, "why": why})
+        self._reply(code, {"error": error, "why": why, "message": why})  # "message" is where the voice code looks
 
     def _allowed(self) -> bool:
         h = self.headers
@@ -382,12 +398,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._handle(self._delete)
 
     def _get(self, path: str) -> None:
-        if self._reject_body() or not self._device():
+        if self._reject_body() or not (device := self._device()):
             return
         if path == "/v1/host":
-            return self._reply(200, {"api": API, "name": host_name(), "version": diag.version()})
+            return self._reply(200, {"api": API, "name": host_name(), "version": diag.version(), "live": live_voice()})
         if path == "/v1/away":
             return self._reply(200, away.load())
+        if path == "/v1/live":
+            return self._live(device)
+        if m := TURN_PATH.fullmatch(path):
+            return self._turn(m[1])
         if (doc := self._page(path)) is not None:
             etag = f'"{hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:32]}"'
             return self._reply(304 if self.headers.get("If-None-Match") == etag else 200, doc, etag)
@@ -399,8 +419,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {"questions": phone_answers.questions()}
         if path == "/v1/loft":
             return phone_loft.current()
+        if path == "/v1/runway":
+            return phone_runway.current()
         if path == "/v1/center":
             return phone_center.board()
+        if path == "/v1/chief":
+            return phone_chief.thread()
         m = CENTER_PATH.fullmatch(path)
         return None if not m or m[2] == "/tell" else (phone_center.terminal if m[2] else phone_center.workspace)(m[1])
 
@@ -412,6 +436,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         if (m := CENTER_PATH.fullmatch(path)) and m[2] == "/tell":
             return self._tell(m[1], device)
+        if m := CHIEF_PATH.fullmatch(path):
+            return self._chief(m[1], device)
         m = ANSWER_PATH.fullmatch(path)
         if not m and path not in ("/v1/away", "/v1/device/push"):
             return self._refuse(404, "not_found", "No such page.")
@@ -437,6 +463,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._refuse(400, "bad_request", "A message needs its id and up to 4,000 characters, or one of the choices shown.")
         with diag.span("phone", op="tell", name_h=diag.h(device)) as sp:
             res = phone_center.tell(ws, {"id": f"{device}:{doc['id']}", "seen": doc.get("seen"), "key": key, "text": text.strip() if isinstance(text, str) else ""})
+            sp["did"] = res["did"]
+        return self._reply(STATUS.get(res["did"], 500), res)
+
+    def _turn(self, tid: str) -> None:
+        """Chief's reply so far, once there's more than `after` (its `rev`): the phone asks again until it's over."""
+        after = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("after", ["0"])[0]
+        got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped)
+        if not self._device():  # revoked while it waited
+            return None
+        return self._reply(200, got) if got else self._refuse(404, "not_found", "That reply is no longer there.")
+
+    def _live(self, device: str) -> None:
+        """Live Chat: this connection becomes the phone's WebSocket to the voice provider (phone_live.py)."""
+        token = self._token()
+        nonce = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if (self.headers.get("Upgrade") or "").lower() != "websocket" or not phone_live.NONCE.fullmatch(nonce):
+            return self._refuse(400, "bad_request", "Live Chat needs a WebSocket.")
+        cfg = live_settings()
+        if not cfg:
+            return self._refuse(404, "not_found", "Live Chat isn't set up on this host.")
+        self.close_connection = True
+        self.server.calls.begin(device, self.connection)  # before the provider is reached: a slow attempt mustn't end one made after it
+        try:
+            up = phone_live.dial(cfg[0], cfg[1], nonce)
+            with contextlib.closing(up), diag.span("phone", op="live", name_h=diag.h(device)) as sp, contextlib.suppress(OSError, ValueError):
+                sp["outcome"] = "dropped"  # unless it ends in one of pipe's ways
+                self.connection.setblocking(False)
+                early = self.rfile.read1(phone_live.CHUNK)  # sent with the request, before the socket was ours
+                sp["outcome"] = phone_live.pipe(self.connection, up, early or b"", lambda: (_holder(token) or {}).get("id") == device, self.server.stopped)
+        except OSError as e:  # only dial's
+            diag.event("phone", op="live", **diag.failure(e))
+            self._refuse(502, "failed", f"The host couldn't reach {phone_live.PROVIDERS[cfg[0]].name}.")
+        finally:
+            self.server.calls.end(device, self.connection)
+
+    def _chief(self, op: str, device: str) -> None:
+        if (doc := self._said()) is None:
+            return None
+        text, ids, yes = doc.get("text"), doc.get("ids"), doc.get("allow")
+        if op in ("send", "decide") and not re.fullmatch(r"[\w-]{8,64}", str(doc.get("id") or "")):
+            return self._refuse(400, "bad_request", "A message needs its id.")
+        if op == "send" and not (isinstance(text, str) and 0 < len(text.strip()) <= phone_answers.MAX_TEXT):
+            return self._refuse(400, "bad_request", "A message can be up to 4,000 characters.")
+        if op == "decide" and not (isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids) and isinstance(yes, bool)):
+            return self._refuse(400, "bad_request", "Say which requests, and whether to allow them.")
+        of = doc.get("of")  # what to stop, by the id it was sent or is listed with; older apps don't say
+        if op == "stop" and not (of is None or (isinstance(of, str) and of)):
+            return self._refuse(400, "bad_request", "Say which message to stop.")
+        with diag.span("phone", op=f"chief_{op}", name_h=diag.h(device)) as sp:
+            mid = f"{device}:{doc.get('id')}"
+            if op == "send":
+                res = phone_chief.send(mid, str(text).strip())
+            elif op == "decide":
+                res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True)
+            else:
+                res = phone_chief.stop((of, f"{device}:{of}") if of else ()) if op == "stop" else phone_chief.clear()
             sp["did"] = res["did"]
         return self._reply(STATUS.get(res["did"], 500), res)
 
@@ -479,6 +561,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._device():
             return
         return self._refuse(404, "not_found", "No such page.")
+
+
+def live_settings() -> tuple[str, str] | None:
+    """Live Chat's provider and its key. None: it's off here, or set up wrong, which `check` explains."""
+    try:
+        return phone_live.settings()
+    except (OSError, ValueError):
+        return None
+
+
+def live_voice() -> str | None:
+    """Which provider Live Chat talks to here, if any: the app speaks that one's protocol."""
+    cfg = live_settings()
+    return cfg[0] if cfg else None
 
 
 def host_name() -> str:
@@ -526,8 +622,27 @@ def _push(srv: Server) -> None:
                 diag.event("phone", op="push", **diag.failure(e))
 
 
+def _relay(srv: Server) -> None:
+    """Hand Chief the answers it acts on, one at a time, for as long as the server runs."""
+    pause: float = RELAY_SECS
+    while not srv.stopped.wait(pause):
+        try:
+            phone_chief.relay()
+            pause = RELAY_SECS
+        except Exception as e:  # noqa: BLE001 - it must not end the thread
+            if pause == RELAY_SECS:
+                diag.event("phone", op="relay", **diag.failure(e))
+            pause = RELAY_RETRY
+
+
 def serve(service: bool = False) -> int:
-    cfg = settings()
+    section = None
+    while service and section is None:  # stopping here would look like "turned off", and nothing would start it again
+        try:
+            section = _section()
+        except (OSError, ValueError):
+            time.sleep(WATCH_SECS)
+    cfg = settings(section)
     if not cfg["enabled"]:
         print('The phone server is off. Turn it on with `"phone": {"enabled": true}` in config.json.', file=sys.stderr)
         return 0 if service else 2
@@ -536,6 +651,7 @@ def serve(service: bool = False) -> int:
         srv.confirm = _ask_here
     threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
     threading.Thread(target=_push, args=(srv,), daemon=True).start()
+    threading.Thread(target=_relay, args=(srv,), daemon=True).start()
     diag.event("phone", op="serve", outcome="listening")
     print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):
@@ -604,8 +720,12 @@ def check() -> dict[str, Any]:
     up = _listening(cfg["port"])
     try:
         push = "on" if phone_push.settings() else "off: no push key in config.json"
-    except ValueError as e:
+    except (OSError, ValueError) as e:
         push = f"off: {e}"
+    try:
+        live = f"on, with {phone_live.PROVIDERS[got[0]].name}" if (got := phone_live.settings()) else "off: no voice key in config.json"
+    except (OSError, ValueError) as e:
+        live = f"off: {e}"
     if not cfg["enabled"]:
         todo = 'Turn it on: "phone": {"enabled": true} in config.json.'
     elif not up:
@@ -620,7 +740,7 @@ def check() -> dict[str, Any]:
         todo = f"Allow your phone: phone_api.py allow {waiting[-1]}" if waiting else "Pair your phone: phone_api.py pair"
     else:
         todo = ""
-    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "push": push, "next": todo}
+    return {"enabled": cfg["enabled"], "listening": up, "port": cfg["port"], "url": url, "funnel": funnel, "phones": n, "push": push, "live": live, "next": todo}
 
 
 def pair(url: str | None) -> int:
@@ -664,12 +784,23 @@ def _service_file() -> Path:
         (f"{UNIT}.plist" if sys.platform == "darwin" else f"{UNIT}.service")
 
 
+def _install_warnings(script: Path) -> list[str]:
+    out = []
+    if (script.parent.parent / ".git").is_file():  # a linked worktree: git's own is a folder
+        out.append(f"it runs from the worktree {script.parent.parent}, and stops working when that is removed. Install it from a checkout you keep.")
+    if not (shutil.which("claude") or shutil.which("codex")):
+        out.append("neither claude nor codex is on this shell's PATH, so Chief won't answer the phone. Run this again from a shell where one of them works.")
+    return out
+
+
 def install() -> int:
     if not settings()["enabled"]:
         print('Turn it on first: "phone": {"enabled": true} in config.json.', file=sys.stderr)
         return 2
     argv = [sys.executable, str(update.stable_script("phone_api.py", __file__)), "serve", "--service"]
     env = {k: v for k in ("PATH", "GREENLIGHT_HOME") if (v := os.environ.get(k))}  # a service starts with a bare PATH
+    for warning in _install_warnings(Path(argv[1])):
+        print(f"Note: {warning}", file=sys.stderr)
     f = _service_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":

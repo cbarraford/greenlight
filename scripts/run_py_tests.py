@@ -302,12 +302,10 @@ def _tree(pid):
     return tree
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError):  # gone, or the pid is someone else's now
-        return False
-    return True
+def _alive(pid: int) -> bool:
+    from _gl.state_io import pid_alive
+
+    return pid_alive(pid, allow_eperm=False)
 
 
 def _stop_trees(procs, grace=2):
@@ -416,22 +414,30 @@ def _suite_commands(scripts: list[Path], pytests: list[Path], workers: int, use_
 
 
 JOB_TIMEOUT = 780  # a hang guard: one shard or pytest batch (a third or more of test-py; ~450 s on mini) fits; fires before CI's 15 min
+FOCUS_SECS = 240  # a `--changed` run's whole budget, inside its gate's 300 s: some suites take longer alone on a busy Mac
 
 
-def run_jobs(jobs, workers, gh):
+def run_jobs(jobs, workers, gh, budget=None, left_out=None):
     """Run (label, cmd, env) jobs, `workers` at a time, each one's output printed whole when it ends. Returns failed labels.
+    budget: seconds for all of them; the label of a job it cuts short, or never starts, goes on `left_out`, not in the failures.
 
     Jobs stay in the runner's process group, so a signal to the group (a gate's timeout, Ctrl-C, a closed terminal)
     reaches them all directly; the runner also stops its own on SIGTERM or an interrupt."""
     live: dict[subprocess.Popen, str] = {}
     stop = threading.Event()
     tell = threading.Event()  # stopped by SIGTERM (a gate's timeout): say where it was; Ctrl-C stays one line
+    end = None if budget is None else time.monotonic() + budget
+    left_out = [] if left_out is None else left_out
 
     def one(job):
         if stop.is_set():
             return None
         label, cmd, env = job
         t0 = time.monotonic()
+        left = JOB_TIMEOUT if end is None else min(JOB_TIMEOUT, end - t0)
+        if left <= 0:
+            left_out.append(label)
+            return None
         # output to a file, not a pipe: waiting on a job is waiting on its process, never on a grandchild that holds a pipe
         with tempfile.TemporaryFile() as log, subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT) as p:
             live[p] = label
@@ -439,7 +445,7 @@ def run_jobs(jobs, workers, gh):
                 if stop.is_set():  # it started as the run was stopping
                     _stop_trees([p])
                     return None
-                p.wait(JOB_TIMEOUT)
+                p.wait(left)
                 timed_out = False
             except subprocess.TimeoutExpired:
                 _stop_trees([p])
@@ -447,11 +453,15 @@ def run_jobs(jobs, workers, gh):
             finally:
                 live.pop(p, None)
             log.seek(0)
-            out = log.read().decode(errors="replace") + (f"\ntimed out after {JOB_TIMEOUT}s\n" if timed_out else "")
+            out = log.read().decode(errors="replace") + (f"\ntimed out after {left:.0f}s\n" if timed_out else "")
         if stop.is_set():  # stopped with the run: stderr (all a gate keeps) gets where it was, maybe the test that hung
             if not tell.is_set():
                 return None
             print("\n".join([f"STOPPED {label}:", *out.rstrip().splitlines()[-6:]]), file=sys.stderr, flush=True)
+            return None
+        if timed_out and left < JOB_TIMEOUT:
+            left_out.append(label)
+            print("\n".join([f"--- {label} (cut short)", *out.rstrip().splitlines()[-6:]]), flush=True)
             return None
         return label, 124 if timed_out else p.returncode, out, time.monotonic() - t0
 
@@ -527,12 +537,32 @@ def _child_env(env, n):
     return child_env
 
 
-def _collect_suites(tests_dir, include_ui):
+# Scripts and packages whose tests go by another name
+TESTED_BY = {"local_gates": ("test_local_verify_gates.py",), "run_py_tests": ("test_coverage_harnesses.py", "test_local_verify_gates.py"),
+             "orch": ("test_orch_core.py",), "_gl": ("test_gl_foundation.py", "test_gl_primitives.py"), "harnesses": ("test_harnesses_contract.py",), "uitest": ("test_uitest_unit.py",),
+             "capture_job": ("test_preview_runs.py",), "harnesses_gen": ("test_harnesses_contract.py",), "telemetry_gen": ("test_contracts_gen.py",)}
+
+
+def _focused_tests(files):
+    """Changed test files and a script's direct test counterpart. CI still runs the whole suite."""
+    names = set()
+    for f in files:
+        path = Path(f)
+        if path.suffix == ".py":
+            if path.parent == Path("tests"):
+                names.add(path.name)
+            elif "scripts" in path.parts:
+                parts = path.with_suffix("").parts
+                names.update(*(TESTED_BY.get(n, (f"test_{n}.py",)) for n in parts[parts.index("scripts") + 1:]))  # its package's tests too
+    return names
+
+
+def _collect_suites(tests_dir, include_ui, selected=None):
     scripts: list[Path] = []
     pytests: list[Path] = []
     bad: list[tuple[Path, str]] = []
     for path in sorted(Path(tests_dir).glob("test_*.py")):
-        if is_ui_suite(path.name) and not include_ui:
+        if (selected is not None and path.name not in selected) or (is_ui_suite(path.name) and not include_ui):
             continue
         try:
             kind = classify_test_file(path)
@@ -599,6 +629,7 @@ def _emit_coverage(xml_path, env, json_path=None, fail_under=None, min_file=None
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Run all Greenlight Python test suites (scripts + pytest).")
+    ap.add_argument("--changed", action="store_true", help=f"Only changed tests and tests named after changed scripts, for at most {FOCUS_SECS} s")
     ap.add_argument("--include-ui", action="store_true", help="Also run the app-launching tests/test_uitest*.py suites")
     ap.add_argument("--tests-dir", default=str(ROOT / "tests"), help="Directory containing test_*.py files")
     ap.add_argument("--coverage", default=None, help="Write combined Cobertura XML coverage report to this path")
@@ -608,31 +639,52 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=default_jobs(), help="Suites run at once (default: $GREENLIGHT_TEST_JOBS or host-scaled)")
     args = ap.parse_args(argv)
 
+    if args.changed and args.include_ui:
+        ap.error("--changed never runs the UI suites: it doesn't queue for the host")
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     use_cov = bool(args.coverage)
-    scripts, pytests, bad = _collect_suites(args.tests_dir, args.include_ui)
-    failed = []
+    files, selected = [], None
+    if args.changed:
+        import local_gates  # noqa: PLC0415
+        files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
+        if files is None:
+            ap.error("cannot determine changed files")
+        selected = _focused_tests(files)
+    scripts, pytests, bad = _collect_suites(args.tests_dir, args.include_ui, selected)
+    if args.changed and not (scripts or pytests or bad):
+        print("left to CI: every test, none is named after this diff's files")
+        return 0
+    ran = {p.name for p in (*scripts, *pytests, *(p for p, _ in bad))}
+    untested = [f for f in files if (names := _focused_tests([f])) and not names & ran]
+    failed: list[str] = []
+    left_out: list[str] = []
     for path, why in bad:
         rel = _rel(path)
         print(f"FAIL {rel}: {why}", file=sys.stderr)
         failed.append(rel)
 
     cov_errs: list[str] = []
-    lock_slots = default_lock_slots("make test-py")
-    with tempfile.TemporaryDirectory(prefix="gl-cov-", ignore_cleanup_errors=True) as cov_dir, host_test_lock("make test-py", slots=lock_slots):
+    # A focused run is a few suites inside a gate's timeout: queued behind a whole `make test-py`, it would time out unrun.
+    lock = contextlib.nullcontext() if args.changed else host_test_lock("make test-py", slots=default_lock_slots("make test-py"))
+    unqueued = {LOCK_ENV: "focused"} if args.changed else {}
+    with tempfile.TemporaryDirectory(prefix="gl-cov-", ignore_cleanup_errors=True) as cov_dir, lock:
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
         jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
+        if args.changed:  # on a budget: the short ones first, and pytest stops at a failure, so a slow test after it never hides one
+            jobs = [(lbl, [*cmd, "-x"] if lbl.startswith("pytest ") else cmd) for lbl, cmd in reversed(jobs)]
         # script suites leave their mkdtemp folders behind (hundreds a run): they go with ours. pytest keeps its own last few.
         script_tmp = Path(cov_dir) / "t"
         script_tmp.mkdir()
         t0 = time.monotonic()
         failed += [lbl.removeprefix("pytest ") for lbl in run_jobs(
-            [(lbl, cmd, _child_env(env, i) | ({} if lbl.startswith("pytest ") else {"TMPDIR": str(script_tmp)}))
-             for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh)]
+            [(lbl, cmd, _child_env(env, i) | ({} if lbl.startswith("pytest ") else {"TMPDIR": str(script_tmp)}) | unqueued)
+             for i, (lbl, cmd) in enumerate(jobs)], args.jobs, gh, FOCUS_SECS if args.changed else None, left_out)]
         print(f"ran {len(jobs)} worker job(s) ({len(scripts)} script + {len(pytests)} pytest), {args.jobs} at a time, in {time.monotonic() - t0:.0f}s", flush=True)
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)
 
+    for label in [*left_out, *(f"{f}, none of its tests ran here" for f in untested)]:  # local_gates.py counts these lines, at the end of our output
+        print(f"left to CI: {label}", flush=True)
     if failed:
         print(f"FAILED {len(failed)} test suite(s): {', '.join(failed)}", file=sys.stderr)
         return 1
@@ -640,6 +692,9 @@ def main(argv=None):
         for e in cov_errs:
             print(f"COVERAGE FAIL: {e}", file=sys.stderr)
         return 1
+    if left_out:
+        print(f"ok  {len(jobs) - len(left_out)} of {len(jobs)} job(s) passed, the rest ran out of time")
+        return 0
     print(f"ok  {len(scripts)} script suite(s) + {len(pytests)} pytest suite(s) passed")
     return 0
 

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ import diag  # noqa: E402
 DEFAULT_DEVICE = "iPhone 16"
 DEFAULT_MIN_IOS = "17.0"
 MIN_DISK_GB = 20.0
+SUITE_SECS = 3600  # one xcodebuild test run; a longer suite asks for more with --suite-secs
 SIM_PREFIX = "gl-"
 BASE_SIM_PREFIX = "Greenlight-Base-"
 SKIP_DIRS = frozenset({".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage"})
@@ -808,19 +810,23 @@ def bootstrap_worktree(ws_path: str | Path = ".", force: bool = False) -> dict[s
 # ---- Per-worktree cloned Simulator management
 
 
-def _simctl_devices() -> list[dict[str, Any]]:
-    p = _run(["xcrun", "simctl", "list", "devices", "-j"], timeout=20)
+def _simctl_devices(device_set: str = "", *, available_only: bool = True) -> list[dict[str, Any]]:
+    argv = ["xcrun", "simctl", *(["--set", device_set] if device_set else []), "list", "devices", "-j"]
+    p = _run(argv, timeout=30 if device_set else 20)
     if p.returncode != 0:
         raise RuntimeError(f"simctl list devices failed: {(p.stderr or p.stdout).strip()[:300]}")
     try:
-        raw = json.loads(p.stdout).get("devices") or {}
+        parsed = json.loads(p.stdout)
     except ValueError as e:
         raise RuntimeError(f"simctl returned invalid JSON: {e}") from None
+    raw = parsed.get("devices") if isinstance(parsed, dict) else None
+    if not isinstance(raw, dict):
+        return []
     out: list[dict[str, Any]] = []
     for runtime, items in raw.items():
         if "iOS" not in str(runtime) or not isinstance(items, list):
             continue
-        out.extend({**d, "runtime": runtime} for d in items if isinstance(d, dict) and d.get("isAvailable", True))
+        out.extend({**d, "runtime": runtime} for d in items if isinstance(d, dict) and (not available_only or d.get("isAvailable", True)))
     return out
 
 
@@ -960,6 +966,9 @@ def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]
         _run(["xcrun", "simctl", "shutdown", udid], timeout=20)
         p = _run(["xcrun", "simctl", "delete", udid], timeout=30)
         removed_sim = p.returncode == 0
+    if sys.platform == "darwin":
+        sim_names = {f"{SIM_PREFIX}{workspace_slug(root)}", str((rec or {}).get("sim_name") or "")} - {""}
+        _delete_clones(sim_names.__contains__)
     dd = Path((rec or {}).get("derived_data") or derived_dir(root))
     if dd.is_dir():
         shutil.rmtree(dd, ignore_errors=True)
@@ -970,19 +979,37 @@ def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]
     }
 
 
+def _delete_clones(dead: Callable[[str], bool]) -> list[str]:
+    """Delete the clones xcodebuild spread a simulator's tests over, for each simulator that's `dead`. It does so itself, unless it was killed."""
+    clones = "xcrun", "simctl", "--set", "testing"  # Xcode keeps them apart from the other simulators
+    removed: list[str] = []
+    with contextlib.suppress(RuntimeError):
+        for dev in _simctl_devices("testing", available_only=False):
+            name, udid = str(dev.get("name") or ""), str(dev.get("udid") or "")
+            if udid and name.startswith("Clone ") and dead(name.partition(" of ")[2]):
+                _run([*clones, "shutdown", udid], timeout=20)
+                if _run([*clones, "delete", udid], timeout=30).returncode == 0:
+                    removed.append(name)
+    return removed
+
+
 def _prune_simctl_orphans(live_slugs: set[str]) -> list[str]:
     removed: list[str] = []
     if sys.platform != "darwin":
         return removed
+
+    def is_orphan(name: str) -> bool:
+        return name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs
+
     with contextlib.suppress(RuntimeError):
         for dev in _simctl_devices():
             name = str(dev.get("name") or "")
-            if name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs:
+            if is_orphan(name):
                 udid = str(dev["udid"])
                 _run(["xcrun", "simctl", "shutdown", udid], timeout=20)
                 if _run(["xcrun", "simctl", "delete", udid], timeout=30).returncode == 0:
                     removed.append(name)
-    return removed
+    return removed + _delete_clones(is_orphan)
 
 
 def prune_orphans() -> dict[str, Any]:
@@ -1109,6 +1136,87 @@ def parse_xctest_output(text: str) -> dict[str, Any]:
     }
 
 
+_SUITE_SETUP_RE = re.compile(r"\bsuite\s+set\s*up\b", re.I)
+
+
+def _node_failure_message(node: dict[str, Any]) -> str:
+    msgs: list[str] = []
+    raw_children = node.get("children")
+    children: list[Any] = raw_children if isinstance(raw_children, list) else []
+    for child in children:
+        if isinstance(child, dict) and str(child.get("nodeType") or "").lower() == "failure message":
+            if text := str(child.get("name") or child.get("details") or "").strip():
+                msgs.append(text)
+    return "; ".join(msgs[:3]) if msgs else str(node.get("details") or "").strip()
+
+
+def _collect_suite_setup_nodes(
+    nodes: list[Any], parent_suite: str, out: list[dict[str, Any]]
+) -> tuple[bool, bool]:
+    """Walk xcresult testNodes; return `(has_failed_case, has_suite_setup_failure)`."""
+    any_failed_case = False
+    any_setup_fail = False
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        ntype = str(node.get("nodeType") or "").lower()
+        name = str(node.get("name") or "")
+        ident = str(node.get("nodeIdentifier") or "")
+        res = str(node.get("result") or "").lower()
+        raw_children = node.get("children")
+        children: list[Any] = raw_children if isinstance(raw_children, list) else []
+        next_suite = name if (ntype == "test suite" or "bundle" in ntype) else parent_suite
+        if _SUITE_SETUP_RE.search(name) or _SUITE_SETUP_RE.search(ident):
+            msg = _node_failure_message(node)
+            if res == "failed" or msg:
+                label = ident or (f"{parent_suite}/{name}" if parent_suite and name else name or "Suite Set Up")
+                out.append({"test": label, "file": "", "line": 0, "message": msg or "Suite Set Up failed"})
+                any_setup_fail = True
+            continue
+        child_failed_case, child_setup_fail = _collect_suite_setup_nodes(children, next_suite, out)
+        any_failed_case = any_failed_case or child_failed_case or (ntype == "test case" and res == "failed")
+        any_setup_fail = any_setup_fail or child_setup_fail
+        if ntype == "test suite" and res == "failed" and not child_failed_case and not child_setup_fail:
+            msg = _node_failure_message(node) or "Test Suite failed during set up (unexecuted tests dropped)"
+            out.append({"test": f"{name}/Suite Set Up" if name else "Suite Set Up", "file": "", "line": 0, "message": msg})
+            any_setup_fail = True
+    return any_failed_case, any_setup_fail
+
+
+def _xcresult_suite_setup_failures(bp: Path) -> list[dict[str, Any]]:
+    p = _run(["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(bp)], timeout=30)
+    if p.returncode != 0:
+        return []
+    try:
+        doc = json.loads(p.stdout)
+    except ValueError:
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("testNodes"), list):
+        return []
+    found: list[dict[str, Any]] = []
+    _collect_suite_setup_nodes(doc["testNodes"], "", found)
+    return found
+
+
+def _summary_failures(doc: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    failures: list[dict[str, Any]] = []
+    suite_setup: list[dict[str, Any]] = []
+    raw_failures = doc.get("testFailures")
+    items: list[Any] = raw_failures if isinstance(raw_failures, list) else []
+    for f in items:
+        if not isinstance(f, dict):
+            continue
+        tname = str(f.get("testName") or "")
+        tident = str(f.get("testIdentifierString") or "")
+        is_setup = bool(_SUITE_SETUP_RE.search(tname) or _SUITE_SETUP_RE.search(tident))
+        label = (tident or tname) if is_setup else (tname or tident)
+        entry = {"test": label, "file": "", "line": 0, "message": str(f.get("message") or f.get("failureText") or "")}
+        failures.append(entry)
+        if is_setup:
+            suite_setup.append(entry)
+    return failures, suite_setup
+
+
 def parse_xcresult(bundle_path: str | Path) -> dict[str, Any] | None:
     """Read structured test summary from an .xcresult bundle via xcresulttool when available."""
     bp = Path(bundle_path)
@@ -1121,22 +1229,38 @@ def parse_xcresult(bundle_path: str | Path) -> dict[str, Any] | None:
         doc = json.loads(p.stdout)
     except ValueError:
         return None
-    failures = [
-        {
-            "test": str(f.get("testName") or f.get("testIdentifierString") or ""),
+    if not isinstance(doc, dict):
+        return None
+    failures, suite_setup_failures = _summary_failures(doc)
+    result = str(doc.get("result") or "")
+    executed = int(doc.get("totalTestCount") or 0)
+    passed = int(doc.get("passedTests") or 0)
+    failed = int(doc.get("failedTests") or 0)
+    skipped = int(doc.get("skippedTests") or 0)
+    if result.lower() != "passed" or failed > 0 or failures or executed == 0:
+        seen_setup = {entry["test"].lower() for entry in suite_setup_failures}
+        for entry in _xcresult_suite_setup_failures(bp):
+            if entry["test"].lower() not in seen_setup:
+                seen_setup.add(entry["test"].lower())
+                suite_setup_failures.append(entry)
+                failures.append(entry)
+    if result.lower() == "failed" and failed == 0 and not suite_setup_failures:
+        diag_entry = {
+            "test": "Suite Set Up",
             "file": "",
             "line": 0,
-            "message": str(f.get("message") or ""),
+            "message": "xcresult reported Failed with failedTests=0 (suite set-up failure or unexecuted tests dropped)",
         }
-        for f in (doc.get("testFailures") or [])
-        if isinstance(f, dict)
-    ]
+        suite_setup_failures.append(diag_entry)
+        failures.append(diag_entry)
     return {
-        "result": str(doc.get("result") or ""),
-        "executed": int(doc.get("totalTestCount") or 0),
-        "passed": int(doc.get("passedTests") or 0),
-        "failed": int(doc.get("failedTests") or 0),
-        "skipped": int(doc.get("skippedTests") or 0),
+        "result": result,
+        "executed": executed,
+        "passed": passed,
+        "failed": max(failed, len(suite_setup_failures)),
+        "skipped": skipped,
+        "suite_setup_failures": suite_setup_failures[:50],
+        "unexecuted_suites_dropped": bool(suite_setup_failures),
         "failures": failures[:50],
     }
 
@@ -1169,7 +1293,7 @@ def _xcodebuild_base_argv(info: dict[str, Any], scheme: str, udid: str, configur
 # ---- Build, Test, Run
 
 
-def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str]) -> dict[str, Any] | None:
+def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str], secs: int = 1200) -> dict[str, Any] | None:
     cfg = load_ios_config(ws_path)
     host = mac_host.strip() or str(cfg.get("mac_host") or "").strip()
     if sys.platform == "darwin" and not mac_host.strip():
@@ -1183,7 +1307,7 @@ def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args
         return None
     import ios_bridge
 
-    return ios_bridge.run_remote(host, ws_path, [cmd, *extra_args])
+    return ios_bridge.run_remote(host, ws_path, [cmd, *extra_args], secs=secs)
 
 
 def build_app(
@@ -1235,15 +1359,25 @@ def test_app(
     test_plan: str = "",
     only: str = "",
     mac_host: str = "",
+    each_test_secs: int = 0,
+    workers: int = 1,
+    suite_secs: int = SUITE_SECS,
 ) -> dict[str, Any]:
-    """Run XCTest / Swift Testing on the worktree's cloned Simulator and parse .xcresult."""
+    """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
+    if workers < 1:
+        raise ValueError("--workers must be at least 1")
+    if suite_secs < 1:
+        raise ValueError("--suite-secs must be at least 1")
     extra = [
         *(["--scheme", scheme] if scheme else []),
         *(["--device", device] if device else []),
         *(["--test-plan", test_plan] if test_plan else []),
         *(["--only", only] if only else []),
+        *(["--each-test-secs", str(each_test_secs)] if each_test_secs else []),
+        *(["--suite-secs", str(suite_secs)] if suite_secs != SUITE_SECS else []),
+        *(["--workers", str(workers)] if workers > 1 else []),
     ]
-    if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra):
+    if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra, secs=max(1200, suite_secs + 600)):
         return remote
     root = Path(ws_path).resolve()
     with diag.span("ios", op="test"):
@@ -1261,17 +1395,36 @@ def test_app(
             argv.extend(["-testPlan", test_plan])
         if only:
             argv.extend(f"-only-testing:{t}" for t in only.split(","))
+        if each_test_secs:  # a test stuck this long fails by name, and the run goes on with the next
+            argv.extend(["-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(each_test_secs),
+                         "-maximum-test-execution-time-allowance", str(each_test_secs)])
+        if workers > 1:  # xcodebuild clones the simulator, and hands each clone a test class at a time
+            argv.extend(["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", str(workers)])
         argv.append("test")
         t0 = time.monotonic()
-        p = _run(argv, cwd=root, timeout=3600)  # a full UI suite takes half an hour on a small Mac
+        p = _run(argv, cwd=root, timeout=suite_secs)
         secs = round(time.monotonic() - t0, 2)
         combined = p.stdout + ("\n" + p.stderr if p.stderr else "")
         build_info = parse_xcodebuild_output(combined)
         xc = parse_xcresult(result_bundle)
         tests = xc or parse_xctest_output(combined)
         log_path = _save_log("test", root, combined)
+        suite_setup_failures = tests.get("suite_setup_failures") or []
+        ok = (
+            p.returncode == 0
+            and not suite_setup_failures
+            and str(tests.get("result") or "").lower() != "failed"
+            and int(tests.get("failed") or 0) == 0
+        )
+        error = ""
+        if suite_setup_failures:
+            names = ", ".join(str(f.get("test") or "Suite Set Up") for f in suite_setup_failures[:5])
+            error = (
+                f"XCTest Suite Set Up failed ({names}); unexecuted tests in the failed suite were dropped "
+                f"from totalTestCount with skipped={tests.get('skipped', 0)}."
+            )
         return {
-            "ok": p.returncode == 0,
+            "ok": ok,
             "rc": p.returncode,
             "secs": secs,
             "scheme": chosen_scheme,
@@ -1280,6 +1433,7 @@ def test_app(
             "log": log_path,
             "build_errors": build_info["errors"],
             "tests": tests,
+            **({"error": error} if error else {}),
         }
 
 
@@ -1877,6 +2031,10 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument(flag, default=default)
         if name == "run":
             p.add_argument("--launch-arg", action="append", default=[])
+        if name == "test":
+            p.add_argument("--each-test-secs", type=int, default=0)
+            p.add_argument("--suite-secs", type=int, default=SUITE_SECS)
+            p.add_argument("--workers", type=int, default=1)
         p.add_argument("--json", action="store_true")
 
     _add_ui_device_parsers(sub)
@@ -1892,7 +2050,7 @@ def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
         "bootstrap": lambda: bootstrap_worktree(a.path, force=a.force),
         "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac),
         "build": lambda: build_app(a.cwd, scheme=a.scheme, device=a.device, configuration=a.configuration, mac_host=a.mac),
-        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac),
+        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers),
         "run": lambda: run_app(a.cwd, scheme=a.scheme, device=a.device, launch_args=a.launch_arg, mac_host=a.mac),
         "ui": lambda: ui_action(a.subcmd, a.cwd, {k: getattr(a, k) for k in ui_keys}, mac_host=a.mac),
         "snap": lambda: snap_matrix(a.cwd, variants=a.variants.split(","), name=a.name, out_dir=a.out, status_bar=not a.no_status_bar, mac_host=a.mac),
@@ -1919,6 +2077,8 @@ def _print_human(cmd: str, res: dict[str, Any]) -> None:
         tests = res.get("tests") or {}
         status = "ok" if res.get("ok") else "FAIL"
         print(f"{status}: test {res.get('scheme', '')} in {res.get('secs', 0)}s ({tests.get('passed', 0)} passed, {tests.get('failed', 0)} failed)")
+        if res.get("error"):
+            print(f"  error: {res['error']}")
         for f in tests.get("failures") or []:
             print(f"  fail: {f.get('test') or f.get('file')}: {f.get('message')}")
         return

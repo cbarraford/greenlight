@@ -129,7 +129,14 @@ final class Core: ObservableObject {
     var subs = Set<AnyCancellable>()
     lazy var voice: Voice = { let v = Voice(); v.core = self; return v }()
     lazy var canvas: Canvas = { let c = Canvas(); c.core = self; return c }()  // typed chat's canvas (#208)
-    @Published var stepInView: String?  // the step just picked on a time strip (PickedStep.place): the transcript scrolls to it
+    @Published var stepInView: String?  // the step just picked on a line map (PickedStep.place): the transcript scrolls to it
+    /// Puts away the step picked on the active run's line map; true if it was in view (another look may have taken the map's place).
+    @discardableResult
+    func clearPickedStep() -> Bool {
+        guard let r = run, let i = r.picked else { return false }
+        r.picked = nil; stepInView = nil
+        return r.steps.indices.contains(i) && RunLook.of(r.steps, now: now, mono: voice.look.id == "phosphor") == .line
+    }
     @Published var canvasTick = 0  // the canvas drew, resized or folded: the transcript scrolls to its newest reply
     @Published var attached: [Attached] = []
     var unattach: ((String) -> Void)?  // tells the dashboard to empty that dock slot
@@ -1724,11 +1731,17 @@ final class Core: ObservableObject {
         if !t.isEmpty && input.first?.isWhitespace != true { sent = [Sent(t: t, at: Date())] + sent.filter { $0.t != t }.prefix(499) }  // ignorespace
         input = ""; files = []; fileNote = ""; refused = []  // the composer showed them
         if vim { vimKeys.mode = vimStart }
-        let q = t.isEmpty ? nil : openChatQuestion  // typing answers this chat's open question
-        if q == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
+        let q = t.isEmpty ? nil : openChatQuestion
+        let option = q.flatMap { pickedOption($0.options, t) }
+        let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
+        let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
+        if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
         }
-        if let q, fs.isEmpty { answer(q, t) } else { if let q { answer(q, t, send: false); settleAnswer(q.id) }; send(t, files: fs) }  // with files: no answerBack
+        // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
+        // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
+        let newest = replies.last { $0.asksPlainly || $0.questionExpired || question(for: $0).map { $0.answer == nil } ?? false }
+        if let q, let option, fs.isEmpty, newest?.options.isEmpty != true { answer(q, option) } else { send(t, files: fs) }
     }
 
     var hmatches: [(s: Sent, pos: [Int])] {
@@ -2368,6 +2381,7 @@ final class Core: ObservableObject {
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired
+        m.asksPlainly = questionStatus == "saved" && options.isEmpty
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
@@ -2407,9 +2421,9 @@ final class Core: ObservableObject {
                 if !supersededSet.isEmpty {
                     closeSending(where: { !$0.ping && sameHost(askedOn($0), r.runHost) && $0.decisionID.map { supersededSet.contains($0) } == true }, as: "(superseded)")
                 }
-                let retired = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
+                _ = supersedeChatDuplicates(matching: q, on: r.runHost, supersededIDs: supersededSet)
                 questions.append(q); chatQ = q
-                if retired { onQuestionsChanged() }
+                onQuestionsChanged()
             }
         }
         if ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {  // light up the hexes it's about, until the next reply (cleared now, so a failed call can't leave old ones lit)

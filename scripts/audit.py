@@ -60,6 +60,7 @@ from urllib.parse import quote, urlparse
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import bins  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl.redaction import (  # noqa: E402
     CLIPPED_CREDENTIAL_RE,
     EMAIL_RE as EMAIL_RE,
@@ -632,7 +633,10 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
         return {"ok": False, "failed": [], "checks": {}, "error": "unclosed private-key marker: cannot safely audit"}
     t = cfg()["threshold"]
     qs, ev = _contract_questions(checks, goal=goal, diff=diff, safe_old_diff=safe_old_diff, replies=replies, outbound=outbound)
-    ans = ask(state, qs)
+    # The push gate and the merge audit judge one goal and diff, so they share decide's cached answer: the questions hold both.
+    # SafeToPublish is asked in calls of its own (ALONE), on each one's own outbound text. A refresh ("retry") asks anew.
+    shared = checks == MERGE_CHECKS and state.get("action") in ("push", "merge") and "retry" not in state
+    ans = ask({"cwd": state.get("cwd"), "action": "branch"} if shared else state, qs)
     scope = _scope_review(state, qs, ans, t, full_send, enabled=scope_review)
     failed = []
     for k, r in ans.items():
@@ -1983,6 +1987,9 @@ def _checked_merge_peer_hold(forge, project, iid):
 def checked_merge(forge, project, iid, target, sha, target_oid, cmd):
     """Run the forge merge only while its head, target and target commit still match the audited pair and card baseline."""
     import greenlight  # noqa: PLC0415
+    if phone_origin.here():
+        print(f"AUDIT ERROR {phone_origin.WHY}")
+        return 4
     repo_ref = greenlight.forge_repo(project)
     valid = (["gh", "pr", "merge", str(iid), "-R", repo_ref] if forge == "github" else
              ["glab", "mr", "merge", str(iid), "-R", repo_ref, "--yes"])
@@ -2097,9 +2104,10 @@ def key(path, sha, tag="", action="merge"):
 def cached(path, sha, tag="", action="merge"):
     f = state_dir() / f"{key(path, sha, tag, action)}.json"
     try:
-        return json.loads(f.read_text())
+        data = json.loads(f.read_text())
     except (FileNotFoundError, ValueError):
         return None
+    return data if isinstance(data, dict) else None
 
 
 def save(path, sha, res, tag="", action="merge"):
@@ -2122,7 +2130,11 @@ RETRY = 600  # an error, or a pass no model looked at, is asked again after this
 
 def _retryable_rejudge(c):
     """A failed second-judge attempt caused by a transient error or unanswered model should expire after RETRY."""
-    for rec in (c.get("scope_rejudge"), c.get("rejudged"), *(c.get("rejudged_each") or {}).values()):
+    if not isinstance(c, dict):
+        return False
+    rejudged_each = c.get("rejudged_each")
+    each_vals = rejudged_each.values() if isinstance(rejudged_each, dict) else ()
+    for rec in (c.get("scope_rejudge"), c.get("rejudged"), *each_vals):
         if not isinstance(rec, dict) or rec.get("passed"):
             continue
         if rec.get("error"):
@@ -2133,8 +2145,60 @@ def _retryable_rejudge(c):
     return False
 
 
+def _valid_failed_item(f):
+    return (isinstance(f, dict)
+            and isinstance(f.get("contract"), str) and bool(f["contract"].strip())
+            and isinstance(f.get("check"), str) and bool(f["check"].strip())
+            and _finite_ts(f.get("p_broken")) is not None)
+
+
+def _valid_rejudge_rec(rec):
+    if not isinstance(rec, dict):
+        return False
+    second = rec.get("second")
+    return second is None or (isinstance(second, dict) and all(isinstance(v, dict) for v in second.values()))
+
+
+def _valid_cached_rejudges(c):
+    if "checks" in c and c["checks"] is not None:
+        if not isinstance(c["checks"], dict) or not all(isinstance(v, dict) for v in c["checks"].values()):
+            return False
+    for key_name in ("rejudged", "scope_rejudge", "scope_rejudged"):
+        if key_name in c and c[key_name] is not None and not _valid_rejudge_rec(c[key_name]):
+            return False
+    if "rejudged_each" in c and c["rejudged_each"] is not None:
+        if not isinstance(c["rejudged_each"], dict) or not all(_valid_rejudge_rec(v) for v in c["rejudged_each"].values()):
+            return False
+    return True
+
+
+def _valid_non_verdict_audit(c):
+    is_push_status = isinstance(c.get("stamp"), str) and isinstance(c.get("blocked"), bool | list)
+    is_push_receipt = isinstance(c.get("new_sha"), str) and isinstance(c.get("project"), str)
+    return is_push_status or is_push_receipt or bool(c.get("error") or c.get("unverified"))
+
+
+def _valid_cached_audit(c):
+    if not isinstance(c, dict) or not c:
+        return False
+    if "failed" in c:
+        if not isinstance(c["failed"], list) or not all(_valid_failed_item(f) for f in c["failed"]):
+            return False
+    if "ok" not in c:
+        return _valid_non_verdict_audit(c) and _valid_cached_rejudges(c)
+    if not isinstance(c["ok"], bool):
+        return False
+    if c["ok"]:
+        if c.get("failed") or c.get("error") or c.get("inconclusive") or c.get("closed") or c.get("pending"):
+            return False
+    elif not (c.get("failed") or c.get("error") or c.get("unverified") or c.get("closed")
+              or c.get("pending") or c.get("inconclusive") or _retryable_rejudge(c)):
+        return False
+    return _valid_cached_rejudges(c)
+
+
 def fresh(c):
-    if not c or _missed_second_read(c):
+    if not _valid_cached_audit(c) or _missed_second_read(c):
         return False
     if c.get("error") or c.get("unverified") or _retryable_rejudge(c):
         ts = _finite_ts(c.get("ts"))
@@ -2177,10 +2241,15 @@ def _has_objection_evidence(base, f, checks, push):
 def _merge_rejudge_candidate(res, push=False):
     """Return the single failed base check when a merge audit (or a push) failed only on one model-judged contract with no
     objection evidence."""
-    failed = res.get("failed") or []
-    if res.get("ok") or res.get("error") or not failed:
+    if not isinstance(res, dict):
         return None
-    checks = res.get("checks") or {}
+    failed = res.get("failed")
+    if res.get("ok") or res.get("error") or not isinstance(failed, list | tuple) or not failed:
+        return None
+    if not all(isinstance(f, dict) for f in failed):
+        return None
+    raw_checks = res.get("checks")
+    checks = raw_checks if isinstance(raw_checks, dict) else {}
     bases = {_base_check(f.get("check")) for f in failed}
     if len(bases) != 1:
         return None
@@ -2282,14 +2351,22 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
 
 
 def _failed_by_contract(res):
+    if not isinstance(res, dict):
+        return {}
+    failed = res.get("failed")
+    if not isinstance(failed, list | tuple):
+        return {}
     by: dict = {}
-    for f in res.get("failed") or []:
-        by.setdefault(_base_check(f.get("check")), []).append(f)
+    for f in failed:
+        if isinstance(f, dict):
+            by.setdefault(_base_check(f.get("check")), []).append(f)
     return by
 
 
 def _missed_second_read(c):
     """True for a cached block on several contracts from before each got its own second judge, when one of them would now be read."""
+    if not isinstance(c, dict):
+        return False
     by = _failed_by_contract(c)
     return len(by) > 1 and "rejudged_each" not in c and any(_merge_rejudge_candidate({**c, "failed": fs}) for fs in by.values())
 
@@ -2591,21 +2668,37 @@ def _base_check(check):
 
 
 def _evidence(f):
-    return str(f.get("evidence") or "").strip().rstrip(".")
+    return str(f.get("evidence") or "").strip().rstrip(".") if isinstance(f, dict) else ""
 
 
 def _failure(f):
+    if not isinstance(f, dict):
+        return ""
+    contract = f.get("contract")
+    check = f.get("check")
+    p_broken = _finite_ts(f.get("p_broken"))
     ev = _evidence(f)
-    return f"{f['contract']} ({f['check']}, p={f['p_broken']:.2f})" + (f" {ev}" if ev else "")
+    if isinstance(contract, str) and contract and isinstance(check, str) and check and p_broken is not None:
+        return f"{contract} ({check}, p={p_broken:.2f})" + (f" {ev}" if ev else "")
+    parts = [x for x in (contract if isinstance(contract, str) and contract else "",
+                         f"({check})" if isinstance(check, str) and check else "") if x]
+    label = " ".join(parts)
+    return (f"{label} {ev}" if label and ev else label or ev).strip()
 
 
 def _failures(failed):
-    return "; ".join(map(_failure, failed))
+    if not isinstance(failed, list | tuple):
+        return ""
+    return "; ".join(text for f in failed if (text := _failure(f)))
 
 
 def summary(res):
+    if not isinstance(res, dict):
+        return "the audit couldn't run (malformed record)"
     if res.get("inconclusive"):  # conclusive non-scope failures first so truncation never hides secrets/tests, then evidenced scope parts
-        kept = [f for f in res.get("failed") or () if _evidence(f) or _base_check(f.get("check")) != "diff_matches_goal"]
+        raw_failed = res.get("failed")
+        items = [f for f in raw_failed if isinstance(f, dict)] if isinstance(raw_failed, list | tuple) else []
+        kept = [f for f in items if _evidence(f) or _base_check(f.get("check")) != "diff_matches_goal"]
         kept.sort(key=lambda f: 0 if _base_check(f.get("check")) == "no_secrets_or_pii" else 1 if _base_check(f.get("check")) != "diff_matches_goal" else 2)
         found = _failures(kept)
         return "Scope audit inconclusive after reassessment: a file or change and reason are missing" + (f". Found: {found}" if found else "")
@@ -2615,7 +2708,15 @@ def summary(res):
         return "auditing"
     if res.get("error"):
         return f"the audit couldn't run ({res['error']})"
-    return _failures(res["failed"]) or "passed"
+    if failed := _failures(res.get("failed")):
+        return failed
+    raw_failed = res.get("failed")
+    no_failed = "failed" not in res or (isinstance(raw_failed, list | tuple) and not raw_failed)
+    if res.get("ok") is True and no_failed:
+        return "passed"
+    if res.get("ok") is False:
+        return "blocked"
+    return "the audit couldn't run (malformed record)"
 
 
 def once(f, stale=None):

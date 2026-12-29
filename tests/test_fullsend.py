@@ -601,6 +601,124 @@ def test_cli_errors_are_json(gl_home: Path, capsys: pytest.CaptureFixture[str]) 
     assert "full_send" not in (json.loads((gl_home / "config.json").read_text()) if (gl_home / "config.json").exists() else {})
 
 
+def test_cli_on_and_off_take_a_worktree_path(gl_home: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [_row(str(wt))]}))
+    assert fullsend.main(["on", str(wt)]) == 0
+    assert json.loads(capsys.readouterr().out)["name"] == "ws-7" and list(fullsend.members()) == [str(wt)]
+    assert fullsend.main(["off", str(wt)]) == 0 and not fullsend.members()
+
+
+@pytest.mark.parametrize("arg", ["{wt}", "{wt}/", "octo/fix#12"])
+def test_cli_off_takes_the_path_of_a_workspace_the_scan_dropped(arg: str, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    wt = tmp_path / "octo" / "fix#12"
+    wt.mkdir(parents=True)
+    row = _row(str(wt))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    assert dash.fullsend_op("on", "ws-7")["steward"]
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}))
+    wt.rmdir()
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    assert fullsend.main(["on", str(wt)]) == 1 and fullsend.members()  # only `off` works without a scan row
+    capsys.readouterr()
+    assert fullsend.main(["off", arg.format(wt=wt)]) == 0 and not fullsend.members()
+    out = json.loads(capsys.readouterr().out)
+    assert (out["name"], out["full_send"], out["steward"]) == ("ws-7", False, False)
+    assert out["activity"][0]["summary"] == "Returned to the board"
+    assert not ws_state.load("ws-7")["steward"]
+    assert fullsend.main(["off", str(wt)]) == 1  # nobody there any more
+
+
+def test_cli_off_by_path_leaves_a_new_workspace_of_that_name_alone(gl_home: Path, tmp_path: Path) -> None:
+    fullsend.set_member(str(tmp_path / "old"), "ws-7", "ws-7", True, wid="wt-old", branch="b7")
+    row = _row(str(tmp_path / "new"))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [row]}))
+    ws_state.observe(row)
+    ws_state.set_steward("ws-7", True, row=row)
+    before = ws_state.load("ws-7")
+    assert fullsend.main(["off", str(tmp_path / "old")]) == 0 and not fullsend.members()
+    assert ws_state.load("ws-7") == before and before["steward"]
+
+
+def test_cli_off_by_path_beats_another_workspaces_pr_of_that_number(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = _row(str(tmp_path / "live"), name="live") | {"id": "wt-live", "project": "octo/fix"}
+    live["mr"]["iid"] = 12
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [live]}))
+    fullsend.set_member(live["path"], "live", "live", True, wid="wt-live", branch="b7")
+    fullsend.set_member(str(tmp_path / "octo/fix#12"), "gone", "gone", True, wid="wt-gone", branch="b1")
+    monkeypatch.chdir(tmp_path)
+    assert fullsend.main(["off", "octo/fix#12"]) == 0 and list(fullsend.members()) == [live["path"]]
+    assert fullsend.main(["off", "octo/fix#12"]) == 0 and not fullsend.members()  # no such folder in full send now: the PR
+
+
+def test_cli_off_by_path_never_falls_through_to_a_pr_when_a_prune_wins(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = _row(str(tmp_path / "live"), name="live") | {"id": "wt-live", "project": "octo/fix"}
+    live["mr"]["iid"] = 12
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [live]}))
+    fullsend.set_member(live["path"], "live", "live", True, wid="wt-live", branch="b7")
+    fullsend.set_member(str(tmp_path / "octo/fix#12"), "gone", "gone", True, wid="wt-gone", branch="b1")
+    monkeypatch.chdir(tmp_path)
+    remove = fullsend.remove_if_same
+    monkeypatch.setattr(fullsend, "remove_if_same", lambda p, m: remove(p, m) and False)  # another process took it out first
+    assert fullsend.main(["off", "octo/fix#12"]) == 0 and list(fullsend.members()) == [live["path"]]
+
+
+def test_cli_off_by_path_never_takes_an_unreadable_file_for_a_removal(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    fullsend.set_member(str(tmp_path / "gone"), "gone", "gone", True, wid="wt-gone", branch="b1")
+    f = gl_home / "fullsend.json"
+
+    def raced(path: str, expected: dict[str, Any]) -> bool:
+        f.rename(gl_home / "kept.json")
+        f.mkdir()  # reading it is an OSError
+        return False
+
+    monkeypatch.setattr(fullsend, "remove_if_same", raced)
+    assert fullsend.main(["off", str(tmp_path / "gone")]) == 1
+    assert "may still be on" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize(("writes", "rc"), [(1, 0), (99, 1)])
+def test_cli_off_by_path_survives_an_entry_rewritten_meanwhile(writes: int, rc: int, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    gone = str(tmp_path / "gone")
+    fullsend.set_member(gone, "gone", "gone", True, wid="wt-gone", branch="b1")
+    remove, left = fullsend.remove_if_same, [writes]
+
+    def raced(path: str, expected: dict[str, Any]) -> bool:
+        if left[0]:
+            left[0] -= 1
+            data = fullsend.load()
+            data["members"][path]["rebase"] = {"n": left[0]}
+            fullsend._save(data)
+        return remove(path, expected)
+
+    monkeypatch.setattr(fullsend, "remove_if_same", raced)
+    assert fullsend.main(["off", gone]) == rc
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is (rc == 0) and bool(fullsend.members()) is bool(rc)  # never says it's off while it's on
+
+
+def test_cli_off_works_from_a_deleted_worktree(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    """A shell left in a removed worktree can still take its card out of full send, once the scan has dropped the row."""
+    wt = tmp_path / "wt-7"
+    wt.mkdir()
+    row = _row(str(wt))
+    ws_state.observe(row)
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch=fullsend._branch(row))
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}))
+    monkeypatch.chdir(wt)
+    wt.rmdir()
+    assert fullsend.main(["off", "ws-7"]) == 0 and not fullsend.members()
+    assert fullsend.main(["off", "typo"]) == 1
+    assert "no scanned workspace" in capsys.readouterr().out
+
+
 def test_cli_config_and_list(gl_home: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert fullsend.main(["config", "--model", "codex:gpt-6", "--effort", "medium"]) == 0
     out = json.loads(capsys.readouterr().out)

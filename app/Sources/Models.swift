@@ -49,6 +49,18 @@ struct AgentScreen: Codable, Equatable, Identifiable {
 }
 
 struct Step: Identifiable, Codable {
+    enum State: Equatable {
+        case running, done, failed, noResult
+        var label: String {
+            switch self {
+            case .running: return "Running"
+            case .done: return "Done"
+            case .failed: return "Failed"
+            case .noResult: return "No result"
+            }
+        }
+    }
+
     let id: String
     var title: String, detail: String
     var out = ""
@@ -56,11 +68,21 @@ struct Step: Identifiable, Codable {
     var start = Date()
     var end: Date? = nil
     var screens: [AgentScreen]? = nil  // the agents' screens it read; optional: transcripts saved before them still load
-    /// The step once its run is over: one still going then never got its result, so it ends with the run and shares its outcome.
+    var state: State {
+        if let ok { return ok ? .done : .failed }
+        return end == nil ? .running : .noResult
+    }
+    var isRunning: Bool { ok == nil && end == nil }
+    var isNoResult: Bool { ok == nil && end != nil }
+    /// The step once its run is over: one still going then never got its result. Under a failed or stopped run it ends failed
+    /// ("interrupted"); under a successful reply it keeps `ok == nil` with `end != nil` so it shows as "no result", never "done".
     func closed(ok run: Bool, at: Date) -> Step {
         guard ok == nil else { return self }
-        var s = self; s.ok = run; s.end = end ?? at
-        if !run && out.isEmpty { s.out = "interrupted" }
+        var s = self; s.end = end ?? at
+        if !run {
+            s.ok = false
+            if out.isEmpty { s.out = "interrupted" }
+        }
         return s
     }
 }
@@ -74,6 +96,7 @@ final class Msg: ObservableObject, Identifiable {
     var duration: TimeInterval = 0
     var options: [String] = []
     var questionExpired = false
+    var asksPlainly = false  // it asked a question without options, so no card shows it
     var failed = false
     var canvas = false  // this reply drew the chat's canvas (#208): "Updated the canvas" under it
     var approvals: [Approval] = []  // calls the turn was denied: each with Approve & run (Core.approve)
@@ -81,23 +104,23 @@ final class Msg: ObservableObject, Identifiable {
     var host: String? = nil  // the host this reply ran on when it differed from chatHost (rerouted inbox ping)
     @Published var decided: String?  // "approved", "denied", or "expired*" once resolved
     @Published var expanded = false
-    @Published var picked: Int?  // the step shown under its time strip
-    var start: Date? = nil  // when its run began: the time strip's zero
+    var start: Date? = nil  // when its run began: dots that come together only as the reply lands
     var count: String?  // Chief's [count: 3 spaces need you]: drawn in dots over the reply
     init(_ role: Role, _ text: String) { self.role = role; self.text = text }
 
     struct Saved: Codable {
         let role: Role, text: String, steps: [Step], duration: TimeInterval, options: [String], failed: Bool; var canvas: Bool? = nil
-        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil  // optional: transcripts saved before them still load
+        var approvals: [Approval]? = nil, decided: String? = nil, host: String? = nil, questionExpired: Bool? = nil, start: Date? = nil, count: String? = nil, asksPlainly: Bool? = nil  // optional: transcripts saved before them still load
     }
     var saved: Saved { Saved(role: role, text: text, steps: steps, duration: duration, options: options, failed: failed, canvas: canvas ? true : nil,
-                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count) }
+                             approvals: approvals.isEmpty ? nil : approvals, decided: decided, host: host, questionExpired: questionExpired ? true : nil, start: start, count: count,
+                             asksPlainly: asksPlainly ? true : nil) }
     convenience init(_ s: Saved) {
         self.init(s.role, s.text)
         steps = s.steps.map { $0.closed(ok: !s.failed, at: $0.start) }; duration = s.duration; options = s.options; failed = s.failed; canvas = s.canvas ?? false
         questionExpired = s.questionExpired ?? false
         approvals = s.approvals ?? []; decided = s.decided ?? (approvals.isEmpty ? nil : "expired")  // chat.py's approvals don't outlive a relaunch's hour reliably
-        host = s.host; start = s.start; count = s.count
+        host = s.host; start = s.start; count = s.count; asksPlainly = s.asksPlainly ?? false
     }
 }
 
@@ -370,6 +393,15 @@ func splitOptions(_ text: String) -> (String, [String]) {
     lines.removeLast()
     return (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
             last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+}
+
+/// The option a typed message is, whatever its case, spacing or closing punctuation (decisions.py chat_pick), else nil. "Merge it?" asks back.
+func pickedOption(_ options: [String], _ text: String) -> String? {
+    let plain = { (s: String) in
+        s.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ").replacingOccurrences(of: #"[ .!,;:]+$"#, with: "", options: .regularExpression)
+    }
+    let t = plain(text)
+    return t.isEmpty ? nil : options.first { plain($0) == t }
 }
 
 /// The watch's diff: workspaces (name -> why) needing the user in this snapshot, and those that weren't in the last one.
@@ -709,7 +741,7 @@ final class Run: ObservableObject {
     let question: String
     let runHost: String
     var start = Date()  // var: the UI tests' runDemo backdates it
-    @Published var picked: Int?  // the step shown under its time strip
+    @Published var picked: Int?  // the step shown under its line map
     @Published var status: String
     @Published var steps: [Step] = []
     @Published var live = ""
@@ -769,18 +801,19 @@ func timeLeft(_ s: Double) -> String? {
 /// and no time left (the stage only redraws on events).
 /// Only what the agent's events say: no filler, no time left without a plan that's paced itself.
 func byline(_ r: Run, now: Date, lead: Bool) -> String {
-    let fin = r.steps.filter { $0.ok != nil }, failed = fin.filter { $0.ok == false }.count
+    let fin = r.steps.filter { !$0.isRunning }, failed = fin.filter { $0.ok == false }.count
     var parts = [String]()
     if lead {
         let plan = r.plan.flatMap { $0.title.isEmpty || $0.done >= $0.total ? nil : $0.title }
-        parts.append(r.steps.last { $0.ok == nil }?.title ?? (r.thinking ? plan ?? "Thinking" : r.status))  // parallel calls: the newest still going
+        parts.append(r.steps.last { $0.isRunning }?.title ?? (r.thinking ? plan ?? "Thinking" : r.status))  // parallel calls: the newest still going
     }
     if let p = r.plan, p.total > 0 { parts.append("\(p.done) of \(p.total) tasks done") }
     else if lead && !fin.isEmpty { parts.append("\(fin.count) step\(fin.count == 1 ? "" : "s") done" + (failed > 0 ? ", \(failed) failed" : "")) }
     // the time left only where the clock redraws it (the card); the stage changes only on events, where it would go stale
     if !lead, let p = r.plan, let e = p.eta, let left = timeLeft(e - now.timeIntervalSince(p.at)) { parts.append(left) }
     if let l = fin.max(by: { ($0.end ?? $0.start) < ($1.end ?? $1.start) }), !(lead && parts.first == l.title) {
-        parts.append("\(l.ok == true ? "✓" : "✗") \(l.title.count > 40 ? l.title.prefix(39) + "…" : l.title)")
+        let mark = l.ok == true ? "✓" : l.ok == false ? "✗" : "·"
+        parts.append("\(mark) \(l.title.count > 40 ? l.title.prefix(39) + "…" : l.title)")
     }
     return parts.filter { !$0.isEmpty }.joined(separator: " · ")
 }

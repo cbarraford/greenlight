@@ -1369,3 +1369,14 @@ def test_signed_out_says_how_to_sign_in_without_the_query(gl_home, monkeypatch, 
         "adopt plan failed (GitHub sign-in needed; run gh auth login, then ↻): "
         "To get started with GitHub CLI, please run:  gh auth login"
     ), err
+
+
+def test_draft_review_does_not_fetch_approval(gl_home, monkeypatch):
+    monkeypatch.setattr(adopt, "_gl_mr", lambda *_: pytest.fail("unnecessary draft approval lookup"))
+    c = adopt.cand(_mr(7, author="peer", draft=True))
+    verdict, reason, ok = adopt._evaluate_candidate(c, {}, set(), set(), {}, set(), {}, NOW, {}, {}, [], 1)
+    assert (verdict, reason, ok) == ("skip", "someone else's draft", True)
+    monkeypatch.setattr(adopt, "rerequested", lambda *_: True)
+    monkeypatch.setattr(adopt, "review_done", lambda *_: None)
+    adopt._evaluate_candidate(c, {}, set(), set(), {}, set(), {}, NOW, {c["key"]: {"ts": 1}}, {}, [], 1)
+    assert c["cleared"]

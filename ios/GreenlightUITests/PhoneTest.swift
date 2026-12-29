@@ -3,8 +3,17 @@ import XCTest
 /// The host's side of a test: tests/ios_fixture.py's `Control`.
 struct HostControl {
     let base: URL
-    init(envKey: String = "GL_CONTROL") {
-        base = URL(string: ProcessInfo.processInfo.environment[envKey] ?? "http://127.0.0.1:1")!
+    init(envKey: String = "GL_CONTROL", env: [String: String] = ProcessInfo.processInfo.environment) {
+        let all = (env[envKey] ?? "").split(separator: ",")
+        // One host for each simulator the tests are spread over, and xcodebuild names those "Clone 2 of …". Without one of its own a test fails, not shares.
+        let name = (env["SIMULATOR_DEVICE_NAME"] ?? "").split(separator: " ")
+        let mine: Int
+        if name.first == "Clone" {
+            mine = name.dropFirst().first.flatMap { Int($0) } ?? 0
+        } else {
+            mine = all.count == 1 ? 1 : 0
+        }
+        base = (all.indices.contains(mine - 1) ? URL(string: String(all[mine - 1])) : nil) ?? URL(string: "http://127.0.0.1:1")!
     }
 
     @discardableResult func callAsFunction(_ path: String, _ args: [String: String] = [:]) throws -> [String: Any] {
@@ -28,10 +37,39 @@ struct HostControl {
     }
     var answers: [String] { get throws { try self("state")["answers"] as? [String] ?? [] } }
     var typed: [String] { get throws { try self("state")["typed"] as? [String] ?? [] } }
+    var heard: Int { get throws { try self("state")["heard"] as? Int ?? -1 } }  // messages Chief got
+    var delaying: Bool { get throws { try self("state")["delaying"] as? Bool ?? true } }  // the request that `delay` holds hasn't come yet
+    var parked: Int { get throws { try self("state")["parked"] as? Int ?? -1 } }  // looks at Chief that `late` holds
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
 
 struct Refused: Error, CustomStringConvertible { let description: String }
+
+/// Parallel simulators must each pick their own host, and fail closed instead of sharing one.
+final class HostControlTests: XCTestCase {
+    func testPicksOwnHostOrFailsClosed() {
+        let one = "http://127.0.0.1:1111", two = "http://127.0.0.1:2222", pair = "\(one),\(two)", dead = "http://127.0.0.1:1"
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "Clone 1 of gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 1 of gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, two)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 3 of gl-ws"]).base.absoluteString, dead)
+        for bad in ["", "gl-ws", "Clone", "Clone two of gl-ws", "Clone 0 of gl-ws", "Clone -1 of gl-ws"] {
+            XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": bad]).base.absoluteString, dead, bad)
+        }
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": "http://127.0.0.1:bad"]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": "\(one),http://127.0.0.1:bad", "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, dead)
+    }
+}
+
+extension XCUIElement {
+    // XCTest's own waits first look after a whole second, and mostly what they wait for is there already
+    func comes(_ secs: TimeInterval) -> Bool { exists || waitForExistence(timeout: secs) }
+    func goes(_ secs: TimeInterval) -> Bool { !exists || waitForNonExistence(timeout: secs) }
+}
 
 /// What the tests of every screen share: empty hosts for each test, and an app that has never been paired.
 @MainActor class PhoneTest: XCTestCase {
@@ -51,7 +89,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// The lock asks in every test, and hears yes unless the test says otherwise.
     private func arguments(poll: Int, _ more: [String]) -> [String] {
-        (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
+        (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)", "-still", "yes"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
     }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
@@ -70,22 +108,23 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         app.launch()
     }
 
-    func openPairLink(_ target: HostControl? = nil) throws {
+    /// open: how the link gets to the app. By default the app starts again with it.
+    func openPairLink(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
         let h = target ?? host
         let before = try h.phones
         let c = try h("code")
         var link = URLComponents(string: "greenlight://pair")!
         link.queryItems = [.init(name: "url", value: c["url"] as? String), .init(name: "code", value: c["code"] as? String)]
-        app.open(link.url!)
+        if let open { open(link.url!) } else { app.open(link.url!) }
         see(app.staticTexts["Pair a host"])
         XCTAssertEqual(app.textFields["Address"].value as? String, c["url"] as? String)
         XCTAssertEqual(try h.phones, before, "a link alone pairs nothing")
     }
 
-    func pair(_ target: HostControl? = nil) throws {
-        try openPairLink(target)
+    func pair(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
+        try openPairLink(target, open: open)
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
+        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")  // it covers the tabs
     }
 
     /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
@@ -96,7 +135,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
         if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
         f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
-        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        let ok = f.value as? String == text || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
         XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
     }
 
@@ -108,19 +147,19 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         fill("Address", try XCTUnwrap(c["url"] as? String))
         fill("Code", try XCTUnwrap(c["code"] as? String))
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")
+        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")
         app.navigationBars.buttons.firstMatch.tap()
     }
 
     func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
-        XCTAssertTrue(e.waitForExistence(timeout: secs), "\(e) never showed\n\(app.debugDescription)", line: line)
+        XCTAssertTrue(e.comes(secs), "\(e) never showed\n\(app.debugDescription)", line: line)
     }
 
     func title(_ words: String, line: UInt = #line) {
-        let t = app.staticTexts["title"]
-        see(t, line: line)
-        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "label == %@", words), evaluatedWith: t)], timeout: 15) == .completed
-        XCTAssertTrue(ok, "the title is \(t.exists ? t.label : "gone"), not \(words)", line: line)
+        let wanted = app.staticTexts.matching(NSPredicate(format: "identifier == 'title' AND label == %@", words)).firstMatch
+        guard !wanted.comes(15) else { return }
+        let t = app.staticTexts["title"].firstMatch
+        XCTFail("the title is \((try? t.snapshot())?.label ?? "gone"), not \(words)", line: line)
     }
 
     func shot(_ name: String) {
@@ -165,6 +204,30 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     private func texts(_ e: XCUIElementSnapshot) -> [String: CGSize] {
         e.children.map(texts).reduce(e.elementType == .staticText ? [e.label: e.frame.size] : [:]) { $0.merging($1) { a, _ in a } }
+    }
+
+    /// `audit`, where words lie partly under what's fixed to the bottom of the screen (the tab bar, or Send above it). Their contrast can't be
+    /// told until they're clear of it, so they're scrolled up and checked there: nothing found in the open is let off.
+    func auditScrolled(_ screen: String, _ look: String) throws -> [String] {
+        let edge = [app.tabBars.firstMatch, app.buttons["send"]].filter(\.exists).map(\.frame.minY).min() ?? .infinity
+        var under: Set<String> = []
+        var found = try audit(screen, look) { i in
+            guard i.auditType == .contrast, let e = i.element, e.frame.maxY > edge else { return false }
+            under.insert(e.label)
+            return true
+        }
+        guard !under.isEmpty else { return found }
+        app.swipeUp()
+        for w in under {
+            let e = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", w)).firstMatch
+            if !e.exists || !e.isHittable || e.frame.maxY > edge { found.append("\(screen)-\(look): never clear of the bar [\(w)] \(e.frame)") }
+        }
+        try app.performAccessibilityAudit(for: .contrast) { i in
+            if let e = i.element, under.contains(e.label) { found.append("\(screen)-\(look): \(i.compactDescription) [\(e.label)] \(e.frame)") }
+            return true
+        }
+        app.swipeDown()
+        return found
     }
 
     /// For the screens that scroll under the tab bar. Apple's audit takes the bar's colours for the words', so what it says about

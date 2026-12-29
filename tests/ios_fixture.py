@@ -10,6 +10,7 @@ import contextlib
 import http.server
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -17,9 +18,12 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
+SUITE_SECS = 3 * 3600  # the 107 UI tests take about two hours on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+EACH_TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
 ACTS = [{"id": "tell", "label": "Retry it", "say": "Run the job again.", "does": "The agent runs the same job once more"},
         {"id": "leave", "label": "Leave it", "say": "", "does": "Nothing happens"}]
@@ -106,10 +110,16 @@ def _make_handler(phone_api):
         """The real one, except `cut` drops an answer's or a message's reply, `delay` slows one request, `fail` returns one 503, and a click on Allow
         lands before the phone hears that it paired."""
         cut = False
+        cut_next = False
         fail_tell = None
         delay_path = ""
         delay_secs = 0.0
         fail_path = ""
+        blind = False
+        refuse = False
+        slow_until = 0.0
+        late = False
+        parked: ClassVar[set[int]] = set()  # the threads whose answer `late` holds
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
@@ -128,20 +138,37 @@ def _make_handler(phone_api):
                 Handler.fail_path = ""
                 self._reply(503, {"error": "down"})
                 return
+            if self.path == "/v1/chief":
+                time.sleep(max(0.0, Handler.slow_until - time.time()))
             super().do_GET()
 
         def do_POST(self):  # noqa: N802
-            if Handler.fail_tell and self.path.endswith("/tell"):
+            if Handler.fail_tell and self.path.endswith(("/tell", "/send")):
                 fail, Handler.fail_tell = Handler.fail_tell, None
                 fail()
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 self._reply(500, {"error": "internal", "why": "Something went wrong on that host."})
                 return
+            if Handler.refuse and self.path.endswith("/send"):
+                Handler.refuse, Handler.slow_until = False, time.time() + 6
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self._reply(503, {"did": "failed", "why": "Chief couldn't be started on the host."})
+                return
             super().do_POST()
 
         def _reply(self, code, obj, etag=""):
-            if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell")):
-                Handler.cut = False
+            if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
+                raise ConnectionResetError
+            if Handler.late and code == 200 and self.command == "GET" and self.path == "/v1/chief":
+                Handler.parked.add(threading.get_ident())
+                while Handler.late:
+                    time.sleep(0.02)
+                Handler.parked.discard(threading.get_ident())
+            if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
+                Handler.cut_next = False
+                raise ConnectionResetError
+            if Handler.cut and self.command == "POST" and self.path.endswith(("/answer", "/tell", "/send", "/decide")):
+                Handler.cut, Handler.cut_next = False, Handler.cut == "twice"
                 raise ConnectionResetError
             if self.path == "/v1/pair" and code == 200 and self.server.confirm:
                 end = time.monotonic() + 5
@@ -158,11 +185,16 @@ class Control:
     """One host, as a test moves it."""
     def __init__(self, home: Path, decisions_mod, phone_api_mod):
         _assert_owned(home)
-        self.home = home
+        self.home, self.claude = home, home.parent / f"{home.name}-claude"  # the stand-in for the claude CLI, beside the home it works for
+        self.claude.mkdir(exist_ok=True)
         self.decisions = decisions_mod
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
+        import phone_live  # noqa: PLC0415
+        import voice_standin  # noqa: PLC0415
+        self.voice = voice_standin.Voice()
+        phone_live.connect = self.voice.connect
         self.began = int(time.time() - 720) * 1000
         self.somebody_here = True  # to click Allow
         self.start()
@@ -175,6 +207,7 @@ class Control:
             self.port = self.srv.server_address[1]
             threading.Thread(target=self.srv.serve_forever, args=(0.02,), daemon=True).start()
             threading.Thread(target=self.phone_api._push, args=(self.srv,), daemon=True).start()
+            threading.Thread(target=self.phone_api._relay, args=(self.srv,), daemon=True).start()
 
     def _click_allow(self, device, _name):
         """The person at the host, asked through the hook the Mac's dialog uses."""
@@ -191,20 +224,93 @@ class Control:
         """An empty host with no phones, and a pairing code."""
         _assert_owned(self.home)
         self.stop()
+        self.quiet()
         self.pushed, self.pucks, self.tail, self.typed = [], "", WORKING, []
-        self.handler_cls.cut = False
+        sys.modules["phone_loft"]._last = (0, {})  # the last test's board
+        self.handler_cls.cut = self.handler_cls.cut_next = False
         self.handler_cls.fail_tell = None
         self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
+        self.handler_cls.blind = self.handler_cls.refuse = False
+        self.handler_cls.slow_until = 0.0
+        self.handler_cls.late = False
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
             if f.name == OWNED_MARKER:
                 continue
             shutil.rmtree(f) if f.is_dir() else f.unlink()
-        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}, "away": {"enabled": False}}), encoding="utf-8")
+        self.voice.reset()
+        key = self.home / "live.key"
+        key.touch(0o600)
+        key.write_text("not-a-real-key", encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True, "live": {"provider": "openai", "key": str(key)}}, "away": {"enabled": False}}), encoding="utf-8")
+        (self.home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": []}), encoding="utf-8")  # Chief checks its questions against a board
         self.start()
         return self.code()
+
+    def quiet(self):
+        """End what Chief is doing: it writes in the folder about to be emptied."""
+        import phone_chief  # noqa: PLC0415
+        self.go()
+        with contextlib.suppress(OSError):  # a test that failed may have left it so
+            self.unreadable(on="no")
+        phone_chief.stop()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and any(phone_chief._alive(f.stem) for f in phone_chief.folder().glob("turns/*.json")):
+            time.sleep(0.05)
+        for f in ("go", "heard"):
+            (self.claude / f).unlink(missing_ok=True)
+
+    def go(self, **_):
+        """Let a reply told to "please wait" finish."""
+        (self.claude / "go").touch()
+
+    def say(self, words, **_):
+        """Said in Live Chat, as the voice service hears it."""
+        self.voice.say(words)
+
+    def overhear(self, words, **_):
+        """Heard in Live Chat, and not taken for something you asked."""
+        self.voice.overhear(words)
+
+    def gemini(self, **_):
+        """The host's voice service is Gemini, not OpenAI."""
+        f = self.home / "config.json"
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        doc["phone"]["live"]["provider"] = "gemini"
+        f.write_text(json.dumps(doc), encoding="utf-8")
+
+    def hangup(self, **_):
+        self.voice.hang_up()
+
+    def novoice(self, how="refuses", **_):
+        """The voice service "refuses" calls, is "down", or was taken out of the host's settings ("gone")."""
+        self.voice.refuse, self.voice.down = how == "refuses", how == "down"
+        if how == "gone":
+            (self.home / "config.json").write_text(json.dumps({"phone": {"enabled": True}}), encoding="utf-8")
+
+    def unsure(self, text, **_):
+        """A message the host went down on as it started Chief."""
+        import phone_chief  # noqa: PLC0415
+        with phone_chief._thread() as doc:
+            doc["messages"].append({"id": "x:unsure-1", "kind": "you", "text": text, "at": time.time(), "starting": True})
+
+    def talked(self, **_):
+        """A long conversation, had from another phone."""
+        import phone_chief  # noqa: PLC0415
+        with phone_chief._thread() as doc:
+            for i in range(1, 13):
+                turn = f"{i:032x}"
+                reply = {"turn": turn, "rev": 1, "state": "done", "text": f"Reply {i} of 12.", "status": "", "steps": [], "options": [], "approvals": [],
+                         "model": "", "accepted": False, "took": True}
+                doc["messages"].append({"id": f"x:talked-{i}", "kind": "you", "text": f"Question {i} of 12", "at": time.time(), "turn": turn, "reply": reply})
+
+    def limit(self, **_):
+        """Chief turns down what's approved next: its approvals are gone."""
+        import phone_chief  # noqa: PLC0415
+        for f in phone_chief.folder().glob("approvals*.json"):
+            f.write_text("{}", encoding="utf-8")
 
     def code(self, **_):
         return {"url": f"http://127.0.0.1:{self.port}", "code": self.phone_api.new_code()}
@@ -255,7 +361,9 @@ class Control:
         with self.decisions.book() as recs:
             rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
-            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": rec["ts"] - 60 * int(mins)}
+            ts = rec["ts"] - 60 * int(mins)
+            rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": ts,
+                    "attention": {"why": "blocking", "ts": ts, "stuck": [], "origin": qid}}
             if workspace:
                 rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
             recs.append(rec)
@@ -272,8 +380,25 @@ class Control:
         rec = next(r for r in self.decisions.load() if r["id"] == id)
         return self.decisions.deliver(f'{self.decisions.REPLY["notification"]}{rec["question"]}")\n{text}')
 
-    def cut(self, **_):
-        self.handler_cls.cut = True
+    def cut(self, times="once", **_):
+        """The next answer is recorded and its reply lost; "twice": and so is the next look at Chief's conversation."""
+        self.handler_cls.cut = times
+
+    def refuse(self, **_):
+        """Chief can't be started for the next message, and for 6 seconds after that its conversation is slow to come."""
+        self.handler_cls.refuse = True
+
+    def blind(self, on="yes", **_):
+        """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
+        self.handler_cls.blind = on == "yes"
+
+    def late(self, on="yes", **_):
+        """What the host says of a changed conversation with Chief waits from now on, though the phone was let in; or is let go."""
+        self.handler_cls.late = on == "yes"
+
+    def unreadable(self, on="yes", **_):
+        """Chief's conversation can't be read on the host, or can again."""
+        (self.home / "chat-phone/thread.json").chmod(0 if on == "yes" else 0o600)
 
     def delay(self, secs="1.5", path="", **_):
         self.handler_cls.delay_secs = float(secs)
@@ -283,7 +408,7 @@ class Control:
         self.handler_cls.fail_path = path
 
     def fail_tell(self, asks="", **_):
-        """The next message gets an error, and by then its agent asks something else."""
+        """The next message, to an agent or to Chief, gets an error and isn't taken. By then the agent asks something else."""
         self.handler_cls.fail_tell = lambda: self.agent(asks)
 
     def revoke(self, **_):
@@ -306,9 +431,11 @@ class Control:
 
     def state(self, **_):
         """What the host recorded: each question's answer and whether a phone gave it, and the phones it knows, with how many take pushes."""
-        f = self.home / "phone.json"
+        f, heard, thread = self.home / "phone.json", self.claude / "heard", self.home / "chat-phone/thread.json"
         phones = json.loads(f.read_text(encoding="utf-8"))["devices"] if f.exists() else []
-        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed,
+        return {"answers": [f"{r['answer']}, {'phone' if r.get('device') else 'mac'}" for r in self.decisions.load() if r.get("answer")], "phones": len(phones), "typed": self.typed, "delaying": self.handler_cls.delay_secs > 0, "parked": len(self.handler_cls.parked), "read": self.voice.read,
+                "heard": len(heard.read_text(encoding="utf-8").splitlines()) if heard.exists() else 0,
+                "sent": [m["text"] for m in json.loads(thread.read_text(encoding="utf-8"))["messages"]] if thread.exists() else [],  # also one stopped before Chief read it
                 "pushes": sum(1 for d in phones if d.get("push"))}
 
 
@@ -342,12 +469,15 @@ def control_server(control):
 def _run_host_worker(host_label: str, home: Path) -> int:
     """Serve one isolated phone host + control server in its own process until stdin closes."""
     decisions_mod, phone_api_mod = _load_backend(home, host_label)
+    phone_api_mod.RELAY_SECS = 0.3
     ctrl = Control(home, decisions_mod, phone_api_mod)
+    import chief_standin  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import phone_center  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     from dash_rpc import pane_ask  # noqa: PLC0415
+    os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines
@@ -358,6 +488,7 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     with contextlib.suppress(KeyboardInterrupt):
         sys.stdin.read()
     ctrl.stop()
+    ctrl.quiet()
     return 0
 
 
@@ -375,23 +506,29 @@ def _stop_workers(workers: list[subprocess.Popen[str]], timeout: float = 3.0) ->
                 w.wait(timeout=timeout)
 
 
-def _spawn_host_worker(host_label: str, home: Path) -> tuple[subprocess.Popen[str], str]:
+def _spawn_host_worker(host_label: str, home: Path, stdin: int = subprocess.PIPE, alive: int | None = None) -> tuple[subprocess.Popen[str], str]:
+    """It stops once `stdin` closes. `alive`: the end of a pipe it holds for as long as it runs."""
     proc = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "--host-worker", host_label, str(home)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        stdin=stdin, stdout=subprocess.PIPE, text=True, pass_fds=() if alive is None else (alive,),
     )
     assert proc.stdout is not None
-    url = proc.stdout.readline().strip()
+    try:
+        url = proc.stdout.readline().strip()
+    except BaseException:  # the run was stopped: it needn't wait for a host that isn't up
+        proc.kill()
+        raise
     if not url:
         proc.kill()
         raise RuntimeError(f"host worker {host_label!r} exited before printing its control URL")
     return proc, url
 
 
-def _run_janitor(project: str, keep: bool) -> int:
+def _run_janitor(project: str, keep: bool, hosts: int) -> int:
     """Make a run's temporary folder, print it, and clean up once the run's end of the pipe closes, however it ended. A timed-out gate's
     whole process tree is killed after a few seconds, less than a simulator takes to go, so this leaves that tree (a fork whose parent
-    exits) and has all it needs loaded: the checkout may be deleted under it."""
+    exits) and has all it needs loaded: the checkout may be deleted under it. The hosts can outlive the run, and write in the folder as they
+    stop, so it goes only once `hosts`, a pipe whose other end they hold, has closed too (or a host has hung)."""
     import ios as ios_mod  # noqa: PLC0415
 
     if os.fork():
@@ -406,24 +543,29 @@ def _run_janitor(project: str, keep: bool) -> int:
         if not keep:
             ios_mod.cleanup_workspace(project)
     finally:
+        select.select([hosts], [], [], 30)
         shutil.rmtree(owned_root, ignore_errors=True)
     return 0
 
 
-def _start_janitor(project: str, keep: bool) -> tuple[subprocess.Popen[str], Path]:
-    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--janitor", project, *(["--keep"] if keep else [])],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+def _start_janitor(project: str, keep: bool) -> tuple[subprocess.Popen[str], Path, int]:
+    """The process, the folder, and the end of the pipe the hosts are to hold."""
+    hosts, alive = os.pipe()
+    p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--janitor", project, str(hosts), *(["--keep"] if keep else [])],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True, pass_fds=(hosts,))
+    os.close(hosts)
     assert p.stdout is not None
     folder = p.stdout.readline().strip()
     p.wait()  # the fork is on its own once its parent is gone
     if not folder:
         raise RuntimeError("the cleanup process didn't start")
-    return p, Path(folder)
+    return p, Path(folder), alive
 
 
-def _finish_janitor(p: subprocess.Popen[str]) -> None:
+def _finish_janitor(p: subprocess.Popen[str], alive: int) -> None:
     """Have it clean up now, and wait until it has."""
     assert p.stdin is not None and p.stdout is not None
+    os.close(alive)
     p.stdin.close()
     p.stdout.read()
 
@@ -455,14 +597,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shots", type=Path)
     ap.add_argument("--only", default="")
     ap.add_argument("--device", default="")
+    # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
+    ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
-    ap.add_argument("--janitor", metavar="PROJECT", help=argparse.SUPPRESS)
+    ap.add_argument("--janitor", nargs=2, metavar=("PROJECT", "HOSTS"), help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.workers < 1:
+        ap.error("--workers must be at least 1")
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
     if a.janitor:
-        return _run_janitor(a.janitor, a.keep)
+        return _run_janitor(a.janitor[0], a.keep, int(a.janitor[1]))
     from tryout import _unwind_on_kill  # noqa: PLC0415
     with _unwind_on_kill():
         return _run(a)
@@ -472,19 +618,20 @@ def _run(a: argparse.Namespace) -> int:
     real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
-    janitor, owned_root = _start_janitor(project, a.keep)
+    janitor, owned_root, alive = _start_janitor(project, a.keep)
     r: dict = {"ok": False}
+    until, end = os.pipe()
+    running = os.fdopen(end, "w")  # closing it stops every host, also one a SIGTERM kept out of `workers`: the cleanup waits for them all
     try:
-        studio_home = _make_owned_home(owned_root, "studio")
-        mini_home = _make_owned_home(owned_root, "mini")
-        w1, url1 = _spawn_host_worker("studio", studio_home)
-        workers.append(w1)
-        w2, url2 = _spawn_host_worker("mini", mini_home)
-        workers.append(w2)
-        real_env["TEST_RUNNER_GL_CONTROL"] = url1
-        real_env["TEST_RUNNER_GL_CONTROL2"] = url2
+        for env, label in (("TEST_RUNNER_GL_CONTROL", "studio"), ("TEST_RUNNER_GL_CONTROL2", "mini")):
+            urls = []
+            for i in range(a.workers):  # a pair of hosts for each simulator
+                w, url = _spawn_host_worker(label, _make_owned_home(owned_root / str(i), label), until, alive)
+                workers.append(w)
+                urls.append(url)
+            real_env[env] = ",".join(urls)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS), "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
         if a.shots and r.get("result_bundle"):
             try:
                 export_shots(r["result_bundle"], a.shots)
@@ -493,9 +640,12 @@ def _run(a: argparse.Namespace) -> int:
                 r["ok"] = False  # and the bundle stays, the only copy of them
     finally:
         try:
-            _stop_workers(workers)
-        finally:
-            _finish_janitor(janitor)
+            running.close()
+            _stop_workers(workers, timeout=12)  # it lets Chief finish
+        finally:  # a SIGTERM may have cut that short; there is no second one
+            running.close()
+            _stop_workers(workers, timeout=12)
+            _finish_janitor(janitor, alive)
     if r.get("ok") and r.get("result_bundle"):
         with contextlib.suppress(OSError):
             shutil.rmtree(r.pop("result_bundle"))  # a passing run's is only disk

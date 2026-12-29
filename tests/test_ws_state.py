@@ -57,6 +57,51 @@ def test_local_work_strips_git_outputs_and_handles_errors(tmp_path):
     with mock.patch.object(ws_state, "git", return_value=None):
         assert ws_state.local_work(str(tmp_path)) == {}
 
+def test_resolve_card_key_by_worktree_path(gl_home, tmp_path, monkeypatch):
+    """`fullsend.py on <worktree path>` takes the path as given: absolute, through a link, with a trailing slash, or `.`."""
+    wt = tmp_path / "spaces" / "feat-a"
+    wt.mkdir(parents=True)
+    (tmp_path / "link").symlink_to(wt)
+    rows = [{"id": str(wt), "path": str(wt), "name": "feat-a"}, {"id": "id-2", "name": "no-path"},
+            {"id": "id-3", "path": str(tmp_path / "spaces" / "other"), "name": "feat-a"}]
+    (gl_home / "last.json").write_text(json.dumps({"rows": rows}))
+    monkeypatch.chdir(wt)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for arg in (str(wt), f"{wt}/", str(tmp_path / "link"), ".", "~/spaces/feat-a"):
+        assert ws_state.resolve_card_key(arg)[1]["id"] == str(wt), arg
+    for arg in ("", str(tmp_path / "spaces"), str(wt / "src")):
+        with pytest.raises(LookupError, match="no scanned workspace"):
+            ws_state.resolve_card_key(arg)
+
+
+def test_resolve_card_key_path_skips_damaged_rows_and_refuses_two_matches(gl_home, tmp_path):
+    wt = tmp_path / "feat-a"
+    wt.mkdir()
+    (tmp_path / "link").symlink_to(wt)
+    row = {"id": "id-1", "name": "feat-a", "path": str(wt)}
+    damaged = [{"id": "id-2", "name": "number", "path": 42}, {"id": "id-3", "name": "nul", "path": "/a\0b"}]
+    assert ws_state.resolve_card_key(str(wt), rows=[*damaged, row])[1]["id"] == "id-1"
+    with pytest.raises(LookupError, match="no scanned workspace"):
+        ws_state.resolve_card_key("typo", rows=damaged)
+    linked = {"id": "id-4", "name": "linked", "path": str(tmp_path / "link")}
+    with pytest.raises(ValueError, match="ambiguous workspace"):
+        ws_state.resolve_card_key(str(wt), rows=[linked, row])
+
+
+def test_resolve_card_key_reads_a_path_ending_in_a_number_as_a_path_first(gl_home, tmp_path, monkeypatch):
+    for name in ("fix#12", "fix!12"):
+        (tmp_path / "spaces" / "octo" / name).mkdir(parents=True)
+    rows = [{"id": "hash", "name": "hash", "path": str(tmp_path / "spaces/octo/fix#12")},
+            {"id": "bang", "name": "bang", "path": str(tmp_path / "spaces/octo/fix!12")},
+            {"id": "mr", "name": "mr", "path": str(tmp_path / "mr"), "forge": "github", "project": "octo/fix", "mr": {"iid": 12}}]
+    monkeypatch.chdir(tmp_path / "spaces")
+    assert ws_state.resolve_card_key("octo/fix#12", rows=rows)[1]["id"] == "hash"
+    assert ws_state.resolve_card_key("octo/fix!12", rows=rows)[1]["id"] == "bang"
+    assert ws_state.resolve_card_key("octo/fix#12", project="octo/fix", rows=rows)[1]["id"] == "mr"  # --project says it's an MR
+    monkeypatch.chdir(tmp_path)  # no such folder here: the MR
+    assert ws_state.resolve_card_key("octo/fix#12", rows=rows)[1]["id"] == "mr"
+
+
 def test_resolve_card_key_and_current_key(gl_home):
     rows = [
         {"id": "id-1", "name": "feat-a", "forge": "github", "project": "octo/app", "mr": {"iid": 11}},

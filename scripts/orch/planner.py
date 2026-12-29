@@ -107,13 +107,15 @@ def verifier_entry(e: dict[str, Any], *, build_kinds: Any = ()) -> bool:
     launched = m[1] if m else e.get("kind")
     if launched == "verify" or launched in build_kinds:
         return bool(launched == "verify")
-    return bool(e.get("step") == "verified" and not str(e.get("sig") or "").startswith("verified-fix"))
+    return bool(e.get("step") == "verified" and not str(e.get("sig") or "").startswith(("verified-fix", "verified-push", "publish@")))
 
 
 def build_entry(e: dict[str, Any], *, build_kinds: Any = ()) -> bool:
     """True when a card dispatch/activity entry built the MR."""
     if e.get("role"):
         return bool(e["role"] == "build")
+    if str(e.get("sig") or "").startswith(("verified-push", "publish@")):
+        return False
     return not verifier_entry(e, build_kinds=build_kinds)
 
 
@@ -287,6 +289,24 @@ def plan_pending_interrupted(
     return {"do": "fork", "sig": sig_val, "why": why, "pending_sig": pending["sig"], "verdict": verdict}
 
 
+_SIBLING_WAIT_RE = re.compile(
+    r"^(?:Waiting on sibling · |deferred: )?stacked on (.+?)(?: \(([#!]\d+)\))?, which an agent "
+)
+
+
+def waiting_on_sibling(text: str | None) -> dict[str, str] | None:
+    """Extract structured `{"kind": "sibling", "name": ..., "ref"?: ...}` from a sibling deferral line."""
+    if not isinstance(text, str) or not text:
+        return None
+    m = _SIBLING_WAIT_RE.match(text)
+    if not m:
+        return None
+    out: dict[str, str] = {"kind": "sibling", "name": m.group(1)}
+    if m.group(2):
+        out["ref"] = m.group(2)
+    return out
+
+
 def wait_state(
     r: dict[str, Any],
     a: dict[str, Any],
@@ -369,4 +389,5 @@ __all__ = [
     "stuck_key",
     "verifier_entry",
     "wait_state",
+    "waiting_on_sibling",
 ]
