@@ -81,18 +81,11 @@ func geminiClosed(_ code: Int, _ why: String) -> String? {
     return "refused the Gemini key (\(code))"  // as GPT-Live's 401: Google's own words (its "Please…") stay in the log
 }
 
-/// The Gemini key: Settings' (Keychain) first, else GEMINI_API_KEY from the app's environment or the login shell's (EnvKey).
-/// It may wait on the shell: call it off the main thread.
-func geminiKey() -> String? { settingsGeminiKey() ?? geminiEnv.get() }
-func settingsGeminiKey() -> String? { keychain("gemini")?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
-/// Where geminiKey() finds its key, for Settings. Never waits on the shell.
-func geminiKeySource() -> String { keySource(settingsGeminiKey() != nil, geminiEnv) }
-
 /// What differs between the two voices that can hold voice mode's conversation: where the socket goes, what it says, how its
 /// events read. Chosen as voice mode starts (Speech kind "live" or "gemini").
 struct LiveAPI {
-    let kind: String, name: String, keyName: String, model: String, host: String, path: String
-    let keyHeader: String  // the upgrade's auth header, up to the key
+    let kind: String, name: String, keyName: String, model: String
+    var host: String, path: String, keyHeader: String  // where the socket goes (the iPhone app's: its own host, which adds the key); keyHeader: the upgrade's auth header, up to the key
     let micRate: Double
     let voices: [String], voiceKey: String, defaultVoice: String
     let hello: (_ voice: String, _ preview: Bool, _ handle: String?) -> [String: Any]  // preview: Settings' ▶, which says one line
@@ -105,8 +98,6 @@ struct LiveAPI {
     let bye: String?  // sent before the close frame
     let waitsForStart: Bool  // nothing but the hello goes before .started
     let previewKick: [String: Any]?  // what makes Settings' preview speak
-    let key: () -> String?, env: EnvKey  // the key, and the variable it comes from without one
-    var voice: String { ud.string(forKey: voiceKey).flatMap { voices.contains($0) ? $0 : nil } ?? defaultVoice }
     static func of(_ kind: String) -> LiveAPI? { [openAI, gemini].first { $0.kind == kind } }
 
     static let openAI = LiveAPI(
@@ -116,8 +107,7 @@ struct LiveAPI {
                  "nuri", "juni", "flitz", "brise", "sillage", "nira", "harema", "shida", "noeul"], voiceKey: "liveVoice", defaultVoice: "marin",
         hello: { v, p, _ in liveStart(voice: v, instructions: p ? livePreviewRule : liveRule) }, audio: { ["type": "session.input_audio.append", "audio": $0] },
         read: { d, t, _ in liveRead(d, t) }, done: nil, events: { [liveEvent($0)].filter { $0 != .other } }, closed: { _, _ in nil },
-        bye: #"{"type":"session.close"}"#, waitsForStart: false, previewKick: nil,
-        key: { openAIKey() }, env: openAIEnv)
+        bye: #"{"type":"session.close"}"#, waitsForStart: false, previewKick: nil)
     /// Voices: Google's 30 named presets, every one in the Live API's voice list (GET /v1beta/voices, 2,150 in all) on 2026-12-02.
     static let gemini = LiveAPI(
         kind: "gemini", name: "Gemini Live", keyName: "Gemini", model: "gemini-4-live", host: "generativelanguage.googleapis.com",
@@ -130,7 +120,6 @@ struct LiveAPI {
         audio: { ["realtimeInput": ["audio": ["data": $0, "mimeType": "audio/pcm;rate=16000"]]] },
         read: { geminiRead($0, $1, last: $2) }, done: geminiDone, events: geminiEvents, closed: geminiClosed,
         bye: nil, waitsForStart: true,
-        previewKick: ["clientContent": ["turns": [["role": "user", "parts": [["text": "Say exactly: \(livePreviewLine)"]]]], "turnComplete": true]],
-        key: { geminiKey() }, env: geminiEnv)
+        previewKick: ["clientContent": ["turns": [["role": "user", "parts": [["text": "Say exactly: \(livePreviewLine)"]]]], "turnComplete": true]])
 }
 let geminiPreviewRule = "You are a voice preview. When asked to say a line, say exactly that line, nothing else, then stay silent."

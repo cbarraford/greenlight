@@ -39,11 +39,6 @@ struct Provider: TimelineProvider {
     }
 
     private func look() async -> Glance {
-        let kept = URL.cachesDirectory.appending(path: "known.json")
-        let was = (try? Data(contentsOf: kept)).flatMap { try? JSONDecoder().decode([String: Glance.Known].self, from: $0) } ?? [:]
-        guard case .success(let hosts) = Vault().load() else { return Glance.unread(was: was) }
-        let (glance, known) = Glance.look(await API.questions(hosts), was: was)
-        try? JSONEncoder().encode(known).write(to: kept, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        return glance
+        await Glance.ask(try? Vault().load().get())
     }
 }

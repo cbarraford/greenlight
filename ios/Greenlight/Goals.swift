@@ -15,7 +15,7 @@ struct Goals: View {
         } else if goals.isEmpty && shipped.isEmpty && decided.isEmpty && store.knowsGoals {
             Empty()
         } else if !goals.isEmpty {
-            Section("Your goals") {
+            Section(store.offline ? store.asOf.map { "Your goals, \(ago($0))" } ?? "Your goals" : "Your goals") {
                 Rows(quiet ? loud + still : loud) { goal in
                     Button { open(goal) } label: { StatusRow(title: goal.title, detail: goal.detail, kind: goal.kind).contentShape(.rect) }.buttonStyle(.plain)
                 }
@@ -38,7 +38,7 @@ struct Goals: View {
         }
         if !decided.isEmpty {
             Section("Decided for you in the last day") {
-                Rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(decided: $0) }
+                Rows(all ? decided : Array(decided.prefix(3))) { DecidedRow(host: $0.host, decided: $0.what) }
                 if decided.count > 3 {
                     Button(all ? "Show fewer" : "Show all \(decided.count)") { all.toggle() }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
                 }
@@ -146,6 +146,7 @@ private struct Empty: View {
 
 /// A goal, or one of its workspaces, and how it stands.
 private struct StatusRow: View {
+    @Environment(Store.self) private var store
     @Environment(\.dynamicTypeSize) private var size
     let title: String, detail: String, kind: Goal.Kind
 
@@ -157,14 +158,18 @@ private struct StatusRow: View {
                 Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Pill(look: kind.look)
+            Pill(look: store.offline ? kind.look.past : kind.look)
         }
         .accessibilityElement(children: .combine)
     }
 }
 
 /// How a state is told: a glyph, a word and a colour, never the colour alone.
-struct Look { let icon: String, words: String, ink: Color, back: Color }
+struct Look {
+    let icon: String, words: String, ink: Color, back: Color
+    /// What was so when the host was last reached: nothing to act on now.
+    var past: Look { Look(icon: icon, words: words, ink: .muted, back: Color(DS.Palette.elementRest)) }
+}
 
 /// DESIGN.md §10.5's status pill. Only what wants you has colour.
 struct Pill: View {
@@ -207,9 +212,20 @@ private struct ShippedRow: View {
 }
 
 private struct DecidedRow: View {
-    let decided: LoftPage.Decided
+    @Environment(Store.self) private var store
+    let host: URL, decided: LoftPage.Decided
     @State private var open = false
     var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s4) {
+            row
+            if open {
+                Button("Change…") { store.askChief(host, "You decided “\(decided.what)” for \(decided.goal). Change that: ") }
+                    .buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12).accessibilityLabel("Change “\(decided.what)”")
+            }
+        }
+    }
+
+    private var row: some View {
         Button { open.toggle() } label: {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 Text(decided.what).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.ink)
@@ -221,8 +237,7 @@ private struct DecidedRow: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .disabled(decided.why.isEmpty)
-        .accessibilityHint(decided.why.isEmpty ? "" : open ? "Hides why" : "Shows why")
+        .accessibilityHint(open ? "Shows less" : "Shows why, and lets you change it")
     }
 }
 

@@ -43,6 +43,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
+import phone_origin  # noqa: E402
 
 from _gl import paths as _paths
 
@@ -718,13 +719,13 @@ def _find_recorded_ping_answer(recs: list[dict[str, Any]], question: str, ans_te
     return next((r for r in reversed(recs) if r.get("via") == "ping" and r.get("question") == question and r.get("answer") == ans_text), None)
 
 
-def _publish_recorded_ping_retirement(rec_id: str, ans_text: str) -> bool:
+def _publish_recorded_ping_retirement(rec_id: str, ans_text: str, reason: str = "answered") -> bool:
     """Emit resolve_record under the decisions lock, marking `retired` only after outbox append succeeds."""
     with book() as recs:
         prior = next((r for r in reversed(recs) if r.get("id") == rec_id), None)
         if prior is None or prior.get("retired"):
             return False
-        if not _retire_outbox(rec_id, "answered", answered=ans_text):
+        if not _retire_outbox(rec_id, reason, answered=ans_text):
             return False
         prior["retired"] = True
     return True
@@ -838,6 +839,7 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
     r.update(answer=text, answered=ns // 1_000_000_000, answered_ns=ns, answer_via=via, choice=choice(r["options"], text),
              closed=None)
     r.pop("device", None)  # the phone that answered it before it was reopened; land() names this answer's
+    r.pop("chief", None)
     _pick(r, text)
     if r.get("via") == "ping" and not is_publish_key(r.get("key")) and not r.get("answered_head") and by_tick(r):
         pred = r.get("valid_while") if isinstance(r.get("valid_while"), dict) else {}
@@ -1032,6 +1034,8 @@ def deliver(message):
     {"did": "tick", "said", "agent"}: the tick carries it out, due now (agent: an agent gets work from it); {"did": "chief"}: Chief
     acts on it, so the app sends it to the chat as well (recorded already unless it isn't a ping's); {"did": "stale", "why"}: not
     recorded, that question no longer stands. Its head and goal are checked again when the tick carries it out (asks.run_answers)."""
+    if phone_origin.here():  # the phone's answers come through phone_answers.py, which holds what the Mac must answer
+        return {"did": "held", "why": phone_origin.WHY}
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
 
@@ -1052,28 +1056,35 @@ def _too_late(r, answer, device):
     return "it was closed before you answered" if r.get("did") == "late" else None
 
 
-def _settle_or_hold(r, answer, via, device, tick_only, held_why):
+def _settle_open(r, answer, via, device, relay):
     """Under book() lock: settle an open record (or accept a retry) and return (early_result, act, tick, drain)."""
     import microtick  # noqa: PLC0415
     enabled = microtick.orchestrator_enabled()
     can_tick = by_tick(_pick(dict(r), answer))
-    tick = can_tick and (enabled or (tick_only and r["answer"] is not None))
-    if tick_only and not tick:
-        return {"did": "held", "why": held_why or "Chief acts on this answer."}, None, False, False
+    if relay and r["answer"] is not None:
+        tick = can_tick and not r.get("chief")  # a retry: what the first try decided stands, whatever was turned on or off since
+    else:
+        tick = can_tick and enabled
     if r["answer"] is None and not tick and (why := _stale_diagnostic(r)):
         return {"did": "stale", "why": why}, None, False, False
+    if relay and r["answer"] is None and not tick and (why := relay(r, answer)):
+        return {"did": "held", "why": why}, None, False, False
     if r["answer"] is None:  # else a retry of what's recorded: it stands, and runs once (run_answers claims it)
         settle(r, answer, via, now=tick)
         if device:
             r["device"] = device
+        if relay and not tick:
+            r["chief"] = {"state": "waiting"}
     return None, chosen(r), tick, tick and enabled
 
 
-def land(find, via, device=None, *, tick_only=False, held_why=None):
+def land(find, via, device=None, *, relay=None):
     """Record an answer and say what became of it (deliver's results). find(records) -> (record, answer), or the result itself when
     there's nothing to record; it runs under the lock, so what it checks still holds when the answer is written.
     device: the paired phone it came from (phone_answers.py), None for the Mac app: the same words from another device are
-    late, not a retry, or both would have Chief act on them. tick_only: refuse instead of settling when no tick can carry it out."""
+    late, not a retry, or both would have Chief act on them. relay: nobody sends this answer to a chat, so one for Chief is marked
+    `chief` for phone_chief.relay to hand over; and it never applies a promotion, which is answered on the Mac. It is a function,
+    relay(record, answer) -> why Chief may not have it, or None: the orchestrator can go off after find() took a tick for granted."""
     promo_done = None
     act, tick, drain = None, False, False
     reason = "answered on your phone" if device else "answered"
@@ -1084,10 +1095,10 @@ def land(find, via, device=None, *, tick_only=False, held_why=None):
         r, answer = found
         if why := _too_late(r, answer, device):
             return {"did": "stale", "why": why}
-        if not tick_only and (promo := _apply_promotion_reply(r, answer, via)) is not None:
+        if not relay and (promo := _apply_promotion_reply(r, answer, via)) is not None:
             promo_done = (r["id"], promo[0], promo[1])
         if promo_done is None:
-            early, act, tick, drain = _settle_or_hold(r, answer, via, device, tick_only, held_why)
+            early, act, tick, drain = _settle_open(r, answer, via, device, relay)
             if early is not None:
                 return early
     if promo_done is not None:
@@ -1095,6 +1106,8 @@ def land(find, via, device=None, *, tick_only=False, held_why=None):
         _retire_outbox(rid, reason, answered=answer)
         return {"did": "tick", "id": rid, "said": said, "agent": False}
     if not tick:
+        if relay:  # the Mac app's own is retired when its chat turn starts; on a retry too, the first try may have died before this line
+            _publish_recorded_ping_retirement(r["id"], answer, reason)
         return {"did": "chief", "id": r["id"]}
     _retire_outbox(r["id"], reason, answered=answer)
     if drain:
@@ -1110,7 +1123,7 @@ def tick_answer(message):
     import microtick  # noqa: PLC0415
     message = reply_of(message)
     via, prefix = next(((v, p) for v, p in REPLY.items() if message.startswith(p)), (None, None))
-    if not via:
+    if not via or phone_origin.here():
         return None
     promo_done = None
     settled_id = settled_ans = None
@@ -1152,6 +1165,8 @@ def heard(message, chat=None):
     for via, prefix in REPLY.items():
         if not message.startswith(prefix):
             continue
+        if phone_origin.here():  # typed into the phone's chat, or one phone_answers.py recorded already
+            return None
         delivered_hit: tuple[str, str] | None = None
         settled_ping: dict[str, Any] | None = None
         with book() as recs:

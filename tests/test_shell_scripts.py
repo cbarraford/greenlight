@@ -314,3 +314,19 @@ def test_make_deploy_pulls_a_checkout_and_leaves_an_installed_version_to_the_app
     (home / "it's/.git").mkdir(parents=True)
     assert deploy(GREENLIGHT_CODE="~/it's")[1][1] == "-C it's pull --ff-only"
     assert set((tmp_path / "ssh.log").read_text().splitlines()) == {"sh"}  # the login shell may be fish: it only starts sh
+
+
+def test_ios_testflight_uploads_only_when_asked_and_signed(tmp_path):
+    """A typo must not upload, and without a team it stops before it builds. The tools are stand-ins that note how they were called."""
+    log, script = tmp_path / "calls", Path(__file__).resolve().parents[1] / "scripts" / "ios_testflight.sh"
+    for name in ("xcodegen", "xcodebuild"):
+        tool = tmp_path / name
+        tool.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "{log}"\n')
+        tool.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    for args in (["--chek"], ["", "--check"], ["--check", "x"]):
+        typo = subprocess.run(["bash", str(script), *args], env=env, capture_output=True, text=True, check=False)
+        assert typo.returncode == 2 and "usage" in typo.stderr and not log.exists()
+    unsigned = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+    assert unsigned.returncode == 1 and "DEVELOPMENT_TEAM" in unsigned.stderr
+    assert "archive" not in log.read_text()

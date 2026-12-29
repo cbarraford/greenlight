@@ -845,7 +845,8 @@ def as_tryout_builder_fix(r, bundle):
 def _gate_outlasts(path, base, gates, budget):
     """True when a gate needs longer than `budget` and has no cached pass: cutting it off wastes the tick and strands its simulator."""
     import tryout  # noqa: PLC0415
-    slow = [g for g in gates if tryout.GATE_SECS.get(g, 0) > budget]
+    cfg = tryout.load_config(path)
+    slow = [g for g in gates if tryout.gate_secs(cfg, g) > budget]
     if not slow:
         return False
     tree, base_sha = tryout._tree_and_base(Path(path), base)

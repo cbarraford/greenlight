@@ -4,9 +4,13 @@ import SwiftUI
 struct Answer: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var size
     let id: String
+    @Binding var path: [Screen]
     @State private var chosen: String?
     @State private var visible = false
+    @State private var words = ""
+    @State private var typedFor: String?  // the question's `seen` when you started typing
 
     var body: some View {
         let asked = store.asked.first { $0.id == id }
@@ -14,7 +18,9 @@ struct Answer: View {
         Group {
             if let a = asked {
                 question(a, stale: stale)
-            } else if let h = store.hostState(forAskedID: id), h.trouble != .unpaired, h.trouble != nil || h.updated == nil {
+            } else if let h = store.held.first(where: { $0.id == id }) {
+                ScrollView { NotSent(held: h).padding(DS.Space.s16) }
+            } else if let h = store.hostState(forAskedID: id), h.trouble != .unpaired, h.trouble != nil || !h.fresh {
                 unknown(h)
             } else {
                 gone
@@ -22,6 +28,18 @@ struct Answer: View {
         }
         .background(Color.canvas)
         .toolbarTitleDisplayMode(.inline)
+        .navigationTitle(size.isAccessibilitySize ? "" : count ?? "")  // a bar's title doesn't grow, so big words go on the page
+        .toolbar {
+            if let place {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Later") {
+                        let rest = store.asked.dropFirst(place + 1)
+                        if let next = rest.first, !path.isEmpty { path[path.count - 1] = .answer(next.id) } else { dismiss() }
+                    }
+                }
+                .sharedBackgroundVisibility(.hidden)  // plain words on the page's own colour, not on glass
+            }
+        }
         .onAppear { visible = true }
         .onDisappear { visible = false }
         .onChange(of: asked?.q.seen) { was, now in
@@ -32,10 +50,20 @@ struct Answer: View {
         }
     }
 
+    /// Where it stands among the open questions, when there's more than one.
+    private var place: Int? { store.asked.count > 1 ? store.asked.firstIndex { $0.id == id } : nil }
+
+    private var count: String? { place.map { "\($0 + 1) of \(store.asked.count)" } }
+
+    private var typed: String { words.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// Your words are for what it asked before.
+    private func moved(_ a: Store.Asked) -> Bool { !typed.isEmpty && typedFor != nil && typedFor != a.q.seen }
+
     /// Opened from a notification before its host has answered.
     private func unknown(_ h: Store.HostState) -> some View {
         VStack {
-            if let t = h.trouble { TroubleRow(host: h, trouble: t) { dismiss() } } else { Skeleton() }
+            if let t = h.trouble { TroubleRow(host: h, trouble: t, from: nil) { dismiss() } } else { Skeleton() }
             Spacer()
         }
         .padding(DS.Space.s16)
@@ -57,8 +85,11 @@ struct Answer: View {
 
     private func question(_ a: Store.Asked, stale: Bool) -> some View {
         let busy = store.sending[a.id] != nil
-        return ScrollView {
+        let asks = a.q.typed_held == nil && chosen == nil && moved(a) && !busy && !stale  // a picked answer doesn't wait for your words
+        let fit = Moved(words: "The question changed after you started typing.") { typedFor = a.q.seen }
+        return ScrollViewReader { page in ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
+                if size.isAccessibilitySize, let count { Text(count).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink) }
                 About(asked: a)
                 Text(a.q.question).type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).textSelection(.enabled)
                 Text("Asked \(ago(a.q.askedAt)) on \(a.host.name).").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
@@ -68,12 +99,38 @@ struct Answer: View {
                     Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.secondary))
                 }
                 ForEach(a.q.options, id: \.self) { o in choice(o, disabled: busy || stale) }
+                if a.q.typed_held == nil {
+                    own(a).disabled(busy || stale)
+                }
+                if asks, size.isAccessibilitySize { fit.id("fit") }  // big words need the room, so here it scrolls
+                Button("Ask Chief about this…") { store.askChief(a.host.id, "About “\(a.q.question)”: ") }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12)
             }
             .padding(DS.Space.s16)
         }
-        .safeAreaInset(edge: .bottom) {
-            if a.q.options.contains(where: { $0.held == nil }) { send(a, stale: stale) }
+        .scrollDismissesKeyboard(.interactively)
+        .onChange(of: asks && size.isAccessibilitySize) { _, now in
+            if now { DispatchQueue.main.async { page.scrollTo("fit", anchor: .bottom) } }  // Send just went off, so show why. After layout, or it lands short
         }
+        .safeAreaInset(edge: .bottom) {
+            if a.q.typed_held == nil || a.q.options.contains(where: { $0.held == nil }) {
+                VStack(spacing: DS.Space.s12) {
+                    if asks, !size.isAccessibilitySize { fit }  // here, so the keyboard doesn't cover it
+                    send(a, stale: stale)
+                }
+                .padding(DS.Space.s16)
+                .background(Color.canvas)
+            }
+        } }
+    }
+
+    private func own(_ a: Store.Asked) -> some View {
+        WordsField(prompt: "Or answer in your own words", words: $words)
+            .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
+            .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
+            .onChange(of: words) { if !words.isEmpty { chosen = nil } }
+            .onChange(of: typed) { was, now in
+                if now.isEmpty { typedFor = nil } else if was.isEmpty || typedFor == nil { typedFor = a.q.seen }
+            }
     }
 
     @ViewBuilder private func choice(_ o: Question.Option, disabled: Bool) -> some View {
@@ -106,20 +163,29 @@ struct Answer: View {
     }
 
     private func send(_ a: Store.Asked, stale: Bool) -> some View {
-        let going = store.sending[a.id]?.text
+        let going = store.sending[a.id]?.text, text = chosen ?? (typed.isEmpty || a.q.typed_held != nil ? nil : typed)
         return Button {
-            guard let chosen else { return }
-            Task { if await store.answer(a, chosen), visible { dismiss() } }
+            guard let text else { return }
+            Task { if await store.answer(a, text), visible { dismiss() } }
         } label: {
             HStack(spacing: DS.Space.s8) {
                 if going != nil { ProgressView() }
-                Text(going ?? chosen ?? "Choose an answer").lineLimit(2)
+                Text(going ?? chosen ?? (text == nil ? "Choose an answer" : "Send your answer")).lineLimit(2)
             }
         }
         .buttonStyle(.ds(.primary))
-        .disabled(chosen == nil || going != nil || stale)
+        .disabled(text == nil || going != nil || stale || chosen == nil && moved(a))
         .accessibilityIdentifier("send")
-        .padding(DS.Space.s16)
-        .background(Color.canvas)
+    }
+}
+
+/// Words typed for one question while it turned into another: they stay, and go only once you say they still fit.
+struct Moved: View {
+    let words: String, fits: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            Note(words: words)
+            Button("My words still fit", action: fits).buttonStyle(.ds(.secondary))
+        }
     }
 }

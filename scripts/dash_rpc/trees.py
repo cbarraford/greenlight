@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import phone_origin
 from agent_sessions import add_sessions, agent_sessions, created, harness_bin
 from dash_rpc.source import (
     DashDataSource,
@@ -325,6 +326,8 @@ def tree_merge(
     import audit  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
 
+    if phone_origin.here():
+        return {"error": phone_origin.WHY}
     rows = {r["path"]: r for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}
     r = rows.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
@@ -367,6 +370,9 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
 def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """The card's Sign-off / Deploy button: runs the step's ``Run:`` command, then signs off."""
     import greenlight  # noqa: PLC0415
+
+    if phone_origin.here():
+        return {"error": phone_origin.WHY}
 
     r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -146,6 +147,59 @@ def test_a_ui_suite_gets_an_hour(gl_home, tmp_path, monkeypatch):
     monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: limits.update({argv[-1]: timeout}) or _cp(argv))
     ios.test_app(tmp_path, scheme="App")
     assert limits["test"] == 3600
+
+
+def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_path, monkeypatch):
+    (tmp_path / "App.xcodeproj").mkdir()
+    ran = []
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios, "ensure_simulator", lambda *_, **__: {"udid": "U"})
+    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: ran.append((argv, timeout)) or _cp(argv))
+    def test(*more):
+        ran.clear()
+        ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", *more, "--json"])
+        return next((" ".join(argv), secs) for argv, secs in ran if argv[-1] == "test")
+    argv, secs = test()
+    assert secs == 3600 and "-test-timeouts-enabled" not in argv
+    argv, secs = test("--each-test-secs", "1200", "--suite-secs", "10800")
+    assert secs == 10800 and argv.endswith("-test-timeouts-enabled YES -default-test-execution-time-allowance 1200 "
+                                           "-maximum-test-execution-time-allowance 1200 test")
+    with pytest.raises(ValueError, match="suite-secs"):
+        ios.test_app(tmp_path, scheme="App", suite_secs=0)
+
+
+def test_the_whole_iphone_suite_fits_its_limits():
+    """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac.
+    The gate must outlast it, or a stuck run leaves no log."""
+    import ios_fixture
+    import tryout
+    repo = Path(__file__).resolve().parent.parent
+    tests = sum(len(re.findall(r"^    func test\w+\(\)", f.read_text(), re.M)) for f in (repo / "ios/GreenlightUITests").glob("*.swift"))
+    assert tests, "no test found: has their form changed?"
+    assert tests * 90 <= ios_fixture.SUITE_SECS, "raise SUITE_SECS (tests/ios_fixture.py) and gate_secs (.greenlight-tryout.json), or drop tests"
+    asked = json.loads((repo / ".greenlight-tryout.json").read_text())
+    assert tryout.gate_secs(asked, "test-ios") == asked["gate_secs"]["test-ios"] >= ios_fixture.SUITE_SECS + 300
+
+
+def test_a_remote_mac_gets_the_suites_limits_too_and_ssh_outlasts_them(gl_home, tmp_path, monkeypatch):
+    import ios_bridge
+    ran = []
+    monkeypatch.setattr(ios.sys, "platform", "linux")
+    monkeypatch.setattr(ios_bridge, "sync_to_mac", lambda *_: {"ok": True, "remote_path": "/w"})
+    monkeypatch.setattr(ios_bridge, "_ssh_run", lambda _host, cmd, timeout=0, **_: ran.append((cmd, timeout)) or subprocess.CompletedProcess([], 0, b'{"ok": false}', b""))
+    ios.test_app(tmp_path, mac_host="builder-mac")
+    ios.test_app(tmp_path, mac_host="builder-mac", each_test_secs=60, suite_secs=7200)
+    ios.build_app(tmp_path, mac_host="builder-mac")
+    assert [secs for _, secs in ran] == [4200, 7800, 1200]
+    assert "--suite-secs" not in ran[0][0] and "--each-test-secs 60 --suite-secs 7200" in ran[1][0]
+
+
+def test_only_the_push_tests_restart_springboard():
+    """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
+    ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
+    uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
+    others = [line for name, line in uses if name != "Notifications.swift"]
+    assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
 
 
 def test_a_command_that_times_out_keeps_its_output():
@@ -781,6 +835,16 @@ def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch
         assert snap["ok"] is True and snap["run"]["platform"] == "ios"
         spawn.assert_called_once()
     assert dash.tree_preview(str(ws), json.dumps({"action": "stop"}))["ok"] is True
+
+
+def test_no_library_copies_an_objective_c_header():
+    """XcodeGen's script for that can't replace a header it copied before: the script sandbox refuses it, and every later build fails."""
+    spec = (Path(__file__).resolve().parents[1] / "ios/project.yml").read_text(encoding="utf-8")
+    targets = re.split(r"(?m)^  (?=\w+:)", spec.partition("\ntargets:\n")[2])
+    libraries = [t for t in targets if "type: library.static" in t]
+    assert libraries
+    for t in libraries:
+        assert 'SWIFT_OBJC_INTERFACE_HEADER_NAME: ""' in t, t.partition(":")[0]
 
 
 def test_parse_xcresult_detects_suite_setup_failure_dropping_unexecuted_tests(tmp_path, monkeypatch):
