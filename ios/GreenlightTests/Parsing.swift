@@ -1922,6 +1922,29 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let s10 = testStore(StubVault(.success([Host(url: threeReady.url, name: "studio", token: "t", device: "d")])))
         await s10.refresh()
         #expect(Runway.title(s10) == "3 goals ready for you")
+
+        // (d) equivalent off-track and needs-you cases with more driven goals than matching tracks
+        let twoOff = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "off", driven: 1), goalJSON("shop #2", "off", driven: 1)]) },
+            runway: { _ in self.runwayResp([
+                self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "A", kind: "off"),
+                self.trackJSON(id: "shop #2", pr: 2, ref: "#2", title: "B", kind: "track"),
+            ]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        let twoNeeds = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "needs", driven: 1), goalJSON("shop #2", "needs", driven: 1)]) },
+            runway: { _ in self.runwayResp([
+                self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "A", kind: "needs"),
+                self.trackJSON(id: "shop #2", pr: 2, ref: "#2", title: "B", kind: "track"),
+            ]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { twoOff.stop(); twoNeeds.stop() }
+        let s11 = testStore(StubVault(.success([Host(url: twoOff.url, name: "studio", token: "t", device: "d")])))
+        await s11.refresh()
+        #expect(Runway.title(s11) == "2 goals off track")
+        let s12 = testStore(StubVault(.success([Host(url: twoNeeds.url, name: "studio", token: "t", device: "d")])))
+        await s12.refresh()
+        #expect(Runway.title(s12) == "2 goals need you")
     }
 
     @Test @MainActor func runwayReportsAgeWhenCachedLoftIsSlowOrFails() async throws {
@@ -1943,6 +1966,7 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let task = Task { await s1.refresh() }
         try await loftGate.waitEntered()
         for _ in 0..<200 where !s1.hasFreshRunway || s1.unheard { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(s1.hasFreshRunway && !s1.unheard)
         #expect(s1.runwayAsOf != nil, "stale cached Loft must surface its age while /v1/loft is slow")
         loftGate.open()
         await task.value

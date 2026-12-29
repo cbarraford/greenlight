@@ -197,4 +197,15 @@ import XCTest
         for _ in 0..<25 where !showAllMatches.isHittable { app.swipeUp(velocity: .fast) }
         see(showAllMatches)
     }
+
+    func testGoalsFailureShowsNoticeOnRunwayWhileTracksLoad() throws {
+        try host("board", ["name": "runway"])
+        try host("fail", ["path": "/v1/loft"])
+        launch(poll: 600)
+        try pair()
+        title("No questions that it knows of")
+        openRunway()
+        see(text("The goals on studio didn't load"))
+        see(text("Fix flaky retry queue"))
+    }
 }
