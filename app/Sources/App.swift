@@ -212,6 +212,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        watchTermPages()
         applyTheme()  // Settings › Appearance › Theme into DS.Palette before any view draws
         seedCenterPick(ud)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] in
@@ -1809,6 +1810,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
             try? held.write(to: url, options: .atomic)
         }
+    }
+    /// Wires the terminal pages' flow control, and restarts one that hangs while you're using the app. In the background macOS
+    /// may slow a page to a crawl, so silence there proves nothing. WebKit reloads a page whose process ended, and the
+    /// sessions live in tmux, so the tabs come back as they were.
+    func watchTermPages() {
+        termFeedBatcher.onPause = { [weak self] web, tid, on in
+            guard let self, let wid = self.termWins.first(where: { $0.value.contentView === web })?.key else { return }
+            let id = "\(wid):\(tid)"
+            if !self.termBridge.pause(id: id, on) { self.ptys[id]?.pause(on) }
+        }
+        let every: TimeInterval = 5, ticks = 4
+        let t = Timer(timeInterval: every, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, uitest || NSApp.isActive else { return }  // --uitest never takes the front
+                for web in self.termFeedBatcher.silent(ticks: ticks) {
+                    Diag.event("page_hang", ["page": Diag.page(web.url), "secs": every * Double(ticks)])
+                    if let pid = Diag.spiPid(web, "_webProcessIdentifier") { kill(pid, SIGKILL) } else { web.reload() }
+                }
+            }
+        }
+        t.tolerance = 1
+        RunLoop.main.add(t, forMode: .common)
     }
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         let parts = id.split(separator: ":", maxSplits: 1)

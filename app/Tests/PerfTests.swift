@@ -328,7 +328,7 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         var clock: TimeInterval = 10.0
         var batches = [[(Int, String)]]()
         batcher.now = { clock }
-        batcher.dispatch = { _, chunks in batches.append(chunks) }
+        batcher.dispatch = { _, chunks, done in batches.append(chunks); done() }
 
         // A wide pane's idle key echo dispatches immediately even when it spans several KiB.
         let redraw = Data(repeating: 0x61, count: 4096).base64EncodedString()
@@ -357,6 +357,48 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         batcher.clear(web: web)
         check("perf: TermFeedBatcher flushes idle echoes immediately, coalesces bursts, honors per-pane clear, and flushes at byte cap",
               immediateOk && coalescedOk && maxByteFlushOk)
+    }
+
+    // 2b. TermFeedBatcher: one batch with the page at a time, a pane that gets ahead is paused, a silent page is found
+    do {
+        let web = WKWebView(frame: .zero)
+        let batcher = TermFeedBatcher()
+        var batches = [[(Int, String)]](), answers = [() -> Void](), pauses = [String]()
+        batcher.dispatch = { _, chunks, done in batches.append(chunks); answers.append(done) }
+        batcher.onPause = { _, tid, on in pauses.append("\(tid)\(on ? "+" : "-")") }
+        func answer() { if !answers.isEmpty { answers.removeFirst()() } }
+
+        let chunk = String(repeating: "A", count: TermFeedBatcher.maxBatchB64Bytes)
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        let n = TermFeedBatcher.pauseB64Bytes / chunk.count + 1
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        check("feed: a flood waits here, not in WebKit, and pauses only the pane that floods", batches.count == 1 && pauses == ["1+"])
+        while batches.count < 3 { answer() }
+        let stillPaused = pauses == ["1+"]
+        while !answers.isEmpty { answer() }
+        check("feed: each answer sends one more batch, all of it arrives, and the pane goes on once",
+              stillPaused && batches.count == n + 1 && batches.dropFirst().allSatisfy { $0.count == 1 } && pauses == ["1+", "1-"])
+
+        batches = []
+        batcher.enqueue(web: web, tid: 1, b64: chunk)
+        batcher.enqueue(web: web, tid: 1, b64: "MQ==")
+        batcher.flush(web: web)
+        check("feed: flush sends the rest without waiting for the page", batches.count == 2 && batches[1][0].1 == "MQ==")
+
+        pauses = []
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        batcher.clear(web: web)
+        let late = answers; answers = []; batches = []
+        batcher.enqueue(web: web, tid: 1, b64: chunk)
+        batcher.enqueue(web: web, tid: 1, b64: chunk)
+        late.forEach { $0() }
+        check("feed: a reload lets a paused pane go on, and an answer from before it counts for nothing",
+              pauses == ["1+", "1-"] && batches.count == 1)
+
+        let quiet = (0..<4).map { _ in batcher.silent(ticks: 3).count }
+        while !answers.isEmpty { answer() }
+        let after = (0..<9).map { _ in let r = batcher.silent(ticks: 3).count; answer(); return r }
+        check("feed: a page that answers nothing is found, one that answers isn't", quiet == [0, 0, 0, 1] && after.allSatisfy { $0 == 0 })
     }
 
     // 3. SshMux.rpcArgs shape for ControlMaster RPC reuse

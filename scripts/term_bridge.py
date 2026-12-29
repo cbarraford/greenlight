@@ -203,6 +203,7 @@ class PaneProc:
         self.master_fd = master_fd
         self.proc = proc
         self.write_buf = bytearray()
+        self.paused = False  # the app has enough of this pane's output for now (op "pause")
 
     def resize(self, cols: int, rows: int) -> None:
         if self.master_fd >= 0:
@@ -795,7 +796,7 @@ class TermBridge:
     def _update_pane_events(self, pane: PaneProc) -> None:
         if pane.master_fd < 0 or self.panes.get(pane.pane_id) is not pane:
             return
-        events = (0 if self._paused_read else selectors.EVENT_READ) | (selectors.EVENT_WRITE if pane.write_buf else 0)
+        events = (0 if self._paused_read or pane.paused else selectors.EVENT_READ) | (selectors.EVENT_WRITE if pane.write_buf else 0)
         with contextlib.suppress(KeyError, ValueError):
             try:
                 self.sel.get_key(pane.master_fd)
@@ -1095,6 +1096,12 @@ class TermBridge:
             self.pool.set_size(cols, rows)
             pane.resize(cols, rows)
 
+    def _handle_pause(self, msg: dict[str, Any]) -> None:
+        pane = self.panes.get(str(msg.get("id") or ""))
+        if pane:
+            pane.paused = msg.get("on") is True
+            self._update_pane_events(pane)
+
     def _handle_close(self, msg: dict[str, Any]) -> None:
         pane_id = valid_pane_id(msg.get("id"))
         if pane_id:
@@ -1138,6 +1145,8 @@ class TermBridge:
             self._handle_in(msg)
         elif op == "size":
             self._handle_size(msg)
+        elif op == "pause":
+            self._handle_pause(msg)
         elif op == "close":
             self._handle_close(msg)
         elif op == "warm":
