@@ -77,6 +77,8 @@ import XCTest
         relaunch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
         app.tabBars.buttons["Chief"].tap()
         try onScreen("largest")
+        XCTAssertTrue(text("Reply 12 of 12.").isHittable, "the notice leaves the conversation room")
+        XCTAssertFalse(text("Check that Tailscale").exists)
         relaunch([])
         app.tabBars.buttons["Chief"].tap()
         try host("start")
@@ -109,9 +111,11 @@ import XCTest
     /// The conversation can't be read again after the reply ends, so only what the reply itself brought is there to keep.
     func testAFinishedReplyIsKeptAtOnce() throws {
         try chief()
+        try host("delay", ["secs": "0.01", "path": "/v1/chief/turns"])
         write("Look at this, please wait")
         see(text("Looking at"))
-        RunLoop.current.run(until: .now + 2)  // the look right after sending is over, and the phone waits for more
+        try until("the phone waits for more of it") { try !host.delaying }
+        RunLoop.current.run(until: .now + 2)  // sending starts that wait again, after one more look
         try host("blind")
         try host("go")
         see(app.buttons["Yes"])

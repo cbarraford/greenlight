@@ -389,7 +389,7 @@ private struct Talk: View {
 
     /// What waited goes once Chief is free.
     private func next() {
-        guard call != nil, let text = queued, !busy, running == nil else { return }
+        guard call != nil, let text = queued, !busy, running == nil, host.trouble != .unpaired else { return }
         queued = nil
         tell(text)
     }
@@ -408,7 +408,7 @@ private struct Talk: View {
     private func refresh() async {
         do throws(Trouble) {
             let new = try await API.chief(host.host, etag: etag)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, store.paired(host.host) else { return }
             store.keep(new?.0.messages, "chief", host.host)
             if let new {
                 (lines, etag) = (new.0.messages, new.etag)

@@ -148,7 +148,7 @@ struct Draft {
     /// pairings can't be read. So `shown` changes when a corrupt vault is reset, though it has no hosts before or after.
     var count: Int? { vaultError == nil && !loading && hosts.allSatisfy { $0.updated != nil || $0.trouble == .unpaired } ? asked.count : nil }
     /// Still paired, and not known to have revoked this phone: a late reply from any other host is dropped.
-    private func paired(_ h: Host) -> Bool { hosts.contains { $0.host == h && $0.trouble != .unpaired } }
+    func paired(_ h: Host) -> Bool { hosts.contains { $0.host == h && $0.trouble != .unpaired } }
     /// Stores a page a screen asked for itself.
     func keep(_ page: (some Encodable)?, _ name: String, _ h: Host) { if paired(h) { known.keep(page, name, h) } }
     func isStale(_ a: Asked) -> Bool { staleSeen[a.id] == a.q.seen }
