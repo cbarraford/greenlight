@@ -155,13 +155,44 @@ import XCTest
         XCTAssertEqual(found, [])
     }
 
-    /// Scrolls on until no line is half under the status bar, where iOS blurs it.
-    private func clearOfTheClock() {
-        let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
-        for _ in 0..<12 {
-            guard app.staticTexts.allElementsBoundByIndex.map(\.frame).contains(where: { $0.minY < bar && $0.maxY > bar - 24 }) else { return }
-            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
-            from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
-        }
+    func testMergedPaginationExpandsCollapsesAndResetsOnQueryChange() throws {
+        try host("board", ["name": "runway_many"])
+        launch()
+        try pair()
+        title("Nothing needs you")
+        openRunway()
+        title("Nothing needs you")
+
+        // Normal view caps at 10 merged rows with "Show 45 more" / "Show fewer".
+        see(text("Batch merge item 55"))
+        let showMore = app.buttons["Show 45 more"]
+        for _ in 0..<8 where !showMore.isHittable { app.swipeUp(velocity: .slow) }
+        see(showMore)
+        XCTAssertFalse(text("Batch merge item 01").exists)
+        showMore.tap()
+        see(text("Batch merge item 40"))
+        for _ in 0..<25 where !app.buttons["Show fewer"].isHittable { app.swipeUp(velocity: .fast) }
+        see(app.buttons["Show fewer"])
+        app.buttons["Show fewer"].tap()
+        see(showMore)
+
+        // Search caps at 50 merged matches with "Show all 55 matches" and resets when the query changes.
+        for _ in 0..<6 where !app.textFields["runway-search"].isHittable { app.swipeDown(velocity: .fast) }
+        fill("runway-search", "Batch merge")
+        app.textFields["runway-search"].typeText("\n")
+        see(app.staticTexts["55 matches"])
+        let showAllMatches = app.buttons["Show all 55 matches"]
+        for _ in 0..<25 where !showAllMatches.isHittable { app.swipeUp(velocity: .fast) }
+        see(showAllMatches)
+        showAllMatches.tap()
+        see(app.buttons["Show fewer matches"])
+
+        // Changing the query resets expanded search pagination back to the 50-row cap.
+        for _ in 0..<25 where !app.textFields["runway-search"].isHittable { app.swipeDown(velocity: .fast) }
+        fill("runway-search", "Batch")
+        app.textFields["runway-search"].typeText("\n")
+        see(app.staticTexts["55 matches"])
+        for _ in 0..<25 where !showAllMatches.isHittable { app.swipeUp(velocity: .fast) }
+        see(showAllMatches)
     }
 }

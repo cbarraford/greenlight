@@ -137,6 +137,8 @@ struct RunwayPage: Codable, Hashable, Sendable {
         let state: State
     }
     struct Merged: Codable, Identifiable, Hashable, Sendable {
+        static let maxMarks = 16
+
         let id: String
         let pr: Int?
         let ref: String
@@ -148,10 +150,13 @@ struct RunwayPage: Codable, Hashable, Sendable {
         let summary: String
         var proof: [Proof]?
 
-        /// One mark per quality in order; falls back to counts for an older host that omits `proof`.
+        /// One mark per quality in order; bounded so malformed payloads never over-allocate.
         var marks: [Proof.State] {
-            if let proof, !proof.isEmpty { return proof.map(\.state) }
-            let full = max(0, min(checked, of)), partial = max(0, min(part, of - full)), none = max(0, of - full - partial)
+            if let proof, !proof.isEmpty { return proof.prefix(Self.maxMarks).map(\.state) }
+            let total = min(max(of, 0), Self.maxMarks)
+            let full = max(0, min(checked, total))
+            let partial = max(0, min(part, total - full))
+            let none = max(0, total - full - partial)
             return Array(repeating: .full, count: full) + Array(repeating: .part, count: partial) + Array(repeating: .none, count: none)
         }
     }

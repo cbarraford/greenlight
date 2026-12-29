@@ -298,6 +298,8 @@ struct Draft {
     var loadingRunway: Bool { runwayTracks.isEmpty && runwayMerged.isEmpty && awaitingRunway }
     var knowsRunway: Bool { hosts.allSatisfy { $0.runway != nil && !$0.runwayPage.failed && $0.trouble == nil } }
     var awaitingRunway: Bool { hosts.contains { $0.runway == nil && !$0.runwayPage.failed && $0.trouble == nil } }
+    /// At least one host has answered with fresh Runway data since the app opened (not only cached offline data).
+    var hasFreshRunway: Bool { hosts.contains { $0.fresh && $0.trouble == nil && $0.runway != nil } }
 
     var runwayStages: [String] {
         hosts.compactMap(\.runway?.stages).first { $0.count == 5 } ?? ["Build", "Review", "Check", "Try it out", "Merge"]
@@ -305,10 +307,13 @@ struct Draft {
 
     /// Every change Chief is driving across hosts, earliest stage first then highest PR number (renderRunway in app/dashboard.html).
     /// The same PR on two hosts shows once, from the copy that needs attention most (else furthest along).
+    /// A PR another host already saw merge is excluded so an offline host's cached track never shows beside its merge.
     var runwayTracks: [RunwayItem] {
+        let mergedIDs = Set(hosts.flatMap { ($0.runway?.merged ?? []).map(\.id) })
         var best: [String: RunwayItem] = [:]
         for h in hosts {
             for t in h.runway?.tracks ?? [] {
+                if (!t.ref.isEmpty || t.pr != nil), mergedIDs.contains(t.id) { continue }
                 let item = RunwayItem(host: h.host, track: t)
                 if let prev = best[item.id] {
                     let a = (t.kind.rank, -t.clampedPos, -t.at, h.host.name)
@@ -325,18 +330,22 @@ struct Draft {
         }
     }
 
-    /// Recent merges across hosts, newest first, each PR once (keeping the copy with the most recorded proof on ties).
+    /// Recent merges across hosts, newest first, each PR once (carrying recorded proof across if a newer timestamp lacks it).
     var runwayMerged: [RunwayPage.Merged] {
+        func proofRank(_ m: RunwayPage.Merged) -> (Int, Int, Int) { (m.checked, m.part, m.proof?.count ?? 0) }
         var byID: [String: RunwayPage.Merged] = [:]
         for h in hosts {
             for m in h.runway?.merged ?? [] {
-                if let prev = byID[m.id] {
-                    if (m.at, m.checked, m.part, m.proof?.count ?? 0) > (prev.at, prev.checked, prev.part, prev.proof?.count ?? 0) {
-                        byID[m.id] = m
-                    }
-                } else {
-                    byID[m.id] = m
-                }
+                guard let prev = byID[m.id] else { byID[m.id] = m; continue }
+                let newer = m.at >= prev.at ? m : prev
+                let older = m.at >= prev.at ? prev : m
+                let bestProof = proofRank(newer) >= proofRank(older) ? newer : older
+                byID[m.id] = RunwayPage.Merged(
+                    id: newer.id, pr: newer.pr ?? older.pr, ref: newer.ref.isEmpty ? older.ref : newer.ref,
+                    title: newer.title, at: max(m.at, prev.at),
+                    checked: bestProof.checked, part: bestProof.part, of: bestProof.of,
+                    summary: bestProof.summary, proof: bestProof.proof
+                )
             }
         }
         return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }

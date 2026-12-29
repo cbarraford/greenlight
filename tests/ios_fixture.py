@@ -97,6 +97,17 @@ def runway_board(now):
     return {"pucks": pucks_list, "merged": merged_list, "scanned": 1}
 
 
+def runway_many_board(now):
+    """Runway board with 55 merged changes to exercise both the 10-row default and 50-row search pagination limits."""
+    merged_list = [
+        {"name": f"m-{i}", "path": f"/work/m-{i}", "project": "shop", "state": "done",
+         "mr": {"iid": 200 + i, "ref": f"#{200 + i}", "state": "merged", "title": f"Batch merge item {i:02d}"},
+         "activity": [{"kind": "merge", "ts": now - (56 - i) * 3600, "ok": True}]}
+        for i in range(1, 56)
+    ]
+    return {"pucks": [], "merged": merged_list, "scanned": 1}
+
+
 RULE = "─" * 60
 
 
@@ -375,6 +386,8 @@ class Control:
             raise OSError("the board can't be read")
         if self.pucks == "runway":
             return runway_board(self.set_at)
+        if self.pucks == "runway_many":
+            return runway_many_board(self.set_at)
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
         ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
         if self.pucks == "opened":

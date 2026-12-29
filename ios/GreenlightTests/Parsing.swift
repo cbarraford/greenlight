@@ -1729,7 +1729,9 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
          "merged":[
            {"id":"shop #2","pr":2,"ref":"#2","title":"With proof","at":200,"checked":1,"part":1,"of":3,"summary":"1 not checked, 1 partly",
             "proof":[{"name":"Does the job","state":"full"},{"name":"Security","state":"part"},{"name":"Speed","state":"unknown"}]},
-           {"id":"shop #3","pr":3,"ref":"#3","title":"Older host","at":100,"checked":2,"part":1,"of":4,"summary":"1 not checked, 1 partly"}
+           {"id":"shop #3","pr":3,"ref":"#3","title":"Older host","at":100,"checked":2,"part":1,"of":4,"summary":"1 not checked, 1 partly"},
+           {"id":"shop #4","pr":4,"ref":"#4","title":"Huge of","at":90,"checked":0,"part":0,"of":9223372036854775807,"summary":"No proof recorded"},
+           {"id":"shop #5","pr":5,"ref":"#5","title":"Negative of","at":80,"checked":2,"part":1,"of":-5,"summary":"No proof recorded"}
          ]}
         """
         let page = try JSONDecoder().decode(RunwayPage.self, from: Data(json.utf8))
@@ -1738,6 +1740,8 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(page.merged[0].marks == [.full, .part, .none])
         #expect(page.merged[1].proof == nil)
         #expect(page.merged[1].marks == [.full, .full, .part, .none])
+        #expect(page.merged[2].marks.count == RunwayPage.Merged.maxMarks)
+        #expect(page.merged[3].marks.isEmpty)
     }
 
     @Test func trackProgressAndVisitWindowMatchTheMacsRules() {
@@ -1769,15 +1773,81 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         )
         #expect(!waitingTrack.progress(since: 250).sentBack)
 
-        // Visit window (RWY_GAP = 900s)
-        let first = Runway.looked(now: 100_000, seen: 0, since: 0)
+        // Visit window (RWY_GAP = 900s): online visit, periodic updates while watching, and offline visits never advance `seen`
+        let first = Runway.looked(now: 100_000, seen: 0, since: 0, fresh: true)
         #expect(first.since == 100_000 - 86_400 && first.seen == 100_000 && first.save)
-        let soon = Runway.looked(now: 100_030, seen: 100_000, since: first.since)
+        let soon = Runway.looked(now: 100_030, seen: first.seen, since: first.since, fresh: true)
         #expect(soon.since == first.since && !soon.save)
-        let sameVisit = Runway.looked(now: 100_500, seen: 100_000, since: first.since)
-        #expect(sameVisit.since == first.since && sameVisit.seen == 100_500 && sameVisit.save)
-        let newVisit = Runway.looked(now: 102_000, seen: 100_500, since: first.since)
-        #expect(newVisit.since == 100_500 && newVisit.seen == 102_000 && newVisit.save)
+        // Watching continuously for 20 minutes updates `seen` every minute so leaving and returning 2m later stays in the same visit.
+        let tick1 = Runway.looked(now: 100_600, seen: first.seen, since: first.since, fresh: true)
+        let tick2 = Runway.looked(now: 101_200, seen: tick1.seen, since: tick1.since, fresh: true)
+        let backSoon = Runway.looked(now: 101_320, seen: tick2.seen, since: tick2.since, fresh: true)
+        #expect(backSoon.since == first.since && tick2.seen == 101_200)
+        // Offline open 20 minutes later does NOT advance `seen`, so reconnecting 30 minutes later still uses `tick2.seen` (101_200).
+        let offline = Runway.looked(now: 102_400, seen: tick2.seen, since: tick2.since, fresh: false)
+        #expect(!offline.save && offline.seen == tick2.seen)
+        let reconnected = Runway.looked(now: 103_400, seen: offline.seen, since: tick2.since, fresh: true)
+        #expect(reconnected.since == tick2.seen && reconnected.seen == 103_400 && reconnected.save)
+
+        // TrackRow elapsed times advance as `now` advances
+        let t1 = TrackRow.statusLine(track: sentBackTrack, sentBack: false, now: Date(timeIntervalSince1970: 600))
+        let t2 = TrackRow.statusLine(track: sentBackTrack, sentBack: false, now: Date(timeIntervalSince1970: 4200))
+        #expect(t1.status == "Being checked, 5m" && t1.had == "9m")
+        #expect(t2.status == "Being checked, 1h" && t2.had == "1h")
+    }
+
+    @Test func mergedDayFormatsOldMergesAsDatesNeverAWeekAgo() {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        let locale = Locale(identifier: "en_US")
+        let noon = 1_798_027_200.0  // Wednesday 2026-12-23, 12:00 UTC
+        let now = Date(timeIntervalSince1970: noon)
+        #expect(Runway.mergedDay(noon - 3600, now: now, in: utc, locale: locale) == "Today")
+        #expect(Runway.mergedDay(noon - 24 * 3600, now: now, in: utc, locale: locale) == "Yesterday")
+        #expect(Runway.mergedDay(noon - 3 * 86400, now: now, in: utc, locale: locale) == "Sunday")
+        let oldSameYear = Runway.mergedDay(noon - 10 * 86400, now: now, in: utc, locale: locale)
+        #expect(oldSameYear == "Dec 13" && oldSameYear != "A week ago")
+        let oldPrevYear = Runway.mergedDay(noon - 400 * 86400, now: now, in: utc, locale: locale)
+        #expect(oldPrevYear.contains("2025") && oldPrevYear != "A week ago")
+        #expect(Runway.mergedDay(0, now: now, in: utc, locale: locale) == "")
+        #expect(Runway.mergedDay(.nan, now: now, in: utc, locale: locale) == "")
+        #expect(Runway.mergedDay(1e30, now: now, in: utc, locale: locale) == "")
+    }
+
+    @Test @MainActor func runwayParkedAndUndrivenGoalsControlHeadingAndSubtitle() async throws {
+        // 1. A lone parked change needs you and is NOT counted as "Chief has the one change."
+        let parkedSrv = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #22", "needs", driven: 1)]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #22", pr: 22, ref: "#22", title: "Parked", kind: "parked", say: "Parked. Nothing happens until you unpark it")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { parkedSrv.stop() }
+        let s1 = testStore(StubVault(.success([Host(url: parkedSrv.url, name: "studio", token: "t", device: "d")])))
+        await s1.refresh()
+        #expect(Runway.title(s1) == "One change needs you")
+        #expect(Runway.subtitle(tracks: s1.runwayTracks, merged: s1.runwayMerged, goals: s1.goals, since: 1000) == nil)
+        #expect(Runway.matchesTrack(s1.runwayTracks[0], since: 1000, query: "needs you"))
+
+        // 2. Urgent goal without Chief when Chief drives nothing -> heading judges goals (never "Nothing needs you").
+        let undrivenOnly = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #30", "move", driven: 0)]) },
+            runway: { _ in self.runwayResp([]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { undrivenOnly.stop() }
+        let s2 = testStore(StubVault(.success([Host(url: undrivenOnly.url, name: "studio", token: "t", device: "d")])))
+        await s2.refresh()
+        #expect(Runway.title(s2) == "One goal ready for you")
+        #expect(Runway.subtitle(tracks: s2.runwayTracks, merged: s2.runwayMerged, goals: s2.goals, since: 1000) == "Chief isn't driving anything yet.")
+
+        // 3. Calm Chief track + urgent undriven goal -> "Chief needs nothing from you" + count under it.
+        let mixed = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #30", "move", driven: 0), goalJSON("shop #31", "track", driven: 1)]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #31", pr: 31, ref: "#31", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { mixed.stop() }
+        let s3 = testStore(StubVault(.success([Host(url: mixed.url, name: "studio", token: "t", device: "d")])))
+        await s3.refresh()
+        #expect(Runway.title(s3) == "Chief needs nothing from you")
+        #expect(Runway.subtitle(tracks: s3.runwayTracks, merged: s3.runwayMerged, goals: s3.goals, since: 1000) == "Chief has the one change. 1 goal without Chief could use a look.")
     }
 
     @Test @MainActor func runwayMergesTwoHostsOrdersTracksAndSetsHeading() async throws {
@@ -1786,10 +1856,11 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
                 [
                     self.trackJSON(id: "shop #50", pr: 50, ref: "#50", title: "Later build", kind: "track", stage: "Build", pos: 0.1),
                     self.trackJSON(id: "shop #10", pr: 10, ref: "#10", title: "Shared PR", kind: "track", stage: "Check", pos: 0.5),
+                    self.trackJSON(id: "shop #101", pr: 101, ref: "#101", title: "Stale merged track", kind: "move", stage: "Merge", pos: 0.9),
                     self.trackJSON(id: "shop local", title: "Host A local", kind: "track", stage: "Review", pos: 0.3),
                 ],
                 merged: [
-                    self.mergedJSON(id: "shop #100", pr: 100, ref: "#100", title: "First", at: 500, checked: 5, part: 0, of: 7, summary: "2 not checked"),
+                    self.mergedJSON(id: "shop #100", pr: 100, ref: "#100", title: "First", at: 505, checked: 0, part: 0, of: 7, summary: "No proof recorded"),
                 ]
             )
         }) { _ in .json(200, #"{"questions":[]}"#) }
@@ -1812,12 +1883,12 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         let store = testStore(StubVault(.success(hosts)))
         await store.refresh()
 
-        // Earliest stage first, then highest PR number; shared PR #10 deduplicates to urgent copy; non-PR local workspaces both stay.
+        // Earliest stage first, then highest PR number; shared PR #10 deduplicates to urgent copy; PR #101 merged on host B is excluded from tracks; non-PR local workspaces both stay.
         #expect(store.runwayTracks.map(\.track.title) == ["Later build", "Earlier build", "Host A local", "Host B local", "Shared PR"])
         #expect(store.runwayTracks.last?.track.kind == .needs && store.runwayTracks.last?.host.name == "b")
-        // Merged newest first; ties prefer better proof.
+        // Merged newest first; recorded proof survives even when another host reports a slightly later timestamp with no proof.
         #expect(store.runwayMerged.map(\.id) == ["shop #101", "shop #100"])
-        #expect(store.runwayMerged.last?.checked == 7)
+        #expect(store.runwayMerged.last?.checked == 7 && store.runwayMerged.last?.at == 505 && store.runwayMerged.last?.summary == "All checked")
         // Heading reflects urgent track even with no open question.
         #expect(Runway.title(store) == "One change needs you")
         #expect(Runway.subtitle(tracks: store.runwayTracks, merged: store.runwayMerged, since: 600) == "Chief has the other 4 changes. 1 merged since you last looked.")
