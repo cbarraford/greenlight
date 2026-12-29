@@ -1564,4 +1564,129 @@ private extension Glance.Box {
             Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-runway-\(tag).png")
         }
     }
+
+    // ---- Center hexes widget (#1201)
+
+    private func space(_ id: String, name: String, state: Space.State, ref: String = "#1") -> Space {
+        Space(id: id, name: name, title: name, project: "acme/shop", ref: ref, url: "", state: state, agent: "none", next: "")
+    }
+
+    @Test func centerLinksOrderCountsAndMore() async throws {
+        #expect(AppLink(AppLink.center.url) == .center)
+        let (a, b) = (try host("a"), try host("b"))
+        let store = Store(vault: FakeVault(result: .success([a])), known: Known(name: "test-\(UUID().uuidString)"))
+        defer { store.known.forgetAll() }
+        #expect(store.open(.center) == nil)
+        #expect(store.route == .center)
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        // Mixed states out of order + duplicate PR #99 on host b (more urgent on b).
+        let boardA = BoardPage(workspaces: [
+            space("s1", name: "done-ws", state: .done, ref: "#1"),
+            space("s2", name: "quiet-ws", state: .quiet, ref: "#2"),
+            space("s3", name: "shared-pr", state: .working, ref: "#99"),
+            space("s4", name: "needs-ws", state: .needs, ref: "#4"),
+            space("s5", name: "ci-ws", state: .ci, ref: "#5"),
+            space("s6", name: "crashed-ws", state: .crashed, ref: "#6"),
+            space("s7", name: "raised-ws", state: .raised, ref: "#7"),
+            space("s8", name: "queued-ws", state: .queued, ref: "#8"),
+            space("s9", name: "working-ws", state: .working, ref: "#9"),
+            space("s10", name: "extra-1", state: .quiet, ref: "#10"),
+        ])
+        let boardB = BoardPage(workspaces: [
+            space("b1", name: "shared-pr", state: .needs, ref: "#99"),
+            space("b2", name: "extra-2", state: .done, ref: "#11"),
+            space("b3", name: "extra-3", state: .done, ref: "#12"),
+            space("b4", name: "extra-4", state: .done, ref: "#13"),
+            space("b5", name: "extra-5", state: .done, ref: "#14"),
+            space("b6", name: "extra-6", state: .done, ref: "#15"),
+        ])
+
+        let first = CenterGlance.look([(a, boardA), (b, boardB)], was: [:], at: t0)
+        // 10 + 6 - 1 duplicate PR #99 = 15 unique workspaces!
+        #expect(first.glance.items.count == 15)
+        // Most urgent first: two .needs (needs-ws, shared-pr from host b), then .crashed, .raised, .working, .ci, .queued...
+        #expect(first.glance.items[0].space.state == .needs)
+        #expect(first.glance.items[1].space.state == .needs)
+        #expect(first.glance.items[1].device == "b" && first.glance.items[1].link == AppLink.space(device: "b", id: "b1").url)
+        #expect(first.glance.items[2].space.state == .crashed)
+        #expect(first.glance.items[3].space.state == .raised)
+        #expect(first.glance.items[4].space.state == .working)
+
+        // Small fits 8 -> 7 more; Large fits 14 -> 1 more.
+        #expect(first.glance.shown(limit: CenterGlance.smallLimit).count == 8)
+        #expect(first.glance.moreCount(limit: CenterGlance.smallLimit) == 7)
+        #expect(first.glance.moreText(limit: CenterGlance.smallLimit) == "+7 more")
+        #expect(first.glance.shown(limit: CenterGlance.largeLimit).count == 14)
+        #expect(first.glance.moreCount(limit: CenterGlance.largeLimit) == 1)
+
+        // VoiceOver counts by state.
+        #expect(first.glance.countsSummary.contains("2 need you"))
+        #expect(first.glance.countsSummary.contains("1 crashed"))
+        #expect(first.glance.accessibilitySummary(limit: CenterGlance.smallLimit).contains("7 more not shown"))
+
+        // Empty, down, unpaired, stale & locked Keychain fallbacks.
+        let empty = CenterGlance.look([(a, BoardPage(workspaces: []))], was: [:], at: t0).glance
+        #expect(empty.loaded && empty.items.isEmpty && empty.countsSummary == "Nothing going on")
+        let down = CenterGlance.look([(a, nil)], was: [:], at: t0).glance
+        #expect(!down.loaded && down.countsSummary == "Can't reach your host")
+        let unpaired = CenterGlance.look([], was: [:], at: t0).glance
+        #expect(!unpaired.paired && unpaired.countsSummary == "Pair a host")
+
+        let stale = CenterGlance.look([(a, boardA), (b, nil)], was: first.known, at: t0 + 600).glance
+        #expect(stale.asOf == t0 && stale.items.count == 15)
+
+        let file = URL.temporaryDirectory.appending(path: "center-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try JSONEncoder().encode(first.known).write(to: file)
+        let unread = await CenterGlance.ask(nil, file: file, now: t0 + 600)
+        #expect(unread.items.count == 15 && unread.asOf == t0)
+    }
+
+    @Test func centerPictures() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let raw: [(String, Space.State, String)] = [
+            ("sign-in", .needs, "#1"), ("billing", .crashed, "#2"), ("release", .raised, "#3"),
+            ("export", .working, "#4"), ("hooks", .working, "#5"), ("search", .working, "#6"),
+            ("audit", .ci, "#7"), ("boot", .ci, "#8"), ("tokens", .queued, ""),
+            ("cache", .quiet, "#10"), ("docs", .quiet, "#11"), ("clean", .done, "#12"),
+            ("lint", .done, "#13"), ("notes", .done, "#14"), ("readme", .done, "#15"),
+            ("sync", .done, "#16"),
+        ]
+        let items = raw.enumerated().map { i, x in
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("w\(i)", name: x.0, state: x.1, ref: x.2))
+        }
+        let states: [String: CenterGlance] = [
+            "board": CenterGlance(loaded: true, items: items),
+            "old": CenterGlance(loaded: true, items: items, asOf: t0),
+            "empty": CenterGlance(loaded: true, items: []),
+            "down": CenterGlance(loaded: false),
+        ]
+        let sizes: [(String, WidgetFamily, CGSize)] = [
+            ("small", .systemSmall, .init(width: 170, height: 170)),
+            ("large", .systemLarge, .init(width: 360, height: 376)),
+        ]
+        for (state, glance) in states {
+            for (size, family, box) in sizes {
+                for look in [ColorScheme.light, .dark] {
+                    let face = CenterFace(glance: glance, family: family).padding(16).frame(width: box.width, height: box.height)
+                    let r = ImageRenderer(content: face.background(Color.canvas).environment(\.colorScheme, look))
+                    r.scale = 3
+                    Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-\(state)-\(look == .dark ? "dark" : "light").png")
+                }
+            }
+        }
+        // Tinted Home Screen / StandBy monochrome preview (no colour: icons + outline weight carry every state).
+        for (size, family, box) in sizes {
+            let face = CenterFace(glance: states["board"]!, family: family)
+                .padding(16)
+                .frame(width: box.width, height: box.height)
+                .background(Color.canvas)
+                .environment(\.colorScheme, .dark)
+                .environment(\.widgetMonochrome, true)
+            let r = ImageRenderer(content: face)
+            r.scale = 3
+            Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-standby.png")
+        }
+    }
 }

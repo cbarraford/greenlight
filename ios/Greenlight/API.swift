@@ -365,6 +365,7 @@ struct PairLink: Hashable, Sendable {
 /// A `greenlight://` link that opens a screen in the app. Any web page can open one, so it may only show a screen, never send an answer.
 enum AppLink: Hashable, Sendable {
     case loft
+    case center
     case question(device: String, id: String)
     case space(device: String, id: String)
 
@@ -373,6 +374,7 @@ enum AppLink: Hashable, Sendable {
         let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
         switch host {
         case "loft": self = .loft
+        case "center": self = .center
         case "question":
             let device = q.first(where: { $0.name == "host" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let id = q.first(where: { $0.name == "id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -397,6 +399,8 @@ enum AppLink: Hashable, Sendable {
         switch self {
         case .loft:
             c.host = "loft"
+        case .center:
+            c.host = "center"
         case .question(let device, let id):
             c.host = "question"
             c.queryItems = [.init(name: "host", value: device), .init(name: "id", value: id)]
@@ -503,6 +507,14 @@ enum API {
     static func runway(_ h: Host, etag: String?) async throws(Trouble) -> (RunwayPage, etag: String?)? { try await page(RunwayPage.self, h, "v1/runway", etag) }
 
     static func board(_ h: Host, etag: String?) async throws(Trouble) -> (BoardPage, etag: String?)? { try await page(BoardPage.self, h, "v1/center", etag) }
+
+    /// Each host's Center board, asked all at once; nil for one that didn't answer.
+    static func boards(_ hosts: [Host]) async -> [(host: Host, board: BoardPage?)] {
+        await withTaskGroup(of: (Host, BoardPage?).self) { group in
+            for h in hosts { group.addTask { (h, (try? await board(h, etag: nil))?.0) } }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+    }
     static func space(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (SpacePage, etag: String?)? { try await page(SpacePage.self, h, "v1/center/\(id)", etag) }
 
     static func terminal(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (lines: [String], etag: String?)? {

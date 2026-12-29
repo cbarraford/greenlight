@@ -125,6 +125,7 @@ struct Root: View {
             store.route = nil
             switch target {
             case .loft: (store.floor, loft) = (.loft, [])
+            case .center: (store.floor, center) = (.center, [])
             case .answer(let id): (store.floor, loft) = (.loft, [.answer(id)])
             case .space(let place): (store.floor, center) = (.center, [.space(place)])
             }
