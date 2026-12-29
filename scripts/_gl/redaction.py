@@ -76,8 +76,9 @@ _QUOTED_ASSIGN = r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*"
 _QUOTED_NAME_RE = re.compile(
     r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private|auth|signing|encryption)[_-]?key)[\w-]*" + _QUOTED_ASSIGN
     + r"|\bauthorization" + _QUOTED_ASSIGN + r"[\"'`\\]*(?:bearer|basic)\s+"
-    # without the header's name, only what looks random: not "basic authentication", "Basic JavaScript" or an email address
-    r"|\b(?:bearer|basic)\s+(?![^\s,;]*@)(?=\S*[\d=]|(?-i:(?=[A-Za-z+/]*[a-z][A-Z])[A-Za-z+/]{12}))")
+    # without the header's name, only what looks random: not "basic authentication", "Basic JavaScript" or an email address.
+    # Capitals that don't each start a word (`dXNlcjpw`) look random from 8 letters, any mix of cases from 12
+    r"|\b(?:bearer|basic)\s+(?![^\s,;]*@)(?=\S*[\d=]|(?-i:(?=[A-Za-z+/._-]*[a-z][A-Z])(?:[A-Za-z+/._-]{12}|(?![A-Z]?[a-z]+(?:[A-Z][a-z]+)*(?![A-Za-z+/]))[A-Za-z+/]{8})))")
 _QUOTED_VALUE_RE = re.compile(r"""\\(["'])(?:\\\\(?:\\.|[^\\])|(?!\\\1).)*|"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
 _QUOTED_TOKEN_RE = re.compile(
     r"(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AIza|AKIA|ASIA|eyJ|(?<![A-Za-z0-9])sk-)[\w.-]{4,}"

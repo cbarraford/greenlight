@@ -464,11 +464,12 @@ _SKIP_KEY_RE = re.compile(r"""["'`](skip|only|todo|fixme)["'`]""")
 _RUNNER = r"\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)"
 _JS_SKIP_RE = re.compile(  # a focused `fit(`, `test["skip"]`, `t["skip"](`, and the options `skip: true`, `{ skip }`, on the test's line
     # or their own; a lone number is a page's offset
-    r"^\s*fit\s*\(|" + _RUNNER + r"\s*\[\s*(?:skip|only|todo|fixme)\s*\]|\w\s*\[\s*skip\s*\]\s*\("
-    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|\d+)\s*(?:[,;})]|$)))|(?:only|todo)\s*:\s*true\b)")
+    r"^\s*fit\s*\(|" + _RUNNER + r"\s*\[\s*\"?(?:skip|only|todo|fixme)\"?\s*\]|\w\s*\[\s*\"skip\"\s*\]\s*\((?!\s*\d)"
+    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|\d[\d_]*)\s*(?:as\s+const\s*)?(?:[,;})]|$)))|(?:only|todo)\s*:\s*true\b)")
 _BARE_SKIP_RE = re.compile(  # `skip` as a statement, not a variable: `${skip}`, `page(skip)`, `skip += 1`, `skip > 0` and `skip, n = …` aren't
-    r"(?:^|&&|\|\||[;)]|(?<!\$)\{|\b(?:then|else|do)\b)\s*skip\b(?![:-]|\s*(?:[=.\[,)?]|(?:[<>*/%+]|-=)=?\s))"
-    r"|\b(?:and|or|return)\s+skip\s*\"\"|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
+    r"(?:^|&&|\|\||[;)]|(?<!\$)\{|\b(?:then|else|do)\b)\s*skip\b(?![:-]|\s*(?:[=.\[,)?]|(?:[<*/%+]|>(?!\s*/)|-=)=?\s))"
+    r"|(?:\b(?:and|or|return)\s+|^\s*\(\s*)skip\s*\"\""  # with its reason; without one, only where the line isn't a condition or a value
+    r"|^(?!.*(?:=|\b(?:if|unless|while|until|elsif|return|echo|printf)\b)).*\s(?:and|or)\s+skip(?:\s+[a-z]\w*)?\s*$|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
 _DOT_SKIP_RE = re.compile(r"\.skip\s*\((?!\s*\d)")  # `testInfo.skip()`; not `.skip(3)`, nor any `.skip(n)` in Rust, Java, Swift…: an iterator's
 WEAK_RE = re.compile(
     r"@(?:\w+\.)*(?:skip|skip[iI]f|skipUnless|expectedFailure|xfail|Disabled|Ignore)\b"
@@ -500,7 +501,10 @@ def _is_test_skip(path, line):
         if not m["str"]:
             return ""
         key = _SKIP_KEY_RE.fullmatch(m["str"]) if js else None
-        return key[1] if key and re.match(r"\s*[\]:]", line[m.end():m.end() + 9]) else '""'
+        after = re.match(r"\s*([\]:])", line[m.end():m.end() + 9])
+        if not key or not after:
+            return '""'
+        return key[1] if after[1] == ":" else f'"{key[1]}"'  # `t["skip"]` isn't `t[skip]`, a variable
     code = (_STRIP_SLASH_NOISE_RE if slash else _STRIP_HASH_NOISE_RE).sub(noise, line)
     return bool(WEAK_RE.search(code) or ((js or not slash) and _DOT_SKIP_RE.search(code)) or (js and _JS_SKIP_RE.search(code))
                 or (_BARE_SKIP_EXT_RE.search(path) and _BARE_SKIP_RE.search(code)))
@@ -2306,8 +2310,11 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
-# `a.py:7` at the quote's start, or `src/a.py:7` anywhere. A bare name further in could be a host and its port: that settles nothing.
-_CITED_LINE_RE = re.compile(r"(?:^[\w./-]+\.[^\W\d]\w*|(?<![\w./:@?&=-])[\w.-]*/[\w./-]*\.\w+):\d+\b(?![/?#])")
+# `a.py:7` at the quote's start, or anywhere if it's in a folder (`src/a.py:7`) or has a known file extension. Any other bare name
+# further in could be a host and its port: that settles nothing.
+_CITED_EXT = (r"(?:py|[cm]?[jt]sx?|swift|go|rs|java|kts?|c|cc|cpp|h|hpp|cs|mm?|dart|rb|exs?|bats|sh|php|sql|html?|css|md|rst|txt|csv"
+              r"|json[lc5]?|ya?ml|toml|ini|cfg|conf|env|xml|plist|log)")
+_CITED_LINE_RE = re.compile(r"(?:^[\w./-]+\.[^\W\d]\w*|(?<![\w./:@?&=-])(?:[\w.-]*/[\w./-]*\.\w+|[\w.-]*\." + _CITED_EXT + r")):\d+\b(?![/?#])")
 
 
 def _has_objection_evidence(base, f, checks, push):
