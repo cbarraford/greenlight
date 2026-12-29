@@ -486,4 +486,82 @@ func runSessionUnitTests(check: (String, Bool) -> Void) {
         check("session: ChatScrollObserver cancels stale pendingRestore after clear() when chat later grows",
               hadSeeded && c.savedScroll == nil && maxY > 400 && clipY > maxY - 60)
     }
+
+    // 10. The thinking dots' rings go out from their start dot, moving or still, and each run picks its own
+    do {
+        let s = -9106, c = Core(session: s), keepLiveLine = c.liveLine
+        let keepSize = fontSize, keepLook = chatLookId
+        c.liveLine = false  // its row would go under the dots
+        fontSize = 13; chatLookId = "default"  // the size gives the field its 9 rows, and Phosphor has no dots
+        defer {
+            c.liveLine = keepLiveLine
+            fontSize = keepSize; chatLookId = keepLook
+            ud.removeObject(forKey: Core.draftKey(s))
+            ud.removeObject(forKey: Core.scrollKey(s))
+            try? FileManager.default.removeItem(at: c.transcriptFile)
+            try? FileManager.default.removeItem(at: c.questionsURL)
+        }
+        func root(_ v: some View, height: CGFloat, still: Bool) -> AnyView {
+            AnyView(v.frame(width: 350, height: height, alignment: .bottom).environment(\.reduceMotionOverride, still))
+        }
+        func host(_ v: some View, height: CGFloat, still: Bool) -> (w: NSWindow, h: NSHostingView<AnyView>) {
+            let h = NSHostingView(rootView: root(v, height: height, still: still))
+            let w = NSWindow(contentRect: NSRect(x: -9000, y: -9000, width: 350, height: height), styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentView = h
+            w.orderBack(nil)
+            return (w, h)
+        }
+        func snap(_ h: NSView) -> NSBitmapImageRep? {
+            h.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            guard let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) else { return nil }
+            h.cacheDisplay(in: h.bounds, to: rep)
+            return rep
+        }
+        /// How blue each dot of the field at the bottom of `h` is, row by row: 25 by 9 at this width.
+        func dots(_ h: NSView, _ shot: NSBitmapImageRep? = nil) -> [Double] {
+            guard let rep = shot ?? snap(h) else { return [] }
+            let k = CGFloat(rep.pixelsWide) / 350, top = h.bounds.height - CardStack.height + (CardStack.height - 8 * 14) / 2
+            return (0..<9 * 25).map { i in
+                guard let p = rep.colorAt(x: Int((7 + CGFloat(i % 25) * 14) * k), y: Int((top + CGFloat(i / 25) * 14) * k))?.usingColorSpace(.deviceRGB) else { return -1 }
+                return Double(p.blueComponent - p.redComponent)
+            }
+        }
+        func same(_ a: [Double], _ b: [Double]) -> Bool { a.count == 225 && b.count == 225 && zip(a, b).allSatisfy { abs($0 - $1) < 0.02 } }
+
+        let first = host(DotField(start: DotStart(x: 0, y: 0)), height: CardStack.height, still: true)
+        let last = host(DotField(start: DotStart(x: 0.99, y: 0.99)), height: CardStack.height, still: true)
+        let atFirst = dots(first.h), firstLater = dots(first.h), atLast = dots(last.h)
+        check("session: with Reduce Motion the thinking dots stay still, lit at their start dot",
+              same(atFirst, firstLater) && atLast.count == 225 && (atFirst.first ?? 0) > (atFirst.last ?? 1) + 0.15 && (atLast.last ?? 0) > (atLast.first ?? 1) + 0.15)
+
+        // Column 8 of the top row and row 5 of the first column are as far from the first dot (112, with the 1.6 stretch), so its rings light both alike in every frame. Rings from the middle don't.
+        let moving = host(DotField(start: DotStart(x: 0, y: 0)), height: CardStack.height, still: false)
+        // It looks until it has seen them lit and dark there, so a slow Mac only takes longer.
+        var frames: [[Double]] = [], swing = 0.0
+        let until = Date() + 30
+        repeat {
+            frames.append(dots(moving.h))
+            let there = frames.compactMap { $0.count == 225 ? $0[8] : nil }
+            swing = (there.max() ?? 0) - (there.min() ?? 0)
+        } while (frames.count < 5 || swing < 0.15) && Date() < until
+        check("session: the moving thinking dots' rings go out from their start dot",
+              frames.allSatisfy { $0.count == 225 && abs($0[8] - $0[5 * 25]) < 0.1 } && swing >= 0.15)
+
+        // As the app wires it, with no given start
+        let run = Run("demo", on: "local"); run.status = "Thinking"; c.run = run
+        let live = host(RunCard(r: run, c: c), height: 220, still: true)
+        let shot = snap(live.h), before = dots(live.h, shot)
+        run.status = "Mulling"
+        let reshot = snap(live.h), refreshed = dots(live.h, reshot)
+        let next = (0..<6).map { i -> [Double] in
+            let r = Run("next \(i)", on: "local"); r.status = "Thinking"; c.run = r
+            live.h.rootView = root(RunCard(r: r, c: c), height: 220, still: true)  // the same shape of view: another would rebuild the dots by itself
+            return dots(live.h)
+        }
+        check("session: a thinking card keeps its random start dot when it refreshes, and new runs in its place pick their own",
+              shot?.tiffRepresentation != reshot?.tiffRepresentation && same(before, refreshed) && next.allSatisfy { $0.count == 225 } && next.contains { !same(before, $0) })
+        for w in [first.w, last.w, moving.w, live.w] { w.orderOut(nil); w.contentView = nil }
+    }
 }
