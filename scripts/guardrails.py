@@ -414,11 +414,31 @@ def _launch_wrappers(root, agent, kids):
         cur = pid
 
 
+def _claude_helpers(pid, kids):
+    """Only direct Claude services. Still walk their children so extra tools veto a restart."""
+    watcher = ('/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & '
+               'stopper=$!; wait $watcher; kill $stopper sh ')
+    idle = set()
+    for child, _, args in kids.get(pid, []):
+        if args in ("caffeinate -i -t 300", "/usr/bin/caffeinate -i -t 300"):
+            idle.add(child)
+        elif args.startswith(watcher) and args.endswith(" fsmonitor--daemon run"):
+            git = args.removeprefix(watcher)
+            if os.path.basename(git.split()[0]) == "git":
+                idle.add(child)
+                for k, _, command in kids.get(child, []):
+                    executable, _, rest = command.partition(" ")
+                    if command == args or (os.path.basename(executable) == "git" and rest == git.partition(" ")[2]):
+                        idle.add(k)
+    return idle
+
+
 def _job_progress(root, agent, kids):
     """Time spent by tools, excluding the launch shell wrapper and the harness itself (redrawing a spinner is work for it)."""
     import external  # noqa: PLC0415
     import session_reaper  # noqa: PLC0415
     wrappers = _launch_wrappers(root, agent, kids)
+    idle = wrappers.copy()
     active, waits, seen, todo = {}, [], set(), [(root, False)]
     while todo:
         parent, nested = todo.pop()
@@ -433,7 +453,10 @@ def _job_progress(root, agent, kids):
             todo.append((pid, nested or infra))
             if infra and not nested:
                 waits.append(pid)  # only the outer job's exit signals completion
-            if (pid in wrappers or external.agent_of(argv) == agent
+            is_agent = external.agent_of(argv) == agent
+            if is_agent and agent == "claude" and (parent == root or parent in wrappers):
+                idle.update(_claude_helpers(pid, kids))
+            if (pid in idle or is_agent
                     or os.path.basename(argv[0]) in session_reaper.IDLE_HELPER_COMMS
                     or session_reaper._is_mcp_server({"argv": argv})):
                 continue

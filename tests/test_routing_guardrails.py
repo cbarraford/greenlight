@@ -1720,7 +1720,23 @@ def test_real_launch_stall_retries_with_wrapper_shell(gl_home, tmp_path, monkeyp
     bindir = tmp_path / "bin"
     bindir.mkdir()
     fake_claude = bindir / "claude"
-    fake_claude.symlink_to(sleep_bin)
+    if shell == "/bin/bash":
+        # Exercise a real child process without running a daemon or touching the machine's power settings.
+        import sys
+        fake_claude.write_text(
+            "import subprocess, time\n"
+            "idle = subprocess.Popen(['caffeinate -i -t 300'], executable='/bin/cat', stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+            "from pathlib import Path\n"
+            "ready = Path(__file__).with_name('test-helper-ready')\n"
+            "pending = ready.with_suffix('.pending')\n"
+            "pending.write_text(str(idle.pid))\n"
+            "pending.replace(ready)\n"
+            "time.sleep(300)\n"
+        )
+        launch = [sys.executable, str(fake_claude)]
+    else:
+        fake_claude.symlink_to(sleep_bin)
+        launch = [str(fake_claude), "300"]
     wt = tmp_path / "wt"
     subprocess.run(["git", "init", "-q", "-b", "ws", str(wt)], check=True)
     (wt / "a").write_text("1\n")
@@ -1735,7 +1751,7 @@ def test_real_launch_stall_retries_with_wrapper_shell(gl_home, tmp_path, monkeyp
     monkeypatch.setattr(ade_basement, "outside", lambda _path: None)
     monkeypatch.setattr(ade_basement, "_wait_trust_prompt", lambda *_a, **_kw: None)
     monkeypatch.setattr(ade_basement.last_agent, "note", lambda *_a, **_kw: None)
-    monkeypatch.setattr(ade_basement.harness, "interactive", lambda *_a, **_kw: [str(fake_claude), "300"])
+    monkeypatch.setattr(ade_basement.harness, "interactive", lambda *_a, **_kw: launch)
     monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "agents": ["claude"], "ade": "basement"})
     monkeypatch.setattr(yolo, "on", lambda *_: True)
     monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_kw: "")
@@ -1755,12 +1771,20 @@ def test_real_launch_stall_retries_with_wrapper_shell(gl_home, tmp_path, monkeyp
         card = ws_state.load("ws")
         job = None
         while time.monotonic() < deadline:
+            if shell == "/bin/bash" and not (bindir / "test-helper-ready").exists():
+                time.sleep(0.1)
+                continue
             job = guardrails._read_job(w, card, term | {"worktreeId": wid}, {})
             if job and ade_basement._runs_harness(job["root"], "claude"):
                 job = guardrails._read_job(w, card, term | {"worktreeId": wid}, {})
                 break
             time.sleep(0.1)
         assert job and ade_basement._runs_harness(job["root"], "claude")
+        if shell == "/bin/bash":
+            assert (bindir / "test-helper-ready").exists()
+            helper = int((bindir / "test-helper-ready").read_text())
+            assert any(pid == helper and cmd == "caffeinate -i -t 300"
+                       for children in guardrails._jobs().values() for pid, _, cmd in children)
         if rc_body:
             assert guardrails._launch_wrappers(job["root"], "claude", guardrails._jobs())
         assert job["cpu"] == {} and job["waits"] == [], job
@@ -2004,3 +2028,29 @@ def test_restart_respects_plan_agent_retry_gates(watch, tmp_path, monkeypatch, g
         stalled_card = {**card, "dispatches": [{**card["dispatches"][0], "stalled": True, "judged": True}]}
         act, _, _ = orchestrate._plan_agent(idle, stalled_card, idle["next"], 0, 2, "", False, [], gen)
         assert act["do"] != "dispatch"
+
+
+def test_claude_helpers_do_not_hide_tools():
+    git = "/usr/bin/git -c core.fsmonitor= fsmonitor--daemon run"
+    shell = ('/bin/sh -c exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & '
+             'stopper=$!; wait $watcher; kill $stopper sh ' + git)
+    children = [(3, "0:00", shell), (4, "0:00", "caffeinate -i -t 300")]
+    jobs = {1: [(2, "0:00", "claude")], 2: children, 3: [(5, "0:00", git), (6, "0:00", shell)]}
+    assert guardrails._job_progress(1, "claude", jobs) == {"cpu": {}, "waits": []}
+    children[1] = (4, "0:00", "/usr/bin/caffeinate -i -t 300")
+    wrapped = {**jobs, 13: [(1, "0:00", "/bin/bash -lic claude")]}
+    assert guardrails._job_progress(13, "claude", wrapped) == {"cpu": {}, "waits": []}
+    wrapped[6] = [(16, "0:00", "build")]
+    assert guardrails._job_progress(13, "claude", wrapped)["cpu"] == {"16": 0}
+    jobs[3][0] = (5, "0:00", "/Library/Developer/CommandLineTools" + git)
+    assert guardrails._job_progress(1, "claude", jobs)["cpu"] == {}
+    children.extend([(7, "0:00", git), (8, "0:00", "caffeinate -i -t 600")])
+    jobs[5] = [(9, "0:00", "build")]
+    jobs[3].append((14, "0:00", "build"))
+    jobs[4] = [(15, "0:00", "build")]
+    assert set(guardrails._job_progress(1, "claude", jobs)["cpu"]) == {"7", "8", "9", "14", "15"}
+    children.extend([(10, "0:00", shell.replace("/usr/bin/git", "/usr/bin/job")), (11, "0:00", "claude")])
+    jobs[11] = [(12, "0:00", "caffeinate -i -t 300")]
+    assert {"10", "12"} <= guardrails._job_progress(1, "claude", jobs)["cpu"].keys()
+    jobs[1] = [(2, "0:00", "codex")]
+    assert "3" in guardrails._job_progress(1, "codex", jobs)["cpu"]

@@ -192,9 +192,13 @@ def test_kill_process_tree_and_process_start(gl_home):
 
     with (
         mock.patch.object(auto.Path, "read_text", side_effect=OSError("no procfs")),
+        mock.patch("_gl.proc.darwin_process_start", return_value=None) as native,
         mock.patch.object(auto.subprocess, "run", return_value=type("PS", (), {"stdout": "Fri Nov 20 21:00:00 2026\n"})()),
     ):
+        # A real process can own this fixture PID on a Mac. Exercise both paths deterministically.
         assert auto.process_start(phase) == "Fri Nov 20 21:00:00 2026"
+        native.return_value = "phase-birth"
+        assert auto.process_start(phase) == "phase-birth"
 
 
 def test_launchd_plist_format():
