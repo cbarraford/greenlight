@@ -536,6 +536,22 @@ def test_watchdog_on_by_default_at_90_minutes(watch):
     assert watch[0].reads == 0
 
 
+@pytest.mark.parametrize("off", [{"watchdog_minutes": 0}, {"watchdog_minutes": None}])
+def test_watchdog_off_closes_only_its_own_open_questions(gl_home, off):
+    import decisions
+    for n, key in enumerate(("@watchdog:a", "@watchdog:b", "@watchdog:mine", "@stuck:a:1")):
+        assert greenlight.ping(f"ws{n}: question {n}?", key, [f"w{n}"], "agent-stalled", ask=True, infer_ws=False) is not None
+    greenlight.resolve("@watchdog:mine", "the agent made progress again")
+    assert decisions.reopen_record(key="@watchdog:mine")["ok"]
+    guardrails._save_watch({"w0": {"since": 0, "changed": 0, "pinged": "@watchdog:a"}})
+    # a one-workspace tick closes them all: the setting is the whole host's
+    assert guardrails.watchdog([], {}, off, full=False) == ["closed 2 stalled-agent questions: the watchdog is off"]
+    left = {r["key"] for r in decisions.load() if decisions.is_open(r)}
+    assert left == set(greenlight.pinged()) == {"@watchdog:mine", "@stuck:a:1"}
+    assert guardrails._load_watch() == {}
+    assert guardrails.watchdog([], {}, off) == []
+
+
 def test_watchdog_escalates_a_stall_once(watch):
     pane, pings, resolved, _ = watch
     t0 = time.time()

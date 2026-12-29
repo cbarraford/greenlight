@@ -550,6 +550,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 |---|---|
 | `SKILL.md` | the skill: how Claude Code runs Greenlight |
 | `AGENTS.md` | notes for coding agents (Codex, agy; `CLAUDE.md` and `GEMINI.md` point at it): the diagnostic trail and its privacy rules |
+| `PHILOSOPHY.md` | what Greenlight believes: which option wins when two both work; read it before changing how something behaves |
 | `scripts/greenlight.py` | scan, next step per workspace, report, pings |
 | `scripts/adopt.py` | a workspace for each open MR/PR of yours or awaiting your review |
 | `scripts/intake.py` | opt-in: a workspace for each allowlisted, tagged tracker issue (GitHub, GitLab, Linear, Jira), and the ticket hears when its MR opens and merges |
