@@ -99,7 +99,10 @@ def test_a_block_on_any_part_refuses_the_whole_diff(monkeypatch: pytest.MonkeyPa
     res = audit.contracts({}, ("tests_not_weakened",), goal="g", diff=APP + DOCS + TESTS)
     assert asked == ["tests_not_weakened", "tests_not_weakened@2", "tests_not_weakened@3"]
     assert not res["ok"] and [f["check"] for f in res["failed"]] == [key]
-    assert res["failed"][0]["evidence"] == (COUNT if bad == 2 else ""), "only the part with the test file has the count to show"
+    if bad != 2:  # a part without test files has no count to show
+        assert res["failed"][0]["evidence"] == ""
+        return
+    assert res["failed"][0]["evidence"] == COUNT
 
 
 def test_evidence_goes_only_to_the_parts_with_test_files():
