@@ -649,8 +649,8 @@ func runAwaySendingReconcileTests(check: (String, Bool) -> Void) {
     b.asks(#"{"text": "ws-a: asked again?\nOptions: ok | no", "key": "ws-a", "ping_kind": "goal", "record": "r-a"}"#)
     b.asks(#"{"text": "ws-r: resolved?\nOptions: ok | no", "key": "ws-r", "ping_kind": "goal", "record": "r-r"}"#)
     b.ping("#start 0", from: "other-host")
-    b.asks(#"{"text": "ws-o: other host?\nOptions: ok | no", "key": "ws-o", "ping_kind": "goal"}"#, from: "other-host")
-    for i in b.questions.indices where b.questions[i].key == "ws-o" { b.questions[i].record = nil }  // saved before records
+    b.ping(#"{"text": "ws-o: other host?\nOptions: ok | no", "key": "ws-o", "ping_kind": "goal"}"#, from: "other-host")
+    for i in b.questions.indices where b.questions[i].key == "ws-o" { b.questions[i].awayHeldAt = clock }  // no record, so no interrupt: held by the app before this one
     let night = b.waiting.filter { ["ws-l", "ws-a", "ws-r", "ws-o"].contains($0.key ?? "") }
     for q in night { b.answer(q, "ok", send: false) }
     let marked = b.questions.filter { q in night.contains { $0.id == q.id } && q.sending?.heldAt != nil }.count

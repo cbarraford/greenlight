@@ -233,7 +233,8 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     c.ping(#"{"ts": 1797516200, "text": "auto-1: approve?\nOptions: Yes | No", "key": "auto-1", "ping_kind": "agent-stuck", "delivery": "banner", "auto": {"id": "a1", "choice": "Yes"}}"#)
     c.ping(#"{"ts": 1797516210, "text": "auto-2: merge?\nOptions: Merge | Hold", "key": "auto-2", "ping_kind": "merge-held", "auto": {"id": "a2", "choice": "Merge", "via": "deadline"}}"#)
     check("receipts: what was answered for you, or carried out at its deadline, sits in Answered with its Undo and no banner",
-          c.lastBanner == nil && c.waiting.isEmpty && c.questions.map(\.answer) == ["Auto: Yes", "Deadline: Merge"] && c.questions.map(\.auto) == ["a1", "a2"])
+          c.lastBanner == nil && c.waiting.isEmpty && c.questions.map(\.answer) == ["Auto: Yes", "Deadline: Merge"] && c.questions.map(\.auto) == ["a1", "a2"]
+          && c.questions.map(\.text) == ["auto-1: approve?", "auto-2: merge?"] && c.questions.allSatisfy { $0.bannerReason == nil } && c.appScopedBannerWaiting.isEmpty)
 
     // Core.active() triggers onActive -> CheckInTracker.noteAction()
     var activeTracked = CheckInTracker()
@@ -370,6 +371,11 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
           && idleApproveEnd.banner != nil && idleApproveEnd.title == "Needs your approval: What to work on next")
     let watchFresh = Run("watch"); watchFresh.watch = true
     let watchFreshEnd = ended(watchFresh, "Should I merge #123?")
+    let watchFreshKept = c.msgs.last?.text.hasPrefix("Should I merge #123?") == true
+    let watchOptions = Run("watch"); watchOptions.watch = true
+    let watchOptionsEnd = ended(watchOptions, "Merge #123?\nOptions: Yes | No")
+    let watchOptionsKept = c.waiting.map(\.text) == ["Merge #123?"] && c.waiting[0].inQueue && c.waiting[0].options == ["Yes", "No"]
+    let ownEnd = ended(Run("merge it"), "Should I merge #123?", questionStatus: "saved")
     let watchPlain = Run("watch"); watchPlain.watch = true
     let watchPlainEnd = ended(watchPlain, "Should I merge #123?", questionStatus: "saved")
     let watchApprove = Run("watch"); watchApprove.watch = true
@@ -379,8 +385,11 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     let watchExpiredEnd = ended(watchExpired, "Old?\nOptions: Yes | No", questionStatus: "expired")
     let watchAnswered = Run("watch"); watchAnswered.watch = true
     let watchAnsweredEnd = ended(watchAnswered, "Done?\nOptions: Yes | No", questionStatus: "already_answered")
-    check("quiet: a background check's question posts no banner, fresh or repeated; its approval does",
-          watchFreshEnd.banner == nil && watchFreshEnd.missed == 1
+    check("quiet: the question a background check keeps to itself banners when a turn you started asks it",
+          ownEnd.banner?.hasPrefix("Should I merge #123?") == true && ownEnd.title == "\(c.name) asks: merge it" && ownEnd.missed == 1)
+    check("quiet: a background check's question posts no banner, fresh or repeated, and is kept in Center; its approval does",
+          watchFreshEnd.banner == nil && watchFreshEnd.missed == 1 && watchFreshKept
+          && watchOptionsEnd.banner == nil && watchOptionsEnd.missed == 1 && watchOptionsKept
           && watchPlainEnd.banner == nil && watchPlainEnd.missed == 1
           && watchApproveEnd.banner != nil && watchApproveEnd.title == "Needs your approval: watch"
           && watchExpiredEnd.banner == nil && watchAnsweredEnd.banner == nil)
