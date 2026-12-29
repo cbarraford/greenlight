@@ -477,7 +477,7 @@ class Control:
         return {"allowed": [d for d in waiting(self.phone_api) if self.phone_api.allow(d)]}
 
     def board(self, name="", **_):
-        """The host's workspaces: "busy", "opened" (one of those now has a PR), "quiet", "asking" (an agent waits, with no question sent) or none;
+        """The host's workspaces: "busy", "opened" (one of those now has a PR), "quiet", "asking" (an agent waits, with no question sent), "crowded" (12 more) or none;
         "broken" can't be read."""
         self.pucks, self.set_at = name, time.time()  # one time for all its answers: a decision made at another time is another decision
 
@@ -492,6 +492,8 @@ class Control:
             return projects_board(self.set_at, {"projects": "a", "projects_b": "b", "projects_old": "old"}[self.pucks])
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
         ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
+        if self.pucks == "crowded":  # more than a widget has room for
+            ps += [{**ps[1], "name": f"extra-{i}", "path": f"/work/extra-{i}", "goal": f"One more thing to do, number {i}", "mr": {}} for i in range(1, 13)]
         if self.pucks == "opened":
             next(p for p in ps if p["name"] == "receipts").update(state="working", mr={"ref": "#30", "web_url": "https://example.com/30", "state": "opened"})
         return {"pucks": ps, "scanned": 1}
