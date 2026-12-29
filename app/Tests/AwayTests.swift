@@ -358,9 +358,20 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     check("away: held at 04:00, woken at 04:30 the next day: presented, not held another day",
           c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-g: overnight?")
 
-    // A held auto-answer notice doesn't come back over a newer banner with its id
+    // A held notice doesn't come back over a newer banner with its id. An auto-answer posts none any more, so this one is held directly
     clock = at(4); c.lastBanner = nil
-    c.asks(#"{"text": "ws-h: keep draft?\nOptions: keep | ready", "key": "ws-h", "ping_kind": "keep-draft", "auto": {"id": "a1", "choice": "keep"}}"#)
+    func notice(_ id: String) {
+        c.notify(title: "Greenlight", body: "\(id): answered for you", subtitle: nil, reply: false, id: id, pingKind: "keep-draft")
+    }
+    mark = diagCount(); notice("ws-h0")
+    let noticeHeld = c.lastBanner == nil && diagNotify(since: mark) == ["away"]
+    clock = at(8)
+    check("away: (control: a held notice nothing replaced shows at 08:00)",
+          noticeHeld && c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-h0: answered for you")
+    clock = at(4); c.lastBanner = nil; mark = diagCount()
+    c.ping(#"{"text": "ws-h: keep draft?\nOptions: keep | ready", "key": "ws-h", "ping_kind": "keep-draft", "auto": {"id": "a1", "choice": "keep"}}"#)
+    notice("ws-h")
+    check("away: an auto-answer at 04:00 is silent, a notice under its id is held", c.lastBanner == nil && diagNotify(since: mark) == ["silent", "away"])
     c.asks(#"{"text": "ws-h: nightly crashed?\nOptions: retry | wait", "key": "ws-h", "ping_kind": "automation-failed"}"#)
     check("away: an interrupting banner under the same id drops the held notice", c.lastBanner?["text"] as? String == "ws-h: nightly crashed?")
     clock = at(8); c.lastBanner = nil
@@ -868,7 +879,7 @@ func runAwayBudgetTests(check: (String, Bool) -> Void) {
     let shown = c.flushAwayHeld() == 1 && c.lastBanner?["text"] as? String == "ws-h3: stuck?"
     for i in 0..<3 { held("ws-f\(i)", "agent-stuck") }
     check("away budget: at budget 3 the held decision spends one, so only two of three fresh ones banner",
-          shown && whys(since: m).filter { $0 != "silent" } == ["shown", "shown", "shown", "budget"] && c.bannerBudgetUsed() == 3)
+          shown && whys(since: m) == ["shown", "silent", "shown", "silent", "shown", "silent", "budget"] && c.bannerBudgetUsed() == 3)
 
     // Rebuilt after a restart at budget 3: it spends one too
     fresh.bannerBudget = 3; c.resetBannerBudget(); var q3 = q; q3.id = UUID(); q3.awayHeldAt = at(4); fresh.questions = [q3]; m = mark()

@@ -138,7 +138,19 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
           && budgetEvs[6]["shown"] as? Bool == true && budgetEvs[6]["why"] as? String == "shown"
           && budgetEvs[7]["ping_kind"] as? String == "agent-finished" && budgetEvs[7]["shown"] as? Bool == true)
 
-    // Also test with questions Core.ping() queued: the 4th stays in waiting/decisions for the next round
+    // Through real Core.ping() alone: a ping neither banners nor spends the budget; once its host says it can't wait it banners, 4th included
+    c.resetBannerBudget(); c.questions = []
+    var pinged: [String?] = [], interrupted: [String?] = []
+    for i in 1...4 {
+        c.lastBanner = nil
+        c.ping(#"{"text": "ws-p\#(i): watch?\nOptions: Yes | No", "key": "ws-p\#(i)", "record": "r-p\#(i)", "ping_kind": "watch", "delivery": "banner"}"#)
+        pinged.append(c.lastBanner?["text"] as? String)
+        c.ping(#"{"interrupt": "r-p\#(i)", "why": "blocking", "stuck": 2}"#)
+        interrupted.append(c.lastBanner?["text"] as? String)
+    }
+    check("desk budget: pings via Core.ping() are silent, their interrupts all banner, and none spends the budget",
+          pinged == [nil, nil, nil, nil] && interrupted == (1...4).map { "ws-p\($0): watch?" } && c.waiting.count == 4 && c.bannerBudgetUsed() == 0)
+    // The budget itself, on questions Core.ping() queued: the 4th stays in waiting/decisions for the next round
     c.resetBannerBudget(); c.questions = []; c.lastBanner = nil
     for i in 1...4 {
         c.lastBanner = nil
