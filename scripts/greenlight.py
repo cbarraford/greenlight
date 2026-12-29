@@ -4064,7 +4064,7 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     _ensure_state_dir()
     named, unname = _which_repo(key, ws)
     text = named(text)
-    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind == "asked"))
+    q = None if proactive else _yolo_question(text, key, ws, kind, ask, auto_ok, never_auto and (reuse or kind in ("asked", "ci-outage")))
     if q == "later":
         return None
     if q:  # answered already: nothing about it is asked, whatever the caller wanted
@@ -4091,6 +4091,8 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
     if q:
         q["text"] = named(q["text"])
         q = _never_given(q) if never_auto else q
+    elif never_auto and not (meta or {}).get("asked_why"):
+        meta = {**(meta or {}), "asked_why": {"reason": "never_auto", "bar": None, "tree": ""}}
     with (STATE / "ping.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if reuse and reuse.get("loop_breaker") and not _mod("asks").attempts_current(reuse.get("loop_snapshot", {})):

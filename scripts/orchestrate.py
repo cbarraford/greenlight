@@ -881,6 +881,15 @@ def _start_worker(lock, job, command, cwd=None):
         raise
 
 
+def _claim_worker_lock():
+    """Move the inherited lock off stdin onto a close-on-exec descriptor so child gates never inherit it."""
+    fd = os.dup(sys.stdin.fileno())
+    os.set_inheritable(fd, False)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), sys.stdin.fileno())
+    return os.fdopen(fd, "r+")
+
+
 def _queue_prebake(job):
     """Pass only this workspace's lock to the child. A killed worker leaves no permanent reservation."""
     path = _prebake_path(job["path"])
@@ -4624,10 +4633,9 @@ def _act_ci_hold(r, name, a, peers=()):
         probe = next((p for p in peers or [r] if p["id"] in group["ws"] and fullsend.is_member(p)), None)
         if probe and probe["id"] == r["id"]:
             fullsend.wake(r, time.time() + ci_intel.TARGET_TTL)
-    if group and a["class"] == "base_broken" and fullsend.is_member(r):
-        return [f"held {name}: {a['why']}"]
     if group and a["group"] not in greenlight.pinged():
-        sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage")
+        sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage",
+                               never_auto=True, verbatim=True)
         if sent is not None and not (isinstance(sent, dict) and sent.get("deduped")):
             log({"ws": name, "did": "ci-outage-ping", "step": "ci_green", "key": a["group"], "n": len(group["ws"]), "class": a["class"]})
             return [f"held {name}: {a['why']} (pinged once for {len(group['ws'])} workspace(s))"]
@@ -4980,10 +4988,11 @@ def scanned():
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
     if cmd == "update-base":
-        with os.fdopen(os.dup(sys.stdin.fileno()), "r+") as lock:
+        with _claim_worker_lock() as lock:
             _run_base_update(json.load(lock), lock)
     elif cmd == "prebake":
-        _run_prebake(json.load(sys.stdin), sys.stdin)
+        with _claim_worker_lock() as lock:
+            _run_prebake(json.load(lock), lock)
     elif cmd == "plan":
         workspace = flag_value(sys.argv, "--workspace")
         if workspace == "":

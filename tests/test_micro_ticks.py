@@ -1027,3 +1027,88 @@ def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypa
         assert microtick.entries()[0]["reasons"] == {"verify": 1}
         result = orchestrate.prebake_tryout(row)
         assert result["pure_docs"] and result["bundle"]["revision_verified"] and result["bundle"]["sha"] == sha
+
+
+def test_prebake_killed_worker_releases_lock_while_gate_lives(gl_home, git_repo, monkeypatch):
+    import contextlib
+    import signal
+
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    child_pid_file = gl_home / "child.pid"
+    (repo / "Makefile").write_text(
+        f'lint:\n\t@python3 -c \'import os, time; '
+        f'p = os.fork(); '
+        f'(open("{child_pid_file}", "w").write(str(os.getpid())), time.sleep(30)) if p == 0 else time.sleep(30)\'\n'
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "targets"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    (repo / "example.md").write_text("docs\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "docs"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
+
+    worker_pid: int | None = None
+    real_popen = subprocess.Popen
+
+    def capture_popen(*a, **kw):
+        nonlocal worker_pid
+        proc = real_popen(*a, **kw)
+        worker_pid = proc.pid
+        return proc
+
+    monkeypatch.setattr(orchestrate.subprocess, "Popen", capture_popen)
+    child_pid: int | None = None
+    try:
+        with (gl_home / "orchestrate.lock").open("w") as tick_lock:
+            fcntl.flock(tick_lock, fcntl.LOCK_EX)
+            monkeypatch.setattr(orchestrate, "TICK_LOCK_FD", tick_lock.fileno())
+            assert orchestrate.prebake_tryout(row) == {"pending": True}
+        assert worker_pid is not None
+        deadline = time.monotonic() + 15
+        while not (child_pid_file.exists() and child_pid_file.read_text().strip().isdigit()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.exists() and child_pid_file.read_text().strip().isdigit(), "gate child did not start"
+        child_pid = int(child_pid_file.read_text().strip())
+        # Kill only the prebake worker; leave the orphaned gate child alive.
+        os.kill(worker_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        lock_path = orchestrate._prebake_path(str(repo))
+        acquired = False
+        while time.monotonic() < deadline:
+            with lock_path.open("r+") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+        assert acquired, "prebake workspace lock stayed held after worker died"
+        # Confirm the orphaned gate child is still alive while the lock was acquired.
+        os.kill(child_pid, 0)
+    finally:
+        if child_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
+        if worker_pid is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(worker_pid, signal.SIGKILL)
+
+    # Verify the update-base worker also moves its lock off stdin onto a close-on-exec fd.
+    upd_lock = orchestrate._prebake_path(str(repo)).with_suffix(".update")
+    upd_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    upd_job = {"generation": "gone", "head": sha, "target": sha, "card": "ws", "identity": "id"}
+    with upd_lock.open("a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        json.dump(upd_job, fh)
+        fh.seek(0)
+        proc = subprocess.Popen([sys.executable, str(orchestrate.HERE / "orchestrate.py"), "update-base"],
+                                cwd=str(repo), stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+    assert proc.wait(timeout=15) == 0
+    with upd_lock.open("r+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)

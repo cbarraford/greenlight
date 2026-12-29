@@ -1378,12 +1378,17 @@ broken = gh_forge({"702": TEST_FAIL, "701": TEST_FAIL}, runs=MAIN_RED,
                   main_jobs=[{"databaseId": 701, "name": "macos-swift", "conclusion": "failure"}])
 ci_intel.phase([inherited, sibling], run=broken, now=t_now + 2)
 auto_answer = [{"key": held["group"], "answered": t_now, "choice": 1, "answer_via": "auto"}]
+pinged_fs: dict = {}
 with mock.patch.object(ci_intel, "_load_decisions_cached", return_value=auto_answer), \
-        mock.patch.object(orchestrate.fullsend, "is_member", return_value=True), mock.patch.object(greenlight, "ping") as ping:
-    for impacted in [inherited, sibling]:
-        assert ci_intel.gate(impacted, {}, now=t_now + 2)["do"] == "ci_hold"
-        orchestrate._act_ci_hold(impacted, impacted["name"], held, [inherited, sibling])
-    ping.assert_not_called()
+        mock.patch.object(orchestrate.fullsend, "is_member", return_value=True), \
+        mock.patch.object(greenlight, "pinged", side_effect=lambda: dict(pinged_fs)), \
+        mock.patch.object(greenlight, "ping", side_effect=lambda *a, **kw: pinged_fs.setdefault(kw["key"], 1) and {"asked": "r1"}) as ping:
+    for _ in range(3):
+        for impacted in [inherited, sibling]:
+            assert ci_intel.gate(impacted, {}, now=t_now + 2)["do"] == "ci_hold"
+            orchestrate._act_ci_hold(impacted, impacted["name"], held, [inherited, sibling])
+    ping.assert_called_once()
+    assert ping.call_args.kwargs.get("never_auto") is True and ping.call_args.kwargs.get("verbatim") is True
 with mock.patch.dict(inherited["_ci"], jobs=[*inherited["_ci"]["jobs"], {"name": "own", "sig": "other", "kind": "test"}]):
     assert ci_intel.gate(inherited, {}, now=t_now + 2) is None
 # Seeing the same cached red run after a fix neither refetches its log nor advances the last failure time.
