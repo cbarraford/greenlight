@@ -6860,3 +6860,145 @@ def test_base_broken_hold_pings_once_never_auto_and_human_override_releases(gl_h
         assert yolo.answer_open([solo]) == []
         solo_recs_after = [d for d in decisions.load() if d.get("key") == solo_key]
         assert len(solo_recs_after) == 1 and solo_recs_after[0]["answer"] is None, solo_recs_after
+
+
+def test_recovered_main_policy_refusal_falls_through_to_agent_dispatch(first_conflict, gl_home, monkeypatch):
+    import audit
+    from unittest.mock import patch
+
+    row, git, _ = first_conflict
+    git("checkout", "-q", "main")
+    git("rm", "-q", "shared")
+    git("commit", "-qm", "fix target")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    green_main = git("rev-parse", "main")
+    git("checkout", "-q", "b7")
+    mr = row["mr"]
+    mr.update(
+        conflicts=False,
+        target_oid=green_main,
+        pipeline="failed",
+        failed_jobs=[{"name": "unit", "id": 101, "stage": "test", "url": "https://github.com/octo/greenlight/actions/runs/1/job/101"}],
+    )
+    row["next"].update(step="ci_green", owner="agent", action="Fix CI")
+    row["_ci"] = {"sha": mr["sha"], "jobs": [{"name": "unit", "id": 101, "url": mr["failed_jobs"][0]["url"],
+                                              "sig": "sig1", "kind": "test", "recovered_base": green_main}]}
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    cards = {row["card"]: ws_state.load(row["card"])}
+    gen = fullsend.generation(row)
+    monkeypatch.setattr(audit, "fetch_mr_refs", lambda *a: True)
+    monkeypatch.setattr(orchestrate, "_ci_retry_block", lambda r: "")
+    monkeypatch.setattr(orchestrate, "dispatch_cap", lambda *a: (5, ""))
+
+    # 1. Policy forbids merge (viewerPermission WRITE): _run_base_update records fallback, next plan dispatches an agent.
+    _conflict_policy(row, monkeypatch, permission="WRITE")
+    acts = orchestrate.plan([row], cards, judge=False)
+    assert acts[0]["do"] == "ci_retry" and acts[0].get("recovered_base") == green_main, acts
+    with patch.object(orchestrate.subprocess, "Popen"):
+        assert orchestrate._update_branch(row, green_main, gen)
+    update_file = orchestrate._prebake_path(row["path"]).with_suffix(".update")
+    job = json.loads(update_file.read_text())
+    with update_file.open("r+") as lock, patch.object(audit, "main") as push:
+        orchestrate._run_base_update(job, lock)
+        push.assert_not_called()
+    assert json.loads(update_file.read_text()).get("fallback") is True
+    assert git("rev-parse", "HEAD") == mr["sha"]
+    acts_after = orchestrate.plan([row], cards, judge=False)
+    assert acts_after[0]["do"] == "dispatch", acts_after
+
+    # 2. Target moved past the green commit even with ADMIN: also records fallback and dispatches an agent.
+    update_file.unlink()
+    git("checkout", "-q", "main")
+    (Path(row["path"]) / "later.txt").write_text("later\n")
+    git("add", "later.txt")
+    git("commit", "-qm", "later main commit")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    newer_main = git("rev-parse", "main")
+    git("checkout", "-q", "b7")
+    mr["target_oid"] = newer_main
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    _conflict_policy(row, monkeypatch, permission="ADMIN")
+    with patch.object(orchestrate.subprocess, "Popen"):
+        assert orchestrate._update_branch(row, green_main, gen)
+    job2 = json.loads(update_file.read_text())
+    with update_file.open("r+") as lock, patch.object(audit, "main") as push:
+        orchestrate._run_base_update(job2, lock)
+        push.assert_not_called()
+    assert json.loads(update_file.read_text()).get("fallback") is True
+    acts_moved = orchestrate.plan([row], cards, judge=False)
+    assert acts_moved[0]["do"] == "dispatch", acts_moved
+
+    # 3. Peer hold and transient forge RuntimeError inside integrate() record retry (not fallback) and don't stall.
+    mr["target_oid"] = green_main
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    for label, ctx in (
+        ("peer_hold", patch.object(fullsend, "peer_hold", return_value="peer driving")),
+        ("forge_error", patch.object(greenlight, "gh", side_effect=RuntimeError("rate limit"))),
+    ):
+        update_file.unlink()
+        with patch.object(orchestrate.subprocess, "Popen"):
+            assert orchestrate._update_branch(row, green_main, gen), label
+        job_r = json.loads(update_file.read_text())
+        with update_file.open("r+") as lock, ctx, patch.object(audit, "main") as push:
+            orchestrate._run_base_update(job_r, lock)
+            push.assert_not_called()
+        receipt = json.loads(update_file.read_text())
+        assert isinstance(receipt.get("retry"), int | float) and not receipt.get("fallback"), (label, receipt)
+        with patch.object(orchestrate.subprocess, "Popen") as respawn:
+            assert orchestrate._update_branch(row, green_main, gen), label
+            respawn.assert_not_called()
+
+
+def test_recovered_main_ambiguous_update_failure_pings_after_closed_outage(first_conflict, gl_home, monkeypatch):
+    import autonomy
+    import decisions
+    import yolo
+    from unittest.mock import patch
+
+    row, git, _ = first_conflict
+    git("checkout", "-q", "main")
+    git("rm", "-q", "shared")
+    git("commit", "-qm", "fix target")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    green_main = git("rev-parse", "main")
+    git("checkout", "-q", "b7")
+    mr = row["mr"]
+    mr.update(conflicts=False, target_oid=green_main, pipeline="failed")
+    row["next"].update(step="ci_green", owner="agent", action="Fix CI")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    gen = fullsend.generation(row)
+    fullsend.set_min_confidence(0.0)  # YOLO mode on
+    assert fullsend.is_yolo()
+
+    # Prior base_broken outage ping closed itself on recovery, dropping autonomy.gate("ci-outage") below threshold.
+    outage_key = "@ci-outage:octo/greenlight:sig1"
+    greenlight.ping("CI base broken\nOptions: Keep holding | Dispatch agents anyway",
+                    key=outage_key, ws=[row["id"]], kind="ci-outage", never_auto=True, verbatim=True)
+    greenlight.resolve(outage_key, "target recovered")
+    assert not autonomy.gate("ci-outage")["ok"]
+
+    # Simulate an ambiguous/killed update-base worker: lockfile holds job with no retry and no fallback.
+    with patch.object(orchestrate.subprocess, "Popen"):
+        assert orchestrate._update_branch(row, green_main, gen)
+    action = {"sha": mr["sha"], "recovered_base": green_main, "generation": gen}
+    res1 = orchestrate._resume_base(row, row["name"], action)
+    assert res1 == [f"left {row['name']}: branch update needs attention after CI recovery"]
+    update_key = f"@ci-update:{row['card']}:{mr['sha']}"
+    recs = [d for d in decisions.load() if d.get("key") == update_key]
+    assert len(recs) == 1 and recs[0]["answer"] is None, recs
+    assert "automatic branch update after target recovery did not finish" in (recs[0].get("question") or ""), recs[0]
+    assert (recs[0].get("asked_why") or {}).get("reason") == "never_auto", recs[0]
+    outbox_hits = [e for e in greenlight.outbox_events() if e.get("key") == update_key]
+    assert len(outbox_hits) == 1 and "automatic branch update after target recovery did not finish" in (outbox_hits[0].get("text") or "")
+    assert yolo.answer_open([row]) == []
+    # Autonomy audit must not have held @ci-update.
+    audit_path = gl_home / "autonomy.jsonl"
+    held = [json.loads(ln) for ln in audit_path.read_text().splitlines() if ln.strip()] if audit_path.exists() else []
+    assert not any(e.get("act") == "held" and e.get("key") == update_key for e in held), held
+
+    # Second tick does not spam a duplicate ping.
+    res2 = orchestrate._resume_base(row, row["name"], action)
+    assert res2 == [f"left {row['name']}: branch update needs attention after CI recovery"]
+    assert len([e for e in greenlight.outbox_events() if e.get("key") == update_key]) == 1

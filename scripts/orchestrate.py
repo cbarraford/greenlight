@@ -2513,7 +2513,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     recovery = (waiting_publish(r, card, parked_row=True) if waiting else _recover_local(r, card)) if generation else None
     if dirty_build_retry and _is_dirty_hold(recovery):
         recovery = None
-    if not waiting and (ci_act := ci_intel.gate({**r, "_fs_generation": generation}, card)):
+    if not waiting and (ci_act := _ci_gate_action(r, card, generation)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
         if ci_act["do"] != "ci_retry" or not generation:
@@ -4577,12 +4577,41 @@ def _updating_base(row):
     return False
 
 
+def _base_update_job(row, target, generation):
+    return {"generation": generation, "head": row["mr"]["sha"], "target": target,
+            "card": row["card"], "identity": fullsend.rebase_identity(row)}
+
+
+def _base_update_fallback(row, target, generation):
+    mr = row.get("mr") or {}
+    if not (row.get("path") and generation and target and mr.get("sha")):
+        return False
+    path = _prebake_path(row["path"]).with_suffix(".update")
+    if not path.exists():
+        return False
+    job = _base_update_job(row, target, generation)
+    try:
+        with path.open() as fh:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            saved = json.loads(fh.read())
+    except (BlockingIOError, OSError, ValueError):
+        return False
+    return isinstance(saved, dict) and saved.get("fallback") is True and all(saved.get(k) == v for k, v in job.items())
+
+
+def _ci_gate_action(r, card, generation):
+    ci_act = ci_intel.gate({**r, "_fs_generation": generation}, card)
+    if (ci_act and ci_act["do"] == "ci_retry" and ci_act.get("recovered_base") and generation
+            and _base_update_fallback(r, ci_act["recovered_base"], generation)):
+        return None
+    return ci_act
+
+
 def _update_branch(row, target, generation):
     """One update per handoff, PR head and passing base. Never retry an ambiguous write."""
     path = _prebake_path(row["path"]).with_suffix(".update")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    job = {"generation": generation, "head": row["mr"]["sha"], "target": target,
-           "card": row["card"], "identity": fullsend.rebase_identity(row)}
+    job = _base_update_job(row, target, generation)
     with path.open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -4606,6 +4635,13 @@ def _update_branch(row, target, generation):
     return True
 
 
+def _write_update_receipt(lock, payload):
+    if lock:
+        lock.seek(0)
+        lock.truncate()
+        json.dump(payload, lock)
+
+
 def _run_base_update(job, lock=None):
     import audit  # noqa: PLC0415
     path = os.getcwd()
@@ -4617,15 +4653,21 @@ def _run_base_update(job, lock=None):
     try:
         if (not gen or fullsend.generation(row) != gen or fullsend.rebase_identity(row) != job["identity"] or not may_push(row)
                 or row["mr"].get("sha") != job["head"] or not audit.fetch_mr_refs(path, row)
-                or _ci_retry_block(row) or target_unconfirmed(row) or open_question(row)
-                or row["id"] in _deferrals(peers, {})[0]):
-            if lock:
-                retry = time.time() + 60
-                lock.seek(0)
-                lock.truncate()
-                json.dump({**job, "retry": retry}, lock)
+                or _ci_retry_block(row) or target_unconfirmed(row) or fullsend.peer_hold(row, refresh=True)
+                or open_question(row) or row["id"] in _deferrals(peers, {})[0]):
+            retry = time.time() + 60
+            _write_update_receipt(lock, {**job, "retry": retry})
             return
-        if fullsend.integrate(gen, job["head"], recovered_base=job["target"]) == 0:
+        try:
+            rc = fullsend.integrate(gen, job["head"], recovered_base=job["target"])
+        except (RuntimeError, subprocess.TimeoutExpired):
+            retry = time.time() + 60
+            _write_update_receipt(lock, {**job, "retry": retry})
+            return
+        except ValueError:
+            _write_update_receipt(lock, {**job, "fallback": True})
+            return
+        if rc == 0:
             audit.main(["gate", "push", "--execute", "--full-send-generation", gen])
     finally:
         if lock:
@@ -4645,8 +4687,12 @@ def _resume_base(r, name, a):
     if _update_branch(r, target, a["generation"]):
         fullsend.wake(r, time.time() + 60)
         return [f"updating {name}: branch after CI recovery"]
-    greenlight.ping(f"{name}: automatic branch update after target recovery did not finish. Check local work and the push gate.",
-                    key=f"@ci-update:{r['card']}:{a['sha']}", ws=[r["id"]], kind="ci-outage", proactive=True)
+    update_key = f"@ci-update:{r['card']}:{a['sha']}"
+    if update_key not in greenlight.pinged():
+        greenlight.ping(
+            f"{name}: automatic branch update after target recovery did not finish. Check local work and the push gate.",
+            key=update_key, ws=[r["id"]], kind="ci-outage", never_auto=True, verbatim=True, dedupe="open",
+        )
     return [f"left {name}: branch update needs attention after CI recovery"]
 
 
