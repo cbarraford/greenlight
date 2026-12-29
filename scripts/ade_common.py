@@ -228,10 +228,9 @@ def default_branch_refs(path):
 
 
 def learn_base_head(path):
-    """On a fork clone, ask the base remote for its default branch and that branch's tip now, and fetch it: what was fetched
-    last may be behind, or name the default it had before. Returns what to start from: `<remote>/<branch>`, or the tip itself
-    when that ref couldn't be moved to it (a stale `main` is in the way of `main/v2`). "" when there was no answer (offline):
-    default_branch_refs() then goes by what's here."""
+    """On a fork clone, ask the base remote which branch is its default now and fetch that branch when our copy isn't its
+    tip: what was fetched last may be behind, or name the default it had before. Returns that branch, `<remote>/<branch>`,
+    or "" when that didn't work (offline): default_branch_refs() then goes by what's here."""
     rem = base_remote_name(path)
     if rem == "origin":
         return ""
@@ -239,26 +238,27 @@ def learn_base_head(path):
     def ask(*args, timeout=20):
         p = subprocess.run(bins.argv(["git", "-C", str(path), *args]), capture_output=True, stdin=subprocess.DEVNULL, text=True,
                            errors="replace", timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-        return p.stdout if p.returncode == 0 else ""
+        return p.stdout if p.returncode == 0 else None
 
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        said = ask("ls-remote", "--symref", rem, "HEAD")
-        head = re.search(r"^ref: refs/heads/(?!HEAD\t)(\S+)\tHEAD$", said, re.M)
+        said = ask("ls-remote", "--symref", rem, "HEAD") or ""
+        head = re.search(r"^ref: refs/heads/(?!HEAD\t)([^\s:*]+)\tHEAD$", said, re.M)  # the remote's own words: never a refspec
         tip = re.search(r"^([0-9a-f]{40,64})\tHEAD$", said, re.M)
         if not head or not tip:
             return ""
-        name, sha = f"{rem}/{head[1]}", tip[1]
-        ref, cached = f"refs/remotes/{name}", f"refs/remotes/{rem}/HEAD"
-        if git(path, "rev-parse", "--verify", "-q", ref) != sha:
-            # only the commits: no tags, no refs the user's own refspecs map, and not the FETCH_HEAD an agent here may be about to use
-            ask("fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", rem,
-                f"refs/heads/{head[1]}", timeout=180)
-            if not git(path, "rev-parse", "--verify", "-q", f"{sha}^{{commit}}"):
-                return ""
-            git(path, "update-ref", ref, sha)
+        ref, cached = f"refs/remotes/{rem}/{head[1]}", f"refs/remotes/{rem}/HEAD"
+
+        def current():
+            return git(path, "rev-parse", "--verify", "-q", ref) == tip[1]
+
+        # Only that ref: no tags, nothing the user's own refspecs map, and not the FETCH_HEAD an agent here may be about to
+        # use. When it fails, a fetch beside this one may have done it
+        if not current() and ask("fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", rem,
+                                 f"+refs/heads/{head[1]}:{ref}", timeout=180) is None and not current():
+            return ""
         if git(path, "symbolic-ref", "-q", cached) != ref:
-            git(path, "symbolic-ref", cached, ref)
-        return name if git(path, "rev-parse", "--verify", "-q", ref) == sha else sha
+            git(path, "symbolic-ref", cached, ref)  # for the next reader; the answer doesn't depend on it
+        return git(path, "rev-parse", "--abbrev-ref", ref)
     return ""
 
 

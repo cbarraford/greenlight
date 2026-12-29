@@ -304,21 +304,58 @@ def test_refreshing_upstream_moves_only_its_own_refs(fork, tmp_path, new_ws):
     assert _git(main, "rev-parse", "mine") == _git(main, "rev-parse", "feat") and not _git(main, "tag")
 
 
-def test_upstreams_answer_wins_over_refs_that_cant_be_moved(fork, tmp_path, new_ws):
+def test_a_held_head_lock_doesnt_change_the_base(fork, tmp_path, new_ws):
     main, up = fork["main"], fork["upstream_bare"]
-    old = _git(main, "rev-parse", "upstream/main")
-    want = _commit(up, tmp_path / "up", old, "refs/heads/develop", "dev.txt")
+    want = _commit(up, tmp_path / "up", _git(main, "rev-parse", "upstream/main"), "refs/heads/develop", "dev.txt")
     _git(up, "symbolic-ref", "HEAD", "refs/heads/develop")
-    lock = main / ".git" / "refs" / "remotes" / "upstream" / "HEAD.lock"
-    lock.touch()  # another git is writing upstream/HEAD
+    (main / ".git" / "refs" / "remotes" / "upstream" / "HEAD.lock").touch()  # another git is writing upstream/HEAD
     head, out = new_ws("locked")
     assert head == want and "warn" not in out
-    lock.unlink()
+
+
+def test_a_default_that_cant_be_fetched_is_said_and_leaves_head_alone(fork, tmp_path, new_ws):
+    main, up = fork["main"], fork["upstream_bare"]
+    old = _git(main, "rev-parse", "upstream/main")
     _git(up, "branch", "-m", "main", "main/v2")  # the stale upstream/main is in the way of upstream/main/v2
-    want = _commit(up, tmp_path / "up", old, "refs/heads/main/v2", "v2.txt")
+    _commit(up, tmp_path / "up", old, "refs/heads/main/v2", "v2.txt")
     _git(up, "symbolic-ref", "HEAD", "refs/heads/main/v2")
     head, out = new_ws("nested")
-    assert head == want and "warn" not in out and _git(main, "rev-parse", "upstream/main") == old
+    assert head == old == _git(main, "rev-parse", "upstream/HEAD") and "upstream/main as it was here" in out["warn"]
+
+
+def test_a_local_tag_named_like_the_base_doesnt_hide_it(fork, new_ws):
+    main = fork["main"]
+    _git(main, "tag", "upstream/main", "origin/main")
+    head, out = new_ws("tagged")
+    assert head == _git(main, "rev-parse", "refs/remotes/upstream/main") and "warn" not in out
+
+
+def test_upstream_moving_between_the_question_and_the_fetch(fork, tmp_path, new_ws, monkeypatch):
+    main, up = fork["main"], fork["upstream_bare"]
+    old = _git(main, "rev-parse", "upstream/main")
+    _commit(up, tmp_path / "up", old, "refs/heads/main", "one.txt")
+    newer = _commit(up, tmp_path / "up", "HEAD", "refs/heads/next", "two.txt")
+    ssh, asked = tmp_path / "ssh.sh", tmp_path / "asked"
+    (tmp_path / "moving.sh").write_text(f'#!/bin/sh\nset -eu\nif [ -e "{asked}" ]; then git --git-dir="{up}" update-ref refs/heads/main {newer}; fi\n'
+                                        f'touch "{asked}"\nexec "{ssh}" "$@"\n')
+    (tmp_path / "moving.sh").chmod(0o755)
+    monkeypatch.setenv("GIT_SSH_COMMAND", str(tmp_path / "moving.sh"))
+    head, out = new_ws("moving")
+    assert head == newer == _git(main, "rev-parse", "upstream/main") and "warn" not in out
+
+
+@pytest.mark.parametrize("name", ["main:refs/heads/mine", "main:refs/tags/v1", "*"])
+def test_a_remotes_default_branch_is_never_read_as_a_refspec(fork, monkeypatch, name):
+    main, real = fork["main"], subprocess.run
+    refs = _git(main, "for-each-ref")
+
+    def run(cmd, *a, **kw):
+        if "ls-remote" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"ref: refs/heads/{name}\tHEAD\n{'a' * 40}\tHEAD\n", "")
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(ade_common.subprocess, "run", run)
+    assert ade_common.learn_base_head(str(main)) == "" and _git(main, "for-each-ref") == refs
 
 
 def test_a_default_branch_named_head_moves_nothing(fork, tmp_path):
