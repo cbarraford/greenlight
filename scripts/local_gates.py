@@ -4,6 +4,7 @@
     local_gates.py list [--path DIR] [--project OWNER/REPO]
     local_gates.py run  [--path DIR] [--project OWNER/REPO] [--target BRANCH] [--on push|verify] [--parallel] [--json]
                         exit 0 every matching gate passed (or none matched), 3 one failed or timed out
+    local_gates.py pre-push   this repo's pre-push hook: `make lint` and `make typecheck`, or the passes the push gate just stored
 
 A lifecycle declares its gates in a `## Local Checks` section, one bullet each:
 
@@ -28,7 +29,7 @@ one inside the worktree under test (a PR branch can't choose the commands run on
 
 Each result is cached per (worktree, gate, command) in $GREENLIGHT_HOME/stages/, valid for one tree and base: the
 tree is the worktree as it is on disk (HEAD^{tree} when clean, uncommitted and untracked files included otherwise), the
-base is the merge-base with the target, so an unchanged tree answers in milliseconds and any edit runs the gate again.
+base is the merge-base with the target (and, for the commands `_toolchain_id` names, one set of tools), so an unchanged tree answers in milliseconds and any edit runs the gate again.
 Passes are cached; a failure for FAIL_TTL seconds and only for the orchestrator (`verify`: the push gate, which an agent
 reruns by hand, always runs a failed gate again), never a timeout, a command that couldn't start, or a gate that edited
 the worktree. A gate must not change or delete a tracked file: one that does fails (untracked output, a report or build dir, is fine).
@@ -48,6 +49,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -232,6 +234,35 @@ def tree_of(path):
         return None
 
 
+def _toolchain(gate):
+    try:
+        return _toolchain_id(gate)
+    except (OSError, subprocess.SubprocessError):
+        return uuid.uuid4().hex  # unknown toolchain, never match a prior pass
+
+
+def _toolchain_id(gate):
+    if gate["cmd"] not in ("make lint", "make typecheck", "python3 scripts/run_py_tests.py --changed --jobs 2"):
+        return None
+    tools = []
+    if gate["cmd"] == "make typecheck":
+        if sys.platform != "darwin":
+            return uuid.uuid4().hex  # remote toolchain identity is unavailable
+        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+        tools.append((sdk, os.stat(sdk).st_mtime_ns, 0))
+    names = ["make", "uv", "ruff", "shellcheck", "node", "mypy", "swiftc", "xcrun", "git", "pytest"]
+    if not (gate["cmd"].startswith("make ") and shutil.which("uv")):  # make's scripts run through uv when it's there, and the
+        names.append("python3")  # pre-push hook's own `uv run` puts another python3 first on PATH: it would never match the push gate
+    for tool in names:
+        exe = shutil.which(tool)
+        if exe:
+            st = os.stat(exe)
+            tools.append((os.path.realpath(exe), st.st_size, st.st_mtime_ns))
+    env = {k: os.environ.get(k) for k in ("PY", "PYTHONPATH", "VIRTUAL_ENV", "DEVELOPER_DIR", "SDKROOT",
+                                         "MAKEFLAGS", "NODE_PATH", "SWIFTC", "UV_PYTHON")}
+    return hashlib.sha256(json.dumps([sys.platform, tools, env]).encode()).hexdigest()
+
+
 def _cache_file(path, gate):
     """One file per (worktree, gate, command): the record names the tree and base it holds, so the files never pile up."""
     cmd_h = hashlib.sha256(gate["cmd"].encode()).hexdigest()[:16]
@@ -247,6 +278,8 @@ def cached(path, gate, tree, base=None):
     except (OSError, ValueError):
         return None
     if not isinstance(rec, dict) or rec.get("tree") != tree or rec.get("base") != base:
+        return None
+    if rec.get("toolchain") != _toolchain(gate):
         return None
     if rec.get("result") == "pass":
         return rec
@@ -288,7 +321,7 @@ def store(path, gate, tree, rec, base=None):
         f = _cache_file(path, gate)
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            tmp.write_text(json.dumps(rec | {"base": base, "ts": int(time.time())}))
+            tmp.write_text(json.dumps(rec | {"base": base, "ts": int(time.time()), "toolchain": _toolchain(gate)}))
             tmp.replace(f)
         except OSError:
             with contextlib.suppress(OSError):
@@ -371,6 +404,8 @@ def execute(gate, path):
     if not argv:
         return {"result": "fail", "rc": 2, "secs": 0.0, "tail": "empty command"}
     env = os.environ | {"GREENLIGHT_LOCAL_GATE": gate["name"]}
+    if gate.get("target"):
+        env["GREENLIGHT_GATE_TARGET"] = gate["target"]
     with tempfile.TemporaryFile() as buf:
         alive_r, alive_w = os.pipe()  # the watchdog's lifeline: EOF on it means we died, even by SIGKILL
         try:
@@ -577,7 +612,7 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
     todo = []
     for g in info["gates"]:
         if applies(g, files, phase):
-            todo.append(g)
+            todo.append({**g, "target": target} if target else g)
         elif phase in g["on"]:
             out["skipped"].append(g["name"])
             out["outcomes"][g["name"]] = "out_of_scope"
@@ -650,8 +685,24 @@ def _arg(args, flag, default=None):
     return default
 
 
+def pre_push(root):
+    """Fixed hook requirements, independent of the lifecycle. Only reuse a clean checkout with a known base."""
+    gates: list[dict] = [{"name": name, "cmd": "make " + name, "timeout": limit, "on": ["push"], "globs": []}
+             for name, limit in (("lint", 300), ("typecheck", 900))]
+    if not merge_base(root, "main") or dirty(root) is not False or untracked(root) != set():
+        for gate in gates:
+            if rc := subprocess.run(["make", gate["name"]], cwd=root, check=False).returncode:
+                return rc
+        return 0
+    result = run(root, phase="push", target="main", gates=gates)
+    print("\n".join(report(result)))
+    return 0 if result["complete"] and result["tree"] == tree_of(root) else 3
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args == ["pre-push"]:
+        return pre_push(os.getcwd())
     path = _arg(args, "--path", os.getcwd())
     project, target, phase = _arg(args, "--project"), _arg(args, "--target"), _arg(args, "--on", "push")
     as_json = "--json" in args

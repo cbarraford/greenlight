@@ -45,3 +45,4 @@ enough on its own: in a trial of items marked that way, the tests we ran missed 
 
 - `scenarios` — `python3 scripts/lifestage.py scenarios --min 3` Glob: `app/Sources/*` `app/web/*` `app/*.html` `app/*.js` Timeout: `30` On: `push`
 - `lint` — `make lint` Glob: `scripts/*` `tests/*` `app/*.html` `app/*.js` `app/*.sh` `app/kokoro.py` `brand/*` `.githooks/*` `Makefile` `ruff.toml` `pyproject.toml` Timeout: `300`
+- `focused` — `python3 scripts/run_py_tests.py --changed --jobs 2` Glob: `scripts/*.py` `tests/*.py` Timeout: `300` On: `verify`

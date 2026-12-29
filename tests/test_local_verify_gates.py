@@ -1,9 +1,11 @@
 """Tests for scripts/local_gates.py: `## Local Checks` parsing, glob matching on the branch diff, the tree-SHA cache,
 timeouts, and the pre-LLM fast-fail in `audit.py gate push` and orchestrate.py's verifier and re-review paths."""
 import contextlib
+import fcntl
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -1077,3 +1079,141 @@ def test_invalid_check_stops_the_whole_batch(branch, gl_home):
     res = local_gates.run(str(branch), "octo/app", "push", "main")
     assert not res["ok"] and res["failed"]["result"] == "invalid"
     assert res["outcomes"] == {"first": "unrun"} and not (branch / "ran").exists()
+
+
+def test_pre_push_reuses_exact_checks(branch, monkeypatch):
+    (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/checks\n")
+    _git(branch, "add", "Makefile")
+    _git(branch, "commit", "-qm", "checks")
+    gate = {"name": "lint", "cmd": "make lint", "globs": [], "on": ["push"], "timeout": 300}
+    assert local_gates.run(str(branch), gates=[gate], target="main")["complete"]
+    if shutil.which("uv"):  # the hook runs under `uv run`, which puts its own python3 first on PATH
+        fake = branch / ".git/uvbin"
+        fake.mkdir()
+        (fake / "python3").write_text("#!/bin/sh\nexit 9\n")
+        (fake / "python3").chmod(0o755)
+        monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
+        assert shutil.which("python3") == str(fake / "python3")
+    assert local_gates.pre_push(str(branch)) == 0
+    assert local_gates.pre_push(str(branch)) == 0
+    checks = branch / ".git/checks"
+    expected = ["lint", "typecheck"] if sys.platform == "darwin" else ["lint", "typecheck", "typecheck"]
+    assert checks.read_text().splitlines() == expected
+    monkeypatch.setenv("SDKROOT", "other")
+    assert local_gates.pre_push(str(branch)) == 0
+    assert checks.read_text().splitlines() == expected + ["lint", "typecheck"]
+
+
+def test_changed_suites(branch):
+    import run_py_tests
+    names = run_py_tests._focused_tests(local_gates.touched(str(branch), "main") + ["tests/test_extra.py", "docs/info.md"])
+    assert names == {"test_tool.py", "test_extra.py"}
+    folder = branch / "tests"
+    folder.mkdir()
+    for name in [*names, "test_unrelated.py"]:
+        (folder / name).write_text("def test_unit():\n    assert False\n")
+    assert set(run_py_tests._collect_suites(folder, False, names)[1]) == {folder / name for name in names}
+
+
+def test_audit_equivalent_batches(monkeypatch, branch):
+    import decide
+    seen = []
+    def backend(state, questions, config):
+        seen.append(set(questions))
+        return {key: {"value": True, "prob": 1, "provider": "haiku"} for key in questions}
+
+    config = decide.conf() | {"provider": "haiku", "fallback": None}
+    monkeypatch.setattr(decide, "conf", lambda: config)
+    monkeypatch.setitem(decide.BACKENDS, "haiku", backend)
+    for action, goal, outbound in [("push", "fix", "message\nbranch"), ("merge", "fix", "message"), ("merge", "other", "message 2")]:
+        assert audit.contracts({"action": action, "sha": "abc", "cwd": str(branch)}, audit.MERGE_CHECKS,
+                               goal=goal, diff="+fixed", outbound=outbound)["ok"]
+    assert sum("diff_matches_goal" in batch for batch in seen) == 2
+    assert sum("no_secrets_or_pii" in batch for batch in seen) == 3
+    assert audit.contracts({"action": "merge", "sha": "abc", "cwd": str(branch), "retry": 1}, audit.MERGE_CHECKS,
+                           goal="fix", diff="+fixed", outbound="message")["ok"]
+    assert len(seen) == 7
+
+
+def test_pre_push_failure_and_dirty_fallback(branch):
+    (branch / "Makefile").write_text("lint:\n\t@true\ntypecheck:\n\t@false\n")
+    _git(branch, "add", "Makefile")
+    _git(branch, "commit", "-qm", "fail")
+    assert local_gates.pre_push(str(branch)) != 0
+    (branch / "untracked").touch()
+    assert local_gates.pre_push(str(branch)) != 0
+    (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/dirty\n")
+    assert local_gates.pre_push(str(branch)) == 0
+    assert (branch / ".git/dirty").read_text().splitlines() == ["lint", "typecheck"]
+
+
+def test_focus_requires_readable_diff(branch, monkeypatch):
+    import run_py_tests
+    monkeypatch.setattr(run_py_tests, "ROOT", branch)
+    assert run_py_tests.main(["--changed", "--tests-dir", str(branch / "tests")]) == 0
+    monkeypatch.setattr(local_gates, "touched", lambda *_: None)
+    with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["--changed"])
+
+
+def test_changed_run_returns_direct_test_failure(branch, monkeypatch):
+    import run_py_tests
+    monkeypatch.setattr(run_py_tests, "ROOT", branch)
+    folder = branch / "tests"
+    folder.mkdir()
+    (folder / "test_tool.py").write_text("def test_broken():\n    assert False\n")
+    assert run_py_tests.main(["--changed", "--tests-dir", str(folder)]) == 1
+
+
+def test_a_focused_run_out_of_time_is_not_a_failure(branch, monkeypatch, capsys):
+    # A slow suite on a busy Mac would time the gate out and send working code back to the builder, every time.
+    import run_py_tests
+    monkeypatch.setattr(run_py_tests, "ROOT", branch)
+    monkeypatch.setattr(run_py_tests, "FOCUS_SECS", 6)
+    folder = branch / "tests"
+    folder.mkdir()
+    (folder / "test_tool.py").write_text("import time\nprint('x' * 999)\ntime.sleep(60)\n")
+    (folder / "test_quick.py").write_text("raise SystemExit(1)\n")
+    argv = ["--changed", "--jobs", "1", "--tests-dir", str(folder)]
+    assert run_py_tests.main(argv) == 1  # the short one ran first, and its failure counts
+    out = capsys.readouterr()
+    assert "left to CI: tests/test_tool.py" in out.out and "FAILED 1 test suite(s): tests/test_quick.py" in out.err
+    (folder / "test_quick.py").unlink()
+    assert run_py_tests.main(argv) == 0
+
+
+def test_a_focused_run_never_queues_behind_a_whole_one(branch, monkeypatch, tmp_path):
+    # Its gate times out at 300 s; a `make test-py` on the same Mac holds the queue for longer than that.
+    import run_py_tests
+    monkeypatch.setattr(run_py_tests, "ROOT", branch)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(run_py_tests.LOCK_ENV, raising=False)
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_FILE", str(tmp_path / "run.lock"))
+    monkeypatch.setenv("GREENLIGHT_TEST_LOCK_SLOTS", "1")
+    folder = branch / "tests"
+    folder.mkdir()
+    (folder / "test_tool.py").write_text(
+        f"import os\ndef test_child_knows():\n    assert os.environ[{run_py_tests.LOCK_ENV!r}]\n")
+    with (tmp_path / "run.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        monkeypatch.setattr(run_py_tests, "_try_acquire_any_slot", lambda *_a, **_k: pytest.fail("queued"))
+        assert run_py_tests.main(["--changed", "--tests-dir", str(folder)]) == 0
+
+
+def test_stacked_focus_selects_only_child(branch):
+    import run_py_tests
+    folder = branch / "tests"
+    folder.mkdir()
+    (folder / "test_tool.py").write_text("def test_parent():\n    assert False\n")
+    _git(branch, "add", "tests")
+    _git(branch, "commit", "-qm", "parent")
+    _git(branch, "branch", "parent")
+    (branch / "scripts/child.py").write_text("pass\n")
+    _git(branch, "add", "scripts")
+    _git(branch, "commit", "-qm", "child")
+    code = ("import sys;from pathlib import Path;"
+            f"sys.path.insert(0,{str(Path(run_py_tests.__file__).parent)!r});"
+            "import run_py_tests as r;r.ROOT=Path.cwd();sys.exit(r.main(['--changed']))")
+    gate = {"name": "focused", "cmd": f'{PY} -c "{code}"', "on": ["verify"], "globs": [], "timeout": 20}
+    assert local_gates.run(str(branch), phase="verify", target="parent", gates=[gate])["complete"]
+    assert not local_gates.run(str(branch), phase="verify", target="main", gates=[gate])["complete"]
