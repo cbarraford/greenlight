@@ -31,6 +31,14 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
     var send = sendFile
     var open: (URL) -> Void = { u in if !uitest { NSWorkspace.shared.open(u) } }
     var reveal: ([URL]) -> Void = { u in if !uitest { NSWorkspace.shared.activateFileViewerSelecting(u) } }
+    var recordForm: (_ title: String, _ repo: String, _ host: String) -> Void = { title, repo, host in
+        guard !uitest, !unittest else { return }
+        var ask: [String: Any] = ["op": "record_form", "title": title]
+        if !repo.isEmpty { ask["repo"] = repo }
+        if !Updater.shared.version.isEmpty { ask["version"] = Updater.shared.version }
+        guard let data = try? JSONSerialization.data(withJSONObject: ask) else { return }
+        _ = defaultExecutor.run("\(pyCmd(on: host))/diag.py bug", on: host, stdin: String(decoding: data, as: UTF8.self), onFinish: { _ in })
+    }
     var tempDir: () -> URL = { FileManager.default.temporaryDirectory }
     static let cleanupQueue = DispatchQueue(label: "greenlight.bug-report-cleanup", qos: .utility)
     static let folderPrefix = "greenlight-report-"
@@ -178,6 +186,8 @@ final class BugReportState: NSObject, ObservableObject, NSWindowDelegate {
         }
         report["url"] = url
         stage = .done(.form); showBoth()
+        let t = (report["title"] as? String ?? title).trimmed
+        if !t.isEmpty { recordForm(t, report["repo"] as? String ?? "", on) }
     }
     /// What Finder shows: the files that still have to be dragged in.
     var left: [URL] {
