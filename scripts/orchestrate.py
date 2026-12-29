@@ -1259,8 +1259,8 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         agent, sub = subscriptions.split(keyed)
         try:
             prompt = brief(r, card, handoff)
-            last = (card.get("dispatches") or [{}])[0]
-            if last.get("stalled"):
+            last = next((d for d in (card.get("dispatches") or ()) if not d.get("pending")), None)
+            if last and last.get("stalled"):
                 prompt += ("\nThe preceding session stalled. Inspect git status and the diff before continuing. "
                            "Preserve uncommitted work, including untracked files. Check for running jobs before repeating them.")
         except Exception as exc:
@@ -2340,6 +2340,60 @@ def _emit_quota_handoff(r, name, to_agent, outcome, *, reason="rate_limit", mode
                ws_h=diag.h(name), **guardrails.step_fields(nxt.get("step")))
 
 
+STALL_RESTART_CARD_FIELDS = (
+    "forks", "fs_recovery", "rereview_hold",
+    "steward", "steward_drift", "steward_pending_rereview_sha",
+    "steward_reviewed_sha", "steward_head", "steward_target",
+)
+
+
+def _is_dirty_hold(recovery):
+    hold = recovery.get("hold") if isinstance(recovery, dict) else None
+    return bool(recovery and recovery.get("local_hold") and isinstance(hold, dict)
+                and hold.get("status") == "dirty" and not hold.get("undo_of"))
+
+
+def _can_retry_stall_dispatch(r, card, generation, *, s, attempts, waiting, records):
+    """Core eligibility for a one-time automatic stall retry of card['dispatches'][0]."""
+    if not generation or not r.get("card") or not card.get("dispatches"):
+        return False
+    d = card["dispatches"][0]
+    if (d.get("sig") != s or d.get("generation") != generation
+            or d.get("assignment") != ws_state.situation_token(card)):
+        return False
+    if _conflict_turn(r) or held(r) or open_question(r) or attempts >= MAX_AUTO_ATTEMPTS:
+        return False
+    fork_key, f = fork_entry(r, card, s=s)
+    if f and not fork_superseded(r, f, records, allow_conflict_reset=attempts < MAX_AUTO_ATTEMPTS, card=card, s=fork_key):
+        return False
+    return not waiting
+
+
+def can_restart_stall(r, card, generation):
+    """True when watchdog may end a stalled session for a one-time retry."""
+    if not generation or not r.get("card") or not card.get("dispatches"):
+        return False
+    base_next = {**r["next"], **(r.get("_base_next") or {})}
+    if base_next.get("owner") != "agent":
+        return False
+    base_row = {**r, "next": base_next}
+    if (base_row.get("agent") or {}).get("state") == "working":
+        base_row["agent"] = {**base_row["agent"], "state": "done"}
+    s = sig(base_row)
+    attempts = _attempts(base_row, card, s, generation)
+    _, f = fork_entry(base_row, card, s=s)
+    need_recs = bool(f or (card.get("rereview_hold") or {}).get("sha") or card.get("steward_drift"))
+    recs = ws_state.decision_records() if need_recs else []
+    waiting = parked(base_row, {r["card"]: card}, recs)
+    if not _can_retry_stall_dispatch(base_row, card, generation, s=s, attempts=attempts, waiting=waiting, records=recs):
+        return False
+    if _steward_plan_guard(base_row, card, recs):
+        return False
+    recovery = _recover_local(base_row, card)
+    allow_dirty = card["dispatches"][0].get("role") == "build" and dispatch_role(base_row) == "build"
+    return not recovery or (allow_dirty and _is_dirty_hold(recovery))
+
+
 def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     """Plan an agent-owned step: CI superseding, pending launch, settling, fleet cap, or fork."""
     s = sig(r)
@@ -2359,7 +2413,16 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
             d.get("sig") == s and d.get("handoff_pane") == hpane for d in card["dispatches"]):
         return {"do": "skip", "why": "quota handoff already dispatched for this exhausted session"}, False, records
     waiting = generation and parked(r, {r["card"]: card}, records or [])
+    pr_sha = (r.get("mr") or {}).get("sha") or ""
+    latest = next((d for d in card["dispatches"] if _same_situation(d, s, pr_sha)), None)
+    stalled_retry = bool(
+        generation and latest and latest is card["dispatches"][0] and latest.get("stalled")
+        and _can_retry_stall_dispatch(r, card, generation, s=s, attempts=attempts, waiting=waiting, records=records or [])
+    )
+    dirty_build_retry = bool(stalled_retry and latest and latest.get("role") == "build" and dispatch_role(r) == "build")
     recovery = (waiting_publish(r, card, parked_row=True) if waiting else _recover_local(r, card)) if generation else None
+    if dirty_build_retry and _is_dirty_hold(recovery):
+        recovery = None
     if not waiting and (ci_act := ci_intel.gate(r, card)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
@@ -2369,11 +2432,9 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
             relation = fullsend.relation(r)
             if relation in ("synchronized", "behind"):
                 return ci_act, False, records
-            if relation != "ahead":
+            if relation != "ahead" and not (relation == "dirty" and dirty_build_retry):
                 why = "Waiting to compare the checkout with the PR head before retrying CI"
                 return {"do": "skip", "why": why, "checkout_wait": True}, False, records
-    pr_sha = (r.get("mr") or {}).get("sha") or ""
-    latest = next((d for d in card["dispatches"] if _same_situation(d, s, pr_sha)), None)
     if latest and time.time() - latest.get("ts", 0) < 120 and not latest.get("judged") and not (
             "out of tokens" in nxt["action"] and nxt.get("agent") and nxt["agent"] != latest.get("agent")):
         return _waiting_for_slot(recovery, "recent dispatch still settling"), False, records
@@ -2383,10 +2444,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         if recovery["do"] == "dispatch" and n >= limit:
             return _waiting_for_slot(recovery, limit_why), False, records
         return recovery, recovery["do"] == "dispatch", records
-    if (generation and latest and latest.get("stalled") and latest == card["dispatches"][0]
-            and latest.get("generation") == generation and latest.get("assignment") == ws_state.situation_token(card)
-            and attempts < MAX_AUTO_ATTEMPTS and not waiting and not card["forks"].get(s) and not open_question(r)
-            and not held(r) and not _conflict_turn(r)):
+    if stalled_retry:
         return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
     if generation and _conflict_turn(r):
         if r.get("_unpublished") or open_question(r):

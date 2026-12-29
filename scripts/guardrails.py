@@ -327,17 +327,17 @@ def _started(card, now):
     return ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts <= now else now
 
 
-def _observe(rec, r, card, fp, now):
+def _observe(rec, r, card, fp, now, *, progressed=False):
     """The watch record after this observation (a new pane or new progress restarts the stall clock)."""
     pane = (r.get("agent") or {}).get("pane_key")
     if not rec or rec.get("pane") != pane:
         return {"since": _started(card, now), "changed": now, "fp": fp, "pane": pane}
-    if rec.get("fp") != fp:
+    if progressed or rec.get("fp") != fp:
         if rec.get("pinged"):
             greenlight.resolve(rec["pinged"], "the agent made progress again")
             diag.event("guard", guard="watchdog", did="recovered", **step_fields((r.get("next") or {}).get("step")))
         return {"since": rec.get("since", now), "changed": now, "fp": fp, "pane": pane}
-    return rec
+    return {**rec}
 
 
 def _asleep():
@@ -476,19 +476,18 @@ def _read_job(r, card, term, kids):
         return None
 
 
-def _job_observation(r, card, term, fp, kids, prior, now):
+def _job_observation(r, card, term, kids, prior, now):
+    """Return (job, progressed): whether a tracked pane's root changed or a child tool made real CPU progress."""
     job = _read_job(r, card, term, kids)
-    if job:
-        baseline = (prior or {}).get("cpu_base", {})
-        fp["root"] = job["root"]
-        # A tool must actually advance. A loop spawning the same failed command isn't progress.
-        elapsed = now - (prior or {}).get("changed", now)
-        if any(seconds - baseline.get(pid, seconds) >= max(2, elapsed / 100) for pid, seconds in job["cpu"].items()):
-            fp["progress"] = now
-        elif prior and "progress" in prior.get("fp", {}):
-            fp["progress"] = prior["fp"]["progress"]
-
-    return job
+    if not job or not prior:
+        return job, False
+    if prior.get("root") is not None and job["root"] != prior["root"]:
+        return job, True
+    baseline = prior.get("cpu_base") or {}
+    # A tool must actually advance. A loop spawning the same failed command isn't progress.
+    elapsed = max(0, now - prior.get("changed", now))
+    advanced = any(seconds - baseline.get(pid, seconds) >= max(2, elapsed / 100) for pid, seconds in job["cpu"].items())
+    return job, advanced
 
 
 def _restart(r, rec, term, card):
@@ -497,15 +496,17 @@ def _restart(r, rec, term, card):
     import auto  # noqa: PLC0415
     import conflict_radar  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
+    import orchestrate  # noqa: PLC0415
     job, mr = rec.get("job"), r.get("mr") or {}
-    if not job or job["waits"] or job["cpu"] or rec.get("pinged") or r.get("rebase") or r["agent"].get("asking"):
+    if (not job or job["waits"] or job["cpu"] or rec.get("root") != job["root"]
+            or rec.get("pinged") or r.get("rebase") or r["agent"].get("asking")):
         return False
     d = card["dispatches"][0]
     if (d.get("step") != r["next"]["step"] or d.get("assignment") != ws_state.situation_token(card)
             or d.get("sha") != (mr.get("sha") or "") or d.get("mr_iid") != mr.get("iid")
             or d.get("role") not in ("build", "verify") or d.get("waiting") or d.get("stalled")):
         return False
-    if (r.get("_base_next", r["next"])["owner"] != "agent" or greenlight.intents(r, mr)["is_held"]
+    if (not orchestrate.can_restart_stall(r, card, job["generation"])
             or fullsend.peer_hold(r, refresh=True) or greenlight.asked().get(r["id"])):
         return False
     key = ws_state.digest(json.dumps([conflict_radar.assignment(r, d["generation"]), d["step"], d.get("sha") or rec["fp"]["head"]]))
@@ -514,14 +515,15 @@ def _restart(r, rec, term, card):
     if not ade_basement._runs_harness(job["root"], harness.canonical(d["agent"])):
         return False
     current = fingerprint(r, term)
-    if not current or any(rec["fp"].get(k) != v for k, v in current.items()):
+    if not current or rec["fp"] != current:
         return False
     if _read_job(r, card, term, {}) != job:
         return False
     with ws_state.lock():
         fresh = ws_state.load(r["card"])
         if (fresh["dispatches"][:1] != [d] or key in fresh.get("stall_retries", [])
-                or ws_state.situation_token(fresh) != d["assignment"] or fullsend.generation(r) != job["generation"]):
+                or ws_state.situation_token(fresh) != d["assignment"] or fullsend.generation(r) != job["generation"]
+                or any(fresh.get(k) != card.get(k) for k in orchestrate.STALL_RESTART_CARD_FIELDS)):
             return False
         fresh["stall_retries"] = [*fresh.get("stall_retries", []), key]
         fresh["dispatches"][0].update(stalled=True, judged=True)
@@ -635,22 +637,25 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
         key = r.get("card")
         card = cards.get(key) or (ws_state.load(key) if key else {})
         prior = _skip_sleep(state.get(r["id"]), asleep)
-        job = _job_observation(r, card, term, fp, kids, prior, t)
-        was_waiting = ((prior or {}).get("job") or {}).get("waits")
-        rec = _observe(prior, r, card, fp, t)
+        same_pane = bool(prior and prior.get("pane") == (r.get("agent") or {}).get("pane_key"))
+        job, progressed = _job_observation(r, card, term, kids, prior if same_pane else None, t)
+        was_waiting = bool(same_pane and ((prior or {}).get("job") or {}).get("waits"))
+        rec = _observe(prior, r, card, fp, t, progressed=progressed)
         if job and was_waiting and not job["waits"] and rec["changed"] != t:
             rec["changed"] = t  # waiting for infrastructure wasn't idle agent time
-        if was_waiting and not job:
-            rec["job"] = prior["job"]  # transient process reads must not lose the exit wake
-        else:
-            rec.update(job=job, sampled=t)
+            rec.pop("cpu_base", None)
+        rec["job"] = prior["job"] if (was_waiting and not job) else job
+        rec["sampled"] = t
         if job:
-            baseline = rec.get("cpu_base", {})
+            baseline = rec.get("cpu_base") or {}
             rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
         rec["asleep"] = asleep
+        waiting_job = bool((rec.get("job") or {}).get("waits"))
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
-            if not (job and job["waits"]) or t - rec["changed"] >= mins * 120:
+            if not waiting_job or t - rec["changed"] >= mins * 120:
                 out += _escalate(r, rec, term, opts, mins, card)
+        if job:
+            rec["root"] = job["root"]
         state[r["id"]] = rec
     _hold_killed(rows, state, seen)
     for wid in [w for w in state if w not in seen and w not in skip_ids and (complete or w in observed)]:

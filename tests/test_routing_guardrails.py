@@ -1609,7 +1609,7 @@ def test_recovery_requires_a_proven_stall(watch, monkeypatch, reason):
     gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
     term = pane.orca("terminal", "list")["terminals"][0] | {"worktreeId": r["id"]}
     dispatch = {"source": "orchestrate", "agent": "claude", "role": "build", "generation": gen, "step": "ci_green",
-                "session": term["session"], "handle": term["handle"], "sha": ""}
+                "sig": "ci_green@", "session": term["session"], "handle": term["handle"], "sha": ""}
     card = ws_state.load("ws")
     dispatch["assignment"] = ws_state.situation_token(card)
     card["dispatches"] = [dispatch]
@@ -1631,7 +1631,7 @@ def test_recovery_requires_a_proven_stall(watch, monkeypatch, reason):
     monkeypatch.setattr(guardrails, "_jobs", lambda: kids)
     job = guardrails._read_job(r, card, term, {})
     assert job and job["waits"] == ([13] if reason == "wedged simulator" else [])
-    rec = {"fp": guardrails.fingerprint(r, term), "job": job}
+    rec = {"fp": guardrails.fingerprint(r, term), "job": job, "root": job["root"]}
     if reason == "held":
         r.update(goal="Hold", comment="Hold")
     if reason == "rebase":
@@ -1699,8 +1699,8 @@ def test_job_progress_ignores_launch_shell_wrappers_only():
 
 
 _WRAPPER_SHELLS = [
-    c for c in (("/bin/bash", ".bashrc", ""), ("/bin/zsh", ".zshrc", "trap ':' EXIT\n"))
-    if os.path.exists(c[0])
+    *[c for c in (("/bin/bash", ".bashrc", ""), ("/bin/zsh", ".zshrc", "trap ':' EXIT\n")) if os.path.exists(c[0])],
+    ("", ".profile", ""),  # empty SHELL exercises ade_basement._spawn's `/bin/sh -lc` runner
 ]
 
 
@@ -1772,3 +1772,235 @@ def test_real_launch_stall_retries_with_wrapper_shell(gl_home, tmp_path, monkeyp
         assert (wt / "a").read_text() == "uncommitted\n" and (wt / "new").read_text() == "untracked\n"
     finally:
         subprocess.run([ade_basement.tmux_bin(), "-L", sock, "kill-server"], capture_output=True)
+
+
+def _init_author_pr_repo(tmp_path):
+    """Create a real bare remote and worktree with an initial commit pushed to origin/feat and origin/main."""
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "ws"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    for k, v in (("user.name", "Test"), ("user.email", "t@example.com")):
+        subprocess.run(["git", "-C", str(repo), "config", k, v], check=True, capture_output=True)
+    (repo / "app.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-b", "feat"], check=True, capture_output=True)
+    (repo / "app.py").write_text("x = 2\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-am", "feat"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "feat"], check=True, capture_output=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return repo, sha
+
+
+def test_dirty_worktree_stall_retries_and_preserves_instruction_across_quota_failover(cfg, tmp_path, monkeypatch):
+    import ci_intel
+    import fullsend
+
+    repo, sha = _init_author_pr_repo(tmp_path)
+    gen = fullsend.set_member(str(repo), "ws", "ws", True, wid=str(repo), branch="feat")[0]["generation"]
+    mr = {"iid": 11, "role": "author", "sha": sha, "target_branch": "main", "state": "opened", "conflicts": False}
+    idle = {
+        "id": str(repo), "name": "ws", "path": str(repo), "branch": "feat", "card": "ws", "mr": mr,
+        "agent": {"state": "done", "type": "claude", "last": ""},
+        "next": {"owner": "agent", "step": "ci_green", "action": "Fix CI"},
+    }
+    sig = orchestrate.sig(idle)
+    tok = orchestrate.record_dispatch(idle, sig)
+    assert orchestrate.record_dispatch(idle, sig, "claude", expected=tok)
+    card = ws_state.load("ws")
+    card["dispatches"][0].update(stalled=True, judged=True)
+    ws_state.save(card)
+    (repo / "app.py").write_text("x = 99\n")
+    (repo / "wip.txt").write_text("untracked\n")
+    assert fullsend.relation(idle) == "dirty"
+    act, consumed, _ = orchestrate._plan_agent(idle, card, idle["next"], 0, 2, "", False, [], gen)
+    assert act == {"do": "dispatch", "sig": sig} and consumed is True
+    monkeypatch.setattr(ci_intel, "gate", lambda *a, **k: {"do": "ci_retry", "sha": sha, "why": "flake", "jobs": []})
+    ci_act, ci_consumed, _ = orchestrate._plan_agent(idle, card, idle["next"], 0, 2, "", False, [], gen)
+    assert ci_act == {"do": "dispatch", "sig": sig} and ci_consumed is True
+    monkeypatch.setattr(ci_intel, "gate", lambda *a, **k: None)
+    non_stalled = {**card, "dispatches": [{**card["dispatches"][0], "stalled": False}]}
+    hold_act, hold_consumed, _ = orchestrate._plan_agent(idle, non_stalled, idle["next"], 0, 2, "", False, [], gen)
+    assert hold_act["do"] == "skip" and hold_act["hold"]["status"] == "dirty" and hold_consumed is False
+    verify_idle = {**idle, "next": {"owner": "agent", "step": "verified", "action": "Verify end to end"}}
+    verify_sig = orchestrate.sig(verify_idle)
+    verify_card = {
+        **card,
+        "dispatches": [{**card["dispatches"][0], "step": "verified", "sig": verify_sig, "role": "verify"}],
+    }
+    verify_card["dispatches"][0]["assignment"] = ws_state.situation_token(verify_card)
+    assert orchestrate.can_restart_stall(verify_idle, verify_card, gen) is False
+    v_act, v_consumed, _ = orchestrate._plan_agent(verify_idle, verify_card, verify_idle["next"], 0, 2, "", False, [], gen)
+    assert v_act["do"] == "skip" and v_act["hold"]["status"] == "dirty" and v_consumed is False
+    greenlight.CONFIG["agents"] = ["claude", "codex"]
+    greenlight.CONFIG["routing"] = {}
+    launched = []
+
+    def fake_launch(agent, wid, prompt, **kw):
+        launched.append((agent, prompt))
+        if agent == "claude":
+            raise RuntimeError("orca agent launch: You have hit your usage limit")
+        return {"terminal": {"handle": "%2", "session": "mc-deadbeef"}}
+
+    monkeypatch.setattr(orchestrate, "launch", fake_launch)
+    monkeypatch.setattr(orchestrate, "brief", lambda r, c, handoff="": handoff or "brief")
+    monkeypatch.setattr(orchestrate, "live_worktree", lambda r, snapshot=None: {"comment": "", "agents": []})
+    monkeypatch.setattr(orchestrate, "branch_changed", lambda r, live: False)
+    monkeypatch.setattr(orchestrate, "link_changed", lambda r, live: False)
+    monkeypatch.setattr(orchestrate, "active_agent_blocks", lambda live, r, rl=False: False)
+    monkeypatch.setattr(orchestrate, "current_mr_state", orchestrate.scanned_mr_state)
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"worktrees": []})
+    pending_tok = orchestrate.record_dispatch(idle, sig, expected=ws_state.situation_token(card))
+    assert pending_tok
+    assert ws_state.load("ws")["dispatches"][0]["pending"] is True
+    agent, err = orchestrate.dispatch(idle, card, assignment=pending_tok)
+    assert (agent, err) == ("codex", "")
+    assert [a for a, _ in launched] == ["claude", "codex"]
+    assert "Preserve uncommitted work, including untracked files" in launched[0][1]
+    assert "Preserve uncommitted work, including untracked files" in launched[1][1]
+
+
+def test_watchdog_attach_and_ps_hiccup_preserve_clock_ping_and_simulator_bound(watch, monkeypatch):
+    import auto
+    import fullsend
+
+    pane, pings, resolved, _ = watch
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 0)
+    job_val = {"generation": "g1", "root": 1234, "waits": [], "cpu": {}, "path": "/w/ws"}
+    current_job = [job_val]
+    monkeypatch.setattr(guardrails, "_read_job", lambda *_: current_job[0])
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=0) == []
+    current_job[0] = None
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=1000) == []
+    rec = guardrails._load_watch()["id-ws"]
+    assert rec["changed"] == 0 and rec["sampled"] == 1000 and rec["root"] == 1234
+    assert "root" not in rec["fp"] and "progress" not in rec["fp"]
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=1900) == ["escalated stalled agent on ws"]
+    assert len(pings) == 1 and not resolved
+    current_job[0] = job_val
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=2000) == []
+    assert not resolved
+    current_job[0] = None
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=2100) == []
+    assert not resolved and guardrails._load_watch()["id-ws"]["changed"] == 0
+    current_job[0] = {**job_val, "root": 5678}
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=2200) == []
+    assert resolved == ["@watchdog:ws"] and guardrails._load_watch()["id-ws"]["changed"] == 2200
+    guardrails._save_watch({})
+    pings.clear()
+    resolved.clear()
+    r = _working() | {"_base_next": {"owner": "agent"}}
+    gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
+    term = pane.orca("terminal", "list")["terminals"][0] | {"worktreeId": r["id"]}
+    card = ws_state.load("ws")
+    card["dispatches"] = [{
+        "ts": 0, "source": "orchestrate", "agent": "claude", "role": "build", "generation": gen,
+        "step": "ci_green", "sig": "ci_green@", "session": term["session"], "handle": term["handle"],
+        "sha": "", "assignment": ws_state.situation_token(card),
+    }]
+    ws_state.save(card)
+    kill = mock.Mock()
+    monkeypatch.setattr(auto, "kill_process_tree", kill)
+    monkeypatch.setattr(ade_basement, "_session_launched", lambda *_: True)
+    monkeypatch.setattr(ade_basement, "_runs_harness", lambda *_: True)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_k: "")
+    monkeypatch.setattr(greenlight, "asked", dict)
+    current_job[0] = None
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=0) == []
+    current_job[0] = {"generation": gen, "root": 4321, "waits": [], "cpu": {}, "path": r["path"]}
+    assert guardrails.watchdog([r.copy()], {}, OPTS_W, now=1900) == ["escalated stalled agent on ws"]
+    assert not kill.called and guardrails._load_watch()["id-ws"]["root"] == 4321
+    guardrails._save_watch({})
+    pings.clear()
+    resolved.clear()
+    sim_job = {"generation": "g1", "root": 9000, "waits": [9001], "cpu": {"9001": 0}, "path": "/w/ws"}
+    current_job[0] = sim_job
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=0) == []
+    current_job[0] = None
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=1900) == []
+    rec = guardrails._load_watch()["id-ws"]
+    assert rec["changed"] == 0 and rec["sampled"] == 1900 and rec["job"] == sim_job and not pings
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=3700) == ["escalated stalled agent on ws"]
+
+
+@pytest.mark.parametrize(
+    "gate",
+    ["conflict_turn", "max_attempts", "cached_fork", "parked_rereview", "sig_mismatch",
+     "steward_drift", "local_ahead", "local_diverged", "under_lock_race"],
+)
+def test_restart_respects_plan_agent_retry_gates(watch, tmp_path, monkeypatch, gate):
+    import auto
+    import fullsend
+
+    pane = watch[0]
+    step = "no_conflicts" if gate == "conflict_turn" else "ci_green"
+    path, sha = "/w/ws", "abc123"
+    if gate in ("local_ahead", "local_diverged"):
+        repo, sha = _init_author_pr_repo(tmp_path)
+        path = str(repo)
+        if gate == "local_ahead":
+            (repo / "app.py").write_text("x = 3\n")
+            subprocess.run(["git", "-C", path, "commit", "-am", "local ahead"], check=True, capture_output=True)
+        else:
+            subprocess.run(["git", "-C", path, "commit", "--amend", "-m", "rewritten"], check=True, capture_output=True)
+    mr = {"iid": 9, "role": "author", "sha": sha, "target_branch": "main", "state": "opened",
+          "conflicts": gate == "conflict_turn"}
+    r = _working() | {
+        "path": path, "mr": mr,
+        "next": {"owner": "working", "step": step, "action": "Working"},
+        "_base_next": {"owner": "agent", "step": step, "action": "Fix"},
+    }
+    idle = {**r, "agent": {"state": "done", "type": "claude", "last": ""}, "next": r["_base_next"]}
+    gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
+    term = pane.orca("terminal", "list")["terminals"][0] | {"worktreeId": r["id"]}
+    sig = f"{step}@{sha}"
+    card = ws_state.load("ws")
+    dispatch_sig = "verified-fix@" + sha if gate == "sig_mismatch" else sig
+    card["dispatches"] = [{
+        "ts": int(time.time()) - 7200, "source": "orchestrate", "agent": "claude", "role": "build",
+        "generation": gen, "step": step, "sig": dispatch_sig,
+        "session": term["session"], "handle": term["handle"], "sha": sha, "mr_iid": 9,
+        "assignment": ws_state.situation_token(card),
+    }]
+    if gate == "max_attempts":
+        key = orchestrate._attempt_key(idle, sig, card["dispatches"][0]["assignment"], gen)
+        card["fs_recovery"] = {"key": key, "step": step, "attempts": orchestrate.MAX_AUTO_ATTEMPTS}
+    elif gate == "cached_fork":
+        card["forks"][sig] = {"choice": orchestrate.FORK[-1], "provider": "rule", "done": True, "ts": int(time.time())}
+    elif gate == "parked_rereview":
+        card["rereview_hold"] = {"sha": sha, "target": "main", "why": "held"}
+        monkeypatch.setattr(orchestrate, "_review_plan", lambda *a, **k: {"do": "skip", "why": "held"})
+    elif gate == "steward_drift":
+        card["steward_drift"] = {"kind": "target_changed", "old_value": "main", "new_value": "release", "sha": sha, "target": "main"}
+    ws_state.save(card)
+    monkeypatch.setattr(ade_basement, "_session_launched", lambda *_: True)
+    monkeypatch.setattr(ade_basement, "_runs_harness", lambda *_: True)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_k: "")
+    monkeypatch.setattr(greenlight, "asked", dict)
+    monkeypatch.setattr(ade_basement, "tmux", lambda *_: "mc-0123abcd 0 1 1 1234")
+    monkeypatch.setattr(guardrails, "_jobs", lambda: {1234: [(12, "0:01.00", "claude")]})
+    kill = mock.Mock()
+    monkeypatch.setattr(auto, "kill_process_tree", kill)
+    job = guardrails._read_job(r, card, term, {})
+    assert job
+    if gate == "under_lock_race":
+        orig_read = guardrails._read_job
+
+        def mutate_before_lock(*a, **k):
+            fresh = ws_state.load("ws")
+            fresh["forks"][sig] = {"choice": orchestrate.FORK[-1], "provider": "rule", "done": True, "ts": int(time.time())}
+            ws_state.save(fresh)
+            return orig_read(*a, **k)
+
+        monkeypatch.setattr(guardrails, "_read_job", mutate_before_lock)
+    rec = {"fp": guardrails.fingerprint(r, term), "job": job, "root": job["root"], "sampled": time.time()}
+    assert guardrails._restart(r, rec, term, card) is False
+    assert not kill.called and not ws_state.load("ws").get("stall_retries")
+    if gate not in ("sig_mismatch", "under_lock_race", "steward_drift", "local_ahead"):
+        stalled_card = {**card, "dispatches": [{**card["dispatches"][0], "stalled": True, "judged": True}]}
+        act, _, _ = orchestrate._plan_agent(idle, stalled_card, idle["next"], 0, 2, "", False, [], gen)
+        assert act["do"] != "dispatch"
