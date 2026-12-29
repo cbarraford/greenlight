@@ -144,7 +144,7 @@ struct PayloadDecoder {
 enum DashboardFullSendOp {
     case settings
     case confidence(rawValue: Any?, seq: Int?)
-    case toggle(op: String, name: String, host: String?)
+    case toggle(op: String, name: String, host: String?, undo: Bool)
 }
 
 struct MergeTarget: Equatable {
@@ -420,7 +420,7 @@ enum DashboardCommand {
                 return .fullsend(.confidence(rawValue: d.raw["value"], seq: seq))
             }
             guard ["on", "off"].contains(op), let name = d.string("name") else { return nil }
-            return .fullsend(.toggle(op: op, name: name, host: d.string("host")))
+            return .fullsend(.toggle(op: op, name: name, host: d.string("host"), undo: d.bool("undo")))
         case "suggest":
             guard let name = d.string("name") else { return nil }
             return .suggest(name: name, retry: d.string("retry") ?? "")

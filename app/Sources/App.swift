@@ -39,6 +39,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     let dashStream = DashboardStreamCoordinator()
     var checkIn = CheckInTracker()
     var fsConfQueue = FullSendConfQueue()
+    var fsSentTo = [String: String]()  // where a page's send went when it named no host (sent before the second host loaded): its Undo goes there, whoever has the name by then
     var fsRuns = [String: [() -> Void]]()  // full send on and off for one workspace, in the order they were asked: an Undo never overtakes its send
     var fsConfWebs = [String: WKWebView]()
 
@@ -330,10 +331,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         greenlight.onHostBack = { [weak self] in self?.scheduleNetworkReconnect() }
         greenlight.onAnswer = { [weak self] q, text, state, why in  // the rows it's about leave "needs you" now, and hear each step
             guard let self else { return }
-            let ws = q.targetWorkspaces
             self.syncQuestionsUI()  // immediately retire from bell, Decision Queue, Runway, Glance, menubar, and all windows
-            let payload: [String: Any] = ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": ws, "q": q.text, "text": text, "options": q.options, "state": state,
-                                          "why": why as Any? ?? NSNull()].merging(self.greenlight.hostFields(q)) { $1 }
+            let payload = self.greenlight.answerPayload(q, text, state, why)
             self.webs.forEach { $0.dashboardJS.answerState(payload) }
         }
         greenlight.board = { [weak self] in self?.primaryCenter.loadedWeb?.dashboardJS }  // never makes one

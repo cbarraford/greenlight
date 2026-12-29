@@ -438,6 +438,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let held = ran; done[0]()
         let after = ran; done[1]()
         check("runway: an Undo waits for its own send to finish, and holds no other workspace up", held == ["on", "other"] && after == ["on", "other", "off"] && app.fsRuns["h\na"] == nil)
+        let mine = NSObject(), other = NSObject(), at = ObjectIdentifier(mine)
+        app.wsHostByName["ws-u"] = "srv"
+        let went = app.fullSendHost("on", "ws-u", named: nil, undo: false, page: at, fallback: "srv")
+        app.wsHostByName["ws-u"] = "local"  // the second host loaded, with one of that name
+        let theirs = app.fullSendHost("on", "ws-u", named: nil, undo: false, page: ObjectIdentifier(other), fallback: "srv")
+        check("runway: an Undo goes to the host its page's send went to, whoever has the name by then",
+              went == "srv" && theirs == "local" && app.fullSendHost("off", "ws-u", named: nil, undo: true, page: at, fallback: "srv") == "srv"
+              && app.fullSendHost("off", "ws-u", named: nil, undo: false, page: at, fallback: "srv") == "local"
+              && app.fullSendHost("off", "ws-u", named: "local", undo: true, page: at, fallback: "srv") == "local")
     }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)

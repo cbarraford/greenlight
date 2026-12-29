@@ -4352,15 +4352,6 @@ test("landing strip: a page opened over its sheet: Escape closes the page, not t
   await page.evaluate(() => mc.openPage("ws-b")); assert.equal(await page.locator(".sheet").count(), 0); await page.keyboard.press("Escape"); await page.waitForSelector(".sheet .abox"); assert.deepEqual([await page.evaluate(() => ui.page), await fsOps(page)], [null, []], "Escape");
   await page.evaluate(() => mc.openPage("ws-b")); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.page), null, "sent again"); assert.deepEqual(await fsOps(page), []);
 });
-test("landing strip: Undo of one sent before the second host's workspaces loaded goes to the host it was sent to", async page => {
-  const at = h => ({...threeWs[0], ...(h && {_runHost: h})}), srv = {...at("srv"), full_send: true};
-  for (const now of [[{...at("local"), full_send: true}, srv], [{...at("local"), path: "/mac/ws-a", full_send: true}]]) {  // one path on both, or only the other's copy there
-    const n = (await posts(page, "fullsend")).length;
-    await upTo(page, 2, [at("")]); await tell(page, "send ws-a", `m${n}`); await page.evaluate(() => mc.fullsend({ok: true, op: "on", name: "ws-a", host: "srv", full_send: true}));
-    await upTo(page, 3, now); await page.click("#toast-act"); assert.deepEqual((await posts(page, "fullsend")).slice(n).map(m => [m.op, m.host || ""]), [["on", ""], ["off", "srv"]]);
-    await page.evaluate(() => { ui.fsing = {}; ui.fsTwinOf = {} });
-  }
-});
 test("landing strip: an agent that still waits five minutes after your answer can be answered again", async page => {
   const a = puck("ws-a", "A", "waiting"), n = async () => (await posts(page, "answer")).length;
   await upTo(page, 2, [a]); await tell(page, "send ws-a"); await page.waitForSelector("#areply:enabled"); await page.keyboard.press("Escape"); await page.evaluate(() => { sendAnswer(puckOf("ws-a"), "Go"); mc.answered({name: "ws-a", ok: true}) });
@@ -4368,13 +4359,11 @@ test("landing strip: an agent that still waits five minutes after your answer ca
   await page.evaluate(() => mc.asked({name: "ws-a", key: askKey(puckOf("ws-a")), question: "Which one?", options: []})); await page.waitForSelector("#areply:enabled"); await page.fill("#areply", "Again"); await page.evaluate(() => { ui.answerAt = 0 }); await page.keyboard.press("Enter"); await page.waitForTimeout(50);
   assert.equal(await n(), was + 1);
 });
-test("landing strip: Undo before the app says which host it was sent to waits for that; another window's send of the name doesn't change it", async page => {
-  const at = h => ({...threeWs[0], ...(h && {_runHost: h}), path: `/${h}/ws-a`}), both = [{...at("local"), full_send: true}, {...at("srv"), full_send: true}], ops = async () => (await posts(page, "fullsend")).map(m => [m.op, m.host || ""]);
-  const word = (host, ok = true) => page.evaluate(([host, ok]) => mc.fullsend({ok, op: "on", name: "ws-a", host, full_send: ok, ...(!ok && {error: "offline"})}), [host, ok]), reset = () => page.evaluate(() => { ui.fsing = {}; ui.fsTwinOf = {} });
-  await upTo(page, 2, [at("")]); await tell(page, "send ws-a"); await upTo(page, 3, both); await page.click("#toast-act"); assert.deepEqual(await ops(), [["on", ""]], "not known yet");
-  await word("srv"); assert.deepEqual(await ops(), [["on", ""], ["off", "srv"]]); await word("srv"); assert.equal((await ops()).length, 2, "once");
-  await reset(); await upTo(page, 4, [at("")]); await tell(page, "send ws-a", "m2"); await word("srv"); await word("local"); await upTo(page, 5, both); await page.click("#toast-act"); assert.deepEqual((await ops()).slice(2), [["on", ""], ["off", "srv"]], "another window's");
-  await reset(); await upTo(page, 6, [at("")]); await tell(page, "send ws-a", "m3"); await upTo(page, 7, both); await page.click("#toast-act"); await word("srv", false); await word("srv"); assert.deepEqual((await ops()).slice(4), [["on", ""]], "one that failed has nothing to undo");
+test("landing strip: Undo of one sent before the second host's workspaces loaded asks the app for the host it went to, and the other host's stays Chief's", async page => {
+  const at = (h, fs = true) => ({...threeWs[0], ...(h && {_runHost: h}), path: `/${h}/ws-a`, full_send: fs}), ops = async () => (await posts(page, "fullsend")).map(m => [m.op, m.host || "", !!m.undo]);
+  const word = (op, host) => page.evaluate(([op, host]) => mc.fullsend({ok: true, op, name: "ws-a", host, full_send: op === "on"}), [op, host]), chiefs = () => page.evaluate(() => fsPucks().map(p => p._runHost));
+  await upTo(page, 2, [at("", false)]); await tell(page, "send ws-a"); await upTo(page, 3, [at("local"), at("srv")]); await page.click("#toast-act"); assert.deepEqual(await ops(), [["on", "", false], ["off", "", true]]);
+  await word("on", "srv"); await word("off", "srv"); await upTo(page, 4, [at("local"), at("srv", false)]); assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "nothing held any more"); assert.deepEqual(await chiefs(), ["local"]);
 });
 test("Tell Chief: a name two repos have stays Chief's to read once one of them has gone", async page => {
   const other = {...threeWs[0], path: "/other/ws-a", project: "x/other", repo: "other"};

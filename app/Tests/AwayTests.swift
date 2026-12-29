@@ -253,7 +253,11 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             var states: [String] = []
             let priorOnAnswer = c.onAnswer
             c.onAnswer = { _, _, state, _ in states.append(state) }
-            c.answer(again, "ok", send: false); c.answerLanded(again, "ok", "done")  // the retry lands (decisions.py tick)
+            c.answer(again, "ok", send: false)
+            let out = c.answersOut.filter { $0.q.id == rq.id }, said = out.first.map { c.answerPayload($0.q, $0.text, "sending", nil) }
+            c.answerLanded(again, "ok", "done")  // the retry lands (decisions.py tick)
+            check("answers: a page that opens while one is on its way hears of it, and not once it landed", out.count == 1 && said?["state"] as? String == "sending"
+                  && said?["text"] as? String == "ok" && said?["id"] as? String == rq.id.uuidString && !c.answersOut.contains { $0.q.id == rq.id })
             c.onAnswer = priorOnAnswer
             let landed = c.questions.first { $0.id == rq.id }
             retried = landed?.answer == "ok" && landed?.awayHeldAt == nil && states == ["done"]

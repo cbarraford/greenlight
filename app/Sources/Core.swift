@@ -644,6 +644,13 @@ final class Core: ObservableObject {
     /// An answer on its way (#643): the question's held banner, if away hours held it, and how a resolve or a newer ping closed it
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
     private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
+    /// The answers on their way: a page that opens meanwhile hears of them, since a question leaves the inbox at the click.
+    var answersOut: [(q: Question, text: String)] { questions.compactMap { q in q.answer.flatMap { t in answersSending[q.id].flatMap { $0.closed == nil ? (q, t) : nil } } } }
+    /// mc.answerState's argument.
+    func answerPayload(_ q: Question, _ text: String, _ state: String, _ why: String?) -> [String: Any] {
+        ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": q.targetWorkspaces, "q": q.text, "text": text, "options": q.options, "state": state,
+         "why": why as Any? ?? NSNull()].merging(hostFields(q)) { $1 }
+    }
     private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
     /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
     private func unmarkSending(_ id: UUID) {

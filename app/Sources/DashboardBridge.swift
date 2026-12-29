@@ -51,6 +51,17 @@ extension App {
         if fsRuns[key] == nil { fsRuns[key] = []; start() } else { fsRuns[key]?.append(start) }
     }
 
+    /// The host a full send on or off goes to: a twin's own when the page names one (both hosts have the workspace), else where the name lives.
+    /// An Undo that names none goes where that page's send went.
+    func fullSendHost(_ op: String, _ name: String, named: String?, undo: Bool, page: ObjectIdentifier, fallback: String) -> String {
+        if let named { return named }
+        let key = "\(UInt(bitPattern: page))\n\(name)"
+        if undo, let h = fsSentTo[key] { return h }
+        let h = workspaceHost(name: name, fallback: fallback)
+        if op == "on" { fsSentTo[key] = h }
+        return h
+    }
+
     func dashMessage(_ b: [String: Any], from: WKWebView) {
         guard let rawCmd = b["cmd"] as? String else { return }
         Diag.enter("dash:" + rawCmd); defer { Diag.leave() }
@@ -86,6 +97,9 @@ extension App {
                 if treesProc == nil { pushTrees() }
             }
             pushBuilds(); pushPicks(from)
+            for c in target.isPrimary ? [greenlight] : [greenlight, target.core] {
+                for a in c.answersOut { from.dashboardJS.answerState(c.answerPayload(a.q, a.text, "sending", nil)) }
+            }
             if from === web(showing: "hex") { greenlight.attached = [] }  // a reloaded hive starts with an empty dock
             dashSync.resetSurface()  // tick sends the code font and the bell
             dashStream.webPaused.removeValue(forKey: ObjectIdentifier(from))
@@ -426,13 +440,12 @@ extension App {
                 if let item = fsConfQueue.enqueue(valStr: valStr, seq: seq, originID: originID) {
                     runFullSendConfSave(item)
                 }
-            case .toggle(let op, let name, let rawHost):
+            case .toggle(let op, let name, let rawHost, let undo):
                 guard isValidWorkspaceName(name) else {
                     from.dashboardJS.fullsend(["ok": false, "name": name, "error": badNameErr])
                     return
                 }
-                // a twin's own host when the page names one (both hosts have the workspace), else where the name lives
-                let h = resolvePageHost(rawHost) ?? workspaceHost(name: name, fallback: winHost)
+                let h = fullSendHost(op, name, named: resolvePageHost(rawHost), undo: undo, page: ObjectIdentifier(from), fallback: winHost)
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
                 inOrder("\(h)\n\(name)") { [weak self] next in
                     defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in

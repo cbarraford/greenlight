@@ -2054,7 +2054,7 @@ function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WI
 const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Runway is the floor above, picked in the floor bar
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
-  fsing: {}, fsTwinOf: {}, fsWent: {}, fsBack: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
+  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goal: null, goalAway: null, rwyTop: null, floorTop: {}, rwyPicked: "", runwayAll: false, rwyAsk: null, rwyIn: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, rwyMatchAll: {}, seg: savedView("seg"), floorSaid: null,  // Runway: the row opened (a workspace of it, "g:" before it in the goals' list), where you were in one that's away, your place while the board is empty, each floor's saved scroll, the part picked in a goal, all of Chief's calls shown, the question picked, the one you're answering in an open row, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown, expanded search sections; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
@@ -4895,15 +4895,14 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
     if (!k || !ws.has(k)) sent.push(n);  // the word is of workspaces, not twins
     if (k) ws.add(k);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
-      : exact ? exact.filter(x => x.k === k).map(x => x.host || ui.fsWent[n]).filter(Boolean)  // an Undo: where it went. Holds are by name, and another repo's workspace can have this one's
+      : exact ? exact.filter(x => x.k === k).map(x => x.host).filter(Boolean)  // an Undo: where it went. Holds are by name, and another repo's workspace can have this one's
       : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];
-    if (on) { to.push({k, host: hosts[0]}); delete ui.fsWent[n]; delete ui.fsBack[n] }
+    if (on) to.push({k, host: hosts[0]});
     ui.fsing[n] = on;
     const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
-    if (exact && !hosts.length && arr(ui.snap?.pucks).some(p => p.name === n && p._runHost)) ui.fsBack[n] = true;  // sent before the page knew its host, and two can have the name by now: it goes with the app's word of where (mc.fullsend)
-    else if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
-    else post({cmd: "fullsend", op: on ? "on" : "off", name: n});
+    if (hosts.length) for (const host of hosts) post({cmd: "fullsend", op: on ? "on" : "off", name: n, host});
+    else post({cmd: "fullsend", op: on ? "on" : "off", name: n, ...(exact && !on && {undo: true})});  // undo: the app knows where this page's send went
   }
   if (!on) { for (const n of names) fsDrop(n, ui.fsTwinOf[n]?.k); for (const p of rows) OFFER.no.add(wsKey(p)); offerKeep() }  // you took it back: Chief doesn't offer it straight away
   hideCard(); render();
@@ -11234,7 +11233,6 @@ window.mc = {
     if (bad) {  // one host failed: its twin is as it was (a Return's comes back as the row); the other hosts' holds stand
       const at = t?.at, h = r.host;
       const otherOp = !!(at && h && r.op && Object.hasOwn(at, h)) && at[h] !== (r.op === "on");  // that host's hold is the other op's (sent or answered since): it stands
-      if (r.op === "on") delete ui.fsBack[r.name];
       if (!otherOp) {
         if (at && h && Object.keys(at).some(x => x !== h)) delete at[h];
         else { delete ui.fsing[r.name]; delete ui.fsTwinOf[r.name] }  // no host named (a bad name never left the app), or the last one
@@ -11247,14 +11245,10 @@ window.mc = {
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
       if (Array.isArray(r.activity)) p.activity = r.activity;
     }
-    if (r.full_send && r.host && !ui.fsWent[r.name]) {  // for an Undo of one sent before the page knew its host. The first word since it went: a later one is another window's
-      ui.fsWent[r.name] = r.host;
-      if (ui.fsBack[r.name]) { delete ui.fsBack[r.name]; post({cmd: "fullsend", op: "off", name: r.name, host: r.host}); return }  // undone already
-    }
     ui.fsing[r.name] = !!r.full_send;  // held until a snapshot agrees: one built before the change would put it back
     if (p && r.host) {  // each host's twin held at its own answer: another window's, an on's (held by name until now), or one that turns around
       if (!t) ui.fsTwinOf[r.name] = {k: fsTwin(p), at: {[r.host]: !!r.full_send}};
-      else if (t.at && fsTwin(p) === t.k) t.at[r.host] = !!r.full_send;
+      else if (fsTwin(p) === t.k && (t.at || p._runHost)) (t.at ||= {})[r.host] = !!r.full_send;  // sent before its host was known: now it is, and the other host's isn't held
     }
     if (!r.full_send) fsDrop(r.name, p && fsTwin(p));
     relift(); render();
