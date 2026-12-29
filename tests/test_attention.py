@@ -825,6 +825,18 @@ def test_a_stalled_agent_that_stops_everything_interrupts_through_real_scan_watc
         monkeypatch.setattr(peers, "read_cache", lambda theirs=theirs: {"peers": {"box": {"rows": theirs}}})
         assert attention.check(clock[0]) == sent
 
+    # Turned off, nothing would see the agent recover: its question closes, and here and on the board the row is as scanned.
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_minutes", 0)
+    assert tick()[0] == ["closed 1 stalled-agent question: the watchdog is off"]
+    assert attention.stalled(decisions.load()) == set() and "@watchdog:ws1" not in greenlight.pinged()
+    assert [r.get("stalled") or "" for r in peers._rows(dash.board_json()) if r["full_send"]] == [""]
+    assert tick()[0] == []
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_minutes", 30)  # back on: the stall is timed from now, and asked about again
+    agents[:] = [working]
+    assert tick()[0] == []
+    clock[0] += 31 * 60
+    assert len(tick()[0]) == 1 and attention.stalled(decisions.load()) == {"w1"}
+
 
 @pytest.mark.parametrize("next_val", [None, "omit"])
 def test_stalled_row_with_missing_or_null_next_does_not_crash(host, next_val):

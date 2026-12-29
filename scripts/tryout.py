@@ -242,11 +242,13 @@ def _ssh_base(host: str) -> list[str]:
     return ssh_util.ssh_base(h, control_sock=_control_path(h), context="tryout")
 
 
-def _ssh_run(host: str, remote_cmd: str, timeout: int = 300, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+def _ssh_run(host: str, remote_cmd: str, timeout: int = 300, input_bytes: bytes | None = None,
+             stdin: int | None = None) -> subprocess.CompletedProcess[bytes]:
     h = validate_host(host)
     if h == "local":
         raise ValueError("_ssh_base requires a remote host")
-    return ssh_util.ssh_run(h, remote_cmd, control_sock=_control_path(h), timeout=timeout, input_bytes=input_bytes, context="tryout")
+    return ssh_util.ssh_run(h, remote_cmd, control_sock=_control_path(h), timeout=timeout, input_bytes=input_bytes,
+                            stdin=stdin, context="tryout")
 
 
 def _remote_shell_path(expr: str) -> str:
@@ -804,6 +806,24 @@ def _unwind_on_kill():
     finally:
         for num, h in prev.items():
             signal.signal(num, h)
+
+
+def _stop_when_client_goes() -> None:
+    """SIGTERM this run once its stdin closes: ssh signals nothing here when the side that asked for the run is killed,
+    gives up or drops off, and the run would keep its place in the test Mac's queue (2026-12-28). Only for a client that
+    holds stdin open (`_remote_command`); neither the flag nor that stdin reaches a gate."""
+    if os.environ.pop("GREENLIGHT_TRYOUT_HELD_STDIN", "") != "1":
+        return
+    held = os.dup(0)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+
+    def watch() -> None:
+        while os.read(held, 4096):
+            pass
+        signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGTERM)  # the main thread's own wait has to wake
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def _build_uitest_binary(
@@ -2419,9 +2439,12 @@ def _remote_command(host, cmd, timeout, root, remote_root):
     if member and member.get("generation"):
         row = {**member, "path": str(root)}
         threading.Thread(target=_watch_gui_queue, args=(stop, host, remote_root, row), daemon=True).start()
+    held, ours = os.pipe()  # nothing is ever written: `ours` closes when this process ends, however it ends
     try:
-        return _ssh_run(host, cmd, timeout=timeout)
+        return _ssh_run(host, cmd, timeout=timeout, stdin=held)
     finally:
+        os.close(held)
+        os.close(ours)
         stop.set()
 
 
@@ -2456,7 +2479,7 @@ def _run_remote_tryout(
     if want_screenshots:
         flags.append("--screenshots")
     # Pass new options via env vars so older PR branches' scripts/tryout.py _exec-local ignore them cleanly instead of argparse exit 2.
-    env_bits = [f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}"]
+    env_bits = [f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}", "GREENLIGHT_TRYOUT_HELD_STDIN=1"]
     if split_pools:
         env_bits.append("GREENLIGHT_TRYOUT_SPLIT_POOLS=1")
     if not fail_fast:
@@ -2473,7 +2496,7 @@ def _run_remote_tryout(
         eff_ssh_to = max(30, remote_b + 20)
     env_prefix = (f"export {' '.join(env_bits)}; " if env_bits else "")
     py_cmd = f"python3 {shlex.quote(r_path)}/scripts/tryout.py {' '.join(flags)}"
-    # The run removes its own tree when it ends, even if this side's SSH has given up waiting
+    # The run removes its own tree when it ends, which it does early if this side goes away (_stop_when_client_goes)
     # (`caffeinate … || py` ran every gate twice when one failed, and printed two JSON documents)
     cmd = (f"{REMOTE_PATH_EXPORT}{env_prefix}if command -v caffeinate >/dev/null 2>&1; then caffeinate -dimsu -- {py_cmd}; else {py_cmd}; fi; "
            f"rc=$?; rm -rf {shlex.quote(r_path)}; exit $rc")
@@ -2988,6 +3011,7 @@ def main(argv: list[str] | None = None) -> int:
                     if math.isfinite(val):
                         env_budget = max(1.0, val)
             with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                _stop_when_client_goes()
                 res = exec_local(
                     Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
                     max_slots=a.max_slots, min_free_gb=a.min_free_gb,
