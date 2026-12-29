@@ -1,15 +1,19 @@
-"""GenuineFix on a diff audited in parts: the count of removed assertions goes only to the parts that have test files, every part is
-still asked whether tests were weakened, and a block on any part still refuses the whole diff."""
+"""GenuineFix on a diff audited in parts: the count of removed assertions and whole-diff test-file evidence go only to the parts
+that have test files, every part is still asked whether tests were weakened, an evidence-free block on a non-test part gets its
+second read, and a block on any part still refuses the whole diff."""
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 import audit
+import fullsend
 
 COUNT = "Test files: 1 assertion lines removed, 0 added."
 QUESTION = audit.CONTRACTS["tests_not_weakened"][1]
@@ -30,41 +34,49 @@ DOCS = _file("docs/guide.md", _filler())
 TESTS = _file("tests/test_page.py", "-    assert page.title == 'Goal'\n" + _filler())
 
 
-def _questions(diff: str) -> list[dict]:
+def _questions_and_ev(diff: str) -> tuple[list[dict], list[str]]:
     qs, ev = audit._contract_questions(("tests_not_weakened",), goal="g", diff=diff)
     assert len(qs) == len(audit.diff_contexts("g", diff)), "one question per part"
     assert [q["question"] for q in qs.values()] == [QUESTION] * len(qs), "every part is asked the same question"
-    assert ev["tests_not_weakened"] == audit.test_signals(diff), "what a block reports is still about the whole diff"
-    return list(qs.values())
+    assert list(ev) == list(qs), "evidence is keyed per diff part"
+    return list(qs.values()), [ev[k] for k in qs]
 
 
-def test_a_part_without_test_files_gets_no_count_but_is_still_asked():
-    app, docs, tests = _questions(APP + DOCS + TESTS)
-    for q, path in ((app, "app/page.py"), (docs, "docs/guide.md")):
+def _questions(diff: str) -> list[dict]:
+    return _questions_and_ev(diff)[0]
+
+
+def test_a_part_without_test_files_gets_no_count_or_whole_diff_evidence_but_is_still_asked():
+    (app, docs, tests), (ev_app, ev_docs, ev_tests) = _questions_and_ev(APP + DOCS + TESTS)
+    for q, ev, path in ((app, ev_app, "app/page.py"), (docs, ev_docs, "docs/guide.md")):
         assert path in q["context"]
         assert "assertion lines removed" not in q["context"] and "Facts about" not in q["context"]
+        assert ev == ""
     assert "tests/test_page.py" in tests["context"]
     assert tests["context"].endswith(f"Facts about the whole diff's test files:\n{COUNT}")
+    assert ev_tests == COUNT
 
 
 def test_a_part_with_a_test_file_among_others_gets_the_count():
     small = _file("tests/test_page.py", "-    assert page.title == 'Goal'\n")
-    both, docs = _questions(APP + small + DOCS)
-    assert "app/page.py" in both["context"] and COUNT in both["context"]
-    assert COUNT not in docs["context"]
+    (both, docs), (ev_both, ev_docs) = _questions_and_ev(APP + small + DOCS)
+    assert "app/page.py" in both["context"] and COUNT in both["context"] and ev_both == COUNT
+    assert COUNT not in docs["context"] and ev_docs == ""
 
 
 def test_a_part_that_continues_a_test_file_gets_the_count():
-    qs = _questions(_file("tests/test_page.py", "-    assert page.title == 'Goal'\n" + _filler(3 * audit.MAXC)))
+    qs, evs = _questions_and_ev(_file("tests/test_page.py", "-    assert page.title == 'Goal'\n" + _filler(3 * audit.MAXC)))
     assert len(qs) > 2
     assert all(COUNT in q["context"] for q in qs)
+    assert all(ev == COUNT for ev in evs)
 
 
 @pytest.mark.parametrize(("old", "new"), [("tests/test_page.py", "tools/page.py"), ("tools/page.py", "tests/test_page.py"),
                                           ("web/page.test.js", "web/page.js"), ("tests/my page.py", "tools/my page.py")])
 def test_a_renamed_test_file_counts_under_either_name(old: str, new: str):
-    _app, moved = _questions(APP + _file(new, _filler(), old=old) + _file("tests/test_x.py", "-    assert x\n"))
+    (_app, moved), (ev_app, ev_moved) = _questions_and_ev(APP + _file(new, _filler(), old=old) + _file("tests/test_x.py", "-    assert x\n"))
     assert f"diff --git a/{old} b/{new}" in moved["context"] and COUNT in moved["context"]
+    assert ev_app == "" and ev_moved == COUNT
     assert audit._has_test_file(_file(new, "+x = 1\n", old=old))
 
 
@@ -74,11 +86,12 @@ def test_names_git_quotes_and_names_in_the_content():
     assert not audit._has_test_file(_file("docs/guide.md", "+diff --git a/tests/test_x.py b/tests/test_x.py\n"))
 
 
-def test_a_skip_added_is_still_told_to_every_part():
+def test_a_skip_added_is_still_told_to_every_part_and_attached_only_to_test_parts():
     diff = APP + _file("tests/test_page.py", "-    assert page.title\n+it.skip('opens')\n" + _filler())
-    app, tests = _questions(diff)
+    (app, tests), (ev_app, ev_tests) = _questions_and_ev(diff)
     assert app["context"].endswith("Facts about the whole diff's test files:\nSkip/only added: tests/test_page.py: it.skip('opens')")
     assert COUNT in tests["context"] and "Skip/only added" in tests["context"]
+    assert ev_app == "" and "Skip/only added: tests/test_page.py: it.skip('opens')" in ev_tests
 
 
 @pytest.mark.parametrize("bad", [0, 1, 2])
@@ -94,7 +107,36 @@ def test_a_block_on_any_part_refuses_the_whole_diff(monkeypatch: pytest.MonkeyPa
     res = audit.contracts({}, ("tests_not_weakened",), goal="g", diff=APP + DOCS + TESTS)
     assert asked == ["tests_not_weakened", "tests_not_weakened@2", "tests_not_weakened@3"]
     assert not res["ok"] and [f["check"] for f in res["failed"]] == [key]
-    assert res["failed"][0]["evidence"] == COUNT
+    assert res["failed"][0]["evidence"] == (COUNT if bad == 2 else "")
+
+
+def test_non_test_part_block_gets_second_read_while_test_part_block_does_not(tmp_path: Path):
+    forty = _file("tests/test_page.py", "-    assert page.title == 'Goal'\n" * 40 + _filler())
+    diff = APP + DOCS + forty
+    for bad, should_rejudge in ((0, True), (1, True), (2, False)):
+        key = "tests_not_weakened" + audit._sfx(bad)
+        second_calls: list[list[str]] = []
+
+        def fake_batch(state: dict, qs: dict, **_kw: object) -> dict:
+            if state.get("merge_rejudge"):
+                second_calls.append(sorted(qs))
+                return {k: {"value": True, "prob": 0.95, "provider": "haiku"} for k in qs}
+            return {k: {"value": k != key, "prob": 0.05 if k == key else 0.95, "provider": "haiku"} for k in qs}
+
+        dc = types.SimpleNamespace(batch=fake_batch)
+        with mock.patch.object(audit, "_decide", return_value=dc), \
+             mock.patch.object(fullsend, "is_member", return_value=True), \
+             mock.patch.object(fullsend, "generation", return_value="g1"), \
+             mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+            first = audit.contracts({"cwd": str(tmp_path), "action": "push"}, ("tests_not_weakened",), goal="g", diff=diff)
+            got = audit.push_rejudge(str(tmp_path), {"cwd": str(tmp_path), "action": "push"}, first, {"path": str(tmp_path)},
+                                     "g1", goal="g", diff=diff)
+        if should_rejudge:
+            assert first["failed"][0]["evidence"] == ""
+            assert got["ok"] and second_calls == [[key]]
+        else:
+            assert "40 assertion lines removed" in first["failed"][0]["evidence"]
+            assert not got["ok"] and not second_calls
 
 
 def test_no_block_passes(monkeypatch: pytest.MonkeyPatch):

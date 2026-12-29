@@ -451,9 +451,40 @@ def secrets(text, diff=False):
 
 
 TEST_FILE_RE = re.compile(r"(^|/)(tests?|spec|__tests__)/|(_test|_spec|\.test|\.spec)\.\w+$|(^|/)test_[^/]*$")
-WEAK_RE = re.compile(r"\b(skip|xfail|skipIf|skipUnless|pytest\.mark\.skip|t\.Skip|it\.skip|describe\.skip|xit|\.only\(|@Disabled|@Ignore)\b")
-AGENT_FLAG_RE = re.compile(r"(?<![\w-])--dangerously-skip-permissions(?![\w-])")  # Claude's own flag: the "skip" in it skips no test
+_SLASH_COMMENT_EXT_RE = re.compile(r"\.(?:[cm]?[jt]sx?|swift|go|rs|java|kts?|c|cc|cpp|h|hpp|cs|mm?|dart)$", re.I)
+_JS_EXT_RE = re.compile(r"\.[cm]?[jt]sx?$", re.I)
+_STRIP_SLASH_NOISE_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|/\*.*?\*/|//.*$''')
+_STRIP_HASH_NOISE_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|//.*$|#.*$''')
+_JS_FIT_RE = re.compile(r"^\s*fit\s*\(")
+WEAK_RE = re.compile(
+    r"\bpytest\.mark\.(?:skip|skipif|xfail)\b"
+    r"|\bpytest\.(?:skip|xfail|importorskip)\s*\("
+    r"|\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure|SkipTest)\b"
+    r"|@(?:skip|skipIf|skipUnless|expectedFailure|xfail|Disabled|Ignore)\b"
+    r"|\b(?:skipIf|skipUnless|xfail)\s*\("
+    r"|\b\w+\.skipTest\s*\("
+    r"|\braise\s+(?:unittest\.)?SkipTest\b"
+    r"|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel)\.(?:skip|skipIf|only|fixme|todo)(?:\s*\(|\.)"
+    r"|\b(?:this|t)\.skip\s*\("
+    r"|\b(?:it|test|describe|suite)\s*\([^)]*\{[^}]*\b(?:skip|only|todo)\s*:(?!\s*(?:false|null|undefined|0)\b)"
+    r"|\b(?:xit|xtest|xdescribe|xcontext)\b"
+    r"|\b(?:fdescribe|fcontext)\s*\("
+    r"|(?:\b(?:[tbf]|tb|tc)\b|\.[Tt]\(\))\.Skip(?:f|Now)?\s*\("
+    r"|\bXCTSkip(?:If|Unless)?\s*\("
+    r"|\bXCTExpectFailure\s*\("
+    r"|@Test\s*\([^)]*\.disabled\b"
+    r"|#\[\s*ignore\b"
+    r"|\[\s*Ignore\b"
+    r"|\[\s*(?:Fact|Theory)\s*\([^)]*\bSkip\s*="
+)
 ASSERT_RE = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal)\w*)\b")
+
+
+def _is_test_skip(path, line):
+    """True when an added line in a test file contains a real test skip/xfail/only marker or call, not the word 'skip' in prose/data."""
+    strip = _STRIP_SLASH_NOISE_RE if _SLASH_COMMENT_EXT_RE.search(path) else _STRIP_HASH_NOISE_RE
+    code = strip.sub("", line)
+    return bool(WEAK_RE.search(code) or (_JS_EXT_RE.search(path) and _JS_FIT_RE.search(code)))
 
 
 def test_signals(diff):
@@ -477,11 +508,8 @@ def test_signals(diff):
         if line.startswith("-") and ASSERT_RE.search(line):
             rm += 1
         elif line.startswith("+"):
-            assertion = ASSERT_RE.search(line)
-            add += bool(assertion)
-            # An expected string is data. Still flag a directive or call elsewhere on the same line.
-            signal = re.sub(r"""(?:==|!=)\s*(["'])skip\1|(["'])skip\2\s*(?:==|!=)""", "", line) if assertion else line
-            if WEAK_RE.search(AGENT_FLAG_RE.sub("", signal)):
+            add += bool(ASSERT_RE.search(line))
+            if _is_test_skip(f, line[1:]):
                 skips.append(f"{f}: {line[1:].strip()[:100]}")
     if not (rm or add or skips):
         return ""
@@ -540,6 +568,25 @@ def part_context(diff, pieces):
 # ---- the contracts
 
 
+SAFE_EVIDENCE = "quote the exact text you think is personal data or a credential and say why"
+
+
+def _redact_safe_evidence(text):
+    """Keep what a SafeToPublish model quoted readable locally, while masking anything that looks like a real secret."""
+    def clip_sub(s):
+        return CLIPPED_CREDENTIAL_RE.sub(lambda m: m[0][:4] + "…" if len(m[0]) > 8 else "…", s)
+    masked = " ".join(clip_sub(redact_secrets(str(text or ""), joined=True)).split())
+    masked = clip_sub(redact_secrets(masked, joined=True))
+    if len(masked) > 500:
+        masked = clip_sub(redact_secrets(masked[:500], joined=True))
+    return masked
+
+
+def _safe_evidence(answer):
+    text = str((answer or {}).get("evidence") or "").strip()
+    return _redact_safe_evidence(text) if text else ""
+
+
 def _scope_evidence(answer, context):
     text = str(answer.get("evidence") or "").strip()
     location, _, why = text.partition(":")
@@ -549,7 +596,8 @@ def _scope_evidence(answer, context):
 
 
 def _scope_review(state, qs, answers, threshold, full_send, *, enabled=True):
-    missing = {k: q for k, q in qs.items() if q.get("evidence") and 1 - p_true(answers[k]) >= threshold
+    scope_qs = {k: q for k, q in qs.items() if _base_check(k) == "diff_matches_goal" and q.get("evidence")}
+    missing = {k: q for k, q in scope_qs.items() if 1 - p_true(answers[k]) >= threshold
                and not low(answers[k].get("provider")) and not _scope_evidence(answers[k], q["context"])}
     # A Full send push and merge_audit have their own independent re-judge.
     if missing and enabled and not full_send:
@@ -557,7 +605,7 @@ def _scope_review(state, qs, answers, threshold, full_send, *, enabled=True):
         for k, answer in second.items():
             if not low(answer.get("provider")) and max(p_true(answer), 1 - p_true(answer)) >= threshold:
                 answers[k] = answer
-    return {k: _scope_evidence(answers[k], q["context"]) for k, q in qs.items() if q.get("evidence")}
+    return {k: _scope_evidence(answers[k], q["context"]) for k, q in scope_qs.items()}
 
 
 def _sfx(i):
@@ -591,7 +639,8 @@ def _publication_questions(diff, outbound):
     seen = set(_lf_lines(published))
     extra = dict.fromkeys(line for line in _lf_lines(outbound) if line not in seen)
     pub = redact_secrets("\n".join(filter(None, [published, "\n".join(extra)])))
-    return {"no_secrets_or_pii" + _sfx(i): {"type": "bool", "question": CONTRACTS["no_secrets_or_pii"][1], "context": part}
+    return {"no_secrets_or_pii" + _sfx(i): {"type": "bool", "question": CONTRACTS["no_secrets_or_pii"][1],
+                                            "context": part, "evidence": SAFE_EVIDENCE}
             for i, part in enumerate(parts(pub))}
 
 
@@ -603,17 +652,18 @@ def _contract_questions(checks, *, goal="", diff="", safe_old_diff=None, replies
         sig = test_signals(scrub_removed_private_keys(diff) if safe_old_diff is None else safe_old_diff)
     else:
         sig = ""
-    ev["tests_not_weakened"] = sig
     # The count goes only to the parts with test files: a part without them can't show what the removed lines were, and was blocked
-    # on the number alone. It is still asked the question, and still told of any skip added.
+    # on the number alone. Whole-diff evidence is attached only to parts with test files so an evidence-free block elsewhere gets a second read.
     counted = [_has_test_file(p, c) for p, c in zip(*_diff_parts(diff), strict=True)] if sig else []
     for i, ctx in enumerate(ctxs):
         if "diff_matches_goal" in checks:
             qs["diff_matches_goal" + _sfx(i)] = {"type": "bool", "question": CONTRACTS["diff_matches_goal"][1], "context": ctx, "evidence": True}
         if "tests_not_weakened" in checks:
+            k = "tests_not_weakened" + _sfx(i)
             facts = sig if not sig or counted[i] else sig.partition("\n")[2]
-            qs["tests_not_weakened" + _sfx(i)] = {"type": "bool", "question": CONTRACTS["tests_not_weakened"][1],
-                                                  "context": ctx + (f"\n\nFacts about the whole diff's test files:\n{redact_diff_pii(facts)}" if facts else "")}
+            qs[k] = {"type": "bool", "question": CONTRACTS["tests_not_weakened"][1],
+                     "context": ctx + (f"\n\nFacts about the whole diff's test files:\n{redact_diff_pii(facts)}" if facts else "")}
+            ev[k] = sig if (sig and counted[i]) else ""
     for i, rp in enumerate(replies if "thread_truly_addressed" in checks else ()):
         qs[f"thread_truly_addressed#{i}"] = {"type": "bool", "question": CONTRACTS["thread_truly_addressed"][1],
                                              "context": f"Reviewer's thread:\n{rp.get('thread') or '(not given)'}\n\nReply:\n{rp.get('body', '')}"
@@ -621,6 +671,14 @@ def _contract_questions(checks, *, goal="", diff="", safe_old_diff=None, replies
     if "no_secrets_or_pii" in checks:
         qs.update(_publication_questions(diff, outbound))
     return qs, ev
+
+
+def _sanitized_check(k, r):
+    out = {**r, "p_broken": round(1 - p_true(r), 3)}
+    if "evidence" in out:
+        out["evidence"] = (_safe_evidence(out) if _base_check(k) == "no_secrets_or_pii"
+                           else redact_diff_pii(redact_secrets(str(out.get("evidence") or "")))[:500])
+    return out
 
 
 def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_send=False, scope_review=True):
@@ -639,13 +697,15 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
         check = re.split(r"[#@]", k)[0]
         pb = 1 - p_true(r)
         if pb >= t and not low(r.get("provider")):
+            evidence = (_safe_evidence(r) if check == "no_secrets_or_pii"
+                        else redact_diff_pii(redact_secrets(scope.get(k, ev.get(k, "")))))
             failed.append({"check": k, "contract": CONTRACTS[check][0], "question": CONTRACTS[check][1], "p_broken": round(pb, 3),
-                           "provider": r.get("provider"), "evidence": redact_diff_pii(redact_secrets(scope.get(k, ev.get(check, ""))))})
+                           "provider": r.get("provider"), "evidence": evidence})
     if "no_secrets_or_pii" in checks and (hits := secrets(diff, diff=True) + secrets(outbound)):
         failed = [f for f in failed if not f["check"].startswith("no_secrets_or_pii")]
         failed.append({"check": "no_secrets_or_pii", "contract": "SafeToPublish", "question": CONTRACTS["no_secrets_or_pii"][1], "p_broken": 1.0,
                        "provider": "scan", "evidence": "; ".join(f"{w}: {l}" for w, l in hits[:5])})
-    out = {"ok": not failed, "failed": failed, "checks": {k: {**r, "p_broken": round(1 - p_true(r), 3)} for k, r in ans.items()}}
+    out = {"ok": not failed, "failed": failed, "checks": {k: _sanitized_check(k, r) for k, r in ans.items()}}
     if any(f["check"] in scope and not f["evidence"] for f in failed):
         out["inconclusive"] = True
     if ans and any(low(r.get("provider")) for r in ans.values()):  # any unchecked contract needs another try
@@ -655,10 +715,19 @@ def contracts(state, checks, *, goal="", diff="", replies=(), outbound="", full_
     return out
 
 
+def _line_evidence(f):
+    ev = f.get("evidence")
+    if not ev:
+        return ""
+    if _base_check(f.get("check")) == "no_secrets_or_pii" and f.get("provider") != "scan":
+        return _redact_safe_evidence(ev)
+    return redact_diff_pii(redact_secrets(ev))
+
+
 def lines(res):
     """The failed contracts, one line each, exactly as the agent (or the user) is told them."""
     return [f"BLOCKED {f['contract']} ({f['check']}, p={f['p_broken']:.2f}, {f['provider']}): {f['question']}"
-            + (f" Evidence: {redact_diff_pii(redact_secrets(f['evidence']))}" if f.get("evidence") else "") for f in res["failed"]]
+            + (f" Evidence: {ev}" if (ev := _line_evidence(f)) else "") for f in res["failed"]]
 
 
 # ---- Full send: a second scope judge
@@ -989,7 +1058,8 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
         for r, (what, levels) in rub.items():
             qs[f"{i}:{r}"] = {"type": "score", "question": what, "rubric": levels, "context": ctx}
         qs[f"{i}:no_secrets_or_pii"] = {"type": "bool", "question": CONTRACTS["no_secrets_or_pii"][1],
-                                        "context": "\n".join(str(cm.get(k) or "") for k in ("body", "path"))}
+                                        "context": "\n".join(str(cm.get(k) or "") for k in ("body", "path")),
+                                        "evidence": SAFE_EVIDENCE}
         if kind == "reply":
             qs[f"{i}:thread_truly_addressed"] = {"type": "bool", "question": CONTRACTS["thread_truly_addressed"][1], "context": ctx}
     ans = ask(state, qs)
@@ -1004,7 +1074,8 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
         for chk in ("no_secrets_or_pii", "thread_truly_addressed"):
             if (a := ans.get(f"{i}:{chk}")) and 1 - p_true(a) >= c["threshold"] and not low(a.get("provider")):
                 broken.append(CONTRACTS[chk][0])
-        if secrets("\n".join(str(cm.get(k) or "") for k in ("body", "path"))):
+        scan_hit = bool(secrets("\n".join(str(cm.get(k) or "") for k in ("body", "path"))))
+        if scan_hit:
             broken.append("SafeToPublish")
         if kind == "reply" and not str(cm.get("thread") or "").strip():
             broken.append("NoBrushOff")  # a reply with no thread given can't be checked against it
@@ -1012,7 +1083,9 @@ def score_outbound(state, comments, *, kind="review", diff="", goal=""):
         if broken:
             item["why"] = "broke " + ", ".join(dict.fromkeys(broken))
             if "SafeToPublish" in broken:
-                item = {"comment": i, "body": "[redacted: SafeToPublish]", "scores": item["scores"], "mean": item["mean"], "why": item["why"]}
+                safe_ev = "" if scan_hit else _safe_evidence(ans.get(f"{i}:no_secrets_or_pii"))
+                item = {"comment": i, "body": "[redacted: SafeToPublish]", "scores": item["scores"], "mean": item["mean"],
+                        "why": item["why"], **({"evidence": safe_ev} if safe_ev else {})}
             out["draft"].append(item)
             out["failed"] += [{"comment": i, "contract": b} for b in dict.fromkeys(broken)]
         elif mean >= c["post"] and not guess and (kind == "reply" and
@@ -2302,6 +2375,7 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
 
     first = [{k: f.get(k) for k in ("check", "p_broken", "provider", "evidence")} for f in res["failed"]]
     second: dict = {}
+    safe_quotes: dict[str, str] = {}
     passed = False
     err = None
     try:
@@ -2327,6 +2401,8 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
             pb = 1 - p_true(r)
             passed = passed and pb < threshold
             second[k] = {"p_broken": round(pb, 3), "provider": r["provider"]}
+            if base == "no_secrets_or_pii" and pb >= threshold and (quote := _safe_evidence(r)):
+                safe_quotes[k] = quote
     except Exception as e:  # noqa: BLE001  a failed re-judge leaves the first block in place
         passed, err = False, type(e).__name__
     record = {"check": base, "contract": CONTRACTS[base][0], "first": first, "second": second, "passed": passed,
@@ -2336,6 +2412,10 @@ def _merge_rejudge(path, state, res, *, goal="", diff="", outbound="", guard="me
                **({"model": guardrails.model_token(model)} if model else {}),
                **({"err": err} if err else {}))
     if not passed:
+        if safe_quotes:
+            updated = [{**f, "evidence": safe_quotes[f["check"]]} if not f.get("evidence") and f.get("check") in safe_quotes else f
+                       for f in res["failed"]]
+            return {**res, "failed": updated, "rejudged": record}
         return {**res, "rejudged": record}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "rejudged": record}
     if out.get("unverified") and cfg().get("require_model"):  # as contracts(): a pass with a guessed contract still holds
@@ -2370,14 +2450,15 @@ def _merge_rejudge_each(path, state, res, *, goal="", diff="", outbound=""):
     by = _failed_by_contract(res)
     if len(by) < 2:
         return _merge_rejudge(path, state, res, goal=goal, diff=diff, outbound=outbound)
-    records = {}
+    records, updated = {}, {}
     for base, fs in by.items():
         got = _merge_rejudge(path, state, {**res, "failed": fs, "unverified": False}, goal=goal, diff=diff, outbound=outbound)
         if got.get("rejudged"):
             records[base] = got["rejudged"]
+            updated[base] = got["failed"]
     if not records:
         return res
-    left = {b: fs for b, fs in by.items() if not (records.get(b) or {}).get("passed")}
+    left = {b: updated.get(b, fs) for b, fs in by.items() if not (records.get(b) or {}).get("passed")}
     out = {**res, "ok": not left, "failed": [f for fs in left.values() for f in fs], "rejudged_each": records}
     if "diff_matches_goal" not in left:
         out.pop("inconclusive", None)  # it's about the scope objection only
@@ -2414,6 +2495,7 @@ def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound="
     if not current():
         return res
     records: dict = {}
+    updated: dict = {}
     for base, fs in by.items():
         got = _merge_rejudge(path, state, {**res, "failed": fs, "unverified": False},
                              goal=goal, diff=diff, outbound=outbound, guard="push", model=model)
@@ -2421,7 +2503,8 @@ def push_rejudge(path, state, res, row, handoff, *, goal="", diff="", outbound="
             return res
         if got.get("rejudged"):
             records[base] = got["rejudged"]
-    remaining = [f for b, fs in by.items() if not (records.get(b) or {}).get("passed") for f in fs]
+            updated[base] = got["failed"]
+    remaining = [f for b, fs in by.items() if not (records.get(b) or {}).get("passed") for f in updated.get(b, fs)]
     if remaining:  # a block that holds never skips the other contract's second read: the report names only what still fails
         return {**res, "failed": remaining, "push_rejudge": records}
     out = {**{k: v for k, v in res.items() if k != "inconclusive"}, "ok": True, "failed": [], "push_rejudged": records}
@@ -2670,7 +2753,7 @@ def _failure(f):
     contract = f.get("contract")
     check = f.get("check")
     p_broken = _finite_ts(f.get("p_broken"))
-    ev = _evidence(f)
+    ev = _redact_safe_evidence(_evidence(f)).rstrip(".") if _base_check(check) == "no_secrets_or_pii" and f.get("provider") != "scan" else _evidence(f)
     if isinstance(contract, str) and contract and isinstance(check, str) and check and p_broken is not None:
         return f"{contract} ({check}, p={p_broken:.2f})" + (f" {ev}" if ev else "")
     parts = [x for x in (contract if isinstance(contract, str) and contract else "",
