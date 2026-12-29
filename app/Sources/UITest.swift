@@ -1070,6 +1070,11 @@ final class UITestServer {
                                       subtitle: nil, reply: false, id: "\(round == nil ? "brief" : "round"):\(slot)",
                                       pingKind: kind, roundMeta: round, openChat: round == nil)
                 done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
+            case "olderHeld":  // --key K: that open question, as an app from before the interrupt rule left it when it held its banner overnight; then the morning's flush
+                guard let i = app.greenlight.questions.lastIndex(where: { $0.key == req["key"] as? String && $0.answer == nil }) else { return done(["ok": false, "error": "no open question with that key"]) }
+                app.greenlight.questions[i].awayHeldAt = app.greenlight.awayClock().addingTimeInterval(-86_400)
+                _ = app.greenlight.flushAwayHeld()
+                done(["ok": true])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)

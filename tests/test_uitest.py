@@ -3439,7 +3439,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     """#650: 'All clear until …' in Glance and Center's top bar, menu bar mark semantics, promise-breaker banner reason,
     and light/dark Glance screenshots across clear, round pending, and banner waiting states."""
     run = uuid.uuid4().hex[:6]
-    keys = tuple(f"@clear-uitest-{n}-{run}" for n in ("d1", "d2", "ci"))
+    keys = tuple(f"@clear-uitest-{n}-{run}" for n in ("d1", "d2", "ci", "now"))
 
     def line(ev: dict) -> None:
         with open(ui1.home / "outbox.jsonl", "a") as f:
@@ -3519,9 +3519,31 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         shoot_glance("round")
         assert ui1.action("setAppearance", to="system")["ok"]
 
-        # 3. Banner waiting state: a question in silence, then its host says two workspaces are stuck behind it
+        # 3. Banner waiting state: always-interrupt CI outage explains why it couldn't wait, lights needs-you mark
         ui1.action("lastBanner", clear=True)
-        rec = put("clear-ci: CI outage on main?", keys[2], "ci-outage", "banner")
+        put("clear-ci: CI outage on main?", keys[2], "ci-outage", "banner")
+        # an app from before this rule held it overnight: that one still notifies in the morning, without a mark from its host
+        wait_state(ui1, lambda _s: ui1.action("olderHeld", key=keys[2])["ok"], "the question an older app held", timeout=20)
+        wait_state(ui1, lambda _s: (b := ui1.action("lastBanner")["info"]) and b.get("pingKind") == "ci-outage",
+                   "ci-outage banner with promise-breaker subtitle", timeout=20)
+        b = ui1.action("lastBanner")["info"]
+        assert b.get("subtitle") == "Couldn’t wait: CI outage (always interrupts)", b
+        wait_state(ui1, lambda s: s.get("deskStatus", {}).get("state") == "banner" and s.get("menuBarMark") == "needs",
+                   "banner waiting desk status and needs-you menu bar mark", timeout=10)
+        st = ui1.state()
+        assert st["menuBarCount"] == 1 and st["deskStatus"]["line"] == "Needs you · CI outage", st
+        wait_deskline('.bar button.deskline[data-state="banner"]', "t === 'Needs you · CI outage'")
+        # Real user click on Center's top bar banner button opens Decision Queue with the promise-breaker reason visible
+        assert ui1.native_click("dashboard", ".bar button.deskline[data-state=\"banner\"]")["ok"]
+        ui1.wait_for("dashboard", "ui.dq.open && (document.querySelector('#dq [data-banner-reason=\"true\"]')?.textContent || '') === 'Couldn’t wait: CI outage (always interrupts)'",
+                     timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        cli("resolve", keys[2], "uitest done")
+        wait_state(ui1, lambda s: s["menuBarCount"] == 0, "the older question closed", timeout=20)
+
+        # 4. The same wait, as a host sends it now: a question in silence, then its host says two workspaces are stuck behind it
+        ui1.action("lastBanner", clear=True)
+        rec = put("clear-now: CI outage on main?", keys[3], "ci-outage", "banner")
         wait_state(ui1, lambda s: s["menuBarCount"] == 1 and s["menuBarMark"] == "needs", "the silent question's needs-you mark", timeout=20)
         time.sleep(0.5)
         assert ui1.action("lastBanner")["info"] is None, "a question notified before its host said it can't wait"
@@ -3556,7 +3578,7 @@ def verify_all_clear_until(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                 with contextlib.suppress(Exception):
                     line({"resolve": k, "why": "uitest done"})
         with contextlib.suppress(Exception):
-            ui1.wait_for("dashboard", "(() => { const all = JSON.stringify(dqItems()); return !['clear-d1', 'clear-d2', 'clear-ci'].some(t => all.includes(t)); })()",
+            ui1.wait_for("dashboard", "(() => { const all = JSON.stringify(dqItems()); return !['clear-d1', 'clear-d2', 'clear-ci', 'clear-now'].some(t => all.includes(t)); })()",
                          timeout=20)
         ui1.action("deskRound", reset=True)
         ui1.action("awayClock", reset=True, clearBanner=True)

@@ -3158,6 +3158,8 @@ function wsMenu(e, ws, w, into){
   }
   let g = goal(); c.append(g);
   if (tags.length) c.append(el("div", "tags", tags));
+  const noMerge = mergeFail(w);
+  if (noMerge) c.append(h("div", {class: "cskip"}, h("div", {class: "csh"}, g16("alert"), h("span", null, "Didn't merge")), h("div", {class: "cswhy"}, noMerge)));
   if (w.cleanup_skip?.reason) {
     const cs = w.cleanup_skip, box = el("div", "cskip");
     box.append(h("div", {class: "csh"}, g16("alert"), h("span", null, "Cleanup skipped")), h("div", {class: "cswhy"}, cs.reason));
@@ -3425,7 +3427,12 @@ function readyDone(o){
   else box.replaceChildren(I.check(), h("span", null, h("b", null, `${o.ref} is ready for review`), h("small", null, "Out of draft")));
 }
 function mergeDone(o){
-  if (o.op === "auto-merge" && !o.error) return;  // the board says so
+  if (o.op === "auto-merge") {  // merged: the board says so. Not merged: its row and card say so until its MR moves on, over nothing you're typing in
+    if (!o.error) return;
+    mergeNo = Object.fromEntries([...Object.entries(mergeNo).filter(([p]) => p !== o.path), [o.path, {sha: wsInfo(o.path)?.mr?.sha || "", error: String(o.error).slice(0, 300)}]].slice(-50));
+    save(); render(); cardSync(o.path);
+    return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: `Didn't merge ${wsName(o.path)}`, body: o.error});
+  }
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st");
   if (!box) return o.error ? askLater({icon: "warn", title: `Didn't merge ${wsName(o.path)}`, text: o.error, cancel: false}) : toast(`Merged ${o.ref} into ${o.target}`);
   box.className = "mg " + (o.error ? "no" : "ok");
@@ -4406,7 +4413,7 @@ function renderSide(){
   };
   const prior = new Map([...$("tree").querySelectorAll(".ws")].map(r => [r.dataset.k, r]));
   const wsRow = (ws, w) => {
-    const bd = w && badge(w), bell = wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell));
+    const bd = w && badge(w), noMerge = mergeFail(w), bell = !!noMerge || wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell));
     const menuForRow = e => { e.preventDefault(); wsMenu(e, ws, w) };
     // Host rows get extra controls below. For workspace rows, only rebuild when
     // visible data changes, but always give the menu the latest action targets.
@@ -5144,7 +5151,7 @@ const ser = n => n.classList.contains("pane")
 let saveT, lastSaved = "";
 const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, lookBase, skinHist, acct: acctCfg,
   tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined,
-    ...(x.focus ? {focus: x.focus.session} : {}), ...(x.r.classList.contains("zoom") ? {zoom: true} : {}), tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
+    ...(x.focus ? {focus: x.focus.session} : {}), ...(x.r.classList.contains("zoom") ? {zoom: true} : {}), tree: ser(x.r.firstElementChild)})), autoDone, mergeNo});  // shut: a closed window's fold goes with it
 const snap = () => JSON.stringify(snapObj());
 function flushSave(){
   clearTimeout(saveT); saveT = 0;
@@ -5189,7 +5196,7 @@ function restore(st){
   try {
     if (st?.side && st.side !== 240) { sideW = st.side;  // ponytail: 240 was the old default; drop this once saved layouts have moved on
       $("side").style.width = sideW + "px" }
-    (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; hostOrder = Array.isArray(st?.hostOrder) ? st.hostOrder.filter(h => typeof h === "string") : []; autoDone = st?.autoDone || [];
+    (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; hostOrder = Array.isArray(st?.hostOrder) ? st.hostOrder.filter(h => typeof h === "string") : []; autoDone = st?.autoDone || []; mergeNo = st?.mergeNo && typeof st.mergeNo === "object" ? st.mergeNo : {};
     if (!treesIn && ONLY?.length === 1 && st?.acct && typeof st.acct === "object") acctCfg = st.acct;  // its look and host before the trees come
     // yours as {lights, skin, skinLight, lookBase}; o: a saved layout or one of its Undo steps. Older ones kept the whole look (worn, not saved), the oldest only your edits over the repo's
     const pair = o => ({dark: skinOk(o?.dark), light: skinOk(o?.light)});
@@ -7131,6 +7138,8 @@ window.term = {
 let MAIN = q.get("main") === "1";
 const DEV = q.get("dev") || "";
 let autoDone = [];  // "path|kind|sha" tried; saved with the layout
+let mergeNo = {};  // path → {sha, error}: an auto-run's merge that failed, on the head it tried; saved with the layout, since no head is tried twice
+const mergeFail = w => { const f = w?.mr?.state === "opened" && Object.hasOwn(mergeNo, w.path) && mergeNo[w.path]; return f && f.sha === (w.mr.sha || "") ? String(f.error) : "" };
 const AUTO_NAME = {ci: () => "Fix CI", conflicts: () => "Fix conflicts", review: () => "Review", threads: x => `Resolve ${x.n} thread${x.n > 1 ? "s" : ""}`};
 const tabBusy = t => paneOf(t).some(p => Date.now() - (p.out || 0) < 5000);  // output in the last 5s: Claude Code's TUI animates its spinner while it works, tool calls included, and goes quiet when idle (its title doesn't change). ponytail: a pane tailing a log reads busy
 function autoRun(){

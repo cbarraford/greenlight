@@ -4109,12 +4109,27 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent), "Merged !7 into main", "a toast, not a dialog");
   assert.ok(await page.$eval("#dlg", d => d.hidden));
   await page.evaluate(() => { $("toast").hidden = true });
-  // nothing pops up outside the page for these, so each failure has to show in it: an auto-run's merge, and one you started after auto-run tried the same workspace
-  for (const op of ["auto-merge", "merge"]) {
-    await page.evaluate(op => term.tree({op, path: "/w/ar", error: `${op}: conflicts with main`}), op);
-    await page.waitForFunction(op => !$("dlg").hidden && $("dlg").textContent.includes(`${op}: conflicts with main`), op);
-    await page.keyboard.press("Escape"); await page.waitForSelector("#dlg[hidden]", {state: "attached"});
-  }
+  await page.evaluate(t => term.workspaces(t), w([], "none", "s2"));
+  await page.evaluate(() => term.tree({op: "auto-merge", path: "/w/ar", error: "conflicts with main"}));
+  const no = (await posts(page, "notify")).pop(); assert.deepEqual([no.kind, no.title, no.body], ["auto-merge", "Didn't merge ar", "conflicts with main"], "a merge that fails is told");
+  assert.deepEqual(await page.evaluate(() => [$("dlg").hidden, $("toast").hidden]), [true, true], "a notification, not a dialog or a toast");
+  // the Mac app only logs that post, so the page has to show it: a bell on the workspace's row, and why on its card
+  const rowBell = pg => pg.locator('#tree .ws[data-k="w/w/ar"] .l1 svg[data-icon="bell"]').count();
+  const why = async pg => { await pg.locator('#tree .ws[data-k="w/w/ar"]').click({button: "right"});
+    const t = await pg.$$eval("#card .cskip", x => x.map(e => e.textContent)); await pg.keyboard.press("Escape"); return t };
+  assert.equal(await rowBell(page), 1, "its row has a bell");
+  assert.deepEqual(await why(page), ["Didn't mergeconflicts with main"], "its card says why");
+  const later = await boot(page.context().browser(), await page.evaluate(() => snapObj()), "", w([], "none", "s2"));
+  assert.deepEqual([await rowBell(later), await why(later)], [1, ["Didn't mergeconflicts with main"]], "a restart keeps it: that head isn't tried again");
+  assert.deepEqual(later._errs, []); await later.close();
+  await page.evaluate(t => term.workspaces(t), merged);
+  assert.deepEqual([await rowBell(page), await why(page)], [0, []], "merged after all: gone");
+  await page.evaluate(t => term.workspaces(t), w([], "none", "s3"));
+  assert.deepEqual([await rowBell(page), await why(page)], [0, []], "a new head: gone");
+  // one you started, after auto-run tried the same workspace: you're waiting on it, so it answers in a dialog
+  await page.evaluate(() => term.tree({op: "merge", path: "/w/ar", error: "conflicts with main"}));
+  await page.waitForFunction(() => !$("dlg").hidden && $("dlg").textContent.includes("conflicts with main"));
+  await page.keyboard.press("Escape"); await page.waitForSelector("#dlg[hidden]", {state: "attached"});
   assert.deepEqual((await lastSave(page)).autoDone, ["/w/ar|ci|s1", "/w/ar|merge|s2"]);
 }, "?main=1");
 
