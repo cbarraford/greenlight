@@ -5324,6 +5324,8 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
       resizing: document.body.classList.contains("fsedge"),
     };
   });
+  // A jump scrolls the log to its off card, which can leave the strip under the panel's bar (wide fonts, weekday labels): scroll back before a drag
+  const stripInView = () => page.$eval(".fspb", e => { e.scrollTop = 0 });
   const s0 = await state();
   assert.equal(await page.$eval("#fs-brush", e => getComputedStyle(e).cursor), "grab", "brush body should show grab cursor");
   assert.equal(await page.$eval("#fs-brush-l", e => getComputedStyle(e).cursor), "ew-resize", "left handle should show ew-resize cursor");
@@ -5484,6 +5486,7 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   assert.ok(afterOutOff.pressed.length === 1 && afterOutOff.w1 >= now - 10, "jumping to an out-of-range fleet off card should clear the custom range");
   assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("fsoff")), "jumping to fleet off card should focus the off card");
   // Widen left edge (still pinned at now, so recent fleet off card is inside custom range) and verify jumping keeps it
+  await stripInView();
   const lOff = await state();
   await page.mouse.move(lOff.bl.x + lOff.bl.width / 2, lOff.bl.y + lOff.bl.height / 2);
   await page.mouse.down();
@@ -5512,6 +5515,7 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
 
   // 7. Mid-drag view switch cancels active drag cleanly (no leaked body class or range mutation)
   await page.evaluate(s => mc.update({...s, ts: 26}), s);
+  await stripInView();
   const preCancel = await state();
   await page.mouse.move(preCancel.br.x + preCancel.br.width / 2, preCancel.br.y + preCancel.br.height / 2);
   await page.mouse.down();
