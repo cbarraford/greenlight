@@ -1238,6 +1238,78 @@ def test_round2_regressions_parked_conflict_limit_open_question_clear_legacy_for
     assert "local commits changed" in out[0] and not launched, out
 
 
+def test_round3_regressions_fullsend_parked_verify_dirty_push_forks_and_peer_left(signed_in_agents, branch, gl_home, monkeypatch):
+    """Cover Round 3 review findings: Full send parked verified@P stays parked when open_question + clean commit flip sig(),
+    dirty/diverged push forks at verified@P clear on reset (both legacy and new-style), and _peer_left_keys uses fork_entry."""
+    import fullsend
+
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    ws_state.observe(r)
+    now = int(time.time())
+
+    # 1. Full send row parked on an ordinary verified@P fork stays parked when open_question + clean local commit flip sig()
+    fullsend.set_member(str(branch), "v", "v", True, wid=r["id"], branch="feat")
+    _commit_ahead(branch, "a.py")
+    local_sha = _git(branch, "rev-parse", "HEAD")
+    greenlight.remember_ask(r["id"], "Which option should I pick?", now * 1000)
+    card = ws_state.load("v")
+    card["dispatches"] = [
+        {"ts": now - 600, "agent": "claude", "step": "verified", "sig": f"verified@{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "verify", "pending": False},
+    ]
+    card["forks"] = {
+        f"verified@{pr_sha}": {"choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "ping_key": "@stuck:v:ver", "ts": now + 10},
+    }
+    ws_state.save(card)
+    rec_ver = {"key": "@stuck:v:ver", "ts": now + 10, "step": "verified", "sha": pr_sha}
+    assert orchestrate.sig(r) == f"verified-push@{local_sha}:{pr_sha}"
+    assert orchestrate.parked(r, {"v": ws_state.load("v")}, [rec_ver])
+    assert greenlight._held_stuck_agent(r, ws_state.load("v"), [rec_ver])
+    assert greenlight.stuck_moot("@stuck:v:ver", rec_ver, r, ws_state.load("v")) == ""
+    act_parked = orchestrate.plan([r], {}, judge=False)[0]
+    assert act_parked["do"] != "dispatch", act_parked
+
+    # 2. _peer_left_keys honors a linked peer's "leave it" at verified-push@L:P even after open_question clears
+    greenlight.remember_ask(r["id"], None, now * 1000)
+    card = ws_state.load("v")
+    push_key = f"verified-push@{local_sha}:{pr_sha}"
+    card["forks"] = {
+        push_key: {"choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ping_key": "@stuck:v:pl", "ts": now + 10},
+    }
+    ws_state.save(card)
+    assert orchestrate.sig(r) == f"verified@{pr_sha}"
+    assert orchestrate._peer_left_keys(ws_state.load("v"), r, f"threads@{pr_sha}", True) == [push_key]
+
+    # 3. Stuck-push fork saved at verified@P while dirty clears once reset to P (both legacy role=push AND new verified-push@)
+    fullsend.set_member(str(branch), "v", "v", False)
+    for dispatch_sig in (f"verified@{pr_sha}", push_key):
+        _git(branch, "reset", "-q", "--hard", local_sha)
+        (branch / "scripts" / "tool.py").write_text("x = 99\n")  # ahead + tracked edit -> sig() is verified@P
+        card = ws_state.load("v")
+        card["dispatches"] = [
+            {"ts": now - 600, "agent": "agy", "step": "verified", "sig": dispatch_sig, "sha": pr_sha, "mr_iid": 1, "role": "push", "pending": False},
+        ]
+        card["forks"] = {}
+        ws_state.save(card)
+        with mock.patch.object(orchestrate, "decide_choice", return_value={"choice": orchestrate.FORK[-1], "confidence": 0.1, "provider": "haiku"}):
+            act_dirty = orchestrate.plan([r], {}, judge=True)[0]
+        assert act_dirty["do"] == "fork" and act_dirty["sig"] == f"verified@{pr_sha}", (dispatch_sig, act_dirty)
+        saved = ws_state.load("v")["forks"][f"verified@{pr_sha}"]
+        assert saved.get("push_fork") is True and not saved.get("for_verify"), (dispatch_sig, saved)
+        saved["done"] = True
+        saved["ping_key"] = "@stuck:v:dp"
+        ws_state.save({**ws_state.load("v"), "forks": {f"verified@{pr_sha}": saved}})
+        rec_dp = {"key": "@stuck:v:dp", "ts": now, "step": "verified", "sha": pr_sha}
+        assert greenlight.stuck_moot("@stuck:v:dp", rec_dp, r, ws_state.load("v")) == ""
+        # Drop the commit and tracked edit -> reset to pr_sha -> push fork clears and real verifier dispatches
+        _git(branch, "reset", "-q", "--hard", pr_sha)
+        assert greenlight.stuck_moot("@stuck:v:dp", rec_dp, r, ws_state.load("v"))
+        assert not orchestrate.parked(r, {"v": ws_state.load("v")}, [rec_dp])
+        act_after = orchestrate.plan([r], {}, judge=True)[0]
+        assert act_after["do"] == "dispatch" and act_after["sig"] == f"verified@{pr_sha}", (dispatch_sig, act_after)
+
+
 def test_verified_dispatch_under_hold_still_pushes_first(signed_in_agents, branch, gl_home, monkeypatch):
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude"])
     r = {**_row(branch), "goal": "Merge #1: tool (hold)"}
