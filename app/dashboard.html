@@ -2407,7 +2407,7 @@ function lift(p, questions){
   const a = ui.ansd[p.name], mine = a && askedHere(a, p), back = mine && ANS_BACK.includes(a.state);
   if (mine && !back && !(NEXT.k === wsKey(p) && (asking(p) || chatOn(p)))) return Object.assign({}, p, {state: a.state === "working" ? "working" : "queued", was: p.state, why: ansSay(a), action: ansSay(a), asked: null,
     answering: a, agent: {...p.agent, state: a.state === "working" ? "working" : "none"}});  // its question is answered: never "needs you" again from an older frame
-  const qs = arr(questions.get(p.name)).filter(q => pingFor(q, p)), q = qs.find(q => !pingOut(q)) || qs.length < 2 && qs[0] || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
+  const q = questions.get(p.name)?.find(q => pingFor(q, p)) || (back && a.state === "failed" ? ansQ(a, p.name) : null);  // cleanup pings keep done pucks on the shelf with their cleanup_skip badge
   const l = q ? Object.assign({}, p, {state: "needs", was: p.state, why: "greenlight asked: " + String(q.text).split("\n")[0], asked: q}) : p;
   return back ? {...l, answerErr: a} : l;
 }
@@ -2437,15 +2437,15 @@ function pingHeard(q, state){  // false: it's about an earlier asking of a quest
 }
 function ansStart(q, text){  // the click: within this frame, not after a round trip
   pingHeard(q, "sending");
-  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, ts: q.ts, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
+  for (const n of arr(q.ws)) ui.ansd[n] = {id: q.id, q: q.text, options: q.options, text, host: q.host, primary: q.primary, state: "sending", at: Date.now(), was: ansPuck(n, q)?.agent?.state};
   relift(); render();
 }
-const ansQ = (a, name) => ({id: a.id, ts: a.ts, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
+const ansQ = (a, name) => ({id: a.id, text: a.q, options: a.options, ws: [name], host: a.host, primary: a.primary});  // the question an answer on its way answered
 function ansPost(q, text){ ansStart(q, text); post({cmd: "answerPing", id: q.id, text}) }
 function ansSettle(questions){  // before the rows lift: what the latest frame and bell say about each answer on its way
   for (const [n, a] of Object.entries(ui.ansd)) {
     const p = ansPuck(n, a), qs = questions.get(n) || [], inBell = qs.some(q => q.id === a.id);
-    if (!p || qs.some(q => q.id !== a.id || q.ts > a.ts) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
+    if (!p || qs.some(q => q.id !== a.id) || Date.now() - a.at > ANS_HOLD) { delete ui.ansd[n]; continue }  // gone, or a new question (one asked again too): it shows
     if (a.state === "stale") continue;
     if (a.state === "failed") { if (inBell) a.inBell = true; else if (a.inBell) delete ui.ansd[n]; continue }  // dismissed or resolved since
     if (p.agent?.state === "working" && a.was !== "working" && a.state !== "sending") a.state = "working";
@@ -2484,7 +2484,7 @@ function relift(){
     const q = sm.get(p.name); if (q && fsTwin(p) !== fsTwin(q)) dup.add(p.name); else if (!q || fsStand(p) > fsStand(q)) sm.set(p.name, p);
   }  // a name is its workspace's best copy: the one its row shows
   for (const w of arr(ui.raw.trees)) if (w && w.path && !tm.has(w.path)) tm.set(w.path, w.project || "");
-  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup;
+  ui.rawPuckMap = rm; ui.puckMap = sm; ui.rawPuckByKey = rbk; ui.puckByKey = sbk; ui.treeRepoByPath = tm; ui.dupNames = dup; nextWatch();
 }
 function sayOf(p){ return p.asked ? p.why : p.action || p.why }
 function bellSvg(px, fill){ return icon(fill ? "bell-fill" : "bell", px, "") }  // the inbox bell; filled while questions wait
@@ -7162,7 +7162,7 @@ const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st &&
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
   const a = p.agent, k = wsKey(p), st = ui.ask[k], key = askKey(p);
-  if (st && st.chat && !p.answering && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
+  if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && !(Date.now() - st.sentAt < ANS_HOLD)) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
@@ -7210,7 +7210,7 @@ function sendAnswer(p0, text, said, batch, shown, pick){  // said: in a chat, th
   const ap = !ui.page && answeringPuck(), p = ap && wsKey(ap) === k ? ap : null;  // the answer sheet (from a hex's card, a row or an agent card): its hex or row leaves with it
   if (p && !said) act(p, "The answer didn't send");  // a chat keeps the sheet and its hex: the reply comes back here
   post({cmd: "answer", name, ...onHost({_runHost: st.host}), text: batch ? JSON.stringify({answers: batch}) : text, ...(said && {chat: true}), ...(batch && {batch: true}), ...(pick && {pick: true})});  // pick: the host refuses it once the menu is gone
-  if (p && !said && NEXT.k !== k) moveOn(p, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
+  if (p && !said) moveOn(p, batch ? nAns(batch.length) : `“${short(shown || text, 60)}”`);
   render();
   return true;
 }
@@ -7499,7 +7499,7 @@ function answerSheet(){
   return h("div", {class:"sheetbg", onclick: e => e.target === e.currentTarget && closeAnswer()},
     h("div", {class:"sheet", role:"dialog", "aria-label":`${trustSheet(p) ? "Trust prompt" : ping ? "Answer greenlight" : "Answer the agent"} on ${mrTitle(p)}`, onkeydown: answerKeys},
       h("div", {class:"shd"}, h("h2", {id:"ahead", tabindex:"-1", style:"flex-grow:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;outline:0"}, mrTitle(p)),
-        nx && waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
+        waiting > 1 ? h("span", {class:"awaitn"}, `${waiting} waiting`) : null,
         nx ? h("button", {class:"btn ico", id:"anext", "aria-label":`Next agent that needs you: ${mrTitle(nx)}`, title:"Next agent that needs you (J)",
           onclick: () => { fsForget(p.name); focusAnswer(nx); render(); document.getElementById("ahead")?.focus() }}, icon("chevron-down", 14)) : null,
         p.path ? h("button", {class:"btn sm", id:"ajump", title: basementTip(p), onclick: () => { closeAnswer(); toBasement(p) }}, icon("terminal", 12), "Jump") : null,
@@ -10042,7 +10042,7 @@ function twinsOn(p){  // every copy of its workspace on the board
 const copiesOf = p => { const w = fsWorker(p); return [w, ...twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && !isParked(q))] };  // its workspace, whole: the copy a send goes to, then the others not parked
 const parkedOf = p => { const w = fsWorker(p); return twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && isParked(q)) };
 const asksOf = p => copiesOf(p).flatMap(opens).concat(parkedOf(p).flatMap(q => { const xs = pingsOf(q); return xs.length && trustSheet(q) ? opens(q) : xs }));  // a workspace goes, or is offered, only when none of its copies asks. A parked one's agent can wait; Greenlight's question about it can't
-const broken = p => copiesOf(p).some(q => fsNeeds(q) && !opens(q).length);  // needs you, with nothing to answer
+const broken = p => copiesOf(p).some(q => (fsNeeds(q) || ui.rawPuckByKey?.get(wsKey(q))?.state === "crashed") && !opens(q).length);  // needs you, with nothing to answer. An answer on its way hides a crash
 const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
 const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
 const nowOf = ps => ps.map(p => ui.puckByKey?.get(wsKey(p))).filter(Boolean);  // as the board has them now. One that left isn't sent: another repo's can have its name
@@ -10131,15 +10131,18 @@ function nextTok(){  // before its sheet draws: which of its open questions that
   const on = nextOpen(NEXT).filter(x => wsKey(x.p) === NEXT.k && x.tok), own = on.filter(x => !x.out), cur = on.find(x => x.tok === NEXT.tok && !(x.id && x.out));
   const x = own.find(x => !x.id) || cur || own[0]; if (x && x.tok !== NEXT.tok) { NEXT.tok = x.tok; ui.answerAt = Date.now() }
 }
+function nextWatch(){  // at every frame, drawn or not: a page or a pause can hide the one that shows a crash
+  if (!NEXT.seen) return;
+  for (const p of nextLive()) nextSaw(asksOf(p), NEXT.seen);
+  for (const s of NEXT.seen.values()) if (!s.id) {  // each agent that asked. A crash, or its host gone, before its answer is in loses the question, though it's back at work by the next scan
+    const r = ui.rawPuckByKey?.get(s.copy);
+    if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
+    else if ((r?.state ?? "crashed") === "crashed" && !s.told) s.bad = true;
+  }
+}
 function sendNextDrop(){  // after each draw
   if (!NEXT.k || NEXT.busy) return;
   const was = NEXT, {k, tw, seen} = was, o = {...was.o, at: null}, it = ui.puckByKey?.get(k);
-  for (const p of nextLive()) nextSaw(asksOf(p), seen);
-  for (const s of seen.values()) if (!s.id) {  // each agent that asked. A crash before its answer is in loses the question, though it's back at work by the next scan
-    const r = ui.rawPuckByKey?.get(s.copy);
-    if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
-    else if (r?.state === "crashed" && !s.told) s.bad = true;
-  }
   const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
   if (sheetOn(k)) {
     was.wait = false;  // its sheet is up, whoever opened it: closing that is an answer
@@ -11360,7 +11363,7 @@ window.mc = {
     dqDelivered(r.id, String(r.state));  // the queue's row and round count, workspaces or none
     for (const n of arr(r.ws).map(String)) {
       const a = ui.ansd[n], keep = a && a.id === r.id && a.state === "working" && ["sent", "done"].includes(r.state);  // never back from what a frame showed
-      ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, ts: r.ts ?? a?.ts, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
+      ui.ansd[n] = {...(a && a.id === r.id ? a : {at: Date.now(), was: ui.rawPuckMap?.get(n)?.agent?.state}), id: r.id, q: String(r.q || ""), text: String(r.text || ""), options: arr(r.options).map(String),
         host: r.host, primary: r.primary, state: keep ? "working" : String(r.state), why: r.why || null, ack: r.state === "sending" ? null : Date.now(), inBell: false};
       if (ui.pingAns[r.id] && ANS_BACK.includes(r.state)) ui.pingAns[r.id].sending = false;  // Retry is live again
       if (r.state === "done" && !keep) setTimeout(() => { if (ui.ansd[n]?.state === "done" && ui.ansd[n].id === r.id) { delete ui.ansd[n]; relift(); render() } }, ANS_DONE);  // nothing more to wait for
