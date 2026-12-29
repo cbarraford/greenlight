@@ -282,15 +282,18 @@ class Repo:
         if self.forge == "gitlab":
             pid = urllib.parse.quote(self.project, safe="")
             ms = []
-            for iid in iids:
+            if branch:
+                q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
+                ms = self._glab(f"projects/{pid}/merge_requests?{q}")
+            listed = {m["iid"] for m in ms if m.get("sha") and m.get("state") == "opened"}
+            for iid in dict.fromkeys(iids):
+                if iid in listed:
+                    continue
                 try:
-                    ms.append(self._glab(f"projects/{pid}/merge_requests/{iid}"))
+                    ms.insert(0, self._glab(f"projects/{pid}/merge_requests/{iid}"))
                 except RuntimeError as e:
                     if "404" not in str(e):  # a comment can name an MR that isn't in this project
                         raise
-            if branch:
-                q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
-                ms += self._glab(f"projects/{pid}/merge_requests?{q}")
             norm = {"opened": "open", "locked": "open", "merged": "merged", "closed": "closed"}
             out = {}
             for m in ms:
