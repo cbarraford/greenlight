@@ -5483,7 +5483,10 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
   const afterOutOff = await state();
   assert.ok(afterOutOff.pressed.length === 1 && afterOutOff.w1 >= now - 10, "jumping to an out-of-range fleet off card should clear the custom range");
   assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("fsoff")), "jumping to fleet off card should focus the off card");
-  // Widen left edge (still pinned at now, so recent fleet off card is inside custom range) and verify jumping keeps it
+  // Widen left edge (still pinned at now, so recent fleet off card is inside custom range) and verify jumping keeps it.
+  // Jumping to the off card scrolled #fslog-b down; when the axis crosses midnight (.fsl.ax.days adds 16px), #fs-strip
+  // can clip above #fslog-b's top edge so raw page.mouse coordinates miss the handle.
+  await page.locator("#fs-brush-l").scrollIntoViewIfNeeded();
   const lOff = await state();
   await page.mouse.move(lOff.bl.x + lOff.bl.width / 2, lOff.bl.y + lOff.bl.height / 2);
   await page.mouse.down();
@@ -5512,6 +5515,7 @@ test("full send: dragging inside the top timeline scrubs with fixed duration, ed
 
   // 7. Mid-drag view switch cancels active drag cleanly (no leaked body class or range mutation)
   await page.evaluate(s => mc.update({...s, ts: 26}), s);
+  await page.locator("#fs-brush").scrollIntoViewIfNeeded();
   const preCancel = await state();
   await page.mouse.move(preCancel.br.x + preCancel.br.width / 2, preCancel.br.y + preCancel.br.height / 2);
   await page.mouse.down();
