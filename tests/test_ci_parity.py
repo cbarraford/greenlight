@@ -496,6 +496,13 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
     assert not (tmp_path / "temp/venv.uv").exists()
 
 
+def test_only_the_chat_shards_wait_longer_for_a_screen():
+    shards = re.split(r"- shard: ", job("iphone").split("    needs:", 1)[0])[1:]
+    longer = {s.split()[0]: m[1] for s in shards if (m := re.search(r"show_secs: (\d+)", s))}
+    assert longer == {"chief": "30", "live": "30"}
+    assert "SHOW_SECS: ${{ matrix.show_secs || 15 }}" in job("iphone") and '--show-secs "$SHOW_SECS"' in job("iphone")
+
+
 @pytest.mark.parametrize("result", ["success", "failure", "skipped", "cancelled", ""])
 def test_required_iphone_matrix_must_pass(result):
     gate = job("ci-gate")

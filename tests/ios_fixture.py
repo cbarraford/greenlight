@@ -23,6 +23,7 @@ from typing import ClassVar
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
 SUITE_SECS = 3 * 3600  # the 107 UI tests take about two hours on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+SHOW_SECS = (15, 30)  # how long a screen may take: normally, and at most. The phone waits 40 for more of a reply, so one that needed a second ask still fails
 EACH_TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
 ACTS = [{"id": "tell", "label": "Retry it", "say": "Run the job again.", "does": "The agent runs the same job once more"},
@@ -668,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--preboot", action="store_true", help="wait for a cold simulator and its push service before xcodebuild starts its launch timer")
     ap.add_argument("--only", default="")
     ap.add_argument("--skip", default="")
+    ap.add_argument("--show-secs", type=int, default=SHOW_SECS[0], help="seconds a test may wait for something to show; more only for a Mac known to be slow")
     ap.add_argument("--device", default="")
     # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
     ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
@@ -676,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.workers < 1:
         ap.error("--workers must be at least 1")
+    if not SHOW_SECS[0] <= a.show_secs <= SHOW_SECS[1]:
+        ap.error("--show-secs must be from {} to {}".format(*SHOW_SECS))
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -687,7 +691,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(a: argparse.Namespace) -> int:
-    real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
+    real_env = os.environ | {"TEST_RUNNER_GL_SHOW_SECS": str(a.show_secs)}  # what ios.py runs with: its simulators and builds live in the real home
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
     janitor, owned_root, alive = _start_janitor(project, a.keep)
@@ -705,11 +709,11 @@ def _run(a: argparse.Namespace) -> int:
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
         device = ["--device", a.device] if a.device else []
         if a.preboot:
-            r = ios(real_env, "sim", "boot", "--cwd", project, *device)
+            r = ios(real_env, "sim", "boot", "--cold", "--cwd", project, *device)
             if r.get("ok") and r.get("udid") and not wait_for_push(r["udid"]):
                 print("the simulator's push service never got a token; the push tests may fail", file=sys.stderr)
         if not a.preboot or r.get("ok"):
-            r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
+            r = ios(real_env, "test", "--cold", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
                     "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
         counts = r.get("tests") or {}
         if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):

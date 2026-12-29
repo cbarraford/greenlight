@@ -973,6 +973,7 @@ if __name__ == "__main__":
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
     SIM.with_name("argv").write_text(" ".join(sys.argv[1:]))
+    SIM.with_name("show_secs").write_text(os.environ["TEST_RUNNER_GL_SHOW_SECS"])
     if where := os.environ.get("GL_ENV"):
         Path(where).write_text(json.dumps([sys.argv, os.environ["TEST_RUNNER_GL_CONTROL"], os.environ["TEST_RUNNER_GL_CONTROL2"]]))
     SIM.write_text("booted")
@@ -1189,6 +1190,19 @@ def test_iphone_preboot_must_succeed_before_launch(tmp_path, ready):
     last = (tmp_path / "argv").read_text()
     assert (p.returncode == 0) is ready and "--device phone" in last
     assert last.startswith("test ") if ready else last.startswith("sim boot ")
+
+
+@pytest.mark.parametrize("asked,given", [([], "15"), (["--show-secs", "30"], "30"), (["--show-secs", "14"], ""), (["--show-secs", "31"], "")])
+def test_iphone_screens_get_fifteen_seconds_unless_the_run_asks_for_more(tmp_path, asked, given):
+    """A slow hosted Mac once raised the limit for every run. Only a run that asks gets more, and never as much as a second ask for a reply takes."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": {"passed": 1}}))
+    env |= {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "TEST_RUNNER_GL_SHOW_SECS": "99"}
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", *asked], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert (p.returncode == 0) is bool(given), p.stderr
+    if given:
+        assert (tmp_path / "show_secs").read_text() == given and "--cold" in (tmp_path / "argv").read_text().split()
+    else:
+        assert "--show-secs must be from 15 to 30" in p.stderr
 
 
 def test_iphone_preboot_waits_for_the_push_service(tmp_path):

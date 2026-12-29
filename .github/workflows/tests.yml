@@ -199,6 +199,7 @@ jobs:
       - name: Key make perf benchmarks against their baseline
         run: python3 scripts/perf_gate.py
 
+  # The chat shards wait on Chief's replies. One took 23 s here and half a second on a test Mac, so they get 30 s to show what the rest get 15 for.
   # The remaining shard includes new tests by default. Only the test Mac can get the push token.
   iphone:
     name: iphone (${{ matrix.shard }})
@@ -215,9 +216,11 @@ jobs:
           - shard: chief
             flag: --only
             tests: GreenlightUITests/ChiefChat
+            show_secs: 30
           - shard: live
             flag: --only
             tests: GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale
+            show_secs: 30
           - shard: remaining
             flag: --skip
             tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications
@@ -238,12 +241,13 @@ jobs:
         env:
           FLAG: ${{ matrix.flag }}
           TESTS: ${{ matrix.tests }}
+          SHOW_SECS: ${{ matrix.show_secs || 15 }}
         run: |
           set -euo pipefail
           # A cold simulator can take over two minutes. Retry startup once, before running any tests.
-          boot=(python3 scripts/ios.py sim boot --cwd ios --device "iPhone 18 Pro")
+          boot=(python3 scripts/ios.py sim boot --cold --cwd ios --device "iPhone 18 Pro")
           "${boot[@]}" || "${boot[@]}"
-          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" "$FLAG" "$TESTS"
+          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" "$FLAG" "$TESTS" --show-secs "$SHOW_SECS"
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

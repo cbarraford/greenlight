@@ -810,16 +810,11 @@ def bootstrap_worktree(ws_path: str | Path = ".", force: bool = False) -> dict[s
 # ---- Per-worktree cloned Simulator management
 
 
-def _cold_simulator() -> bool:
-    """CI and the iPhone fixture start freshly cloned devices, even on the local test Mac."""
-    return os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" or bool(os.environ.get("TEST_RUNNER_GL_CONTROL"))
-
-
-def _simctl_devices(device_set: str = "", *, available_only: bool = True) -> list[dict[str, Any]]:
+def _simctl_devices(device_set: str = "", *, available_only: bool = True, cold: bool = False) -> list[dict[str, Any]]:
+    """`cold`: the caller's simulator may be on its first boot, which can hold up even this for over a minute."""
     argv = ["xcrun", "simctl", *(["--set", device_set] if device_set else []), "list", "devices", "-j"]
-    # On hosted Macs even listing devices can block behind a cold boot.
     timeout = 30 if device_set else 20
-    p = _run(argv, timeout=120 if _cold_simulator() else timeout)
+    p = _run(argv, timeout=120 if cold else timeout)
     if p.returncode != 0:
         raise RuntimeError(f"simctl list devices failed: {(p.stderr or p.stdout).strip()[:300]}")
     try:
@@ -857,7 +852,7 @@ def _pick_base_device(devices: list[dict[str, Any]], preferred: str) -> dict[str
     return pool[0]
 
 
-def ensure_simulator(ws_path: str | Path = ".", device: str = "", *, info: dict[str, Any] | None = None) -> dict[str, Any]:
+def ensure_simulator(ws_path: str | Path = ".", device: str = "", *, info: dict[str, Any] | None = None, cold: bool = False) -> dict[str, Any]:
     """Ensure this worktree has a dedicated cloned Simulator (`gl-<slug>`), serialized across concurrent worktrees."""
     root = Path(canonical_ws_path(ws_path))
     norm = str(root)
@@ -865,7 +860,7 @@ def ensure_simulator(ws_path: str | Path = ".", device: str = "", *, info: dict[
     preferred = device.strip() or info["device"] or DEFAULT_DEVICE
     dd = derived_dir(root)
     with _state_lock():
-        devices = _simctl_devices()
+        devices = _simctl_devices(cold=cold)
         by_udid = {d.get("udid"): d for d in devices if d.get("udid")}
         data = load_workspaces()
         rec = data.get(norm) or {}
@@ -902,24 +897,23 @@ def ensure_simulator(ws_path: str | Path = ".", device: str = "", *, info: dict[
     }
 
 
-def boot_simulator(udid: str) -> dict[str, Any]:
+def boot_simulator(udid: str, *, cold: bool = False) -> dict[str, Any]:
     p = _run(["xcrun", "simctl", "boot", udid], timeout=60)
     if p.returncode != 0 and "Unable to boot device in current state: Booted" not in (p.stderr + p.stdout):
         raise RuntimeError(f"simctl boot failed: {(p.stderr or p.stdout).strip()[:300]}")
-    # Let CoreSimulator finish starting instead of interrupting it at two minutes on a hosted Mac.
-    timeout = 420 if _cold_simulator() else 120
-    wait = _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=timeout)
+    # A first boot can take over two minutes. Let it finish: interrupting it starts it over.
+    wait = _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=420 if cold else 120)
     if wait.returncode != 0:
         raise RuntimeError(f"simctl bootstatus failed: {(wait.stderr or wait.stdout).strip()[:300]}")
     return {"ok": True, "udid": udid, "state": "Booted"}
 
 
-def sim_action(action: str, ws_path: str | Path = ".", device: str = "", mac_host: str = "") -> dict[str, Any]:
+def sim_action(action: str, ws_path: str | Path = ".", device: str = "", mac_host: str = "", *, cold: bool = False) -> dict[str, Any]:
     """Execute a simulator lifecycle action for `ws_path`: ensure, list, boot, shutdown, erase, delete, env, prune."""
     if action not in ("ensure", "list", "boot", "shutdown", "erase", "delete", "env", "prune"):
         raise ValueError(f"unknown sim action: {action}")
     if action in ("ensure", "boot", "shutdown", "erase", "delete") and (mac_host or sys.platform != "darwin"):
-        extra = [action, *(["--device", device] if device else [])]
+        extra = [action, *(["--device", device] if device else []), *(["--cold"] if cold else [])]
         if remote := _maybe_delegate_mac("sim", ws_path, mac_host, extra):
             return remote
     if action == "list":
@@ -929,11 +923,11 @@ def sim_action(action: str, ws_path: str | Path = ".", device: str = "", mac_hos
     if action == "env":
         env = workspace_env(ws_path)
         if not env.get("GREENLIGHT_SIM_UDID") and sys.platform == "darwin":
-            ensured = ensure_simulator(ws_path, device=device)
+            ensured = ensure_simulator(ws_path, device=device, cold=cold)
             env = {"GREENLIGHT_SIM_UDID": ensured["udid"], "GREENLIGHT_DERIVED_DATA": ensured["derived_data"]}
         return {"ok": True, "env": env}
     if action == "ensure":
-        return ensure_simulator(ws_path, device=device)
+        return ensure_simulator(ws_path, device=device, cold=cold)
     if action == "delete":
         return cleanup_workspace(ws_path)
     if action == "shutdown":
@@ -944,10 +938,10 @@ def sim_action(action: str, ws_path: str | Path = ".", device: str = "", mac_hos
         p = _run(["xcrun", "simctl", "shutdown", udid], timeout=30)
         ok = p.returncode == 0 or "current state: Shutdown" in (p.stderr + p.stdout)
         return {"ok": ok, "udid": udid, "state": "Shutdown", **({} if ok else {"error": (p.stderr or p.stdout).strip()[:300]})}
-    ensured = ensure_simulator(ws_path, device=device)
+    ensured = ensure_simulator(ws_path, device=device, cold=cold)
     udid = ensured["udid"]
     if action == "boot":
-        return boot_simulator(udid)
+        return boot_simulator(udid, cold=cold)
     _run(["xcrun", "simctl", "shutdown", udid], timeout=30)
     p = _run(["xcrun", "simctl", "erase", udid], timeout=60)
     return {"ok": p.returncode == 0, "udid": udid, **({} if p.returncode == 0 else {"error": (p.stderr or p.stdout).strip()[:300]})}
@@ -1372,6 +1366,7 @@ def test_app(
     workers: int = 1,
     suite_secs: int = SUITE_SECS,
     skip: str = "",
+    cold: bool = False,
 ) -> dict[str, Any]:
     """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
     if workers < 1:
@@ -1386,6 +1381,7 @@ def test_app(
         *(["--each-test-secs", str(each_test_secs)] if each_test_secs else []),
         *(["--suite-secs", str(suite_secs)] if suite_secs != SUITE_SECS else []),
         *(["--skip", skip] if skip else []),
+        *(["--cold"] if cold else []),
         *(["--workers", str(workers)] if workers > 1 else []),
     ]
     if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra, secs=max(1200, suite_secs + 600)):
@@ -1397,7 +1393,7 @@ def test_app(
             bootstrap_worktree(root)
             info = inspect_project(root)
         chosen_scheme = scheme.strip() or str(info["scheme"])
-        sim = ensure_simulator(root, device=device, info=info)
+        sim = ensure_simulator(root, device=device, info=info, cold=cold)
         result_bundle = logs_dir() / f"{workspace_slug(root)}-{int(time.time())}.xcresult"
         result_bundle.parent.mkdir(parents=True, exist_ok=True)
         argv = [*_xcodebuild_base_argv(info, chosen_scheme, sim["udid"]), "-resultBundlePath", str(result_bundle),
@@ -2032,6 +2028,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--cwd", default=".")
     p_sim.add_argument("--device", default="")
     p_sim.add_argument("--mac", default="")
+    p_sim.add_argument("--cold", action="store_true", help="allow for a simulator's slow first boot")
     p_sim.add_argument("--json", action="store_true")
 
     for name, extra in (
@@ -2048,6 +2045,7 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument("--each-test-secs", type=int, default=0)
             p.add_argument("--suite-secs", type=int, default=SUITE_SECS)
             p.add_argument("--workers", type=int, default=1)
+            p.add_argument("--cold", action="store_true", help="allow for a simulator's slow first boot")
         p.add_argument("--json", action="store_true")
 
     _add_ui_device_parsers(sub)
@@ -2061,9 +2059,9 @@ def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
         "inspect": lambda: inspect_project(a.path),
         "new": lambda: scaffold_app(a.app_name, a.dest_dir, a.bundle_id, a.min_ios, a.git, a.register, platform=a.platform),
         "bootstrap": lambda: bootstrap_worktree(a.path, force=a.force),
-        "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac),
+        "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac, cold=a.cold),
         "build": lambda: build_app(a.cwd, scheme=a.scheme, device=a.device, configuration=a.configuration, mac_host=a.mac),
-        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, skip=a.skip, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers),
+        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, skip=a.skip, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers, cold=a.cold),
         "run": lambda: run_app(a.cwd, scheme=a.scheme, device=a.device, launch_args=a.launch_arg, mac_host=a.mac),
         "ui": lambda: ui_action(a.subcmd, a.cwd, {k: getattr(a, k) for k in ui_keys}, mac_host=a.mac),
         "snap": lambda: snap_matrix(a.cwd, variants=a.variants.split(","), name=a.name, out_dir=a.out, status_bar=not a.no_status_bar, mac_host=a.mac),

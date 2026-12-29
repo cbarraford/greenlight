@@ -2067,6 +2067,7 @@ def test_one_heavy_slot_serializes_pools(isolated_env, tmp_path, monkeypatch, cp
     _, _, tryout, *_ = isolated_env
     monkeypatch.setattr(tryout, "REMOTE_GUI_DIR", str(tmp_path / "locks/gui"))
     monkeypatch.setattr(tryout.sys, "platform", "darwin")
+    monkeypatch.setattr(tryout, "local_gc", lambda *_a, **_kw: 0)  # it walks this machine's whole temp folder first, for seconds on a full one
     started, release, done = threading.Event(), threading.Event(), threading.Event()
     order = []
 
