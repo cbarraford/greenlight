@@ -81,13 +81,10 @@ func chatDirName(session: Int, tab: String = "main") -> String {
 
 func chatCmdFor(session: Int, tab: String = "main", on targetHost: String = host) -> String {
     let p = hostPaths(for: targetHost), base = "\(pyCmd(on: targetHost))/chat.py"
-    let t = tab.isEmpty ? "main" : tab
-    if session > 0 {
-        let dir = t == "main" ? "chat-\(session)" : "chat-\(session)-\(t)"
-        return "CHAT_DIR=\(shellPath(p.home))/\(dir) \(base)"
-    }
-    if t != "main" {
-        let dir = selftest ? "chat-test-\(t)" : "chat-\(t)"
+    let baseDir = chatDirName(session: session, tab: tab)
+    if session > 0 { return "CHAT_DIR=\(shellPath(p.home))/\(baseDir) \(base)" }
+    if !baseDir.isEmpty {
+        let dir = selftest ? "chat-test-\(tab)" : baseDir
         return "CHAT_DIR=\(shellPath(p.home))/\(dir) \(base)"
     }
     return (selftest ? "CHAT_DIR=\(shellPath(p.home))/chat-test " : "") + base

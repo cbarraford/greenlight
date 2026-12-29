@@ -417,7 +417,14 @@ extension App {
     // MARK: Secondary Greenlight Center windows (id > 0)
 
     func saveL1s() {
-        ud.set(secondaryCenters.map { l in l.only.map { ["id": l.id, "only": $0] as [String: Any] } ?? ["id": l.id] }, forKey: "l1Windows")
+        ud.set(secondaryCenters.map { l -> [String: Any] in
+            var entry: [String: Any] = ["id": l.id, "localNextTab": l.core.localNextTab, "activeTab": l.core.activeTabID]
+            if let only = l.only { entry["only"] = only }
+            if let data = try? JSONEncoder().encode(l.core.tabs), let raw = String(data: data, encoding: .utf8) {
+                entry["tabs"] = raw
+            }
+            return entry
+        }, forKey: "l1Windows")
     }
 
     /// Its Chief's scope: its projects, the whole time it's open (it's a window: it closes rather than hides).
@@ -451,6 +458,7 @@ extension App {
             l.web.dashboardJS.answerState(l.core.answerPayload(q, text, state, why))
         }
         c.onQuestionsChanged = { [weak self] in self?.syncQuestionsUI() }
+        c.onSecondaryTabsChanged = { [weak self] in self?.saveL1s() }
         c.popoverShown = { [weak l] in NSApp.isActive && l?.chatShown == true }  // as the main chat's: on screen while you're in the app is seen
         c.popChat = { [weak self, weak l] out in if let l { self?.popChat(l, out: out) } }
         c.light = { [weak self, weak l] names, open in
@@ -533,6 +541,11 @@ extension App {
         for d in saved {
             if let id = d["id"] as? Int, id > 0 {
                 let l = makeL1(id, only: livePick(d["only"] as? [String], known: nil))
+                if let rawTabs = d["tabs"] as? String, let data = rawTabs.data(using: .utf8),
+                   let decoded = try? JSONDecoder().decode([ChatTabInfo].self, from: data), !decoded.isEmpty {
+                    let nextN = d["localNextTab"] as? Int ?? max(1, decoded.compactMap { $0.id.hasPrefix("tab-") ? Int($0.id.dropFirst(4)) : nil }.max().map { $0 + 1 } ?? 1)
+                    l.core.restoreSecondaryTabs(decoded, nextTab: nextN, active: d["activeTab"] as? String)
+                }
                 revealOnPaint(l.window, l.web)
                 l.window.orderFront(nil)
             }
@@ -558,7 +571,7 @@ extension App {
         }
         [l.core.transcriptFile, l.core.questionsURL].forEach { try? FileManager.default.removeItem(at: $0) }
         l.core.cancelPendingDraftAndScrollSaves()
-        [l.core.meterKeys.context, l.core.meterKeys.window, l.core.pendingKey, l.core.lostKey, l.core.draftKey, l.core.scrollKey].forEach { ud.removeObject(forKey: $0) }
+        [l.core.meterKeys.context, l.core.meterKeys.window, l.core.pendingKey, l.core.lostKey, l.core.pendingTurnsKey, l.core.lostTurnsKey, l.core.draftKey, l.core.scrollKey].forEach { ud.removeObject(forKey: $0) }
         let wid = ObjectIdentifier(l.web); readyDash.remove(wid); waitingDash.remove(wid); paintedWebs.remove(wid)  // a freed view's id comes back
         l.web.configuration.userContentController.removeScriptMessageHandler(forName: "mc")  // it retains self
         if hintCore === l.core { hintCore = nil; showTab("") }  // closed mid-hover: its hover-exit won't come

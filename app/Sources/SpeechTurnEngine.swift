@@ -385,11 +385,12 @@ extension Voice {
     /// Its transcript of your turn can trail the hand-off a little (Gemini Live's call can come first: it waits up to 1.2 s for your words).
     /// A call that came with your words already heard (`took`: heardTakes then) whose words another call took is its twin: it closes
     /// (waiting on, it would take the start of your next sentence).
-    private func handOffSoon(_ id: String, tries: Int = 1, since: (gen: Int, mutes: Int, muted: Bool, took: Int?)? = nil) {
-        // as it was when the call came: a mute since then makes it the muted turn's
-        let s = since ?? (startGen, mutes, micMuted, heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : heardTakes)
+    private func handOffSoon(_ id: String, tries: Int = 1, since: (gen: Int, sw: Int, mutes: Int, muted: Bool, took: Int?)? = nil) {
+        // as it was when the call came: a mute or tab switch since then makes it the previous turn's
+        let s = since ?? (startGen, tabSwitchGen, mutes, micMuted, heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : heardTakes)
         DispatchQueue.main.asyncAfter(deadline: .now() + handOffDelay) { [weak self] in
             guard let self, self.startGen == s.gen else { return }
+            if self.tabSwitchGen != s.sw { return self.endCall(id) }
             if let w = s.took, self.heardTakes != w, self.asking.contains(id) { return self.endCall(id) }
             if tries < 3, self.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, self.asking.contains(id) {
                 return self.handOffSoon(id, tries: tries + 1, since: s)
@@ -461,6 +462,7 @@ extension Voice {
     /// close old-tab hand-offs, notify the voice service so conversations don't mix, and refresh the stage for the new tab.
     func switchTab(to title: String) {
         guard on else { return }
+        tabSwitchGen &+= 1
         hush()
         clearStatus()
         endStream()

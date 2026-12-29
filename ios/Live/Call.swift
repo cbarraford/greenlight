@@ -32,6 +32,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
     @ObservationIgnored private var lastDelegation: String?  // kept across tab switches so consecutive GPT-Live tab switches can still send notices without allowing stale playback
     @ObservationIgnored private var takes = 0
     @ObservationIgnored private var mutes = 0
+    @ObservationIgnored private var switches = 0
     @ObservationIgnored private var quiet = 0.0  // seconds of silence so far
     @ObservationIgnored private var moving = false
     @ObservationIgnored private var unread = false  // an answer it hasn't begun to read
@@ -122,6 +123,7 @@ extension LiveAPI { var voice: String { defaultVoice } }
     /// from the old tab, and notify the voice service so conversations don't mix.
     public func switchTab(to title: String) {
         guard over == nil else { return }
+        switches += 1
         let prev = current ?? lastDelegation
         hush()
         for id in Array(open) { finish(id) }
@@ -162,20 +164,20 @@ extension LiveAPI { var voice: String { defaultVoice } }
     }
 
     private func handOff(_ id: String) {
-        let (m, t) = (mutes, takes)  // as it is now, not once the task runs
-        Task { await handOff(id, m, t) }
+        let (m, t, sw) = (mutes, takes, switches)  // as it is now, not once the task runs
+        Task { await handOff(id, m, t, sw) }
     }
 
-    private func handOff(_ id: String, _ m: Int, _ t: Int) async {
+    private func handOff(_ id: String, _ m: Int, _ t: Int, _ sw: Int) async {
         let holds = live.api.holdsCalls
         for _ in 0..<3 {
             try? await Task.sleep(for: .seconds(handOffDelay))
-            if !heard.isEmpty || takes != t { break }
+            if !heard.isEmpty || takes != t || switches != sw { break }
         }
         guard over == nil, !holds || open.contains(id) else { return }
         let words = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-        // said before or during a mute, a second call for words the first one took, or nothing: nobody will answer it
-        guard !muted, m == mutes, takes == t, !words.isEmpty else { return finish(id) }
+        // said before or during a mute/tab switch, a second call for words the first one took, or nothing: nobody will answer it
+        guard !muted, m == mutes, takes == t, sw == switches, !words.isEmpty else { return finish(id) }
         if holds, let old = current { finish(old) }  // you asked for something else: the old answer goes unread
         if !holds { lastDelegation = id }
         (heard, takes, current, waiting, hushing) = ("", takes + 1, id, true, false)
