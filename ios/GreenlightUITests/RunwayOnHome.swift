@@ -211,6 +211,7 @@ import XCTest
 
         try host("start")
         press(widget("Showing 8 of 19"))
+        title("Center")
         XCTAssertTrue(away.goes(30), "never back")
         try host("revoke")
         see(app.buttons["Pair again…"], 30)
