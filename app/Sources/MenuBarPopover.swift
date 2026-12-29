@@ -115,11 +115,29 @@ func glancePrompt(_ pucks: [[String: Any]]) -> (top: GlancePrompt?, more: Int) {
     return (items[0].0, items.count - 1)
 }
 
-/// Label and target for the waiting question's trailing button: with no answers to pick, the inbox, where its Reply box lives;
-/// otherwise Open goes straight to the workspace page (or the inbox if none).
+/// Label and target for the waiting question's trailing button: with no answers to pick, the inbox focused on this question,
+/// where its Reply box lives; otherwise Open goes straight to the workspace page (or the inbox focused on it if none).
 func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) {
     let type = q.options.isEmpty
-    return (type ? "Answer…" : "Open", type ? .inbox : (q.about.map { .open($0) } ?? .inbox))
+    return (type ? "Answer…" : "Open", type ? .inbox(q.id) : (q.about.map { .open($0) } ?? .inbox(q.id)))
+}
+
+/// Whether the Glance can truthfully show the "Nothing needs you" view (no pending Desk round, waiting prompt, or needs/blocked chips).
+func glanceShowsQuiet(desk: DeskStatus, prompt: GlancePrompt?, counts: GlanceCounts) -> Bool {
+    desk.state == .clear && prompt == nil && counts.needs == 0 && counts.blocked == 0
+}
+
+/// Subtitle under "Nothing needs you": never promises an alert when Quiet, away hours, or an unconfirmed machine restricts it.
+func glanceQuietSubtitle(quiet: Bool, awayUntil: String?, connecting: [String]) -> String {
+    if quiet { return "Quiet is on, so I’ll hold notifications in the inbox." }
+    if !connecting.isEmpty { return "Waiting for \(glanceNames(connecting)) to answer before I can promise quiet." }
+    if let away = awayUntil { return "Away hours until \(away) — only urgent alerts will break in." }
+    return "You’ll hear from me if that changes."
+}
+
+/// Large option lists or long questions scroll inside a bounded container so answers and controls never clip offscreen.
+func glanceQuestionScrolls(_ q: Question) -> Bool {
+    q.options.count > 4 || q.label.1.count > 400
 }
 
 /// Machines in a sentence: "one", "one and two", "one, two and three".
@@ -152,6 +170,7 @@ final class Glance: ObservableObject {
     @Published var promptMore = 0
     @Published var desk = DeskStatus.empty
     @Published var lost: [LostHost] = []
+    @Published var connecting: [HostRef] = []
     @Published var heard: Date?  // when the quietest machine last sent anything
     @Published var picked: UUID?  // the question whose notification opened the glance: it comes first
     private var pucks: [[String: Any]] = []
@@ -174,7 +193,13 @@ final class Glance: ObservableObject {
 }
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles, inline answers and Try again).
-enum GlanceAction: Equatable { case filter(String), round, center, basement, voice, quiet, inbox, open(String), answer(UUID, String), later, retry, quit }
+enum GlanceAction: Equatable {
+    case filter(String), round, center, basement, voice, quiet, inbox(UUID?), open(String), answer(UUID, String), later, retry, quit
+    /// Actions that leave the Glance popover open instead of dismissing it.
+    var keepsGlanceOpen: Bool {
+        switch self { case .quiet, .answer, .retry: return true; default: return false }
+    }
+}
 
 struct GlanceView: View {
     @ObservedObject var c: Core
@@ -190,7 +215,7 @@ struct GlanceView: View {
             if let q = topQuestion { question(q, more: visibleWaiting.filter { $0.id != q.id }.count) }
             if !g.lost.isEmpty { cantSee }
             else if topQuestion == nil {
-                if g.desk.state != .clear || g.prompt != nil { deskLine } else { allQuiet }
+                if glanceShowsQuiet(desk: g.desk, prompt: g.prompt, counts: g.counts) { allQuiet } else { deskLine }
             }
             strip
             if topQuestion == nil {
@@ -210,11 +235,16 @@ struct GlanceView: View {
 
     var allQuiet: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            headline("Nothing needs you", "You’ll hear from me if that changes.")
+            headline("Nothing needs you", glanceQuietSubtitle(quiet: c.quiet, awayUntil: g.desk.awayUntil, connecting: g.connecting.map(\.name)))
             VStack(alignment: .leading, spacing: 0) {
                 let n = Core.outboxHosts.count
-                proof("host", n == 1 ? "\(shown(Core.outboxHosts[0])) is answering" : "All \(n) machines are answering", g.heard.map(ago) ?? "")
-                proof("done", "Handled without you today", "\(c.handledToday)")
+                if g.connecting.isEmpty {
+                    proof("host", n == 1 ? "\(shown(Core.outboxHosts[0])) is answering" : "All \(n) machines are answering", g.heard.map(ago) ?? "")
+                } else {
+                    let names = glanceNames(g.connecting.map(\.name))
+                    proof("waiting", g.connecting.count == n ? "Connecting to \(names)" : "Waiting for \(names)", "Connecting…")
+                }
+                proof("done-fill", "Handled without you today", "\(c.handledToday)")
             }
         }.accessibilityElement(children: .contain).accessibilityLabel("Nothing needs you")
     }
@@ -225,9 +255,12 @@ struct GlanceView: View {
             TimelineView(.periodic(from: .now, by: 30)) { t in
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Core.outboxHosts, id: \.self) { h in
-                        if let l = g.lost.first(where: { $0.key == hostNorm(h) }) {
-                            proof("crashed-fill", l.name, "No answer for \(glanceGone(l.since, now: t.date))", ink: StatusInk.crashed)
+                        let k = hostNorm(h)
+                        if let l = g.lost.first(where: { $0.key == k }) {
+                            proof("crashed-fill", l.name, "No answer for \(glanceGone(l.since, now: t.date))", crashed: true)
                                 .help("Since \(l.since.formatted(date: .omitted, time: .shortened))")
+                        } else if g.connecting.contains(where: { $0.key == k }) {
+                            proof("waiting", shown(h), "Connecting…")
                         } else { proof("host", shown(h), "Answering") }
                     }
                 }
@@ -245,12 +278,12 @@ struct GlanceView: View {
         }
     }
 
-    private func proof(_ glyph: String, _ label: String, _ value: String, ink: Color? = nil) -> some View {
+    private func proof(_ glyph: String, _ label: String, _ value: String, crashed: Bool = false) -> some View {
         HStack(spacing: DS.Space.s8) {
-            Image(ds: glyph, size: 12).foregroundColor(ink ?? dim).accessibilityHidden(true)
+            Image(ds: glyph, size: 12).foregroundColor(crashed ? StatusInk.crashed : dim).accessibilityHidden(true)
             Text(label).font(ds(DS.TypeRole.label)).foregroundColor(fg).lineLimit(1)
             Spacer(minLength: DS.Space.s8)
-            Text(value).font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(ink == nil ? sub : StatusInk.crashedInk).lineLimit(1)
+            Text(value).font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(crashed ? StatusInk.crashedInk : sub).lineLimit(1).layoutPriority(1)
         }.frame(minHeight: DS.Layout.controlHeightMd).accessibilityElement(children: .combine)
     }
 
@@ -314,7 +347,7 @@ struct GlanceView: View {
         let unsure = !g.lost.isEmpty
         return HStack(spacing: DS.Space.s4) {
             GlanceChip(count: needsCount, label: "Needs you", glyph: urgentNeeds ? "needs-fill" : "needs", ink: urgentNeeds ? StatusInk.needs : nil, unsure: unsure) {
-                act(n.needs == 0 && globalBanners > 0 ? .inbox : .filter("you"))
+                act(n.needs == 0 && globalBanners > 0 ? .inbox(nil) : .filter("you"))
             }
             GlanceChip(count: n.working, label: "Working", glyph: "working", ink: nil, spin: n.working > 0, unsure: unsure) { act(.filter("working")) }
             GlanceChip(count: n.merge, label: "To merge", glyph: "merge", ink: nil, unsure: unsure) { act(.filter("merge")) }
@@ -344,17 +377,33 @@ struct GlanceView: View {
             if let whyLine {
                 Text(whyLine).font(ds(DS.TypeRole.caption)).foregroundColor(isBanner ? StatusInk.needsInk : sub).lineLimit(1).truncationMode(.tail)
             }
-            Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(14).fixedSize(horizontal: false, vertical: true)
-            if let s = q.suggest {
-                Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
-                    .font(ds(DS.TypeRole.label)).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: DS.Space.s8) { answers(q, opts) }
-                VStack(alignment: .leading, spacing: DS.Space.s8) { answers(q, opts) }
+            if glanceQuestionScrolls(q) {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: DS.Space.s8) {
+                        Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).fixedSize(horizontal: false, vertical: true)
+                        if let s = q.suggest {
+                            Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
+                                .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
+                        }
+                        ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
+                            AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: 240)
+                HStack(spacing: DS.Space.s8) { questionTrailing(q) }
+            } else {
+                Text(said).font(chatFace(size: DS.TypeRole.body.size)).foregroundColor(fg).lineLimit(14).fixedSize(horizontal: false, vertical: true)
+                if let s = q.suggest {
+                    Text("I’d say “\(s.choice)”: you picked it \(s.agree) of \(s.count) time\(s.count == 1 ? "" : "s").")
+                        .font(ds(DS.TypeRole.label).monospacedDigit()).foregroundColor(sub).fixedSize(horizontal: false, vertical: true)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: DS.Space.s8) { answers(q, opts) }
+                    VStack(alignment: .leading, spacing: DS.Space.s8) { answers(q, opts) }
+                }
             }
             if more > 0 {
-                Button { act(.inbox) } label: { Text("+\(more) more waiting").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub) }
+                Button { act(.inbox(nil)) } label: { Text("+\(more) more waiting").font(ds(DS.TypeRole.caption).monospacedDigit()).foregroundColor(sub) }
                     .buttonStyle(.plain).accessibilityLabel("\(more) more questions waiting: open the inbox")
             }
         }.accessibilityElement(children: .contain).accessibilityLabel("Waiting question")
@@ -386,9 +435,14 @@ struct GlanceView: View {
         ForEach(Array(opts.enumerated()), id: \.offset) { _, o in
             AnswerChip(title: o, key: nil, likely: q.suggest?.choice == o) { act(.answer(q.id, o)) }
         }
+        questionTrailing(q)
+    }
+
+    @ViewBuilder private func questionTrailing(_ q: Question) -> some View {
         let open = glanceQuestionOpen(q)
         GlanceButton(title: open.title, glyph: "external") { c.recordPingOpen(q, via: "glance"); act(open.action) }
         GlanceButton(title: "Later", glyph: "waiting") { act(.later) }
+            .help("Close for now; the question stays waiting in your inbox")
     }
 
     // MARK: plan meters
@@ -454,7 +508,7 @@ struct GlanceChip: View {
             VStack(alignment: .leading, spacing: DS.Space.s2) {
                 HStack(spacing: DS.Space.s4) {
                     Image(ds: glyph, size: 12).foregroundColor(ink ?? dim).modifier(Spin(active: spin))
-                    Text(none ? "–" : "\(count)").font(ds(DS.TypeRole.titleSm).monospacedDigit()).foregroundColor(count > 0 ? fg : dim)
+                    Text(none ? "—" : "\(count)").font(ds(DS.TypeRole.titleSm).monospacedDigit()).foregroundColor(count > 0 ? fg : dim)
                 }
                 Text(label).font(ds(DS.TypeRole.caption)).foregroundColor(sub).lineLimit(1).minimumScaleFactor(0.85)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)

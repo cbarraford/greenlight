@@ -111,11 +111,32 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     let qFree = Question(text: "What next?", options: [], ping: true, key: "ws-1")
     let qGeneral = Question(text: "General ping", options: ["OK"], ping: true)
     let rShort = glanceQuestionOpen(qShort), rMany = glanceQuestionOpen(qMany), rFree = glanceQuestionOpen(qFree), rGen = glanceQuestionOpen(qGeneral)
-    check("glance question button: with answers it opens the workspace (or the inbox if none); with none, the inbox to type one",
+    check("glance question button: with answers it opens the workspace (or the inbox focused on it if none); with none, the inbox focused on it",
           rShort.title == "Open" && rShort.action == .open("ws-1")
           && rMany.title == "Open" && rMany.action == .open("ws-1")
-          && rFree.title == "Answer…" && rFree.action == .inbox
-          && rGen.title == "Open" && rGen.action == .inbox)
+          && rFree.title == "Answer…" && rFree.action == .inbox(qFree.id)
+          && rGen.title == "Open" && rGen.action == .inbox(qGeneral.id)
+          && rFree.action != GlanceAction.inbox(qGeneral.id))
+    check("glance actions: keepsGlanceOpen matches quiet, answer and retry alone",
+          GlanceAction.quiet.keepsGlanceOpen && GlanceAction.answer(qShort.id, "Yes").keepsGlanceOpen
+          && GlanceAction.retry.keepsGlanceOpen && !GlanceAction.later.keepsGlanceOpen
+          && !GlanceAction.inbox(qFree.id).keepsGlanceOpen && !GlanceAction.open("ws-1").keepsGlanceOpen)
+    check("glance quiet state: hidden when needs or blocked chips are non-zero, or a prompt/round waits",
+          glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(working: 2))
+          && !glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(needs: 1))
+          && !glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(blocked: 1))
+          && !glanceShowsQuiet(desk: .empty, prompt: GlancePrompt(name: "w", mr: nil, text: "?", idleHours: nil), counts: GlanceCounts()))
+    check("glance quiet subtitle: never promises an alert under Quiet, away hours, or unconfirmed hosts",
+          glanceQuietSubtitle(quiet: false, awayUntil: nil, connecting: []) == "You’ll hear from me if that changes."
+          && glanceQuietSubtitle(quiet: true, awayUntil: nil, connecting: []).contains("Quiet is on")
+          && !glanceQuietSubtitle(quiet: true, awayUntil: nil, connecting: []).contains("You’ll hear")
+          && glanceQuietSubtitle(quiet: false, awayUntil: "09:00", connecting: []).contains("09:00")
+          && glanceQuietSubtitle(quiet: false, awayUntil: nil, connecting: ["mini"]).contains("mini"))
+    let qScrollOpts = Question(text: "Pick one", options: (1...8).map { "Option \($0)" }, ping: true, key: "ws-1")
+    let qScrollText = Question(text: String(repeating: "Long context line. ", count: 30), options: ["Yes", "No"], ping: true, key: "ws-1")
+    check("glance question scrolling: flat for <=4 short options, bounded scroll for >4 options or long text",
+          !glanceQuestionScrolls(qShort) && !glanceQuestionScrolls(qMany)
+          && glanceQuestionScrolls(qScrollOpts) && glanceQuestionScrolls(qScrollText))
 
     let t1 = Date(timeIntervalSince1970: 1_000_000)
     func gone(_ name: String, _ n: Int) -> LostHost { LostHost(key: name, name: name, since: t1, working: n) }
@@ -194,5 +215,17 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
         let n = differ(flipped, fresh)
         check("glance render: open in \(from), flipped to \(to), it draws as one opened in \(to) (\(n) pixels differ)", n == 0)
     }
+
+    // Large option set + long question stays bounded so answers and bottom controls remain reachable on small displays
+    let savedQuestions = c.questions
+    defer { c.questions = savedQuestions }
+    let bigQ = Question(text: String(repeating: "Should we migrate this service right now?\n", count: 16),
+                        options: (1...20).map { "Choice \($0)" }, ping: true, key: "ws-big")
+    c.questions = [bigQ]
+    g.picked = bigQ.id
+    let bigHost = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
+    let bigHeight = bigHost.fittingSize.height
+    check("glance render: 20-option long question stays bounded in height (\(Int(bigHeight))pt)", bigHeight >= 300 && bigHeight <= 680)
+    g.picked = nil
 }
 

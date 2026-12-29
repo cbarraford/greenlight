@@ -40,7 +40,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         if NSApp.dockTile.badgeLabel != dock { NSApp.dockTile.badgeLabel = dock }
         guard let b = item?.button else { return }
         let title = menuBarTitle(devName: devName, chiefElapsed: runStart.map { fmt(Date().timeIntervalSince($0)) }, bannerWaiting: badgeCount)
-        let key = "\(markState)|\(chiefRunning)"
+        let key = menuBarStatusKey(markState: markState, chiefRunning: chiefRunning, badgeCount: badgeCount)
         if key != starKey {
             starKey = key
             b.image = GreenlightMark.menuBarImage(working: markState.isWorking, needs: markState.needsYou, lost: markState == .lost)  // monochrome template always (§8.4, #650)
@@ -65,6 +65,8 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         if desk != glance.desk { glance.desk = desk }
         let lost = app.greenlight.lostHosts()
         if lost != glance.lost { glance.lost = lost }
+        let connecting = app.greenlight.connectingHosts()
+        if connecting != glance.connecting { glance.connecting = connecting }
         let frames = Core.outboxHosts.map { sameHost($0, host) ? app.dashStream.serverFrameAt : app.dashStream.localFrameAt }
         glance.heard = frames.min().flatMap { $0 == .distantPast ? nil : $0 }  // the quietest machine's last word
     }
@@ -74,7 +76,7 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         guard let app else { return }
         let scopes = app.openWindowScopes().map(\.scope)
         let openApprovals = app.greenlight.pendingApprovalCount()
-        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working):\(app.greenlight.lostHosts().map { "\($0.key)\($0.working)" })"
+        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working):\(app.greenlight.lostHosts().map { "\($0.key)\($0.working)" }):\(app.greenlight.connectingHosts().map(\.key))"
         if lastGlanceScopes != scopes || lastDeskSig != deskSig {
             lastDeskSig = deskSig
             syncGlance(refreshPucks: lastGlanceScopes != scopes)
@@ -190,13 +192,16 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
     func glanceDid(_ a: GlanceAction) {
         guard let app else { return }
         app.noteCheckInAction()
-        switch a {
-        case .quiet: app.greenlight.quiet.toggle(); syncGlance(refreshPucks: false); return
-        case .answer(let qid, let option):
-            if let q = app.greenlight.waiting.first(where: { $0.id == qid }) { app.greenlight.recordPingOpen(q, via: "glance") }
-            answer(qid, option); return
-        case .retry: app.greenlight.retryLostHosts(); syncGlance(refreshPucks: false); return
-        default: break
+        if a.keepsGlanceOpen {
+            switch a {
+            case .quiet: app.greenlight.quiet.toggle(); syncGlance(refreshPucks: false)
+            case .answer(let qid, let option):
+                if let q = app.greenlight.waiting.first(where: { $0.id == qid }) { app.greenlight.recordPingOpen(q, via: "glance") }
+                answer(qid, option)
+            case .retry: app.greenlight.retryLostHosts(); syncGlance(refreshPucks: false)
+            default: break
+            }
+            return
         }
         closeGlance()
         switch a {
@@ -218,10 +223,15 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
             let v = app.greenlight.voice
             if !v.on && !v.starting { app.setChat(hidden: false); NSApp.activate(ignoringOtherApps: true) }
             v.toggle()
-        case .inbox:
+        case .inbox(let qid):
             app.greenlight.settingsOpen = false
-            let ownIDs = Set(app.greenlight.scopedWaiting.map(\.id))
-            if app.greenlight.appScopedWaiting.contains(where: { !ownIDs.contains($0.id) }) { app.greenlight.inboxShowAll = true }
+            if let qid, app.greenlight.waiting.contains(where: { $0.id == qid }) {
+                if !app.greenlight.scopedWaiting.contains(where: { $0.id == qid }) { app.greenlight.inboxShowAll = true }
+                app.greenlight.inboxPick = qid
+            } else {
+                let ownIDs = Set(app.greenlight.scopedWaiting.map(\.id))
+                if app.greenlight.appScopedWaiting.contains(where: { !ownIDs.contains($0.id) }) { app.greenlight.inboxShowAll = true }
+            }
             app.greenlight.inboxOpen = true
             app.show()
         case .open(let name):

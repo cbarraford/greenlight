@@ -370,7 +370,7 @@ enum GreenlightMark {
     /// Menu bar template mark (#650): lit means agents are working; needs-you adds a monochrome diamond only when a banner-level item waits;
     /// a lost machine crosses out the resting mark.
     static func menuBarImage(working: Bool, needs: Bool, lost: Bool = false, size: CGFloat = 16) -> NSImage {
-        let basePart: Part = working ? .lit : .idle
+        let basePart: Part = lost ? .idle : (working ? .lit : .idle)
         guard needs || lost else { return image(basePart, size: size) }
         let key = "\(basePart.rawValue)+\(lost ? "lost" : "needs")@\(size)"
         lock.lock()
@@ -391,20 +391,31 @@ enum GreenlightMark {
                 p.close()
                 return p
             }
+            if lost {
+                let r = 1.9 * scale, stroke = 1.4 * scale, x = NSBezierPath()
+                x.move(to: NSPoint(x: cx - r, y: cy - r)); x.line(to: NSPoint(x: cx + r, y: cy + r))
+                x.move(to: NSPoint(x: cx - r, y: cy + r)); x.line(to: NSPoint(x: cx + r, y: cy - r))
+                x.lineCapStyle = .round
+                if let cg = NSGraphicsContext.current?.cgContext {
+                    cg.saveGState()
+                    cg.setBlendMode(.clear)
+                    NSColor.black.setStroke()
+                    x.lineWidth = stroke + 2.2 * scale  // >= 1px uniform cutout around all four arms and caps (§9.2)
+                    x.stroke()
+                    NSColor.black.setFill()
+                    NSBezierPath(ovalIn: NSRect(x: cx - 1.6 * scale, y: cy - 1.6 * scale, width: 3.2 * scale, height: 3.2 * scale)).fill()
+                    cg.restoreGState()
+                }
+                x.lineWidth = stroke
+                NSColor.black.setStroke(); x.stroke()
+                return true
+            }
             if let cg = NSGraphicsContext.current?.cgContext {
                 cg.saveGState()
                 cg.setBlendMode(.clear)
                 NSColor.black.setFill()
                 diamond(haloR).fill()
                 cg.restoreGState()
-            }
-            guard !lost else {
-                let r = 2.1 * scale, x = NSBezierPath()
-                x.move(to: NSPoint(x: cx - r, y: cy - r)); x.line(to: NSPoint(x: cx + r, y: cy + r))
-                x.move(to: NSPoint(x: cx - r, y: cy + r)); x.line(to: NSPoint(x: cx + r, y: cy - r))
-                x.lineWidth = 1.5 * scale; x.lineCapStyle = .round
-                NSColor.black.setStroke(); x.stroke()
-                return true
             }
             NSColor.black.setFill()
             diamond(dotR).fill()
