@@ -47,6 +47,7 @@ cap on live agents), quota_throttle_pct (background headroom per harness) and wa
 agents); config.json "routing" picks the agent and model per step and repo (guardrails.py's docstring has the shapes).
 """
 import contextlib
+import fcntl
 import hashlib
 import uuid
 import urllib.parse
@@ -853,6 +854,84 @@ def _gate_outlasts(path, base, gates, budget):
     return any(tryout.gate_cache_lookup(tree, base_sha, g) is None for g in slow)
 
 
+def _prebake_path(path):
+    return greenlight.STATE / "prebake" / hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
+
+
+def _prebake_job(r, plan):
+    import local_gates  # noqa: PLC0415
+    base = local_gates._git(r["path"], "rev-parse", "--verify", plan["base"] + "^{commit}")
+    if not base or not plan["sha"] or plan["sha"] != r["mr"].get("sha"):
+        return None
+    return {"path": r["path"], "id": r["id"], "project": r["project"], "goal": r.get("goal"),
+            "mr": {k: r["mr"].get(k) for k in ("iid", "sha", "source_branch", "target_branch", "title")},
+            "_fs_generation": r.get("_fs_generation", fullsend.generation(r)), "base_sha": base.strip(), "plan": plan}
+
+
+def _start_worker(lock, job, command, cwd=None):
+    lock.seek(0)
+    lock.truncate()
+    json.dump(job, lock)
+    lock.seek(0)
+    try:
+        subprocess.Popen([sys.executable, str(HERE / "orchestrate.py"), command], cwd=cwd, stdin=lock,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        lock.truncate(0)
+        raise
+
+
+def _claim_worker_lock():
+    """Move the inherited lock off stdin onto a close-on-exec descriptor so child gates never inherit it."""
+    fd = os.dup(sys.stdin.fileno())
+    os.set_inheritable(fd, False)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), sys.stdin.fileno())
+    return os.fdopen(fd, "r+")
+
+
+def _queue_prebake(job):
+    """Pass only this workspace's lock to the child. A killed worker leaves no permanent reservation."""
+    path = _prebake_path(job["path"])
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fullsend.wake(job, time.time() + 60)
+            return {"pending": True}
+        result = path.with_suffix(".json")
+        if result.exists():
+            try:
+                rec = json.loads(result.read_text())
+                if rec.get("job") == job and 0 <= time.time() - rec["ts"] < 1800:
+                    return rec["evidence"]
+            finally:
+                result.unlink(missing_ok=True)
+        _start_worker(lock, job, "prebake")
+        fullsend.wake(job, time.time() + 600)
+        return {"pending": True}
+
+
+def _run_prebake(job, lock=None):
+    import microtick  # noqa: PLC0415
+    from _gl.state_io import write_private_atomic  # noqa: PLC0415
+    path, gen = job["path"], job["_fs_generation"]
+    try:
+        if fullsend.generation(job) != gen:
+            return
+        with diag.span("prebake"):
+            evidence = prebake_tryout(job)
+        if fullsend.generation(job) == gen:
+            result = _prebake_path(path).with_suffix(".json")
+            write_private_atomic(result, json.dumps({"job": job, "ts": time.time(), "evidence": evidence}))
+    finally:
+        if lock:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        if microtick.orchestrator_enabled():
+            microtick.enqueue(path, "verify", immediate=True, generation=gen)
+
+
 def prebake_tryout(r):
     """Run/reuse deterministic `tryout.py` evidence before launching a fresh LLM verifier (respecting tick budget)."""
     global _gate_deadline
@@ -871,22 +950,33 @@ def prebake_tryout(r):
             return None
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
-        if budget < 30:
+        if TICK_LOCK_FD is None and budget < 30:
             return None
         target = mr.get("target_branch") or ""
         base = local_gates.base_ref(path, target) or (f"origin/{target}" if target else "origin/main")
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
-        if _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
+        if TICK_LOCK_FD is not None:
+            job = _prebake_job(r, plan)
+            return _queue_prebake(job) if job else None
+        if "base_sha" in r:
+            if _prebake_job(r, plan) != r:
+                return None
+        elif _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
             return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
         shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
-        want_shots = shows_mac_app and bool(tryout.configured_hosts(tryout.load_config(path)))
+        cfg = tryout.load_config(path)
+        want_shots = shows_mac_app and bool(tryout.configured_hosts(cfg))
+        if "base_sha" in r:
+            budget = 1200 + sum(tryout.gate_secs(cfg, g) or tryout.DEFAULT_GATE_SECS for g in plan.get("required_gates") or ())
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
             fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
         )
+        if "base_sha" in r and (bundle.get("sha") != sha or not bundle.get("revision_verified") or _prebake_job(r, plan) != r):
+            return None
         return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": bundle.get("tests_only") is True and not plan.get("scenarios")}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
         return None
@@ -2423,7 +2513,7 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
     recovery = (waiting_publish(r, card, parked_row=True) if waiting else _recover_local(r, card)) if generation else None
     if dirty_build_retry and _is_dirty_hold(recovery):
         recovery = None
-    if not waiting and (ci_act := ci_intel.gate(r, card)):
+    if not waiting and (ci_act := _ci_gate_action(r, card, generation)):
         if recovery and recovery.get("local_hold"):
             return recovery, False, records
         if ci_act["do"] != "ci_retry" or not generation:
@@ -2477,6 +2567,9 @@ def plan(rows, cards, judge=True):
         nxt, card = r["next"], cards.get(r["card"]) or ws_state.load(r["card"])
         generation = fullsend.generation(r, snapshot=members)
         act = lambda r=r, gen=generation, **a: acts.append({"ws": r["name"], "id": r["id"]} | ({"generation": gen} if gen else {}) | a)
+        if _updating_base(r):
+            act(do="skip", why="Updating branch after target CI recovery", recheck_at=time.time() + 60)
+            continue
         if r.get("rebase"):
             act(do="skip", why="Rebase in progress", **({"unasked": True} if generation else {}))
             continue
@@ -3184,6 +3277,8 @@ def fullsend_triage(rows):
         if (nxt.get("step") != "verified" or nxt.get("owner") != "me" or v.get("phase") != "escalated" or v.get("verdict") != "uncertain"
                 or v.get("stale") or v.get("fs_triage") or v.get("fs_sent_back") or not v.get("unproven") or not fullsend.is_member(r)):
             continue
+        if (v.get("grade") or {}).get("infrastructure_gates") or any(str(u).startswith("infrastructure:") for u in v["unproven"]):
+            continue
         gaps = [u for u in v["unproven"] if isinstance(u, str) and u.strip()][:TRIAGE_MAX]
         generation = fullsend.generation(r)
         if not generation or r.get("_fs_generation", generation) != generation:
@@ -3369,9 +3464,14 @@ def act(rows, cards, acts):
             claimed.add(request)
         try:
             result = act_one(r, name, a, cards, live_snapshot, rows)
+            if (a["do"] == "cmd" and a.get("generation") and a["cmd"][:3] == ["gh", "pr", "ready"]
+                    and any(x.startswith("ran ") for x in result) and forge_actions + 1 < OPTS["max_forge_actions"]):
+                if follow := _merge_after_ready(r, a["generation"], rows):
+                    forge_actions += 1
+                    result += follow
             done += result
             chain_after(r, a["do"], result, peers=list(by.values()))
-            if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ")) for x in result):
+            if a["do"] in ("cmd", "ci_retry") and any(x.startswith(("ran ", "FAILED ", "ci-retried ", "updating ")) for x in result):
                 forge_actions += 1
             if a["do"] == "goal" and any(x.startswith("backfilled ") for x in result):
                 cards[r["card"]] = ws_state.load(r["card"])
@@ -3435,14 +3535,16 @@ def chain_after(r, do, result, peers=()):
     """Queue the micro-tick an act_one result calls for: a mechanical step went through ("step"), or its plan was stale
     ("stale": re-plan from a fresh scan now, not at the next scheduled tick). A CI retry is a step too: its scan sees the
     re-run running, so the row is `ci`-owned and the poll sees it finish (at this head, which the poll forgets now)."""
-    if r.get("_merged_now") and peers:
-        _wake_deferred_siblings(r, peers)
+    if r.get("_merged_now"):
+        if peers:
+            _wake_deferred_siblings(r, peers)
+        return
     if do == "ci_retry" and any(x.startswith("ci-retried ") for x in result):
         with contextlib.suppress(Exception):
             import microtick  # noqa: PLC0415
             microtick.forget_ci(r.get("path"))
         chain_step(r)
-    elif do in ("cmd", "rereview", "confirm_drift") and any(x.startswith(STEP_WENT) for x in result):
+    elif do in ("cmd", "rereview", "confirm_drift", "drift") and any(x.startswith(STEP_WENT) for x in result):
         chain_step(r)
     elif any(x.startswith("left ") and STALE.search(x) for x in result):
         chain_step(r, "stale")
@@ -3455,7 +3557,7 @@ def chain_step(r, reason="step"):
         return
     with contextlib.suppress(Exception):  # best effort: the scheduled tick still comes
         import microtick  # noqa: PLC0415
-        microtick.enqueue(r["path"], reason=reason, blocking=False)
+        microtick.enqueue(r["path"], reason=reason, blocking=False, immediate=reason == "step")
 
 
 def _wake_after_microtick(workspace, merged_now, rows, peers, acts, cards):
@@ -3535,6 +3637,31 @@ def _act_goal(r, name, a, ref, snapshot):
 
 def _is_merge_cmd(cmd):
     return any(tok in ("merge", "checked-merge") for tok in (cmd or ()))
+
+
+def _merge_after_ready(r, generation, peers):
+    """Only fuse an already audited merge. A stale or inconclusive read leaves the usual chained tick."""
+    mr = r["mr"]
+    try:
+        live = greenlight.mr_details(r["project"], mr["iid"], "github")
+        if (live.get("draft") is not False or fullsend.generation(r) != generation
+                or any(live.get(k) != mr.get(k) for k in ("sha", "target_branch", "source_branch"))):
+            return None
+        row = {**r, "mr": {**mr, **live}, "_fs_generation": generation}
+        nxt = row["next"] = greenlight.evaluate(row, live, None)
+        cmd = nxt.get("cmd") or []
+        if (nxt["step"] != "merge" or nxt["owner"] != "greenlight" or cmd[2:3] != ["checked-merge"]
+                or "semantic audit passed" not in nxt["action"]):
+            return None
+        actions = plan([row], {}, judge=False)
+    except Exception:  # noqa: BLE001 - the ready action succeeded, let the next scan handle mergeability
+        return None
+    if len(actions) != 1 or actions[0].get("do") != "cmd" or actions[0].get("cmd") != cmd or actions[0].get("generation") != generation:
+        return None
+    result = act_one(row, row["name"], actions[0], {}, peers=peers)
+    if any(x.startswith("ran ") for x in result):
+        r["_merged_now"] = True
+    return result
 
 
 def _act_cmd(r, name, a, key, ref, snapshot, peers):
@@ -4002,6 +4129,8 @@ def _prepare_verified_turn(r, name, key, ref, v):
     if gate := local_gate_failure(r):
         return as_builder_fix(r, gate), gate, [], None
     if prebake := prebake_tryout(r):
+        if prebake.get("pending"):
+            return r, None, [], [f"left {name}: tryout running"]
         pb = prebake["bundle"]
         pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
         pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
@@ -4443,11 +4572,146 @@ def _ci_retry_block(r):
     return ""
 
 
+def _updating_base(row):
+    if not row.get("path"):
+        return False
+    path = _prebake_path(row["path"]).with_suffix(".update")
+    if not path.exists():
+        return False
+    try:
+        with path.open() as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    return False
+
+
+def _base_update_job(row, target, generation):
+    return {"generation": generation, "head": row["mr"]["sha"], "target": target,
+            "card": row["card"], "identity": fullsend.rebase_identity(row)}
+
+
+def _base_update_fallback(row, target, generation):
+    mr = row.get("mr") or {}
+    if not (row.get("path") and generation and target and mr.get("sha")):
+        return False
+    path = _prebake_path(row["path"]).with_suffix(".update")
+    if not path.exists():
+        return False
+    job = _base_update_job(row, target, generation)
+    try:
+        with path.open() as fh:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            saved = json.loads(fh.read())
+    except (BlockingIOError, OSError, ValueError):
+        return False
+    return isinstance(saved, dict) and saved.get("fallback") is True and all(saved.get(k) == v for k, v in job.items())
+
+
+def _ci_gate_action(r, card, generation):
+    ci_act = ci_intel.gate({**r, "_fs_generation": generation}, card)
+    if (ci_act and ci_act["do"] == "ci_retry" and ci_act.get("recovered_base") and generation
+            and _base_update_fallback(r, ci_act["recovered_base"], generation)):
+        return None
+    return ci_act
+
+
+def _update_branch(row, target, generation):
+    """One update per handoff, PR head and passing base. Never retry an ambiguous write."""
+    path = _prebake_path(row["path"]).with_suffix(".update")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    job = _base_update_job(row, target, generation)
+    with path.open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        lock.seek(0)
+        saved = lock.read()
+        if saved:
+            try:
+                previous = json.loads(saved)
+            except ValueError:
+                return False  # damaged receipt: an update may already have gone out
+            if not isinstance(previous, dict):
+                return False
+            if all(previous.get(k) == v for k, v in job.items()):
+                if not isinstance(previous.get("retry"), int | float):
+                    return False
+                if time.time() < previous["retry"]:
+                    return True
+        _start_worker(lock, job, "update-base", row["path"])
+    return True
+
+
+def _write_update_receipt(lock, payload):
+    if lock:
+        lock.seek(0)
+        lock.truncate()
+        json.dump(payload, lock)
+
+
+def _run_base_update(job, lock=None):
+    import audit  # noqa: PLC0415
+    path = os.getcwd()
+    from _gl.state_io import read_json  # noqa: PLC0415
+    peers = read_json(greenlight.STATE / "last.json", {}).get("rows", [])
+    row = {**(audit.row_for(path, peers) or {"path": path}), "card": job["card"]}
+    gen = job["generation"]
+    retry = None
+    try:
+        if (not gen or fullsend.generation(row) != gen or fullsend.rebase_identity(row) != job["identity"] or not may_push(row)
+                or row["mr"].get("sha") != job["head"] or not audit.fetch_mr_refs(path, row)
+                or _ci_retry_block(row) or target_unconfirmed(row) or fullsend.peer_hold(row, refresh=True)
+                or open_question(row) or row["id"] in _deferrals(peers, {})[0]):
+            retry = time.time() + 60
+            _write_update_receipt(lock, {**job, "retry": retry})
+            return
+        try:
+            rc = fullsend.integrate(gen, job["head"], recovered_base=job["target"])
+        except (RuntimeError, subprocess.TimeoutExpired):
+            retry = time.time() + 60
+            _write_update_receipt(lock, {**job, "retry": retry})
+            return
+        except ValueError:
+            _write_update_receipt(lock, {**job, "fallback": True})
+            return
+        if rc == 0:
+            audit.main(["gate", "push", "--execute", "--full-send-generation", gen])
+    finally:
+        if lock:
+            lock.flush()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        fullsend.wake({**row, "_fs_generation": gen}, retry)
+
+
+def _resume_base(r, name, a):
+    import local_gates  # noqa: PLC0415
+    target = a["recovered_base"]
+    if local_gates._git(r["path"], "merge-base", "--is-ancestor", target, a["sha"]) == "":
+        return None  # a same-SHA rerun is enough
+    if (not a.get("generation") or not may_push(r) or r.get("_deferred") or target_unconfirmed(r)
+            or fullsend.peer_hold(r, refresh=True) or open_question(r) or fullsend.generation(r) != a["generation"]):
+        return [f"left {name}: branch update held after CI recovery"]
+    if _update_branch(r, target, a["generation"]):
+        fullsend.wake(r, time.time() + 60)
+        return [f"updating {name}: branch after CI recovery"]
+    update_key = f"@ci-update:{r['card']}:{a['sha']}"
+    if update_key not in greenlight.pinged():
+        greenlight.ping(
+            f"{name}: automatic branch update after target recovery did not finish. Check local work and the push gate.",
+            key=update_key, ws=[r["id"]], kind="ci-outage", never_auto=True, verbatim=True, dedupe="open",
+        )
+    return [f"left {name}: branch update needs attention after CI recovery"]
+
+
 def _act_ci_retry(r, name, a):
     """Retry the failed jobs once per (sha, job): the counter is on the card before the forge call, so a crash can't loop."""
     if a.get("generation") and (block := _ci_retry_block(r)):
         fullsend.wake(r, time.time() + 60)
         return [f"left {name}: {block} before CI retry"]
+    if a.get("recovered_base") and (result := _resume_base(r, name, a)):
+        return result
     o, key = ci_intel.opts(), r["card"]
     jobs = {ci_intel.job_ref(j)[1]: j for j in a["jobs"]}
     if not jobs or None in jobs:
@@ -4496,7 +4760,8 @@ def _act_ci_hold(r, name, a, peers=()):
         if probe and probe["id"] == r["id"]:
             fullsend.wake(r, time.time() + ci_intel.TARGET_TTL)
     if group and a["group"] not in greenlight.pinged():
-        sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage")
+        sent = greenlight.ping(ci_intel.ping_text(group), key=a["group"], ws=group["ws"], kind="ci-outage",
+                               never_auto=True, verbatim=True)
         if sent is not None and not (isinstance(sent, dict) and sent.get("deduped")):
             log({"ws": name, "did": "ci-outage-ping", "step": "ci_green", "key": a["group"], "n": len(group["ws"]), "class": a["class"]})
             return [f"held {name}: {a['why']} (pinged once for {len(group['ws'])} workspace(s))"]
@@ -4856,7 +5121,13 @@ def scanned():
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "help"
-    if cmd == "plan":
+    if cmd == "update-base":
+        with _claim_worker_lock() as lock:
+            _run_base_update(json.load(lock), lock)
+    elif cmd == "prebake":
+        with _claim_worker_lock() as lock:
+            _run_prebake(json.load(lock), lock)
+    elif cmd == "plan":
         workspace = flag_value(sys.argv, "--workspace")
         if workspace == "":
             sys.exit("usage: orchestrate.py plan [--json] [--workspace <path>]")
