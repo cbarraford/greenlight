@@ -362,6 +362,38 @@ struct PairLink: Hashable, Sendable {
     }
 }
 
+/// A `greenlight://` link that opens a screen in the app. Any web page can open one, so it may only show a screen, never send an answer.
+enum AppLink: Hashable, Sendable {
+    case loft
+    case question(device: String, id: String)
+
+    init?(_ link: URL) {
+        guard link.scheme?.lowercased() == "greenlight", let host = link.host()?.lowercased() else { return nil }
+        let q = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        switch host {
+        case "loft": self = .loft
+        case "question":
+            guard let device = q.first(where: { $0.name == "host" })?.value, !device.isEmpty,
+                  let id = q.first(where: { $0.name == "id" })?.value, !id.isEmpty else { return nil }
+            self = .question(device: device, id: id)
+        default: return nil
+        }
+    }
+
+    var url: URL {
+        var c = URLComponents()
+        c.scheme = "greenlight"
+        switch self {
+        case .loft:
+            c.host = "loft"
+        case .question(let device, let id):
+            c.host = "question"
+            c.queryItems = [.init(name: "host", value: device), .init(name: "id", value: id)]
+        }
+        return c.url!
+    }
+}
+
 /// Calls to one phone server.
 enum API {
     private static let session: URLSession = {
@@ -490,7 +522,12 @@ enum API {
 
     /// Safe to send again: the same answer from this phone is recorded once.
     static func answer(_ h: Host, _ q: Question, _ answer: String) async throws(Trouble) -> Outcome {
-        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/questions/\(q.id)/answer"), token: h.token, body: ["seen": q.seen, "answer": answer])
+        try await self.answer(h, id: q.id, seen: q.seen, answer)
+    }
+
+    /// Sends an answer using the `id` and `seen` shown on screen or in a widget.
+    static func answer(_ h: Host, id: String, seen: String, _ answer: String) async throws(Trouble) -> Outcome {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/questions/\(id)/answer"), token: h.token, body: ["seen": seen, "answer": answer])
         let f = try? JSONDecoder().decode(Fault.self, from: data)
         switch f?.did {
         case "changed": return .changed
