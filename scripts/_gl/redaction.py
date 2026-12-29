@@ -70,6 +70,28 @@ def redact_secrets(text: str, *, joined: bool = False) -> str:
     return text
 
 
+# What a model quotes is often cut short, unquoted or JSON: a credential's name with any value after it, a token's prefix with
+# any tail, a login in a URL, or any long run of letters and digits.
+_QUOTED_NAME_RE = re.compile(
+    r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private|auth|signing|encryption)[_-]?key)[\w-]*"
+    r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*|\b(?:bearer|basic)\s+(?=\S*\d)")
+_QUOTED_VALUE_RE = re.compile(r""""(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
+_QUOTED_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AIza|AKIA|ASIA|eyJ|(?<![A-Za-z0-9])sk-)[\w.-]{4,}"
+    r"|(?<![\w+=-])(?=[A-Za-z_+=-]*\d)(?=[\d_+=-]*[A-Za-z])[\w+=-]{32,}")
+_QUOTED_LOGIN_RE = re.compile(r"(://[^\s/@:]*:)(?!\d{1,5}(?:[/\s\"'`,;)]|$))[^\s/@]+")
+
+
+def redact_quoted_secrets(text: str) -> str:
+    """Mask all that could be a credential in a short quote shown to a person. Far looser than the gate's own patterns."""
+    text = redact_secrets(text, joined=True)
+    for m in reversed(list(_QUOTED_NAME_RE.finditer(text))):  # last first: a value can hold another name
+        if value := _QUOTED_VALUE_RE.match(text, m.end()):
+            text = text[:m.end()] + "…" + text[value.end():]
+    text = _QUOTED_LOGIN_RE.sub(r"\1…", text)
+    return _QUOTED_TOKEN_RE.sub(lambda m: m[0][:4] + "…", text)
+
+
 def redact_diff_pii(text: str) -> str:
     """Preserve diff structure for semantic checks without sending personal data in full-diff context."""
     text = EMAIL_RE.sub(lambda m: m[0] if public_email(m[0]) else "[email redacted]", text)

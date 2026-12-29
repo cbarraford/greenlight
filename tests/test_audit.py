@@ -381,12 +381,27 @@ for _raw_quote, _needle in (
     (f'db_password = "{_pw_quote_val}" — hardcoded credential', _pw_quote_val),
     (_api_key_lhs + _pw_quote_val, _pw_quote_val),
     ("x" * 492 + " " + _api_key_lhs + _pw_quote_val + '"', _pw_quote_val),
+    # Shapes the gate's own patterns don't know, which is why the model still saw them: unquoted, JSON, or cut short
+    (f"DB_PASSWORD={_pw_quote_val}", _pw_quote_val),
+    (f"password: {_pw_quote_val} in the config", _pw_quote_val),
+    ("api_key: " + "k3" * 20, "k3k3k3k3"),
+    ('"password": "' + _pw_quote_val + '"', _pw_quote_val),
+    ('{\\"password\\": \\"' + _pw_quote_val + '\\"}', _pw_quote_val),
+    ('password = "' + _pw_quote_val + '\\', _pw_quote_val),
+    ('\tpassword = "' + _pw_quote_val + '\\password = "' + _pw_quote_val, _pw_quote_val),
+    ("x" * 470 + " ghp_" + "Z" * 25, "ZZZZZ"),
+    ("curl -H 'Bearer " + "q7" * 6 + "'", "q7q7"),
+    ("postgres://admin:" + _pw_quote_val, _pw_quote_val),
+    ("key " + "q7" * 20 + " looks random", "q7q7q7"),
     (f"{_pem_begin}\nMIIEowIBAAKCAQEAsecretbody\n{_pem_end}\nin file", "MIIEowIBAAKCAQEAsecretbody"),
 ):
     ans[Q["no_secrets_or_pii"]] = {"value": False, "prob": 0.05, "provider": "haiku", "evidence": _raw_quote}
     r_sec_q = audit.contracts({}, ("no_secrets_or_pii",), diff=DIFF)
     assert not r_sec_q["ok"] and _needle not in json.dumps(r_sec_q), (_needle, r_sec_q)
     assert _needle not in "\n".join(audit.lines(r_sec_q)) and _needle not in audit.summary(r_sec_q), (_needle, audit.lines(r_sec_q))
+# Personal data and plain prose come through whole
+for _plain in ("'Jane Doe', 123 Elm St — a street address", "https://host.example:8080/a is a risk-assessment page", "jane@" + "private-mail.test"):
+    assert audit._redact_safe_evidence(_plain) == _plain, audit._redact_safe_evidence(_plain)
 # Direct lines()/summary() calls also redact real secrets in a SafeToPublish model failure while keeping personal-data quotes
 _direct_sec = {"ok": False, "failed": [{"check": "no_secrets_or_pii", "contract": "SafeToPublish", "question": Q["no_secrets_or_pii"],
                                         "p_broken": 0.9, "provider": "haiku", "evidence": f"found {tok} in note"}]}
@@ -448,6 +463,14 @@ for _benign_path, _benign_line in (
     ("tests/test_ui.spec.js", '    /* test.only("old") */ const skip = true;'),
     ("tests/test_ui.spec.js", '    test("should skip closed PRs", { skip: false }, () => {});'),
     ("tests/SetupTests.swift", '    func fit(_ app: Int) -> Bool { return app > 0 }'),
+    ("tests/test_argv.py", '    def xfail(): return 1'),
+    ("tests/test_argv.py", '    run(cmd, skip=3)'),
+    ("tests/test_argv.py", '    row = {"skip": True, "only": True}'),
+    ("tests/test_ui.spec.js", '    const row = { only: "main", todo: 3, skip: null };'),
+    ("tests/test_ui.spec.js", "    assert.equal(state, 'skip');"),
+    ("tests/lib_test.rs", '    let rest = items.iter().skip(1);'),
+    ("tests/ViewTests.swift", '    Button("Skip") {}.disabled(true)'),
+    ("tests/run_test.sh", '    skip=1'),
 ):
     _bdiff = f"diff --git a/{_benign_path} b/{_benign_path}\n--- a/{_benign_path}\n+++ b/{_benign_path}\n@@ -0,0 +1 @@\n+{_benign_line}\n"
     assert "Skip/only added:" not in audit.test_signals(_bdiff), (_benign_path, _benign_line, audit.test_signals(_bdiff))
@@ -481,9 +504,37 @@ for _real_path, _real_line in (
     ("tests/FooTest.java", '    @Disabled("flaky")'),
     ("tests/FooTest.java", '    @Ignore'),
     ("tests/FooTests.cs", '    [Fact(Skip = "flaky")]'),
+    ("tests/FooTests.cs", '    [Ignore("flaky")]'),
+    ("tests/FooTests.swift", '    XCTExpectFailure("flaky")'),
+    # Spelled without the framework's name, or away from the test's own line
+    ("tests/test_x.py", '    skip("later")'),
+    ("tests/test_x.py", '    @skipIf(True, "flaky")'),
+    ("tests/test_x.py", '    run = skipUnless(ready, "flaky")(run)'),
+    ("tests/test_x.py", '    @mark.skip(reason="later")'),
+    ("tests/test_x.py", '    pytest.param(1, marks=mark.xfail),'),
+    ("tests/test_x.py", '    raise SkipTest'),
+    ("tests/test_x.py", '    if n // 2: pytest.skip("odd")'),
+    ("tests/test_ui.spec.js", '      skip: true,'),
+    ("tests/test_ui.spec.js", '      "skip": "flaky",'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip }, () => {});'),
+    ("tests/test_ui.spec.js", '    test(name(), { timeout: 5, only: true }, () => {});'),
+    ("tests/test_ui.spec.js", '    const itIf = has ? it : it.skip;'),
+    ("tests/test_ui.spec.js", '    test["skip"]("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    testInfo.skip();'),
+    ("tests/test_ui.spec.js", '    test.info().skip(true, "flaky");'),
+    ("tests/test_ui.spec.js", '    fdescribe("suite", () => {});'),
+    ("spec/a_spec.rb", '    skip "later"'),
+    ("spec/a_spec.rb", '    it "opens", skip: true do'),
+    ("test/a_test.exs", '    @tag :skip'),
+    ("tests/a.bats", '  skip'),
 ):
     _rdiff = f"diff --git a/{_real_path} b/{_real_path}\n--- a/{_real_path}\n+++ b/{_real_path}\n@@ -0,0 +1 @@\n+{_real_line}\n"
     assert "Skip/only added:" in audit.test_signals(_rdiff), (_real_path, _real_line, audit.test_signals(_rdiff))
+# A long line of openers or escaped quotes is read in linear time: these took seconds.
+for _opener in ("skip test({", 'skip \\"', "skip /*", "skip [Fact(", "skip @Test("):
+    _t0 = time.process_time()
+    audit._is_test_skip("tests/test_ui.spec.js", _opener * (40000 // len(_opener)))
+    assert time.process_time() - _t0 < 2, (_opener, time.process_time() - _t0)
 sql = "diff --git a/tests/q.sql b/tests/q.sql\n--- a/tests/q.sql\n+++ b/tests/q.sql\n@@ -1,2 +1,1 @@\n--- assert rows\n-select 1;\n"
 assert audit.test_signals(sql) == "Test files: 1 assertion lines removed, 0 added."  # a removed "-- ..." line isn't a header
 calls.clear()
@@ -3245,6 +3296,31 @@ with mock.patch.object(fake, "batch", side_effect=_safe_rejudge_quote("123 Elm S
     _sq_got = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _sq_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
 assert not _sq_got["ok"] and _sq_got["failed"][0]["evidence"] == "123 Elm St — street address", _sq_got
 assert "Evidence: 123 Elm St — street address" in audit.lines(_sq_got)[0], audit.lines(_sq_got)
+
+# A quote explains the first judge's block without settling it: the second read is still taken, for a push and for a merge audit
+for _sq_second, _sq_ok in ((True, True), (False, False)):
+    def _quoted_first(state, questions, *, _second=_sq_second, **_kw):
+        if state.get("merge_rejudge"):
+            return {k: {"value": _second, "prob": 0.95 if _second else 0.05, "provider": "haiku", "evidence": ""} for k in questions}
+        return {k: ({"value": False, "prob": 0.1, "provider": "haiku", "evidence": "'x = 1' looks odd"} if k == "no_secrets_or_pii"
+                    else {"value": k != "tests_not_weakened", "prob": 0.1 if k == "tests_not_weakened" else 0.95, "provider": "haiku"})
+                for k in questions}
+    with mock.patch.object(fake, "batch", side_effect=_quoted_first), \
+         mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+         mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+        _qf_first = audit.contracts({"cwd": wt, "action": "push"}, audit.MERGE_CHECKS, goal="Bump x", diff=DIFF, outbound="msg")
+        assert {f["check"] for f in _qf_first["failed"]} == {"no_secrets_or_pii", "tests_not_weakened"}, _qf_first
+        _qf_push = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _qf_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
+        _qf_merge = audit._merge_rejudge_each(wt, {"cwd": wt, "action": "merge"}, _qf_first, goal="Bump x", diff=DIFF, outbound="msg")
+    assert _qf_push["ok"] is _sq_ok and _qf_merge["ok"] is _sq_ok, (_qf_push, _qf_merge)
+    if not _sq_ok:  # the first judge's quote stays with the block
+        assert all("'x = 1' looks odd" in audit.summary(r) for r in (_qf_push, _qf_merge)), (_qf_push, _qf_merge)
+# A merge audit blocked on two contracts keeps the second judge's quote too
+with mock.patch.object(fake, "batch", side_effect=_safe_rejudge_quote("123 Elm St — street address")):
+    _mq_first = {**_sq_first, "failed": [*_sq_first["failed"], {"check": "tests_not_weakened", "contract": "GenuineFix", "question": "",
+                                                               "p_broken": 0.9, "provider": "haiku", "evidence": ""}]}
+    _mq_got = audit._merge_rejudge_each(wt, {"cwd": wt, "action": "merge"}, _mq_first, goal="Bump x", diff=DIFF, outbound="msg")
+assert "123 Elm St — street address" in audit.summary(_mq_got), _mq_got
 
 # gate pr --execute / gate push --execute blocked by SafeToPublish model quote: printed locally, never posted to forge
 _pr_meta = Path(wt) / "pr_safe_meta.json"

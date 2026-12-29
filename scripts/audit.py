@@ -33,8 +33,8 @@ For a Full send member, a push NoScopeCreep alone blocks is judged once more by 
 no other harness answers for it), given the goal, the linked issue, repository constraints and the first judge's objection.
 An identical objection can reuse both verdicts for the same assignment, commits, model and policy. A pass rides in the push
 receipt as scope_rejudged. A Full send push that GenuineFix or SafeToPublish alone blocks, on a model's word with no evidence
-and no deterministic hit, gets the merge audit's second judge, once per blocked contract (push_rejudge). Only the pinned model
-may answer it: a capped one leaves the block. No other contract, and nobody outside Full send, is re-judged.
+(a SafeToPublish quote that names no file:line isn't any) and no deterministic hit, gets the merge audit's second judge, once
+per blocked contract (push_rejudge). Only the pinned model may answer it: a capped one leaves the block. No other contract, and nobody outside Full send, is re-judged.
 
 The outbound scorer rates each drafted comment for severity, evidence and non-nitpickiness (a reply: whether it really
 answers its thread, and its evidence): weak nits are dropped, medium ones kept as local drafts, and only high-precision ones
@@ -72,6 +72,7 @@ from _gl.redaction import (  # noqa: E402
     SECRET_RES as SECRET_RES,
     public_email as public_email,
     redact_diff_pii as redact_diff_pii,
+    redact_quoted_secrets,
     redact_secrets as redact_secrets,
     unclosed_private_key as unclosed_private_key,
 )
@@ -197,9 +198,10 @@ MAXC = 45000  # context chars per question; a longer diff is asked in parts (eve
 MAXPARTS = 60  # large multi-file PRs still audit every part (~1.7 M chars was 39); beyond this, an error (blocks), not a partial pass
 DEF = {"threshold": 0.8, "post": 0.75, "draft": 0.45, "require_model": True,
        "push_timeout": 900}  # seconds for the gated git push: the repo's pre-push hook (lint + test-py) runs ~130 s
-CACHE_VERSION = 6  # 3: merge passes scan each commit's added content; 4: identity emails are no longer scanned;
+CACHE_VERSION = 7  # 3: merge passes scan each commit's added content; 4: identity emails are no longer scanned;
 #                   5: role (no-reply) emails, decimal/colon-field digits and main-merge commits no longer block;
-#                   6: team role address 'devs' no longer blocks SafeToPublish
+#                   6: team role address 'devs' no longer blocks SafeToPublish;
+#                   7: the word "skip" and another part's test facts are no longer GenuineFix evidence
 
 
 def cfg():
@@ -453,38 +455,50 @@ def secrets(text, diff=False):
 TEST_FILE_RE = re.compile(r"(^|/)(tests?|spec|__tests__)/|(_test|_spec|\.test|\.spec)\.\w+$|(^|/)test_[^/]*$")
 _SLASH_COMMENT_EXT_RE = re.compile(r"\.(?:[cm]?[jt]sx?|swift|go|rs|java|kts?|c|cc|cpp|h|hpp|cs|mm?|dart)$", re.I)
 _JS_EXT_RE = re.compile(r"\.[cm]?[jt]sx?$", re.I)
-_STRIP_SLASH_NOISE_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|/\*.*?\*/|//.*$''')
-_STRIP_HASH_NOISE_RE = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|//.*$|#.*$''')
-_JS_FIT_RE = re.compile(r"^\s*fit\s*\(")
+_BARE_SKIP_EXT_RE = re.compile(r"\.(?:rb|exs?|bats|sh)$", re.I)  # there `skip` is a statement and `skip: true` or `:skip` a tag
+_STRING = r"""\\.|(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"""
+_STRIP_SLASH_NOISE_RE = re.compile(_STRING + r"|/\*.*?(?:\*/|$)|//.*$")
+_STRIP_HASH_NOISE_RE = re.compile(_STRING + r"|#.*$")  # not `//`: in Python that's a division, with code after it
+_SKIP_WORD_RE = re.compile(r"skip|xfail|only|todo|fixme|ignore|disabled|expect\w*failure|\b[xf](?:it|test|describe|context)\b", re.I)
+_SKIP_KEY_RE = re.compile(r"""["'`](skip|only|todo|fixme)["'`]""")
+_JS_SKIP_RE = re.compile(  # a focused `fit(`, `test["skip"]`, and the options `skip: true`, `{ skip }`, on the test's line or their own
+    r"^\s*fit\s*\(|\w\s*\[(?:skip|only|todo|fixme)\]"
+    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|0)\b))|(?:only|todo)\s*:\s*true\b)")
+_BARE_SKIP_RE = re.compile(r"^\s*skip\b(?!\s*[=.\[])|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
 WEAK_RE = re.compile(
-    r"\bpytest\.mark\.(?:skip|skipif|xfail)\b"
-    r"|\bpytest\.(?:skip|xfail|importorskip)\s*\("
-    r"|\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure|SkipTest)\b"
-    r"|@(?:skip|skipIf|skipUnless|expectedFailure|xfail|Disabled|Ignore)\b"
-    r"|\b(?:skipIf|skipUnless|xfail)\s*\("
-    r"|\b\w+\.skipTest\s*\("
-    r"|\braise\s+(?:unittest\.)?SkipTest\b"
-    r"|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel)\.(?:skip|skipIf|only|fixme|todo)(?:\s*\(|\.)"
-    r"|\b(?:this|t)\.skip\s*\("
-    r"|\b(?:it|test|describe|suite)\s*\([^)]*\{[^}]*\b(?:skip|only|todo)\s*:(?!\s*(?:false|null|undefined|0)\b)"
+    r"@(?:\w+\.)*(?:skip|skip[iI]f|skipUnless|expectedFailure|xfail|Disabled|Ignore)\b"
+    r"|\b(?:mark|unittest)\.(?:skip|skip[iI]f|skipUnless|xfail|expectedFailure)\b"
+    r"|(?<!def )(?<!func )(?<!function )(?<![\w.])(?:skip|skip[iI]f|skipUnless|xfail|importorskip)\s*\("
+    r"|\.(?:skip(?!\s*\(\s*\d)|skip[iI]f|skipUnless|skipTest|xfail|importorskip)\s*\("  # .skip(3) moves an iterator on
+    r"|\bSkipTest\b"
+    r"|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)(?:\?\.|\.)(?:skip|skipIf|only|fixme|todo)\b"
     r"|\b(?:xit|xtest|xdescribe|xcontext)\b"
     r"|\b(?:fdescribe|fcontext)\s*\("
     r"|(?:\b(?:[tbf]|tb|tc)\b|\.[Tt]\(\))\.Skip(?:f|Now)?\s*\("
     r"|\bXCTSkip(?:If|Unless)?\s*\("
-    r"|\bXCTExpectFailure\s*\("
-    r"|@Test\s*\([^)]*\.disabled\b"
+    r"|\bXCTExpectFailure\b"
+    r"|@(?:Test|Suite)\b[^@]*\.disabled\b"
     r"|#\[\s*ignore\b"
     r"|\[\s*Ignore\b"
-    r"|\[\s*(?:Fact|Theory)\s*\([^)]*\bSkip\s*="
+    r"|\[\s*(?:Fact|Theory)\s*\([^)\[]*\bSkip\s*="
 )
 ASSERT_RE = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal)\w*)\b")
 
 
 def _is_test_skip(path, line):
-    """True when an added line in a test file contains a real test skip/xfail/only marker or call, not the word 'skip' in prose/data."""
-    strip = _STRIP_SLASH_NOISE_RE if _SLASH_COMMENT_EXT_RE.search(path) else _STRIP_HASH_NOISE_RE
-    code = strip.sub("", line)
-    return bool(WEAK_RE.search(code) or (_JS_EXT_RE.search(path) and _JS_FIT_RE.search(code)))
+    """True when an added line in a test file contains a real test skip/xfail/only marker or call, not the word 'skip' in prose/data.
+    It sees one line at a time, so a call quoted in a multi-line string or comment still counts: a miss would weaken the gate."""
+    if not _SKIP_WORD_RE.search(line):
+        return False
+    js = bool(_JS_EXT_RE.search(path))
+
+    def noise(m):
+        if not m["str"]:
+            return ""
+        key = _SKIP_KEY_RE.fullmatch(m["str"]) if js else None
+        return key[1] if key and re.match(r"\s*[\]:]", line[m.end():m.end() + 9]) else '""'
+    code = (_STRIP_SLASH_NOISE_RE if _SLASH_COMMENT_EXT_RE.search(path) else _STRIP_HASH_NOISE_RE).sub(noise, line)
+    return bool(WEAK_RE.search(code) or (js and _JS_SKIP_RE.search(code)) or (_BARE_SKIP_EXT_RE.search(path) and _BARE_SKIP_RE.search(code)))
 
 
 def test_signals(diff):
@@ -572,14 +586,9 @@ SAFE_EVIDENCE = "quote the exact text you think is personal data or a credential
 
 
 def _redact_safe_evidence(text):
-    """Keep what a SafeToPublish model quoted readable locally, while masking anything that looks like a real secret."""
-    def clip_sub(s):
-        return CLIPPED_CREDENTIAL_RE.sub(lambda m: m[0][:4] + "…" if len(m[0]) > 8 else "…", s)
-    masked = " ".join(clip_sub(redact_secrets(str(text or ""), joined=True)).split())
-    masked = clip_sub(redact_secrets(masked, joined=True))
-    if len(masked) > 500:
-        masked = clip_sub(redact_secrets(masked[:500], joined=True))
-    return masked
+    """Keep what a SafeToPublish model quoted readable locally, while masking anything that looks like a real secret. The model
+    read text the gate's own patterns had masked, so what it still quotes got past them: this masks far more loosely."""
+    return redact_quoted_secrets(" ".join(str(text or "").split()))[:500]
 
 
 def _safe_evidence(answer):
@@ -2292,12 +2301,16 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
+_CITED_LINE_RE = re.compile(r"[\w./-]+\.\w+:\d+\b")
+
+
 def _has_objection_evidence(base, f, checks, push):
     """True when the failure carries objection evidence: model evidence or deterministic signals. For a push, the note that a
     diff only adds tests isn't any. A merge audit still blocks on it: its second judge is asked the first one's question, which
     clears code that only returns its tests' own answers."""
-    if _evidence(checks.get(f.get("check")) or {}):
-        return True
+    if said := _evidence(checks.get(f.get("check")) or {}):
+        # SafeToPublish is asked to quote what it flags: that explains its block. Only naming the place (file:line) settles it.
+        return base != "no_secrets_or_pii" or bool(_CITED_LINE_RE.match(said))
     ev = _evidence(f)
     if not ev:
         return False
