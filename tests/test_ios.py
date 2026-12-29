@@ -310,7 +310,7 @@ def test_only_the_push_tests_restart_springboard():
     ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
     uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
     # They add a widget to the Home Screen, so they press SpringBoard's buttons. The first also ends the app itself
-    homes = {"AnswersOnHome.swift": r"\bphone\s*\.\s*(terminate|launch|activate)\b", "RunwayOnHome.swift": r"\b(terminate|launch|activate)\(\)"}
+    homes = {"AnswersOnHome.swift": r"\bphone\s*\.\s*(terminate|launch|activate)\b", "RunwayOnHome.swift": r"\bphone\s*\.\s*(terminate|launch|activate)\b"}
     for home, restart in homes.items():
         assert [line for name, line in uses if name == home] == ['private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")'], home
         assert not re.search(restart, (ui / home).read_text()), f"{home} may not restart SpringBoard"

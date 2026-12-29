@@ -5,6 +5,14 @@ import XCTest
 @MainActor final class RunwayOnHome: PhoneTest {
     private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
+    /// Also after a failure: a widget or an open gallery left behind would be in the next test's way.
+    override func tearDown() {
+        continueAfterFailure = true
+        nonisolated(unsafe) let me = self  // XCTest calls this on the main thread; an async one that fails a check hangs it
+        MainActor.assumeIsolated { me.removeWidgets() }
+        super.tearDown()
+    }
+
     func testTheLargeWidgetOpensAWorkspaceAndTheLoft() throws {
         vault = ""
         try host("board", ["name": "busy"])
@@ -14,31 +22,32 @@ import XCTest
         if allow.waitForExistence(timeout: 5) { allow.tap() }  // asked once for each install
         title("One goal ready for you")
 
-        XCUIDevice.shared.press(.home)
-        removeWidgets()  // one that a stopped run left behind
+        removeWidgets()  // one that a killed run left behind
         try addLargeRunway()
         let row = widget("Remember who signed in,")
         see(row, 60)
+        XCTAssertNotNil(installed, "removeWidgets wouldn't find it")
         XCTAssertTrue(widget("merged since").exists, "only the large size says what merged")
         snap("runway-home-large")
 
         row.tap()
         title("Remember who signed in")
-        snap("runway-home-workspace")
         XCTAssertTrue(app.navigationBars["sign-in"].exists)
+        snap("runway-home-workspace")
 
         XCUIDevice.shared.press(.home)
-        let heading = widget("One change ready for you")
-        see(heading)
-        heading.tap()
+        press(widget("Search finds words with typos"))  // with the first still open: it has to give way
+        title("Search finds words with typos in them, in every language the shop sells in")
+        XCTAssertTrue(app.navigationBars["search"].exists)
+        snap("runway-home-second")
+
+        XCUIDevice.shared.press(.home)
+        press(widget("One change ready for you"))
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
         let loft = app.tabBars.buttons["Loft"]
         see(loft)
         try until("the heading opens the Loft") { loft.isSelected }
         snap("runway-home-loft")
-
-        XCUIDevice.shared.press(.home)
-        removeWidgets()
     }
 
     private func widget(_ words: String) -> XCUIElement {
@@ -72,9 +81,7 @@ import XCTest
         snap("runway-home-gallery")
         XCTAssertTrue(lastPage(), "never at the gallery's last page")
         add.tap()
-        let done = phone.buttons["Done"]
-        see(done)
-        done.tap()
+        press(phone.buttons["Done"])
     }
 
     /// The gallery's dots say "Page 4 of 4". The Home Screen's own are still there behind it, higher up.
@@ -84,15 +91,22 @@ import XCTest
         return n.count == 2 && n[0] == n[1]
     }
 
+    /// A widget of the app's, whatever it says: it has the app's name, as its icon has, and is wider.
+    private var installed: XCUIElement? {
+        phone.icons.matching(NSPredicate(format: "label == 'Greenlight'")).allElementsBoundByIndex.first { $0.frame.width > 200 }
+    }
+
     private func removeWidgets() {
+        XCUIDevice.shared.press(.home)  // closes the gallery too
+        RunLoop.current.run(until: .now + 1)
         for _ in 0..<4 {
-            let w = widget("One change ready for you")
-            guard w.waitForExistence(timeout: 3) else { return }
+            guard let w = installed else { return }
             w.press(forDuration: 1.5)
             press(phone.buttons["Remove Widget"])
             press(phone.alerts.buttons["Remove"])
-            _ = w.goes(5)
+            RunLoop.current.run(until: .now + 1)
         }
+        XCTAssertNil(installed, "the widget is still on the Home Screen")
     }
 
     private func press(_ b: XCUIElement, line: UInt = #line) {

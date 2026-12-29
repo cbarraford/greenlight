@@ -150,7 +150,7 @@ struct Root: View {
                     case .answer(let id, let every): Answer(id: id, everyProject: every, path: path).id(id)  // each question starts with no words of its own
                     case .goal(let id): GoalPage(id: id, path: path)
                     case .hosts: Hosts { pairing = PairRequest() }
-                    case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }
+                    case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }.id(place)  // a widget can swap one for another: no page or words of the last one
                     case .terminal(let place): Terminal(place: place)
                     }
                 }
