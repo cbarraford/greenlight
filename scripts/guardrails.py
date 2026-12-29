@@ -18,7 +18,7 @@ config.json:
                                              window; {"claude": {...}, "default": {...}} sets it per harness
       "watchdog_minutes": 90,                a working tmux agent with no new commit, no diff change and an unchanged
                                              screen for this long (and dispatched at least this long ago) is escalated;
-                                             on by default at 90, 0 or null turns it off
+                                             on by default at 90, 0 or null turns it off and closes its open questions
       "watchdog_action": "escalate"}         "kill" also ends its tmux session (opt-in; escalate is the default)
 
 Nothing here is free text in the diagnostic trail: `guard` events carry tokens (guard, did, reason, harness, model,
@@ -412,11 +412,23 @@ def _clear_takeovers(rows, state, observed):
     return changed
 
 
+def _switched_off():
+    """The watchdog is off: nothing will see its agents recover, so close its open questions (attention and the board count
+    those workspaces as yours) and forget its clocks. One you reopened yourself stays, as in every other cleanup."""
+    import decisions  # noqa: PLC0415
+    asked = [r for r in decisions.load() if decisions.is_open(r) and str(r.get("key") or "").startswith(WATCH_PREFIX)
+             and not r.get("user_reopened")]
+    for rec in asked:
+        greenlight.resolve(rec["key"], "the stall watchdog was turned off", only=rec)
+    (greenlight.STATE / WATCH).unlink(missing_ok=True)
+    return [f"closed {len(asked)} stalled-agent question{'s' if len(asked) != 1 else ''}: the watchdog is off"] if asked else []
+
+
 def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
     """A partial scan can report an exit only for an agent it actually observed."""
     mins = _minutes(opts)
     if mins is None:
-        return []
+        return _switched_off()
     t, asleep = time.time() if now is None else now, _asleep()
     state, terms = _load_watch(), None
     seen: set[str] = set()
