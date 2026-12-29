@@ -4352,6 +4352,29 @@ test("landing strip: a page opened over its sheet: Escape closes the page, not t
   await page.evaluate(() => mc.openPage("ws-b")); assert.equal(await page.locator(".sheet").count(), 0); await page.keyboard.press("Escape"); await page.waitForSelector(".sheet .abox"); assert.deepEqual([await page.evaluate(() => ui.page), await fsOps(page)], [null, []], "Escape");
   await page.evaluate(() => mc.openPage("ws-b")); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.page), null, "sent again"); assert.deepEqual(await fsOps(page), []);
 });
+test("landing strip: Undo of one sent before the second host's workspaces loaded goes to the host it was sent to", async page => {
+  const at = h => ({...threeWs[0], ...(h && {_runHost: h})}), local = {...at("local"), path: "/mac/ws-a", full_send: true};
+  await upTo(page, 2, [at("")]); await tell(page, "send ws-a"); await upTo(page, 3, [local, {...at("srv"), full_send: true}]); await page.click("#toast-act");
+  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host || ""]), [["on", ""], ["off", "srv"]]);
+});
+test("landing strip: an agent that still waits five minutes after your answer can be answered again", async page => {
+  const a = puck("ws-a", "A", "waiting"), n = async () => (await posts(page, "answer")).length;
+  await upTo(page, 2, [a]); await tell(page, "send ws-a"); await page.waitForSelector("#areply:enabled"); await page.keyboard.press("Escape"); await page.evaluate(() => { sendAnswer(puckOf("ws-a"), "Go"); mc.answered({name: "ws-a", ok: true}) });
+  await page.evaluate(() => { const now = Date.now; Date.now = () => now() + ANS_HOLD + 1000 }); await upTo(page, 3, [a]); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); const was = await n();
+  await page.evaluate(() => mc.asked({name: "ws-a", key: askKey(puckOf("ws-a")), question: "Which one?", options: []})); await page.waitForSelector("#areply:enabled"); await page.fill("#areply", "Again"); await page.evaluate(() => { ui.answerAt = 0 }); await page.keyboard.press("Enter"); await page.waitForTimeout(50);
+  assert.equal(await n(), was + 1);
+});
+test("landing strip: answering on a page over the send's sheet isn't an answer in that sheet: the send keeps waiting, and the click counts", async page => {
+  const at = (h, path) => ({...puck("same", h, "working"), _runHost: h, path, project: `x/${h}`, repo: h}), qa = ping("qa", ["same"], {host: "ha"}), qb = ping("qb", ["same"], {host: "hb"});
+  await upTo(page, 2, [at("ha", "/a/same"), at("hb", "/b/same"), {...threeWs[2], _runHost: "ha"}]); await bells(page, qa, qb); await page.evaluate(() => { runwaySend(ui.snap.pucks.filter(p => p._runHost === "ha")) }); await page.waitForSelector(".sheet .pchips");
+  await page.evaluate(() => { openPage("same", ui.snap.pucks.find(p => p._runHost === "hb")); ui.answerAt = Date.now(); document.querySelector("#main .wp .pchips button").click() }); await page.waitForTimeout(50);
+  assert.deepEqual((await posts(page, "answerPing")).map(m => m.id), ["qb"], "the click"); assert.deepEqual(await fsOps(page), [], "the send"); await page.keyboard.press("Escape"); assert.match(await page.locator(".sheet .aq").innerText(), /^qa/);
+});
+test("landing strip: when its sheet turns to another question of the same workspace, a double-click's second isn't an answer to that", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, threeWs); await bells(page, q); await tell(page, "send ws-a"); await page.waitForSelector(".sheet .pchips"); await upTo(page, 3, [puck("ws-a", "A", "waiting"), ...threeWs.slice(1)]);
+  assert.deepEqual(await page.evaluate(() => [NEXT.tok.startsWith("agent\n"), justSwapped()]), [true, true]);
+});
 test("Chief offers: one held in a scan that came during a press stays, from the card and from the chat", async page => {
   await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n)))), hold = {...threeWs[1], goal: "HOLD: not yet"};
   const b = await page.locator("#bar").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + 3); await page.mouse.down(); await upTo(page, 3, [threeWs[0], hold]);
