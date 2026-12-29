@@ -12769,6 +12769,20 @@ test("Runway, Answer Sheet, Agent Card, and Hover Card preserve full question co
     assert.equal(await rp.textContent(".dqbtn .badge"), "1", "bell badge drops to 1 immediately when Runway draft is cleared");
     assert.equal(await rp.textContent(".rwycard h2"), "Add the reviewed label to PR #1160?", "Runway switched immediately to composed card on draft clear");
 
+    // 2 (repeat). decisions.py ends a repeated question with "Diagnostic <id>", after the PR link: neither is the agent's words,
+    // so the link stays a link and "Its agent says" ends where the agent did, whether or not there is a PR.
+    const agentFact = "First agent paragraph.\n\nhttps://example.com/agent-log\n\nLast agent paragraph.";
+    for (const url of ["https://github.com/octo/greenlight/pull/1160", ""]) {
+      const text = ["Retry the stuck workspace?", "Goal: Keep verifier rm guards safe\nStage: reviewed (stage 2 of 5)", `Its agent says: ${agentFact}`,
+        "If you pick:\n- Retry: Starts it again.\n- Leave it: Changes nothing.", url, "Diagnostic 18c2f0a1-9be4"].filter(Boolean).join("\n\n");
+      await rp.evaluate(q => mc.decisions({pings: [q]}), {...richPing, id: url ? "q-diag-url" : "q-diag", text, options: ["Retry", "Leave it"]});
+      assert.equal(await rp.textContent(".rwycard h2"), "Retry the stuck workspace?");
+      assert.equal(await rp.locator(".rwycard dt", {hasText: "Its agent says"}).locator("xpath=following-sibling::dd[1]").textContent(), agentFact,
+        "the agent's words end before Greenlight's PR link and Diagnostic id");
+      assert.deepEqual(await rp.locator(".rwycard .rwyask > p").allTextContents(), [url, "Diagnostic 18c2f0a1-9be4"].filter(Boolean));
+      assert.deepEqual(await rp.locator(".rwycard .rwyask > p a").evaluateAll(as => as.map(a => a.getAttribute("href"))), url ? [url] : []);
+    }
+
     // 2a. Real rendered Runway cards built with real greenlight.reply_asking() (folded newlines) preserve whole closing asks across
     // inline code, unquoted commands, dates ("Jan. 5"), initials ("J. Smith"), "Inc.", curly/single/double quotes, sentence before a
     // numbered list, multiple questions in one paragraph, >500-char single questions, bold, and full-width ？ without mid-sentence cuts.

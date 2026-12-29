@@ -6337,6 +6337,7 @@ function parseAskSections(parts, skipTitle = ""){
   const facts = [], rest = [], normTitle = String(skipTitle || "").trim().toLowerCase();
   const AGENT_KEYS = new Set(["Its agent says", "Its agent's last message"]);
   const blocks = arr(parts).map(b => String(b || "").trim()).filter(Boolean);
+  const tailDiag = ASK_DIAG.test(blocks.at(-1) || "") ? blocks.pop() : null;  // decisions.py's suffix on a repeat: not the agent's words, and the PR link sits before it
   let inAgent = false;
   for (let bi = 0; bi < blocks.length; bi++) {
     const trimmed = blocks[bi], isLast = bi === blocks.length - 1;
@@ -6373,6 +6374,7 @@ function parseAskSections(parts, skipTitle = ""){
     }
     flush();
   }
+  if (tailDiag) rest.push(tailDiag);
   return {facts, rest};
 }
 function closingAskOf(text, p, maxWhole = 420){
@@ -7589,11 +7591,12 @@ function answerBox(p, onPage){
 }
 /* greenlight's question about a workspace (a bell ping that names it): the question, what led to it, its answers with what each does
    (asks.py's "If you pick:" section), and a reply field; answering = answering in the bell. On its page and in the answer sheet */
+const ASK_DIAG = /^Diagnostic [0-9a-f]+-[0-9a-f]+$/;
 const ASK_PART = /^(Goal|Stage|PR|Tried|Why you|Checks|Its agent says|Its agent's last message|The verifier's list|Recommended):\s*/;
 function askParts(q){
   const t = String(q.text || "").trim(), [head, ...more] = t.split("\n");  // never cut the question text
   const parts = more.join("\n").split(/\n{2,}/).map(x => x.trim()).filter(Boolean), does = {};
-  const tailDiag = parts.length && /^Diagnostic [0-9a-f]+-[0-9a-f]+$/.test(parts.at(-1)) ? parts.pop() : null;
+  const tailDiag = parts.length && ASK_DIAG.test(parts.at(-1)) ? parts.pop() : null;
   const tailUrl = parts.length && safeHttpUrl(parts.at(-1)) && !/\s/.test(parts.at(-1)) ? parts.pop() : null;
   const hasAgentPrefix = () => parts.some(x => /^(?:Its agent says|Its agent's last message):/.test(x));
   let best = "", hasPick = false;
