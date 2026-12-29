@@ -150,14 +150,26 @@ def _switch_path(repo, branch, stdout):
 
 def _default_base(repo):
     """The default branch, as wt starts a branch with no base from; None (git's HEAD) when the repo names none."""
-    refs = ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+    refs = (*ade_common.default_branch_refs(repo), "main", "master")
     return next((r for r in refs if ade_common.git(repo, "rev-parse", "--verify", "-q", f"{r}^{{commit}}")), None)
+
+
+def _fork_base(repo):
+    """The base remote's default branch on a fork clone, where wt would start from origin's stale copy. Else None: wt's own choice."""
+    if (remote := ade_common.base_remote_name(repo)) == "origin":
+        return None
+    ade_common.learn_base_head(repo)
+    ref = _default_base(repo) or ""
+    if not ref.startswith(f"{remote}/"):
+        return None
+    return ade_common.git(repo, "rev-parse", "--abbrev-ref", ref) or ref
 
 
 def create(repo, branch, base=None):
     """Create a branch and worktree; return its actual path from Worktrunk (or git worktree fallback)."""
     if not _valid_ref(branch) or (base is not None and not _valid_ref(base)):
         raise RuntimeError("wt switch: invalid branch or base ref")
+    base = _fork_base(repo) if base is None else base
     args = ["switch", "--create", "--no-cd", "--no-hooks", "--format=json", branch]
     if base is not None:
         args.extend(["--base", base])

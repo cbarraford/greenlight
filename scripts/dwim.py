@@ -795,9 +795,11 @@ def card_diff(text, pucks, one):
     if not one or not one.get("path"):
         return None
     import subprocess
+    import ade_common  # noqa: PLC0415
     base = (one.get("mr") or {}).get("target_branch") or "main"
+    remote = ade_common.base_remote_name(one["path"])
     try:
-        out = subprocess.run(["git", "-C", one["path"], "-c", "core.quotePath=off", "diff", "--numstat", "--merge-base", f"origin/{base}"],
+        out = subprocess.run(["git", "-C", one["path"], "-c", "core.quotePath=off", "diff", "--numstat", "--merge-base", f"{remote}/{base}"],
                              capture_output=True, text=True, errors="replace", timeout=0.5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None

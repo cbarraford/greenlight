@@ -320,18 +320,10 @@ def _branch_name(w):
     return (w.get("branch") or "").removeprefix("refs/heads/")
 
 
-def _same_host_base_remote(path):
-    """Base remote name when `gh-resolved = base` is set on a same-host remote, else 'origin' (zero extra git calls on normal repos)."""
-    bases = _repo_config.gh_resolved_bases(path)
-    if any(b != "origin" for b in bases):
-        return ade_common.base_remote(path)[0] or "origin"
-    return "origin"
-
-
 def _repo_default_branch(path):
     if not path or not os.path.isdir(path):
         return ""
-    for rem in dict.fromkeys((_same_host_base_remote(path), "origin")):
+    for rem in dict.fromkeys((ade_common.base_remote_name(path), "origin")):
         head = ade_common.git(path, "symbolic-ref", "--short", f"refs/remotes/{rem}/HEAD")
         if "/" in head:
             return head.split("/", 1)[1]
@@ -1712,7 +1704,7 @@ def holds_tip(r, mr):
     would otherwise match. ponytail: no default branch: the tip only; reflogs expire
     (90 days); GitHub lists at most 250 commits."""
     path, tip = r["path"], ade_common.git(r["path"], "rev-parse", "--verify", "-q", f"refs/heads/{r['branch']}")
-    base_rem = r.get("_base_remote") or (_same_host_base_remote(path) if os.path.isdir(path) else "origin")
+    base_rem = r.get("_base_remote") or (ade_common.base_remote_name(path) if os.path.isdir(path) else "origin")
     rems = tuple(dict.fromkeys((base_rem, "origin")))
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
                     for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
