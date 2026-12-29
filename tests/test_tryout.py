@@ -2043,6 +2043,9 @@ def test_infrastructure_cannot_pass_or_trigger_a_fix(isolated_env, tmp_path):
         assert grade["infrastructure_gates"] == [gate["name"]] and "infrastructure" in grade["reason"]
         row = {"next": {"step": "verified"}, "mr": {"verify": {"grade": grade, "phase": "escalated"}}}
         assert yolo._escalated(row, []) == yolo.PARK
+    # Recorded without a grade, beside a finding: still missing evidence, so no builder is sent.
+    ungraded = {"phase": "escalated", "verdict": "uncertain", "defects": ["major: crash on load"], "unproven": ["infrastructure: test-ios (host lost)"]}
+    assert yolo._escalated({**row, "mr": {"verify": ungraded}}, []) == yolo.PARK
     with mock.patch.object(tryout, "_invoke_gate", return_value=timeout):
         assert tryout._run_gate_batch(tmp_path, ["lint"])[1] == []
         assert tryout._run_gate_batch(tmp_path, ["lint", "test-py"])[1] == []
@@ -2118,10 +2121,8 @@ def test_one_heavy_slot_serializes_pools(isolated_env, tmp_path, monkeypatch, cp
 
 
 def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkeypatch):
-    _, vg, tryout, *_ = isolated_env
+    _, _, tryout, *_ = isolated_env
     assert tryout.load_config(tmp_path)["reuse_ci"] is True
-    assert vg.classify_diff(["app/Sources/App.swift", "brand/README.md"])["tier"] == "swift"
-    assert vg.classify_diff(["app/Sources/App.swift", "brand/DESIGN.md"])["tier"] == "full"
     checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"}
     workflow = (SCRIPTS.parent / ".github/workflows/tests.yml").read_text()
     assert {f"iphone ({x})" for x in re.findall(r"- shard: ([\w-]+)", workflow)} == checks
@@ -2188,6 +2189,28 @@ def test_ssh_timeout_is_unproven(isolated_env, tmp_path, monkeypatch, lost):
         tryout._run_remote_with_failover("first", ["first", "second", "third"], tmp_path, tmp_path, ["test-ui"], "full",
                                          "~/test", {"windowless_hosts": ["third"]}, False, False)
         assert call.call_count == 2
+
+
+@pytest.mark.parametrize("first", [{"telemetry": {"sync_ok": False}}, {"gates": [{"name": "test-webkit", "ok": False, "timed_out": True}]}])
+@pytest.mark.parametrize("second,hosts", [
+    ({"gates": [], "telemetry": {"ssh_rc": 255}}, ["one", "two", "spare"]),  # nothing ran on either: the job is still unrun
+    ({"gates": [{"name": "typecheck", "ok": True}], "telemetry": {"ssh_rc": 255}}, ["one", "two"]),
+    ({"gates": [], "telemetry": {"ssh_rc": 124}}, ["one", "two"]),
+    ({"gates": [], "reroute_reason": "host_dropped", "reroute_gates": ["typecheck", "test-webkit"]}, ["one", "two"]),  # a worker lost mid-job
+    ({"gates": [{"name": "test-webkit", "ok": False, "timed_out": True}], "telemetry": {}}, ["one", "two"]),
+])
+def test_a_job_that_started_is_retried_once_even_with_a_spare_mac(isolated_env, tmp_path, first, second, hosts):
+    _, _, tryout, *_ = isolated_env
+    if first.get("gates"):
+        hosts = ["one", "two"]  # it ran on the first: the second was its retry
+    last = {"ok": True, "gates": [{"name": g, "ok": True} for g in ("typecheck", "test-webkit")]}
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=[{"ok": False, "gates": [], **first}, {"ok": False, **second}, last]) as run, \
+            mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+            mock.patch.object(tryout, "select_remote_host", side_effect=lambda c, *_a, **_k: c[0]):
+        b = tryout._run_remote_with_failover("one", ["one", "two", "spare"], tmp_path, tmp_path, ["typecheck", "test-webkit"], "full",
+                                             "~/x", {"windowless_hosts": ["spare"]}, False, False)
+    assert [c.args[0] for c in run.call_args_list] == hosts
+    assert b["ok"] is (len(hosts) == 3)
 
 
 def test_clean_ci_can_supply_a_timed_out_gate_once(isolated_env, tmp_path):

@@ -133,8 +133,6 @@ def _norm_rel_path(rel: str) -> str:
 def _file_categories(rel: str) -> set[str]:
     p = _norm_rel_path(rel)
     pl = p.lower()
-    if p in ("app/README.md", "brand/README.md"):
-        return {"docs"}
     if p.startswith(("app/Sources/", "app/Tests/", "app/Tools/")) or p in ("app/build.sh", "app/bundle.sh", "app/release.sh"):
         return {"swift"}
     if (p.startswith(("app/", "brand/")) and pl.endswith((".html", ".js", ".css", ".svg", ".md"))) or (p.startswith("tests/") and pl.endswith(".cjs")):

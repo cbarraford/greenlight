@@ -2820,10 +2820,11 @@ def _reroute_info(res: dict[str, Any], gates: list[str], want_screenshots: bool,
         rem_g = [g for g in gates if g not in done]
         return "infrastructure", rem_g, want_screenshots and tel.get("screenshots_complete") is not True, want_fuzz and "bughunt-fuzz" in rem_g
     if not res.get("ok") and (tel.get("sync_ok") is False or tel.get("ssh_rc") in (124, 255)):
+        lost = "infrastructure" if tel.get("ssh_rc") == 124 else "host_dropped"
         done = {str(g.get("name") or "") for g in (res.get("gates") or ()) if isinstance(g, dict) and not g.get("aborted")}
         rem_g = [g for g in gates if g not in done]
         shots_done = tel.get("screenshots_complete") is True
-        return "host_dropped", rem_g, want_screenshots and not shots_done, want_fuzz and ("bughunt-fuzz" in rem_g)
+        return lost, rem_g, want_screenshots and not shots_done, want_fuzz and ("bughunt-fuzz" in rem_g)
     return "", [], False, False
 
 
@@ -2868,7 +2869,7 @@ def _run_remote_with_failover(
     remote_root: str, cfg: dict[str, Any], want_fuzz: bool, want_screenshots: bool,
     fail_fast: bool = True, split_pools: bool = True,
     ssh_timeout: int = 1200, slot_wait_secs: int | None = None,
-    budget_secs: float | None = None, allow_failover: bool = True, *, salvage_windowless: bool = False,
+    budget_secs: float | None = None, allow_failover: bool = True, *, retried: bool = False,
 ) -> dict[str, Any]:
     eff_budget = _finite_budget(budget_secs)
     hard_deadline = (time.monotonic() + eff_budget) if eff_budget is not None else None
@@ -2902,11 +2903,14 @@ def _run_remote_with_failover(
         )
 
     res = _dispatch(chosen_host, gates, want_fuzz, want_screenshots, _rem_budget())
-    tel = res.get("telemetry") or {}
-    unreachable = not res.get("gates") and (tel.get("sync_ok") is False or tel.get("ssh_rc") == 255)
-    if not allow_failover and not (salvage_windowless and unreachable):
+    if not allow_failover:
         return res
     reason, rem_gates, rem_shots, rem_fuzz = _reroute_info(res, gates, want_screenshots, want_fuzz)
+    # Missing evidence is retried once. A job goes on to a third host only if both SSH hosts before it were lost with
+    # nothing run: a worker's own `reroute_reason` can mean it was lost mid-job, also with no gates to show.
+    ran_nothing = reason == "host_dropped" and not res.get("gates") and not res.get("reroute_reason")
+    if retried and not ran_nothing:
+        return res
     if not reason or (not rem_gates and not rem_shots and not rem_fuzz):
         return res
     rem_b = _rem_budget()
@@ -2932,14 +2936,11 @@ def _run_remote_with_failover(
     safe_reason = reason if reason in ALLOWED_REROUTE_REASONS else "unknown"
     diag.event("tryout", op="reroute", reason=safe_reason)
     try:
-        # Only salvage independent headless work when both desktops were unreachable before any gate ran.
-        salvage = (reason == "host_dropped" and unreachable
-                   and rem_win and bool(WINDOWLESS_GATES.intersection(rem_gates)) and fallback not in _windowless_hosts(cfg))
-        backup_hosts = [h for h in candidates if h in _windowless_hosts(cfg)] if salvage else []
+        # A lone desktop host is picked unprobed: if it's down too, go on, so a windowless one still gets its jobs.
         nxt = _run_remote_with_failover(
-            fallback, backup_hosts, root, local_out, rem_gates, tier, remote_root, cfg, rem_fuzz, rem_shots,
+            fallback, candidates, root, local_out, rem_gates, tier, remote_root, cfg, rem_fuzz, rem_shots,
             fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout, slot_wait_secs=slot_wait_secs,
-            budget_secs=_rem_budget(), allow_failover=False, salvage_windowless=bool(backup_hosts),
+            budget_secs=_rem_budget(), allow_failover=ran_nothing and bool(_windowless_hosts(cfg)), retried=True,
         )
     except SlotTimeout as e:
         total_wait = _wait_secs(res) + e.wait_secs

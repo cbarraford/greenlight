@@ -857,7 +857,7 @@ def _gate_outlasts(path, base, gates, budget):
     """True when a gate needs longer than `budget` and has no cached pass: cutting it off wastes the tick and strands its simulator."""
     import tryout  # noqa: PLC0415
     cfg = tryout.load_config(path)
-    # A hang guard isn't a duration estimate. Defer simulators, fuzz and explicit extensions beyond the tick.
+    # The built-in limits above 600 s are hang guards: these gates still usually finish within a tick, as before. Simulators and fuzz don't.
     slow = [g for g in gates if tryout.gate_secs(cfg, g) > budget
             and (g in tryout.IOS_REMOTE_GATES | {"bughunt-fuzz"} or tryout.gate_secs(cfg, g) > tryout.GATE_SECS.get(g, 0))]
     if not slow:
