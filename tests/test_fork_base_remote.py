@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import ade_basement
 import ade_common
 import audit
 import dash_rpc.trees as trees
@@ -206,7 +207,7 @@ def test_learning_the_default_branch_offline_changes_nothing(fork, monkeypatch):
     _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
     monkeypatch.setenv("GIT_SSH_COMMAND", "false")
     ade_common.learn_base_head(str(main))
-    assert worktrunk._fork_base(str(main)) == "upstream/main"
+    assert worktrunk.fork_base(str(main))[0] == "upstream/main"
 
 
 def test_new_branches_when_upstream_was_never_fetched_or_renamed_its_default(fork, tmp_path):
@@ -214,14 +215,77 @@ def test_new_branches_when_upstream_was_never_fetched_or_renamed_its_default(for
     tip = _git(up, "rev-parse", "main")
     for ref in _git(main, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream").splitlines():
         _git(main, "update-ref", "--no-deref", "-d", ref)
-    assert worktrunk._fork_base(str(main)) == intake.default_base(str(main)) == "upstream/main"
+    assert worktrunk.fork_base(str(main))[0] == intake.default_base(str(main)) == "upstream/main"
     assert _git(main, "rev-parse", "upstream/main") == tip != _git(main, "rev-parse", "origin/main")
     # upstream renames main to a name nobody would guess; a pruning fetch leaves upstream/HEAD naming the gone branch
     _git(main, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main")
     _git(up, "branch", "-m", "main", "release-2")
     _git(up, "symbolic-ref", "HEAD", "refs/heads/release-2")
     _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
-    assert worktrunk._fork_base(str(main)) == intake.default_base(str(main)) == "upstream/release-2"
+    assert worktrunk.fork_base(str(main))[0] == intake.default_base(str(main)) == "upstream/release-2"
+
+
+@pytest.fixture
+def new_ws(fork, tmp_path, monkeypatch):
+    """Create a workspace through the native backend, as `dash.py tree new` does, with plain git: (its HEAD, what create said)."""
+    monkeypatch.setattr(worktrunk, "run", mock.Mock(side_effect=worktrunk._WtMissing("no wt")))
+    monkeypatch.setattr(worktrunk, "_git_wt_dest", lambda _r, b: str(tmp_path / f"new-{b}"))
+    monkeypatch.setattr(ade_basement, "_resolve_create_main", lambda _r: str(fork["main"]))
+
+    def make(name, **kw):
+        out = ade_basement.create(str(fork["main"]), name, hooks=False, **kw)
+        return _git(out["worktree"]["path"], "rev-parse", "HEAD"), out
+    return make
+
+
+@pytest.mark.parametrize("head_ref", [True, False])
+def test_a_new_workspace_starts_at_upstreams_newest_commit(fork, tmp_path, new_ws, head_ref):
+    main, up = fork["main"], fork["upstream_bare"]
+    if not head_ref:
+        _git(main, "symbolic-ref", "-d", "refs/remotes/upstream/HEAD")
+    fetched = main / ".git" / "FETCH_HEAD"
+    fetched.write_text("an agent's\n")
+    want = _commit(up, tmp_path / "up", _git(main, "rev-parse", "upstream/main"), "refs/heads/main", "later.txt")
+    assert _git(main, "rev-parse", "upstream/main") != want
+    head, out = new_ws("behind")
+    assert head == want and "warn" not in out
+    assert fetched.read_text() == "an agent's\n"
+    # upstream rewrites main: its tip wins over the one we had
+    _git(up, "update-ref", "refs/heads/main", f"{want}~1")
+    want = _commit(up, tmp_path / "up", f"{want}~1", "refs/heads/main", "rewritten.txt")
+    assert new_ws("rewritten")[0] == want
+
+
+@pytest.mark.parametrize("fetched", [True, False])
+def test_a_new_workspace_follows_upstreams_changed_default(fork, tmp_path, new_ws, fetched):
+    """main is still there, and upstream/HEAD still names it."""
+    main, up = fork["main"], fork["upstream_bare"]
+    want = _commit(up, tmp_path / "up", _git(main, "rev-parse", "upstream/main"), "refs/heads/develop", "dev.txt")
+    _git(up, "symbolic-ref", "HEAD", "refs/heads/develop")
+    if fetched:
+        _git(main, "fetch", "-q", "upstream")
+        _git(main, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main")  # a newer git may move it
+    head, out = new_ws("switched")
+    assert head == want and "warn" not in out
+    _git(main, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main")
+    with mock.patch.object(greenlight, "orca", return_value={"worktree": {}}) as made:
+        intake.create_ws({"name": "issue-9-fix", "goal": "Fix #9", "ade": {"id": str(main), "path": str(main)}})
+    assert "upstream/develop" in made.call_args.args
+
+
+def test_a_new_workspace_offline_says_it_may_be_behind(fork, new_ws, monkeypatch):
+    main = fork["main"]
+    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
+    head, out = new_ws("offline")
+    assert head == _git(main, "rev-parse", "upstream/main")
+    assert "from upstream" in out["warn"] and "upstream/main as last fetched and may be behind" in out["warn"]
+    assert "warn" not in new_ws("named", base="origin/main")[1]  # the base was the user's own: nothing to ask
+
+
+def test_a_clone_that_is_no_fork_asks_no_remote(plain):
+    with mock.patch.object(ade_common.subprocess, "run", side_effect=AssertionError("asked")):
+        assert worktrunk.fork_base(str(plain["main"])) == (None, "")
+        assert ade_common.learn_base_head(str(plain["main"]))
 
 
 # ---- Full send recovery and pre-bake ----

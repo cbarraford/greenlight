@@ -228,20 +228,35 @@ def default_branch_refs(path):
 
 
 def learn_base_head(path):
-    """On a fork clone whose base remote has no HEAD ref (`gh repo fork --clone` makes none), or one naming a branch that's
-    gone, ask that remote for its default branch and keep it, fetching first when that branch was never fetched. Offline,
-    default_branch_refs() still has its guesses."""
+    """On a fork clone, ask the base remote which branch is its default now and fetch that branch when our copy isn't its
+    tip: what was fetched last may be behind, or name the default it had before. False when that didn't work (offline):
+    default_branch_refs() then goes by what's here."""
     rem = base_remote_name(path)
-    if rem == "origin" or git(path, "rev-parse", "--verify", "-q", f"refs/remotes/{rem}/HEAD^{{commit}}"):
-        return
+    if rem == "origin":
+        return True
 
-    def ask(*args, timeout):
-        return subprocess.run(bins.argv(["git", "-C", str(path), *args]), capture_output=True, stdin=subprocess.DEVNULL,
-                              timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).returncode == 0
+    def ask(*args, timeout=20):
+        p = subprocess.run(bins.argv(["git", "-C", str(path), *args]), capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                           timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        return p.stdout if p.returncode == 0 else None
 
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        if not ask("remote", "set-head", rem, "--auto", timeout=20) and ask("fetch", "-q", rem, timeout=180):
-            ask("remote", "set-head", rem, "--auto", timeout=20)
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        said = ask("ls-remote", "--symref", rem, "HEAD") or ""
+        head = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", said, re.M)
+        tip = re.search(r"^([0-9a-f]{40,64})\tHEAD$", said, re.M)
+        if not head or not tip:
+            return False
+        ref = f"refs/remotes/{rem}/{head[1]}"
+
+        def current():
+            return git(path, "rev-parse", "--verify", "-q", ref) == tip[1]
+
+        # FETCH_HEAD stays: an agent in this checkout may be about to use it. A fetch beside this one can win the ref's lock
+        if not current() and ask("fetch", "-q", "--no-write-fetch-head", "--no-recurse-submodules", rem,
+                                 f"+refs/heads/{head[1]}:{ref}", timeout=180) is None and not current():
+            return False
+        return ask("symbolic-ref", f"refs/remotes/{rem}/HEAD", ref) is not None
+    return False
 
 
 def _primary_remote_url(path):
