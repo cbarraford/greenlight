@@ -3349,13 +3349,24 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         assert ui1.native_click("dashboard", round_line)["ok"]
         ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        # a round banner posted before this change can still sit in Notification Center: its click opens its own round
+        # #688: a round banner held before the update replays with roundMeta intact, and its click opens that round
+        ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
+        assert ui1.action("olderBanner", kind="round", slot=pending["slot"], settled=2, text="Round: 0 decisions, 2 settled without you")["info"] is None
+        st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
+        rb = st["lastBanner"]
+        assert st["flushed"] == 1 and rb and rb.get("pingKind") == "round", st
+        assert rb.get("round") == {"slot": pending["slot"], "settled": 2}, rb
+        time.sleep(0.4)
+        assert ui1.action("bannerClick", info=rb)["ok"]
+        ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
+        ui1.eval("dashboard", "dqClose(true)")
+        # one already sitting in Notification Center opens its own round, not the latest
         older = pending["slot"].replace(" 04:00", " 03:30")
         time.sleep(0.4)
         assert ui1.action("bannerClick", info={"pingKind": "round", "round": {"slot": older, "settled": 2}})["ok"]
         ui1.wait_for("dashboard", round_open(older), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        print("ok  away hours: a scheduled round posts no banner; a real click on Center's round line opens #dq on it with settled=2, as an older banner does")
+        print("ok  away hours: a scheduled round posts no banner; a real click on Center's round line opens #dq on it with settled=2; a round held before the update replays at 08:05 and its click opens it too")
     finally:
         for k in keys:  # greenlight.py resolve: the backend's decisions and pinged.json close too, not just the app's rows
             try:
@@ -3400,9 +3411,13 @@ def verify_morning_brief(ui1: uitest.UITestSession) -> None:
 
         assert "**Morning brief**" in (chat_st.get("lastMsg") or ""), f"Morning brief missing from Center chat: {chat_st}"
         assert ui1.action("lastBanner").get("info") is None, "the morning brief must not post a banner"
+        # a brief's banner from before the update, as the app built it
+        banner = ui1.action("olderBanner", kind="morning-brief", text="Nothing needs you")["info"]
+        assert isinstance(banner, dict) and banner.get("pingKind") == "morning-brief", f"Expected morning-brief banner: {banner}"
+        assert banner.get("openChat") is True, f"Expected openChat=true on morning-brief banner: {banner}"
         assert chat_st.get("hidden") is True and chat_st.get("missed", 0) >= 1, f"Expected missed count while chat hidden: {chat_st}"
 
-        assert ui1.action("bannerClick", info={"pingKind": "morning-brief", "openChat": True})["ok"]
+        assert ui1.action("bannerClick", info=banner)["ok"]
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and main_chat()["hidden"]:
             time.sleep(0.15)
