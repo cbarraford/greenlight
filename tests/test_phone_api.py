@@ -994,30 +994,21 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
     assert p.returncode == 1 and '"log": "the.log"' in p.stdout and f"iPhone tests failed: {said}" in p.stderr
 
 
-@pytest.mark.parametrize("gib,want", [(16, 1), (24 - 1 / 2**18, 1), (24, 2), (32, 2)])
-def test_ios_fixture_picks_simulator_count_from_memory(monkeypatch, gib, want):
-    mod = _load_ios_fixture("ios_fixture_mem_test")
-    pages = round(gib * 2**30 / 4096)
-    monkeypatch.setattr(mod.os, "sysconf", lambda k: 4096 if k == "SC_PAGE_SIZE" else pages)
-    assert mod.simulators() == want
-
-
 def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", GL_ENV=str(tmp_path / "env"))
-    mod = _load_ios_fixture("ios_fixture_default_workers_test")
-    auto_n = mod.simulators()
     p = subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, text=True, check=False)
     assert p.returncode == 0, p.stderr
     argv, *hosts = json.loads((tmp_path / "env").read_text())
-    assert argv[argv.index("--workers") + 1] == str(auto_n)
-    assert [len(h.split(",")) for h in hosts] == [auto_n, auto_n] and len({u for h in hosts for u in h.split(",")}) == 2 * auto_n
+    assert argv[argv.index("--workers") + 1] == "1"
+    assert [len(h.split(",")) for h in hosts] == [1, 1] and hosts[0] != hosts[1]
     p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--workers", "2"], cwd=co, env=env, capture_output=True, text=True, check=False)
     assert p.returncode == 0, p.stderr
     argv, *hosts = json.loads((tmp_path / "env").read_text())
     assert argv[argv.index("--workers") + 1] == "2"
     assert [len(h.split(",")) for h in hosts] == [2, 2] and len({u for h in hosts for u in h.split(",")}) == 4
-    bad = subprocess.run([sys.executable, "tests/ios_fixture.py", "--workers", "-1"], cwd=co, env=env, capture_output=True, text=True, check=False)
-    assert bad.returncode == 2 and "--workers" in bad.stderr
+    for n in ("0", "-1"):
+        bad = subprocess.run([sys.executable, "tests/ios_fixture.py", "--workers", n], cwd=co, env=env, capture_output=True, text=True, check=False)
+        assert bad.returncode == 2 and "--workers" in bad.stderr
 
 
 def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
