@@ -2381,7 +2381,7 @@ final class Core: ObservableObject {
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired
-        m.asksPlainly = questionStatus == "saved" && options.isEmpty
+        m.asksPlainly = ok && !r.stopping && questionStatus == "saved" && options.isEmpty
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
@@ -2467,7 +2467,7 @@ final class Core: ObservableObject {
             let title = approve ? "Needs your approval: \(r.question.prefix(60))" : r.watch ? "\(name) asks" : ok ? "\(name) asks: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
             let allowReply = !st.questionExpired && !suppressedRepeat
             // A finished reply or an idle suggestion is news: Center has it. Only what can't go on without you interrupts.
-            if approve || (!r.checkIn && ((r.watch && allowReply) || chatQ != nil || !ok)) {
+            if approve || (!r.checkIn && (((r.watch || m.asksPlainly) && allowReply) || chatQ != nil || !ok)) {
                 notify(title: title, body: String(said.prefix(240)), subtitle: r.watch ? nil : fmt(m.duration),
                        reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
                        pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: r.watch && chatQ?.inQueue == true,
