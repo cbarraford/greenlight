@@ -3,8 +3,17 @@ import XCTest
 /// The host's side of a test: tests/ios_fixture.py's `Control`.
 struct HostControl {
     let base: URL
-    init(envKey: String = "GL_CONTROL") {
-        base = URL(string: ProcessInfo.processInfo.environment[envKey] ?? "http://127.0.0.1:1")!
+    init(envKey: String = "GL_CONTROL", env: [String: String] = ProcessInfo.processInfo.environment) {
+        let all = (env[envKey] ?? "").split(separator: ",")
+        // One host for each simulator the tests are spread over, and xcodebuild names those "Clone 2 of …". Without one of its own a test fails, not shares.
+        let name = (env["SIMULATOR_DEVICE_NAME"] ?? "").split(separator: " ")
+        let mine: Int
+        if name.first == "Clone" {
+            mine = name.dropFirst().first.flatMap { Int($0) } ?? 0
+        } else {
+            mine = all.count == 1 ? 1 : 0
+        }
+        base = (all.indices.contains(mine - 1) ? URL(string: String(all[mine - 1])) : nil) ?? URL(string: "http://127.0.0.1:1")!
     }
 
     @discardableResult func callAsFunction(_ path: String, _ args: [String: String] = [:]) throws -> [String: Any] {
@@ -33,6 +42,32 @@ struct HostControl {
 
 struct Refused: Error, CustomStringConvertible { let description: String }
 
+/// Parallel simulators must each pick their own host, and fail closed instead of sharing one.
+final class HostControlTests: XCTestCase {
+    func testPicksOwnHostOrFailsClosed() {
+        let one = "http://127.0.0.1:1111", two = "http://127.0.0.1:2222", pair = "\(one),\(two)", dead = "http://127.0.0.1:1"
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "Clone 1 of gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 1 of gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, two)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 3 of gl-ws"]).base.absoluteString, dead)
+        for bad in ["", "gl-ws", "Clone", "Clone two of gl-ws", "Clone 0 of gl-ws", "Clone -1 of gl-ws"] {
+            XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": bad]).base.absoluteString, dead, bad)
+        }
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": "http://127.0.0.1:bad"]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": "\(one),http://127.0.0.1:bad", "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, dead)
+    }
+}
+
+extension XCUIElement {
+    // XCTest's own waits first look after a whole second, and mostly what they wait for is there already
+    func comes(_ secs: TimeInterval) -> Bool { exists || waitForExistence(timeout: secs) }
+    func goes(_ secs: TimeInterval) -> Bool { !exists || waitForNonExistence(timeout: secs) }
+}
+
 /// What the tests of every screen share: empty hosts for each test, and an app that has never been paired.
 @MainActor class PhoneTest: XCTestCase {
     let host = HostControl(envKey: "GL_CONTROL")
@@ -51,7 +86,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// The lock asks in every test, and hears yes unless the test says otherwise.
     private func arguments(poll: Int, _ more: [String]) -> [String] {
-        (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
+        (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)", "-still", "yes"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
     }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
@@ -85,7 +120,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
     func pair(_ target: HostControl? = nil) throws {
         try openPairLink(target)
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")  // it covers the tabs
+        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")  // it covers the tabs
     }
 
     /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
@@ -96,7 +131,7 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
         if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
         f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
-        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        let ok = f.value as? String == text || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
         XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
     }
 
@@ -108,19 +143,19 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         fill("Address", try XCTUnwrap(c["url"] as? String))
         fill("Code", try XCTUnwrap(c["code"] as? String))
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].waitForNonExistence(timeout: 15), "the pairing sheet stayed open")
+        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")
         app.navigationBars.buttons.firstMatch.tap()
     }
 
     func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
-        XCTAssertTrue(e.waitForExistence(timeout: secs), "\(e) never showed\n\(app.debugDescription)", line: line)
+        XCTAssertTrue(e.comes(secs), "\(e) never showed\n\(app.debugDescription)", line: line)
     }
 
     func title(_ words: String, line: UInt = #line) {
-        let t = app.staticTexts["title"]
-        see(t, line: line)
-        let ok = XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "label == %@", words), evaluatedWith: t)], timeout: 15) == .completed
-        XCTAssertTrue(ok, "the title is \(t.exists ? t.label : "gone"), not \(words)", line: line)
+        let wanted = app.staticTexts.matching(NSPredicate(format: "identifier == 'title' AND label == %@", words)).firstMatch
+        guard !wanted.comes(15) else { return }
+        let t = app.staticTexts["title"].firstMatch
+        XCTFail("the title is \((try? t.snapshot())?.label ?? "gone"), not \(words)", line: line)
     }
 
     func shot(_ name: String) {

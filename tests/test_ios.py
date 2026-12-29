@@ -236,8 +236,9 @@ def test_doctor_macos_and_linux(gl_home, tmp_path, monkeypatch):
 # ---- Simulator lifecycle, isolation, cleanup & pruning
 
 
-def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_home, tmp_path):
+def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_home, tmp_path, monkeypatch):
     """A record saved under #478 stored "ws-<hash>"; DerivedData is named "workspace-<hash>" and must survive prune."""
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
     ws = tmp_path / "\u65e5\u672c"
     ws.mkdir()
     real = ios.workspace_slug(ws)
@@ -245,8 +246,11 @@ def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_h
     assert ios.save_workspace_record(ws, {"slug": old})["slug"] == old != real
     dd = ios.derived_dir(ws)
     dd.mkdir(parents=True)
-    # A temporary GREENLIGHT_HOME doesn't isolate the Mac's simulator inventory.
-    with mock.patch.object(ios, "_simctl_devices", return_value=[]):
+    # A temporary GREENLIGHT_HOME doesn't isolate the Mac's simulator inventory (default or testing set).
+    with (
+        mock.patch.object(ios, "_simctl_devices", return_value=[]),
+        mock.patch.object(ios, "_run", side_effect=AssertionError("must not shell out to real simctl")),
+    ):
         pruned = ios.prune_orphans()
     assert pruned["removed_derived"] == [] and dd.is_dir()
 
@@ -310,6 +314,37 @@ def test_sim_clone_reuse_actions_and_prune(gl_home, tmp_path, monkeypatch):
     assert str(gone.resolve()) in pruned["removed_records"]
     assert "stale-dir-12345678" in pruned["removed_derived"]
     assert "gl-stray-00000000" in pruned["removed_sims"]
+
+
+def test_a_killed_runs_clones_go_with_their_workspace(gl_home, tmp_path, monkeypatch):
+    """xcodebuild deletes the clones it spread the tests over, unless it was killed. Another workspace's are left alone."""
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    mine.mkdir()
+    other.mkdir()
+    ios.save_workspace_record(mine, {"sim_name": "gl-mine-legacy"})
+    ios.save_workspace_record(other, {})
+    names = [f"Clone 1 of gl-{ios.workspace_slug(mine)}", "Clone 2 of gl-mine-legacy",
+             f"Clone 1 of gl-{ios.workspace_slug(other)}", "Clone 1 of gl-gone-00000000", "Clone 1 of iPhone 16"]
+    clones = [{"name": f"Clone 9 of gl-{ios.workspace_slug(mine)}", "isAvailable": False}, *[{"udid": n, "name": n, "isAvailable": False} for n in names]]
+
+    def fake_run(argv, **_kw):
+        if argv[:4] == ["xcrun", "simctl", "--set", "testing"]:
+            if argv[4] == "list":
+                return _cp(argv, 0, _sim_list_json(clones))
+            if argv[4] in ("shutdown", "delete"):
+                assert argv[5], "must not call simctl with empty udid"
+            if argv[4] == "delete":
+                clones[:] = [c for c in clones if c.get("udid") != argv[5]]
+        return _cp(argv, 0, _sim_list_json([]) if "list" in argv else "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+    ios.cleanup_workspace(mine)
+    assert [c["name"] for c in clones if c.get("udid")] == names[2:]
+    assert ios.prune_orphans()["removed_sims"] == ["Clone 1 of gl-gone-00000000"]
+    assert [c["name"] for c in clones if c.get("udid")] == [names[2], "Clone 1 of iPhone 16"]
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 0, json.dumps({"devices": None})))
+    assert ios._delete_clones(lambda _n: True) == []
 
 
 # ---- Parsers, build, test, run, crashes
@@ -455,6 +490,11 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     assert t["ok"] is True and t["tests"]["passed"] == 2
     ios.test_app(ws, only="DemoTests/testA,OtherTests")
     assert [x for x in asked[-1] if x.startswith("-only")] == ["-only-testing:DemoTests/testA", "-only-testing:OtherTests"]
+    assert not any(x.startswith("-parallel") for x in asked[-1])
+    ios.test_app(ws, workers=3)
+    assert asked[-1][-5:] == ["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", "3", "test"]
+    with pytest.raises(ValueError, match="workers"):
+        ios.test_app(ws, workers=0)
 
     r = ios.run_app(ws, launch_args=["-uitest"])
     assert r["ok"] is True and r["bundle_id"] == "com.acme.demo"
