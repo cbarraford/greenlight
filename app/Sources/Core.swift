@@ -1970,10 +1970,9 @@ final class Core: ObservableObject {
         let destOrigin = targetOrigin ?? chatHost
         let destTab = targetTab ?? activeTabID
         let active = isActiveTab(destTab, on: destOrigin)
-        let tabKnownClosed = !active && (session > 0 ? !tabExists(destTab, on: destOrigin)
-            : (syncedTabHosts.contains(hostNorm(destOrigin)) && hostTabs[hostNorm(destOrigin)]?.contains(where: { $0.id == destTab }) == false))
+        let tabKnownClosed = !active && (session > 0 || syncedTabHosts.contains(hostNorm(destOrigin))) && !tabExists(destTab, on: destOrigin)
         if tabKnownClosed {
-            if let a = answering, !a.q.ping {
+            if let a = answering {
                 let owner = a.owner ?? self
                 if a.recorded || a.owner == nil { owner.settleAnswer(a.q.id) }
                 else { owner.answerBack(a.q, a.text, "failed", "tab was closed") }
@@ -2240,6 +2239,10 @@ final class Core: ObservableObject {
             if !sameHost(org, self.chatHost) || tid != self.activeTabID {
                 self.next(forTab: self.activeTabID, on: self.chatHost)
             }
+            // Also wake any background tab whose queue held a cross-host turn behind this host/tab clear.
+            for bg in Array(self.tabStates.values) where !bg.queue.isEmpty && !self.isActiveTab(bg.id, on: bg.hostKey) {
+                self.next(forTab: bg.id, on: bg.hostKey)
+            }
         }
     }
 
@@ -2372,13 +2375,19 @@ final class Core: ObservableObject {
                 }
                 continue
             }
-            removeSource(legacyKey: item.legacyKey, mapKey: item.mapKey, entryKey: item.entryKey)
             let r = Run(p["question"] as? String ?? "The reply in progress", on: runHost)
             r.tabID = tabID; r.originHost = originHost
             if !sameHost(r.runHost, originHost) { r.meterStale = true }
             r.watch = p["watch"] as? Bool ?? false; r.checkIn = p["checkIn"] as? Bool ?? false
             r.turnId = id; r.model = model; r.resumed = true
+            let usesLegacyDest = tabID == ChatTabInfo.mainID && (session > 0 || sameHost(originHost, host))
+            let canonicalDestKey = tabStateKey(tabID, on: originHost)
+            let samePendingSlot = (usesLegacyDest && item.legacyKey == pendingKey)
+                || (!usesLegacyDest && item.mapKey == pendingTurnsKey && item.entryKey == canonicalDestKey)
             savePendingTurn(r, id)
+            if !samePendingSlot {
+                removeSource(legacyKey: item.legacyKey, mapKey: item.mapKey, entryKey: item.entryKey)
+            }
             if active { run = r } else { ensureTabState(tabID, on: originHost).run = r }
             tabsRev &+= 1
             log(.chief, name, .status, "picking up the reply that was running when Greenlight quit")

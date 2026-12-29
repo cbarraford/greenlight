@@ -2172,20 +2172,20 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         #expect(s1.id == s2.id && s1.id != s3.id)
     }
 
-    @Test func chiefTabMetaSyncRejectsStaleRevZeroDefersBootAndPrunesAll() {
+    @Test func chiefTabMetaSyncRejectsStaleRevZeroDefersBootAndPrunesAll() throws {
         let main = ChatTab(id: "main", title: "Main", running: false, asking: false, reply_at: 10)
         let t1 = ChatTab(id: "tab-1", title: "Tab 2", running: false, asking: false, reply_at: 20)
         var lastRev = 0, booted = false, lastSeq = 0
-        var seen: [String: Double] = [:]
+        var seen: [String: Double] = ["tab-stale": 5]
 
-        // 1. Pre-refresh addTab (selectSeq == nil) advances rev without booting select_seq
-        let preBoot = ChiefTabMetaSync.apply(
+        // 1. Pre-refresh addTab (selectSeq == nil) advances rev without booting select_seq and prunes seenReplyAt
+        let preBoot = try #require(ChiefTabMetaSync.apply(
             hostTabs: [main, t1], rev: 2, selected: nil, selectSeq: nil,
             activeTab: "main", selectedTab: "main",
             lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
             seenReplyAt: &seen, trackedKeys: ["main", "tab-1", "tab-stale"]
-        )
-        #expect(preBoot.accepted && !booted && lastRev == 2 && preBoot.prunedIDs == ["tab-stale"] && preBoot.selectTabID == nil)
+        ))
+        #expect(!booted && lastRev == 2 && preBoot.prunedIDs == ["tab-stale"] && seen["tab-stale"] == nil && preBoot.selectTabID == nil)
 
         // 2. Stale rev 0 and lower rev 1 snapshots are rejected once lastRev > 0
         let staleZero = ChiefTabMetaSync.apply(
@@ -2194,24 +2194,24 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
             lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
             seenReplyAt: &seen, trackedKeys: ["main", "tab-1"]
         )
-        #expect(!staleZero.accepted && lastRev == 2 && !booted)
+        #expect(staleZero == nil && lastRev == 2 && !booted)
 
         // 3. First real refresh with historical select_seq == 5 boots without jumping to old selection
-        let bootRes = ChiefTabMetaSync.apply(
+        let bootRes = try #require(ChiefTabMetaSync.apply(
             hostTabs: [main, t1], rev: 2, selected: "main", selectSeq: 5,
             activeTab: "tab-1", selectedTab: "tab-1",
             lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
             seenReplyAt: &seen, trackedKeys: ["main", "tab-1"]
-        )
-        #expect(bootRes.accepted && booted && lastSeq == 5 && bootRes.selectTabID == nil)
+        ))
+        #expect(booted && lastSeq == 5 && bootRes.selectTabID == nil)
 
         // 4. Newer Chief selection (select_seq == 6) switches tab and prunes removed tabs
-        let sw = ChiefTabMetaSync.apply(
+        let sw = try #require(ChiefTabMetaSync.apply(
             hostTabs: [main], rev: 3, selected: "main", selectSeq: 6,
             activeTab: "tab-1", selectedTab: "tab-1",
             lastTabsRev: &lastRev, tabsBooted: &booted, lastSelectSeq: &lastSeq,
             seenReplyAt: &seen, trackedKeys: ["main", "tab-1"]
-        )
-        #expect(sw.accepted && sw.selectTabID == "main" && sw.prunedIDs == ["tab-1"] && lastRev == 3 && lastSeq == 6)
+        ))
+        #expect(sw.selectTabID == "main" && sw.prunedIDs == ["tab-1"] && seen["tab-1"] == nil && lastRev == 3 && lastSeq == 6)
     }
 }

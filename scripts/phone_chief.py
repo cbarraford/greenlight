@@ -309,7 +309,7 @@ def _tab_state(tab: dict[str, Any]) -> dict[str, Any]:
 def thread(tab_id: str | None = None) -> dict[str, Any]:
     if tab_id is not None and not chat_tabs.valid_id(tab_id):
         raise ValueError("Unknown tab id.")
-    for _ in range(3):
+    for _ in range(chat_tabs.MAX_TABS + 2):
         tabs, sel, seq, rev = chat_tabs.state()
         active_tab = next((t for t in tabs if tab_id is not None and t["id"] == tab_id), tabs[0])
         tid = str(active_tab["id"])
@@ -321,9 +321,7 @@ def thread(tab_id: str | None = None) -> dict[str, Any]:
         # Summarize other tabs AFTER releasing tid's lock so concurrent refreshes on different tabs never AB-BA deadlock.
         tab_list = [active_summary if t["id"] == tid else _tab_state(t) for t in tabs]
         return {"tab": tid, "tabs": tab_list, "tabs_rev": rev, "selected": sel, "select_seq": seq, "messages": msgs}
-    tabs, sel, seq, rev = chat_tabs.state()
-    tid = str(tabs[0]["id"])
-    return {"tab": tid, "tabs": [_tab_state(t) for t in tabs], "tabs_rev": rev, "selected": sel, "select_seq": seq, "messages": []}
+    raise RuntimeError("Tab list changed concurrently while reading Chief thread.")
 
 
 def waiting_all() -> list[str]:

@@ -272,13 +272,13 @@ extension Core {
 
     func cleanupSecondaryTabDir(_ id: String, on h: String) {
         guard ChatTabInfo.isValidID(id) else { return }
-        let p = hostPaths(for: h)
-        let dir = chatDirName(session: session, tab: id)
-        if id == ChatTabInfo.mainID {
-            executor.run("\(chief(on: h, tab: id)) stop; \(chief(on: h, tab: id)) new", on: h)
-        } else {
-            executor.run("\(chief(on: h, tab: id)) stop; \(chief(on: h, tab: id)) new; cd \(shellPath(p.home)) && rm -rf \(shellQuote(dir))", on: h)
+        let c = chief(on: h, tab: id)
+        var cmd = "\(c) stop; \(c) new"
+        if id != ChatTabInfo.mainID {
+            let p = hostPaths(for: h), dir = chatDirName(session: session, tab: id)
+            cmd += "; cd \(shellPath(p.home)) && rm -rf \(shellQuote(dir))"
         }
+        executor.run(cmd, on: h)
     }
 
     /// Restore persisted secondary window tab list and counter on relaunch, validating IDs and deduplicating.
@@ -295,6 +295,7 @@ extension Core {
         localNextTab = max(nextTab, maxNum + 1, 1)
         let target = active.flatMap { id in tabs.contains(where: { $0.id == id }) ? id : nil } ?? tabs[0].id
         if target != activeTabID {
+            if tabs.contains(where: { $0.id == activeTabID }) { snapshotActiveTab(on: chatHost) }
             restoreActiveTab(target, on: chatHost)
             activeTabByHost[hostNorm(chatHost)] = target
         }
@@ -358,11 +359,17 @@ extension Core {
             self.closingTabIDs.remove(closeKey)
             let reply = r.decode(ChatTabsReply.self)
             if (r.succeeded && reply?.ok == true) || reply?.gone == true {
+                let hk = hostNorm(targetHost)
+                let incomingRev = reply?.rev ?? 0
+                let prevRev = self.tabsRevByHost[hk] ?? 0
+                let revAccepted = prevRev == 0 || incomingRev >= prevRev
                 if let list = reply?.tabs, !list.isEmpty {
-                    self.meetTabs(list, rev: reply?.rev ?? 0, from: targetHost)
-                }
-                if self.hostTabs[hostNorm(targetHost)]?.contains(where: { $0.id == id }) == true
-                    || (sameHost(targetHost, self.chatHost) && self.tabs.contains(where: { $0.id == id })) {
+                    self.meetTabs(list, rev: incomingRev, from: targetHost)
+                    // Only force local removal on a rev-0 `gone` response (wiped registry) where the host confirmed `id` is absent.
+                    if reply?.gone == true && !revAccepted && incomingRev == 0 && !list.contains(where: { $0.id == id }) {
+                        self.removeClosedTabLocally(id, on: targetHost)
+                    }
+                } else if revAccepted {
                     self.removeClosedTabLocally(id, on: targetHost)
                 }
                 self.tabsRev &+= 1
@@ -410,8 +417,8 @@ extension Core {
         removePendingTurn(tabID: id, originHost: h, lost: false)
         removePendingTurn(tabID: id, originHost: h, lost: true)
         let dk = tabDraftKey(for: id, on: h), sk = tabScrollKey(for: id, on: h)
-        if dk != draftKey { ud.removeObject(forKey: dk) }
-        if sk != scrollKey { ud.removeObject(forKey: sk) }
+        if session > 0 || dk != draftKey { ud.removeObject(forKey: dk) }
+        if session > 0 || sk != scrollKey { ud.removeObject(forKey: sk) }
         let url = tabTranscriptFile(for: id, on: h)
         if session > 0 || url != transcriptFile { try? FileManager.default.removeItem(at: url) }
         let removed = questions.contains { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(tabOrigin($0), h) }
@@ -531,25 +538,19 @@ extension Core {
 
     func autoTitleTabIfNeeded(_ tabID: String, message: String, on h: String) {
         guard tabID != ChatTabInfo.mainID, let label = ChatTabInfo.autoTitle(from: message) else { return }
-        if session == 0 && !sameHost(h, chatHost) {
-            let hk = hostNorm(h)
-            guard var list = hostTabs[hk], let idx = list.firstIndex(where: { $0.id == tabID }),
-                  list[idx].title == ChatTabInfo.defaultTitle(for: tabID) else { return }
-            list[idx].title = label
-            hostTabs[hk] = list
-            executor.run("\(pyCmd(on: h))/chat_tabs.py auto-title \(shellQuote(tabID)) \(shellQuote(label))", on: h)
-            return
-        }
-        guard let idx = tabs.firstIndex(where: { $0.id == tabID }),
-              tabs[idx].title == ChatTabInfo.defaultTitle(for: tabID) else { return }
-        tabs[idx].title = label
+        let isVisible = session > 0 || sameHost(h, chatHost)
+        let hk = hostNorm(h)
+        guard var list = isVisible ? tabs : hostTabs[hk],
+              let idx = list.firstIndex(where: { $0.id == tabID }),
+              list[idx].title == ChatTabInfo.defaultTitle(for: tabID) else { return }
+        list[idx].title = label
+        if isVisible { tabs = list; tabsRev &+= 1 }
         if session == 0 {
-            hostTabs[hostNorm(h)] = tabs
+            hostTabs[hk] = list
             executor.run("\(pyCmd(on: h))/chat_tabs.py auto-title \(shellQuote(tabID)) \(shellQuote(label))", on: h)
         } else {
             onSecondaryTabsChanged()
         }
-        tabsRev &+= 1
     }
 
     func resetAutoTitleIfNeeded(_ tabID: String, on h: String) {

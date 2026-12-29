@@ -545,7 +545,6 @@ def test_re_review_2_recovery_preserves_live_tabs_and_relay_isolation(srv, chief
 
     # 3. _relay loop isolates sweep_orphans failure so phone_chief.relay still runs
     relayed: list[bool] = []
-    orig_relay_secs = phone_api.RELAY_SECS
 
     def boom() -> None:
         raise RuntimeError("corrupt orphan")
@@ -561,7 +560,6 @@ def test_re_review_2_recovery_preserves_live_tabs_and_relay_isolation(srv, chief
         srv.stopped.clear()
         phone_api._relay(srv)
         srv.stopped.clear()
-        mc.setattr(phone_api, "RELAY_SECS", orig_relay_secs)
     assert relayed == [True]
 
     # 4. Unpinned _heard() on a closed tab returns None and never recreates its directory
@@ -569,3 +567,39 @@ def test_re_review_2_recovery_preserves_live_tabs_and_relay_isolation(srv, chief
     assert not phone_chief.folder(live_id).exists()
     assert phone_chief._heard("answer-x-1", tab_id=live_id, pinned=False) is None
     assert not phone_chief.folder(live_id).exists()
+
+
+def test_re_review_3_twelve_non_main_recovery_and_thread_retry(home, monkeypatch):  # noqa: F811
+    """Regression tests for Re-review Round 3 confirmed host findings:
+    - F1: Corrupt registry recovery with closed Main and 12 live non-Main tabs preserves all 12 without resurrecting Main
+    - F4: Exhausting retries in phone_chief.thread() raises instead of publishing fabricated empty messages
+    """
+    import contextlib  # noqa: PLC0415
+
+    # 1. Close Main and create 12 live non-Main tabs on disk, then corrupt chat-tabs.json
+    created: list[str] = []
+    for i in range(1, chat_tabs.MAX_TABS + 1):
+        if i == 2:
+            assert chat_tabs.close("main")["ok"] is True
+        res = chat_tabs.add(title=f"Live {i}")
+        assert res["ok"] is True
+        tid = res["tab"]["id"]
+        created.append(tid)
+        chat_tabs.mac_dir(tid).mkdir(parents=True, exist_ok=True)
+        (chat_tabs.mac_dir(tid) / "sentinel.txt").write_text(tid, encoding="utf-8")
+    assert len(created) == chat_tabs.MAX_TABS
+    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
+    recovered_tabs, sel, _, _ = chat_tabs.state()
+    recovered_ids = [t["id"] for t in recovered_tabs]
+    assert recovered_ids == created, f"expected all 12 live non-Main tabs, got {recovered_ids}"
+    assert "main" not in recovered_ids and sel == created[0]
+
+    # 2. phone_chief.thread() raises RuntimeError rather than returning fabricated messages: [] when retries exhaust
+    @contextlib.contextmanager
+    def always_gone(_paired, _tid=chat_tabs.MAIN_ID, **_kw):
+        yield None, None, None
+
+    with monkeypatch.context() as mc:
+        mc.setattr(phone_chief, "_locked_thread", always_gone)
+        with pytest.raises(RuntimeError, match="Tab list changed concurrently"):
+            phone_chief.thread(created[0])

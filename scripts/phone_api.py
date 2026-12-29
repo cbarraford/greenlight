@@ -713,11 +713,14 @@ def _push(srv: Server) -> None:
 def _relay(srv: Server) -> None:
     """Hand Chief the answers it acts on, one at a time, for as long as the server runs."""
     pause: float = RELAY_SECS
+    sweep_err = ""
     while not srv.stopped.wait(pause):
         try:
             chat_tabs.sweep_orphans()
+            sweep_err = ""
         except Exception as e:  # noqa: BLE001 - orphan cleanup must never block relaying answers
-            diag.event("phone", op="sweep_orphans", **diag.failure(e))
+            if sweep_err != (sweep_err := type(e).__name__):
+                diag.event("phone", op="sweep_orphans", **diag.failure(e))
         try:
             phone_chief.relay(_paired_lock)
             pause = RELAY_SECS

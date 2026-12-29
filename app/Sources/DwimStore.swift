@@ -54,7 +54,7 @@ final class DwimStore: ObservableObject {
             otherwise("")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.planDeadline, execute: late)
-        let targetHost = c.chatHost, originTab = c.activeTabID, originHost = c.chatHost
+        let targetHost = c.chatHost, originTab = c.activeTabID
         c.executor.run("\(pyCmd(on: targetHost))/dwim.py plan", on: targetHost, stdin: body) { [weak self] result in
             guard let self, self.plans.finish(request), !answered else { return }
             answered = true; late.cancel()
@@ -66,18 +66,18 @@ final class DwimStore: ObservableObject {
                 let verb = o["verb"] as? String ?? ""  // a board action it read but won't do alone: Chief hears why, and asks or confirms
                 return otherwise(verb.isEmpty ? "" : "(Greenlight's fast path read this as \(verb) but didn't do it: \(why). Confirm with the user, or ask which, before acting.)\n")
             }
-            self.direct(o, text: text, ms: ms, on: targetHost, originTab: originTab, originHost: originHost, onToast: onToast)
+            self.direct(o, text: text, ms: ms, on: targetHost, originTab: originTab, onToast: onToast)
         }
     }
 
-    private func direct(_ o: [String: Any], text: String, ms: Int, on targetHost: String, originTab: String, originHost: String, onToast: ((DwimToast?) -> Void)?) {
+    private func direct(_ o: [String: Any], text: String, ms: Int, on targetHost: String, originTab: String, onToast: ((DwimToast?) -> Void)?) {
         guard let c = core else { return }
         let acts = o["actions"] as? [[String: Any]] ?? [], line = o["toast"] as? String ?? "", say = o["say"] as? String ?? line
-        let stillActive = c.isActiveTab(originTab, on: originHost)
-        c.appendTabMsg(Msg(.you, text), tab: originTab, origin: originHost)  // the chat keeps the record: Chief reads the board, not this
+        let stillActive = c.isActiveTab(originTab, on: targetHost)
+        c.appendTabMsg(Msg(.you, text), tab: originTab, origin: targetHost)  // the chat keeps the record: Chief reads the board, not this
         let pending = o["launch"] as? Bool == true
         let notice = acts.isEmpty ? say : (pending ? "Starting after \(Int(Self.launchGrace)) seconds: \(line)" : "Applying: \(text)") + dwimSkipped(o)
-        c.appendTabNote(notice, tab: originTab, origin: originHost)
+        c.appendTabNote(notice, tab: originTab, origin: targetHost)
         c.log(.greenlight, "dwim", .status, "\(o["verb"] as? String ?? "") planned in \(ms) ms: \(notice)")
         if stillActive && c.voice.on {
             c.voice.say(notice, own: true)
@@ -91,18 +91,18 @@ final class DwimStore: ObservableObject {
                 guard let self else { return }
                 guard self.launchWorks.removeValue(forKey: t.id) != nil else { return }  // Undo may have cancelled its grace
                 var now = t; now.pending = false; self.show(now, for: nil)
-                self.apply(o, text: text, id: t.id, on: targetHost, originTab: originTab, originHost: originHost)
+                self.apply(o, text: text, id: t.id, on: targetHost, originTab: originTab)
             }
             launchWorks[t.id] = w
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchGrace, execute: w)
         } else {
             let t = DwimToast(text: "Applying: \(text)", applying: true, runHost: targetHost)
             show(t, for: nil, onToast: onToast)
-            apply(o, text: text, id: t.id, on: targetHost, originTab: originTab, originHost: originHost)
+            apply(o, text: text, id: t.id, on: targetHost, originTab: originTab)
         }
     }
 
-    private func apply(_ o: [String: Any], text: String, id: UUID, on targetHost: String, originTab: String, originHost: String) {
+    private func apply(_ o: [String: Any], text: String, id: UUID, on targetHost: String, originTab: String) {
         guard let c = core else { return }
         let acts = o["actions"] as? [[String: Any]] ?? []
         let recovery = acts.contains { ["park", "unpark", "hold", "release"].contains($0["verb"] as? String ?? "") }
@@ -114,10 +114,10 @@ final class DwimStore: ObservableObject {
             let errs = r["errors"] as? [String] ?? [], done = r["done"] as? [String] ?? [], unchanged = r["unchanged"] as? [String] ?? [], undo = r["undo"] as? String
             let line = (done.isEmpty ? "Nothing changed" : errs.isEmpty && unchanged.isEmpty ? (o["toast"] as? String ?? "Done") : "Changed \(done.joined(separator: ", "))") + (done.isEmpty ? "" : dwimSkipped(o))
             let sameChat = c.chatEpoch == epoch
-            let stillActive = c.isActiveTab(originTab, on: originHost)
+            let stillActive = c.isActiveTab(originTab, on: targetHost)
             if sameChat {
                 if !done.isEmpty {
-                    c.appendTabNote(line, tab: originTab, origin: originHost)
+                    c.appendTabNote(line, tab: originTab, origin: targetHost)
                     if stillActive && c.voice.on {
                         c.voice.say(line, own: true)
                         if c.run == nil {
@@ -127,11 +127,11 @@ final class DwimStore: ObservableObject {
                     }
                 }
                 if done.isEmpty && errs.isEmpty {
-                    c.appendTabNote(line, tab: originTab, origin: originHost)
+                    c.appendTabNote(line, tab: originTab, origin: targetHost)
                     if stillActive && c.voice.on { c.voice.say(line, own: true) }
                 }
                 if !errs.isEmpty {
-                    c.appendTabNote("Didn't finish: " + errs.joined(separator: "; "), tab: originTab, origin: originHost)
+                    c.appendTabNote("Didn't finish: " + errs.joined(separator: "; "), tab: originTab, origin: targetHost)
                     if stillActive && c.voice.on { c.voice.say("That didn't all work: \(errs.count == 1 ? errs[0] : "\(errs.count) failed").", own: true) }
                 }
             }
