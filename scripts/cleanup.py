@@ -906,6 +906,7 @@ def _evaluate_removable(wt, repo, path, busy, mrs, reason):
     if any(a.get("shells") for a in wt.get("agents") or []):  # ade_basement: its turn ended, its background shells run on
         return "skip", f"{reason}, but its agent is waiting on its background shells"  # quiet too
     wt["merged_at"] = merged_at
+    wt["closed"] = bool(mrs and mrs[0]["state"] == "closed")
     wt["verify_key"] = f"{repo.project}#{mrs[0]['iid']}" if is_merged else None  # its receipt goes with it
     if is_merged:  # as the forge has it now: the last scan can be a commit behind, or have no row for it
         wt["merged_mr"] = {"ref": mrs[0].get("label"), "forge": repo.forge, **{k: mrs[0].get(k) for k in ("iid", "sha", "title", "web_url")}}
@@ -1060,7 +1061,7 @@ def scan():
                 "path": w["path"], "repo": w.get("repo") or "", "tip": tip, "branch": (w.get("branch") or "").removeprefix("refs/heads/"),
                 "project": getattr(repo, "project", None) if repo and not repo.error else None,
                 "forge": getattr(repo, "forge", None) if repo and not repo.error else None,
-                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "verify_key": ew.get("verify_key"), "merged_mr": ew.get("merged_mr"),
+                "verdict": verdict, "reason": reason, "merged_at": ew.get("merged_at"), "closed": ew.get("closed"), "verify_key": ew.get("verify_key"), "merged_mr": ew.get("merged_mr"),
                 "goal_met": bool(greenlight.GOAL_MET_RE.match((w.get("comment") or "").strip())) and reason.startswith("no MR/PR")}
 
     if not wts:
@@ -1332,7 +1333,7 @@ def main():
                 member_before = fullsend.member(r["path"], wid=r["id"])
                 orca("worktree", "rm", "--worktree", f"id:{r['id']}")
                 try:
-                    fullsend.remove_if_same(r["path"], member_before)
+                    fullsend.remove_if_same(r["path"], member_before, merged_ms=r.get("merged_at"), closed=r.get("closed"))
                 except Exception as e:  # workspace is already gone: report membership failure separately and finish teardown
                     r["member_error"] = str(e)[-300:]
                 with contextlib.suppress(Exception):

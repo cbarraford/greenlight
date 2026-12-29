@@ -663,7 +663,7 @@ def test_cli_off_by_path_never_falls_through_to_a_pr_when_a_prune_wins(gl_home: 
     fullsend.set_member(str(tmp_path / "octo/fix#12"), "gone", "gone", True, wid="wt-gone", branch="b1")
     monkeypatch.chdir(tmp_path)
     remove = fullsend.remove_if_same
-    monkeypatch.setattr(fullsend, "remove_if_same", lambda p, m: remove(p, m) and False)  # another process took it out first
+    monkeypatch.setattr(fullsend, "remove_if_same", lambda p, m, **_kw: remove(p, m) and False)  # another process took it out first
     assert fullsend.main(["off", "octo/fix#12"]) == 0 and list(fullsend.members()) == [live["path"]]
 
 
@@ -672,7 +672,7 @@ def test_cli_off_by_path_never_takes_an_unreadable_file_for_a_removal(gl_home: P
     fullsend.set_member(str(tmp_path / "gone"), "gone", "gone", True, wid="wt-gone", branch="b1")
     f = gl_home / "fullsend.json"
 
-    def raced(path: str, expected: dict[str, Any]) -> bool:
+    def raced(path: str, expected: dict[str, Any], **_kw: Any) -> bool:
         f.rename(gl_home / "kept.json")
         f.mkdir()  # reading it is an OSError
         return False
@@ -689,13 +689,13 @@ def test_cli_off_by_path_survives_an_entry_rewritten_meanwhile(writes: int, rc: 
     fullsend.set_member(gone, "gone", "gone", True, wid="wt-gone", branch="b1")
     remove, left = fullsend.remove_if_same, [writes]
 
-    def raced(path: str, expected: dict[str, Any]) -> bool:
+    def raced(path: str, expected: dict[str, Any], **kw: Any) -> bool:
         if left[0]:
             left[0] -= 1
             data = fullsend.load()
             data["members"][path]["rebase"] = {"n": left[0]}
             fullsend._save(data)
-        return remove(path, expected)
+        return remove(path, expected, **kw)
 
     monkeypatch.setattr(fullsend, "remove_if_same", raced)
     assert fullsend.main(["off", gone]) == rc

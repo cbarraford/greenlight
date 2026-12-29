@@ -472,7 +472,7 @@ def read(after=0, *, include_flow=False, kinds=()):
                     with contextlib.suppress(ValueError):
                         e = json.loads(line)
                         if (isinstance(e, dict) and isinstance(e.get("ts", 0), int | float) and (not kinds or e.get("kind") in kinds)
-                                and (e.get("ts", 0) >= after or include_flow and e.get("kind") == "flow")):
+                                and (e.get("ts", 0) >= after or include_flow and e.get("kind") in ("flow", "full_send"))):
                             out.append(e)
     return sorted(out, key=lambda e: e.get("ts", 0))
 

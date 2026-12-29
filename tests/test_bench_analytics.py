@@ -1,5 +1,6 @@
 """Tests for scripts/bench.py (diag.py bench) and dash.py stats: the harness scorecard, spend, dwell and retry hotspots,
 from a synthetic trail in a tempdir GREENLIGHT_HOME."""
+import contextlib
 import json
 import os
 import time
@@ -339,6 +340,7 @@ def test_end_handoff_closes_work_even_if_steward_stays_on(home, monkeypatch, end
     assert saved["steward"] and saved["flow"]["state"] == "done"
     assert saved["flow"]["seconds"] == {"working": 75}
     assert bench.compute(0, now=1200)["full_send"]["elapsed_secs"] == 75
+    assert bench.compute(0, now=1200)["full_send"]["assignments"]["closed"] == int(ending in ("closed", "replaced"))
 
 
 def test_full_send_agent_completion_excludes_waiting_and_stale_dispatch(home, monkeypatch):
@@ -656,3 +658,404 @@ def test_bench_skips_lone_surrogate_in_decision_repo_or_step(home):
     )
     out2 = bench.compute(0, now=t + 200)
     assert [r["harness"] for r in out2["outcomes"]["by_harness"]] == ["unknown"]
+
+
+def test_merge_latency_by_handoff(home, monkeypatch):
+    row = {"id": "wt", "path": str(home), "name": "one", "card": "one",
+           "mr": {"iid": 5, "state": "merged", "merged_at": "1970-01-01T00:02:00Z"}}
+    monkeypatch.setattr(time, "time", lambda: 90)
+    fullsend.set_member(str(home), "one", "one", True)
+    fullsend.set_member(str(home), "one", "one", False)
+    monkeypatch.setattr(time, "time", lambda: 100)
+    member, _ = fullsend.set_member(str(home), "one", "one", True)
+    diag.event("flow", generation_h=diag.h(member["generation"]), ts=115, ready=True, observed=105)
+    monkeypatch.setattr(time, "time", lambda: 130)
+    fullsend.prune([row])
+    fullsend.set_member(str(home), "one", "one", True)
+    row["mr"].pop("merged_at")
+    fullsend.prune([row])
+    fullsend.set_member(str(home), "one", "one", True)
+    stats = bench.compute(80, now=150)["full_send"]["assignments"]
+    assert stats["withdrawn"] == stats["missing_evidence"] == stats["merged"] == 1
+    assert stats["enrollment_to_merge_secs"]["p90"] == stats["open_age_secs"]["p50"] == 20
+    assert stats["observed_to_merge_secs"]["p50"] == 15
+    assert stats["ready_to_merge_secs"]["p50"] == 5
+
+
+def test_concurrent_tryouts():
+    job = {"kind": "tryout", "op": "run", "secs": 10, "wait_secs": 4}
+    gate = {"kind": "local_gate", "tree_h": "a", "name_h": "b", "cached": False, "secs": 2, "ts": 7}
+    stats = bench.full_send([dict(job, ts=10), dict(job, ts=13), gate, gate, dict(gate, cached=True)], 0, 15)["fleet"]
+    assert stats["tryout_wall_secs"] == 13
+    assert stats["queue_secs"]["p50"] == 4 and stats["non_queue_secs"]["p50"] == 6
+    assert stats["repeated_local_gates"] == 1
+
+
+def test_cleanup_merge_and_flow_before_window(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10)
+    entry, _ = fullsend.set_member(str(home), "example", "example", True)
+    row = {"_fs_generation": entry["generation"], "mr": {"iid": 2}}
+    card = ws_state.blank("example")
+    for at in (20, 30):
+        ws_state.record_flow(card, dict(row, _flow_launch="verify"), "working", at)
+    ws_state.record_flow(card, dict(row, next={"step": "merge", "owner": "me"}), "other", 35)
+    ws_state.record_flow(card, row, "other", 36)
+    ws_state.record_flow(card, dict(row, next={"step": "merge", "owner": "greenlight"}), "other", 36)
+    ws_state.save(card)
+    assert bench.compute(25, now=40)["full_send"]["assignments"]["open_age_secs"]["p50"] == 30
+    monkeypatch.setattr(time, "time", lambda: 60)
+    assert fullsend.remove_if_same(str(home), entry, merged_ms=50000)
+    stats = bench.compute(25, now=70)["full_send"]["assignments"]
+    assert stats["verify_retries"]["p50"] == 1 and stats["single_verify_merges"] == 0
+    assert stats["observed_to_merge_secs"]["p50"] == 30 and stats["ready_to_merge_secs"]["p50"] == 14
+    assert stats["merged"] == 1 and stats["merges_per_hour"] == 80
+
+
+def test_repeated_gate_emission(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100.9999)
+    import local_gates
+    monkeypatch.setattr(local_gates, "tracked_tree", lambda _: "clean")
+    gate = {"name": "unit", "cmd": "true", "timeout": 5}
+    for base in ("a", "a", "b"):
+        local_gates.run_gate(gate, home, "tree", "push", base, None)
+    diag.event("audit", op="gate", secs=4)
+    stats = bench.compute(0)["full_send"]["fleet"]
+    assert stats["repeated_local_gates"] == 1 and stats["audit_gate_secs"]["p95"] == 4
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_auto_merge_waits_for_forge_timestamp(home, monkeypatch, queued):
+    monkeypatch.setattr(time, "time", lambda: 100)
+    fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    row = {"path": str(home), "id": "wt", "project": "demo", "forge": "github", "mr": {"iid": 2}, "next": {"step": "merge"}}
+    monkeypatch.setattr(time, "time", lambda: 150)
+    monkeypatch.setattr(orchestrate, "guard_merge", lambda _, cmd, *_args: (cmd, None))
+    monkeypatch.setattr(orchestrate, "run_cmd", lambda _: (True, "ok"))
+    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda *_, **kw: None)
+    monkeypatch.setattr(orchestrate.greenlight, "note", lambda *_: None)
+    monkeypatch.setattr(orchestrate.greenlight, "run", lambda *_, **kw: '{"state":"open"}' if queued else '{"merged_at":"1970-01-01T00:02:00Z"}')
+    orchestrate._act_cmd(row, "one", {"cmd": ["gh", "pr", "merge", "2"], "action": "merge"}, "one", "#2", {}, [])
+    if queued:
+        assert fullsend.member(str(home))
+        row["mr"].update(state="merged", merged_at="1970-01-01T00:02:00Z")
+        assert fullsend.prune([row])
+    assert bench.compute(0, now=160)["full_send"]["assignments"]["enrollment_to_merge_secs"]["p50"] == 20
+
+
+def test_rounded_slot_wait():
+    job = {"kind": "tryout", "ts": 4, "op": "run", "secs": 1.98, "wait_secs": 2}
+    assert bench.full_send([job], 0, 5)["fleet"]["non_queue_secs"]["p50"] == 0
+
+
+def test_incomplete_gate_identity():
+    event = {"kind": "local_gate", "ts": 1, "cached": False, "secs": 1, "tree_h": WS1}
+    assert bench.full_send([event, event], 0, 2)["fleet"]["repeated_local_gates"] == 0
+
+
+def test_cleanup_closed(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100)
+    import cleanup
+    entry, _ = fullsend.set_member(str(home), "one", "one", True)
+    monkeypatch.setattr(cleanup, "_has_real_dirty", lambda *_, **kw: False)
+    monkeypatch.setattr(cleanup, "in_use", lambda *_: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *_, **kw: None)
+    wt = {"path": str(home), "agents": []}
+    cleanup._evaluate_removable(wt, None, str(home), set(), [{"state": "closed"}], "closed")
+    assert fullsend.remove_if_same(str(home), entry, closed=wt["closed"])
+    stats = bench.compute(0)["full_send"]["assignments"]
+    assert stats["closed"] == 1 and stats["missing_evidence"] == 0
+
+
+def test_fullsend_off_after_scan_loss_counts_withdrawn(home, tmp_path):
+    ws_scanned, ws_dropped = tmp_path / "ws-scanned", tmp_path / "ws-dropped"
+    ws_scanned.mkdir()
+    ws_dropped.mkdir()
+    rows = [
+        {"id": "wt-a", "name": "ws-scanned", "card": "ws-scanned", "path": str(ws_scanned), "goal": "ship a"},
+        {"id": "wt-b", "name": "ws-dropped", "card": "ws-dropped", "path": str(ws_dropped), "goal": "ship b"},
+    ]
+    (home / "last.json").write_text(json.dumps({"rows": rows}))
+    assert fullsend.main(["on", str(ws_scanned)]) == 0
+    assert fullsend.main(["on", str(ws_dropped)]) == 0
+    (home / "last.json").write_text(json.dumps({"rows": [rows[0]]}))  # drop ws-dropped from scan
+    assert fullsend.main(["off", str(ws_scanned)]) == 0
+    assert fullsend.main(["off", str(ws_dropped)]) == 0
+    stats = bench.compute(0)["full_send"]["assignments"]
+    assert stats["withdrawn"] == 2 and stats["missing_evidence"] == 0
+
+
+def test_local_gates_without_merge_base_do_not_inflate_repeats(home, tmp_path):
+    import subprocess
+
+    import local_gates
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=git_env)
+
+    git("init", "-b", "main")
+    (repo / "a.txt").write_text("base\n")
+    git("add", "a.txt")
+    git("commit", "-m", "base")
+    git("checkout", "-b", "feat")
+    (repo / "a.txt").write_text("feat\n")
+    git("commit", "-am", "feat")
+    for orphan in ("root-a", "root-b"):
+        git("checkout", "--orphan", orphan)
+        git("rm", "-rf", ".")
+        (repo / f"{orphan}.txt").write_text(orphan + "\n")
+        git("add", ".")
+        git("commit", "-m", orphan)
+    git("checkout", "feat")
+
+    gate = {"name": "failcheck", "cmd": "false", "globs": [], "timeout": 10, "on": ["push"]}
+    # Two runs against the real shared base -> 1 genuine repeat.
+    for target in ("main", "main", "root-a", "root-b", "nope-1", "nope-2"):
+        res = local_gates.run(str(repo), phase="push", target=target, gates=[gate])
+        assert not res["ok"]
+    # Parallel mode without a shared merge base also omits tree_h.
+    gate2 = {"name": "passcheck", "cmd": "true", "globs": [], "timeout": 10, "on": ["push"]}
+    for target in ("root-a", "root-b"):
+        local_gates.run(str(repo), phase="push", target=target, gates=[gate, gate2], parallel=True)
+    stats = bench.compute(0)["full_send"]["fleet"]
+    assert stats["repeated_local_gates"] == 1
+
+
+def test_auto_merge_gitlab_locked_waits_for_merge(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100)
+    entry, _ = fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    row = {"path": str(home), "id": "wt", "project": "grp/proj", "forge": "gitlab",
+           "mr": {"iid": 3, "sha": "aaa", "state": "opened"}, "next": {"step": "merge", "owner": "greenlight"}}
+    card = ws_state.blank("one")
+    ws_state.record_flow(card, dict(row, _fs_generation=entry["generation"]), "other", 110)
+    assert card["flow"]["ready"]
+    monkeypatch.setattr(time, "time", lambda: 150)
+    monkeypatch.setattr(orchestrate, "guard_merge", lambda _, cmd, *_args: (cmd, None))
+    monkeypatch.setattr(orchestrate, "run_cmd", lambda _: (True, "ok"))
+    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda *_, **kw: None)
+    monkeypatch.setattr(orchestrate.greenlight, "note", lambda *_: None)
+    monkeypatch.setattr(orchestrate.greenlight, "gl", lambda *_: {"state": "locked"})
+    orchestrate._act_cmd(row, "one", {"cmd": ["glab", "mr", "merge", "3"], "action": "merge"}, "one", "!3", {}, [])
+    assert fullsend.member(str(home))
+    # A scan while GitLab reports state='locked' (and evaluate falls through to owner='me') keeps ready=True.
+    locked_row = {**row, "_fs_generation": entry["generation"], "mr": {"iid": 3, "sha": "aaa", "state": "locked"},
+                  "next": {"step": "merge", "owner": "me", "action": "not mergeable: not_open"}}
+    ws_state.record_flow(card, locked_row, "human", 115)
+    assert card["flow"]["ready"]
+    ws_state.save(card)
+    mid = bench.compute(0, now=155)["full_send"]["assignments"]
+    assert mid["missing_evidence"] == 0 and mid["open_age_secs"]["n"] == 1
+    row["mr"].update(state="merged", merged_at="1970-01-01T00:02:00Z")
+    assert fullsend.prune([row])
+    done = bench.compute(0, now=160)["full_send"]["assignments"]
+    assert done["merged"] == 1 and done["missing_evidence"] == 0
+    assert done["enrollment_to_merge_secs"]["p50"] == 20 and done["ready_to_merge_secs"]["p50"] == 10
+
+    # Confirmed GitLab merge without a usable merged_at still emits result='merged' (and missing_evidence).
+    wt_untimed = home / "wt-untimed"
+    wt_untimed.mkdir()
+    monkeypatch.setattr(time, "time", lambda: 200)
+    fullsend.set_member(str(wt_untimed), "untimed", "untimed", True, wid="wt-u")
+    row_u = {"path": str(wt_untimed), "id": "wt-u", "project": "grp/proj", "forge": "gitlab",
+             "mr": {"iid": 4}, "next": {"step": "merge"}}
+    monkeypatch.setattr(orchestrate.greenlight, "gl", lambda *_: {"state": "merged", "merged_at": None})
+    orchestrate._act_cmd(row_u, "untimed", {"cmd": ["glab", "mr", "merge", "4"], "action": "merge"}, "untimed", "!4", {}, [])
+    assert not fullsend.member(str(wt_untimed))
+    events = [json.loads(line) for line in (home / "diag" / "events.jsonl").read_text().splitlines() if line]
+    last_off = [e for e in events if e.get("kind") == "full_send" and e.get("did") == "off"][-1]
+    assert last_off["result"] == "merged" and "merged" not in last_off
+    assert bench.compute(190, now=210)["full_send"]["assignments"]["missing_evidence"] == 1
+
+
+def test_ready_to_merge_survives_merge_queue_and_resets_on_ejection(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10)
+    entry, _ = fullsend.set_member(str(home), "queued", "queued", True)
+    base = {"_fs_generation": entry["generation"], "mr": {"iid": 2, "sha": "aaa"}}
+    card = ws_state.blank("queued")
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "ci", "action": "merge status checking"}), "other", 20)
+    assert not card["flow"]["ready"]
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}), "other", 30)
+    # Semantic re-audit (e.g. target moved) and ci_still_running reset ready until ready again.
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "ci", "action": "automerge waits on the semantic audit of aaa"}), "other", 32)
+    assert not card["flow"]["ready"]
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}), "other", 34)
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "ci", "action": "merge status ci_still_running"}), "other", 35)
+    assert not card["flow"]["ready"]
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}), "other", 36)
+    assert card["flow"]["ready"]
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "ci", "action": "in GitHub's merge queue"}), "other", 42)
+    ws_state.record_flow(card, dict(base, next={"step": "merge", "owner": "ci", "action": "merge status checking"}), "other", 46)
+    assert card["flow"]["ready"]
+    ws_state.save(card)
+    monkeypatch.setattr(time, "time", lambda: 55)
+    assert fullsend.remove_if_same(str(home), entry, merged_ms=50000)
+    events = [json.loads(line) for line in (home / "diag" / "events.jsonl").read_text().splitlines() if line]
+    off_events = [e for e in events if e.get("kind") == "full_send" and e.get("did") == "off"]
+    assert off_events[-1]["result"] == "merged"
+    stats = bench.compute(0, now=60)["full_send"]["assignments"]
+    assert stats["ready_to_merge_secs"]["n"] == 1 and stats["ready_to_merge_secs"]["p50"] == 14
+
+    # Ejection from the merge queue (CI failure or new head) resets ready until ready again.
+    monkeypatch.setattr(time, "time", lambda: 100)
+    wt2 = home / "wt2"
+    wt2.mkdir()
+    entry2, _ = fullsend.set_member(str(wt2), "ejected", "ejected", True)
+    row2 = {"_fs_generation": entry2["generation"], "mr": {"iid": 3, "sha": "aaa"}}
+    card2 = ws_state.blank("ejected")
+    ws_state.record_flow(card2, dict(row2, next={"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}), "other", 110)
+    ws_state.record_flow(card2, dict(row2, next={"step": "merge", "owner": "ci", "action": "in GitHub's merge queue"}), "other", 115)
+    ws_state.record_flow(card2, dict(row2, next={"step": "ci_green", "owner": "agent", "action": "Fix CI"}), "ci", 120)
+    assert not card2["flow"]["ready"]
+    ws_state.record_flow(card2, dict(row2, mr={"iid": 3, "sha": "bbb"}, next={"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}), "other", 140)
+    ws_state.record_flow(card2, dict(row2, mr={"iid": 3, "sha": "ccc"}, next={"step": "merge", "owner": "ci", "action": "merge status checking"}), "other", 142)
+    assert not card2["flow"]["ready"]
+    ws_state.record_flow(card2, dict(row2, mr={"iid": 3, "sha": "ccc"}, next={"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}), "other", 145)
+    ws_state.save(card2)
+    monkeypatch.setattr(time, "time", lambda: 155)
+    assert fullsend.remove_if_same(str(wt2), entry2, merged_ms=150000)
+    stats2 = bench.compute(100, now=160)["full_send"]["assignments"]
+    assert stats2["ready_to_merge_secs"]["n"] == 1 and stats2["ready_to_merge_secs"]["p50"] == 5
+
+    # Direct head change while queued (ready A -> queued A -> queued B -> merged B) resets ready_at to B's scan.
+    monkeypatch.setattr(time, "time", lambda: 200)
+    wt3 = home / "wt3"
+    wt3.mkdir()
+    entry3, _ = fullsend.set_member(str(wt3), "requeued", "requeued", True)
+    card3 = ws_state.blank("requeued")
+    ws_state.record_flow(card3, {"_fs_generation": entry3["generation"], "mr": {"iid": 4, "sha": "aaa"},
+                                 "next": {"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)"}}, "other", 210)
+    ws_state.record_flow(card3, {"_fs_generation": entry3["generation"], "mr": {"iid": 4, "sha": "aaa"},
+                                 "next": {"step": "merge", "owner": "ci", "action": "in GitHub's merge queue"}}, "other", 220)
+    ws_state.record_flow(card3, {"_fs_generation": entry3["generation"], "mr": {"iid": 4, "sha": "bbb"},
+                                 "next": {"step": "merge", "owner": "ci", "action": "in GitHub's merge queue"}}, "other", 230)
+    assert card3["flow"]["ready"] and card3["flow"]["ready_at"] == 230
+    ws_state.save(card3)
+    monkeypatch.setattr(time, "time", lambda: 245)
+    assert fullsend.remove_if_same(str(wt3), entry3, merged_ms=240000)
+    stats3 = bench.compute(200, now=250)["full_send"]["assignments"]
+    assert stats3["ready_to_merge_secs"]["n"] == 1 and stats3["ready_to_merge_secs"]["p50"] == 10
+
+    # Real evaluator: GitHub mergeable=UNKNOWN (step=no_conflicts, owner=ci) while queued keeps ready_at; real conflict resets it.
+    import greenlight
+    monkeypatch.setattr(time, "time", lambda: 300)
+    wt4 = home / "wt4"
+    wt4.mkdir()
+    entry4, _ = fullsend.set_member(str(wt4), "gh-unknown", "gh-unknown", True)
+    ws = {"project": "acme/repo", "forge": "github", "path": str(wt4), "name": "gh-unknown", "card": "gh-unknown", "goal": "Merge #9"}
+    base_mr = {
+        "iid": 9, "_forge": "github", "state": "opened", "draft": False, "sha": "aaa",
+        "author": {"username": "me"}, "head_pipeline": {"status": "success"},
+        "has_conflicts": False, "detailed_merge_status": "mergeable", "_discussions": [],
+        "_approved_by": ["rev"], "_approvals_left": 0, "target_branch": "main", "_default_branch": "main",
+    }
+    monkeypatch.setattr(greenlight, "_me", lambda: "me")
+    monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("default", ["mr_open", "no_conflicts", "ci_green", "merge"]))
+    monkeypatch.setattr(greenlight, "lifecycle_opts", lambda _: {})
+    monkeypatch.setattr(greenlight, "repo_auto_merge", lambda _: True)
+    monkeypatch.setattr(greenlight, "stack_step", lambda *_: None)
+    monkeypatch.setattr(greenlight, "_audit_merge_verdict", lambda *_: {"ok": True, "target_oid": "base1"})
+    card4 = ws_state.blank("gh-unknown")
+    for at, patch in (
+        (310, {"has_conflicts": False, "detailed_merge_status": "mergeable"}),
+        (320, {"has_conflicts": False, "detailed_merge_status": "in_merge_queue"}),
+        (330, {"has_conflicts": None, "detailed_merge_status": "in_merge_queue"}),
+        (340, {"has_conflicts": False, "detailed_merge_status": "in_merge_queue"}),
+    ):
+        mr = {**base_mr, **patch}
+        nxt = greenlight.evaluate(ws, mr, None)
+        if at == 330:
+            assert nxt["step"] == "no_conflicts" and nxt["owner"] == "ci"
+        ws_state.record_flow(card4, {"_fs_generation": entry4["generation"], "mr": mr, "next": nxt}, "other", at)
+        assert card4["flow"]["ready"] and card4["flow"]["ready_at"] == 310
+    ws_state.save(card4)
+    monkeypatch.setattr(time, "time", lambda: 355)
+    assert fullsend.remove_if_same(str(wt4), entry4, merged_ms=350000)
+    stats4 = bench.compute(300, now=360)["full_send"]["assignments"]
+    assert stats4["ready_to_merge_secs"]["n"] == 1 and stats4["ready_to_merge_secs"]["p50"] == 40
+    # A real conflict from the evaluator (owner='agent') still clears ready.
+    nxt_conflict = greenlight.evaluate(ws, {**base_mr, "has_conflicts": True, "detailed_merge_status": "conflict"}, None)
+    assert nxt_conflict["step"] == "no_conflicts" and nxt_conflict["owner"] == "agent"
+    card5 = ws_state.blank("gh-conflict")
+    ws_state.record_flow(card5, {"_fs_generation": "g5", "mr": base_mr, "next": greenlight.evaluate(ws, base_mr, None)}, "other", 360)
+    ws_state.record_flow(card5, {"_fs_generation": "g5", "mr": {**base_mr, "has_conflicts": True}, "next": nxt_conflict}, "conflicts", 365)
+    assert not card5["flow"]["ready"] and "ready_at" not in card5["flow"]
+
+
+def test_withdrawals_via_park_prune_and_remove_at(home, monkeypatch):
+    import parking
+
+    monkeypatch.setattr(time, "time", lambda: 100)
+    wt_park = home / "wt-park"
+    wt_prune = home / "wt-prune"
+    wt_replaced = home / "wt-replaced"
+    wt_off = home / "wt-off"
+    for p in (wt_park, wt_prune, wt_replaced, wt_off):
+        p.mkdir()
+
+    # 1. dash.park on a Full send member emits withdrawn.
+    fullsend.set_member(str(wt_park), "ws-park", "ws-park", True, wid="id-park", branch="b-park")
+    w = {"worktreeId": "id-park", "displayName": "ws-park", "path": str(wt_park), "comment": "Ship it", "branch": "b-park"}
+    monkeypatch.setattr(dash, "live_agents", lambda: {"id-park": (w, [])})
+    monkeypatch.setattr(dash.greenlight, "orca", lambda *a, **kw: None)
+    monkeypatch.setattr(parking, "changing", lambda *a, **kw: contextlib.nullcontext())
+    assert dash.park("ws-park", True)["ok"] is True
+
+    # 2. fullsend.prune on a same-identity (parked) goal emits withdrawn.
+    fullsend.set_member(str(wt_prune), "ws-prune", "ws-prune", True, wid="id-prune", branch="b-prune")
+    assert fullsend.prune([{"path": str(wt_prune), "id": "id-prune", "branch": "b-prune", "goal": "Hold on (parked)"}]) == [str(wt_prune)]
+
+    # 3. fullsend.prune on a replaced worktree whose new row happens to be (parked) stays missing_evidence.
+    fullsend.set_member(str(wt_replaced), "ws-rep", "ws-rep", True, wid="id-old", branch="b-old")
+    assert fullsend.prune([{"path": str(wt_replaced), "id": "id-new", "branch": "b-new", "goal": "New work (parked)"}]) == [str(wt_replaced)]
+
+    # 4. fullsend.remove_at (fullsend.py off on a dropped workspace) emits withdrawn.
+    fullsend.set_member(str(wt_off), "ws-off", "ws-off", True, wid="id-off", branch="b-off")
+    assert fullsend.remove_at(str(wt_off)) is not None
+
+    stats = bench.compute(0, now=120)["full_send"]["assignments"]
+    assert stats["withdrawn"] == 3 and stats["missing_evidence"] == 1
+    events = [json.loads(line) for line in (home / "diag" / "events.jsonl").read_text().splitlines() if line]
+    off_results = [e.get("result") for e in events if e.get("kind") == "full_send" and e.get("did") == "off"]
+    assert off_results == ["withdrawn", "withdrawn", "removed", "withdrawn"]
+
+
+def test_throughput_uses_trail_coverage_when_shorter_than_window(home, monkeypatch):
+    """60 merges spread over a 6-day retained trail report 10/day for both --since 30d and --since 6d."""
+    app_log = home / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app_log)
+    # An older Mac app log must not stretch backend trail coverage.
+    write(app_log, [ev(25 * DAY, "app_start")])
+    merges = [
+        {"ts": NOW - 6 * DAY + (i * 6 * DAY) / 60, "v": "abc1234", "comp": "fullsend", "pid": 1,
+         "kind": "full_send", "did": "off", "generation_h": diag.h(f"gen-{i}"),
+         "enrolled": NOW - 6 * DAY + (i * 6 * DAY) / 60 - 600,
+         "merged": NOW - 6 * DAY + (i * 6 * DAY) / 60}
+        for i in range(60)
+    ]
+    write(diag.path().with_name("events.jsonl.1"), merges[:20])
+    write(diag.path(), merges[20:] + [{"ts": NOW + DAY, "kind": "orch"}])
+    with diag.path().open("a") as fh:
+        fh.write("not json\n")
+
+    wide = bench.compute(NOW - 30 * DAY, now=NOW)["full_send"]["assignments"]
+    exact = bench.compute(NOW - 6 * DAY, now=NOW)["full_send"]["assignments"]
+    assert wide["merged"] == exact["merged"] == 60
+    assert wide["covered_days"] == exact["covered_days"] == 6.0
+    assert wide["merges_per_day"] == exact["merges_per_day"] == 10.0
+    assert wide["merges_per_hour"] == exact["merges_per_hour"] == round(60 / (6 * 24), 4)
+
+    # When the backend trail extends before --since (even via a non-flow event), use the full requested window.
+    write(diag.path().with_name("events.jsonl.2"), [ev(10 * DAY, "orch", did="tick")])
+    bounded = bench.compute(NOW - 8 * DAY, now=NOW)["full_send"]["assignments"]
+    assert bounded["covered_days"] == 8.0
+    assert bounded["merges_per_day"] == round(60 / 8.0, 3)
+
+    # An empty backend trail reports None even when app.jsonl has events.
+    for suffix in ("", ".1", ".2"):
+        diag.path().with_name(f"events.jsonl{suffix}").unlink(missing_ok=True)
+    empty = bench.compute(NOW - 30 * DAY, now=NOW)["full_send"]["assignments"]
+    assert empty["covered_days"] is None and empty["merges_per_day"] is None and empty["merges_per_hour"] is None
