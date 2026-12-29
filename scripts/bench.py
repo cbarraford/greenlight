@@ -526,7 +526,10 @@ def _handoffs(events, now):
         elif e.get("kind") == "flow":
             observed.setdefault(gen, _num(e.get("observed")) or e["ts"])
             if e.get("ready"):
-                ready.setdefault(gen, e["ts"])
+                if (at := _num(e.get("ready_at"))) is not None:
+                    ready[gen] = at
+                else:
+                    ready.setdefault(gen, e["ts"])
             elif e.get("to") != "done":
                 ready.pop(gen, None)
             if e.get("reason"):

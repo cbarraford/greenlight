@@ -302,13 +302,17 @@ def merge_time(value):
     return None
 
 
+def _valid_ms(value):
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
 def _membership_event(entry, outcome, merged_ms=None):
     diag.event("full_send", did="on" if outcome == "on" else "off", ws_h=diag.h(entry.get("name")),
                generation_h=diag.h(entry.get("generation") or str(entry.get("since") or "legacy")), enrolled=entry.get("since"), result=outcome,
-               merged=merged_ms / 1000 if isinstance(merged_ms, int | float) else None)
+               merged=merged_ms / 1000 if _valid_ms(merged_ms) else None)
 
 
-def remove_if_same(path, expected, *, merged_ms=None, closed=False, withdrawn=False):
+def remove_if_same(path, expected, *, merged_ms=None, closed=False, withdrawn=False, merged=False):
     """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
     if not expected:
         return False
@@ -320,7 +324,7 @@ def remove_if_same(path, expected, *, merged_ms=None, closed=False, withdrawn=Fa
         del data["members"][key]
         _save(data)
         _restore_steward(expected)
-    outcome = "closed" if closed else "withdrawn" if withdrawn else "removed"
+    outcome = "merged" if (merged or _valid_ms(merged_ms)) else "closed" if closed else "withdrawn" if withdrawn else "removed"
     _membership_event(expected, outcome, merged_ms)
     return True
 
@@ -401,11 +405,19 @@ def prune(rows, *, targeted=None):
         if gone:
             for entry in removed:
                 _restore_steward(entry)
+    import greenlight  # noqa: PLC0415
     for k, entry in zip(gone, removed):
         row = by_path.get(k) or {}
-        mr = (row.get("mr") or {}) if _same(entry, row.get("id"), _branch(row)) else {}
+        same = bool(row) and _same(entry, row.get("id"), _branch(row))
+        mr = (row.get("mr") or {}) if same else {}
         merged_ms = merge_time(mr.get("merged_at")) if mr.get("state") == "merged" else None
-        _membership_event(entry, mr["state"] if mr.get("state") in ("merged", "closed") else "removed", merged_ms)
+        if mr.get("state") in ("merged", "closed"):
+            outcome = mr["state"]
+        elif same and greenlight.PARKED_RE.search(row.get("goal") or row.get("comment") or ""):
+            outcome = "withdrawn"
+        else:
+            outcome = "removed"
+        _membership_event(entry, outcome, merged_ms)
     return gone
 
 

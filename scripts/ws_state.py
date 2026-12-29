@@ -1008,6 +1008,34 @@ def _flow_split(flow, old, state, at, since, now):
     return old, edge
 
 
+_MERGE_WAIT_ACTIONS = frozenset({
+    "merge status checking",
+    "merge status unchecked",
+    "merge status preparing",
+})
+
+
+def _flow_ready(before, flow, mr, nxt, now):
+    """Stay ready while a ready merge waits in a forge merge queue or in-progress merge on the same head."""
+    sha_changed = bool(mr.get("sha") and before.get("sha") and mr.get("sha") != before.get("sha"))
+    same_ready = bool(before.get("ready")) and not sha_changed
+    step, owner, action = nxt.get("step"), nxt.get("owner"), nxt.get("action") or ""
+    if same_ready and (mr.get("state") == "locked" or (step == "no_conflicts" and owner == "ci")):
+        ready = True
+    elif step != "merge":
+        ready = False
+    elif owner == "greenlight" or action == "in GitHub's merge queue":
+        ready = True
+    else:
+        ready = same_ready and owner == "ci" and action in _MERGE_WAIT_ACTIONS
+    if ready:
+        if not before.get("ready") or sha_changed:
+            flow["ready_at"] = now
+    else:
+        flow.pop("ready_at", None)
+    return ready
+
+
 def record_flow(card, row, state, now):
     """Under the card lock, charge each second to one observed Full send state. Rescans never replay the prior interval."""
     generation = row.get("_fs_generation")
@@ -1047,12 +1075,12 @@ def record_flow(card, row, state, now):
     elif row.get("_flow_launch"):
         flow["launch_pending"] = True
     nxt = row.get("next") or {}
-    flow.update(at=now, state=state, ready=nxt.get("step") == "merge" and nxt.get("owner") == "greenlight")
+    flow.update(at=now, state=state, ready=_flow_ready(before, flow, mr, nxt, now))
     if before == flow and not reason:
         return False
     card["flow"] = flow
     diag.event("flow", ts=now, ws_h=diag.h(card["ws"]), state=old, to=state, secs=now - at, tail_secs=now - edge,
-               generation_h=diag.h(generation), observed=flow["start"], ready=flow["ready"],
+               generation_h=diag.h(generation), observed=flow["start"], ready=flow["ready"], ready_at=flow.get("ready_at"),
                recovery_h=diag.h((flow.get("recovery") or {}).get("key")), local="unpublished_since" in flow,
                live=state != "done" and (state != "working" or (row.get("agent") or {}).get("state") == "working"),
                unpublished_secs=local_secs, publication_age=now - flow["published"] if "published" in flow else None,
