@@ -4323,6 +4323,35 @@ test("landing strip: closed while its answer is on its way, opened again and clo
   await page.evaluate(() => { openAnswer(puckOf("ws-a")); mc.answered({name: "ws-a", error: "offline"}) }); await page.waitForTimeout(50); await page.keyboard.press("Escape"); await page.waitForTimeout(50);
   assert.equal(await page.locator(".sheet").count(), 0); assert.deepEqual(await fsOps(page), ["on ws-b"]);
 });
+test("landing strip: a double-click on an answer, or on Dismiss, isn't one for the next question too", async page => {
+  const q1 = ping("q1", ["ws-a"]), q2 = ping("q2", ["ws-b"]), said = async () => (await posts(page, "answerPing")).map(m => m.id);
+  await upTo(page, 2, threeWs); await bells(page, q1, q2); await tell(page, "send ws-a ws-b ws-c"); await page.waitForSelector(".sheet .pchips");
+  await page.evaluate(q => { document.querySelector(".sheet .pchips button").click(); mc.bell(1, false, [q]); mc.answerState({id: "q1", ws: ["ws-a"], state: "sent"}) }, q2); await page.waitForFunction(() => ui.answering === "ws-b");
+  await page.evaluate(() => { document.querySelector(".sheet .pchips button").click(); document.querySelector(".sheet .abox button[aria-label='Dismiss']").click() }); assert.deepEqual(await said(), ["q1"], "the second click");
+  await page.waitForFunction(() => !justSwapped()); await page.evaluate(() => document.querySelector(".sheet .pchips button").click()); assert.deepEqual(await said(), ["q1", "q2"], "one you meant");
+});
+test("landing strip: sent while an error shows, the toast keeps the error and still has Undo", async page => {
+  await upTo(page, 2, threeWs); await page.evaluate(() => note("The agent didn't start", "no such host", true)); await tell(page, "send ws-a");
+  const t = await page.locator(".toast").innerText(); assert.match(t, /no such host/); assert.match(t, /Sent to the Runway: ws-a/);
+  await page.evaluate(() => note("Couldn't park it", "offline", true)); assert.match(await page.locator(".toast").innerText(), /offline/, "a second error joins it");
+  await page.click("#toast-act"); assert.deepEqual(await fsOps(page), ["on ws-a", "off ws-a"]);
+});
+const pressA = async (page, n) => { await page.focus(`#main .cell[data-name='${n}']`); await page.keyboard.press("a"); await page.waitForSelector(".sheet .abox") };
+test("landing strip: a sheet opened with A is the send's as well: closed, it stays closed and the rest go", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, threeWs.slice(0, 2)); await bells(page, q); await tell(page, "send ws-a ws-b"); await redis(page, q); await bells(page); await pingSaid(page, q, "sending");
+  await upTo(page, 3, [puck("ws-a", "A", "waiting"), threeWs[1]]); await pressA(page, "ws-a"); await page.keyboard.press("Escape"); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), ["on ws-b"]); await pingSaid(page, q, "sent"); await page.waitForTimeout(50); assert.equal(await page.locator(".sheet").count(), 0);
+});
+test("landing strip: a sheet opened with A closes over the landing once its answer is in", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await page.evaluate(() => { openPage("ws-a"); sendAnswer(puckOf("ws-a"), "Go"); closePage() }); await tell(page, "send ws-a ws-b");
+  await pressA(page, "ws-a"); await page.evaluate(() => mc.answered({name: "ws-a", ok: true})); await page.waitForTimeout(50); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]); assert.equal(await page.locator(".sheet").count(), 0);
+});
+test("landing strip: a page opened over its sheet: Escape closes the page, not the sheet behind it, and sending again shows the sheet", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox");
+  await page.evaluate(() => mc.openPage("ws-b")); assert.equal(await page.locator(".sheet").count(), 0); await page.keyboard.press("Escape"); await page.waitForSelector(".sheet .abox"); assert.deepEqual([await page.evaluate(() => ui.page), await fsOps(page)], [null, []], "Escape");
+  await page.evaluate(() => mc.openPage("ws-b")); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.page), null, "sent again"); assert.deepEqual(await fsOps(page), []);
+});
 test("Chief offers: one held in a scan that came during a press stays, from the card and from the chat", async page => {
   await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n)))), hold = {...threeWs[1], goal: "HOLD: not yet"};
   const b = await page.locator("#bar").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + 3); await page.mouse.down(); await upTo(page, 3, [threeWs[0], hold]);

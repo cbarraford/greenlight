@@ -7340,7 +7340,7 @@ const askPara = (x, linkId, focusKey) => safeHttpUrl(x) && !/\s/.test(x) ? h("p"
 function pingBox(q, name){
   const {head, parts, does, best} = askParts(q), inSheet = ui.answering === name, rich = Object.keys(does).length > 0;
   const st = ui.pingAns[q.id] ||= {draft: ""}, opts = arr(q.options), others = arr(q.ws).filter(n => n !== name), go = t => {
-    if (st.sending || !String(t).trim()) return;
+    if (st.sending || !String(t).trim() || inSheet && justSwapped()) return;
     st.sending = true; st.sentText = t; NEXT.busy = true; ansPost(q, t); NEXT.busy = false; if (inSheet) closeAnswer();
   }, err = ui.ansd[name]?.id === q.id && ui.ansd[name].state === "failed" ? ui.ansd[name] : null;
   const pSig = `${q.id || ""}\0${head}`, pk = h32(pSig), seenOpt = new Set();
@@ -7350,7 +7350,7 @@ function pingBox(q, name){
       h("small", {style:"flex-grow:1"}, "greenlight asked" + (q.ts ? ((a) => a === "now" ? " just now" : ` ${a} ago`)(ago(Math.max(0, Date.now() / 1000 - q.ts) / 3600)) : "") + (others.length ? ` · also about ${others.join(", ")}` : "")),
       h("span", {style:`color:${ink("--orange")};display:flex`}, bellSvg(15, true)),
       Object.assign(h("button", {id:"ap-dis-" + pk, class: inSheet ? "btn quiet sm" : "btn ico", "aria-label":"Dismiss", title:"Dismiss without answering", disabled: st.sending,
-        onclick: () => { st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
+        onclick: () => { if (inSheet && justSwapped()) return; st.sending = true; st.sentText = "(dismissed)"; delete ui.ansd[name]; post({cmd: "answerPing", id: q.id, text: "-", dismiss: true}); if (inSheet) closeAnswer(); else render() }}, inSheet ? "Dismiss" : icon("close")), {_focusKey: pSig + "\0dis"})),  // the sheet has its own ✕, which only closes it
     err ? h("div", {class:"ast err", role:"alert"}, ansSay(err), " ", h("button", {type:"button", id:"aretry", class:"btn sm", disabled: st.sending, onclick: () => go(err.text)}, "Retry")) : null,
     h("p", {class:"aq", id:"ap-q-" + pk, tabindex:"-1"}, head), parts.length ? Object.assign(h("div", {id:"ap-why-" + pk, class:"aq afq askwhy", tabindex:"0", role:"group", "aria-label":"What led to this"}, parts.map(x => askPara(x, safeHttpUrl(x) && !/\s/.test(x) ? uniqId(seenOpt, `ap-lnk-${pk}-${h32(x)}`) : null, `${pSig}\0lnk\0${x}`))), {_focusKey: pSig + "\0why"}) : null,
     opts.length && rich ? h("div", {class:"aopts menu", role:"group", "aria-label":"Answers"}, opts.map((o, i) =>
@@ -9991,6 +9991,7 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
 
 /* one that asks you something: its question first, then it goes, so it doesn't stall on the Runway. The rest of what was sent
    with it goes when the questions are done with; closing one unanswered leaves it on the board */
+const sheetOn = k => !!ui.answering && (ui.answeringKey || wsKey(puckOf(ui.answering))) === k;  // the answer sheet is on this copy, by A (by name) or by a click, also behind a page
 function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
   const was = NEXT; takeOwed(); if (NEXT !== was) return;  // a question held by a press is asked too. If taking them moved this on, that's done
   ps = nowOf(ps).filter(p => !fsOn(p));
@@ -10000,7 +10001,7 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
   ps = ps.filter(p => !of(p).some(x => x.trust) && !nextLost(fsTwin(p), of(p), seen));
   const todo = ps.flatMap(of), x = todo.find(x => !x.out) || todo[0]; NEXT = {};
-  if ((!x || x.out) && was.k && ui.answeringKey === was.k) closeAnswer();  // nothing more to ask: its sheet goes, and the landing shows
+  if ((!x || x.out) && was.k && sheetOn(was.k)) closeAnswer();  // nothing more to ask: its sheet goes, and the landing shows
   if (!x) {
     if (ps.length) return void runwaySend(ps, {...o, answered: true});
     if (!trust.length) return void (arr(o.trust).length && note("Answer its trust prompt first", trustSay(o.trust)));  // each stays: its row says why
@@ -10009,8 +10010,9 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   }
   const p = x.p, next = {k: wsKey(p), name: p.name, tw: fsTwin(p), tok: x.tok, ps, o, seen};
   if (x.out) { NEXT = {...next, wait: true}; if (!was.k) note("It goes once your answer is in", `${p.name}: your answer is on its way.`); return }
-  if (was.k === next.k && was.tok === next.tok && ui.answeringKey === next.k) { NEXT = next; return }  // it's up
+  if (was.k === next.k && was.tok === next.tok && sheetOn(next.k) && !ui.page) { NEXT = next; return }  // it's up
   ui.answerBack = ui.page ? null : ringNow(); if (ui.page) closePage();  // its draw drops a NEXT with no sheet up: set after it
+  if (was.k) ui.answerAt = Date.now();  // a double-click's second was meant for the one before
   NEXT = next; relift();  // lift shows what its own agent asks
   openAnswer(ui.puckByKey?.get(next.k) || p);
 }
@@ -10028,28 +10030,28 @@ function nextHeard(q){  // word of any answer. q: Greenlight's question, once it
   if (!NEXT.k) return;
   if (q) for (const s of NEXT.seen.values()) if (s.id === q.id && s.ts <= (PINGS.get(q.id)?.ts ?? 0)) s.ok = true;
   const it = ui.puckByKey?.get(NEXT.k);
-  if (ui.answeringKey === NEXT.k && it && trustSheet(it)) return;  // sendNextDrop's
+  if (sheetOn(NEXT.k) && it && trustSheet(it)) return;  // sendNextDrop's
   const all = nextOpen(NEXT);
-  if (ui.answeringKey === NEXT.k && all.some(x => !x.out && x.tok === NEXT.tok) && !nextLost(NEXT.tw, all, NEXT.seen)) return;  // its question is still up
+  if (sheetOn(NEXT.k) && all.some(x => !x.out && x.tok === NEXT.tok) && !nextLost(NEXT.tw, all, NEXT.seen)) return;  // its question is still up
   askNext(nextLive(), {...NEXT.o, at: null});
 }
 function nextTok(){  // before its sheet draws: which of its open questions that shows. Its agent's comes first; one that closed makes way
-  if (!NEXT.k || NEXT.busy || ui.answeringKey !== NEXT.k) return;
+  if (!NEXT.k || NEXT.busy || !sheetOn(NEXT.k)) return;
   const on = nextOpen(NEXT).filter(x => wsKey(x.p) === NEXT.k && x.tok), own = on.filter(x => !x.out), cur = on.find(x => x.tok === NEXT.tok && !(x.id && x.out));
-  const x = own.find(x => !x.id) || cur || own[0]; if (x) NEXT.tok = x.tok;
+  const x = own.find(x => !x.id) || cur || own[0]; if (x && x.tok !== NEXT.tok) { NEXT.tok = x.tok; ui.answerAt = Date.now() }
 }
 function sendNextDrop(){  // after each draw
   if (!NEXT.k || NEXT.busy) return;
   const was = NEXT, {k, tw, seen} = was, o = {...was.o, at: null}, it = ui.puckByKey?.get(k);
   for (const p of nextLive()) nextSaw(asksOf(p), seen);
   const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
-  if (ui.answeringKey === k) {
+  if (sheetOn(k)) {
     was.wait = false;  // its sheet is up, whoever opened it: closing that is an answer
     const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && !lost(all);
     if (it && trustSheet(it)) { if (nextLive().some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)); else { NEXT = {}; if (arr(o.trust).length) queueMicrotask(() => note("Answer its trust prompt first", trustSay(o.trust))) } }  // can't be answered there: the rest go on, and it's to be sent again
     else if (on.some(x => x.out && x.id && x.tok === was.tok)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // answered from the inbox: on to the next
     else if ((!up(all) || lost(all)) && !was.late) was.late = setTimeout(() => {  // closed somewhere else: on to the next. Not at once: an answer from the inbox closes it just before word that it's on its way
-      was.late = 0; const now = nextOpen(was); if (NEXT === was && ui.answeringKey === k && (!up(now) || lost(now))) askNext(nextLive(), o);
+      was.late = 0; const now = nextOpen(was); if (NEXT === was && sheetOn(k) && (!up(now) || lost(now))) askNext(nextLive(), o);
     }, mine ? 0 : LAND.late);  // its agent's closes with word of the answer, never before
     return;
   }
@@ -10125,9 +10127,11 @@ let noteSeq = 0;  // act: {label, go}, the toast's one button (Undo); each such 
 function note(title, detail, bad, act){  // a card action's outcome, in the toast: one error replaces another's slot and joins it
   const was = ui.toast.done?.error ? ui.toast.done : null;
   if (bad) detail = detail.length > 600 ? "…" + detail.slice(-600) : detail;  // each error's end (stderr's cause), before any join
-  if (!bad && was) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
+  if (!bad && was && !act) return;  // a success doesn't cover an error showing (the hex coming back shows the success)
+  if (!bad && was) [title, detail] = [was.title, `${was.error}\n${title}: ${detail}`];  // but one you can undo joins it
   if (bad && was) [title, detail] = [`${(was.n || 1) + 1} actions failed`, `${was.n ? "" : was.title + ": "}${was.error}\n${title}: ${detail}`];  // and a second joins it
-  ui.toast.done = {title, detail, error: bad ? detail : null, n: bad && was ? (was.n || 1) + 1 : 0, ...(act && !bad ? {act, id: ++noteSeq} : {})}; toastTimer(act && !bad ? 2 * NOTE_MS : NOTE_MS); render();
+  if (bad) act = was?.act;
+  ui.toast.done = {title, detail, error: bad || was ? detail : null, n: bad && was ? (was.n || 1) + 1 : was?.n || 0, ...(act ? {act, id: ++noteSeq} : {})}; toastTimer(act ? 2 * NOTE_MS : NOTE_MS); render();
 }
 function toastEl(){
   const d = ui.toast.done; if (!d) return null;
@@ -11412,7 +11416,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && document.getElementById("fstip")) fsTipHide(true);
-  else if (e.key === "Escape" && ui.answering) closeAnswer();
+  else if (e.key === "Escape" && ui.answering && !ui.page) closeAnswer();  // behind a page it isn't what Esc is for: it's back once the page closes
   else if (e.key === "Escape" && ui.page && document.activeElement?.closest?.("#main .gldiff, #main .wgoal")) document.activeElement.blur();  // a note or the goal: Esc leaves the field, not the page
   else if (e.key === "Escape" && ui.page) closePage();
   else if (e.key === "Escape" && ui.fsConfPop) fsConfPopClose(true);
