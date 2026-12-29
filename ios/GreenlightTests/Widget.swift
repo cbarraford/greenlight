@@ -577,7 +577,7 @@ import WidgetKit
         // 3. Unpairing host A while a slow timeline fetch is in flight never resurrects host A.
         let box3 = Glance.Box.files(known: dir.appending(path: "k3.json"), reply: dir.appending(path: "r3.json"))
         let hostsLock = NSLock()
-        nonisolated(unsafe) var liveHosts: [Host] = [a]
+        nonisolated(unsafe) var liveHosts: [Host]? = [a]
         let gate3 = SyncGate()
         let fetch3 = Task {
             await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box3, clock: { clock.now }, fetch: { _ in
@@ -593,6 +593,48 @@ import WidgetKit
         #expect(entries3[0].glance.words == "Pair a host")
         #expect(entries3[0].glance.oldest == nil)
         #expect(box3.loadKnown()?.isEmpty == true)
+
+        // 4. Vault becoming unavailable mid-fetch falls back to unread instead of saving.
+        let box4 = Glance.Box.files(known: dir.appending(path: "k4.json"), reply: dir.appending(path: "r4.json"))
+        box4.saveKnown(Glance.look([(a, [q1])], was: [:], at: clock.now).known)
+        hostsLock.withLock { liveHosts = [a] }
+        let gate4 = SyncGate()
+        let fetch4 = Task {
+            await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box4, clock: { clock.now }, fetch: { _ in
+                await gate4.arriveAndWait()
+                return [(a, [q2])]
+            })
+        }
+        await gate4.waitForArrival()
+        hostsLock.withLock { liveHosts = nil }
+        await gate4.release()
+        let entries4 = await fetch4.value
+        #expect(entries4.count == 1 && entries4[0].glance.oldest?.question.id == "q1" && entries4[0].glance.oldest?.reachable == false)
+
+        // 5. Interactive answer + pairing change mid-fetch preserves A's newer answer instead of rolling back to stale q1.
+        let b = try host("b")
+        let box5 = Glance.Box.files(known: dir.appending(path: "k5.json"), reply: dir.appending(path: "r5.json"))
+        hostsLock.withLock { liveHosts = [a] }
+        let gate5 = SyncGate()
+        let fetch5 = Task {
+            await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box5, clock: { clock.now }, fetch: { _ in
+                await gate5.arriveAndWait()
+                return [(a, [q1])]
+            })
+        }
+        await gate5.waitForArrival()
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box5, clock: { clock.now },
+            passcodeRefusal: { nil }, loadHosts: { .success([a]) },
+            send: { _, _, _, _ in .recorded }, fetch: { _, _ in [(a, [q2])] }
+        )
+        hostsLock.withLock { liveHosts = [a, b] }
+        await gate5.release()
+        let entries5 = await fetch5.value
+        #expect(entries5.count == 2)
+        #expect(entries5[1].glance.oldest?.question.id == "q2")
+        #expect(box5.loadKnown()?["a"]?.oldest?.id == "q2")
     }
 
     @Test func legacyKnownFileMigratesOnceAndTransientReadFailureDoesNotClobber() async throws {
@@ -608,9 +650,13 @@ import WidgetKit
         let legacyKnown = Glance.look([(a, [q1])], was: [:], at: t0).known
         try JSONEncoder().encode(legacyKnown).write(to: legacyFile)
 
-        // 1. Keychain .notFound falls back to legacyKnownFile; first saveKnown retires legacyKnownFile and Keychain wins thereafter.
+        // 1. Keychain .notFound falls back to legacyKnownFile; failed write keeps legacyFile, successful write retires it.
         let prefix = "widget-legacy-test-\(UUID().uuidString)-"
         defer { Glance.Box.clearKeychain(prefix: prefix) }
+        let writeFailBox = Glance.Box.keychain(prefix: prefix, legacyKnownFile: legacyFile, read: { _, _ in .notFound }, write: { _, _, _ in false }, delete: { _, _ in })
+        writeFailBox.saveKnown(legacyKnown)
+        #expect(FileManager.default.fileExists(atPath: legacyFile.path))
+
         let box = Glance.Box.keychain(prefix: prefix, legacyKnownFile: legacyFile)
         #expect(box.loadKnown()?["a"]?.oldest?.id == "q1")
         #expect(FileManager.default.fileExists(atPath: legacyFile.path))
@@ -620,20 +666,32 @@ import WidgetKit
         #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
         #expect(box.loadKnown()?["a"]?.oldest?.id == "q2")
 
-        // 2. Transient Keychain .failed read does NOT resurrect legacyKnownFile and does NOT overwrite Keychain when host is offline.
+        // 2. Transient Keychain .failed read skips partial saves in both timeline & answer, but saves when all hosts answer.
         try JSONEncoder().encode(legacyKnown).write(to: legacyFile)
         let writeLock = NSLock()
-        nonisolated(unsafe) var writeCount = 0
+        nonisolated(unsafe) var writtenAccounts: [String] = []
         let failingBox = Glance.Box.keychain(
             prefix: prefix,
             legacyKnownFile: legacyFile,
             read: { _, _ in .failed },
-            write: { _, _, _ in writeLock.withLock { writeCount += 1 }; return true },
+            write: { _, _, acct in writeLock.withLock { writtenAccounts.append(acct) }; return true },
             delete: { _, _ in }
         )
         #expect(failingBox.loadKnown() == nil)
         _ = await Glance.timeline(loadHosts: { [a] }, box: failingBox, clock: { t0 + 120 }, fetch: { _ in [(a, nil)] })
-        #expect(writeLock.withLock { writeCount } == 0)
+        #expect(writeLock.withLock { writtenAccounts }.isEmpty)
+
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: failingBox, clock: { t0 + 120 },
+            passcodeRefusal: { nil }, loadHosts: { .success([a]) },
+            send: { _, _, _, _ throws(Trouble) in throw .unreachable },
+            fetch: { _, _ in [] }
+        )
+        #expect(writeLock.withLock { writtenAccounts } == [prefix + "reply"])  // reply saved, known NOT clobbered
+
+        _ = await Glance.timeline(loadHosts: { [a] }, box: failingBox, clock: { t0 + 125 }, fetch: { _ in [(a, [q2])] })
+        #expect(writeLock.withLock { writtenAccounts }.contains(prefix + "known"))  // full refresh safely saves
     }
 
     @Test func widgetAnswerAndTimelineOverRealHTTPAndKeychain() async throws {
