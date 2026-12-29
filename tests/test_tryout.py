@@ -942,8 +942,10 @@ def _gone(pid, wait=5.0):
     return False
 
 
-def _local_ssh(host, remote_cmd, timeout=300, input_bytes=None):
+def _local_ssh(host, remote_cmd, timeout=300, input_bytes=None, stdin=None):
     """`_ssh_run` against this machine: the real remote shell command, run by bash here."""
+    if stdin is not None:
+        return subprocess.run(["bash", "-c", remote_cmd], stdin=stdin, capture_output=True, timeout=timeout)
     return subprocess.run(["bash", "-c", remote_cmd], input=input_bytes, capture_output=True, timeout=timeout)
 
 
@@ -970,7 +972,7 @@ def test_second_sync_of_a_workspace_never_touches_a_running_tree(isolated_env, t
     cfg = {"max_slots": 2}
     seen: list[str] = []
 
-    def fake(host, remote_cmd, timeout=300, input_bytes=None):
+    def fake(host, remote_cmd, timeout=300, input_bytes=None, stdin=None):
         if "_exec-local" in remote_cmd:
             seen.append(remote_cmd)
             # a run whose gates fail (exit 1) must run once: `caffeinate … || py` used to start it again
