@@ -359,6 +359,83 @@ assert [f["contract"] for f in r["failed"]] == ["SafeToPublish"] and r["failed"]
 ans.clear()
 assert audit.contracts({}, ("no_secrets_or_pii",), outbound="mail alice@" + "example.com")["ok"]
 assert audit.secrets("alice@" + "example.com and bob@" + "private-mail.test") == [("an email address", "alice@example.com and [email redacted]")]
+# SafeToPublish from a model asks for and quotes suspect personal data locally, never marks inconclusive, and redacts real secrets
+pub_qs = audit._publication_questions(DIFF, "author: Jane Doe")
+assert pub_qs["no_secrets_or_pii"].get("evidence") == audit.SAFE_EVIDENCE, pub_qs
+calls.clear()
+ans[Q["no_secrets_or_pii"]] = {"value": False, "prob": 0.1, "provider": "haiku",
+                               "evidence": "author: Jane Doe — looks like a private person's name"}
+r_quote = audit.contracts({}, ("no_secrets_or_pii",), diff=DIFF, outbound="author: Jane Doe")
+assert not r_quote["ok"] and not r_quote.get("inconclusive"), r_quote
+assert r_quote["failed"][0]["evidence"] == "author: Jane Doe — looks like a private person's name", r_quote
+assert "Evidence: author: Jane Doe — looks like a private person's name" in audit.lines(r_quote)[0], audit.lines(r_quote)
+assert "author: Jane Doe — looks like a private person's name" in audit.summary(r_quote), audit.summary(r_quote)
+assert not any(c[0] == "batch" and c[1] == ["no_secrets_or_pii"] for c in calls[1:]), calls  # no independent_scope_review
+# When a model quotes something that looks like a real secret (even clipped or joined), it is redacted everywhere locally
+_secret_quote_val = "sk-ant-" + "Z" * 40
+_pw_quote_val = "supersecret-password-999"
+_pem_begin, _pem_end = "-----BEGIN " + "RSA PRIVATE KEY-----", "-----END " + "RSA PRIVATE KEY-----"
+_api_key_lhs = "api_" + "key" + ' = "'
+for _raw_quote, _needle in (
+    (f"leaked token {_secret_quote_val} in config", _secret_quote_val),
+    (f'db_password = "{_pw_quote_val}" — hardcoded credential', _pw_quote_val),
+    (_api_key_lhs + _pw_quote_val, _pw_quote_val),
+    ("x" * 492 + " " + _api_key_lhs + _pw_quote_val + '"', _pw_quote_val),
+    # Every value here is made up; ZmFrZTpmYWtl is base64 for fake:fake.
+    # Shapes the gate's own patterns don't know, which is why the model still saw them: unquoted, JSON, or cut short
+    (f"DB_PASSWORD={_pw_quote_val}", _pw_quote_val),
+    (f"password: {_pw_quote_val} in the config", _pw_quote_val),
+    ("api_key: " + "k3" * 20, "k3k3k3k3"),
+    ('"password": "' + _pw_quote_val + '"', _pw_quote_val),
+    ('{\\"password\\": \\"' + _pw_quote_val + '\\"}', _pw_quote_val),
+    ('password = "' + _pw_quote_val + '\\', _pw_quote_val),
+    ('{\\"passphrase\\": \\"made up words\\"}', "up words"),
+    (json.dumps(json.dumps({"password": 'made"up words'})), "up words"),
+    (json.dumps(json.dumps({"password": "made\\"}) + " x"), "made"),
+    ("credentials => 'made up words'", "up words"),
+    ("pwd := `made up words`", "up words"),
+    *((f"{_key}=hunter", "hunter") for _key in ("passwd", "secret", "token", "access_key", "private-key", "auth_key", "signing_key", "encryption_key")),
+    ("Authorization: Basic " + "ZmFrZTpmYWtl", "ZmFr"),
+    ('"authorization": "Bearer ' + "abcdefghijkl" + '"', "abcdefghijkl"),
+    *((_auth + '"Bearer ' + "abcdefghijkl" + '"', "abcdefghijkl")
+      for _auth in ('headers["Authorization"] = ', '"Authorization" => ', "authorization := ")),
+    ("sent Basic " + "ZmFrZTpmYWtl", "ZmFr"),
+    ("sent Basic " + "ZmFrZQ==", "ZmFr"),
+    ("sent Basic " + "dTpmYWtl", "YWtl"),
+    ("sent Bearer " + "madeUP.madeUP.madeUP", "madeUP"),
+    *((f"found {_pre}abcdwxyz here", "wxyz") for _pre in ("github_pat_", "glpat-", "xoxb-", "AIza", "AKIA", "ASIA", "eyJ", "sk-")),
+    ('\tpassword = "' + _pw_quote_val + '\\password = "' + _pw_quote_val, _pw_quote_val),
+    ("x" * 470 + " ghp_" + "Z" * 25, "ZZZZZ"),
+    ("curl -H 'Bearer " + "q7" * 6 + "'", "q7q7"),
+    ("postgres://admin:" + _pw_quote_val, _pw_quote_val),
+    ("key " + "q7" * 20 + " looks random", "q7q7q7"),
+    (f"{_pem_begin}\nMIIEowIBAAKCAQEAsecretbody\n{_pem_end}\nin file", "MIIEowIBAAKCAQEAsecretbody"),
+):
+    ans[Q["no_secrets_or_pii"]] = {"value": False, "prob": 0.05, "provider": "haiku", "evidence": _raw_quote}
+    r_sec_q = audit.contracts({}, ("no_secrets_or_pii",), diff=DIFF)
+    assert not r_sec_q["ok"] and _needle not in json.dumps(r_sec_q), (_needle, r_sec_q)
+    assert _needle not in "\n".join(audit.lines(r_sec_q)) and _needle not in audit.summary(r_sec_q), (_needle, audit.lines(r_sec_q))
+# Personal data and plain prose come through whole
+for _plain in ("'Jane Doe', 123 Elm St — a street address", "https://host.example:8080/a is a risk-assessment page",
+               "https://host.example:8080?user=jane_doe", "See https://host.example:8080. A personal blog", "Basic authentication for Jane",
+               "Basic JavaScript course by Jane Doe", "Bearer McDonald, 12 Elm St", "Basic janeDoeSmith9@" + "private-mail.test",
+               "https://host.example:8080#jane_doe",
+               "a" * 40, "1" * 40, "jane@" + "private-mail.test"):
+    assert audit._redact_safe_evidence(_plain) == _plain, audit._redact_safe_evidence(_plain)
+# Direct lines()/summary() calls also redact real secrets in a SafeToPublish model failure while keeping personal-data quotes
+_direct_sec = {"ok": False, "failed": [{"check": "no_secrets_or_pii", "contract": "SafeToPublish", "question": Q["no_secrets_or_pii"],
+                                        "p_broken": 0.9, "provider": "haiku", "evidence": f"found {tok} in note"}]}
+assert tok not in "\n".join(audit.lines(_direct_sec)) and tok not in audit.summary(_direct_sec), _direct_sec
+# Model SafeToPublish block in score_outbound keeps quoted text local in draft only (never in post, body still redacted, secrets masked)
+ans.clear()
+ans.update({"STRONG": 0.9, Q["no_secrets_or_pii"]: {"value": False, "prob": 0.1, "provider": "haiku",
+                                                    "evidence": "'Jane Doe' — private person's name"}})
+o_safe_q = audit.score_outbound({}, [{"body": "STRONG: check Jane Doe handling at a.py:1", "path": "a.py", "line": 1}], diff=DIFF)
+assert not o_safe_q["post"] and o_safe_q["draft"][0]["body"] == "[redacted: SafeToPublish]", o_safe_q
+assert o_safe_q["draft"][0]["evidence"] == "'Jane Doe' — private person's name", o_safe_q
+ans[Q["no_secrets_or_pii"]] = {"value": False, "prob": 0.1, "provider": "haiku", "evidence": f"token {tok} looks secret"}
+o_safe_s = audit.score_outbound({}, [{"body": "STRONG: check token handling at a.py:1", "path": "a.py", "line": 1}], diff=DIFF)
+assert not o_safe_s["post"] and tok not in json.dumps(o_safe_s) and "ghp_…" in o_safe_s["draft"][0]["evidence"], o_safe_s
 ans.clear()
 print("secrets ok")
 
@@ -393,10 +470,197 @@ flag = """diff --git a/tests/test_argv.py b/tests/test_argv.py
 """
 assert audit.test_signals(flag) == "Test files: 0 assertion lines removed, 1 added."  # the word is in a flag's name: no test is skipped
 assert "Skip/only added:" in audit.test_signals(flag.rstrip() + ' or pytest.skip("unavailable")\n')
-assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--skip"))
-assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--dangerously-skip-permissions-tests"))
-assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--custom--dangerously-skip-permissions"))
-assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "---dangerously-skip-permissions"))
+# No other flag with the word in its name hides a real skip on its line: the report names that whole line. Alone, the flag is a string and skips no
+# test: reporting it was the false alarm.
+_real_skip, _told = ' or pytest.skip("off")\n', "Test files: 0 assertion lines removed, 1 added.\nSkip/only added: tests/test_argv.py: "
+assert audit.test_signals(flag.replace("--dangerously-skip-permissions", "--skip").rstrip() + _real_skip) == \
+    _told + 'assert "--skip" not in argv or pytest.skip("off")'
+assert audit.test_signals(flag.replace("--dangerously-skip-permissions", "--dangerously-skip-permissions-tests").rstrip() + _real_skip) == \
+    _told + 'assert "--dangerously-skip-permissions-tests" not in argv or pytest.skip("off")'
+assert audit.test_signals(flag.replace("--dangerously-skip-permissions", "--custom--dangerously-skip-permissions").rstrip() + _real_skip) == \
+    _told + 'assert "--custom--dangerously-skip-permissions" not in argv or pytest.skip("off")'
+assert audit.test_signals(flag.replace("--dangerously-skip-permissions", "---dangerously-skip-permissions").rstrip() + _real_skip) == \
+    _told + 'assert "---dangerously-skip-permissions" not in argv or pytest.skip("off")'
+for _flag in ("--skip", "--dangerously-skip-permissions-tests", "--custom--dangerously-skip-permissions", "---dangerously-skip-permissions"):
+    assert audit.test_signals(flag.replace("--dangerously-skip-permissions", _flag)) == "Test files: 0 assertion lines removed, 1 added.", _flag
+# Mere occurrences of "skip" in strings, comments, identifiers, or options with skip=false are not skipped tests.
+for _benign_path, _benign_line in (
+    ("tests/test_argv.py", '    assert "--skip" not in argv'),
+    ("tests/test_argv.py", '    assert "--dangerously-skip-permissions-tests" not in argv'),
+    ("tests/test_argv.py", '    def test_skip_closed_mr():'),
+    ("tests/test_argv.py", '    skip = True'),
+    ("tests/test_argv.py", '    # skip when empty; @pytest.mark.skip'),
+    ("tests/test_argv.py", '    assert "pytest.mark.skip" in diff'),
+    ("tests/test_argv.py", '    def fit(why, pred): return pred(why)'),
+    ("tests/test_ui.spec.js", '    // skip this branch; it.skip("old")'),
+    ("tests/test_ui.spec.js", '    /* test.only("old") */ const skip = true;'),
+    ("tests/test_ui.spec.js", '    test("should skip closed PRs", { skip: false }, () => {});'),
+    ("tests/SetupTests.swift", '    func fit(_ app: Int) -> Bool { return app > 0 }'),
+    ("tests/test_argv.py", '    def xfail(): return 1'),
+    ("tests/test_argv.py", '    run(cmd, skip=3)'),
+    ("tests/test_argv.py", '    row = {"skip": True, "only": True}'),
+    ("tests/test_ui.spec.js", '    const row = { only: "main", todo: 3, skip: null };'),
+    ("tests/test_ui.spec.js", "    assert.equal(state, 'skip');"),
+    ("tests/lib_test.rs", '    let rest = items.iter().skip(1);'),
+    ("tests/ViewTests.swift", '    Button("Skip") {}.disabled(true)'),
+    ("tests/run_test.sh", '    skip=1'),
+    ("tests/run_test.sh", '    [ -n "$CI" ] && skip=1'),
+    ("tests/run_test.sh", '    skip-check --all'),
+    ("tests/run_test.sh", '    echo ${skip}'),
+    ("tests/run_test.sh", '    if (( skip > 0 )); then echo ok; fi'),
+    ("tests/run_test.sh", '    modes=(skip retry)'),
+    ("tests/run_test.sh", '    echo run and skip'),
+    ("tests/run_test.sh", '    skip) shift ;;'),
+    ("spec/a_spec.rb", '    expect(rows.drop(skip)).to eq []'),
+    ("spec/a_spec.rb", '    def page(skip, limit)'),
+    ("spec/a_spec.rb", '    return if empty and skip'),
+    ("spec/a_spec.rb", '    both = first and skip'),
+    *(("spec/a_spec.rb", f'    {_cond} first and skip') for _cond in ("if", "next unless", "while", "until", "elsif", "return")),
+    ("tests/run_test.sh", '    printf run or skip'),
+    ("tests/run_test.sh", '    if (( skip > limit )); then echo ok; fi'),
+    ("spec/a_spec.rb", '    rows.each { skip += 1 }'),
+    ("spec/a_spec.rb", '    rows.each { skip -= 1 }'),
+    ("spec/a_spec.rb", '    rows.select { skip > 1 }'),
+    ("spec/a_spec.rb", '    skip.times { step }'),
+    ("spec/a_spec.rb", '    skip[0] ? a : b'),
+    ("spec/a_spec.rb", '    skip ? a : b'),
+    ("test/a_test.exs", '    {skip, limit} = bounds()'),
+    ("tests/test_x.py", '    reader.skip(3)'),
+    ("tests/test_ui.spec.js", '    cursor.skip(3);'),
+    ("tests/test_ui.spec.js", '    cursor["skip"](3);'),
+    ("tests/test_ui.spec.js", '    handlers[skip]();'),
+    ("tests/test_ui.spec.ts", '    find({ skip: 10 as const });'),
+    ("tests/test_ui.spec.ts", '    find({ skip: false as const });'),
+    ("tests/test_ui.spec.js", '    find({ skip: 1_000 });'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: false }, () => {});'),
+    ("tests/test_ui.spec.js", '    find({ limit: 5, skip: 10 });'),
+    ("tests/test_ui.spec.js", '    const s = rows["skip"];'),
+    ("spec/a_spec.rb", '    it "opens", skip: false do'),
+    ("spec/a_spec.rb", '    page({ skip: false })'),
+    ("spec/a_spec.rb", '    row = {"skip": 3}'),
+    ("tests/lib_test.rs", '    let rest = items.iter().skip(offset);'),
+    ("tests/FooTest.java", '    rows.stream().skip(offset).toList();'),
+    ("tests/FooTests.swift", '    func skip(_ n: Int) {}'),
+    ("tests/test_ui.spec.js", '    function skip(n) {}'),
+    ("tests/test_ui.spec.js", '      skip: 10,'),
+    ("tests/test_ui.spec.js", '    assert.equal(rows["todo"].length, 2);'),
+    ("tests/test_ui.spec.js", '    const n = groups["only"];'),
+    ("tests/test_ui.spec.js", "    log({ a, 'skip', b });"),
+    ("tests/test_argv.py", '    from unittest import SkipTest'),
+    ("tests/FooTests.swift", '    @Test func a() {}; @MainActor func b() { view.disabled(true) }'),
+    ("tests/FooTests.cs", '    [Fact(Name = "a")] [Row(Skip = 1)]'),
+):
+    _bdiff = f"diff --git a/{_benign_path} b/{_benign_path}\n--- a/{_benign_path}\n+++ b/{_benign_path}\n@@ -0,0 +1 @@\n+{_benign_line}\n"
+    assert "Skip/only added:" not in audit.test_signals(_bdiff), (_benign_path, _benign_line, audit.test_signals(_bdiff))
+# Real skip/xfail/only markers and calls across test frameworks still count as Skip/only added.
+for _real_path, _real_line in (
+    ("tests/test_x.py", '    @pytest.mark.skip(reason="later")'),
+    ("tests/test_x.py", '    @pytest.mark.skipif(True, reason="later")'),
+    ("tests/test_x.py", '    @pytest.mark.xfail(reason="broken")'),
+    ("tests/test_x.py", '    pytest.skip("broken")'),
+    ("tests/test_x.py", '    pytest.xfail("broken")'),
+    ("tests/test_x.py", '    @unittest.skip("flaky")'),
+    ("tests/test_x.py", '    @unittest.skipIf(True, "flaky")'),
+    ("tests/test_x.py", '    @unittest.skipUnless(False, "flaky")'),
+    ("tests/test_x.py", '    @unittest.expectedFailure'),
+    ("tests/test_x.py", '    self.skipTest("flaky")'),
+    ("tests/test_x.py", '    raise unittest.SkipTest("flaky")'),
+    ("tests/test_ui.spec.js", '    it.skip("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    test.only("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    test.describe.skip("suite", () => {});'),
+    ("tests/test_ui.spec.js", '    test.fixme("flaky", () => {});'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: true }, () => {});'),
+    ("tests/test_ui.spec.js", '    xit("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    fit("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    this.skip();'),
+    ("tests/foo_test.go", '    t.Skip("flaky")'),
+    ("tests/foo_test.go", '    t.Skipf("flaky %s", name)'),
+    ("tests/foo_test.go", '    t.SkipNow()'),
+    ("tests/FooTests.swift", '    throw XCTSkip("flaky")'),
+    ("tests/FooTests.swift", '    @Test(.disabled("flaky"))'),
+    ("tests/foo_test.rs", '    #[ignore = "flaky"]'),
+    ("tests/FooTest.java", '    @Disabled("flaky")'),
+    ("tests/FooTest.java", '    @Ignore'),
+    ("tests/FooTests.cs", '    [Fact(Skip = "flaky")]'),
+    ("tests/FooTests.cs", '    [Ignore("flaky")]'),
+    ("tests/FooTests.swift", '    XCTExpectFailure("flaky")'),
+    # Spelled without the framework's name, or away from the test's own line
+    ("tests/test_x.py", '    skip("later")'),
+    ("tests/test_x.py", '    @skipIf(True, "flaky")'),
+    ("tests/test_x.py", '    run = skipUnless(ready, "flaky")(run)'),
+    ("tests/test_x.py", '    @mark.skip(reason="later")'),
+    ("tests/test_x.py", '    pytest.param(1, marks=mark.xfail),'),
+    ("tests/test_x.py", '    raise SkipTest'),
+    ("tests/test_x.py", '    if n // 2: pytest.skip("odd")'),
+    ("tests/test_ui.spec.js", '      skip: true,'),
+    ("tests/test_ui.spec.js", '      "skip": "flaky",'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip }, () => {});'),
+    ("tests/test_ui.spec.js", '    test(name(), { timeout: 5, only: true }, () => {});'),
+    ("tests/test_ui.spec.js", '    const itIf = has ? it : it.skip;'),
+    ("tests/test_ui.spec.js", '    test["skip"]("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    testInfo.skip();'),
+    ("tests/test_ui.spec.js", '    test.info().skip(true, "flaky");'),
+    ("tests/test_ui.spec.js", '    fdescribe("suite", () => {});'),
+    ("spec/a_spec.rb", '    skip "later"'),
+    ("spec/a_spec.rb", '    it "opens", skip: true do'),
+    ("test/a_test.exs", '    @tag :skip'),
+    ("tests/a.bats", '  skip'),
+    ("tests/a.bats", '  [ -n "$CI" ] && skip "flaky"'),
+    ("tests/a.bats", '  command -v jq || skip "no jq"'),
+    ("tests/a.bats", '  if [ "$CI" = 1 ]; then skip; fi'),
+    ("tests/a.bats", '  Darwin) skip "linux only" ;;'),
+    ("tests/run_test.sh", '  skip "later"'),
+    ("tests/a.bats", '  [ -x "$BIN" ] || { echo no; skip "no binary"; }'),
+    ("tests/a.bats", '  if [ -x "$BIN" ]; then run it; else skip "no binary"; fi'),
+    ("tests/a.bats", '  skip - not ready'),
+    ("tests/a.bats", '  skip "later" >/dev/null'),
+    ("spec/a_spec.rb", '    skip :flaky'),
+    ("spec/a_spec.rb", '    skip if offline'),
+    ("spec/a_spec.rb", '    online? or skip "offline"'),
+    ("spec/a_spec.rb", '    offline? and skip "offline"'),
+    ("spec/a_spec.rb", '    skip <<~WHY'),
+    ("spec/a_spec.rb", '    offline? and skip'),
+    ("spec/a_spec.rb", '    online? or skip reason'),
+    ("spec/a_spec.rb", '    (skip "later") if offline'),
+    ("tests/a.bats", '  skip > /dev/null'),
+    ("spec/a_spec.rb", '    return skip "later" if offline'),
+    ("spec/a_spec.rb", '    it("opens") { skip "flaky" }'),
+    ("spec/a_spec.rb", '    it "opens" do skip "flaky" end'),
+    ("tests/test_x.py", '    pytest.skip(404 == status and "missing" or "offline")'),
+    ("tests/test_x.py", '    case.skip("later")'),
+    ("tests/test_x.py", '    np = pytest.importorskip("numpy")'),
+    ("tests/test_x.py", '    np = importorskip("numpy")'),
+    ("tests/test_x.py", '    raise unittest.case.SkipTest("later")'),
+    ("tests/test_x.py", '    raise (unittest.SkipTest("later"))'),
+    ("tests/test_x.py", '    run = case.skipIf(old, "flaky")(run)'),
+    ("tests/test_x.py", '    run = case.skipUnless(new, "flaky")(run)'),
+    ("tests/test_x.py", '    run = unittest.expectedFailure(run)'),
+    ("tests/test_x.py", '    @unittest.case.expectedFailure'),
+    ("tests/test_ui.spec.js", '    test?.only("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    const step = ci ? test.step.skip : test.step;'),
+    ("tests/test_ui.spec.js", '    fcontext("suite", () => {});'),
+    ("tests/test_ui.spec.js", '    test[ "only" ]("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    it["todo"]("opens");'),
+    *(("tests/test_ui.spec.js", f'    const run = ci ? {_runner}["skip"] : {_runner};')
+      for _runner in ("describe", "context", "suite", "specify", "bench", "serial", "parallel", "step")),
+    ("tests/test_ui.spec.js", '    t["skip"]("flaky");'),
+    ("tests/test_ui.spec.js", '    this["skip"]();'),
+    ("tests/test_ui.spec.ts", '    test("opens", { skip: true as const }, () => {});'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: 1 === mode }, () => {});'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: false || isCI }, () => {});'),
+    ("tests/test_ui.spec.js", '    test.concurrent["skip"]("opens", () => {});'),
+    ("tests/test_ui.spec.js", '      todo: true,'),
+    ("tests/FooTests.swift", '    @Suite(.disabled("flaky")) struct A {}'),
+    ("tests/FooTests.swift", '    XCTExpectFailure { XCTFail() }'),
+    ("tests/FooTests.cs", '    [Theory(Skip = "flaky")]'),
+):
+    _rdiff = f"diff --git a/{_real_path} b/{_real_path}\n--- a/{_real_path}\n+++ b/{_real_path}\n@@ -0,0 +1 @@\n+{_real_line}\n"
+    assert "Skip/only added:" in audit.test_signals(_rdiff), (_real_path, _real_line, audit.test_signals(_rdiff))
+# A long line of openers or escaped quotes is read in linear time: these took seconds.
+for _opener in ("skip test({", 'skip \\"', "skip /*", "skip [Fact(", "skip @Test("):
+    _t0 = time.process_time()
+    audit._is_test_skip("tests/test_ui.spec.js", _opener * (40000 // len(_opener)))
+    assert time.process_time() - _t0 < 2, (_opener, time.process_time() - _t0)
 sql = "diff --git a/tests/q.sql b/tests/q.sql\n--- a/tests/q.sql\n+++ b/tests/q.sql\n@@ -1,2 +1,1 @@\n--- assert rows\n-select 1;\n"
 assert audit.test_signals(sql) == "Test files: 1 assertion lines removed, 0 added."  # a removed "-- ..." line isn't a header
 calls.clear()
@@ -3140,6 +3404,74 @@ with mock.patch.object(audit, "refresh_stale_scan", return_value=_push_row), \
 assert _pj_push.called and "GenuineFix re-judged by the Full send model (claude-opus-5-5): passed" in _pj_out.getvalue(), _pj_out.getvalue()
 _pj_receipt = json.loads((audit.state_dir() / f"{audit.key(wt, _push_row['mr']['sha'], '', 'push')}.json").read_text())
 assert "tests_not_weakened" in (_pj_receipt.get("push_rejudged") or {}), _pj_receipt
+
+# push_rejudge: when first judge gave no SafeToPublish evidence and second judge still blocks with a quote, local output shows it (secrets redacted)
+def _safe_rejudge_quote(quote):
+    def batch(state, questions, **_kw):
+        if state.get("merge_rejudge"):
+            return {k: {"value": False, "prob": 0.05, "provider": "haiku", "evidence": quote} for k in questions}
+        return {k: ({"value": False, "prob": 0.1, "provider": "haiku", "evidence": ""} if k == "no_secrets_or_pii"
+                    else {"value": True, "prob": 0.95, "provider": "haiku"}) for k in questions}
+    return batch
+
+
+with mock.patch.object(fake, "batch", side_effect=_safe_rejudge_quote("123 Elm St — street address")), \
+     mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+     mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+    _sq_first = audit.contracts({"cwd": wt, "action": "push"}, audit.MERGE_CHECKS, goal="Bump x", diff=DIFF, outbound="msg")
+    _sq_got = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _sq_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
+assert not _sq_got["ok"] and _sq_got["failed"][0]["evidence"] == "123 Elm St — street address", _sq_got
+assert "Evidence: 123 Elm St — street address" in audit.lines(_sq_got)[0], audit.lines(_sq_got)
+
+# A quote explains the first judge's block without settling it: the second read is still taken, for a push and for a merge audit
+for _sq_second, _sq_ok in ((True, True), (False, False)):
+    def _quoted_first(state, questions, *, _second=_sq_second, **_kw):
+        if state.get("merge_rejudge"):
+            return {k: {"value": _second, "prob": 0.95 if _second else 0.05, "provider": "haiku", "evidence": ""} for k in questions}
+        return {k: ({"value": False, "prob": 0.1, "provider": "haiku", "evidence": "'x = 1' looks odd"} if k == "no_secrets_or_pii"
+                    else {"value": k != "tests_not_weakened", "prob": 0.1 if k == "tests_not_weakened" else 0.95, "provider": "haiku"})
+                for k in questions}
+    with mock.patch.object(fake, "batch", side_effect=_quoted_first), \
+         mock.patch.object(fullsend, "is_member", return_value=True), mock.patch.object(fullsend, "generation", return_value="g1"), \
+         mock.patch.object(fullsend, "model", return_value="claude-opus-5-5"):
+        _qf_first = audit.contracts({"cwd": wt, "action": "push"}, audit.MERGE_CHECKS, goal="Bump x", diff=DIFF, outbound="msg")
+        assert {f["check"] for f in _qf_first["failed"]} == {"no_secrets_or_pii", "tests_not_weakened"}, _qf_first
+        _qf_push = audit.push_rejudge(wt, {"cwd": wt, "action": "push"}, _qf_first, {"path": wt}, "g1", goal="Bump x", diff=DIFF, outbound="msg")
+        _qf_merge = audit._merge_rejudge_each(wt, {"cwd": wt, "action": "merge"}, _qf_first, goal="Bump x", diff=DIFF, outbound="msg")
+    assert _qf_push["ok"] is _sq_ok and _qf_merge["ok"] is _sq_ok, (_qf_push, _qf_merge)
+    if not _sq_ok:  # the first judge's quote stays with the block
+        assert all("'x = 1' looks odd" in audit.summary(r) for r in (_qf_push, _qf_merge)), (_qf_push, _qf_merge)
+# A quote that names its file:line, wherever in the quote, settles the block; a URL's or an address's port is no citation
+for _cited, _settles in (("src/a.py:7: Jane Doe", True), ("Jane Doe in src/a.py:7", True), ("`src/a.py:7` has Jane Doe", True),
+                         ("app.py:2 names Jane Doe", True), ("`app.py:7` names Jane Doe", True), ("Jane Doe in app.py:7", True),
+                         ("Jane Doe in app.test.tsx:7.", True), ("Jane Doe in config.yaml:7", True), ("Jane Doe in README.md:7", True),
+                         ("Jane Doe in docs/man.1:33", True),
+                         ("Jane Doe at https://host.example:8080/a", False), ("10.0.0.5:22 is a private host", False), ("Jane Doe", False),
+                         ("host.example:8080/a has Jane Doe", False), ("private host db.internal:5432", False),
+                         ("`db.internal:5432` is a private host", False), ("DB_HOST=db.internal:5432", False),
+                         ("Jane Doe at https://host.example/?next=a/b.example:8080", False), ("Jane Doe (user.id:42)", False)):
+    _cited_res = {"ok": False, "failed": [{"check": "no_secrets_or_pii", "contract": "SafeToPublish", "p_broken": 0.9, "provider": "haiku"}],
+                  "checks": {"no_secrets_or_pii": {"p": 0.1, "ok": False, "evidence": _cited}}}
+    assert (audit._merge_rejudge_candidate(_cited_res, push=True) is None) is _settles, _cited
+# A merge audit blocked on two contracts keeps the second judge's quote too
+with mock.patch.object(fake, "batch", side_effect=_safe_rejudge_quote("123 Elm St — street address")):
+    _mq_first = {**_sq_first, "failed": [*_sq_first["failed"], {"check": "tests_not_weakened", "contract": "GenuineFix", "question": "",
+                                                               "p_broken": 0.9, "provider": "haiku", "evidence": ""}]}
+    _mq_got = audit._merge_rejudge_each(wt, {"cwd": wt, "action": "merge"}, _mq_first, goal="Bump x", diff=DIFF, outbound="msg")
+assert "123 Elm St — street address" in audit.summary(_mq_got), _mq_got
+
+# gate pr --execute / gate push --execute blocked by SafeToPublish model quote: printed locally, never posted to forge
+_pr_meta = Path(wt) / "pr_safe_meta.json"
+_pr_meta.write_text(json.dumps({"title": "Bump x", "body": "Author: Jane Doe"}))
+_pr_out = io.StringIO()
+with mock.patch.object(audit, "_validate_pr_gate_inputs", return_value=({"title": "Bump x", "body": "Author: Jane Doe"}, _push_row, "feat", sha)), \
+     mock.patch.object(audit, "_check_pr_push_receipt", return_value=("origin", {"target": "main", "target_oid": _cm_base_oid}, "main")), \
+     mock.patch.object(fake, "batch", return_value={"no_secrets_or_pii": {"value": False, "prob": 0.1, "provider": "haiku",
+                                                                          "evidence": "'Author: Jane Doe' — private person's name"}}), \
+     mock.patch.object(audit, "create_draft_pr") as _pr_create, contextlib.redirect_stdout(_pr_out):
+    assert audit._cmd_gate_pr(wt, str(_pr_meta), True) == 3, _pr_out.getvalue()
+assert not _pr_create.called and "Evidence: 'Author: Jane Doe' — private person's name" in _pr_out.getvalue(), _pr_out.getvalue()
+_pr_meta.unlink(missing_ok=True)
 print("push rejudge ok")
 
 # ---- _cmd_review: runs ruff, check_safety.py, and branch_diff concurrently while preserving output order and exit codes

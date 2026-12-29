@@ -22,7 +22,7 @@ from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
-SUITE_SECS = 3 * 3600  # the 107 UI tests take about two hours on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+SUITE_SECS = 12600  # the ~122 UI tests need headroom on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
 SHOW_SECS = (15, 30)  # how long a screen may take: normally, and at most. The phone waits 40 for more of a reply, so one that needed a second ask still fails
 EACH_TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
@@ -107,6 +107,58 @@ def runway_many_board(now):
         for i in range(1, 56)
     ]
     return {"pucks": [], "merged": merged_list, "scanned": 1}
+
+
+def projects_board(now, side="a"):
+    """Multi-project boards across hosts (and an older-host variant carrying no project) for project-filter UI tests."""
+    steps = ["mr_open", "reviewed", "ci_green", "no_conflicts", "verified", "merge"]
+
+    def item(name, project, goal, step, idx, pr, state="working", **more):
+        return {
+            "name": name, "path": f"/work/{side}-{name}", "owner": "working", "project": project, "repo": "",
+            "goal": goal, "state": state, "step": step, "steps": list(steps), "step_index": idx,
+            "full_send": True, "full_send_since": now - 7200, "agent": {"state": "working"},
+            "mr": {"iid": pr, "ref": f"#{pr}", "web_url": f"https://example.com/{pr}", "state": "opened", "title": goal},
+            "activity": [], **more,
+        }
+
+    if side == "b":
+        return {
+            "pucks": [
+                item("docs-guide", "acme/docs", "Write API migration guide", "reviewed", 1, 71),
+            ],
+            "merged": [
+                {"name": "docs-faq", "path": "/work/b-docs-faq", "project": "acme/docs", "repo": "", "state": "done",
+                 "mr": {"iid": 70, "ref": "#70", "state": "merged", "title": "Update onboarding FAQ", "merged_at": "2026-12-28T11:00:00Z"}},
+            ],
+            "scanned": 1,
+        }
+    if side == "old":
+        return {
+            "pucks": [
+                item("legacy-fix", "", "Legacy host fix", "ci_green", 2, 81),
+            ],
+            "merged": [],
+            "scanned": 1,
+        }
+    chose_shop = {"ts": now - 3600, "kind": "decided", "ok": True, "summary": "Chief kept shop checkout flow", "detail": "Lower risk."}
+    chose_bill = {"ts": now - 1800, "kind": "decided", "ok": True, "summary": "Chief kept billing retries", "detail": "Avoids duplicates."}
+    return {
+        "pucks": [
+            item("shop-cart", "acme/shop", "Speed up shop checkout", "ci_green", 2, 61, activity=[chose_shop]),
+            item("bill-tax", "acme/billing", "Fix billing tax rounding", "reviewed", 1, 62, state="raised", action="Review tax rules", activity=[chose_bill]),
+            {"name": "shop-done", "path": "/work/a-shop-done", "project": "acme/shop", "repo": "", "goal": "Ship shop coupons",
+             "state": "done", "full_send": True, "mr": {"iid": 60, "ref": "#60", "state": "merged", "title": "Ship shop coupons"},
+             "activity": [{"kind": "merge", "ts": now - 300, "ok": True}]},
+        ],
+        "merged": [
+            {"name": "shop-done", "path": "/work/a-shop-done", "project": "acme/shop", "repo": "", "state": "done",
+             "mr": {"iid": 60, "ref": "#60", "state": "merged", "title": "Ship shop coupons", "merged_at": "2026-12-28T10:30:00Z"}},
+            {"name": "bill-done", "path": "/work/a-bill-done", "project": "acme/billing", "repo": "", "state": "done",
+             "mr": {"iid": 59, "ref": "#59", "state": "merged", "title": "Ship billing exports", "merged_at": "2026-12-28T09:00:00Z"}},
+        ],
+        "scanned": 1,
+    }
 
 
 RULE = "─" * 60
@@ -387,6 +439,8 @@ class Control:
             return runway_board(self.set_at)
         if self.pucks == "runway_many":
             return runway_many_board(self.set_at)
+        if self.pucks in ("projects", "projects_b", "projects_old"):
+            return projects_board(self.set_at, {"projects": "a", "projects_b": "b", "projects_old": "old"}[self.pucks])
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
         ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
         if self.pucks == "opened":
@@ -411,16 +465,19 @@ class Control:
         return {"worktreeId": wid, "path": wid}, {"state": state, "agentType": "claude", "paneKey": "t:1", "stateStartedAt": self.began,
                                                   "lastAssistantMessage": ""}, "%1", self.orca("terminal", "read")["terminal"]
 
-    def ask(self, name, mins="12", id="", workspace="", **_):  # noqa: A002
-        kind, question, acts = ASKS[name]
+    def ask(self, name, mins="12", id="", workspace="", repo="", question="", **_):  # noqa: A002
+        kind, default_question, acts = ASKS[name]
+        qtext = question or default_question
         with self.decisions.book() as recs:
-            rec = self.decisions.record(f"{question}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}", [], kind)
+            rec = self.decisions.record(f"{qtext}\nOptions: {' | '.join(a['label'] for a in acts)}", "ping", f"@t:{name}:{id or len(recs)}", [], kind)
             qid = id or f"{len(recs) + 0xabc:x}-1"
             ts = rec["ts"] - 60 * int(mins)
             rec |= {"id": qid, "shown": [a["label"] for a in acts], "acts": acts, "ts": ts,
                     "attention": {"why": "blocking", "ts": ts, "stuck": [], "origin": qid}}
             if workspace:
                 rec |= {"workspace": workspace, "proposal": {"tier": 2, "choice": acts[0]["label"], "agree": 8, "count": 9}}
+            if repo:
+                rec["repo"] = repo
             recs.append(rec)
         return {"id": rec["id"]}
 

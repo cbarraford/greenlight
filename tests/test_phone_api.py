@@ -1160,7 +1160,7 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
 def test_ios_fixture_gives_one_stuck_test_its_own_limit(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, check=False)
-    assert "--each-test-secs 1200 --suite-secs 10800" in (tmp_path / "argv").read_text()
+    assert "--each-test-secs 1200 --suite-secs 12600" in (tmp_path / "argv").read_text()
 
 
 def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):
@@ -1231,3 +1231,18 @@ echo 'Filtering the log data using "eventMessage CONTAINS "Token acknowledged by
     asked = looks.read_text().splitlines()
     assert p.returncode == 0 and len(asked) == 2 and asked[0].startswith("simctl spawn phone log show ")
     assert (tmp_path / "argv").read_text().startswith("test ")
+
+
+def test_questions_carry_single_multi_and_absent_project_names():
+    base = {"id": "1-1", "ts": 100, "via": "ping", "kind": "agent-stuck", "question": "Retry?", "options": ["Yes"], "shown": ["Yes"], "acts": []}
+    one = phone_answers.view(base | {"repo": "acme/shop"})
+    assert one["project"] == "acme/shop" and "projects" not in one
+
+    same = phone_answers.view(base | {"repo": "acme/shop", "workspaces": [{"workspace": "a", "repo": "acme/shop"}, {"workspace": "b", "repo": "acme/shop"}]})
+    assert same["project"] == "acme/shop" and "projects" not in same
+
+    multi = phone_answers.view(base | {"repo": None, "workspaces": [{"workspace": "a", "repo": "acme/shop"}, {"workspace": "b", "repo": "acme/billing"}]})
+    assert multi["project"] is None and multi["projects"] == ["acme/shop", "acme/billing"]
+
+    host_wide = phone_answers.view(base | {"repo": None})
+    assert host_wide["project"] is None and "projects" not in host_wide
