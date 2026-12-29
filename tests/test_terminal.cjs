@@ -2464,12 +2464,13 @@ test("alerts: Claude's spinner line going away in a tab you're not on marks it F
   assert.ok(await page.$eval("#shead .wait", w => w.hidden), "visited: nothing waits");
   await page.evaluate(() => newTab()); await page.waitForTimeout(200);
   await feed("✶\x1b[CSkedaddling…\r\n"); await page.waitForTimeout(700);
-  await feed("\x1b[1A\x1b[2K✻ Churned for 3s · done\r\n"); await page.waitForTimeout(1100);
+  await feed("\x1b[1A\x1b[2K✻ Churned for 3s · done\r\n");
+  for (let i = 0; i < 100 && (await posts(page, "turn")).length < 2; i++) await page.waitForTimeout(100);
   assert.equal((await posts(page, "turn")).length, 2);
   await page.evaluate(s => term.turn({session: s, state: "waiting_for_user", prob: 0.9}), ask.session); await page.waitForTimeout(100);
   assert.equal((await posts(page, "notify")).length, 0, "the window has focus: a toast, not a notification");
   assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent + "|" + t.querySelector("button").textContent), "Local is asking a question|Show");
-  assert.equal((await page.textContent("#shead .wait")).trim(), "1");
+  assert.equal(await page.$eval("#shead .wait", w => w.hidden ? "" : w.textContent.trim()), "1");
   await page.click("#toast button:has-text('Show')");
   assert.equal(await page.evaluate(() => cur.focus.id), id, "Show opens the tab that asks");
 });
@@ -2777,7 +2778,7 @@ test("alerts: restored background tabs fire finished and waiting alerts from bac
   assert.deepEqual(asks1.map(a => a.session), ["mc-bg-work"], "saved working pane that finished triggers turn check at restore");
   await page.evaluate(() => term.turn({session: "mc-bg-work", state: "finished", prob: 0.9}));
   assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent), "", "finished: no toast");
-  const marked = async () => [(await page.textContent("#shead .wait")).trim(), await page.evaluate(() => [...panes.values()].filter(p => p.bell).map(p => [p.session, p.why]))];
+  const marked = async () => [await page.$eval("#shead .wait", w => w.hidden ? "" : w.textContent.trim()), await page.evaluate(() => [...panes.values()].filter(p => p.bell).map(p => [p.session, p.why]))];
   assert.deepEqual(await marked(), ["1", [["mc-bg-work", "Finished"]]], "the header counts it");
   // repeated done polls do not re-trigger turn or ping
   await page.evaluate(t => term.workspaces({trees: t, panes: {
@@ -2788,7 +2789,7 @@ test("alerts: restored background tabs fire finished and waiting alerts from bac
   assert.deepEqual(asks2.map(a => a.session), ["mc-bg-work", "mc-bg-other"], "working -> done on background tab triggers turn once; done -> done does not");
   await page.evaluate(() => term.turn({session: "mc-bg-other", state: "finished", prob: 0.9}));
   assert.deepEqual(await marked(), ["2", [["mc-bg-work", "Finished"], ["mc-bg-other", "Finished"]]]);
-  assert.equal((await posts(page, "notify")).length, 0, "and nothing pops up");
+  assert.equal((await posts(page, "notify")).length, 0); assert.ok(await page.$eval("#toast", t => t.hidden), "and nothing pops up");
   // waiting state pings once and does not repeat on subsequent polls
   await page.evaluate(t => term.workspaces({trees: t, panes: {"mc-bg-other": {state: "waiting", title: "✳ Review PR"}}}), TREES.trees);
   await page.evaluate(() => { const p = [...panes.values()].find(x => x.session === "mc-bg-other"); p.bell = false; pinged.clear(); render() });
@@ -2815,7 +2816,7 @@ test("alerts: with greenlight on a server, a restored @local background tab is d
   assert.deepEqual(mac, ["idle", true, "Asking"], "the Mac's reading labels the alert");
   assert.equal(await page.evaluate(() => [...panes.values()].find(x => x.session === "mc-mini-bg").st), "work", "another host's pane: no backend state applies");
   await page.evaluate(() => term.turn({session: "mc-host-bg", state: "finished", prob: 0.9}));
-  assert.equal((await page.textContent("#shead .wait")).trim(), "2", "the header counts both");
+  assert.equal(await page.$eval("#shead .wait", w => w.hidden ? "" : w.textContent.trim()), "2", "the header counts both");
   await page.close();
 });
 
