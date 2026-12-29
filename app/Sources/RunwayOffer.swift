@@ -34,7 +34,7 @@ extension Core {
         let id = UUID().uuidString, keys = offerPicked
         guard !keys.isEmpty, !offerAsking, let b = board?() else { return }  // a double-click's second would find them gone already
         offerAsking = true
-        b.offerSend(keys, id: id) { [weak self] said in
+        b.offerSend(keys, id: id, shown: offer.map(\.id)) { [weak self] said in
             guard let self else { return }
             self.offerAsking = false
             guard let said else { return }
@@ -93,7 +93,7 @@ struct OfferCard: View, Looked {
             HStack(spacing: DS.Space.s8) {
                 Button { c.offerSend() } label: { face(n == 0 ? "Send" : "Send \(n)", primary: true, off: n == 0) }
                     .buttonStyle(.plain).disabled(n == 0).accessibilityLabel(n == 0 ? "Send" : "Send \(n) to the Runway").background(UITestTag(id: "offer:send"))
-                Button { c.board?()?.offerNo() } label: { face("Not now", primary: false, off: false) }.buttonStyle(.plain).background(UITestTag(id: "offer:no"))
+                Button { c.board?()?.offerNo(c.offer.map(\.id)) } label: { face("Not now", primary: false, off: false) }.buttonStyle(.plain).background(UITestTag(id: "offer:no"))
             }
         }
         .padding(DS.Space.s12).frame(maxWidth: .infinity, alignment: .leading)

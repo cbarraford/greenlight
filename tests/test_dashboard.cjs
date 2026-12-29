@@ -3598,10 +3598,16 @@ const fsBox = async page => {  // what the Full send view's title and its rows s
 };
 const fsDrag = async (page, from) => {  // a pointer drag from an element onto the landing strip
   const el = page.locator(from).first();
-  await el.hover();  // waits until it's still and on top: a board that's still moving puts its neighbour under the pointer
-  const b = await el.boundingBox();
-  await page.mouse.down();
-  await page.mouse.move(b.x + b.width / 2 + 30, b.y + b.height / 2 + 30, {steps: 3});
+  for (let go = 1; ; go++) {
+    await el.hover();  // waits until it's still and on top
+    const b = await el.boundingBox(), name = await el.getAttribute("data-dock");
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width / 2 + 30, b.y + b.height / 2 + 30, {steps: 3});
+    const held = await page.evaluate(() => ui.drag?.it.name);
+    if (!name || held === name) break;
+    assert.ok(go < 5, `picked up ${held}, not ${name}`);  // a board that moved between the two put a neighbour under the pointer: let go of it, and again
+    await page.keyboard.press("Escape"); await page.mouse.up();
+  }
   assert.ok(await page.isVisible("#strip"), "the landing strip is a visible drop target during the drag");
   const t = await page.locator("#strip").boundingBox();
   await page.mouse.move(t.x + t.width / 2, t.y + t.height / 2, {steps: 6});
@@ -4260,7 +4266,7 @@ test("landing strip: closing one's sheet doesn't send another past its second pa
 test("landing strip: dropped again while its answer is on the way, the strip closes", async page => {
   const q = ping("q1", ["ws-a"]);
   await upTo(page, 2, threeWs); await page.evaluate(q => ansPost(q, "Redis"), q); await pingSaid(page, q, "sending"); await tell(page, "send ws-a"); await fsDrag(page, "#main .cell[data-name='ws-a']"); await page.mouse.up();
-  await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), [], "nothing went, this one or another"); assert.deepEqual(await page.evaluate(() => [document.body.classList.contains("stripon"), document.querySelectorAll("#strip .slane.drop").length]), [false, 0]);
+  await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []); assert.deepEqual(await page.evaluate(() => [document.body.classList.contains("stripon"), document.querySelectorAll("#strip .slane.drop").length]), [false, 0]);
 });
 test("landing strip: a trust prompt set aside earlier is named when the last one left comes to one too", async page => {
   await upTo(page, 2, [trustOn(puck("ws-t", "T", "waiting")), puck("ws-a", "A", "waiting")]); await page.evaluate(() => { runwaySend(ui.snap.pucks) }); await page.waitForSelector(".sheet .abox");
@@ -4494,6 +4500,17 @@ test("Tell Chief: what's lit follows the board while you type, so Return sends w
   await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.sendMatch("send ws-a ws-b")); assert.deepEqual(await lit(), ["ws-a", "ws-b"]);
   await upTo(page, 3, [threeWs[0]]); assert.deepEqual(await lit(), [], "one left, so Chief reads it now"); await upTo(page, 4, threeWs.slice(0, 2)); assert.deepEqual(await lit(), ["ws-a", "ws-b"]);
   await page.evaluate(() => mc.sendMatch("")); await upTo(page, 5, threeWs.slice(0, 2)); assert.deepEqual(await lit(), [], "and nothing once you stop");
+});
+test("Tell Chief: what's lit follows the project, a send and Show parked too", async page => {
+  const lit = () => page.evaluate(() => [...document.querySelectorAll("#main .named")].map(e => e.dataset.dock).sort()), inRepo = (p, repo) => ({...p, repo, project: repo, path: `/w/${repo}/${p.name}`});
+  await upTo(page, 2, [inRepo(threeWs[0], "a"), inRepo(threeWs[1], "b")]); await page.evaluate(() => { mc.paths(["/w/a/ws-a"], ["a"], []); mc.sendMatch("send everything") }); assert.deepEqual(await lit(), ["ws-a"]);
+  await page.evaluate(() => mc.paths(["/w/b/ws-b"], ["b"], [])); assert.deepEqual(await lit(), ["ws-b"]);
+  await page.evaluate(() => { mc.paths(null, null, null); mc.sendMatch("send ws-a ws-b") }); assert.deepEqual(await lit(), ["ws-a", "ws-b"]); await page.evaluate(() => runwaySend([puckOf("ws-a")])); assert.deepEqual(await lit(), [], "one is Chief's now, so Chief reads it");
+});
+test("Chief offers: its buttons are about what the card showed, not one that got ready since", async page => {
+  const last = async () => (await posts(page, "offer")).pop().items.map(x => [x.name, x.on]), key = n => page.evaluate(n => fsTwin(puckOf(n)), n);
+  await upTo(page, 2, [threeWs[0]]); const a = await key("ws-a"); await upTo(page, 3, threeWs.slice(0, 2)); await page.evaluate(k => mc.offerNo([k]), a); assert.deepEqual(await last(), [["ws-a", false], ["ws-b", true]]);
+  await upTo(page, 4, threeWs); const b = await key("ws-b"); await page.evaluate(([a, b]) => mc.offerSend([b], "o1", [a, b]), [a, b]); assert.deepEqual(await fsOps(page), ["on ws-b"]); assert.deepEqual((await last()).pop(), ["ws-c", true]);
 });
 test("Chief offers: Not now holds however long the list is", async page => {
   await page.evaluate(() => { for (let i = 0; i < 6000; i++) OFFER.no.add("old" + i); offerKeep() }); await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.offerNo());

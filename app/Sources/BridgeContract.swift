@@ -708,9 +708,9 @@ struct DashboardJS {
         web.callJS("window.mc && mc.sendSay", [text, id, by.timeIntervalSince1970 * 1000]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
     }
     func offerPick(_ keys: [String]) { web.callJS("window.mc && mc.offerPick", [keys]) }
-    func offerNo() { web.callJS("window.mc && mc.offerNo") }
-    func offerSend(_ keys: [String], id: String, done: @escaping (String?) -> Void) {
-        web.callJS("window.mc && mc.offerSend", [keys, id]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
+    func offerNo(_ shown: [String]) { web.callJS("window.mc && mc.offerNo", [shown]) }  // shown: every workspace on the card
+    func offerSend(_ keys: [String], id: String, shown: [String], done: @escaping (String?) -> Void) {
+        web.callJS("window.mc && mc.offerSend", [keys, id, shown]) { r, _ in done((r as? [String: Any])?["reply"] as? String) }
     }
     func answerState(_ payload: [String: Any]) { web.callJS("window.mc && mc.answerState", [payload]) }
     func pick(_ names: [String], open: Bool) { web.callJS("window.mc && mc.pick", [names, open]) }

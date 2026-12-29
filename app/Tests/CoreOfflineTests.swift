@@ -452,13 +452,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         check("runway: an Undo goes to the host its page's send went to, whoever has the name by then", went?.host == "srv" && theirs?.host == "local"
               && to("off", nil, true, mine)?.host == "srv" && to("off", nil, false, mine)?.host == "local" && to("off", "local", true, mine)?.host == "local")
         let undone = to("off", nil, true, mine), again = to("on", nil, false, mine)  // sent, undone and sent again, all before the first has an answer
-        went?.failed = true
-        check("runway: an Undo of a send that failed goes nowhere, and a later send's still goes", undone?.failed == true && to("off", nil, true, mine) === again && again != nil)
-        again?.failed = true
+        went?.over = true
+        check("runway: an Undo of a send that failed goes nowhere, and a later send's still goes", undone?.over == true && to("off", nil, true, mine) === again && again != nil)
+        again?.over = true
         check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", to("off", nil, true, mine) == nil && to("off", nil, true, other)?.host == "local")
-        let namedOn = to("on", "srv", false, mine), namedOff = to("off", "srv", true, mine); namedOn?.failed = true
+        let namedOn = to("on", "srv", false, mine), namedOff = to("off", "srv", true, mine); namedOn?.over = true
         check("runway: an Undo that names its host goes nowhere either once its send failed, and after a relaunch goes where it says",
-              namedOff?.failed == true && to("off", "srv", true, mine) == nil && to("off", "srv", true, other)?.host == "srv")
+              namedOff?.over == true && to("off", "srv", true, mine) == nil && to("off", "srv", true, other)?.host == "srv")
     }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)
@@ -1313,6 +1313,16 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["forge": "BAD FORGE"]]) == nil
               && DashboardCommand.decode(["cmd": "merge", "path": "/w/x", "expected": ["sha": "abc\ndef"]]) == nil)
     } else { check("bridge: merge without host or expected decodes", false) }
+    do {  // two windows: this one's send is taken back in the other, and goes again from there
+        let saved = defaultExecutor, app = App(), here = WKWebView(), there = WKWebView()
+        let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"ok": true, "name": "ws-two"}"#, exitCode: 0) }
+        defaultExecutor = mock
+        defer { defaultExecutor = saved }
+        let say = { (op: String, w: WKWebView, undo: Bool) in app.dashMessage(["cmd": "fullsend", "op": op, "name": "ws-two", "host": "local", "undo": undo], from: w) }
+        say("on", here, false); say("off", there, false); say("on", there, false); say("off", here, true)
+        let old = mock.calls.count; say("off", there, true)
+        check("runway: an old Undo leaves another window's newer send alone, and that one's own Undo works (\(old), \(mock.calls.count))", old == 3 && mock.calls.count == 4)
+    }
     do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
         let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()
         let mock = MockExecutor { _, _, _ in RPCResult(stdout: #"{"op": "merge", "path": "/w/a b", "ok": true}"#, exitCode: 0) }
@@ -1323,7 +1333,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
         let refusedObs = callJSObserver; var refused = [String]()
         callJSObserver = { w, fn, json in if fn.contains("fullsend") { refused.append(json) } }
-        app.fullSendTo("on", "ws-refused", named: "local", undo: false, page: ObjectIdentifier(web), fallback: "srv")?.failed = true
+        app.fullSendTo("on", "ws-refused", named: "local", undo: false, page: ObjectIdentifier(web), fallback: "srv")?.over = true
         app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-refused", "host": "local", "undo": true], from: web)
         callJSObserver = refusedObs
         check("runway: an Undo with nothing to undo says so for the host it named (\(refused))", refused.count == 1 && refused[0].contains("\"host\":\"local\"") && refused[0].contains("nothing to undo"))

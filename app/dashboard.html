@@ -10165,9 +10165,8 @@ function offerSync(now){  // one card while something new is ready; quiet after 
   if (sig === OFFER.sent) return;
   OFFER.sent = sig; OFFER.on = new Set(items.filter(x => x.on && !OFFER.off.has(x.key)).map(x => x.key)); post({cmd: "offer", items});
 }
-function offerLit(text){ const ps = sendNamed(text); OFFER.say = text; OFFER.saw = ui.snap; OFFER.lit = ps && new Set(ps.map(wsKey)); return ps }  // Return reads the board as it is then: what's lit keeps up with it
 function offerMarks(){  // the board's side of the chat: what Chief offers is outlined, what "send …" names stays lit
-  if (OFFER.say && OFFER.saw !== ui.snap) offerLit(OFFER.say);  // the board changed under what you're typing
+  if (OFFER.say) OFFER.lit = (ps => ps && new Set(ps.map(wsKey)))(sendNamed(OFFER.say));  // read again at every draw, as Return will: a scan, another project, a send
   const main = document.getElementById("main"), lit = OFFER.lit, on = lit || !ui.chat.open ? new Set() : OFFER.on;  // its card is in the chat
   main.classList.toggle("naming", !!lit);
   for (const el of main.querySelectorAll("[data-dock]")) {
@@ -11423,12 +11422,12 @@ window.mc = {
     NEXT.busy = false; nextHeard();
     render();
   },
-  sendMatch(text){ const ps = offerLit(text); offerMarks(); return ps ? ps.length : 0 },  // as it's typed in the chat
+  sendMatch(text){ OFFER.say = String(text || ""); if (!OFFER.say) OFFER.lit = null; offerMarks(); return OFFER.lit?.size || 0 },  // as it's typed in the chat
   sendSay(text, id, by){ takeOwed(); const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; OFFER.say = ""; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
   offerPick(keys){ OFFER.on = new Set(arr(keys)); OFFER.off = new Set(JSON.parse(OFFER.sent || "[]").map(x => x.key).filter(k => !OFFER.on.has(k))); offerMarks() },
-  offerNo(){ for (const x of JSON.parse(OFFER.sent || "[]")) OFFER.no.add(x.key); offerKeep(); offerSync(true); render() },
-  offerSend(keys, id){  // the ones left unticked stay, and aren't offered again
-    for (const x of JSON.parse(OFFER.sent || "[]")) if (!arr(keys).includes(x.key)) OFFER.no.add(x.key);
+  offerNo(shown = JSON.parse(OFFER.sent || "[]").map(x => x.key)){ for (const k of arr(shown)) OFFER.no.add(k); offerKeep(); offerSync(true); render() },
+  offerSend(keys, id, shown = JSON.parse(OFFER.sent || "[]").map(x => x.key)){  // shown: what the card had, which can be older than the list here. The ones left unticked stay, and aren't offered again
+    for (const k of arr(shown)) if (!arr(keys).includes(k)) OFFER.no.add(k);
     takeOwed(); offerKeep(); const ps = offered(keys), r = ps.length ? sendReply(ps, {id, offer: true}) : {reply: "They are no longer on the board."};
     offerSync(true); return r;
   },

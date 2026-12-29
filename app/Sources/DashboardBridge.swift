@@ -52,12 +52,12 @@ extension App {
     }
 
     /// Where a full send on or off goes: a twin's own host when the page names one (both hosts have the workspace), else where the name lives.
-    /// An Undo that names none goes where that page's send went. Nil once the send it takes back failed: another window's may have gone since.
+    /// An Undo that names none goes where that page's send went. Nil once the send it takes back failed or was taken back: another window's may have gone since.
     func fullSendTo(_ op: String, _ name: String, named: String?, undo: Bool, page: ObjectIdentifier, fallback: String) -> SentTo? {
         let key = "\(UInt(bitPattern: page))\n\(name)\n\(named ?? "")"
-        if undo, let to = fsSentTo[key] { return to.failed ? nil : to }
+        if undo, let to = fsSentTo[key] { return to.over ? nil : to }
         if undo, named == nil { return nil }
-        let to = SentTo(named ?? workspaceHost(name: name, fallback: fallback))
+        let to = SentTo(name, named ?? workspaceHost(name: name, fallback: fallback))
         if op == "on" { fsSentTo[key] = to }
         return to
     }
@@ -445,22 +445,23 @@ extension App {
                     from.dashboardJS.fullsend(["ok": false, "name": name, "error": badNameErr])
                     return
                 }
-                let notGone = { (h: String) in from.dashboardJS.fullsend(["ok": false, "op": op, "name": name, "host": h, "error": "it hadn't gone, so there was nothing to undo"]) }
+                let notGone = { (h: String) in from.dashboardJS.fullsend(["ok": false, "op": op, "name": name, "host": h, "error": "there was nothing to undo: it hadn't gone, or it came back since"]) }
                 guard let to = fullSendTo(op, name, named: resolvePageHost(rawHost), undo: undo, page: ObjectIdentifier(from), fallback: winHost) else { return notGone(resolvePageHost(rawHost) ?? winHost) }
                 let h = to.host
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
                 inOrder("\(h)\n\(name)") { [weak self] next in
-                    if undo, to.failed { next(); return notGone(h) }  // its send failed while this waited
+                    if undo, to.over { next(); return notGone(h) }  // while this waited
                     defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
                         defer { next() }
                         chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
                         var obj = result.jsonObject() ?? ["ok": false, "op": op, "name": name, "error": noAnswer(host: h, result: result)]
                         obj["host"] = h  // which twin changed
                         guard (obj["ok"] as? Bool) == true, obj["error"] == nil else {
-                            if op == "on" { to.failed = true }
+                            if op == "on" { to.over = true }
                             from.dashboardJS.fullsend(obj)
                             return  // only the asker's toast
                         }
+                        if op == "off" { for s in (self?.fsSentTo ?? [:]).values where s.host == h && s.name == name { s.over = true } }
                         for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                             w.dashboardJS.fullsend(obj)
                         }
