@@ -121,19 +121,24 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           GlanceAction.quiet.keepsGlanceOpen && GlanceAction.answer(qShort.id, "Yes").keepsGlanceOpen
           && GlanceAction.retry.keepsGlanceOpen && !GlanceAction.later.keepsGlanceOpen
           && !GlanceAction.inbox(qFree.id).keepsGlanceOpen && !GlanceAction.open("ws-1").keepsGlanceOpen)
-    check("glance quiet state: hidden when needs or blocked chips are non-zero, or a prompt/round waits",
-          glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(working: 2))
-          && !glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(needs: 1))
-          && !glanceShowsQuiet(desk: .empty, prompt: nil, counts: GlanceCounts(blocked: 1))
-          && !glanceShowsQuiet(desk: .empty, prompt: GlancePrompt(name: "w", mr: nil, text: "?", idleHours: nil), counts: GlanceCounts()))
     let attBlocked = glanceAttentionLine(counts: GlanceCounts(blocked: 1))
     let attNeeds = glanceAttentionLine(counts: GlanceCounts(needs: 2))
     let attBoth = glanceAttentionLine(counts: GlanceCounts(needs: 1, blocked: 2))
-    check("glance attention line: replaces 'All clear' with concrete blocked/needs wording when Desk is clear",
+    check("glance attention line: replaces 'All clear' with grammatical blocked/needs wording when Desk is clear",
           glanceAttentionLine(counts: GlanceCounts(working: 3)) == nil
           && attBlocked?.line == "1 workspace is blocked" && attBlocked?.crashed == true
           && attNeeds?.line == "2 workspaces need you" && attNeeds?.crashed == false
-          && attBoth?.line == "1 need you · 2 blocked" && attBoth?.crashed == true)
+          && attBoth?.line == "1 needs you · 2 blocked" && attBoth?.crashed == true)
+    let waitingPrompt = GlancePrompt(name: "w", mr: nil, text: "?", idleHours: nil)
+    let roundDesk = DeskStatus(state: .roundPending, line: "1 decision", detail: "", nextRound: "14:00", awayUntil: nil,
+                               workingCount: 0, roundDecisions: 1, bannerWaiting: 0, budgetLeft: nil, budgetTotal: -1)
+    check("glance header state: quiet only when clear with no needs/blocked/prompt; prompt or needs/blocked on clear desk routes to attention, never deskLine",
+          glanceHeaderState(desk: .empty, prompt: nil, counts: GlanceCounts(working: 2)) == .quiet
+          && glanceHeaderState(desk: roundDesk, prompt: nil, counts: GlanceCounts()) == .desk
+          && glanceHeaderState(desk: .empty, prompt: nil, counts: GlanceCounts(blocked: 1)) == .attention(attBlocked!)
+          && glanceHeaderState(desk: .empty, prompt: waitingPrompt, counts: GlanceCounts(needs: 1)) != .desk
+          && glanceHeaderState(desk: .empty, prompt: waitingPrompt, counts: GlanceCounts()) != .desk
+          && glanceHeaderState(desk: .empty, prompt: waitingPrompt, counts: GlanceCounts()) != .quiet)
     let qNormal = glanceQuietCopy(quiet: false, awayUntil: nil, connecting: [])
     let qQuiet = glanceQuietCopy(quiet: true, awayUntil: nil, connecting: [])
     let qAway = glanceQuietCopy(quiet: false, awayUntil: "09:00", connecting: [])
@@ -148,9 +153,12 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
     let qScrollOpts = Question(text: "Pick one", options: (1...8).map { "Option \($0)" }, ping: true, key: "ws-1")
     let qScrollText = Question(text: String(repeating: "Long context line. ", count: 30), options: ["Yes", "No"], ping: true, key: "ws-1")
     let qScrollLines = Question(text: (1...14).map { "L\($0)" }.joined(separator: "\n"), options: ["Yes", "No"], ping: true, key: "ws-1")
-    check("glance question scrolling: flat for <=4 short options, bounded scroll for >4 options, long text, or >12 lines",
+    let qScrollWrap = Question(text: (1...9).map { "L\($0)" }.joined(separator: "\n") + "\n" + String(repeating: "wrap ", count: 55),
+                               options: ["Yes", "No"], ping: true, key: "ws-1")
+    check("glance question scrolling: flat for <=4 short options, bounded scroll for >4 options, long text, or wrapped >12 visual lines",
           !glanceQuestionScrolls(qShort) && !glanceQuestionScrolls(qMany)
-          && glanceQuestionScrolls(qScrollOpts) && glanceQuestionScrolls(qScrollText) && glanceQuestionScrolls(qScrollLines))
+          && glanceQuestionScrolls(qScrollOpts) && glanceQuestionScrolls(qScrollText)
+          && glanceQuestionScrolls(qScrollLines) && glanceQuestionScrolls(qScrollWrap))
 
     let t1 = Date(timeIntervalSince1970: 1_000_000)
     func gone(_ name: String, _ n: Int) -> LostHost { LostHost(key: name, name: name, since: t1, working: n) }
@@ -230,20 +238,28 @@ func runGlanceRenderUnitTests(_ c: Core, check: (String, Bool) -> Void) {
         check("glance render: open in \(from), flipped to \(to), it draws as one opened in \(to) (\(n) pixels differ)", n == 0)
     }
 
-    // Blocked-only workspace with .clear desk renders attention banner (never "All clear" or "Nothing needs you")
+    // Blocked-only AND parked-waiting-agent workspaces with .clear desk both render glance:attention (never "All clear" or "Nothing needs you")
     let savedQuestions = c.questions
     defer { c.questions = savedQuestions; g.picked = nil; g.update(pucks: [], asked: []) }
     g.picked = nil
     c.questions = []
-    g.update(pucks: [["name": "ws-boom", "state": "crashed"]], asked: [])
-    let attHost = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
-    let attWin = NSWindow(contentRect: NSRect(origin: .zero, size: attHost.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
-    attWin.contentView = attHost
-    attHost.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date() + 0.1)
-    let hasAttTag = UITestServer.firstView(in: attWin, where: { $0.identifier?.rawValue == "glance:attention" }) != nil
-    let hasQuietTag = UITestServer.firstView(in: attWin, where: { $0.identifier?.rawValue == "glance:quiet" }) != nil
-    attWin.contentView = nil
-    check("glance render: blocked workspace with clear desk renders glance:attention instead of quiet/All clear", hasAttTag && !hasQuietTag)
+    func renderTagCheck(_ puck: [String: Any]) -> (att: Bool, quiet: Bool) {
+        g.desk = .empty
+        g.update(pucks: [puck], asked: [])
+        let host = NSHostingView(rootView: GlanceView(c: c, v: c.voice, g: g) { _ in })
+        let win = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.contentView = host
+        host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date() + 0.1)
+        let att = UITestServer.firstView(in: win, where: { $0.identifier?.rawValue == "glance:attention" }) != nil
+        let quiet = UITestServer.firstView(in: win, where: { $0.identifier?.rawValue == "glance:quiet" }) != nil
+        win.contentView = nil
+        return (att, quiet)
+    }
+    let blockedTags = renderTagCheck(["name": "ws-boom", "state": "crashed"])
+    let parkedWaitTags = renderTagCheck(["name": "ws-wait", "state": "needs", "owner": "parked",
+                                         "agent": ["state": "waiting", "last": "Approve migration?"]])
+    check("glance render: blocked and parked-waiting workspaces with clear desk render glance:attention instead of quiet/All clear",
+          blockedTags.att && !blockedTags.quiet && parkedWaitTags.att && !parkedWaitTags.quiet)
 
     // Large option set + long question stays bounded so answers and bottom controls remain reachable on small displays
     g.update(pucks: [], asked: [])

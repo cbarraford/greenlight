@@ -3520,14 +3520,33 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                         "4th option clicked in glance settles question", timeout=20)
         assert [q["answer"] for q in st["inbox"] if q["key"] == keys[1]][-1] == "Excel", st["inbox"]
 
-        # Scrolling question (>4 options): capture light/dark and scroll-click the 6th option (TOML) inside the ScrollView
-        bs = ask(keys[2], "Which config format should it emit?", "CSV | JSON | Parquet | Excel | YAML | TOML")
+        # Attention state: a crashed workspace with .clear desk shows glance:attention (never "All clear") in light and dark
+        clear_rows = [r for r in o["rows"] if (r.get("next") or {}).get("owner") != "me"]
+        crashed_rows = [
+            {**r, "hidden": False, "agent": {"state": "idle"}, "next": {"step": "error", "owner": "agent", "action": "agent crashed"}}
+            if i == 0 else r for i, r in enumerate(clear_rows)
+        ]
+        scan.write_text(json.dumps(o | {"rows": crashed_rows}))
+        poke_stream(ui1)
+        wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear" and "glance:attention" in ui1.action("glanceControls")["tags"],
+                   "crashed row renders glance:attention", timeout=20)
+        att_res = shoot("attention")
+        assert "glance:attention" in att_res["tags"] and "glance:quiet" not in att_res["tags"], att_res["tags"]
+        scan.write_text(json.dumps(o | {"rows": clear_rows}))
+        poke_stream(ui1)
+        wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear" and "glance:quiet" in ui1.action("glanceControls")["tags"],
+                   "back to quiet", timeout=20)
+
+        # Scrolling question (10 options > 240pt viewport): verify the 10th option starts clipped outside the scroll view, then scroll-click it
+        opts10 = " | ".join(f"Opt {i}" for i in range(1, 11))
+        bs = ask(keys[2], "Which config format should it emit?", opts10)
         assert ui1.action("bannerClick", info=bs, glance=True)["glance"] == bs["questionID"]
-        shoot("question-scroll")
-        press(ui1, "click:id:glance:ans:5@glance", timeout=5)
+        scroll_res = shoot("question-scroll")
+        assert "glance:ans:9" in scroll_res["clippedTags"], f"Opt 10 must start outside the 240pt scroll clip: {scroll_res['clippedTags']}"
+        press(ui1, "click:id:glance:ans:9@glance", timeout=5)
         st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"],
-                        "6th option scrolled and clicked in glance settles question", timeout=20)
-        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[2]][-1] == "TOML", st["inbox"]
+                        "10th option scrolled and clicked in glance settles question", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[2]][-1] == "Opt 10", st["inbox"]
 
         # Two freeform questions: clicking the 2nd's notification then Answer… (#0) focuses the 2nd question in the inbox
         ask(keys[3], "First freeform question?")

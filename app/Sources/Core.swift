@@ -3597,6 +3597,8 @@ final class Core: ObservableObject {
 
     /// Same `id` (a workspace key) replaces that workspace's earlier banner in Notification Center instead of stacking.
     var lastBanner: [String: Any]?  // --uitest only: the last banner's userInfo
+    var bannerCoordinator: BannerCategoryCoordinator?  // tests inject a deterministic coordinator; nil uses BannerCategory.shared
+    var bannerSink: ((UNNotificationRequest) -> Void)?  // tests inject a sink to drive notify()'s real delivery path without macOS banners
     private var pendingBanners = [String: UUID]()  // bid -> token of the sole in-flight delayed post; removed on delivery, supersede, or retract
     var pendingBannerCount: Int { pendingBanners.count }
     func beginPendingBanner(bid: String) -> UUID {
@@ -3707,19 +3709,23 @@ final class Core: ObservableObject {
         pendingBanners.removeValue(forKey: bid)  // any earlier delayed post for this bid is now superseded
         if uitest || unittest { lastBanner = info }  // the banner it would post: uitest clicks it through App.bannerClicked; unittest inspects it
         logNotify(pingKind: pk, shown: true, why: didReplace ? "replaced" : "shown", reply: canReply)
-        if selftest || uitest || unittest { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
+        if bannerSink == nil && (selftest || uitest || unittest) { return }  // fake pings / --uitest / --unittest shouldn't pop banners on the real Mac
         let c = UNMutableNotificationContent()
         c.title = words.title
         if let effectiveSubtitle { c.subtitle = effectiveSubtitle }
         c.body = words.body
         if passive { c.interruptionLevel = .passive } else { c.sound = .default }
         c.userInfo = info
-        let post = { UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: bid, content: c, trigger: nil)) }
+        let post = { [weak self] in
+            let req = UNNotificationRequest(identifier: bid, content: c, trigger: nil)
+            if let sink = self?.bannerSink { sink(req) } else { UNUserNotificationCenter.current().add(req) }
+        }
         guard let plan else { return post() }  // a banner reply goes to the main chat; >=3 options show no buttons (click opens glance)
         c.categoryIdentifier = plan.id
         let token = beginPendingBanner(bid: bid)
         let liveIDs = Set(waiting.compactMap { BannerCategory.plan(for: $0, canReply: canReply)?.id })
-        BannerCategory.enqueue(answers: plan.answers, live: liveIDs) { [weak self] in
+        let coord = bannerCoordinator ?? BannerCategory.shared
+        coord.enqueue(answers: plan.answers, live: liveIDs) { [weak self] in
             guard let self, self.consumePendingBanner(bid: bid, token: token, questionID: questionID) else { return }
             post()
         }
@@ -3773,7 +3779,7 @@ enum BannerCategory {
     }
 
     static func install() { shared.install() }
-    static func enqueue(answers: [String], live: Set<String> = [], post: @escaping () -> Void) {
+    static func enqueue(answers: [String], live: Set<String>, post: @escaping () -> Void) {
         shared.enqueue(answers: answers, live: live, post: post)
     }
 }

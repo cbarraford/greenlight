@@ -116,6 +116,9 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
         now = now.addingTimeInterval(0.05)
         coord.enqueue(answers: ["Yes", "No"]) { posted.append("q2") }
         let secondWaits = posted.isEmpty && scheduled.count == 3 && abs(scheduled[2].0 - 0.25) < 0.001
+        // Fresh-install plain notification arriving mid-settle also waits the remaining 0.25s
+        coord.enqueue(answers: []) { posted.append("plain-mid") }
+        let plainMidWaits = posted.isEmpty && scheduled.count == 4 && abs(scheduled[3].0 - 0.25) < 0.001
         // Once past settleDelay, another identical-option notification posts synchronously
         now = now.addingTimeInterval(0.30)
         coord.enqueue(answers: ["Yes", "No"]) { posted.append("q3") }
@@ -141,44 +144,77 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
             && coord.knownIDs.contains(BannerCategory.plain)
             && coord.knownIDs.count <= BannerCategoryCoordinator.maxCategories
         heldInFlight()
-        check("banner category coordinator: queues before/during install, waits on concurrent options, protects live & in-flight categories while pruning",
-              noPreInstallSave && noEarlySave && mergedPreserved && secondWaits && readyImmediate
-              && posted == ["q3", "pre-plain", "q1", "q2", "inflight"] && liveAndInFlightKept)
+        check("banner category coordinator: queues before/during install, waits on concurrent options and mid-settle plain, protects live & in-flight categories",
+              noPreInstallSave && noEarlySave && mergedPreserved && secondWaits && plainMidWaits && readyImmediate
+              && posted == ["q3", "pre-plain", "q1", "q2", "plain-mid", "inflight"] && liveAndInFlightKept)
     }
+    // End-to-end Core.notify delivery wiring: answers, supersede cancel, retract cancel (including id == nil), live category retention, and zero token leak
     let main = Core(session: 0)  // the chat an answer goes to: only its notifications offer any
     main.awayCalendar = cal; main.awayClock = { clock }
     main.ping("#start 0")
-    main.ping(#"{"text": "Use it?\nOptions: Yes | No", "key": "ws-n", "record": "r9", "ws": ["ws-n"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
-    main.ping(#"{"interrupt": "r9", "why": "blocking", "stuck": 2}"#)
-    let qnID = main.waiting.first { $0.key == "ws-n" }?.id
-    let tok1 = main.beginPendingBanner(bid: "ws-n")
-    // Superseding banner on the same workspace key invalidates tok1 so a delayed earlier post cannot overwrite it
-    main.ping(#"{"interrupt": "r9", "why": "reminder", "stuck": 3}"#)
-    let supersededStale = !main.consumePendingBanner(bid: "ws-n", token: tok1, questionID: qnID)
-    // Retracting the banner invalidates a pending token even while the question stays waiting
-    let tok2 = main.beginPendingBanner(bid: "ws-n")
-    main.retractBanners(["ws-n"])
-    let retractedStale = !main.consumePendingBanner(bid: "ws-n", token: tok2, questionID: qnID) && main.waiting.contains(where: { $0.id == qnID })
-    // Identifier-less notification (id == nil, e.g. failed chat turn): retractChatBanners invalidates its generated bid token too
-    main.lastBanner = nil
-    main.notify(title: "Greenlight", body: "Turn failed", subtitle: nil, reply: true, id: nil, questionID: nil, freeform: true, pingKind: "chat")
-    let anonBid = main.lastBanner?["bannerID"] as? String ?? ""
-    let anonTok = main.beginPendingBanner(bid: anonBid)
-    main.retractChatBanners()
-    let anonRetracted = !anonBid.isEmpty && !main.consumePendingBanner(bid: anonBid, token: anonTok, questionID: nil)
-    // Consuming a valid token removes it so pendingBanners stays bounded at zero
-    let tok3 = main.beginPendingBanner(bid: "ws-n")
-    let consumedClean = main.consumePendingBanner(bid: "ws-n", token: tok3, questionID: qnID) && main.pendingBannerCount == 0
-    check("notification answers: carries answers and pending tokens cancel on supersede/retract (including id == nil) without growing",
-          supersededStale && retractedStale && anonRetracted && consumedClean)
-    // Core.handledToday counts auto-answered questions from today only (excludes yesterday, user-answered, and undone auto answers)
-    let startOfToday = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3600)
-    let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: startOfToday) ?? startOfToday.addingTimeInterval(-86400)
-    var qAutoToday = Question(text: "Auto today?", options: ["Yes"], ping: true, ts: startOfToday, key: "h1"); qAutoToday.auto = "Yes"
+    do {
+        var now = Date(timeIntervalSince1970: 3_000_000)
+        var scheduled: [() -> Void] = []
+        var delivered: [UNNotificationRequest] = []
+        let coord = BannerCategoryCoordinator(
+            load: { done in done([], []) },
+            save: { _ in },
+            now: { now },
+            schedule: { _, work in scheduled.append(work) }
+        )
+        coord.install()
+        main.bannerCoordinator = coord
+        main.bannerSink = { delivered.append($0) }
+        defer { main.bannerCoordinator = nil; main.bannerSink = nil }
+
+        main.ping(#"{"text": "Use it?\nOptions: Yes | No", "key": "ws-n", "record": "r9", "ws": ["ws-n"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        main.ping(#"{"interrupt": "r9", "why": "blocking", "stuck": 2}"#)
+        let firstAnswers = main.lastBanner?["answers"] as? [String]
+        let firstCatID = BannerCategory.id(["Yes", "No"])
+        // Superseding interrupt on the same workspace key invalidates the first delayed post so only the newer reminder delivers
+        main.ping(#"{"interrupt": "r9", "why": "reminder", "stuck": 3}"#)
+        let reminderAnswers = main.lastBanner?["answers"] as? [String]
+        for work in scheduled { work() }
+        scheduled.removeAll()
+        let supersededDeliveredOnce = delivered.count == 1
+            && delivered[0].content.subtitle == "Still waiting: 3 workspaces are stuck behind this"
+            && main.pendingBannerCount == 0
+        // Retracting a pending banner before its delayed callback fires cancels delivery even while the question stays waiting
+        delivered.removeAll()
+        main.ping(#"{"text": "Keep cache?\nOptions: Keep | Clear", "key": "ws-k", "record": "r10", "ws": ["ws-k"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        main.ping(#"{"interrupt": "r10", "why": "blocking", "stuck": 2}"#)
+        main.retractBanners(["ws-k"])
+        for work in scheduled { work() }
+        scheduled.removeAll()
+        let retractedDropped = delivered.isEmpty && main.waiting.contains(where: { $0.key == "ws-k" }) && main.pendingBannerCount == 0
+        // Identifier-less notification (id == nil, e.g. failed chat turn): retractChatBanners cancels its delayed post too
+        delivered.removeAll()
+        main.notify(title: "Greenlight", body: "Turn failed", subtitle: nil, reply: true, id: nil, questionID: nil, freeform: true, pingKind: "chat")
+        main.retractChatBanners()
+        for work in scheduled { work() }
+        scheduled.removeAll()
+        let anonRetracted = delivered.isEmpty && main.pendingBannerCount == 0
+        // Real Core.notify forwards waiting questions' live category IDs so pruning never evicts ws-n's ["Yes", "No"] category
+        for i in 0..<(BannerCategoryCoordinator.maxCategories + 5) {
+            now = now.addingTimeInterval(1.0)
+            main.ping(#"{"text": "Q\#(i)?\nOptions: A\#(i) | B\#(i)", "key": "ws-burst-\#(i)", "record": "rb\#(i)", "ws": ["ws-burst-\#(i)"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+            main.ping(#"{"interrupt": "rb\#(i)", "why": "blocking", "stuck": 1}"#)
+            for work in scheduled { work() }
+            scheduled.removeAll()
+            main.ping(#"{"resolve_record": "rb\#(i)", "answered": true}"#)
+        }
+        let liveRetained = coord.knownIDs.contains(firstCatID) && main.pendingBannerCount == 0
+        check("notification answers: carries answers and real notify path cancels on supersede/retract (incl. id == nil) and retains live categories",
+              firstAnswers == ["Yes", "No"] && reminderAnswers == ["Yes", "No"]
+              && supersededDeliveredOnce && retractedDropped && anonRetracted && liveRetained)
+    }
+    // Core.handledToday counts today's auto-answered questions only (excludes yesterday and user-answered questions)
+    let todayOneAM = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3600)
+    let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: todayOneAM) ?? todayOneAM.addingTimeInterval(-86400)
+    var qAutoToday = Question(text: "Auto today?", options: ["Yes"], ping: true, ts: todayOneAM, key: "h1"); qAutoToday.auto = "Yes"
     var qAutoYest = Question(text: "Auto yesterday?", options: ["Yes"], ping: true, ts: yesterday, key: "h2"); qAutoYest.auto = "Yes"
-    var qUserToday = Question(text: "User today?", options: ["Yes"], ping: true, ts: startOfToday, key: "h3"); qUserToday.answer = "Yes"
-    var qUndoneToday = Question(text: "Undone today?", options: ["Yes"], ping: true, ts: startOfToday, key: "h4"); qUndoneToday.auto = "Yes"; qUndoneToday.auto = nil
-    main.questions = [qAutoToday, qAutoYest, qUserToday, qUndoneToday]
+    var qUserToday = Question(text: "User today?", options: ["Yes"], ping: true, ts: todayOneAM, key: "h3"); qUserToday.answer = "Yes"
+    main.questions = [qAutoToday, qAutoYest, qUserToday]
     check("handledToday: counts today's auto-handled questions only", main.handledToday == 1)
     main.questions = []
 
