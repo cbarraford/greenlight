@@ -334,10 +334,7 @@ def _apply_gl_subfetches(
             and bmr.get("state") == "opened" and bmr.get("iid") is not None
         ]
         mr["_blocked_by"] = [bmr["iid"] for bmr in open_blocks]
-        mr["_blocked_by_refs"] = [
-            [proj, bmr["iid"]] for bmr in open_blocks
-            if (proj := _blocker_project(bmr, mr, project))
-        ]
+        mr["_blocked_by_refs"] = [[_blocker_project(bmr, mr, project), bmr["iid"]] for bmr in open_blocks]  # "": another project, not said which
 
 
 def mr_details(project: str, iid: Any, forge: str = "gitlab", *, gl: Any) -> dict[str, Any]:

@@ -438,6 +438,7 @@ def test_gitlab_cross_project_blocker_matches_only_its_project(tmp_path, monkeyp
     greenlight.scan(save=True)
     saved = {r["id"]: r for r in json.loads((tmp_path / "last.json").read_text())["rows"]}
     assert saved["w2"]["mr"]["blocked_by"] == [["acme/other", 1]]
+    assert saved["w2"]["next"]["action"] == "waiting on acme/other!1 to merge first"
     # Same-project !1 (acme/widgets) must NOT match a blocker from acme/other!1
     decisions.asked("Merge !1 now?\nOptions: Merge | Hold", "ping", key="w1", ws=["ws1"], kind="merge")
     assert attention.check(NOW) == []
@@ -455,6 +456,19 @@ def test_gitlab_cross_project_blocker_matches_only_its_project(tmp_path, monkeyp
         {"forge": "gitlab", "project": "acme/widgets"},
         _gl_mr(2) | {"_blocked_by": [1], "_discussions": [], "_approved_by": []},
     )
+
+
+def test_gitlab_blocker_in_a_project_it_doesnt_name_isnt_shown_as_this_ones(tmp_path, monkeypatch):
+    _setup_gitlab_scan(tmp_path, monkeypatch, {2: _gl_mr(2, project_id=42, detailed_merge_status="merge_request_blocked")})
+    orig_gl = greenlight.gl
+    monkeypatch.setattr(greenlight, "gl", lambda path: [
+        {"blocking_merge_request": {"iid": 1, "state": "opened", "project_id": 999}},
+        {"blocking_merge_request": {"iid": 3, "state": "opened", "project_id": 42}},
+    ] if path.endswith("/merge_requests/2/blocks") else orig_gl(path))
+    greenlight.scan(save=True)
+    saved = next(r for r in json.loads((tmp_path / "last.json").read_text())["rows"] if r["id"] == "w2")
+    assert saved["next"]["action"] == "waiting on !1 in another project, !3 to merge first"
+    assert saved["mr"]["blocked_by"] == [["acme/widgets", 3]]
 
 
 def test_one_forge_expired_login_interrupts_when_all_listings_fail(tmp_path, monkeypatch):
@@ -560,12 +574,23 @@ def test_outage_ping_transitions_legacy_answered_and_downgraded(tmp_path, monkey
     fail[0] = "auth"
     with pytest.raises(RuntimeError):
         greenlight.scan(save=True)
+    auth_rec = next(r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down")
+    assert "glab auth login" in auth_rec["question"]
     fail[0] = "network"
     with pytest.raises(RuntimeError):
         greenlight.scan(save=True)
     open_after = [r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down"]
     assert len(open_after) == 1 and open_after[0].get("outage_class") == "network"
     assert attention.check(NOW + 180) == []
+    # and says so, without a second banner: the app swaps its card for the new one, which its answer then names
+    asks = [e for e in greenlight.outbox_events() if e.get("text")]
+    assert open_after[0]["question"] == "GitLab unreachable: check your connection, then ↻."
+    assert (asks[-2]["record"], asks[-2]["delivery"]) == (auth_rec["id"], "banner")
+    assert (asks[-1]["record"], asks[-1]["delivery"]) == (open_after[0]["id"], "desk")
+    assert "auth login" not in asks[-1]["text"]
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    assert len([e for e in greenlight.outbox_events() if e.get("text")]) == len(asks)  # said once
 
 
 def test_forge_outage_respects_other_forge_progress_and_non_auth_pings(host):

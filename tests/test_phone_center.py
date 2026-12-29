@@ -512,6 +512,17 @@ def test_a_note_that_cant_be_kept_doesnt_type_a_message_twice(agent, monkeypatch
     assert phone_center.tell(WS, doc) == phone_center.tell(WS, doc) == {"did": "sent"} and agent["typed"] == [("hello", True)]
 
 
+def test_a_workspace_without_a_path_still_has_a_page(agent, monkeypatch):
+    bare = {k: v for k, v in SHOP.items() if k != "path"}
+    monkeypatch.setattr(phone_loft, "board", lambda: {"pucks": [bare], "scanned": 5})
+    monkeypatch.setattr(phone_center, "last_said", lambda path: pytest.fail("no path, so no transcript is its own"))
+    ws = phone_loft.ws_id(bare)
+    page = phone_center.workspace(ws)
+    assert (page["name"], page["said"], page["ask"], page["terminal"]) == ("cache", "", None, False)
+    assert phone_center.terminal(ws) is None
+    assert phone_center.tell(ws, {"id": "no-path", "seen": None, "text": "hello"})["did"] == "gone"
+
+
 def test_no_agent_and_no_workspace_say_so(agent, monkeypatch):
     monkeypatch.setattr(pane_ask, "waiting_term", lambda *a, **k: "no terminal found")
     assert say(None, text="hi") == {"did": "gone", "why": "No agent is open in this workspace."}
