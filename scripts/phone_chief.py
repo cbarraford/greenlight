@@ -309,15 +309,21 @@ def _tab_state(tab: dict[str, Any]) -> dict[str, Any]:
 def thread(tab_id: str | None = None) -> dict[str, Any]:
     if tab_id is not None and not chat_tabs.valid_id(tab_id):
         raise ValueError("Unknown tab id.")
+    for _ in range(3):
+        tabs, sel, seq, rev = chat_tabs.state()
+        active_tab = next((t for t in tabs if tab_id is not None and t["id"] == tab_id), tabs[0])
+        tid = str(active_tab["id"])
+        with _locked_thread(None, tid, require_tab=True) as (doc, _a, _k):
+            if doc is None:
+                continue  # tab closed between state() and tab_lock: retry against surviving tabs without recreating its dir
+            msgs = [_shown(m, tid) for m in doc["messages"]]
+            active_summary = _tab_summary(active_tab, doc)
+        # Summarize other tabs AFTER releasing tid's lock so concurrent refreshes on different tabs never AB-BA deadlock.
+        tab_list = [active_summary if t["id"] == tid else _tab_state(t) for t in tabs]
+        return {"tab": tid, "tabs": tab_list, "tabs_rev": rev, "selected": sel, "select_seq": seq, "messages": msgs}
     tabs, sel, seq, rev = chat_tabs.state()
-    active_tab = next((t for t in tabs if tab_id is not None and t["id"] == tab_id), tabs[0])
-    tid = str(active_tab["id"])
-    with _thread(tid) as doc:
-        msgs = [_shown(m, tid) for m in doc["messages"]]
-        active_summary = _tab_summary(active_tab, doc)
-    # Summarize other tabs AFTER releasing tid's lock so concurrent refreshes on different tabs never AB-BA deadlock.
-    tab_list = [active_summary if t["id"] == tid else _tab_state(t) for t in tabs]
-    return {"tab": tid, "tabs": tab_list, "tabs_rev": rev, "selected": sel, "select_seq": seq, "messages": msgs}
+    tid = str(tabs[0]["id"])
+    return {"tab": tid, "tabs": [_tab_state(t) for t in tabs], "tabs_rev": rev, "selected": sel, "select_seq": seq, "messages": []}
 
 
 def waiting_all() -> list[str]:
@@ -451,7 +457,9 @@ def _tidied(tab_id: str = chat_tabs.MAIN_ID) -> None:
     """Give the runner of a reply that's in the moment it needs to go. Not under the lock: reading and Stop don't wait for this."""
     if not (folder(tab_id) / "thread.json").exists():
         return
-    with _thread(tab_id) as doc:
+    with _thread_existing(tab_id) as doc:
+        if doc is None:
+            return
         turns = [m for m in doc["messages"][-3:] if m.get("turn")]
     end = time.monotonic() + TIDY_SECS
     while all(m.get("reply") for m in turns) and any(_is_alive(m["turn"], tab_id) for m in turns) and time.monotonic() < end:
@@ -783,10 +791,12 @@ def clear(*, by: str = "", paired: PairedLock | None = None, tab_id: str | None 
 def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None, tab_id: str = chat_tabs.MAIN_ID,
            pinned: bool = False) -> bool | None:
     """Whether an answer sent before got to a model. None: not known yet. One that didn't is forgotten, to be sent again.
-    When `pinned=True` and `tab_id` was closed + deleted, returns True under tab_lock without recreating its directory."""
-    with _locked_thread(paired, tab_id, existing_only=pinned) as (doc, _active, known):
+    Uses `existing_only=True` so checking a tab never recreates a deleted directory."""
+    with _locked_thread(paired, tab_id, existing_only=True) as (doc, _active, known):
         if doc is None:
-            return not chat_tabs.has_tab(tab_id)
+            if not chat_tabs.has_tab(tab_id):
+                return True if pinned else None  # pinned tab closed after dispatch -> sent; unpinned closed before -> retry next tick
+            return False
         m: dict[str, Any] = next((m for m in doc["messages"] if m["id"] == mid), {})
         if not m.get("turn"):
             if mid in doc["stopped_untaken"] and _author_revoked(by, known):

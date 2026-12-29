@@ -314,20 +314,25 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
           xhFollowQ?.host == "devbox" && xhFollowQ?.originHost == "local" && xhFollowQ?.tabID == "tab-3"
           && keptAfterDevboxSync && r1.activeTabID == "tab-3" && r1.msgs.last?.text == "Tagged on devbox.")
 
-    // Multi-tab cross-host switchProject clears all distinct (host, tab) pairs (B5)
+    // Multi-tab cross-host switchProject clears prevChatHost:prevTab and targetHost:activeTab,
+    // without wiping an unrelated host's Main conversation (Claude #3, Codex #4)
     let r5 = Core(session: 0, executor: mockExec)
     r5.chatHost = "devbox"
     r5.tabs = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-2", title: "Work", created: 1, updated: 1)]
     r5.hostTabs["devbox"] = r5.tabs
     r5.hostTabs["local"] = [ChatTabInfo.mainDefault()]
+    r5.hostTabs["gamma"] = [ChatTabInfo.mainDefault()]
     r5.switchTab(to: "tab-2")
     r5.send("Cross-host ping running on local", on: "local")
     let callsBeforeSP = mockExec.runCalls.count
-    r5.switchProject(to: "local", label: "mac")
+    r5.switchProject(to: "gamma", label: "gamma-proj")
     let newCalls = mockExec.runCalls[callsBeforeSP...].filter { $0.cmd.contains("chat.py new") }
-    check("cross-host switchProject clears prevChatHost:prevTab, prevRunHost, and targetHost:activeTab",
-          newCalls.contains(where: { $0.host == "devbox" && $0.cmd.contains("tab-2") })
-          && newCalls.contains(where: { $0.host == "local" }))
+    let stopCalls = mockExec.runCalls[callsBeforeSP...].filter { $0.cmd.contains("chat.py stop") }
+    check("cross-host switchProject stops unrelated host run without wiping its Main conversation",
+          stopCalls.contains(where: { $0.host == "local" })
+          && !newCalls.contains(where: { $0.host == "local" })
+          && newCalls.contains(where: { $0.host == "devbox" && $0.cmd.contains("tab-2") })
+          && newCalls.contains(where: { $0.host == "gamma" }))
 
     // Background [chat: reset] invokes clearBackgroundTab cleanly (B7)
     r1.switchTab(to: "tab-3")
@@ -416,6 +421,111 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     check("migrateLegacyMain preserves existing Main transcript on first syncChatHost to another host",
           rMig.msgs.contains(where: { $0.text == "Legacy answer" }))
     try? FileManager.default.removeItem(at: migURL)
+
+    // 4c. Re-review Round 2 Mac regressions:
+    // - Closing Main in a secondary Center window runs chat.py stop & new (Claude #1)
+    let secMainExec = ChatTabsExec()
+    let secWin = Core(session: 7, executor: secMainExec)
+    secWin.addTab(title: "Keep")
+    secWin.switchTab(to: "main")
+    let callsBeforeCloseMain = secMainExec.runCalls.count
+    secWin.closeTab("main")
+    let closeMainCalls = secMainExec.runCalls[callsBeforeCloseMain...]
+    check("closing Main in secondary Center window runs chat.py stop and new",
+          secWin.tabs.map(\.id) == ["tab-1"] && secWin.activeTabID == "tab-1"
+          && closeMainCalls.contains(where: { $0.cmd.contains("chat.py stop") && $0.cmd.contains("chat.py new") && !$0.cmd.contains("rm -rf") }))
+
+    // - Restoring secondary window with closed Main and 12 non-Main tabs preserves all 12 without resurrecting Main (Claude #2, Codex #2)
+    let twelveNonMain = (1...ChatTabInfo.maxTabs).map { n in
+        ChatTabInfo(id: "tab-\(n)", title: "T\(n)", created: Double(n), updated: Double(n))
+    }
+    let secTwelve = Core(session: 8, executor: secMainExec)
+    secTwelve.restoreSecondaryTabs(twelveNonMain, nextTab: 13, active: "tab-12")
+    check("restoreSecondaryTabs preserves 12 non-Main tabs without resurrecting Main or dropping tab-12",
+          secTwelve.tabs.count == ChatTabInfo.maxTabs && !secTwelve.tabs.contains(where: { $0.id == "main" })
+          && secTwelve.activeTabID == "tab-12" && secTwelve.localNextTab == 13)
+
+    // - Background send auto-titles destOrigin's tab without corrupting chatHost's tabs or hostTabs (Codex #3, Agy #1)
+    let bgTitleExec = ChatTabsExec()
+    let bgTitleCore = Core(session: 0, executor: bgTitleExec)
+    bgTitleCore.chatHost = "hostb"
+    bgTitleCore.tabs = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-1", title: "Tab 2", created: 1, updated: 1)]
+    bgTitleCore.hostTabs["hostb"] = bgTitleCore.tabs
+    bgTitleCore.hostTabs["hosta"] = [
+        ChatTabInfo.mainDefault(),
+        ChatTabInfo(id: "tab-1", title: "Tab 2", created: 1, updated: 1),
+        ChatTabInfo(id: "tab-9", title: "HostA Extra", created: 2, updated: 2),
+    ]
+    bgTitleCore.send("HostA first message", shown: "HostA first message", tab: "tab-1", origin: "hosta")
+    check("background send auto-titles hostA tab-1 without mutating hostB visible tabs or overwriting hostTabs[hostA]",
+          bgTitleCore.tabs.first(where: { $0.id == "tab-1" })?.title == "Tab 2"
+          && bgTitleCore.hostTabs["hosta"]?.first(where: { $0.id == "tab-1" })?.title == "HostA first message"
+          && bgTitleCore.hostTabs["hosta"]?.map(\.id) == ["main", "tab-1", "tab-9"])
+
+    // - Real DwimStore.dwim() direct launch switched during grace delivers result to originating tab, AND closed-tab fallback never resurrects closed tab (Claude #4/#5, Codex #5/#6)
+    final class DwimTabExec: RemoteExecutor {
+        var planHandler: ((String, @escaping (RPCResult) -> Void) -> Void)?
+        var applyHandler: ((@escaping (RPCResult) -> Void) -> Void)?
+        var chatSends = 0
+        @discardableResult
+        func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+            if remote.contains("dwim.py plan") { planHandler?(stdin, onFinish); return Process() }
+            if remote.contains("dwim.py apply") { applyHandler?(onFinish); return Process() }
+            onFinish(RPCResult(stdout: "{}", stderrTail: "", exitCode: 0))
+            return Process()
+        }
+        @discardableResult
+        func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                    onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                    onFinish: @escaping (RPCResult) -> Void) -> Process {
+            if remote.contains("chat.py send") { chatSends += 1 }
+            return Process()
+        }
+    }
+    let dwimExec = DwimTabExec()
+    let dwimCore = Core(session: 9, executor: dwimExec)
+    dwimCore.addTab(title: "DwimTab")  // activeTabID = tab-1
+    let origGrace = DwimStore.launchGrace
+    DwimStore.launchGrace = 0.05
+    defer { DwimStore.launchGrace = origGrace }
+    dwimExec.planHandler = { _, done in
+        done(RPCResult(stdout: #"{"route":"direct","verb":"launch","launch":true,"toast":"Launched ws-1","actions":[{"verb":"launch"}]}"#, stderrTail: "", exitCode: 0))
+    }
+    dwimExec.applyHandler = { done in
+        done(RPCResult(stdout: #"{"done":["ws-1"],"errors":[],"unchanged":[]}"#, stderrTail: "", exitCode: 0))
+    }
+    dwimCore.dwim("start ws-1", source: "chat") { _ in }
+    dwimCore.switchTab(to: "main")  // switch away during launch grace
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    check("DWIM delayed launch after tab switch delivers completion note to originating tab-1, not active main",
+          !dwimCore.msgs.contains(where: { $0.text.contains("Launched ws-1") })
+          && dwimCore.tabStates[dwimCore.tabStateKey("tab-1", on: dwimCore.chatHost)]?.msgs.contains(where: { $0.text.contains("Launched ws-1") }) == true)
+    // Delayed DWIM fallback after originating tab closes must NOT send into or resurrect closed tab
+    dwimCore.addTab(title: "ClosingDwim")  // activeTabID = tab-2
+    var deferredPlan: ((RPCResult) -> Void)?
+    dwimExec.planHandler = { _, done in deferredPlan = done }
+    dwimCore.input = "park ws-1"
+    dwimCore.submit()
+    dwimCore.closeTab("tab-2")
+    deferredPlan?(RPCResult(stdout: #"{"route":"chief","why":"ambiguous"}"#, stderrTail: "", exitCode: 0))
+    check("delayed DWIM fallback after originating tab closes does not send into or resurrect closed tab",
+          dwimExec.chatSends == 0 && dwimCore.tabStates[dwimCore.tabStateKey("tab-2", on: dwimCore.chatHost)] == nil)
+
+    // - resumeTurn() removes legacy pendingKey/lostKey when chatHost != host and prunes remapped invalid-tab map entries (Agy #2, Claude Nit 3)
+    let rLeak = Core(session: 0, executor: mockExec)
+    rLeak.chatHost = "other-host"
+    let legID = String(repeating: "c", count: 32)
+    let badMapID = String(repeating: "d", count: 32)
+    ud.set(["id": legID, "question": "Legacy main", "host": host], forKey: rLeak.lostKey)
+    ud.set(["host-bad:../bad": ["id": badMapID, "question": "Bad tab", "tab": "../bad", "origin": "host-bad", "host": "host-bad"]], forKey: rLeak.pendingTurnsKey)
+    rLeak.resumeTurn()
+    let leakedMap = ud.dictionary(forKey: rLeak.pendingTurnsKey) as? [String: [String: Any]]
+    check("resumeTurn clears legacy lostKey when chatHost != host and prunes remapped invalid-tab map entries",
+          ud.dictionary(forKey: rLeak.lostKey) == nil && leakedMap?["host-bad:../bad"] == nil)
+    ud.removeObject(forKey: rLeak.pendingKey)
+    ud.removeObject(forKey: rLeak.lostKey)
+    ud.removeObject(forKey: rLeak.pendingTurnsKey)
+    ud.removeObject(forKey: rLeak.lostTurnsKey)
 
     // 5. Live voice tab switch protocol payloads + tabSwitchGen guard against delayed hand-offs
     let openAISwitch = LiveAPI.openAI.switchTab("deleg_123", "Deploy check")

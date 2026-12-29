@@ -716,6 +716,9 @@ def _relay(srv: Server) -> None:
     while not srv.stopped.wait(pause):
         try:
             chat_tabs.sweep_orphans()
+        except Exception as e:  # noqa: BLE001 - orphan cleanup must never block relaying answers
+            diag.event("phone", op="sweep_orphans", **diag.failure(e))
+        try:
             phone_chief.relay(_paired_lock)
             pause = RELAY_SECS
         except Exception as e:  # noqa: BLE001 - it must not end the thread

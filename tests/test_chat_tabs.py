@@ -440,6 +440,8 @@ def test_re_review_1_deadlock_recovery_concurrent_close_and_no_resurrect(srv, ch
     added = chat_tabs.add(title="After Corrupt")
     assert added["ok"] is True and added["rev"] > rec_rev
     surv_id = added["tab"]["id"]
+    # Step 2 recovered live tab t1 from disk; close t1 first so exactly 2 tabs remain for the concurrent-close check
+    assert chat_tabs.close(t1)["ok"] is True
 
     # 3. Concurrent close of last 2 tabs serializes: surviving tab's turn is NOT stopped
     stop_calls: list[str] = []
@@ -487,3 +489,83 @@ def test_re_review_1_deadlock_recovery_concurrent_close_and_no_resurrect(srv, ch
     assert not phone_chief.folder(gone_id).exists(), "pinned relay resurrected closed tab directory"
     rec_gone = next(r for r in decisions.load() if r["id"] == "rel-gone")
     assert rec_gone["chief"]["state"] == "sent" and "chief_tab" not in rec_gone
+
+
+def test_re_review_2_recovery_preserves_live_tabs_and_relay_isolation(srv, chief, home, monkeypatch):  # noqa: F811
+    """Regression suite for Re-review Round 2 host findings:
+    - Corrupt registry recovery recovers live non-.closed tab dirs instead of discarding them
+    - Malformed non-dict JSON in .closed turn.active never breaks _runner_alive_in/sweep_orphans
+    - sweep_orphans failure in phone_api._relay never prevents phone_chief.relay from running
+    - 13-digit epoch-ms tabs_rev works over HTTP /v1/chief/turns/<id>
+    - Unpinned _heard() on a closed tab returns None without recreating its deleted directory
+    """
+    import phone_api  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    # 1. Corrupt recovery recovers live non-.closed tab dirs and skips .closed dirs
+    live_id = chat_tabs.add(title="Live Work")["tab"]["id"]
+    closed_id = chat_tabs.add(title="Closed Work")["tab"]["id"]
+    chat_tabs.mac_dir(live_id).mkdir(parents=True, exist_ok=True)
+    (chat_tabs.mac_dir(live_id) / "sentinel.txt").write_text("keep", encoding="utf-8")
+    chat_tabs.mac_dir(closed_id).mkdir(parents=True, exist_ok=True)
+    (chat_tabs.mac_dir(closed_id) / ".closed").touch()
+    # Put non-dict JSON in closed_id's turn.active to test _runner_alive_in resilience
+    (chat_tabs.mac_dir(closed_id) / "turn.active").write_text("[]", encoding="utf-8")
+    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
+    tabs_after, _, rec_seq, rec_rev = chat_tabs.state()
+    ids_after = [t["id"] for t in tabs_after]
+    assert "main" in ids_after and live_id in ids_after and closed_id not in ids_after
+    assert rec_rev > 1_000_000_000 and rec_seq > 1_000_000_000
+    assert chat_tabs._runner_alive_in(chat_tabs.mac_dir(closed_id)) is False
+    chat_tabs.sweep_orphans()
+    assert not chat_tabs.mac_dir(closed_id).exists()
+
+    # 2. HTTP /v1/chief/turns/<id>?tabs_rev=<13-digit> accepts epoch-ms tabs_rev and wakes on change
+    tok = paired(srv, name="PhoneRev13")
+    assert call(srv, "POST", "/v1/chief/send", {"id": "msg-rev13", "text": "please wait rev13", "tab": live_id}, tok).code == 200
+    deadline = time.monotonic() + 10
+    turn_id = ""
+    while time.monotonic() < deadline:
+        msgs = _chief_get(srv, tok, tab=live_id).doc["messages"]
+        if msgs and msgs[-1].get("reply"):
+            turn_id = msgs[-1]["reply"]["turn"]
+            break
+        time.sleep(0.05)
+    assert turn_id
+    big_rev = chat_tabs.rev()
+    assert len(str(big_rev)) >= 10
+    box: list[object] = []
+    t = threading.Thread(target=lambda: box.append(call(srv, "GET", f"/v1/chief/turns/{turn_id}?after=999&tab={live_id}&tabs_rev={big_rev}", token=tok)))
+    t.start()
+    time.sleep(0.2)
+    assert chat_tabs.select("main")["ok"] is True
+    t.join(timeout=5)
+    assert not t.is_alive() and box and box[0].code == 200 and box[0].doc["tabs_rev"] > big_rev
+    assert call(srv, "POST", "/v1/chief/stop", {"tab": live_id}, tok).code == 200
+
+    # 3. _relay loop isolates sweep_orphans failure so phone_chief.relay still runs
+    relayed: list[bool] = []
+    orig_relay_secs = phone_api.RELAY_SECS
+
+    def boom() -> None:
+        raise RuntimeError("corrupt orphan")
+
+    def fake_relay(_pl) -> None:
+        relayed.append(True)
+        srv.stopped.set()
+
+    with monkeypatch.context() as mc:
+        mc.setattr(phone_api, "RELAY_SECS", 0.01)
+        mc.setattr(chat_tabs, "sweep_orphans", boom)
+        mc.setattr(phone_chief, "relay", fake_relay)
+        srv.stopped.clear()
+        phone_api._relay(srv)
+        srv.stopped.clear()
+        mc.setattr(phone_api, "RELAY_SECS", orig_relay_secs)
+    assert relayed == [True]
+
+    # 4. Unpinned _heard() on a closed tab returns None and never recreates its directory
+    assert chat_tabs.close(live_id)["ok"] is True
+    assert not phone_chief.folder(live_id).exists()
+    assert phone_chief._heard("answer-x-1", tab_id=live_id, pinned=False) is None
+    assert not phone_chief.folder(live_id).exists()
