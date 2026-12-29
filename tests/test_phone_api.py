@@ -240,6 +240,7 @@ def test_a_late_no_leaves_a_phone_allowed_meanwhile(srv, monkeypatch):
 
 def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
     old = paired(srv)
+    was = device()["id"]
     asked = []
     srv.confirm = lambda *a: asked.append(a)
     again = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, old)
@@ -248,6 +249,7 @@ def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
     assert call(srv, "DELETE", "/v1/device", token=old).code == 200
     third = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"}, again.doc["token"])
     assert call(srv, "GET", "/v1/host", token=third.doc["token"]).code == 200 and not asked
+    assert {was, again.doc["device"], third.doc["device"]} <= phone_api._paired()  # an answer given before still counts
     old = third.doc["token"]
     waiting = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "B"}).doc["token"]
     for held in (waiting, "made-up", ""):
@@ -258,9 +260,14 @@ def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
     assert call(srv, "GET", "/v1/host", token=got.doc["token"]).code == 403
 
 
-def test_the_allow_command_lets_a_phone_in(srv, home, capsys):
+def test_the_allow_command_lets_a_phone_in(srv, home, monkeypatch, capsys):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
     assert phone_api.main(["devices"]) == 0 and "not allowed yet" in capsys.readouterr().out
+    monkeypatch.setenv(phone_api.phone_origin.ENV, "phone")
+    for argv in (["allow", r.doc["device"]], ["pair"]):
+        with pytest.raises(SystemExit, match="your Mac"):
+            phone_api.main(argv)
+    monkeypatch.delenv(phone_api.phone_origin.ENV)
     assert phone_api.main(["allow", "nope"]) == 1 and phone_api.main(["allow", r.doc["device"]]) == 0
     assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 200
 

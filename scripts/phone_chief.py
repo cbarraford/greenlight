@@ -10,11 +10,12 @@ import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Container, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -103,7 +104,7 @@ def _unspent(doc: dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def _thread() -> Iterator[dict[str, Any]]:
-    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, about?, turn?, reply?, lost?, decided?, why?, stopped?, denied?}],
+    """thread.json, under its lock and written back: {"messages": [{id, kind, text, at, by?, about?, turn?, reply?, lost?, decided?, why?, stopped?, denied?}],
     "ids": [...], "denied": [...]}. A message being started holds the lock, so one still `starting` here was cut off by a restart."""
     folder().mkdir(mode=0o700, parents=True, exist_ok=True)
     f = folder() / "thread.json"
@@ -137,9 +138,11 @@ def _alive(tid: str) -> bool:
     """chat.runner_alive, for this folder: chat.py fixes its own when it's imported."""
     try:
         rec = json.loads(_log(tid).with_suffix(".json").read_text())
+        pid = int(rec["pid"])
         if rec.get("birth"):
-            return bool(auto.process_start(int(rec["pid"])) == rec["birth"])
-        return state_io.pid_alive(int(rec["pid"]))
+            cur = auto.process_start(pid)
+            return state_io.pid_alive(pid) if cur is None else cur == rec["birth"]
+        return state_io.pid_alive(pid)
     except (OSError, ValueError, KeyError, TypeError):
         with contextlib.suppress(OSError):
             return time.time() - _log(tid).stat().st_mtime < START_GRACE
@@ -314,6 +317,8 @@ def _start(doc: dict[str, Any], m: dict[str, Any], body: str, args: list[str]) -
 
 def _tidied() -> None:
     """Give the runner of a reply that's in the moment it needs to go. Not under the lock: reading and Stop don't wait for this."""
+    if not (folder() / "thread.json").exists():
+        return
     with _thread() as doc:
         turns = [m for m in doc["messages"][-3:] if m.get("turn")]
     end = time.monotonic() + TIDY_SECS
@@ -337,15 +342,43 @@ def _asking(doc: dict[str, Any]) -> bool:
         return False
 
 
-def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None) -> dict[str, Any]:
-    """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent."""
+@contextlib.contextmanager
+def _paired_view(paired: Container[str] | Callable[[], Any]) -> Iterator[Container[str]]:
+    val = paired() if callable(paired) else paired
+    if isinstance(val, contextlib.AbstractContextManager):
+        with val as active:
+            yield active
+    else:
+        yield val
+
+
+@contextlib.contextmanager
+def _authorized_thread(by: str, paired: Container[str] | Callable[[], Any] | None) -> Iterator[tuple[dict[str, Any], bool]]:
+    """Take phone.lock (SH) -> thread.lock (EX), verify `by` is paired, then release phone.lock while holding thread.lock."""
+    if paired is None:
+        with _thread() as doc:
+            yield doc, True
+        return
+    with contextlib.ExitStack() as thread_stack:
+        with _paired_view(paired) as active:
+            doc = thread_stack.enter_context(_thread())
+            ok = by in active
+        yield doc, ok
+
+
+def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None, by: str = "",
+         paired: Container[str] | Callable[[], Any] | None = None) -> dict[str, Any]:
+    """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent;
+    "revoked": `by` was unpaired before Chief could take it. `by`: the phone it's from, when `mid` doesn't start with it."""
     _tidied()
-    with _thread() as doc:
+    with _authorized_thread(by, paired) as (doc, ok):
         if mid in doc["ids"]:
             return {"did": "sent"}
+        if not ok:
+            return {"did": "revoked"}
         if _running(doc) or kind == "answer" and _asking(doc):
             return dict(BUSY)
-        return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {})}, body if body is not None else text, [])
+        return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})}, body if body is not None else text, [])
 
 
 def decide(mid: str, asked: str, ids: list[str], yes: bool) -> dict[str, Any]:
@@ -388,15 +421,86 @@ def _quick(cmd: str) -> bool:
     return p.returncode == 0
 
 
-def stop(of: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Stop the last message's reply; with `of`, only if that message goes by one of these ids: another has come since, and isn't what was meant."""
+def _worker(doc: dict[str, Any]) -> str | None:
+    """The phone Chief is working for: the one that sent the last message, or allowed it, until its turn is over or was stopped.
+    One that never said whether it started (`lost`) may be going too."""
+    m = doc["messages"][-1] if doc["messages"] else {}
+    if not m or m.get("stopped") or m.get("reply") and not _alive(m["turn"]):
+        return None
+    if by := m.get("by"):
+        return str(by)
+    if m["kind"] != "answer":
+        return str(m["id"]).partition(":")[0]
+    for r in decisions.load():
+        if f"answer-{r.get('id')}-{r.get('answered_ns')}" == m["id"] and r.get("device"):
+            return str(r["device"])
+    return None
+
+
+def worker() -> str | None:
+    if not (folder() / "thread.lock").exists() and not (folder() / "thread.json").exists():
+        return None
+    with _thread() as doc:
+        return _worker(doc)
+
+
+def _cancelled(tid: str) -> bool:
+    try:
+        active = json.loads((folder() / "turn.active").read_text())
+        return active.get("turn") == tid and bool(active.get("cancelled"))
+    except (OSError, ValueError):
+        return False
+
+
+def _kill_booting(tid: str) -> bool:
+    """Signal a runner's own process group only after verifying pid, birth time, and group leader identity."""
+    try:
+        rec = json.loads(_log(tid).with_suffix(".json").read_text())
+        pid, birth = int(rec["pid"]), rec.get("birth")
+        if pid <= 0 or not birth:
+            return False
+        cur = auto.process_start(pid)
+        if cur is None:
+            return not state_io.pid_alive(pid)  # lookup failed while alive: fail closed so stop() retries
+        if cur != birth:
+            return True  # already exited (PID reused)
+        if os.getpgid(pid) != pid:
+            return False
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def _stop_turn(tid: str) -> bool:
+    """Ensure a runner that was still booting before chat.py wrote turn.active is stopped. False: still live and not cancelled."""
+    if not _alive(tid) or any(e.get("e") == "done" for e in _events(tid)) or _cancelled(tid):
+        return True
+    if not _events(tid):
+        killed = _kill_booting(tid)
+        if not _events(tid):
+            return killed
+    return _quick("stop")  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
+
+
+def stop(of: tuple[str, ...] = (), *, only: str | None = None) -> dict[str, Any]:
+    """Stop the last message's reply. `of`: only if that message goes by one of these ids. `only`: just what this phone started."""
     with _thread() as doc:  # held throughout, or this could stop a turn that started meanwhile
         if of and (not doc["messages"] or doc["messages"][-1]["id"] not in of):
             return {"did": "stopped"}
+        if only is not None and _worker(doc) != only:
+            return {"did": "stopped"}  # it ended by itself
         if not _quick("stop"):
             return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
         for m in doc["messages"][-1:]:
-            if m.get("turn") and not m.get("reply"):
+            running = bool(m.get("turn") and not m.get("reply"))
+            if running and not _stop_turn(m["turn"]):
+                return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
+            if only is not None:
+                m["stopped"] = "revoked"  # untaken answers from a revoked phone reopen instead of closing
+            elif running and m.get("stopped") != "revoked":
                 m["stopped"] = True  # relay doesn't try this one again
     return {"did": "stopped"}
 
@@ -410,7 +514,7 @@ def clear() -> dict[str, Any]:
         if not _quick("new"):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:
-            if m["kind"] == "answer" and not m.get("stopped") and m.get("reply") and not m["reply"]["took"]:
+            if m["kind"] == "answer" and m.get("stopped") is not True and m.get("reply") and not m["reply"]["took"]:
                 _forget(doc, m["id"])
         doc["messages"], doc["denied"] = [], []
     return {"did": "cleared"}
@@ -425,32 +529,54 @@ def _heard(mid: str) -> bool | None:
         if not m.get("turn"):
             return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
         r = m.get("reply") or read_turn(m["turn"])
-        if r["took"] or m.get("stopped"):
+        if r["took"] or m.get("stopped") is True:
             _tries.pop(mid, None)
             return True
-        if r["state"] == "running" or time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
+        if r["state"] == "running":
+            return None
+        if m.get("stopped") == "revoked":
+            _tries.pop(mid, None)
+            _forget(doc, mid)
+            return False
+        if time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
             return None
         _tries[mid] = _tries.get(mid, 0) + 1
         _forget(doc, mid)
         return False
 
 
-def relay() -> None:
-    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it."""
+def _reopen(x: dict[str, Any]) -> None:
+    x.update(answer=None, answered=None, answer_via=None, choice=None)
+    for k in ("answered_ns", "chief", "device", "picked"):
+        x.pop(k, None)
+
+
+def relay(paired: Container[str] | Callable[[], Any]) -> None:
+    """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it. One from
+    a phone that is no longer paired goes nowhere: its question is open again, unless Chief already heard it."""
     waiting = [r for r in decisions.load() if (r.get("chief") or {}).get("state") == "waiting"]
     if not waiting:
         return
     r = min(waiting, key=lambda r: r.get("answered_ns") or 0)
-    if r.get("answer") and not r.get("undone"):
+    live = bool(r.get("answer") and not r.get("undone"))
+    reopen = False
+    if live:
         mid = f"answer-{r['id']}-{r['answered_ns']}"
         heard = _heard(mid)
+        if heard is None:
+            return
         if heard is False:
             body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
-            if send(mid, r["answer"], kind="answer", about=r["question"], body=body)["did"] == "failed":
+            did = send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=str(r.get("device") or ""), paired=paired)["did"]
+            if did == "failed":
                 raise OSError("Chief couldn't be started")
-        if not heard:
-            return
+            if did != "revoked":
+                return
+            reopen = True
     with decisions.book() as recs:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
-                x["chief"] = {"state": "sent"}
+                if reopen:
+                    _reopen(x)
+                else:
+                    x["chief"] = {"state": "sent"}

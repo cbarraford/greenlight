@@ -49,6 +49,7 @@ import phone_center
 import phone_chief
 import phone_live
 import phone_loft
+import phone_origin
 import phone_push
 import phone_runway
 import update
@@ -72,6 +73,7 @@ WATCH_SECS = 15
 PUSH_SECS = 5
 RELAY_SECS = 2
 RELAY_RETRY = 30
+LET_GO_RETRY = 5
 UPDATED = 75  # the service's exit code for "start me again on the new code"; 0 is "turned off"
 UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
@@ -165,7 +167,7 @@ def redeem(code: str, name: str, now: float | None = None, held: str = "") -> di
         mine = _hash(held)
         old = next((d for d in doc["devices"] if hmac.compare_digest(str(d.get("hash") or ""), mine) and not d.get("pending")), None)
         doc["devices"].append({"id": device, "name": name, "hash": _hash(token), "paired": int(now), "seen": int(now)}
-                              | ({} if old else {"pending": True}))
+                              | ({"was": [old["id"], *old.get("was", [])]} if old else {"pending": True}))
     return {"device": device, "token": token, "name": name, "pending": not old}
 
 
@@ -176,6 +178,19 @@ def allow(device: str) -> bool:
         if d:
             d.pop("pending", None)
     return d is not None
+
+
+@contextlib.contextmanager
+def _paired_lock() -> Iterator[set[str]]:
+    """Paired phone ids while holding phone.lock (SH), so relay can take thread.lock before releasing it."""
+    with _devices() as doc:
+        yield {str(i) for d in doc["devices"] if not d.get("pending") for i in (d["id"], *d.get("was", []))}
+
+
+def _paired() -> set[str]:
+    """The phones whose answers count, by the ids they had before pairing again too: an answer may still be waiting for Chief."""
+    with _paired_lock() as ids:
+        return ids
 
 
 def _holder(token: str) -> dict[str, Any] | None:
@@ -200,6 +215,17 @@ def revoke(device: str, waiting: bool = False) -> bool:
         gone = len(kept) < len(doc["devices"])
         doc["devices"] = kept
     return gone
+
+
+def _let_go() -> bool:
+    """Stop what Chief is doing for a phone that isn't paired any more. False: it couldn't be stopped.
+    The two files are read one after the other, never one inside the other: phone_push.register locks them in the opposite order."""
+    device = phone_chief.worker()
+    if not device or device in _paired():
+        return True
+    did = phone_chief.stop(only=device)["did"]
+    diag.event("phone", op="let_go", did=did, name_h=diag.h(device))
+    return bool(did == "stopped")
 
 
 def _ask_here(device: str, name: str) -> None:
@@ -627,12 +653,25 @@ def _relay(srv: Server) -> None:
     pause: float = RELAY_SECS
     while not srv.stopped.wait(pause):
         try:
-            phone_chief.relay()
+            phone_chief.relay(_paired_lock)
             pause = RELAY_SECS
         except Exception as e:  # noqa: BLE001 - it must not end the thread
             if pause == RELAY_SECS:
                 diag.event("phone", op="relay", **diag.failure(e))
             pause = RELAY_RETRY
+
+
+def _watch_work(srv: Server) -> None:
+    """End a removed phone's work within seconds, however it went: unpaired there, revoked here, or its time was up. Apart from
+    _relay, which waits longer after a failure."""
+    pause: float = RELAY_SECS
+    while not srv.stopped.wait(pause):
+        try:
+            pause = RELAY_SECS if _let_go() else LET_GO_RETRY
+        except Exception as e:  # noqa: BLE001 - it must not end the thread
+            if pause == RELAY_SECS:
+                diag.event("phone", op="let_go", **diag.failure(e))
+            pause = LET_GO_RETRY
 
 
 def serve(service: bool = False) -> int:
@@ -652,6 +691,7 @@ def serve(service: bool = False) -> int:
     threading.Thread(target=_watch, args=(srv, service), daemon=True).start()
     threading.Thread(target=_push, args=(srv,), daemon=True).start()
     threading.Thread(target=_relay, args=(srv,), daemon=True).start()
+    threading.Thread(target=_watch_work, args=(srv,), daemon=True).start()
     diag.event("phone", op="serve", outcome="listening")
     print(f"Greenlight's phone server is listening on 127.0.0.1:{srv.server_address[1]}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):
@@ -861,6 +901,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("devices", "install", "push", "uninstall"):
         sub.add_parser(name)
     a = ap.parse_args(argv)
+    if a.cmd in ("allow", "pair"):
+        phone_origin.refuse()  # a phone can't let another one in
     try:
         if a.cmd == "allow":
             ok = allow(a.device)
@@ -876,7 +918,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if st["next"] else 0
         if a.cmd == "revoke":
             ok = revoke(a.device)
-            print("Revoked. Its next request is refused." if ok else "No paired phone has that id; see phone_api.py devices.")
+            if not _let_go():  # also when the server is off, and nothing else would
+                msg = "Revoked, but what Chief is doing for it couldn't be stopped. Run this again." if ok else \
+                    "No paired phone has that id, and what Chief is doing for an unpaired phone couldn't be stopped. Run this again."
+                print(msg, file=sys.stderr)
+                return 2
+            print("Revoked. Its next request is refused, and what Chief was doing for it has stopped." if ok else "No paired phone has that id; see phone_api.py devices.")
             return 0 if ok else 1
         return {"devices": _show_devices, "install": install, "push": lambda: phone_push.test(_devices), "uninstall": uninstall}[a.cmd]()
     except (ValueError, OSError, subprocess.SubprocessError) as e:
