@@ -838,6 +838,8 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let onlyOneVerifierOpen = mainC.waiting.count == 1 && mainC.waiting.first?.decisionID == "ver-copy-2"
     let rVer3 = Run("in-flight", on: host)  // started before qVer2 was answered
     let rVer3Reword = Run("in-flight-reword", on: host)  // also started before qVer2 was answered
+    let rVer3Approve = Run("in-flight-approve", on: host)  // and one that also waits for an approval
+    rVer3Approve.approvals = [Approval(id: "0123456789b0", tool: "Bash", what: "orca host list")]
     if let qVer2 = mainC.waiting.first { mainC.answer(qVer2, "Yes, fix the verifiers", send: false) }
     let verifierZeroOpen = mainC.waiting.isEmpty
     // Mid-turn answered repeat: exact repeat of qVer2 (same text, asking paragraph, and options) is suppressed with no reply banner; reworded repeat stays open
@@ -847,6 +849,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rVer3, ok: true,
                  text: exactVerText,
                  questionStatus: "saved", questionID: "ver-copy-3",
+                 supersededQuestionIDs: ["ver-copy-2"])
+    let midTurnSilent = mainC.lastBanner == nil && mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true
+    // The same repeat on a turn that needs an approval still banners, and that banner mustn't offer a reply to the answered question
+    mainC.finish(rVer3Approve, ok: true,
+                 text: exactVerText,
+                 questionStatus: "saved", questionID: "ver-copy-3a",
                  supersededQuestionIDs: ["ver-copy-2"])
     let midTurnNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     let midTurnSuppressed = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && midTurnNoReply
@@ -861,9 +869,16 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     mainC.finish(rVer4, ok: true,
                  text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
                  questionStatus: "already_answered", questionID: nil)
+    let backendSilent = mainC.lastBanner == nil && mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false
+    let rVer4Approve = Run("in-flight-backend-approve", on: host)
+    rVer4Approve.approvals = [Approval(id: "0123456789b1", tool: "Bash", what: "orca host list")]
+    mainC.finish(rVer4Approve, ok: true,
+                 text: "Still open: do you need those files back?\nOptions: Yes, try to recover | No, I don't need them",
+                 questionStatus: "already_answered", questionID: nil)
     let backendNoReply = mainC.lastBanner != nil && mainC.lastBanner?["freeform"] == nil && mainC.lastBanner?["questionID"] == nil
     ud.set(prevQuietMid, forKey: "quiet"); mainC.popoverShown = prevPopMid
     let backendAlreadyHandled = mainC.waiting.isEmpty && mainC.msgs.last?.options.isEmpty == true && mainC.msgs.last?.questionExpired == false && backendNoReply
+    check("quiet: a repeat of a question you already answered posts no banner", midTurnSilent && backendSilent)
     // Different options on the same prompt stay independently open (exact repeats only)
     mainC.questions = []
     mainC.finish(Run("relabel-1", on: host), ok: true, text: "Merge #10?\nOptions: Yes | No", questionStatus: "saved", questionID: "rl-1")
@@ -1783,6 +1798,42 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
               Core.bannersBlocked(.denied, .banner) && Core.bannersBlocked(.authorized, .none)
               && !Core.bannersBlocked(.authorized, .banner) && !Core.bannersBlocked(.notDetermined, .none)
               && shownOnAppear && clearedOnActive)
+        let copyValueSel = NSSelectorFromString("accessibilityValue")
+        func allText(_ node: AnyObject) -> [String] {
+            var out: [String] = []
+            if let st = node as? NSAccessibilityStaticText, let v = st.accessibilityValue(), !v.isEmpty {
+                out.append(v)
+            } else if let obj = node as? NSObject, obj.responds(to: copyValueSel),
+                      let v = obj.perform(copyValueSel)?.takeUnretainedValue() as? String, !v.isEmpty {
+                out.append(v)
+            }
+            if let l = node.accessibilityLabel?(), !l.isEmpty { out.append(l) }
+            if let t = node.accessibilityTitle?(), !t.isEmpty { out.append(t) }
+            for ch in (node.accessibilityChildren?() as? [AnyObject]) ?? [] { out += allText(ch) }
+            return out
+        }
+        let autCopyOK = spin(until: {
+            autHost.layoutSubtreeIfNeeded()
+            let t = allText(autHost).joined(separator: "\n")
+            return t.contains("counted in the round summary") && !t.contains("round banner")
+                && t.contains("in Center's chat.") && !t.contains("as one notification")
+        })
+        struct AutoRunHost: View {
+            @ObservedObject var c: Core
+            var body: some View { VStack(alignment: .leading) { SettingsView(c: c).autoRun }.frame(width: 640) }
+        }
+        let arHost = NSHostingView(rootView: AutoRunHost(c: everyC))
+        let arWin = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+        arWin.contentView = arHost
+        arWin.orderBack(nil)
+        defer { arWin.orderOut(nil) }
+        let arCopyOK = spin(until: {
+            arHost.layoutSubtreeIfNeeded()
+            let t = allText(arHost).joined(separator: "\n")
+            return t.contains("only if it needs you") && !t.contains("finishes or needs you")
+        })
+        check("notifications: Settings copy matches silent-news behavior (no round banner, brief notification, or auto-run finished claims)",
+              autCopyOK && arCopyOK)
     }
     try? FileManager.default.removeItem(at: everyC.transcriptFile); try? FileManager.default.removeItem(at: everyC.questionsURL)
 

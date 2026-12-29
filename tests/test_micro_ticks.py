@@ -352,6 +352,28 @@ def test_workspace_tick_only_clears_the_observed_idle_timer(gl_home, tmp_path, m
     assert guardrails._load_watch() == {a["id"]: timers[a["id"]]}
 
 
+def test_a_repeated_stall_ping_keeps_tick_json_parseable(gl_home, tmp_path, monkeypatch, capsys):
+    row = _row("a", _ws(tmp_path, "a"), next={"step": "ci_green", "owner": "ci", "action": "wait for CI"})
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *args, **kw: (0, ""))
+    monkeypatch.setattr(orchestrate.greenlight, "orca", lambda *args: {"worktrees": []})
+
+    def stall(*_a, **_kw):  # the watchdog's own question, asked again within a day
+        orchestrate.greenlight.ping("a: stalled agent", "@watchdog:a", [row["id"]], "agent-stalled", ask=True)
+        return ["escalated stalled agent on a"]
+
+    monkeypatch.setattr(orchestrate.guardrails, "watchdog", stall)
+    monkeypatch.setattr(orchestrate.sys, "argv", ["orchestrate.py", "tick", "--json"])
+    stall()
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        orchestrate.main()
+    said = capsys.readouterr()
+    assert json.loads(said.out)["phases"]["watchdog"] == {"ok": True, "done": ["escalated stalled agent on a"]}
+    assert "already asked" in said.err
+
+
 def test_tick_workspace_that_finished_runs_cleanup(gl_home, tmp_path):
     a = _ws(tmp_path, "a")
     done = {"step": "done", "owner": "done", "action": "MR merged: cleanup.py removes it"}
@@ -890,3 +912,287 @@ def test_merge_audit_mr_reason_survives_and_removed_webhook_reasons_drain(gl_hom
     assert by_key[microtick.key(ws)]["reason"] == "mr" and by_key[microtick.key(ws)]["rc"] == 0
     assert by_key[k]["reason"] in ("review", "comment") and by_key[k]["rc"] == 0
     assert not any(e["pending"] for e in microtick.entries())
+
+
+def test_drift_chains_only_when_confirmed(gl_home, tmp_path):
+    row = {"path": _ws(tmp_path)}
+    orchestrate.chain_after(row, "drift", ["left row: waiting"])
+    assert not microtick.entries()
+    orchestrate.chain_after(row, "drift", ["confirmed drift on row (full send)"])
+    assert microtick.entries()[0]["due"] <= time.time()
+
+
+def test_full_send_done_wakes_without_counting_pauses(gl_home, tmp_path, monkeypatch):
+    ws = _ws(tmp_path)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    assert not pane_log.trigger_microtick(ws, "pane_done")
+    fullsend.set_member(ws, "ws", "ws", True)
+    assert not pane_log.trigger_microtick(ws, "pane_waiting")
+    assert pane_log.trigger_microtick(ws, "pane_done")
+    rec = microtick.entries()[0]
+    assert rec["due"] <= time.time() and rec["generation"] == fullsend.generation({"path": ws})
+
+
+def test_push_wakes_only_after_success(gl_home, tmp_path, monkeypatch):
+    import audit
+
+    ws = _ws(tmp_path)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(audit, "origin_push_url", lambda *a: "origin")
+    monkeypatch.setattr(audit, "save", lambda *a, **kw: None)
+    monkeypatch.setattr(audit, "advance_source_tracking", lambda *a: True)
+    args = (ws, {"project": "a/b", "forge": "github"}, {}, False, [], "origin", "", "main", "old", "sha", "branch", False)
+    for code in (1, 0):
+        monkeypatch.setattr(audit, "push_audited", lambda *a, rc=code, **kw: rc)
+        assert audit._execute_push_gate(*args) == code
+        assert len(microtick.entries()) == int(code == 0)
+    rec = microtick.entries()[0]
+    assert rec["due"] <= time.time() and rec["reasons"] == {"mr": 1}
+
+
+def test_prebake_rechecks_inputs_and_consumes_once(gl_home, tmp_path, monkeypatch):
+    ws = _ws(tmp_path)
+    job = {"path": ws, "mr": {"sha": "abc"}, "_fs_generation": ""}
+    path = orchestrate._prebake_path(ws)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "prebake_tryout", lambda job: {"bundle": {"ok": True}})
+    with mock.patch.object(orchestrate, "_start_worker", wraps=orchestrate._start_worker) as spawn, mock.patch.object(orchestrate.subprocess, "Popen"):
+        assert orchestrate._queue_prebake(job)["pending"]
+        assert spawn.call_count == 1
+        with path.open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert json.load(lock) == job
+            assert orchestrate._queue_prebake(job)["pending"] and spawn.call_count == 1
+            orchestrate._run_prebake(job)
+        assert microtick.entries()[0]["due"] <= time.time()
+        assert orchestrate._queue_prebake(job)["bundle"]["ok"]
+        assert orchestrate._queue_prebake(job)["pending"] and spawn.call_count == 2
+        orchestrate._run_prebake(job)
+        assert orchestrate._queue_prebake({**job, "base_sha": "changed"})["pending"] and spawn.call_count == 3
+        orchestrate._run_prebake({**job, "_fs_generation": "withdrawn"})
+        assert not path.with_suffix(".json").exists()
+
+
+def test_ready_only_fuses_current_audited_merge(gl_home, tmp_path, monkeypatch):
+    mr = {"iid": 42, "sha": "abc", "target_branch": "main", "source_branch": "feature", "draft": True}
+    row = {"path": _ws(tmp_path), "project": "a/b", "mr": mr, "name": "ws"}
+    live = {**mr, "draft": False}
+    cmd = [sys.executable, str(greenlight.HERE / "audit.py"), "checked-merge"]
+    nxt = {"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)", "cmd": cmd}
+    monkeypatch.setattr(fullsend, "generation", lambda r: "gen")
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: live)
+    monkeypatch.setattr(greenlight, "evaluate", lambda *a: nxt)
+    monkeypatch.setattr(orchestrate, "plan", lambda *a, **kw: [{"do": "cmd", "cmd": cmd, "generation": "gen"}])
+    with mock.patch.object(orchestrate, "act_one", return_value=["ran merge"]) as act:
+        assert not orchestrate._merge_after_ready(row, "old", [])
+        for field, value in (("sha", "other"), ("target_branch", "new"), ("draft", True)):
+            with mock.patch.dict(live, {field: value}):
+                assert not orchestrate._merge_after_ready(row, "gen", [])
+        with mock.patch.dict(nxt, {"owner": "ci"}):
+            assert not orchestrate._merge_after_ready(row, "gen", [])
+        act.assert_not_called()
+        assert orchestrate._merge_after_ready(row, "gen", []) == ["ran merge"]
+        assert act.call_count == 1 and row["_merged_now"]
+
+
+def test_prebake_worker_rejects_missing_or_moved_evidence(gl_home, git_repo, monkeypatch):
+    import tryout
+
+    repo = git_repo()
+    (repo / ".greenlight-tryout.json").write_text("{}")
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "opt in"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", sha], check=True)
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
+    job = orchestrate._prebake_job(row, tryout.make_plan(repo))
+    bundle = {"ok": True, "sha": sha, "revision_verified": True}
+    monkeypatch.setattr(tryout, "run_tryout", lambda **kw: bundle)
+    with mock.patch.object(orchestrate, "TICK_LOCK_FD", 99), mock.patch.object(orchestrate, "_start_worker") as start:
+        assert orchestrate.prebake_tryout(row) == {"pending": True}
+        assert json.loads(json.dumps(start.call_args.args[1])) == job
+    assert orchestrate.prebake_tryout(job)["bundle"] == bundle
+    for field, value in (("sha", "other"), ("revision_verified", False)):
+        with mock.patch.dict(bundle, {field: value}):
+            assert orchestrate.prebake_tryout(job) is None
+    assert orchestrate.prebake_tryout({**job, "base_sha": "stale"}) is None
+    (repo / "untracked").touch()
+    assert orchestrate.prebake_tryout(job) is None
+
+
+def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypatch):
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    barrier = gl_home / "continue"
+    (repo / "Makefile").write_text(f'lint:\n\t@i=0; while [ "$$i" -lt 200 ]; do test -f "{barrier}" && exit 0; sleep 0.1; i=$$((i+1)); done; exit 1\n')
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "targets"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    (repo / "example.md").write_text("docs\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "docs"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
+    (gl_home / "automations.json").write_text(json.dumps({"tick": {"kind": "orchestrator", "enabled": True}}))
+    with (gl_home / "orchestrate.lock").open("w") as tick_lock:
+        fcntl.flock(tick_lock, fcntl.LOCK_EX)
+        monkeypatch.setattr(orchestrate, "TICK_LOCK_FD", tick_lock.fileno())
+        assert orchestrate.prebake_tryout(row) == {"pending": True}
+    with (gl_home / "orchestrate.lock").open("w") as tick_lock:
+        fcntl.flock(tick_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert orchestrate.prebake_tryout(row) == {"pending": True}
+        barrier.touch()
+        deadline = time.monotonic() + 20
+        while not microtick.entries() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert microtick.entries()[0]["reasons"] == {"verify": 1}
+        result = orchestrate.prebake_tryout(row)
+        assert result["pure_docs"] and result["bundle"]["revision_verified"] and result["bundle"]["sha"] == sha
+
+
+def test_prebake_killed_worker_releases_lock_while_gate_lives(gl_home, git_repo, monkeypatch):
+    import contextlib
+    import signal
+
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    child_pid_file = gl_home / "child.pid"
+    (repo / "Makefile").write_text(
+        f'lint:\n\t@python3 -c \'import os, time; '
+        f'p = os.fork(); '
+        f'(open("{child_pid_file}", "w").write(str(os.getpid())), time.sleep(30)) if p == 0 else time.sleep(30)\'\n'
+    )
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "targets"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    (repo / "example.md").write_text("docs\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "docs"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
+
+    worker_pid: int | None = None
+    real_popen = subprocess.Popen
+
+    def capture_popen(*a, **kw):
+        nonlocal worker_pid
+        proc = real_popen(*a, **kw)
+        worker_pid = proc.pid
+        return proc
+
+    monkeypatch.setattr(orchestrate.subprocess, "Popen", capture_popen)
+    child_pid: int | None = None
+    try:
+        with (gl_home / "orchestrate.lock").open("w") as tick_lock:
+            fcntl.flock(tick_lock, fcntl.LOCK_EX)
+            monkeypatch.setattr(orchestrate, "TICK_LOCK_FD", tick_lock.fileno())
+            assert orchestrate.prebake_tryout(row) == {"pending": True}
+        assert worker_pid is not None
+        deadline = time.monotonic() + 15
+        while not (child_pid_file.exists() and child_pid_file.read_text().strip().isdigit()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.exists() and child_pid_file.read_text().strip().isdigit(), "gate child did not start"
+        child_pid = int(child_pid_file.read_text().strip())
+        # Kill only the prebake worker; leave the orphaned gate child alive.
+        os.kill(worker_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        lock_path = orchestrate._prebake_path(str(repo))
+        acquired = False
+        while time.monotonic() < deadline:
+            with lock_path.open("r+") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+        assert acquired, "prebake workspace lock stayed held after worker died"
+        # Confirm the orphaned gate child is still alive while the lock was acquired.
+        os.kill(child_pid, 0)
+    finally:
+        if child_pid is not None:
+            with contextlib.suppress(OSError):
+                os.kill(child_pid, signal.SIGKILL)
+        if worker_pid is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(worker_pid, signal.SIGKILL)
+
+    # Verify the update-base worker also moves its lock off stdin onto a close-on-exec fd.
+    upd_lock = orchestrate._prebake_path(str(repo)).with_suffix(".update")
+    upd_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    upd_job = {"generation": "gone", "head": sha, "target": sha, "card": "ws", "identity": "id"}
+    with upd_lock.open("a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        json.dump(upd_job, fh)
+        fh.seek(0)
+        proc = subprocess.Popen([sys.executable, str(orchestrate.HERE / "orchestrate.py"), "update-base"],
+                                cwd=str(repo), stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+    assert proc.wait(timeout=15) == 0
+    with upd_lock.open("r+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_job_completion_wakes_same_generation_once_even_when_event_lost(gl_home, tmp_path, monkeypatch):
+    import guardrails
+    path = _ws(tmp_path)
+    _scan(gl_home, {"id": "ws", "path": path, "next": {"owner": "working"}})
+    gen = fullsend.set_member(path, "ws", "ws", True)[0]["generation"]
+    job = {"generation": gen, "path": path, "waits": [1234]}
+    guardrails._save_watch({"ws": {"job": job}})
+    kill = mock.Mock()
+    monkeypatch.setattr(os, "kill", kill)
+    microtick.poll({path: {"working"}})
+    assert not microtick.entries()
+    job["waits"] = [1234, 1235]
+    guardrails._save_watch({"ws": {"job": job}})
+    kill.side_effect = [PermissionError, ProcessLookupError]
+    microtick.poll({path: {"working"}})
+    microtick._wake_finished_jobs()
+    assert kill.call_count == 3
+    guardrails._save_watch({})
+    microtick._wake_finished_jobs()
+    assert not (microtick.qdir() / ".jobs.json").exists()
+    queued, = microtick.entries()
+    assert queued["generation"] == gen and queued["reasons"] == {"job_done": 1}
+    assert queued["due"] == queued["first"]
+    fullsend.set_member(path, "ws", "ws", False)
+    runner = mock.Mock()
+    microtick.run_due(runner=runner)
+    assert not runner.called
+
+
+def test_targeted_prune_needs_current_forge_and_handoff(gl_home, tmp_path, monkeypatch):
+    path = _ws(tmp_path)
+    closed = {"path": path, "id": "ws", "branch": "branch", "mr": {"state": "closed", "iid": 1131}}
+    fullsend.set_member(path, "ws", "ws", True, wid="ws", branch="branch")
+    first = fullsend.members()
+    assert not fullsend.prune([], targeted=first)
+    assert not fullsend.prune([closed | {"_stale_forge": True}], targeted=first)
+    assert not fullsend.prune([closed | {"mr": None}], targeted=first)
+    fullsend.set_member(path, "ws", "ws", False)
+    fullsend.set_member(path, "ws", "ws", True, wid="ws", branch="branch")
+    assert not fullsend.prune([closed], targeted=first)
+    for flag in ("_mr_inconclusive", "rebase"):
+        assert not fullsend.prune([closed | {flag: True}], targeted=fullsend.members())
+    _scan(gl_home, closed | {"name": "ws"})
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *a: (0, ""))
+    rows, _ = orchestrate._scan_tick({"phases": {}}, path, fullsend.generation(closed))
+    assert not fullsend.members() and "_fs_generation" not in rows[0]
+
+
+def test_job_detection_failure_still_drains_queue(gl_home, tmp_path, monkeypatch):
+    import guardrails
+    path = _ws(tmp_path)
+    claimed = microtick.enqueue(path, "job_done", now=10, immediate=True)
+    monkeypatch.setattr(guardrails, "_load_watch", mock.Mock(side_effect=OSError))
+    monkeypatch.setattr(microtick.time, "time", lambda: 13)
+    monkeypatch.setattr(microtick, "run_tick", mock.Mock(return_value=0))
+    with mock.patch.object(microtick.diag, "event") as event:
+        microtick.watch(once=True)
+    assert claimed["job_done_at"] == 10 and not microtick.entries()[0]["pending"]
+    assert any(call.kwargs.get("wait_secs") == 3 for call in event.call_args_list)

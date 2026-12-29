@@ -85,6 +85,7 @@ GATE_SECS = {
     "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
     "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
 }
+MAX_GATE_SECS = 4 * 3600  # the most a checkout can ask for one gate
 IOS_WAIT_SECS = (GATE_SECS["test-ios"] + 300) * 3  # up to three whole suites (and their cleanup) ahead in its queue
 UITEST_BUILD_SECS = 600
 UITEST_START_SECS = 180
@@ -161,6 +162,15 @@ def _resolve_host(host: str, cfg: dict[str, Any], needs_mac: bool) -> str:
     return "local" if chosen != "local" and not tryout_worker.is_worker_host(chosen) and _is_this_machine(chosen) else chosen
 
 
+def host_max_slots(cfg: dict[str, Any], host: str, pool: str = "") -> int:
+    """How many jobs of one kind `host` runs at once: its own `tryout.host_slots` entry, else `tryout.max_slots`. A Mac has one desktop."""
+    if pool == "gui":
+        return 1
+    per_host = cfg.get("host_slots")
+    own = tryout_worker.safe_int(per_host.get(host)) if isinstance(per_host, dict) else 0
+    return own if own > 0 else int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
+
+
 def validate_host(host: str) -> str:
     h = (host or "").strip()
     if h in ("", "local"):
@@ -177,9 +187,11 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "host": "",
         "hosts": [],
+        "windowless_hosts": [],  # any of the hosts above with no desktop to open the app on
         "allow_workers": True,
         "remote_root": DEFAULT_REMOTE_ROOT,
         "max_slots": DEFAULT_MAX_SLOTS,
+        "host_slots": {},
         "local_max_slots": default_local_max_slots(),
         "min_free_gb": DEFAULT_MIN_FREE_GB,
         "gc_hours": DEFAULT_GC_HOURS,
@@ -199,6 +211,21 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     if os.environ.get("GREENLIGHT_TRYOUT_HOST"):
         cfg["host"] = os.environ["GREENLIGHT_TRYOUT_HOST"].strip()
     return cfg
+
+
+def gate_secs(cfg: dict[str, Any], gate: str) -> int:
+    """A gate's own limit (0: the runner's default). A checkout whose suite needs longer says so in its .greenlight-tryout.json:
+    {"gate_secs": {"test-ios": 11100}}. It can't ask for less than the default, nor for more than MAX_GATE_SECS."""
+    asked, default = cfg.get("gate_secs"), GATE_SECS.get(gate, 0)
+    secs = asked.get(gate) if isinstance(asked, dict) else None
+    if not isinstance(secs, int) or isinstance(secs, bool) or secs <= (default or DEFAULT_GATE_SECS):
+        return default
+    return min(secs, MAX_GATE_SECS)
+
+
+def ios_queue_secs(cfg: dict[str, Any]) -> int:
+    """Up to three whole suites (and their cleanup) ahead in its queue, each as long as this checkout's."""
+    return max(IOS_WAIT_SECS, (gate_secs(cfg, "test-ios") + 300) * 3)
 
 
 def workspace_slug(ws_path: str | Path) -> str:
@@ -231,11 +258,13 @@ def _ssh_base(host: str) -> list[str]:
     return ssh_util.ssh_base(h, control_sock=_control_path(h), context="tryout")
 
 
-def _ssh_run(host: str, remote_cmd: str, timeout: int = 300, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+def _ssh_run(host: str, remote_cmd: str, timeout: int = 300, input_bytes: bytes | None = None,
+             stdin: int | None = None) -> subprocess.CompletedProcess[bytes]:
     h = validate_host(host)
     if h == "local":
         raise ValueError("_ssh_base requires a remote host")
-    return ssh_util.ssh_run(h, remote_cmd, control_sock=_control_path(h), timeout=timeout, input_bytes=input_bytes, context="tryout")
+    return ssh_util.ssh_run(h, remote_cmd, control_sock=_control_path(h), timeout=timeout, input_bytes=input_bytes,
+                            stdin=stdin, context="tryout")
 
 
 def _remote_shell_path(expr: str) -> str:
@@ -795,6 +824,24 @@ def _unwind_on_kill():
             signal.signal(num, h)
 
 
+def _stop_when_client_goes() -> None:
+    """SIGTERM this run once its stdin closes: ssh signals nothing here when the side that asked for the run is killed,
+    gives up or drops off, and the run would keep its place in the test Mac's queue (2026-12-28). Only for a client that
+    holds stdin open (`_remote_command`); neither the flag nor that stdin reaches a gate."""
+    if os.environ.pop("GREENLIGHT_TRYOUT_HELD_STDIN", "") != "1":
+        return
+    held = os.dup(0)
+    with open(os.devnull, "rb") as null:
+        os.dup2(null.fileno(), 0)
+
+    def watch() -> None:
+        while os.read(held, 4096):
+            pass
+        signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGTERM)  # the main thread's own wait has to wake
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def _build_uitest_binary(
     prefix: list[str], cwd: Path, run_env: dict[str, str], deadline: float | None,
     cancel_event: threading.Event | None = None,
@@ -945,7 +992,7 @@ def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | 
 def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Event | None,
                  extra_env: dict[str, str] | None, gate_timeout: int | None = None,
                  deadline: float | None = None) -> dict[str, Any]:
-    eff_to = _remaining_timeout(deadline, gate_timeout or GATE_SECS.get(g))
+    eff_to = _remaining_timeout(deadline, gate_timeout or gate_secs(load_config(cwd), g) or None)
     if eff_to is not None and eff_to <= 0:
         return {"name": g, "ok": False, "rc": 124, "secs": 0.0, "timed_out": True, "budget_clipped": True, "detail": "skipped (budget exceeded)"}
     kw: dict[str, Any] = {}
@@ -1244,7 +1291,7 @@ def exec_local(
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
-    ios_wait = IOS_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    ios_wait = ios_queue_secs(load_config(cwd)) if slot_wait_secs is None else slot_wait_secs
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
@@ -1826,21 +1873,28 @@ def _normalize_candidates(hosts: list[str], exclude: set[str] | frozenset[str] =
     return candidates
 
 
+def _windowless_hosts(cfg: dict[str, Any]) -> list[str]:
+    listed = cfg.get("windowless_hosts") or []
+    names = [listed] if isinstance(listed, str) else listed if isinstance(listed, list) else []  # one name as text still counts
+    return _normalize_candidates([n for x in names if (n := str(x).strip())])
+
+
 def select_remote_host(
     hosts: list[str], cfg: dict[str, Any], pool: str = "",
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
-    candidates = _normalize_candidates(hosts, exclude=exclude)
-    if not candidates:
-        return "local"
+    candidates = _normalize_candidates(hosts, exclude=exclude) or ["local"]  # held to the rule below like any other
+    if needs_window and (no_desktop := _windowless_hosts(cfg)):
+        candidates = [h for h in candidates if h not in no_desktop]
+        if not candidates:
+            return ""  # not "local": a failover would run the app here
     if len(candidates) == 1 and not tryout_worker.is_worker_host(candidates[0]):
         return candidates[0]
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
-    max_slots = int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
     probes: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
-        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, max_slots, needs_window): h for h in candidates}
+        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, host_max_slots(cfg, h, pool), needs_window): h for h in candidates}
         for fut in as_completed(futs):
             probes[futs[fut]] = fut.result()
 
@@ -1994,19 +2048,24 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
     hosts = configured_hosts(cfg)
     has_workers = any(tryout_worker.is_worker_host(h) for h in hosts)
-    if gates_need_mac and (len(hosts) > 1 or has_workers):
+    no_desktop = _windowless_hosts(cfg)
+    if gates_need_mac and (len(hosts) > 1 or has_workers or no_desktop):
         pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
-        if has_workers:
-            win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
-            picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
-        else:
-            picked = select_remote_host(hosts, cfg, pool=pool)
-        return picked or "local"
+        win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
+        picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
+        return picked or ("" if win_needed and no_desktop else "local")
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
     if gates_need_mac and plan["host"] == "local":
         return _resolve_host("", cfg, True)
     return validate_host(plan["host"])
+
+
+def _drop_windowed(gates: list[str], want_screenshots: bool) -> tuple[list[str], list[str]]:
+    """The gates that open no window, and a line for each thing no host can prove: the app never opens here instead."""
+    rest = [g for g in gates if not tryout_worker.needs_window([g])]
+    names = [f"gate `{g}`" for g in gates if g not in rest] + (["screenshots"] if want_screenshots else [])
+    return rest, [f"{n} not run: no test host with a desktop could take it (see tryout.windowless_hosts)" for n in names]
 
 
 def _select_windowless_split_host(
@@ -2020,9 +2079,8 @@ def _select_windowless_split_host(
         return None
     pool = _pool_for_gates(wl_gates, False, False)
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
-    max_slots = int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
     for h in others:
-        info = _probe_host_slot(h, remote_root, pool, max_slots, False)
+        info = _probe_host_slot(h, remote_root, pool, host_max_slots(cfg, h, pool), False)
         if info.get("reachable") and info.get("eligible", True) and not info.get("busy"):
             return h
     return None
@@ -2132,9 +2190,9 @@ def _execute_pending_gates(
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
-    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
+    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(gate_secs(cfg, g) for g in pending)
     if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
-        ssh_to += slot_wait or IOS_WAIT_SECS  # its own pool's wait
+        ssh_to += slot_wait or ios_queue_secs(cfg)  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
@@ -2239,7 +2297,7 @@ def _append_local_checks(bundle, root, checks, sha, base, budget):
     import local_gates  # noqa: PLC0415
 
     result = local_gates.run(root, phase="verify", target=base.removeprefix("origin/"), sha=sha, gates=checks, budget=budget)
-    ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": r["result"],
+    ran = [{"name": r["name"], "ok": r["result"] == "pass", "detail": local_gates.outcome(r),
             "rc": r["rc"], "secs": r.get("secs", 0), "cached": r["cached"]} for r in result["ran"]]
     absent = [g["name"] for g in checks if not any(r["name"] == g["name"] for r in ran)]
     bundle["gates"] = [*(bundle.get("gates") or ()), *ran]
@@ -2291,14 +2349,20 @@ def run_tryout(
     committed = lifestage.committed_tree(root, sha)
     cached_map, pending = _resolve_cached_gates(root, sha, built_in, tree_hash, base_sha, use_cache,
                                                eff_reuse_ci and bool(committed and tree_hash == committed), cfg)
-    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, want_screenshots, False)
+    shots = want_screenshots
+    no_desktop: list[str] = []
+    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
+    if not chosen_host:
+        pending, no_desktop = _drop_windowed(pending, shots)
+        shots = False
+        chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
     with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:
         try:
             bundle = _execute_pending_gates(
                 chosen_host, root, local_out, pending, tier, remote_root, cfg,
-                gates_override, False, want_screenshots, eff_fail_fast,
+                gates_override, False, shots, eff_fail_fast,
                 had_mac_gates=had_mac_gates, budget_secs=budget_secs,
                 explicit_host=bool(host),
             )
@@ -2314,6 +2378,8 @@ def run_tryout(
             if isinstance(res, dict):
                 gate_cache_store(tree_hash, base_sha, res)
     bundle = _merge_cached_into_bundle(bundle, built_in, cached_map)
+    if no_desktop:
+        bundle["unproven"] = [*(bundle.get("unproven") or ()), *no_desktop]
     if local_checks:
         remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else None
         _append_local_checks(bundle, root, local_checks, sha, base, remaining)
@@ -2389,9 +2455,12 @@ def _remote_command(host, cmd, timeout, root, remote_root):
     if member and member.get("generation"):
         row = {**member, "path": str(root)}
         threading.Thread(target=_watch_gui_queue, args=(stop, host, remote_root, row), daemon=True).start()
+    held, ours = os.pipe()  # nothing is ever written: `ours` closes when this process ends, however it ends
     try:
-        return _ssh_run(host, cmd, timeout=timeout)
+        return _ssh_run(host, cmd, timeout=timeout, stdin=held)
     finally:
+        os.close(held)
+        os.close(ours)
         stop.set()
 
 
@@ -2416,7 +2485,7 @@ def _run_remote_tryout(
     flags = [
         "_exec-local", "--cwd", shlex.quote(r_path), "--out", r_out_sh, "--slot-dir", r_locks_sh,
         "--tier", shlex.quote(tier), "--gates", shlex.quote(",".join(gates)),
-        "--max-slots", str(int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)),
+        "--max-slots", str(host_max_slots(cfg, host)),
         "--min-free-gb", str(float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB)),
         "--gc-hours", str(float(cfg.get("gc_hours") or DEFAULT_GC_HOURS)),
         "--runner-label", shlex.quote(host),
@@ -2426,7 +2495,7 @@ def _run_remote_tryout(
     if want_screenshots:
         flags.append("--screenshots")
     # Pass new options via env vars so older PR branches' scripts/tryout.py _exec-local ignore them cleanly instead of argparse exit 2.
-    env_bits = [f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}"]
+    env_bits = [f"GREENLIGHT_GUI_ASSIGNMENT={shlex.quote(workspace_slug(root))}", "GREENLIGHT_TRYOUT_HELD_STDIN=1"]
     if split_pools:
         env_bits.append("GREENLIGHT_TRYOUT_SPLIT_POOLS=1")
     if not fail_fast:
@@ -2443,7 +2512,7 @@ def _run_remote_tryout(
         eff_ssh_to = max(30, remote_b + 20)
     env_prefix = (f"export {' '.join(env_bits)}; " if env_bits else "")
     py_cmd = f"python3 {shlex.quote(r_path)}/scripts/tryout.py {' '.join(flags)}"
-    # The run removes its own tree when it ends, even if this side's SSH has given up waiting
+    # The run removes its own tree when it ends, which it does early if this side goes away (_stop_when_client_goes)
     # (`caffeinate … || py` ran every gate twice when one failed, and printed two JSON documents)
     cmd = (f"{REMOTE_PATH_EXPORT}{env_prefix}if command -v caffeinate >/dev/null 2>&1; then caffeinate -dimsu -- {py_cmd}; else {py_cmd}; fi; "
            f"rc=$?; rm -rf {shlex.quote(r_path)}; exit $rc")
@@ -2611,7 +2680,7 @@ def _run_worker_tryout(
         "want_fuzz": want_fuzz, "want_screenshots": want_screenshots,
         "needs_window": tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz),
         "fail_fast": fail_fast, "split_pools": split_pools,
-        "max_slots": int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS),
+        "max_slots": host_max_slots(cfg, host),
         "min_free_gb": float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB),
         "gc_hours": float(cfg.get("gc_hours") or DEFAULT_GC_HOURS),
         "slot_wait_secs": slot_wait_secs, "budget_secs": worker_budget,
@@ -2740,12 +2809,24 @@ def _run_remote_with_failover(
     if not candidates:
         return res
     fallback = select_remote_host(candidates, cfg, pool=rem_pool, needs_window=rem_win)
+    lost: list[str] = []
+    if not fallback and _windowless_hosts(cfg):
+        rem_gates, lost = _drop_windowed(rem_gates, rem_shots)
+        rem_shots = rem_fuzz = False
+        fallback = select_remote_host(candidates, cfg, pool=_pool_for_gates(rem_gates, False, False)) if rem_gates else ""
+    if lost:
+        res = {**res, "ok": False, "unproven": [*(res.get("unproven") or ()), *lost]}
     if not fallback or fallback in tried:
         return res
     safe_reason = reason if reason in ALLOWED_REROUTE_REASONS else "unknown"
     diag.event("tryout", op="reroute", reason=safe_reason)
     try:
-        nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
+        # A lone desktop host is picked unprobed: if it's down too, go on, so a windowless one still gets its jobs.
+        nxt = _run_remote_with_failover(
+            fallback, candidates, root, local_out, rem_gates, tier, remote_root, cfg, rem_fuzz, rem_shots,
+            fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout, slot_wait_secs=slot_wait_secs,
+            budget_secs=_rem_budget(), allow_failover=bool(_windowless_hosts(cfg)),
+        )
     except SlotTimeout as e:
         total_wait = _wait_secs(res) + e.wait_secs
         merged = (
@@ -2756,7 +2837,8 @@ def _run_remote_with_failover(
         tel = {**(merged.get("telemetry") or {}), "wait_secs": round(total_wait, 1)}
         merged = {**merged, "ok": False, "telemetry": tel}
         raise SlotTimeout(str(e), total_wait, partial=merged) from e
-    return _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
+    merged = _merge_failover_bundles(res, nxt, tier, chosen_host, safe_reason)
+    return {**merged, "ok": False} if lost else merged
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2945,6 +3027,7 @@ def main(argv: list[str] | None = None) -> int:
                     if math.isfinite(val):
                         env_budget = max(1.0, val)
             with _unwind_on_kill():  # SIGTERM/SIGHUP unwinds through run_in_group/_stop_group and _stop_shot_app
+                _stop_when_client_goes()
                 res = exec_local(
                     Path(a.cwd), Path(a.out), gates, a.tier, Path(a.slot_dir),
                     max_slots=a.max_slots, min_free_gb=a.min_free_gb,

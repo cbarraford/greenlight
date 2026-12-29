@@ -2381,7 +2381,7 @@ final class Core: ObservableObject {
         m.options = options
         m.count = count
         m.questionExpired = st.questionExpired
-        m.asksPlainly = questionStatus == "saved" && options.isEmpty
+        m.asksPlainly = ok && !r.stopping && questionStatus == "saved" && options.isEmpty
         if !onChat { m.host = r.runHost }
         m.approvals = r.stopping ? [] : r.approvals
         if !m.approvals.isEmpty {
@@ -2405,7 +2405,7 @@ final class Core: ObservableObject {
             q.decisionID = questionID
             if r.checkIn || r.watch { q.delivery = r.delivery }
             q.kind = turnKind
-            if chatVisible || r.stopping { q.deferredToRound = true }  // Chat is already open (no banner posted): never light menu bar needs-you (#650)
+            if chatVisible || r.stopping || r.checkIn { q.deferredToRound = true }  // no banner posted (chat already open, or an idle suggestion): never light menu bar needs-you (#650)
             let supersededSet = Set(supersededQuestionIDs)
             let answeredMidTurn = questions.contains {
                 !$0.ping && $0.id != r.answering?.q.id && $0.answer != nil && $0.answer != "(superseded)" && $0.answer != "(dismissed)"
@@ -2463,12 +2463,16 @@ final class Core: ObservableObject {
                 [spoken, parts.detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
             let notifyWs = chatQ?.targetWorkspaces ?? st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             if r.delivery != "board" && inOwnScope(workspaces: notifyWs, pingHost: r.runHost) { missed += 1 }
-            let title = r.checkIn ? "\(name): what to work on next" : r.watch ? "\(name) asks" : "Done: \(r.question.prefix(60))"
+            let approve = m.approvals.contains(where: \.runnable)
+            let title = approve ? "Needs your approval: \(r.question.prefix(60))" : r.watch ? "\(name) asks" : ok ? "\(name) asks: \(r.question.prefix(60))" : "Didn't finish: \(r.question.prefix(60))"
             let allowReply = !st.questionExpired && !suppressedRepeat
-            notify(title: title, body: String(said.prefix(240)), subtitle: r.checkIn || r.watch ? nil : fmt(m.duration),
-                   reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
-                   pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: (r.checkIn || r.watch) && chatQ?.inQueue == true,
-                   workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
+            // A finished reply or an idle suggestion is news: Center has it. Only what can't go on without you interrupts.
+            if approve || (!r.checkIn && (((r.watch || m.asksPlainly) && allowReply) || chatQ != nil || !ok)) {
+                notify(title: title, body: String(said.prefix(240)), subtitle: r.watch ? nil : fmt(m.duration),
+                       reply: allowReply, id: chatQ.map { bannerKey(for: $0) }, questionID: chatQ?.id, freeform: allowReply, delivery: r.delivery,
+                       pingKind: turnKind, ts: chatQ?.ts ?? Date(), budget: r.watch && chatQ?.inQueue == true,
+                       workspaces: notifyWs, pingHost: r.runHost)  // Chief's own question waits for a round; a reply you're waiting on doesn't
+            }
         }
         if !doReset && !hasPendingApproval { next() }  // a reset sends it once clear; pending approvals wait for a decision
     }
@@ -2588,16 +2592,23 @@ final class Core: ObservableObject {
             onResolveRecord(rid, h, answered, why, dismissed, superseded, ts)
             return
         }
-        if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
+        if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner), or a revoked phone's answer was undone
             let newKey = (j["key"] as? String) ?? (oldKey.isEmpty ? nil : oldKey)
             let recId = j["record"] as? String
+            let revoked = j["revoked"] as? Bool ?? false
             let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             let matchesKeyOrRec: (Question) -> Bool = { q in
                 (recId != nil && q.record == recId) || (!oldKey.isEmpty && q.key == oldKey) || (newKey != nil && q.key == newKey)
             }
-            if let i = questions.lastIndex(where: { mine($0) && ($0.answer?.hasPrefix("(resolved:") == true) && matchesKeyOrRec($0) }) {
+            let revivable: (Question) -> Bool = { q in
+                mine(q) && (revoked ? (recId != nil && q.record == recId && q.answer != nil)
+                                    : ((q.answer?.hasPrefix("(resolved:") == true) && matchesKeyOrRec(q)))
+            }
+            if let i = questions.lastIndex(where: revivable) {
                 var q = questions[i]
                 q.answer = nil
+                q.answeredAt = nil
+                q.sending = nil
                 q.key = newKey
                 q.ts = ts
                 if let r = recId { q.record = r }
@@ -2611,6 +2622,7 @@ final class Core: ObservableObject {
                     q.ws = w  // a board ping lives on its cards; never move one that already names its own
                 }
                 questions[i] = q
+                onQuestionsChanged()
             } else if let text = j["question"] as? String, !text.isEmpty,
                       !questions.contains(where: { mine($0) && $0.answer == nil && matchesKeyOrRec($0) }) {
                 let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
@@ -2622,6 +2634,7 @@ final class Core: ObservableObject {
                 q.host = h
                 q.deferredToRound = true  // quiet reopen posts no banner (#650)
                 questions.append(q)
+                onQuestionsChanged()
             }
             return
         }
@@ -3247,7 +3260,7 @@ final class Core: ObservableObject {
         return due
     }
 
-    /// Checks whether a scheduled round slot is due; fires at most once per slot with "Round: N decisions, M settled without you".
+    /// Checks whether a scheduled round slot is due; fires at most once per slot, and only sets `pendingRound`.
     @discardableResult
     func checkRound(now: Date = Date(), calendar: Calendar = .current) -> RoundState? {
         let timedOut = now.timeIntervalSince(deskSince) >= Self.deskReadyWait
@@ -3269,10 +3282,7 @@ final class Core: ObservableObject {
         lastRoundSlot = due.slotKey; deskCaughtUp = true  // fired: the launch's slot is spent
         setDeskSettled(base: deskSettledBase - baseIn, baseTs: deskSettledBaseTs, times: settledTimes.filter { $0 >= cutoff })
         let state = RoundState(slot: due.slotKey, n: n, settled: settled)
-        pendingRound = state
-        let body = "Round: \(n) \(n == 1 ? "decision" : "decisions"), \(settled) settled without you"
-        notify(title: name, body: body, subtitle: nil, reply: false, id: "round:\(due.slotKey)",
-               delivery: "banner", pingKind: "round", roundMeta: ["slot": due.slotKey, "settled": settled], now: now, calendar: calendar)
+        pendingRound = state  // the menu bar and Center say so; no notification
         return state
     }
 
@@ -3312,7 +3322,7 @@ final class Core: ObservableObject {
                 }
                 self.briefCaughtUp = true
                 self.lastBriefSlot = due.slotKey
-                self.deliverBrief(payload, slot: due.slotKey, now: doneAt, calendar: calendar)
+                self.deliverBrief(payload, now: doneAt, calendar: calendar)
             }
             if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
         }
@@ -3354,22 +3364,18 @@ final class Core: ObservableObject {
                             spoken: server.empty ? mac.spoken : "\(server.spoken) On this Mac: \(mac.spoken)", empty: false)
     }
 
-    /// Delivers a brief/handoff to Center's chat, posts one notification (opening chat on click), and optionally speaks it on the voice stage.
-    func deliverBrief(_ payload: BriefPayload, slot: String, now: Date = Date(), calendar: Calendar = .current) {
+    /// Delivers a brief/handoff to Center's chat, with no notification, and optionally speaks it on the voice stage.
+    func deliverBrief(_ payload: BriefPayload, now: Date = Date(), calendar: Calendar = .current) {
         let md = payload.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !md.isEmpty else { return }
         msgs.append(Msg(.greenlight, md))
         if !popoverShown() { missed += 1 }
-        let isMorning = payload.kind == "morning"
-        let title = isMorning ? "\(name): Morning brief" : "\(name): End-of-day handoff"
-        let body = payload.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? String(md.prefix(160))
-            : payload.headline
-        let pk = isMorning ? "morning-brief" : "eod-handoff"
-        notify(title: title, body: body, subtitle: nil, reply: false, id: "brief:\(slot)",
-               delivery: "banner", pingKind: pk, now: now, calendar: calendar, openChat: true)
+        let pk = payload.kind == "morning" ? "morning-brief" : "eod-handoff"
         let quietOrAway = ud.bool(forKey: "quiet") || awayHoursConfig.shouldHold(pingKind: pk, at: now, calendar: calendar)
         if speakBriefs && !quietOrAway && !payload.spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let body = payload.headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? String(md.prefix(160))
+                : payload.headline
             voice.presentBrief(title: body, markdown: md, spoken: payload.spoken)
         }
     }
@@ -3601,7 +3607,7 @@ final class Core: ObservableObject {
         let effectiveSubtitle = subtitle ?? breakWhy?.banner
         if let id { activeBannerIDs.insert(id) }
         trackBannerID(bid, questionID: questionID, freeform: freeform, openChat: openChat, pane: pane)
-        var info: [String: Any] = ["text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
+        var info: [String: Any] = ["title": title, "text": body, "bannerID": bid, "openID": UUID().uuidString, "pingKind": pk, "pingTs": ts.timeIntervalSince1970]
         if let effectiveSubtitle { info["subtitle"] = effectiveSubtitle }
         if let r = breakWhy?.banner { info["bannerReason"] = r }
         if let sr = breakWhy?.short { info["bannerShortReason"] = sr }

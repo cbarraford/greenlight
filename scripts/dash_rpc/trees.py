@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import phone_origin
 from agent_sessions import add_sessions, agent_sessions, created, harness_bin
 from dash_rpc.source import (
     DashDataSource,
@@ -325,6 +326,8 @@ def tree_merge(
     import audit  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
 
+    if phone_origin.here():
+        return {"error": phone_origin.WHY}
     rows = {r["path"]: r for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}
     r = rows.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
@@ -367,6 +370,9 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
 def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
     """The card's Sign-off / Deploy button: runs the step's ``Run:`` command, then signs off."""
     import greenlight  # noqa: PLC0415
+
+    if phone_origin.here():
+        return {"error": phone_origin.WHY}
 
     r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
@@ -736,9 +742,11 @@ def tree(path: str, every: bool = False) -> Any:
 def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
     """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
     remote's default branch. ("", "") when there's no such ref here."""
+    import ade_common  # noqa: PLC0415
+
     mr = _scanned_row_for(path=path).get("mr") or {}
-    target = [f"origin/{mr['target_branch']}"] if mr.get("target_branch") else []
-    for ref in (*target, "origin/HEAD", "origin/main", "origin/master", "origin/develop"):
+    target = ade_common.target_refs(path, mr["target_branch"]) if mr.get("target_branch") else []
+    for ref in (*target, *ade_common.default_branch_refs(path), "origin/develop"):
         if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
             return base, ref
     return "", ""
@@ -1384,7 +1392,7 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
         base, ref = _branch_base(path, git)
         if not base:
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
-        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix("origin/") or ref
+        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)

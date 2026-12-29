@@ -622,6 +622,8 @@ def test_task_forge_state_gitlab_and_failure(monkeypatch):
     assert orchestrate.task_forge_state("mr", "grp/proj", "3", "gitlab") == ("merged", "2027-01-02T03:04:05Z")
     monkeypatch.setattr(greenlight, "gl", lambda path: {"state": "opened"})
     assert orchestrate.task_forge_state("mr", "grp/proj", "3", "gitlab") == "opened"
+    monkeypatch.setattr(greenlight, "gl", lambda path: {"state": "locked"})
+    assert orchestrate.task_forge_state("mr", "grp/proj", "3", "gitlab") == "opened"
     assert paths == ["projects/grp%2Fproj/merge_requests/3"]
     monkeypatch.setattr(greenlight, "gl", lambda path: (_ for _ in ()).throw(RuntimeError("401")))
     assert orchestrate.task_forge_state("issue", "grp/proj", "3", "gitlab") is None

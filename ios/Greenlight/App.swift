@@ -5,6 +5,7 @@ import SwiftUI
     @UIApplicationDelegateAdaptor private var push: Push
 
     init() {
+        if GreenlightApp.still { UIView.setAnimationsEnabled(false) }
         Lock.shared.start()
         // the count on Loft is of things that need you, so it isn't the system's red
         let bar = UITabBarAppearance()  // the floating bar ignores UITabBarItem's own badge colour
@@ -18,11 +19,11 @@ import SwiftUI
     }
 
     var body: some Scene {
-        WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look) }
+        WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look).transaction { if GreenlightApp.still { $0.disablesAnimations = true } } }
     }
 
     /// A UI test's launch argument: `-poll 600` is "600". Nothing in a release build.
-    static func argument(_ name: String) -> String? {
+    nonisolated static func argument(_ name: String) -> String? {
         #if DEBUG
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "-" + name), args.count > i + 1 { return args[i + 1] }
@@ -32,9 +33,16 @@ import SwiftUI
 
     static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
 
+    static let still = argument("still") != nil  // nothing moves: XCTest waits for each animation to end
+
+    static let runwayDefaults: UserDefaults? = argument("vault").flatMap { UserDefaults(suiteName: "test-runway-" + $0) }
+
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
-        if argument("fresh") != nil { _ = Vault().save([]) }  // the notification tests need the one the widget and Notify read
+        if argument("fresh") != nil {  // the notification tests need the one the widget and Notify read
+            _ = Vault().save([])
+            try? FileManager.default.removeItem(at: Known().root)
+        }
         #endif
         guard let vault = argument("vault") else { return Store() }
         Push.on = false
@@ -42,7 +50,7 @@ import SwiftUI
         #if DEBUG
         if argument("corrupt") == "1" { _ = storeVault.write(Data("not-valid-json{".utf8)) }
         #endif
-        return Store(vault: storeVault, every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        return Store(vault: storeVault, known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
     }
 }
 
@@ -53,7 +61,7 @@ enum Screen: Hashable {
     case space(Place), terminal(Place)
 }
 
-enum Floor: Hashable { case loft, center }
+enum Floor: Hashable { case loft, runway, center, chief }
 
 /// A pairing to confirm: from a link, or empty to type one in.
 struct PairRequest: Identifiable {
@@ -65,29 +73,35 @@ struct Root: View {
     @Environment(Store.self) private var store
     @Environment(\.scenePhase) private var phase
     let push: Push
-    @State private var floor = Floor.loft
     @State private var loft: [Screen] = []
+    @State private var runway: [Screen] = []
     @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
+    @AppStorage(Chief.chosenKey) private var chiefHost = ""
 
     var body: some View {
-        TabView(selection: $floor) {
+        @Bindable var store = store
+        let reachable = store.reachable(active: phase == .active)
+        TabView(selection: $store.floor) {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
+            Tab(value: Floor.runway) { stack($runway) { Runway(path: $runway) { pairing = PairRequest() } } } label: { name("Runway", "ci") }
             Tab(value: Floor.center) { stack($center) { Center(path: $center) { pairing = PairRequest() } } } label: { name("Center", "hex") }
+            Tab(value: Floor.chief) { NavigationStack { Chief { pairing = PairRequest() } } } label: { name("Chief", "chat") }
         }
         .tint(.goInk)
         .sheet(item: $pairing) { Pair(link: $0.link) }
         .task(id: phase) { if phase == .active { await store.follow() } }
-        .task(id: "\(phase) \(store.reached) \(Lock.shared.isShut)") {  // again for a host just paired, or back after it couldn't be told
-            guard phase == .active, !Lock.shared.isShut else { return }  // iOS's question about notifications would come up over the lock
+        .task(id: Lock.shared.isShut ? [] : reachable) {  // a host just paired, or back after it was away, hears it too
+            guard !Lock.shared.isShut, !reachable.isEmpty else { return }  // iOS's question about notifications would come up over the lock
             await push.register()
             await store.syncAway()
         }
         .onChange(of: store.shown) { Task { await push.tidy() } }
+        .onChange(of: "\(store.floor) \(chiefHost)") { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }
-            (floor, loft, store.opened) = (.loft, [.answer(id)], nil)
+            (store.floor, loft, store.opened) = (.loft, [.answer(id)], nil)
         }
         .onOpenURL { url in if !store.pairing, let link = PairLink(url) { pairing = PairRequest(link: link) } }  // never pairs by itself: any web page can open a link
     }
@@ -102,7 +116,7 @@ struct Root: View {
             .navigationDestination(for: Screen.self) { screen in
                 Group {
                     switch screen {
-                    case .answer(let id): Answer(id: id)
+                    case .answer(let id): Answer(id: id, path: path).id(id)  // each question starts with no words of its own
                     case .goal(let id): GoalPage(id: id, path: path)
                     case .hosts: Hosts { pairing = PairRequest() }
                     case .space(let place): Workspace(place: place, path: path) { pairing = PairRequest() }

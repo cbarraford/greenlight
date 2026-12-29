@@ -40,17 +40,17 @@ FULL_SEND_RULE = (
 YOLO_RULE = (
     "- Full send is on in YOLO mode: nobody will answer a question, so never ask one. Take the option that gets this PR "
     'merged soonest and list it under "Decisions I made" in the PR description (in your last message if you can\'t edit '
-    "it). Fix in this PR only what it caused, what the goal fails without, or a security or data-loss risk; anything "
-    'else (it was there before, a nit, an improvement) goes under "Follow-ups" there, not into the code. If going on '
+    "it). Fix in this PR only what it caused, what the goal fails without, or a security or data-loss risk. Another bug "
+    'someone could really hit goes under "Follow-ups" there, not into the code; leave out nits, refactors and ideas. If going on '
     "would publish a secret, lose work or spend money, stop and say so in your last message. Greenlight dispatches the "
     "next lifecycle step (starting a verifier, the next review round, the step's label), so finish yours and end your turn;"
 )
 
 YOLO_VERIFIER_RULE = (
     "\nYOLO mode: you, not the builder, decide what this PR must fix. Record as a defect only what this PR caused, what its "
-    "goal fails without, or a security or data-loss risk. Keep everything else (it was there before, a nit, an improvement, "
-    "and what still holds of the description's own Follow-ups) for a later issue with "
-    '`python3 {script} later --workspace <this checkout> "<one line each>"`, and don\'t fail the PR for it.'
+    "goal fails without, or a security or data-loss risk. Any other bug someone could really hit, and what still holds of the "
+    "description's own Follow-ups, goes on the repo's Follow-ups issue with "
+    '`python3 {script} later --workspace <this checkout> "<one line each>"`. Leave out nits, refactors and ideas, and don\'t fail the PR for any of it.'
 )
 
 LOST_STEP_QUESTION = (
@@ -156,6 +156,7 @@ def conflict_prompt(
     target: str,
     sha: str,
     fullsend_script: Path,
+    base_remote: str = "origin",
 ) -> str:
     """Rewrite a member's conflict-fix prompt to use `fullsend.py integrate`."""
     command = (
@@ -163,15 +164,19 @@ def conflict_prompt(
         f"--full-send-generation {shlex.quote(generation)} --head {shlex.quote(sha)}"
     )
     text = text.replace("OK to git push --force-with-lease", "Use the audited push gate")
-    text = text.replace(
-        f"Merge origin/{target}. Rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack.",
-        f"Run `{command}`.",
-    )
+    for remote in dict.fromkeys((base_remote or "origin", "origin")):
+        text = text.replace(
+            f"Merge {remote}/{target}. Rebase onto it instead if this repo's rules say so, it keeps a linear history, or the branch is in a stack.",
+            f"Run `{command}`.",
+        )
     text = text.replace("gate push --execute --force-with-lease", "gate push --execute")
+    br = base_remote or "origin"
+    fetch_note = f"after running `git fetch --multiple origin {shlex.quote(br)}`" if br != "origin" else "after fetching"
+    refetch_note = f"run `git fetch --multiple origin {shlex.quote(br)}`" if br != "origin" else "fetch"
     return (
         text
-        + f"\nFor the integration step use only `{command}`, after fetching. If it says the source or target changed, run "
-        f"`python3 {shlex.quote(str(fullsend_script.with_name('greenlight.py')))} scan --workspace .`, fetch and run it once more. "
+        + f"\nFor the integration step use only `{command}`, {fetch_note}. If it says the source or target changed, run "
+        f"`python3 {shlex.quote(str(fullsend_script.with_name('greenlight.py')))} scan --workspace .`, {refetch_note} and run it once more. "
         "It merges the target when allowed, otherwise uses the managed rebase or stops. Respect stricter repository rules. "
         "On a merge conflict preserve both histories, resolve and commit the merge normally. Push it without force flags. "
         "Only for a managed rebase use fullsend.py rebase --continue, then add --force-with-lease --recorded-rebase "
@@ -194,7 +199,9 @@ def tryout_prebake_context(r: dict[str, Any]) -> str:
         tags = []
         for g in gates:
             how = "reused CI" if g.get("reused_ci") else ("cached" if g.get("cached") else f"{g.get('secs', 0)}s")
-            tags.append(f"{g.get('name')} ({'pass' if g.get('ok') else 'FAIL'}, {how})")
+            detail = str(g.get("detail") or "")
+            passed = detail if detail.startswith("pass, ") else "pass"  # "pass, 2 left to CI": local_gates.outcome
+            tags.append(f"{g.get('name')} ({passed if g.get('ok') else 'FAIL'}, {how})")
         lines.append(f"- Hard gates: {', '.join(tags)}")
     shots = [str(s) for s in (pre.get("screenshots") or ()) if s]
     if shots:

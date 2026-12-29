@@ -55,7 +55,7 @@ HERE = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {"local": False, "debounce": 8, "max_wait": 60, "cooldown": 30, "retry": 10, "timeout": 900, "settle": 120,
                            "lock_wait": 600}
 REASONS = frozenset({"pane_done", "pane_waiting", "pane_exit", "ci", "mr", "verify", "manual", "step",
-                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck", "sibling"})
+                     "stale", "agent_done", "agent_waiting", "answer", "auto_answer", "deadline", "full_send", "recheck", "sibling", "job_done"})
 CHAINED = frozenset({"step", "stale", "auto_answer", "recheck", "sibling"})  # greenlight's own re-queues are bounded
 CHAIN_MAX = 6  # CHAINED: a step that went through (or went stale, or greenlight answered itself) queues the next; this many in
                # a row, then a real trigger must come
@@ -221,6 +221,8 @@ def enqueue(path: str, reason: str = "manual", now: float | None = None, blockin
             diag.event("microtick", op="enqueue", reason=reason, ws_h=diag.h(root), ok=False, status="chain_cap")
             return None
         rec = schedule(prev | {"path": root, "chain": chain}, now, config())
+        if reason == "job_done":
+            rec["job_done_at"] = now
         if due_at is not None:
             rec["due"] = max(rec["due"], due_at)
             if prev.get("pending"):
@@ -316,6 +318,7 @@ def _claim(k: str, now: float) -> dict[str, Any] | None:
             return None
         claimed = dict(rec)
         rec.update(pending=False, last_run=now, reasons={}, n=0, claim=claimed)
+        rec.pop("job_done_at", None)
         rec.pop("retry_at", None)
         rec.pop("generation", None)
         _write(k, rec)
@@ -413,6 +416,8 @@ def _drain_entries(cfg: dict[str, Any]) -> list[dict[str, Any]]:
 def _run_claim(claimed, runner, cfg, reason):
     try:
         with diag.span("microtick", op="run", reason=reason, ws_h=diag.h(claimed["path"]), n=claimed.get("n")) as d:
+            if completed := claimed.get("job_done_at"):
+                d["wait_secs"] = max(0, time.time() - completed)
             scope = {}
             if gen := claimed.get("generation"):
                 import fullsend  # noqa: PLC0415
@@ -473,10 +478,52 @@ def next_due() -> float | None:
     return min(due) if due else None
 
 
+def _wake_finished_jobs() -> None:
+    """The watch loop sees simulator/tryout exits quickly. The minute poll catches missed exits."""
+    try:
+        _check_jobs()
+    except Exception as e:  # noqa: BLE001 - job tracking cannot prevent unrelated queue entries from draining
+        diag.event("microtick", op="jobs", **diag.failure(e))
+
+
+def _check_jobs() -> None:
+    import guardrails  # noqa: PLC0415
+    jobs = [j for r in guardrails._load_watch().values() if (j := r.get("job")) and j.get("waits")]
+    if not jobs:
+        if not (qdir() / ".jobs.json").exists():
+            return
+    elif not poll_enabled():
+        return
+    with _locked("jobs", blocking=False, tries=1) as got:
+        if not got:
+            return
+        prior = _read(".jobs")
+        fired = {}
+        for job in jobs:
+            key = job["generation"]
+            if prior.get(key) == job["waits"]:
+                fired[key] = job["waits"]
+                continue
+            for pid in job["waits"]:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    if enqueue(job["path"], "job_done", immediate=True, generation=key):
+                        fired[key] = job["waits"]
+                    break
+                except (OSError, ValueError):
+                    continue
+        if not fired and prior:
+            (qdir() / ".jobs.json").unlink(missing_ok=True)
+        elif prior != fired:
+            _write(".jobs", fired)
+
+
 def watch(interval: float = 2.0, once: bool = False) -> None:
     """The local watcher loop: drain due micro-ticks, then sleep until the next one is due (at most `interval`)."""
     while True:
         try:
+            _wake_finished_jobs()
             run_due()
         except Exception as e:  # noqa: BLE001 - one bad entry never stops the watcher
             diag.event("microtick", op="watch", **diag.failure(e))
@@ -656,6 +703,7 @@ def poll(states: dict[str, set[str]] | None = None, settled=None, now: float | N
     step starts within a few minutes instead of at the next scheduled tick (an average 15 min of a 30 min one)."""
     if not poll_enabled():
         return []
+    _wake_finished_jobs()
     cfg, now = config(), time.time() if now is None else now
     with _locked("poll", blocking=False, tries=1) as got:
         if not got:

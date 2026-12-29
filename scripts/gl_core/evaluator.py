@@ -55,6 +55,14 @@ BUILDS_ON_WAIT_RE = re.compile(
     rf"\bwait(?:ing)?\s+(?:for|until)\s+(?P<wait>(?:both|all|\d+|{_DEP_REF})[^.;\n]*?\b(?:merg\w*|land\w*)\b(?:,?\s*then\s+rebase\b[^.;\n]*)?)[.!]?",
     re.I,
 )
+_DEP_REFS = rf"(?:both\s+)?{_DEP_REF}(?:\s*(?:,\s*(?:and\s+)?|\band\s+|&\s*){_DEP_REF})*"
+_DEP_LANDS = rf"{_DEP_REFS}\s+(?:to\s+)?(?:(?:is|are|has|have|be|been|gets?|got)\s+)*(?:merge[ds]?|land(?:s|ed)?)\b"
+_DEPENDS_RE = re.compile(  # "once !9 is green" or "waiting on !9 CI" may well be about its own MR: those need a merge or a landing
+    rf"\b(?:builds?\s+on|depend(?:s|ing)?\s+on|blocked\s+(?:on|by)|stacked\s+on|on\s+top\s+of)\s+(?:{_DEP_LANDS}|{_DEP_REFS})"
+    rf"|\b(?:after|once|until|wait(?:s|ing)?\s+(?:for|on))\s+{_DEP_LANDS}(?:\s+(?:and|&)\s+{_DEP_LANDS})*"
+    rf"|\(after\s+{_DEP_REFS}\s*\)",
+    re.I,
+)
 VERIFY_MAX_ROUNDS = 3
 
 
@@ -202,6 +210,14 @@ def work_resumes_on(text: str, *, when_fn: Any = when) -> str | None:
 def paused_on_mr(text: str | None) -> int | None:
     """The MR number a goal pauses work on (`pause until !12 merges`), or None."""
     m = PAUSE_ON_MR_RE.search(text or "")
+    return int(m[1]) if m else None
+
+
+def own_mr_ref(text: str | None) -> int | None:
+    """The first `!N` a GitLab workspace's comment names as its own MR, skipping the ones it only waits for: `(after !5)`."""
+    for clause in (_DEPENDS_RE, PAUSE_ON_MR_RE, AFTER_RE):  # whole lists first: the other two stop at one ref
+        text = clause.sub(" ", text or "")
+    m = re.search(r"!(\d+)", text or "")
     return int(m[1]) if m else None
 
 
@@ -496,7 +512,18 @@ def check_metadata(step: str, mr: dict[str, Any], ws: dict[str, Any], milestone:
     return "greenlight", "mark ready for review", ready
 
 
-def blocked_merge(mr: dict[str, Any], opts: Any) -> tuple[str, str, Any]:
+def _blockers(mr: dict[str, Any], project: str) -> str:
+    """The open MRs GitLab says block this one: "!3" in `project`, "acme/other!3" in another."""
+    def name(proj: str, iid: Any) -> str:
+        if not proj:
+            return f"!{iid} in another project"  # GitLab didn't say which
+        return f"!{iid}" if proj.lower() == project.lower() else f"{proj}!{iid}"
+    refs, iids = mr.get("_blocked_by_refs") or [], mr["_blocked_by"]
+    # fewer refs than MRs: cached by a version that left some out
+    return ", ".join([name(p, i) for p, i in refs] if len(refs) == len(iids) else [f"!{i}" for i in iids])
+
+
+def blocked_merge(mr: dict[str, Any], opts: Any, project: str = "") -> tuple[str, str, Any]:
     st = mr.get("detailed_merge_status")
     if st == "need_rebase":
         if flag_on(opts, "auto_rebase"):
@@ -507,7 +534,7 @@ def blocked_merge(mr: dict[str, Any], opts: Any) -> tuple[str, str, Any]:
     if st == "in_merge_queue":
         return "ci", "in GitHub's merge queue", None
     if st == "merge_request_blocked" and mr.get("_blocked_by"):
-        return "dependency", "waiting on " + ", ".join(f"!{i}" for i in mr["_blocked_by"]) + " to merge first", None
+        return "dependency", f"waiting on {_blockers(mr, project)} to merge first", None
     if st == "blocked_status":
         return "me", "GitHub blocks the merge (branch protection): check the PR", None
     return "me", f"not mergeable: {st}", None
@@ -571,7 +598,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
     proj, iid = ws["project"], mr["iid"]
     opts = gl.lifecycle_opts(proj)
     if mr.get("detailed_merge_status") != "mergeable":
-        return blocked_merge(mr, opts)
+        return blocked_merge(mr, opts, proj)
 
     github = ws.get("forge") == "github"
     how = mr_merge_method(gl.repo_merge_method(proj, opts), mr)

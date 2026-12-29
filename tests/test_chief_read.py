@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 
+import chief_perms
 import chief_read
 
 
@@ -32,6 +33,20 @@ def test_read_tool_stdio(gl_home, tmp_path):
     assert [r["result"]["content"][0]["text"] for r in results[2:5]] == ["hello", "file\noutside", commands[2][3:] + " "]
     assert all(r["result"]["isError"] for r in results[5:-2]) and not (root / "edit").exists()
     assert [r["error"]["code"] for r in results[-2:]] == [-32601, -32602]
+
+
+def test_secrets_in_a_readable_folder_are_refused(gl_home):
+    (gl_home / "secrets").mkdir()
+    for name in ("web-terminal.token", "secrets/key", "note"):
+        (gl_home / name).write_text("s3cret")
+    names = ("web-terminal.token", "secrets/key", "note")
+    data = [json.dumps({"id": i, "method": "tools/call", "params": {"name": "chief_read", "arguments": {"command": f"cat {gl_home}/{name}"}}})
+            for i, name in enumerate(names)]
+    proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(gl_home)]), "[]"],
+                          env=dict(os.environ, GREENLIGHT_HOME=str(gl_home)), input="\n".join(data), text=True, capture_output=True, check=True)
+    token, key, note = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
+    assert token["isError"] and key["isError"] and not note.get("isError")
+    assert "s3cret" not in json.dumps([token, key]) and note["content"][0]["text"] == "s3cret"
 
 
 def test_scoped_read_results_and_paging(tmp_path, monkeypatch):
@@ -67,10 +82,10 @@ def test_nested_exclusion_and_utf8_page(gl_home, tmp_path, monkeypatch):
     child.mkdir(parents=True)
     (gl_home / "last.json").write_text(json.dumps({"rows": [{"path": str(path)} for path in (parent, child)]}))
     monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps([str(parent)]))
-    monkeypatch.setattr(chief_read.chief_perms, "home", lambda: str(gl_home))
-    profile = chief_read.chief_perms.profile()
+    monkeypatch.setattr(chief_perms, "home", lambda: str(gl_home))
+    profile = chief_perms.profile()
     assert f"Read(/{child}/**)" in profile["permissions"]["deny"]
-    flags = chief_read.chief_perms.chief_args("codex", profile)
+    flags = chief_perms.chief_args("codex", profile)
     assert f'"{child}"="none"' in " ".join(flags)
     args = next(flag for flag in flags if flag.startswith("mcp_servers.chief.args="))
     _, roots, excluded = json.loads(args.split("=", 1)[1])
@@ -88,7 +103,7 @@ def test_transcript_link_pinned_at_launch(tmp_path, monkeypatch):
     (logs / "turn").write_text("answer")
     link = tmp_path / "sessions"
     link.symlink_to(logs)
-    roots = chief_read.chief_perms.profile([])["permissions"]["additionalDirectories"]
+    roots = chief_perms.profile([])["permissions"]["additionalDirectories"]
     assert str(logs.resolve()) in roots
     link.unlink()
     assert chief_read.call({"command": f"cat {logs.resolve()}/turn"}, roots)["content"][0]["text"] == "answer"

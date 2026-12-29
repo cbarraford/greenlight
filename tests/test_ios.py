@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import re
 import subprocess
 from pathlib import Path
 from unittest import mock
@@ -148,6 +149,59 @@ def test_a_ui_suite_gets_an_hour(gl_home, tmp_path, monkeypatch):
     assert limits["test"] == 3600
 
 
+def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_path, monkeypatch):
+    (tmp_path / "App.xcodeproj").mkdir()
+    ran = []
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios, "ensure_simulator", lambda *_, **__: {"udid": "U"})
+    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: ran.append((argv, timeout)) or _cp(argv))
+    def test(*more):
+        ran.clear()
+        ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", *more, "--json"])
+        return next((" ".join(argv), secs) for argv, secs in ran if argv[-1] == "test")
+    argv, secs = test()
+    assert secs == 3600 and "-test-timeouts-enabled" not in argv
+    argv, secs = test("--each-test-secs", "1200", "--suite-secs", "10800")
+    assert secs == 10800 and argv.endswith("-test-timeouts-enabled YES -default-test-execution-time-allowance 1200 "
+                                           "-maximum-test-execution-time-allowance 1200 test")
+    with pytest.raises(ValueError, match="suite-secs"):
+        ios.test_app(tmp_path, scheme="App", suite_secs=0)
+
+
+def test_the_whole_iphone_suite_fits_its_limits():
+    """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac.
+    The gate must outlast it, or a stuck run leaves no log."""
+    import ios_fixture
+    import tryout
+    repo = Path(__file__).resolve().parent.parent
+    tests = sum(len(re.findall(r"^    func test\w+\(\)", f.read_text(), re.M)) for f in (repo / "ios/GreenlightUITests").glob("*.swift"))
+    assert tests, "no test found: has their form changed?"
+    assert tests * 90 <= ios_fixture.SUITE_SECS, "raise SUITE_SECS (tests/ios_fixture.py) and gate_secs (.greenlight-tryout.json), or drop tests"
+    asked = json.loads((repo / ".greenlight-tryout.json").read_text())
+    assert tryout.gate_secs(asked, "test-ios") == asked["gate_secs"]["test-ios"] >= ios_fixture.SUITE_SECS + 300
+
+
+def test_a_remote_mac_gets_the_suites_limits_too_and_ssh_outlasts_them(gl_home, tmp_path, monkeypatch):
+    import ios_bridge
+    ran = []
+    monkeypatch.setattr(ios.sys, "platform", "linux")
+    monkeypatch.setattr(ios_bridge, "sync_to_mac", lambda *_: {"ok": True, "remote_path": "/w"})
+    monkeypatch.setattr(ios_bridge, "_ssh_run", lambda _host, cmd, timeout=0, **_: ran.append((cmd, timeout)) or subprocess.CompletedProcess([], 0, b'{"ok": false}', b""))
+    ios.test_app(tmp_path, mac_host="builder-mac")
+    ios.test_app(tmp_path, mac_host="builder-mac", each_test_secs=60, suite_secs=7200)
+    ios.build_app(tmp_path, mac_host="builder-mac")
+    assert [secs for _, secs in ran] == [4200, 7800, 1200]
+    assert "--suite-secs" not in ran[0][0] and "--each-test-secs 60 --suite-secs 7200" in ran[1][0]
+
+
+def test_only_the_push_tests_restart_springboard():
+    """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
+    ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
+    uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
+    others = [line for name, line in uses if name != "Notifications.swift"]
+    assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
+
+
 def test_a_command_that_times_out_keeps_its_output():
     p = ios._run(["sh", "-c", "echo Test Case started; exec sleep 30"], timeout=1)
     assert p.returncode == 124 and p.stdout == "Test Case started\n" and "timed out after 1s" in p.stderr
@@ -236,8 +290,9 @@ def test_doctor_macos_and_linux(gl_home, tmp_path, monkeypatch):
 # ---- Simulator lifecycle, isolation, cleanup & pruning
 
 
-def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_home, tmp_path):
+def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_home, tmp_path, monkeypatch):
     """A record saved under #478 stored "ws-<hash>"; DerivedData is named "workspace-<hash>" and must survive prune."""
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
     ws = tmp_path / "\u65e5\u672c"
     ws.mkdir()
     real = ios.workspace_slug(ws)
@@ -245,8 +300,11 @@ def test_prune_keeps_derived_data_of_live_worktree_with_a_stale_stored_slug(gl_h
     assert ios.save_workspace_record(ws, {"slug": old})["slug"] == old != real
     dd = ios.derived_dir(ws)
     dd.mkdir(parents=True)
-    # A temporary GREENLIGHT_HOME doesn't isolate the Mac's simulator inventory.
-    with mock.patch.object(ios, "_simctl_devices", return_value=[]):
+    # A temporary GREENLIGHT_HOME doesn't isolate the Mac's simulator inventory (default or testing set).
+    with (
+        mock.patch.object(ios, "_simctl_devices", return_value=[]),
+        mock.patch.object(ios, "_run", side_effect=AssertionError("must not shell out to real simctl")),
+    ):
         pruned = ios.prune_orphans()
     assert pruned["removed_derived"] == [] and dd.is_dir()
 
@@ -310,6 +368,37 @@ def test_sim_clone_reuse_actions_and_prune(gl_home, tmp_path, monkeypatch):
     assert str(gone.resolve()) in pruned["removed_records"]
     assert "stale-dir-12345678" in pruned["removed_derived"]
     assert "gl-stray-00000000" in pruned["removed_sims"]
+
+
+def test_a_killed_runs_clones_go_with_their_workspace(gl_home, tmp_path, monkeypatch):
+    """xcodebuild deletes the clones it spread the tests over, unless it was killed. Another workspace's are left alone."""
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    mine, other = tmp_path / "mine", tmp_path / "other"
+    mine.mkdir()
+    other.mkdir()
+    ios.save_workspace_record(mine, {"sim_name": "gl-mine-legacy"})
+    ios.save_workspace_record(other, {})
+    names = [f"Clone 1 of gl-{ios.workspace_slug(mine)}", "Clone 2 of gl-mine-legacy",
+             f"Clone 1 of gl-{ios.workspace_slug(other)}", "Clone 1 of gl-gone-00000000", "Clone 1 of iPhone 16"]
+    clones = [{"name": f"Clone 9 of gl-{ios.workspace_slug(mine)}", "isAvailable": False}, *[{"udid": n, "name": n, "isAvailable": False} for n in names]]
+
+    def fake_run(argv, **_kw):
+        if argv[:4] == ["xcrun", "simctl", "--set", "testing"]:
+            if argv[4] == "list":
+                return _cp(argv, 0, _sim_list_json(clones))
+            if argv[4] in ("shutdown", "delete"):
+                assert argv[5], "must not call simctl with empty udid"
+            if argv[4] == "delete":
+                clones[:] = [c for c in clones if c.get("udid") != argv[5]]
+        return _cp(argv, 0, _sim_list_json([]) if "list" in argv else "")
+
+    monkeypatch.setattr(ios, "_run", fake_run)
+    ios.cleanup_workspace(mine)
+    assert [c["name"] for c in clones if c.get("udid")] == names[2:]
+    assert ios.prune_orphans()["removed_sims"] == ["Clone 1 of gl-gone-00000000"]
+    assert [c["name"] for c in clones if c.get("udid")] == [names[2], "Clone 1 of iPhone 16"]
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 0, json.dumps({"devices": None})))
+    assert ios._delete_clones(lambda _n: True) == []
 
 
 # ---- Parsers, build, test, run, crashes
@@ -455,6 +544,11 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     assert t["ok"] is True and t["tests"]["passed"] == 2
     ios.test_app(ws, only="DemoTests/testA,OtherTests")
     assert [x for x in asked[-1] if x.startswith("-only")] == ["-only-testing:DemoTests/testA", "-only-testing:OtherTests"]
+    assert not any(x.startswith("-parallel") for x in asked[-1])
+    ios.test_app(ws, workers=3)
+    assert asked[-1][-5:] == ["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", "3", "test"]
+    with pytest.raises(ValueError, match="workers"):
+        ios.test_app(ws, workers=0)
 
     r = ios.run_app(ws, launch_args=["-uitest"])
     assert r["ok"] is True and r["bundle_id"] == "com.acme.demo"
@@ -741,6 +835,16 @@ def test_gl_sim_ax_driver_and_dash_preview_thumbs(gl_home, tmp_path, monkeypatch
         assert snap["ok"] is True and snap["run"]["platform"] == "ios"
         spawn.assert_called_once()
     assert dash.tree_preview(str(ws), json.dumps({"action": "stop"}))["ok"] is True
+
+
+def test_no_library_copies_an_objective_c_header():
+    """XcodeGen's script for that can't replace a header it copied before: the script sandbox refuses it, and every later build fails."""
+    spec = (Path(__file__).resolve().parents[1] / "ios/project.yml").read_text(encoding="utf-8")
+    targets = re.split(r"(?m)^  (?=\w+:)", spec.partition("\ntargets:\n")[2])
+    libraries = [t for t in targets if "type: library.static" in t]
+    assert libraries
+    for t in libraries:
+        assert 'SWIFT_OBJC_INTERFACE_HEADER_NAME: ""' in t, t.partition(":")[0]
 
 
 def test_parse_xcresult_detects_suite_setup_failure_dropping_unexecuted_tests(tmp_path, monkeypatch):

@@ -2349,11 +2349,11 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
     # .git/config.lock makes the branch, then can't write its upstream) leaves no unflagged branch to base a child on
     if ade_common.git(main, "rev-parse", "--verify", "-q", f"refs/heads/{name}"):  # wt's own error is a command line to type
         raise RuntimeError(f"{_repo_config.repo_name(main)} already has a branch named {name}: pick another name")
-    hook_warn = None
+    start, warn = worktrunk.fork_base(main) if base is None else (base, "")
     pre = harness.is_untrusted_create(main, "", name=name, base=base, comment=comment)
     flagged = pre and harness.flag_untrusted_branch(main, name)
     try:
-        path = worktrunk.create(main, name, base)
+        path = worktrunk.create(main, name, start)
     except Exception as e:
         path = worktrunk.made_despite_hook(main, name, e)
         if not path:
@@ -2371,7 +2371,7 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
             if flagged:
                 harness.unflag_missing_branch(main, name)
             raise
-        hook_warn = f"The workspace was made, but the repo's post-checkout git hook {worktrunk.hook_said(e)}"
+        warn = (f"{warn}; " if warn else "") + f"The workspace was made, but the repo's post-checkout git hook {worktrunk.hook_said(e)}"
     remember(main)
     if harness.is_untrusted_create(main, path, name=name, base=base, comment=comment):
         try:
@@ -2390,8 +2390,8 @@ def create(repo, name, base=None, comment="", agent=None, prompt="", hooks=True,
                 ios.bootstrap_worktree(path)
     ade_common.set_goal(path, comment)  # none too: a deleted workspace's goal may still be stored under this path
     out: dict = {"worktree": {"id": path, "path": path}}
-    if hook_warn:
-        out["warn"] = hook_warn
+    if warn:
+        out["warn"] = warn
     ran, err = trust.repo_hook("setup", path, main) if hooks else (False, None)
     if not ran and err == "untrusted":
         out["warn"] = (f"{out['warn']}; " if "warn" in out else "") + "the repo's setup isn't approved (trust.py status), so it didn't run"

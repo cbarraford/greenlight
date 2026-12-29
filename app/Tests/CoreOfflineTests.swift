@@ -226,6 +226,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               [st(0, 5), failStep, closedOk, st(25, nil)].map(\.state.label) == ["Done", "Failed", "No result", "Running"])
         let again = (try? JSONEncoder().encode(kept.saved)).flatMap { try? JSONDecoder().decode(Msg.Saved.self, from: $0) }.map(Msg.init)
         check("a reply keeps its run's start across a relaunch, and one saved without it still loads", again?.start == t0 && loaded?.text == "hi" && loaded?.start == nil)
+        let corner = DotStart(x: 0, y: 0), far = DotStart(x: 1.0.nextDown, y: 1.0.nextDown)
+        check("dot field: the start is always one of the grid's dots, after a resize too",
+              corner.dot(cols: 25, rows: 9) == (0, 0) && far.dot(cols: 25, rows: 9) == (24, 8) && far.dot(cols: 5, rows: 3) == (4, 2) && far.dot(cols: 0, rows: 0) == (0, 0))
+        let starts = (0..<200).map { _ in DotStart().dot(cols: 25, rows: 9) }
+        check("dot field: each new field picks its start at random, across and down",
+              Set(starts.map(\.col)).count > 5 && Set(starts.map(\.row)).count > 3 && starts.allSatisfy { (0..<25).contains($0.col) && (0..<9).contains($0.row) })
     }
     check("Chief's [console: mc-…] opens a tab and isn't shown", staged("Here it is.\n[console: mc-ab12]") == Staged(text: "Here it is.", stage: nil, console: "mc-ab12") && staged("Opening [console: mc-a").text == "Opening")
     check("Chief's [open: URL] opens a forge page and isn't shown", staged("Here's the PR.\n[open: https://github.com/acme/widgets/pull/7]")
@@ -1169,15 +1175,25 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && Diag.classify("") == "none" && Diag.classify("weird") == "other"
           && Diag.verb("python3 /x/scripts/dash.py task repos") == "dash.task"
           && Diag.verb("echo hi") == "shell" && Diag.cpu() >= 0 && Diag.rss() > 0)
-    if case .bug(let op, let id, let upto, let never, let auto)? = DashboardCommand.decode(["cmd": "bug", "op": "file", "id": "gle-a", "upto": 12.5]) {
+    if case .bug(let op, let id, let upto, let never, let auto, let form, let ids, let shown)? = DashboardCommand.decode(["cmd": "bug", "op": "file", "id": "gle-a", "upto": 12.5]) {
         check("bridge: a bug report carries its error and what was shown, and is automatic only when it says so",
-              op == "file" && id == "gle-a" && upto == 12.5 && !never && !auto)
+              op == "file" && id == "gle-a" && upto == 12.5 && !never && !auto && !form && ids.isEmpty && shown.isEmpty)
     } else { check("bridge: a bug report decodes", false) }
+    if case .bug(let op, let id, _, _, _, _, let ids, let shown)? = DashboardCommand.decode(["cmd": "bug", "op": "reopen", "id": "gle-a", "shown": "exact"]) {
+        check("bridge: reopen carries id and shown text", op == "reopen" && id == "gle-a" && ids.isEmpty && shown == "exact")
+    } else { check("bridge: reopen decodes", false) }
+    let named = "issue:cbarraford/greenlight#1159@" + String(repeating: "a", count: 40)
+    if case .bug(let op, _, _, _, _, _, let ids, _)? = DashboardCommand.decode(["cmd": "bug", "op": "ack_fixes", "ids": ["gle-a", "issue:x/y#1", named, String(repeating: "x", count: 129)]]) {
+        check("bridge: ack_fixes carries ids, each with its fix's commit", op == "ack_fixes" && ids == ["gle-a", "issue:x/y#1", named])
+    } else { check("bridge: ack_fixes decodes", false) }
     check("bridge: a bug report with no error, or an unknown op, is dropped",
-          DashboardCommand.decode(["cmd": "bug", "op": "file"]) == nil && DashboardCommand.decode(["cmd": "bug", "op": "rm"]) == nil)
+          DashboardCommand.decode(["cmd": "bug", "op": "file"]) == nil && DashboardCommand.decode(["cmd": "bug", "op": "reopen"]) == nil
+          && DashboardCommand.decode(["cmd": "bug", "op": "rm"]) == nil)
     check("bug reports: only the setting makes a report automatic",
           bugAllowed("status", auto: false, mode: "ask") && !bugAllowed("status", auto: false, mode: "manual") && bugAllowed("file", auto: false, mode: "manual")
-          && bugAllowed("file", auto: true, mode: "auto") && !bugAllowed("file", auto: true, mode: "ask"))
+          && bugAllowed("file", auto: true, mode: "auto") && !bugAllowed("file", auto: true, mode: "ask")
+          && bugAllowed("notices", auto: false, mode: "manual") && bugAllowed("ack_fixes", auto: false, mode: "manual")
+          && bugAllowed("reopen", auto: false, mode: "ask") && !bugAllowed("reopen", auto: true, mode: "auto"))
     let bugSettings = AppSettings()
     bugSettings.bugReports = "ask"; ud.removeObject(forKey: "bugAutoSince")
     bugSettings.bugReports = "auto"
@@ -1525,13 +1541,13 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             raw.append(Data(bytes: &le, count: 2))
         }
         let unalignedSlice = raw[1..<raw.count]
-        let buf = Speech.shared.floatBuf24k(unalignedSlice, format: fmt24)
+        let buf = floatBuf24k(unalignedSlice, format: fmt24)
         let ch = buf?.floatChannelData?[0]
         check("chief latency: floatBuf24k converts Int16 PCM safely including unaligned slices and rejects empty/1-byte input",
               buf?.frameLength == 3
               && ch != nil && abs(ch![0]) < 1e-6 && abs(ch![1] - Float(32767) / 32768.0) < 1e-5 && abs(ch![2] + 1.0) < 1e-6
-              && Speech.shared.floatBuf24k(Data(), format: fmt24) == nil
-              && Speech.shared.floatBuf24k(Data([0x01]), format: fmt24) == nil)
+              && floatBuf24k(Data(), format: fmt24) == nil
+              && floatBuf24k(Data([0x01]), format: fmt24) == nil)
         let mdEmpty = mdStreaming("")
         let mdSingle = mdStreaming("Hello **world**")
         let mdMulti = mdStreaming("Para one\n\nPara **two**")

@@ -15,6 +15,7 @@ import dash
 import decisions
 import greenlight
 import orchestrate
+import ws_state
 from conftest import SCRIPTS
 
 AUTONOMY_SCRIPT = SCRIPTS / "autonomy.py"
@@ -541,6 +542,37 @@ def test_undo_agent_stuck_deadline_stops_fork_and_survives_close_stale(dl_env):
     greenlight.close_stale([r])
     reasked = next(x for x in decisions.load() if x.get("key") == f"@undo:{aid}")
     assert decisions.is_open(reasked), f"deadline undo ping must stay open across scan: {reasked}"
+
+
+@pytest.mark.parametrize(("reply", "owner", "said"), [(None, "me", "waiting on your answer"), ("leave it", "me", "you left it"),
+                                                      ("dispatch again", "agent", "")])
+def test_an_undone_dispatch_again_whose_launch_was_held_back_waits_on_you(dl_env, reply, owner, said):
+    """The launch never reached the card, so its verdict doesn't name the automatic answer that was undone."""
+    assert _cli("set", "--deadline", "agent-stuck", "on", "--round-times", "16:00", "--tz", "UTC").returncode == 0
+    r = _row(name="ws-fork", path="/tmp/ws-fork", step="ci_green", owner="agent", draft=False)
+    _write_scan(dl_env, [r])
+    sig = orchestrate.sig(r)
+    ping_key = f"@stuck:ws-fork:{sig}"
+    greenlight.ping("ws-fork: stalled.\nOptions: dispatch again | leave it", key=ping_key, ws=["ws-fork"], kind="agent-stuck")
+    rec = decisions.load()[-1]
+    r["mr"]["failed_jobs"] = [{"name": "test", "id": 101}]
+    card = ws_state.load("ws-fork")
+    card["forks"] = {sig: {"choice": orchestrate.FORK[-1], "done": True, "ping_key": ping_key, "why": "it stalled", "ts": rec["ts"] - 1,
+                           **orchestrate.ci_mark(r)}}
+    ws_state.save(card)
+    dl_at = rec["deadline"]["at"]
+    asks.run_answers([r], now=dl_at)
+    aid = next(e for e in autonomy.audit_log() if e.get("act") == "deadline")["id"]
+    autonomy.undo(aid, now=dl_at + 60)
+    if reply:
+        with decisions.book() as recs:
+            decisions.settle(next(x for x in recs if x["key"] == f"@undo:{aid}"), reply, "inbox", at=dl_at + 90)
+    r["mr"]["failed_jobs"][0]["id"] = 202  # CI ran again: the question is still yours, for the planner too
+    assert not orchestrate.fork_superseded(r, card["forks"][sig], decisions.load(), card=card, s=sig)
+    greenlight.asking_holds([r])
+    assert r["next"]["owner"] == owner, r["next"]
+    if said:
+        assert r["next"]["action"] == f"{said}: it stalled" and r["next"]["asked"] == f"@undo:{aid}", r["next"]
 
 
 def test_deliver_rejects_same_option_after_deadline_fired_and_safety_hardening(dl_env):
