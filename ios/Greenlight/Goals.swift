@@ -8,12 +8,18 @@ struct Goals: View {
     @State private var all = false
 
     var body: some View {
-        let goals = store.goals, loud = goals.filter { $0.kind != .quiet }, still = goals.filter { $0.kind == .quiet }
-        let shipped = store.shipped, decided = store.decided
+        let goals = store.filteredGoals, loud = goals.filter { $0.kind != .quiet }, still = goals.filter { $0.kind == .quiet }
+        let shipped = store.filteredShipped, decided = store.filteredDecided
         if store.loadingGoals {
             Section("Your goals") { Skeleton() }
         } else if goals.isEmpty && shipped.isEmpty && decided.isEmpty && store.knowsGoals {
-            Empty()
+            if store.isProjectFiltered {
+                if store.filteredAsked.isEmpty {
+                    FilteredEmpty(icon: "bolt", title: "Nothing on Loft for \(store.projectFilterLabel)", detail: "Try another project or show all projects.")
+                }
+            } else {
+                Empty()
+            }
         } else if !goals.isEmpty {
             Section(store.offline ? store.asOf.map { "Your goals, \(ago($0))" } ?? "Your goals" : "Your goals") {
                 Rows(quiet ? loud + still : loud) { goal in

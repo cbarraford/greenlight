@@ -27,13 +27,14 @@ struct Loft: View {
     }
 
     @ViewBuilder private var content: some View {
-        let asked = store.asked
+        let asked = store.filteredAsked
         HStack(alignment: .top, spacing: DS.Space.s8) {
             heading.frame(maxWidth: .infinity, alignment: .leading)
             Button { path.append(.hosts) } label: { Image(ds: "server", size: 20).foregroundStyle(Color.ink).frame(width: 44, height: 44).contentShape(.rect) }
                 .buttonStyle(.plain).accessibilityLabel("Hosts").padding(.trailing, -DS.Space.s12).padding(.top, -DS.Space.s8)
         }
         .padding(.bottom, DS.Space.s4)
+        ProjectFilterBar()
         if let done = store.done { Done(notice: done) }
         Troubles(pair: pair)
         ForEach(store.held) { NotSent(held: $0) }
@@ -56,7 +57,7 @@ struct Loft: View {
     }
 
     private var driving: String? {
-        let goals = store.goals, n = goals.count { $0.driven > 0 }
+        let goals = store.filteredGoals, n = goals.count { $0.driven > 0 }
         guard n > 0 else { return nil }
         let zones = Set(store.hosts.compactMap { $0.loft?.confidence })
         let zone = zones.count == 1 ? zones.first.map { ", " + ($0 == "yolo" ? "YOLO" : $0.capitalized) } ?? "" : ""  // set on the Mac
@@ -66,10 +67,10 @@ struct Loft: View {
     /// What the page comes to (DESIGN.md §10.19a). It never says less than a goal under it does, so a host in trouble comes after them.
     static func title(_ store: Store) -> String {
         if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
-        if !store.asked.isEmpty { return Question.count(store.asked.count) }
+        if !store.filteredAsked.isEmpty { return Question.count(store.filteredAsked.count) }
         if store.unheard { return "Checking your hosts" }
         if !store.hosts.isEmpty, store.hosts.allSatisfy({ $0.trouble == .unpaired }) { return store.hosts.count == 1 ? "Pair your host again" : "Pair your hosts again" }
-        let goals = store.goals, move = goals.count { $0.kind == .move }, off = goals.count { $0.kind == .off }, needs = goals.count { $0.kind == .needs }
+        let goals = store.filteredGoals, move = goals.count { $0.kind == .move }, off = goals.count { $0.kind == .off }, needs = goals.count { $0.kind == .needs }
         if move > 0 { return move == 1 ? "One goal ready for you" : "\(move) goals ready for you" }
         if off > 0 { return off == 1 ? "One goal off track" : "\(off) goals off track" }
         if needs > 0 { return needs == 1 ? "One goal needs you" : "\(needs) goals need you" }  // with no question here: its agent waits, say

@@ -33,7 +33,7 @@ struct Answer: View {
             if let place {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Later") {
-                        let rest = store.asked.dropFirst(place + 1)
+                        let rest = queue.dropFirst(place + 1)
                         if let next = rest.first, !path.isEmpty { path[path.count - 1] = .answer(next.id) } else { dismiss() }
                     }
                 }
@@ -50,10 +50,16 @@ struct Answer: View {
         }
     }
 
-    /// Where it stands among the open questions, when there's more than one.
-    private var place: Int? { store.asked.count > 1 ? store.asked.firstIndex { $0.id == id } : nil }
+    /// The visible queue this question came from: the filtered list when it's in it, else all open questions (e.g. from a notification).
+    private var queue: [Store.Asked] {
+        let filtered = store.filteredAsked
+        return filtered.contains(where: { $0.id == id }) ? filtered : store.asked
+    }
 
-    private var count: String? { place.map { "\($0 + 1) of \(store.asked.count)" } }
+    /// Where it stands among the open questions, when there's more than one.
+    private var place: Int? { queue.count > 1 ? queue.firstIndex { $0.id == id } : nil }
+
+    private var count: String? { place.map { "\($0 + 1) of \(queue.count)" } }
 
     private var typed: String { words.trimmingCharacters(in: .whitespacesAndNewlines) }
 

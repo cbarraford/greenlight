@@ -10,7 +10,7 @@ struct Center: View {
     let pair: () -> Void
 
     var body: some View {
-        let spots = store.spots
+        let spots = store.filteredSpots
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 header(spots)
@@ -55,6 +55,7 @@ struct Center: View {
                     .pickerStyle(.segmented).fixedSize()
                 }
             }
+            ProjectFilterBar()
             let counts = [Space.State.needs, .crashed, .raised].map { s in (s, spots.count { $0.space.state == s }) }.filter { $0.1 > 0 }
             if !counts.isEmpty {
                 let line = size.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: DS.Space.s4)) : AnyLayout(HStackLayout(spacing: DS.Space.s16))
@@ -110,14 +111,18 @@ struct Center: View {
         }
     }
 
-    private var empty: some View {
-        VStack(alignment: .leading, spacing: DS.Space.s4) {
-            Icon("hex", 20).foregroundStyle(Color(DS.Palette.fgFaint))
-            Text(store.hosts.isEmpty ? "No host paired" : "No workspaces yet").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
-            Text(store.hosts.isEmpty ? "Pair a host to see its workspaces here." : "Each task your agents work on gets a hex here.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
-            if store.hosts.isEmpty { Button("Pair a host…", action: pair).buttonStyle(.ds(.secondary)).padding(.top, DS.Space.s8) }
+    @ViewBuilder private var empty: some View {
+        if store.isProjectFiltered {
+            FilteredEmpty(icon: "hex", title: "No workspaces in \(store.projectFilterLabel)", detail: "Try another project or show all projects.")
+        } else {
+            VStack(alignment: .leading, spacing: DS.Space.s4) {
+                Icon("hex", 20).foregroundStyle(Color(DS.Palette.fgFaint))
+                Text(store.hosts.isEmpty ? "No host paired" : "No workspaces yet").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+                Text(store.hosts.isEmpty ? "Pair a host to see its workspaces here." : "Each task your agents work on gets a hex here.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+                if store.hosts.isEmpty { Button("Pair a host…", action: pair).buttonStyle(.ds(.secondary)).padding(.top, DS.Space.s8) }
+            }
+            .padding(.top, DS.Space.s12)
         }
-        .padding(.top, DS.Space.s12)
     }
 }
 

@@ -100,6 +100,7 @@ struct Draft {
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
+    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted()) } } }
     private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again
@@ -122,6 +123,8 @@ struct Draft {
                 hosts = loaded.map { HostState(host: $0, known: known) }
                 let waiting = known.held
                 if !waiting.isEmpty { held = waiting }
+                let saved = known.selectedProjects.compactMap(Self.cleanProject)
+                if !saved.isEmpty { selectedProjects = Set(saved) }
             }
             return true
         case .failure(let err):
@@ -134,7 +137,7 @@ struct Draft {
     @discardableResult func resetVault() -> Bool {
         guard vaultError == .corrupt, vault.clear() else { return false }
         vaultError = nil
-        (hosts, held) = ([], [])
+        (hosts, held, selectedProjects) = ([], [], [])
         known.forgetAll()
         hostNotices = [:]
         pruneQuestionState()
@@ -176,6 +179,87 @@ struct Draft {
         dates.compactMap(\.self).min().flatMap { offline || isOld($0) ? $0 : nil }
     }
 
+    // ---- project filter (shared across Loft, Runway and Center; Chief, notifications and widgets stay unfiltered)
+
+    static func cleanProject(_ raw: String?) -> String? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        return s
+    }
+
+    var isProjectFiltered: Bool { !selectedProjects.isEmpty }
+
+    func toggleProject(_ project: String) {
+        guard let name = Self.cleanProject(project) else { return }
+        if selectedProjects.contains(name) { selectedProjects.remove(name) } else { selectedProjects.insert(name) }
+    }
+
+    func clearProjectFilter() { selectedProjects = [] }
+
+    /// Every project seen across all paired hosts (Loft, Runway, Center, questions and held answers).
+    var availableProjects: [String] {
+        var found: Set<String> = []
+        func add(_ raw: String?) { if let name = Self.cleanProject(raw) { found.insert(name) } }
+        for h in hosts {
+            for q in h.questions { q.allProjects.forEach { found.insert($0) } }
+            for g in h.loft?.goals ?? [] { g.allProjects.forEach { found.insert($0) } }
+            for s in h.loft?.shipped ?? [] { add(s.project) }
+            for d in h.loft?.decided ?? [] { add(d.project) }
+            for t in h.runway?.tracks ?? [] { add(t.project) }
+            for m in h.runway?.merged ?? [] { add(m.project) }
+            for w in h.boardPage.page?.workspaces ?? [] { add(w.project) }
+        }
+        for item in held { item.q.allProjects.forEach { found.insert($0) } }
+        return found.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    /// Projects listed in the picker: all known projects plus any remembered selection so it can always be unticked.
+    var pickerProjects: [String] {
+        Set(availableProjects).union(selectedProjects).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    var showProjectPicker: Bool { !hosts.isEmpty && (availableProjects.count > 1 || isProjectFiltered) }
+
+    var projectFilterLabel: String {
+        if selectedProjects.isEmpty { return "All projects" }
+        if selectedProjects.count == 1, let only = selectedProjects.first { return only }
+        return "\(selectedProjects.count) projects"
+    }
+
+    var projectFilterSummary: String {
+        if selectedProjects.isEmpty { return "All projects" }
+        return selectedProjects.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }.joined(separator: ", ")
+    }
+
+    /// Items carrying no project (e.g. from an older host, or host-wide questions) stay visible while filtered.
+    func matchesProject(_ raw: String?) -> Bool {
+        guard isProjectFiltered, let name = Self.cleanProject(raw) else { return true }
+        return selectedProjects.contains(name)
+    }
+
+    func matchesProjects(_ projects: [String]) -> Bool {
+        guard isProjectFiltered, !projects.isEmpty else { return true }
+        return projects.contains { selectedProjects.contains($0) }
+    }
+
+    var filteredAsked: [Asked] { isProjectFiltered ? asked.filter { matchesProjects($0.q.allProjects) } : asked }
+    var hiddenAskedCount: Int { asked.count - filteredAsked.count }
+    func askedCount(in project: String) -> Int { asked.count { $0.q.allProjects.contains(project) } }
+    func projectNote(for project: String) -> (text: String, urgent: Bool) {
+        let q = askedCount(in: project)
+        if q > 0 { return (q == 1 ? "1 answer needed" : "\(q) answers needed", true) }
+        let g = goals.count { $0.allProjects.contains(project) }
+        if g > 0 { return (g == 1 ? "1 goal" : "\(g) goals", false) }
+        let w = spots.count { Self.cleanProject($0.space.project) == project }
+        if w > 0 { return (w == 1 ? "1 workspace" : "\(w) workspaces", false) }
+        return ("No active items", false)
+    }
+    var filteredGoals: [Goal] { isProjectFiltered ? goals.filter { matchesProjects($0.allProjects) } : goals }
+    var filteredShipped: [LoftPage.Shipped] { isProjectFiltered ? shipped.filter { matchesProject($0.project) } : shipped }
+    var filteredDecided: [Decided] { isProjectFiltered ? decided.filter { matchesProject($0.what.project) } : decided }
+    var filteredRunwayTracks: [RunwayItem] { isProjectFiltered ? runwayTracks.filter { matchesProject($0.track.project) } : runwayTracks }
+    var filteredRunwayMerged: [RunwayPage.Merged] { isProjectFiltered ? runwayMerged.filter { matchesProject($0.project) } : runwayMerged }
+    var filteredSpots: [Spot] { isProjectFiltered ? spots.filter { matchesProject($0.space.project) } : spots }
+
     // ---- the Loft, across hosts
 
     /// Nothing to show yet, and a host still to answer. The goals of one that has aren't kept back for the others.
@@ -190,7 +274,11 @@ struct Draft {
 
     private static func parts(_ copies: [Goal]) -> [Goal.Part] {
         Dictionary(grouping: copies.flatMap { $0.parts ?? [] }, by: \.id).values
-            .compactMap { $0.min { stand($0.kind, $0.driven ?? false) < stand($1.kind, $1.driven ?? false) } }
+            .compactMap { group in
+                guard var best = group.min(by: { stand($0.kind, $0.driven ?? false) < stand($1.kind, $1.driven ?? false) }) else { return nil }
+                if cleanProject(best.project) == nil { best.project = group.compactMap { cleanProject($0.project) }.first }
+                return best
+            }
             .sorted { ($0.kind.rank, $0.id) < ($1.kind.rank, $1.id) }
     }
 
@@ -224,6 +312,9 @@ struct Draft {
         // a merged part with a question still open is `needs` here, and done in its host's own count
         if of > 1 { g.progress = .init(done: max(parts.count { $0.kind == .done }, told.map(\.done).max() ?? 0), of: of, unit: "parts") }
         (g.driven, g.moved) = (copies.map(\.driven).max() ?? 0, copies.map(\.moved).max() ?? 0)
+        if cleanProject(g.project) == nil {
+            g.project = copies.compactMap { cleanProject($0.project) }.first ?? parts.compactMap { cleanProject($0.project) }.first
+        }
         return g
     }
 
@@ -262,8 +353,21 @@ struct Draft {
     }
 
     var shipped: [LoftPage.Shipped] {
-        var seen: Set<String> = []
-        return hosts.flatMap { $0.loft?.shipped ?? [] }.sorted { $0.at > $1.at }.filter { seen.insert($0.id).inserted }
+        var byID: [String: LoftPage.Shipped] = [:]
+        for h in hosts {
+            for s in h.loft?.shipped ?? [] {
+                if let prev = byID[s.id] {
+                    let newer = s.at >= prev.at ? s : prev
+                    let older = s.at >= prev.at ? prev : s
+                    var merged = newer
+                    if Self.cleanProject(merged.project) == nil { merged.project = Self.cleanProject(older.project) }
+                    byID[s.id] = merged
+                } else {
+                    byID[s.id] = s
+                }
+            }
+        }
+        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
     }
 
     /// What Chief decided, and the host it did that on.
@@ -272,8 +376,20 @@ struct Draft {
         var id: Self { self }
     }
     var decided: [Decided] {
-        var seen: Set<LoftPage.Decided> = []  // the same one from two hosts, or twice from one, is one row
-        return hosts.flatMap { h in (h.loft?.decided ?? []).map { Decided(host: h.id, what: $0) } }.sorted { $0.what.at > $1.what.at }.filter { seen.insert($0.what).inserted }
+        struct Key: Hashable { let what, why, goal, workspace: String; let at: Double }
+        var byKey: [Key: Decided] = [:]  // the same one from two hosts (even one older without project), or twice from one, is one row
+        for h in hosts {
+            for d in h.loft?.decided ?? [] {
+                let item = Decided(host: h.id, what: d)
+                let key = Key(what: d.what, why: d.why, goal: d.goal, workspace: d.workspace, at: d.at)
+                if let prev = byKey[key] {
+                    if Self.cleanProject(prev.what.project) == nil, Self.cleanProject(d.project) != nil { byKey[key] = item }
+                } else {
+                    byKey[key] = item
+                }
+            }
+        }
+        return byKey.values.sorted { ($0.what.at, $0.what.what, $0.what.workspace) > ($1.what.at, $1.what.what, $1.what.workspace) }
     }
 
     func askChief(_ host: URL, _ text: String) { (draft, floor) = (ChiefDraft(host: host, text: text), .chief) }
@@ -317,7 +433,14 @@ struct Draft {
                 if let prev = best[item.id] {
                     let a = (t.kind.rank, -t.clampedPos, -t.at, h.host.name)
                     let b = (prev.track.kind.rank, -prev.track.clampedPos, -prev.track.at, prev.host.name)
-                    if a < b { best[item.id] = item }
+                    var winner = a < b ? item : prev
+                    let loser = a < b ? prev : item
+                    if Self.cleanProject(winner.track.project) == nil, let proj = Self.cleanProject(loser.track.project) {
+                        var updated = winner.track
+                        updated.project = proj
+                        winner = RunwayItem(host: winner.host, track: updated)
+                    }
+                    best[item.id] = winner
                 } else {
                     best[item.id] = item
                 }
@@ -343,7 +466,8 @@ struct Draft {
                     id: newer.id, pr: newer.pr ?? older.pr, ref: newer.ref.isEmpty ? older.ref : newer.ref,
                     title: newer.title, at: max(m.at, prev.at),
                     checked: bestProof.checked, part: bestProof.part, of: bestProof.of,
-                    summary: bestProof.summary, proof: bestProof.proof
+                    summary: bestProof.summary, proof: bestProof.proof,
+                    project: Self.cleanProject(newer.project) ?? Self.cleanProject(older.project)
                 )
             }
         }
