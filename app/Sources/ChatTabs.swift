@@ -358,40 +358,15 @@ extension Core {
             guard let self else { return }
             self.closingTabIDs.remove(closeKey)
             let reply = r.decode(ChatTabsReply.self)
-            if (r.succeeded && reply?.ok == true) || reply?.gone == true {
-                let hk = hostNorm(targetHost)
-                let incomingRev = reply?.rev ?? 0
-                let prevRev = self.tabsRevByHost[hk] ?? 0
-                let revAccepted = prevRev == 0 || incomingRev >= prevRev
-                if let list = reply?.tabs, !list.isEmpty {
-                    self.meetTabs(list, rev: incomingRev, from: targetHost)
-                    // Only force local removal on a rev-0 `gone` response (wiped registry) where the host confirmed `id` is absent.
-                    if reply?.gone == true && !revAccepted && incomingRev == 0 && !list.contains(where: { $0.id == id }) {
-                        self.removeClosedTabLocally(id, on: targetHost)
-                    }
-                } else if revAccepted {
-                    self.removeClosedTabLocally(id, on: targetHost)
-                }
+            if ((r.succeeded && reply?.ok == true) || reply?.gone == true),
+               let list = reply?.tabs, !list.isEmpty {
+                self.meetTabs(list, rev: reply?.rev ?? 0, from: targetHost)
                 self.tabsRev &+= 1
             } else {
                 self.tabsRev &+= 1
                 self.syncTabs(with: targetHost)
             }
         }
-    }
-
-    private func removeClosedTabLocally(_ id: String, on targetHost: String) {
-        let hk = hostNorm(targetHost)
-        if sameHost(targetHost, chatHost) {
-            if id == activeTabID, let idx = tabs.firstIndex(where: { $0.id == id }), tabs.count > 1 {
-                switchTab(to: tabs[idx > 0 ? idx - 1 : 1].id)
-            }
-            tabs.removeAll { $0.id == id }
-            hostTabs[hk] = tabs
-        } else {
-            hostTabs[hk]?.removeAll { $0.id == id }
-        }
-        teardownTabState(id, on: targetHost)
     }
 
     func teardownTabState(_ id: String, on h: String) {
@@ -528,7 +503,7 @@ extension Core {
         }
         chatHost = newHost
         let newKey = hostNorm(newHost)
-        let list = hostTabs[newKey] ?? [ChatTabInfo.mainDefault()]
+        let list = hostTabs[newKey].flatMap { $0.isEmpty ? nil : $0 } ?? [ChatTabInfo.mainDefault()]
         hostTabs[newKey] = list
         tabs = list
         let pick = activeTabByHost[newKey].flatMap { id in list.contains(where: { $0.id == id }) ? id : nil } ?? list[0].id
@@ -594,10 +569,14 @@ extension Core {
 
     // MARK: per-tab pending turns persistence
 
+    func usesLegacyPendingSlot(tabID: String, originHost: String) -> Bool {
+        tabID == ChatTabInfo.mainID && (session > 0 || sameHost(originHost, host))
+    }
+
     func savePendingTurn(_ r: Run, _ id: String, lost: Bool = false) {
         let rec: [String: Any] = ["id": id, "question": r.question, "watch": r.watch, "checkIn": r.checkIn,
                                   "host": r.runHost, "tab": r.tabID, "origin": r.originHost]
-        if r.tabID == ChatTabInfo.mainID && (session > 0 || sameHost(r.originHost, host)) {
+        if usesLegacyPendingSlot(tabID: r.tabID, originHost: r.originHost) {
             ud.set(rec, forKey: lost ? lostKey : pendingKey)
             return
         }
@@ -608,7 +587,7 @@ extension Core {
     }
 
     func removePendingTurn(tabID: String, originHost: String, lost: Bool = false) {
-        if tabID == ChatTabInfo.mainID && (session > 0 || sameHost(originHost, host)) {
+        if usesLegacyPendingSlot(tabID: tabID, originHost: originHost) {
             ud.removeObject(forKey: lost ? lostKey : pendingKey)
             return
         }

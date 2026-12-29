@@ -2235,13 +2235,23 @@ final class Core: ObservableObject {
             let left = max(0, (self.clearingByTab[key] ?? 1) - 1)
             self.clearingByTab[key] = left == 0 ? nil : left
             guard left == 0 else { return }
-            self.next(forTab: tid, on: org)
-            if !sameHost(org, self.chatHost) || tid != self.activeTabID {
+            let queueBlockedOnClear: ([Queued], String, String) -> Bool = { items, tab, origin in
+                items.contains { q in
+                    let h = q.on ?? origin
+                    let rt = sameHost(h, origin) ? tab : ChatTabInfo.mainID
+                    return self.clearingKey(tab: rt, runHost: h) == key
+                }
+            }
+            if !self.hasPendingApproval && (self.isActiveTab(tid, on: org) || queueBlockedOnClear(self.queue, self.activeTabID, self.chatHost)) {
                 self.next(forTab: self.activeTabID, on: self.chatHost)
             }
-            // Also wake any background tab whose queue held a cross-host turn behind this host/tab clear.
+            // Also wake any background tab whose queue held a turn behind this exact host/tab clear (skipping tabs holding a pending approval).
             for bg in Array(self.tabStates.values) where !bg.queue.isEmpty && !self.isActiveTab(bg.id, on: bg.hostKey) {
-                self.next(forTab: bg.id, on: bg.hostKey)
+                if bg.msgs.contains(where: { self.isPendingApproval($0) }) { continue }
+                let bgOrigin = self.session > 0 ? self.chatHost : bg.hostKey
+                if (bg.id == tid && sameHost(bgOrigin, org)) || queueBlockedOnClear(bg.queue, bg.id, bgOrigin) {
+                    self.next(forTab: bg.id, on: bgOrigin)
+                }
             }
         }
     }
@@ -2380,7 +2390,7 @@ final class Core: ObservableObject {
             if !sameHost(r.runHost, originHost) { r.meterStale = true }
             r.watch = p["watch"] as? Bool ?? false; r.checkIn = p["checkIn"] as? Bool ?? false
             r.turnId = id; r.model = model; r.resumed = true
-            let usesLegacyDest = tabID == ChatTabInfo.mainID && (session > 0 || sameHost(originHost, host))
+            let usesLegacyDest = usesLegacyPendingSlot(tabID: tabID, originHost: originHost)
             let canonicalDestKey = tabStateKey(tabID, on: originHost)
             let samePendingSlot = (usesLegacyDest && item.legacyKey == pendingKey)
                 || (!usesLegacyDest && item.mapKey == pendingTurnsKey && item.entryKey == canonicalDestKey)

@@ -603,3 +603,90 @@ def test_re_review_3_twelve_non_main_recovery_and_thread_retry(home, monkeypatch
         mc.setattr(phone_chief, "_locked_thread", always_gone)
         with pytest.raises(RuntimeError, match="Tab list changed concurrently"):
             phone_chief.thread(created[0])
+
+
+def test_commit_775fbae84_recovery_markers_scan_faults_and_sweep_dedup(srv, home, monkeypatch):  # noqa: F811
+    """Regression suite for findings on 775fbae84:
+    - Live Main + 11 tabs + leftover unmarked dir + corrupt registry preserves live Main
+    - Interrupted non-self close writes .closed before rmtree so closed tab does not resurrect
+    - Per-entry OSError during marker inspection never truncates higher-numbered tab scan
+    - Stray regular file chat-tab-<n> still reserves its number in _disk_tab_numbers
+    - phone_api._relay deduplicates repeated sweep_orphans errors and re-arms after success
+    """
+    import diag  # noqa: PLC0415
+    import phone_api  # noqa: PLC0415
+
+    # 1. Live Main + 11 numbered tabs + 1 leftover unmarked dir + corrupt registry -> Main stays alive!
+    for i in range(1, chat_tabs.MAX_TABS):
+        res = chat_tabs.add(title=f"T{i}")
+        assert res["ok"] is True
+        chat_tabs.mac_dir(res["tab"]["id"]).mkdir(parents=True, exist_ok=True)
+    # Simulate a leftover unmarked directory (e.g. raced Mac send) as a 12th numbered dir while Main is STILL live
+    chat_tabs.mac_dir("tab-99").mkdir(parents=True, exist_ok=True)
+    # Stray regular file reserves its ID without being recovered as a directory tab
+    (home / "chat-tab-120").write_text("file", encoding="utf-8")
+    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
+    rec_tabs, sel, _, _ = chat_tabs.state()
+    rec_ids = [t["id"] for t in rec_tabs]
+    assert rec_ids[0] == "main" and sel == "main" and len(rec_ids) == chat_tabs.MAX_TABS
+    assert "tab-120" not in rec_ids and 120 in chat_tabs._disk_tab_numbers()
+
+    # 2. Interrupted non-self close writes .closed before rmtree so closed tab never resurrects
+    victim = rec_ids[-1]
+    with monkeypatch.context() as mc:
+        mc.setattr(chat_tabs.shutil, "rmtree", lambda *_a, **_kw: None)
+        assert chat_tabs.close(victim)["ok"] is True
+    assert (chat_tabs.mac_dir(victim) / ".closed").exists()
+    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
+    assert victim not in [t["id"] for t in chat_tabs.load()]
+
+    # 3. Per-entry PermissionError during .closed check never truncates scan of higher-numbered dirs
+    bad_dir = chat_tabs.mac_dir("tab-200")
+    high_dir = chat_tabs.mac_dir("tab-205")
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    high_dir.mkdir(parents=True, exist_ok=True)
+    orig_exists = chat_tabs.Path.exists
+
+    def flaky_exists(p):
+        if p.parent == bad_dir and p.name == ".closed":
+            raise PermissionError("unreadable")
+        return orig_exists(p)
+
+    with monkeypatch.context() as mc:
+        mc.setattr(chat_tabs.Path, "exists", flaky_exists)
+        all_nums, live_nums = chat_tabs._scan_disk_tabs()
+    assert 200 in all_nums and 205 in all_nums and 205 in live_nums
+
+    # 4. phone_api._relay deduplicates repeated sweep_orphans errors and re-arms after success
+    seq = iter([RuntimeError("e1"), RuntimeError("e1"), None, RuntimeError("e2")])
+    events: list[str] = []
+
+    def step_sweep() -> None:
+        nxt = next(seq)
+        if nxt is not None:
+            raise nxt
+
+    calls = 0
+
+    def step_relay(_pl) -> None:
+        nonlocal calls
+        calls += 1
+        if calls >= 4:
+            srv.stopped.set()
+
+    orig_event = diag.event
+
+    def cap_event(kind: str, **kw: object) -> None:
+        if kind == "phone" and kw.get("op") == "sweep_orphans":
+            events.append(str(kw.get("err") or ""))
+        orig_event(kind, **kw)
+
+    with monkeypatch.context() as mc:
+        mc.setattr(phone_api, "RELAY_SECS", 0.005)
+        mc.setattr(chat_tabs, "sweep_orphans", step_sweep)
+        mc.setattr(phone_chief, "relay", step_relay)
+        mc.setattr(diag, "event", cap_event)
+        srv.stopped.clear()
+        phone_api._relay(srv)
+        srv.stopped.clear()
+    assert calls == 4 and len(events) == 2, f"expected 2 deduped sweep events across 4 iterations, got {events}"

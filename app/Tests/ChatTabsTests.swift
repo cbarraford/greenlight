@@ -358,10 +358,15 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let streamsBeforeRes = mockExec.runStreams.count
     rRes.resumeTurn()
     let resStreams = mockExec.runStreams[streamsBeforeRes...]
-    check("resumeTurn follows both pendingTurns and lostTurns into their respective background tabs",
+    let savedPendAfter = ud.dictionary(forKey: rRes.pendingTurnsKey) as? [String: [String: Any]]
+    let savedLostAfter = ud.dictionary(forKey: rRes.lostTurnsKey) as? [String: [String: Any]]
+    check("resumeTurn follows pendingTurns & lostTurns, keeps canonical pending slot, and moves lostTurns",
           rRes.tabIsRunning("tab-1") && rRes.tabIsRunning("tab-2")
           && resStreams.contains(where: { $0.cmd.contains(id1) })
-          && resStreams.contains(where: { $0.cmd.contains(id2) }))
+          && resStreams.contains(where: { $0.cmd.contains(id2) })
+          && (savedPendAfter?[rRes.tabStateKey("tab-1", on: "local")]?["id"] as? String) == id1
+          && (savedPendAfter?[rRes.tabStateKey("tab-2", on: "local")]?["id"] as? String) == id2
+          && savedLostAfter?[rRes.tabStateKey("tab-2", on: "local")] == nil)
     rRes.removePendingTurn(tabID: "tab-1", originHost: "local", lost: false)
     rRes.removePendingTurn(tabID: "tab-2", originHost: "local", lost: false)
     rRes.removePendingTurn(tabID: "tab-2", originHost: "local", lost: true)
@@ -428,11 +433,19 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let secWin = Core(session: 7, executor: secMainExec)
     secWin.addTab(title: "Keep")
     secWin.switchTab(to: "main")
+    ud.set("stale main draft", forKey: secWin.draftKey)
+    if let snapData = try? JSONEncoder().encode(Core.ChatScrollSnap(top: 42, frac: 0.5)) {
+        ud.set(snapData, forKey: secWin.scrollKey)
+    }
+    try? FileManager.default.createDirectory(at: secWin.transcriptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? Data("[]".utf8).write(to: secWin.transcriptFile)
     let callsBeforeCloseMain = secMainExec.runCalls.count
     secWin.closeTab("main")
     let closeMainCalls = secMainExec.runCalls[callsBeforeCloseMain...]
-    check("closing Main in secondary Center window runs chat.py stop and new",
+    check("closing Main in secondary Center window runs chat.py stop/new and removes Main draft, scroll, and transcript",
           secWin.tabs.map(\.id) == ["tab-1"] && secWin.activeTabID == "tab-1"
+          && ud.string(forKey: secWin.draftKey) == nil && ud.data(forKey: secWin.scrollKey) == nil
+          && !FileManager.default.fileExists(atPath: secWin.transcriptFile.path)
           && closeMainCalls.contains(where: { $0.cmd.contains("chat.py stop") && $0.cmd.contains("chat.py new") && !$0.cmd.contains("rm -rf") }))
 
     // - Restoring secondary window with closed Main and 12 non-Main tabs preserves all 12 without resurrecting Main (Claude #2, Codex #2)
@@ -572,11 +585,34 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let t1Info = ChatTabInfo(id: "tab-1", title: "Recovered", created: 1, updated: 1)
     f3.meetTabs([ChatTabInfo.mainDefault(), t1Info], rev: 10, from: "local")
     f3.closeTab("tab-1")
-    // Newer authoritative snapshot arrives (e.g. rev 20 containing tab-1) BEFORE delayed close reply (rev 11)
+    // Newer authoritative snapshot arrives (e.g. rev 20 containing tab-1) BEFORE delayed close reply (rev 11 or rev 0 gone)
     f3.meetTabs([ChatTabInfo.mainDefault(), t1Info], rev: 20, from: "local")
     staleCloseExec.finishClose?(RPCResult(stdout: #"{"ok":true,"rev":11,"tabs":[{"id":"main","title":"Main","created":1,"updated":1}]}"#, stderrTail: "", exitCode: 0))
-    check("delayed lower-rev closeTab reply does not remove tab-1 after newer snapshot already includes it",
+    f3.closeTab("tab-1")
+    staleCloseExec.finishClose?(RPCResult(stdout: #"{"ok":false,"gone":true,"rev":0,"tabs":[{"id":"main","title":"Main","created":1,"updated":1}]}"#, stderrTail: "", exitCode: 1))
+    check("delayed lower-rev and rev-0 gone closeTab replies do not remove tab-1 after newer snapshot includes it",
           f3.tabs.map(\.id) == ["main", "tab-1"])
+
+    // - Clearing Main does NOT drain a background tab's held queue or void its pending runnable approval (Claude #1)
+    let apprExec = ChatTabsExec()
+    let apprCore = Core(session: 0, executor: apprExec)
+    apprCore.chatHost = "local"
+    apprCore.tabs = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-1", title: "ApprTab", created: 1, updated: 1)]
+    apprCore.hostTabs["local"] = apprCore.tabs
+    apprCore.switchTab(to: "tab-1")
+    let apprMsg = Msg(.greenlight, "Allow Bash?")
+    apprMsg.approvals = [Approval(id: "aabbccddeeff", tool: "Bash", what: "echo hi", kind: "exec", always: nil, engine: "claude")]
+    apprMsg.approvalsAt = Date()
+    apprCore.msgs.append(apprMsg)
+    apprCore.queue.append(Core.Queued(text: "Held follow-up"))
+    apprCore.switchTab(to: "main")
+    let apprStreamsBefore = apprExec.runStreams.count
+    apprCore.clear()
+    let bgAppr = apprCore.tabStates[apprCore.tabStateKey("tab-1", on: "local")]
+    check("clearing Main does not drain background tab queue held behind a runnable approval or void that approval",
+          apprExec.runStreams.count == apprStreamsBefore
+          && bgAppr?.queue.count == 1
+          && apprMsg.decided == nil)
 
     // - Secondary window restoreSecondaryTabs preserves Main's context and asksPlainly badge when Main is kept
     let secKeep = Core(session: 10, executor: mockExec)
