@@ -199,6 +199,73 @@ def base_remote(path, *, git_fn=None, fallback_other=True):
     return "", ""
 
 
+def base_remote_name(path):
+    """The remote whose branches a PR/MR merges into: a same-host `gh-resolved = base` one on a fork clone, else 'origin'
+    (no git call then)."""
+    if any(b != "origin" for b in repo_config.gh_resolved_bases(path)):
+        return base_remote(path)[0] or "origin"
+    return "origin"
+
+
+def target_ref(path, branch):
+    """The full remote-tracking ref of target branch `branch`: refs/remotes/<base remote>/<branch>."""
+    return f"refs/remotes/{base_remote_name(path)}/{branch}"
+
+
+def target_refs(path, branch):
+    """Where to look for target branch `branch`, best first: the base remote's copy, then (on a fork clone) origin's."""
+    return [f"{rem}/{branch}" for rem in dict.fromkeys((base_remote_name(path), "origin"))]
+
+
+def default_branch_refs(path):
+    """Where to look for the default branch, best first: origin's HEAD, main, master. On a fork clone the base remote's come
+    before them: its HEAD, the branch origin's HEAD names (a fork keeps its parent's default), main, master, develop."""
+    refs = ["origin/HEAD", "origin/main", "origin/master"]
+    if (rem := base_remote_name(path)) != "origin":
+        head = git(path, "symbolic-ref", "-q", "refs/remotes/origin/HEAD").removeprefix("refs/remotes/origin/")
+        refs = [f"{rem}/{b}" for b in ("HEAD", head, "main", "master", "develop") if b] + refs
+    return list(dict.fromkeys(refs))
+
+
+def learn_base_head(path):
+    """On a fork clone, ask the base remote which branch is its default now and fetch that branch when our copy isn't its
+    tip: what was fetched last may be behind, or name the default it had before. Returns that branch, `<remote>/<branch>`,
+    or "" when that didn't work (offline): default_branch_refs() then goes by what's here."""
+    rem = base_remote_name(path)
+    if rem == "origin":
+        return ""
+
+    def ask(*args, timeout=20):
+        p = subprocess.run(bins.argv(["git", "-C", str(path), *args]), capture_output=True, stdin=subprocess.DEVNULL, text=True,
+                           errors="replace", timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        return p.stdout if p.returncode == 0 else None
+
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        said = ask("ls-remote", "--symref", rem, "HEAD") or ""
+        head = re.search(r"^ref: refs/heads/(?!HEAD\t)([^\s:*]+)\tHEAD$", said, re.M)  # the remote's own words: never a refspec
+        tip = re.search(r"^([0-9a-f]{40,64})\tHEAD$", said, re.M)
+        if not head or not tip:
+            return ""
+        ref, cached = f"refs/remotes/{rem}/{head[1]}", f"refs/remotes/{rem}/HEAD"
+
+        def ours():
+            return git(path, "rev-parse", "--verify", "-q", ref)
+
+        if (had := ours()) != tip[1]:
+            # Only that ref: no tags, nothing the user's own refspecs map, and not the FETCH_HEAD an agent here may be about to use
+            fetched = ask("fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", rem,
+                          f"+refs/heads/{head[1]}:{ref}", timeout=180) is not None
+            # Not that tip now? Then the remote moved on before our fetch, or back to what we had. Or git refused a shallow
+            # remote's tip, exiting 0: when nothing moved, ask again
+            if (now := ours()) != tip[1] and not (fetched and now and (
+                    now != had or (ask("ls-remote", rem, "HEAD") or "").startswith(f"{now}\t"))):
+                return ""
+        if git(path, "symbolic-ref", "-q", cached) != ref:
+            git(path, "symbolic-ref", cached, ref)  # for the next reader; the answer doesn't depend on it
+        return git(path, "rev-parse", "--abbrev-ref", ref)
+    return ""
+
+
 def _primary_remote_url(path):
     return base_remote(path)[1]
 

@@ -123,23 +123,28 @@ def repo_map():
     """{project path: {"id", "path", "forge", ...}} for every repo the ADE knows on a configured forge, worktrees or not.
     Same path on two different hosts/forges is marked ambiguous so adopt won't pick the wrong checkout."""
     out: dict = {}
+    forks: set[str] = set()
     gitlab: dict[str, set[str]] = {}
     for r in greenlight.orca("repo", "list")["repos"]:
         if r.get("path") and not os.path.isdir(r["path"]):  # a moved/renamed checkout Orca still lists shares its remote
             continue
         key = (r.get("gitRemoteIdentity") or {}).get("canonicalKey")
+        fo = greenlight.ade_common.fork_origin(r["path"]) if r.get("path") else None
         if key:
             host, proj = parse_remote(key)
         elif r.get("path"):  # fallback when gitRemoteIdentity is absent: resolve origin URL (incl. ssh aliases)
             host, proj = greenlight.ade_common.parse_remote_url(git(r["path"], "remote", "get-url", "origin", check=False))
         else:
             host, proj = None, None
+        host = greenlight.ade_common.SSH_HOST_ALIASES.get((host or "").lower(), (host or "").lower())
+        if fo and host == fo[0].lower() and (proj or "").lower() == fo[1].lower():
+            proj = fo[3]  # a fork clone: its PRs are on the repo it was forked from
         if host and proj and (forge := greenlight.forge_for_host(host)):
-            host = greenlight.ade_common.SSH_HOST_ALIASES.get(host.lower(), host.lower())
             own_host = "" if host in ("github.com", "gitlab.com") else host
             if forge == "gitlab":
                 gitlab.setdefault(proj, set()).add(own_host)
-            if proj not in out:
+            if proj not in out or (proj in forks and not fo and not out[proj].get("ambiguous") and (out[proj]["forge"], out[proj].get("host") or "") == (forge, own_host)):
+                (forks.add if fo else forks.discard)(proj)  # a clone of the repo itself wins over a fork's, in any order
                 entry = {"id": r["id"], "path": r["path"], "forge": forge}
                 if own_host:
                     entry["host"] = own_host
@@ -197,6 +202,7 @@ GH_SEARCH = """query($q: String!) {
         number title isDraft isCrossRepository headRefName headRefOid updatedAt url
         author { login }
         repository { nameWithOwner }
+        headRepository { nameWithOwner }
         latestReviews(first: 50) { pageInfo { hasNextPage } nodes { author { login } state } }
         reviewRequests(first: 50) { pageInfo { hasNextPage } nodes { requestedReviewer { ... on User { login } } } }
       }
@@ -247,7 +253,7 @@ def gh_cands(role, host=""):
     return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
              "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"], "source_branch": p["headRefName"],
              "draft": p["isDraft"], "role": "author" if role == "author" else "review", "author": (p["author"] or {}).get("login"),
-             "fork": bool(p.get("isCrossRepository")),
+             "fork": bool(p.get("isCrossRepository")), "head_repo": greenlight._forge.gh_head_repo(p),
              "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"], **_gh_cand_extra(p, viewer_login)}
             for p in data["search"]["nodes"] if p]
 
@@ -764,30 +770,75 @@ def ensure_branch(path, want, upstream=None):
         if cur and cur != want:
             git(path, "branch", "-D", "--", cur, check=False)  # same commit as HEAD
     if upstream:
-        git(path, "branch", f"--set-upstream-to=origin/{upstream}", "--", want)
+        try:
+            git(path, "branch", f"--set-upstream-to=origin/{upstream}", "--", want)
+        except RuntimeError:  # a single-branch clone: git won't track what origin's refspec doesn't fetch, so say it in config
+            git(path, "config", f"branch.{want}.remote", "origin")
+            git(path, "config", f"branch.{want}.merge", f"refs/heads/{upstream}")
     return want
+
+
+_FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _verify_fetched_sha(fetched: str, expected: str | None, label: str) -> None:
+    if expected and _FULL_SHA_RE.fullmatch(expected) and fetched != expected:
+        raise RuntimeError(f"fetched {label} is {fetched[:12]}, expected {expected[:12]}")
+
+
+def _fetch_branch(path, remote, branch, sha):
+    """Fetch a fork clone's `branch` from `remote` into its tracking ref, whatever the refspec, at the listed commit."""
+    ref = f"refs/remotes/{remote}/{branch}"
+    git(path, "fetch", "--", remote, f"+refs/heads/{branch}:{ref}")
+    _verify_fetched_sha(git(path, "rev-parse", "--verify", f"{ref}^{{commit}}"), sha, f"{remote}/{branch}")
+
+
+def _fetch_adopt_base(path, c, fo):
+    """Fetch what the workspace starts from: (base, branch to make, origin branch it tracks or None, temporary ref or None).
+    On a fork clone (`fo`, its fork_origin()) my fork's branches are origin's; everything else is on the base remote."""
+    author, remote = c["role"] == "author", fo[2] if fo else "origin"
+    want = c.get("source_branch") if author else f"mr-{c['iid']}"
+    if author and not _valid_branch(want):
+        raise ValueError(f"invalid source branch name: {want!r}")
+    if author and not fo:
+        git(path, "fetch", "origin", "--", f"refs/heads/{want}")
+        return f"origin/{want}", want, want, None
+    if author and _own_fork(c, fo):
+        _fetch_branch(path, "origin", want, c.get("sha"))
+        return f"origin/{want}", want, want, None
+    if author and not c.get("fork"):  # on the base repo itself: origin (the fork) has no such branch to track
+        _fetch_branch(path, remote, want, c.get("sha"))
+        return f"{remote}/{want}", want, None, None
+    head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
+    tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
+    try:
+        git(path, "fetch", "--", remote, f"+{head}:{tmp_ref}")
+        base = git(path, "rev-parse", tmp_ref)
+        if fo:
+            _verify_fetched_sha(base, c.get("sha"), f"{remote} {head}")
+    except Exception:
+        git(path, "update-ref", "-d", tmp_ref, check=False)
+        raise
+    return base, want, None, tmp_ref
+
+
+def _own_fork(c, fo):
+    """My own PR from the fork this clone's origin is."""
+    return bool(fo) and c["role"] == "author" and greenlight._forge.gh_matches_head_repo(c, fo[1])
 
 
 def create(c):
     import harness  # noqa: PLC0415
 
     path = c["repo"]["path"]
+    fo = greenlight.ade_common.fork_origin(path) if os.path.isdir(path) else None
+    if fo and c.get("project") and fo[3].lower() != c["project"].lower():
+        fo = None
     tmp_ref = None
     try:
-        if c["role"] == "author":
-            sb = c.get("source_branch")
-            if not _valid_branch(sb):
-                raise ValueError(f"invalid source branch name: {sb!r}")
-            git(path, "fetch", "origin", "--", f"refs/heads/{sb}")
-            base, want, upstream = f"origin/{sb}", sb, sb
-        else:
-            want, upstream = f"mr-{c['iid']}", None
-            head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
-            tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
-            git(path, "fetch", "--", "origin", f"+{head}:{tmp_ref}")
-            base = git(path, "rev-parse", tmp_ref)
+        base, want, upstream, tmp_ref = _fetch_adopt_base(path, c, fo)
         create_name, restore_sha = _prepare_branch(path, want, base)
-        untrusted = c["role"] != "author" or c.get("fork")
+        untrusted = c["role"] != "author" or (c.get("fork") and not _own_fork(c, fo))
         flagged = False
         try:
             if untrusted and os.path.isdir(path) and not _ref_sha(path, create_name):  # flag first: a partial create can't leave it bare

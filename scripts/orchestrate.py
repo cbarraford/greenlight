@@ -271,8 +271,16 @@ def scanned_mr_state(r):
 
 def branch_has_open_mr(r):
     """A free-form dispatch needs a fresh scan when a request opened after its scan."""
+    head_repo = greenlight._row_head_repo(r) if r["forge"] == "github" else ""
     for branch in {r["branch"], greenlight.lookup_branch(r)[0]}:  # never the default branch: a fork's open main isn't ours
         if r["forge"] == "github":
+            if head_repo:
+                hits, truncated = greenlight._forge.gh_find_fork_prs(
+                    r["project"], branch, head_repo, states=("OPEN",), first_only=True, gl=greenlight._SELF,
+                )
+                if truncated or any(greenlight._forge.gh_matches_head_repo(p, head_repo) for p in hits):
+                    return True
+                continue
             hits = greenlight.gh("pr", "list", "-R", r["project"], "--head", branch, "--state", "open", "--json", "number")
         else:
             query = urllib.parse.urlencode({"source_branch": branch, "state": "opened", "per_page": 1})
@@ -695,8 +703,9 @@ def _review_round(r, mr):
         return ""
     scope = lifestage.review_scope(target, sha, lifestage.record("reviewed", {"name": f"{r['project']}#{iid}"}))
     cmd = shlex.join(["python3", str(update.stable_script("lifestage.py", lifestage.__file__)), "reviewed", r["project"], str(iid), sha, target])
-    return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch origin {target} && git merge-base "
-            f"origin/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
+    remote = greenlight.ade_common.base_remote_name(r.get("path"))
+    return (f"\nReview scope (it wins over the step's \"whole diff\" for a later round): `git fetch {remote} {target} && git merge-base "
+            f"{remote}/{target} {sha}` (it prints the base they read: keep it; if it prints nothing, stop and don't review), then give the "
             f"reviewers the step calls for {scope}, with that base in place of `<base>`, and the goal. "
             f"When you're done (fixes pushed, the PR lists what each reviewer found), record the head they read, not the one you "
             f"pushed, and that base, never one taken again now: `{cmd} <base>`.")
@@ -709,6 +718,7 @@ def _conflict_prompt(r, text):
         target=r["mr"]["target_branch"],
         sha=r["mr"]["sha"],
         fullsend_script=greenlight.HERE / "fullsend.py",
+        base_remote=greenlight.ade_common.base_remote_name(r.get("path")),
     )
 
 
@@ -953,7 +963,8 @@ def prebake_tryout(r):
         if TICK_LOCK_FD is None and budget < 30:
             return None
         target = mr.get("target_branch") or ""
-        base = local_gates.base_ref(path, target) or (f"origin/{target}" if target else "origin/main")
+        remote = greenlight.ade_common.base_remote_name(path)
+        base = local_gates.base_ref(path, target) or (f"{remote}/{target}" if target else f"{remote}/main")
         plan = tryout.make_plan(path, base=base)
         if not _repo_supports_tryout(path, plan.get("required_gates") or []):
             return None
@@ -3898,7 +3909,7 @@ def _recover_local(r, card, ask=False):
     import audit  # noqa: PLC0415
     import local_gates  # noqa: PLC0415
     head = local_gates.head_sha(r["path"])
-    target = (local_gates._git(r["path"], "rev-parse", "--verify", f"refs/remotes/origin/{mr.get('target_branch')}") or "").strip()
+    target = (local_gates._git(r["path"], "rev-parse", "--verify", greenlight.ade_common.target_ref(r["path"], mr.get("target_branch"))) or "").strip()
     situation = f"publish@{head}:{mr['sha']}"
     token = f"{situation}:{target}"
     if undo := fullsend.publication_undo(r, head, status):

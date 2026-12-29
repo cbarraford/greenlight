@@ -513,20 +513,18 @@ def plan(rows=None, cap=None):
 
 
 def default_base(path):
-    ref = adopt.git(path, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False)
-    if ref and adopt._valid_branch(ref):
-        return ref
-    for b in ("origin/main", "origin/master"):
-        if adopt.git(path, "rev-parse", "--verify", "-q", b, check=False):
-            return b
+    for ref in greenlight.ade_common.default_branch_refs(path):
+        name = adopt.git(path, "symbolic-ref", "--short", "-q", f"refs/remotes/{ref}", check=False) if ref.endswith("/HEAD") else ref
+        if name and adopt._valid_branch(name) and (name != ref or adopt.git(path, "rev-parse", "--verify", "-q", name, check=False)):
+            return name
     raise IntakeError("no origin default branch")
 
 
 def create_ws(c):
-    """A worktree for the issue on a fresh `issue-<id>-<slug>` branch off origin's default branch, goal set, no agent."""
+    """A worktree for the issue on a fresh `issue-<id>-<slug>` branch off the base remote's default branch, goal set, no agent."""
     path = c["ade"]["path"]
-    adopt.git(path, "fetch", "origin")
-    base = default_base(path)
+    adopt.git(path, "fetch", greenlight.ade_common.base_remote_name(path))
+    base = greenlight.ade_common.learn_base_head(path) or default_base(path)
     create_name, restore_sha = adopt._prepare_branch(path, c["name"], base)
     try:
         res = greenlight.orca("worktree", "create", "--name", create_name, "--repo", c["ade"]["id"], "--base-branch", base,
