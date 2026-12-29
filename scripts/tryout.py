@@ -2780,7 +2780,7 @@ def _run_remote_with_failover(
         nxt = _run_remote_with_failover(
             fallback, candidates, root, local_out, rem_gates, tier, remote_root, cfg, rem_fuzz, rem_shots,
             fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout, slot_wait_secs=slot_wait_secs,
-            budget_secs=rem_b, allow_failover=bool(_windowless_hosts(cfg)),
+            budget_secs=_rem_budget(), allow_failover=bool(_windowless_hosts(cfg)),
         )
     except SlotTimeout as e:
         total_wait = _wait_secs(res) + e.wait_secs
