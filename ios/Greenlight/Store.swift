@@ -457,7 +457,7 @@ struct Draft {
             route = .answer(Asked.id(host, id))
             return host
         case .space(let device, let id):
-            guard let host = hosts.first(where: { $0.host.device == device })?.host else {
+            guard AppLink.safeID(id), let host = hosts.first(where: { $0.host.device == device })?.host else {
                 route = .loft
                 return nil
             }

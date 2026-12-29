@@ -211,7 +211,7 @@ struct RunwayPage: Codable, Hashable, Sendable {
         case needs, off, move, track, quiet, parked
         init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
         var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
-        var urgent: Bool { self == .needs || self == .off || self == .move }
+        var urgent: Bool { self == .needs || self == .off || self == .move || self == .parked }
     }
 
     struct Track: Codable, Identifiable, Hashable, Sendable {
@@ -431,10 +431,15 @@ enum AppLink: Hashable, Sendable {
             self = .question(device: device, id: id)
         case "space":
             guard let device = q.first(where: { $0.name == "host" })?.value, !device.isEmpty,
-                  let id = q.first(where: { $0.name == "id" })?.value, !id.isEmpty else { return nil }
+                  let id = q.first(where: { $0.name == "id" })?.value, Self.safeID(id) else { return nil }
             self = .space(device: device, id: id)
         default: return nil
         }
+    }
+
+    /// Rejects path separators, dot segments, and whitespace so workspace links cannot traverse `/v1/center/<id>`.
+    static func safeID(_ id: String) -> Bool {
+        !id.isEmpty && id != "." && !id.contains("..") && !id.contains("/") && !id.contains("\\") && !id.contains(where: \.isWhitespace)
     }
 
     var url: URL {

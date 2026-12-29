@@ -77,6 +77,16 @@ struct LastLooked: Sendable {
 
     func since(now: Date = .now) -> Date { load() ?? now.addingTimeInterval(-86_400) }
 
+    /// Whether leaving the active app should advance the shared "since you last looked" baseline.
+    static func shouldRecord(wasActive: Bool, nowActive: Bool, locked: Bool) -> Bool {
+        wasActive && !nowActive && !locked
+    }
+
+    /// Whether unlocking the app should initialize the baseline when none has been recorded yet.
+    static func shouldRecordOnUnlock(wasLocked: Bool, nowLocked: Bool, existing: Date?) -> Bool {
+        wasLocked && !nowLocked && existing == nil
+    }
+
     @discardableResult func clear() -> Bool {
         let code = SecItemDelete(item as CFDictionary)
         return code == errSecSuccess || code == errSecItemNotFound

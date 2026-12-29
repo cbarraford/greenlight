@@ -1,4 +1,5 @@
 import SwiftUI
+import WidgetKit
 
 @main struct GreenlightApp: App {
     static let store = makeStore()  // a push can start the app with no screen to own one
@@ -95,13 +96,17 @@ struct Root: View {
             if phase == .active { await store.follow() }
         }
         .onChange(of: phase) { was, now in
-            if GreenlightApp.argument("vault") == nil, (now == .background || now == .inactive), was == .active, !Lock.shared.isShut {
-                LastLooked().record()
+            if GreenlightApp.argument("vault") == nil,
+               LastLooked.shouldRecord(wasActive: was == .active, nowActive: now == .active, locked: Lock.shared.isShut),
+               LastLooked().record() {
+                WidgetCenter.shared.reloadTimelines(ofKind: "runway")
             }
         }
         .onChange(of: Lock.shared.isShut) { was, now in
-            if GreenlightApp.argument("vault") == nil, was, !now, LastLooked().load() == nil {
-                LastLooked().record()
+            if GreenlightApp.argument("vault") == nil,
+               LastLooked.shouldRecordOnUnlock(wasLocked: was, nowLocked: now, existing: LastLooked().load()),
+               LastLooked().record() {
+                WidgetCenter.shared.reloadTimelines(ofKind: "runway")
             }
         }
         .task(id: Lock.shared.isShut ? [] : reachable) {  // a host just paired, or back after it was away, hears it too

@@ -1112,12 +1112,24 @@ private extension Glance.Box {
         let link = AppLink.space(device: "dev-1", id: "0123456789abcdef")
         #expect(AppLink(link.url) == link)
         #expect(AppLink(try #require(URL(string: "greenlight://space?host=dev-1"))) == nil)
+        #expect(AppLink(try #require(URL(string: "greenlight://space?host=dev-1&id=..%2F..%2Fv1%2Fhost"))) == nil)
+        #expect(AppLink(try #require(URL(string: "greenlight://space?host=dev-1&id=a%2Fb"))) == nil)
+        #expect(AppLink(try #require(URL(string: "greenlight://space?host=dev-1&id=."))) == nil)
+        #expect(AppLink(try #require(URL(string: "greenlight://space?host=dev-1&id=ws%201"))) == nil)
+
+        let badRow = RunwayGlance.Row(
+            id: "r #1", device: "a", workspace: "../evil", pr: 1, title: "Bad", kind: .track,
+            stage: "Build", pos: 0.1, was: 0.1, back: false, status: "Building", at: 0, since: 0
+        )
+        #expect(badRow.link == AppLink.loft.url)
 
         let a = try host("a")
         let store = Store(vault: FakeVault(result: .success([a])), known: Known(name: "test-\(UUID().uuidString)"))
         defer { store.known.forgetAll() }
         #expect(store.open(.space(device: "a", id: "ws-123")) == nil)
         #expect(store.route == .space(Place(host: a.id, id: "ws-123")))
+        #expect(store.open(.space(device: "a", id: "../evil")) == nil)
+        #expect(store.route == .loft)
         #expect(store.open(.space(device: "unknown", id: "ws-123")) == nil)
         #expect(store.route == .loft)
 
@@ -1125,9 +1137,226 @@ private extension Glance.Box {
         defer { mark.clear() }
         #expect(mark.load() == nil)
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = t0.addingTimeInterval(300)
         #expect(mark.record(at: t0))
         #expect(mark.load() == t0)
-        #expect(mark.since(now: t0 + 120) == t0)
+        #expect(mark.record(at: t1))  // exercises SecItemUpdate
+        #expect(mark.load() == t1)
+        #expect(mark.since(now: t1 + 120) == t1)
+
+        #expect(LastLooked.shouldRecord(wasActive: true, nowActive: false, locked: false))
+        #expect(!LastLooked.shouldRecord(wasActive: true, nowActive: false, locked: true))
+        #expect(!LastLooked.shouldRecord(wasActive: false, nowActive: false, locked: false))
+        #expect(!LastLooked.shouldRecord(wasActive: false, nowActive: true, locked: false))
+        #expect(LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: nil))
+        #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: true, nowLocked: false, existing: t0))
+        #expect(!LastLooked.shouldRecordOnUnlock(wasLocked: false, nowLocked: true, existing: nil))
+    }
+
+    @Test func runwayWireDecodeAndLiveAPI() async throws {
+        let payload = """
+        {
+          "stages": ["Build", "Review", "Check", "Try it out", "Merge"],
+          "tracks": [
+            {
+              "id": "acme/shop #7",
+              "workspace": "0123456789abcdef",
+              "pr": 7,
+              "ref": "#7",
+              "title": "Wire decode",
+              "kind": "future_unknown_kind",
+              "say": "Waiting on checks",
+              "waiting": false,
+              "stage": "Check",
+              "pos": 0.5,
+              "back": false,
+              "at": 1799999640,
+              "since": 1799996000,
+              "asked_at": 0,
+              "moves": [{"at": 1799999000, "from": null, "to": 0.5}]
+            },
+            {
+              "id": "acme/shop feat-x",
+              "workspace": "fedcba9876543210",
+              "pr": null,
+              "ref": "",
+              "title": "No PR yet",
+              "kind": "parked",
+              "say": "Parked",
+              "waiting": false,
+              "stage": "Build",
+              "pos": 0.1,
+              "back": false,
+              "at": 1799999600,
+              "since": 1799996000,
+              "asked_at": 0,
+              "moves": []
+            }
+          ],
+          "merged": [
+            {
+              "id": "acme/shop #4",
+              "pr": 4,
+              "ref": "#4",
+              "title": "Merged PR",
+              "at": 1799999700,
+              "checked": 7,
+              "part": 0,
+              "of": 7,
+              "summary": "All checked"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(RunwayPage.self, from: Data(payload.utf8))
+        #expect(decoded.stages == RunwayGlance.defaultStages)
+        #expect(decoded.tracks.count == 2)
+        #expect(decoded.tracks[0].kind == .quiet)
+        #expect(decoded.tracks[0].moves.first?.from == nil && decoded.tracks[0].moves.first?.to == 0.5)
+        #expect(decoded.tracks[1].pr == nil && decoded.tracks[1].kind == .parked)
+        #expect(decoded.merged.first?.fullyChecked == true)
+
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/runway" { return .json(200, payload) }
+            if req.path == "/v1/questions" { return .json(200, #"{"questions":[]}"#) }
+            return .json(404, "{}")
+        }
+        defer { srv.stop() }
+        let partialSrv = try LocalHTTP { req in
+            if req.path == "/v1/runway" { return .json(200, payload) }
+            return .json(500, "{}")
+        }
+        defer { partialSrv.stop() }
+
+        let h1 = Host(url: srv.url, name: "mac", token: "tok", device: "dev1")
+        let h2 = Host(url: partialSrv.url, name: "mini", token: "tok", device: "dev2")
+        let direct = try await API.runway(h1)
+        #expect(direct?.0.tracks.count == 2)
+
+        let batch = await API.runways([h1, h2])
+        let r1 = try #require(batch.first { $0.host.device == "dev1" })
+        let r2 = try #require(batch.first { $0.host.device == "dev2" })
+        #expect(r1.runway?.tracks.count == 2 && r1.questions?.isEmpty == true)
+        #expect(r2.runway?.tracks.count == 2 && r2.questions == nil)
+
+        // Live RunwayGlance.ask fetch + atomic cache write + unread reload + mergeKnown preserving newer entries.
+        let file = URL.temporaryDirectory.appending(path: "runway-ask-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let since = now.addingTimeInterval(-3600)
+        let live = await RunwayGlance.ask([h1], file: file, since: since, now: now) { hosts in
+            await API.runways(hosts)
+        }
+        #expect(live.rows.count == 2 && live.questionCount == 0)
+        let cached = await RunwayGlance.ask(nil, file: file, since: since, now: now + 60)
+        #expect(cached.rows.count == 2 && cached.asOf == now)
+
+        let olderKnown: [String: RunwayGlance.Known] = [
+            "dev1": .init(page: decoded, runwayAt: now, questions: 0, questionsAt: now)
+        ]
+        let newerKnown: [String: RunwayGlance.Known] = [
+            "dev1": .init(page: decoded, runwayAt: now + 30, questions: 2, questionsAt: now + 30)
+        ]
+        let merged = RunwayGlance.mergeKnown(newerKnown, olderKnown, activeDevices: ["dev1"])
+        #expect(merged["dev1"]?.questions == 2 && merged["dev1"]?.questionsAt == now + 30)
+    }
+
+    @Test func runwayPartialFailuresStaleParkedAndDedup() throws {
+        let (a, b) = (try host("a"), try host("b"))
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let since = now.addingTimeInterval(-3600)
+        let sinceSecs = Int(since.timeIntervalSince1970)
+
+        let calmTrack = track("r #1", title: "Calm", kind: .track, stage: "Check", pos: 0.5, pr: 1, at: sinceSecs + 60)
+        let calmPage = RunwayPage(stages: RunwayGlance.defaultStages, tracks: [calmTrack], merged: [])
+        let q = try question("Needs answer", asked: sinceSecs + 60)
+
+        // 1. First fetch: runway succeeds, questions fails -> never falsely calm ("Nothing needs you").
+        let partialNoCache = RunwayGlance.look([(a, calmPage, nil)], was: [:], since: since, at: now)
+        #expect(partialNoCache.glance.questionCount == nil)
+        #expect(partialNoCache.glance.asOf == now)
+        #expect(partialNoCache.glance.attention == .unreachable)
+        #expect(partialNoCache.glance.heading == "Can't reach your host")
+
+        // 2. First fetch reverse: runway fails, questions succeeds -> fresh questions preserved.
+        let reversePartial = RunwayGlance.look([(a, nil, [q])], was: [:], since: since, at: now)
+        #expect(reversePartial.glance.questionCount == 1)
+        #expect(reversePartial.glance.asOf == now)
+        #expect(reversePartial.glance.heading == "One answer needed")
+        #expect(reversePartial.glance.lockLines.bottom.hasPrefix("As of "))
+
+        // 3. Repeated question failures preserve the original questionsAt timestamp.
+        let base = RunwayGlance.look([(a, calmPage, [q])], was: [:], since: since, at: now)
+        let fail1 = RunwayGlance.look([(a, calmPage, nil)], was: base.known, since: since, at: now + 900)
+        #expect(fail1.glance.asOf == now)
+        #expect(fail1.known["a"]?.questionsAt == now && fail1.known["a"]?.runwayAt == now + 900)
+        let fail2 = RunwayGlance.look([(a, calmPage, nil)], was: fail1.known, since: since, at: now + 1800)
+        #expect(fail2.glance.asOf == now)
+        #expect(fail2.glance.lockLines.top == "1 answer needed")
+        #expect(fail2.glance.lockLines.bottom.hasPrefix("As of "))
+
+        // 4. Stale calm host is never calm on Home Screen or Lock Screen.
+        let okCalm = RunwayGlance.look([(a, calmPage, [])], was: [:], since: since, at: now)
+        let staleCalm = RunwayGlance.look([(a, nil, nil)], was: okCalm.known, since: since, at: now + 600).glance
+        #expect(staleCalm.attention == .stale)
+        #expect(staleCalm.heading == "Can't reach your host")
+        #expect(staleCalm.subline?.hasPrefix("As of ") == true)
+        #expect(staleCalm.lockLines.top == "Can't reach host")
+        #expect(staleCalm.lockLines.bottom.hasPrefix("As of "))
+        #expect(staleCalm.lockLines.marker == .alert)
+
+        // 5. Parked change needs attention (DESIGN.md §10.19a), yet active .track on another host still beats .parked in dedup.
+        let parkedTrack = track("r #2", title: "Parked work", kind: .parked, stage: "Build", pos: 0.1, say: "Parked", pr: 2)
+        let parkedGlance = RunwayGlance.look([(a, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [parkedTrack, calmTrack], merged: []), [])], was: [:], since: since, at: now).glance
+        #expect(parkedGlance.heading == "One change needs you")
+        #expect(parkedGlance.subline == "Chief has the other change.")
+        #expect(parkedGlance.lockLines == ("1 needs you", "2 on the way", .diamond))
+        #expect(parkedGlance.pickedRows(limit: 1).map(\.id) == ["r #2"])
+
+        let activeCopy = track("r #2", title: "Parked work", kind: .track, stage: "Check", pos: 0.5, say: "Waiting on checks", pr: 2)
+        let unparkedDedup = RunwayGlance.look(
+            [(a, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [parkedTrack], merged: []), []),
+             (b, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [activeCopy], merged: []), [])],
+            was: [:], since: since, at: now
+        ).glance
+        #expect(unparkedDedup.rows.first?.kind == .track && unparkedDedup.heading == "Nothing needs you")
+
+        // 6. Move + off coexistence shares one priority across heading, header attention, and Lock Screen.
+        let moveTrack = track("r #3", title: "Ready PR", kind: .move, stage: "Merge", pos: 0.9, say: "Your move", pr: 3)
+        let offTrack = track("r #4", title: "Broken PR", kind: .off, stage: "Check", pos: 0.5, say: "Agent stopped", pr: 4)
+        let bothGlance = RunwayGlance.look([(a, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [moveTrack, offTrack], merged: []), [])], was: [:], since: since, at: now).glance
+        #expect(bothGlance.attention == .move(1))
+        #expect(bothGlance.heading == "One change ready for you")
+        #expect(bothGlance.lockLines == ("1 ready for you", "2 on the way", .diamond))
+
+        // 7. Merged PR on host A drops stale track on host B; merged dedup keeps richest proof AND latest merge timestamp.
+        let staleTrackOnB = track("acme/shop #9", title: "Already merged", kind: .needs, stage: "Merge", pos: 0.9, pr: 9, at: sinceSecs + 100)
+        let richOldMerge = RunwayPage.Merged(id: "acme/shop #9", pr: 9, ref: "#9", title: "Already merged", at: 0, checked: 7, part: 0, of: 7, summary: "All checked")
+        let datedNewMerge = RunwayPage.Merged(id: "acme/shop #9", pr: 9, ref: "#9", title: "Already merged", at: sinceSecs + 500, checked: 5, part: 2, of: 7, summary: "Part")
+        let mergeDedup = RunwayGlance.look(
+            [(a, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [], merged: [richOldMerge]), []),
+             (b, RunwayPage(stages: RunwayGlance.defaultStages, tracks: [staleTrackOnB], merged: [datedNewMerge]), [])],
+            was: [:], since: since, at: now
+        ).glance
+        #expect(mergeDedup.rows.isEmpty)
+        #expect(mergeDedup.mergedSince == 1 && mergeDedup.fullyCheckedSince == 1)
+
+        // 8. shortClock keeps overnight (< 24h across midnight) time-only and omits year when older.
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let late = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 28, hour: 23, minute: 30)))
+        let morning = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 7, minute: 0)))
+        let twoDaysLater = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 12, minute: 0)))
+        let overnight = RunwayGlance.shortClock(late, relativeTo: morning)
+        #expect(!overnight.contains("2026") && !overnight.contains("Dec"))
+        let older = RunwayGlance.shortClock(late, relativeTo: twoDaysLater)
+        #expect(!older.contains("2026") && older.contains("28"))
+
+        // 9. VoiceOver privacy redaction omits change title on locked screens.
+        let row = try #require(parkedGlance.rows.first { $0.id == "r #2" })
+        #expect(RunwayFace.rowLabel(row, redacted: false).contains("Parked work"))
+        #expect(!RunwayFace.rowLabel(row, redacted: true).contains("Parked work"))
+        #expect(RunwayFace.rowLabel(row, redacted: true).contains("Build"))
     }
 
     @Test func runwayRowSelectionOrderAndHeadings() throws {
@@ -1250,12 +1479,12 @@ private extension Glance.Box {
         ]
         let calmRows = rows.filter { !$0.kind.urgent }
         let states: [String: RunwayGlance] = [
-            "needs": RunwayGlance(questionCount: 1, rows: rows, mergedSince: 4, fullyCheckedSince: 3, since: since),
-            "off": RunwayGlance(questionCount: 0, rows: [rows[3], rows[4]], mergedSince: 1, fullyCheckedSince: 1, since: since),
-            "calm": RunwayGlance(questionCount: 0, rows: calmRows, mergedSince: 4, fullyCheckedSince: 3, since: since),
-            "empty": RunwayGlance(questionCount: 0, rows: [], mergedSince: 0, fullyCheckedSince: 0, since: since),
-            "old": RunwayGlance(questionCount: 1, rows: rows, mergedSince: 4, fullyCheckedSince: 3, since: since, asOf: since),
-            "down": RunwayGlance(since: since),
+            "needs": RunwayGlance(questionCount: 1, rows: rows, mergedSince: 4, fullyCheckedSince: 3, since: since, at: now),
+            "off": RunwayGlance(questionCount: 0, rows: [rows[3], rows[4]], mergedSince: 1, fullyCheckedSince: 1, since: since, at: now),
+            "calm": RunwayGlance(questionCount: 0, rows: calmRows, mergedSince: 4, fullyCheckedSince: 3, since: since, at: now),
+            "empty": RunwayGlance(questionCount: 0, rows: [], mergedSince: 0, fullyCheckedSince: 0, since: since, at: now),
+            "old": RunwayGlance(questionCount: 1, rows: rows, mergedSince: 4, fullyCheckedSince: 3, since: since, asOf: since, at: now),
+            "down": RunwayGlance(since: since, at: now),
         ]
         let sizes: [(String, WidgetFamily, CGSize)] = [
             ("medium", .systemMedium, .init(width: 360, height: 169)),
@@ -1274,10 +1503,20 @@ private extension Glance.Box {
                 }
             }
         }
-        // Accessibility large text size check (no overlap).
-        let bigFace = RunwayFace(glance: states["needs"]!, family: .systemLarge).padding(16).frame(width: 360, height: 376)
-        let bigR = ImageRenderer(content: bigFace.background(Color.canvas).environment(\.dynamicTypeSize, .accessibility2))
-        bigR.scale = 3
-        Attachment.record(try #require(bigR.uiImage?.pngData()), named: "shot-runway-large-needs-a11y.png")
+        // Compact SE & larger text size checks (no overlap / clipping).
+        let compactChecks: [(String, WidgetFamily, CGSize, DynamicTypeSize)] = [
+            ("se-medium", .systemMedium, .init(width: 292, height: 141), .large),
+            ("se-large", .systemLarge, .init(width: 292, height: 311), .large),
+            ("xxxl-medium", .systemMedium, .init(width: 338, height: 158), .xxxLarge),
+            ("xxxl-large", .systemLarge, .init(width: 360, height: 376), .xxxLarge),
+            ("a11y-medium", .systemMedium, .init(width: 360, height: 169), .accessibility2),
+            ("a11y-large", .systemLarge, .init(width: 360, height: 376), .accessibility2),
+        ]
+        for (tag, family, box, textSize) in compactChecks {
+            let face = RunwayFace(glance: states["needs"]!, family: family).padding(16).frame(width: box.width, height: box.height)
+            let r = ImageRenderer(content: face.background(Color.canvas).environment(\.dynamicTypeSize, textSize))
+            r.scale = 3
+            Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-runway-\(tag).png")
+        }
     }
 }

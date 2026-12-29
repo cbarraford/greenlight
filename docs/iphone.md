@@ -213,7 +213,7 @@ question and its answers while the phone is locked if you turn that off in Setti
 
 **Runway** goes on the Home Screen (medium or large) or the Lock Screen (rectangular). It shows Runway's heading and up to three changes in
 medium or five in large across the five stages (Build, Review, Check, Try it out, Merge), with a darker stretch on each track for progress
-since you last used Greenlight (stored in the shared Keychain group) and a shape-distinct dot (diamond when a change needs you, red dot when
+since you last used Greenlight (stored in the shared Keychain group) and a status dot (diamond when a change needs you, red dot when
 off track, hollow ring when sent back, plain dot otherwise). When more changes exist than fit, those needing you or off track take priority,
 followed by those closest to merging, kept in earliest-stage-first order. The large size adds each change's status and how many merged and
 were fully checked since you last looked. Tapping a change opens its workspace; tapping anywhere else opens Greenlight. Change names are
