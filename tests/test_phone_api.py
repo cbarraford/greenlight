@@ -1189,3 +1189,19 @@ def test_iphone_preboot_must_succeed_before_launch(tmp_path, ready):
     last = (tmp_path / "argv").read_text()
     assert (p.returncode == 0) is ready and "--device phone" in last
     assert last.startswith("test ") if ready else last.startswith("sim boot ")
+
+
+def test_iphone_preboot_waits_for_the_push_service(tmp_path):
+    """The first push test got no token when it restarted SpringBoard before the push service had connected."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"udid": "phone", "tests": {"passed": 1}}))
+    looks = tmp_path / "looks"
+    (co / "bin/xcrun").write_text(f"""#!/bin/sh
+echo "$@" >> {looks}
+echo 'Filtering the log data using "eventMessage CONTAINS "Token acknowledged by""'
+[ "$(wc -l < {looks})" -lt 2 ] || echo 'apsd[1:2] <APSConnectionServer>: Token acknowledged by com.apple.aps.routined'
+""")
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications"],
+                       cwd=co, env=env, capture_output=True, text=True)
+    asked = looks.read_text().splitlines()
+    assert p.returncode == 0 and len(asked) == 2 and asked[0].startswith("simctl spawn phone log show ")
+    assert (tmp_path / "argv").read_text().startswith("test ")

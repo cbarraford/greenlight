@@ -171,7 +171,7 @@ import XCTest
         see(text("this may not have arrived"))
         see(app.buttons["Yes"])
         app.buttons["Send"].tap()
-        XCTAssertTrue(text("this may not have arrived").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(text("this may not have arrived").waitForNonExistence(timeout: Self.slow))
         XCTAssertEqual(try host.heard, 1)
     }
 
@@ -223,7 +223,7 @@ import XCTest
         see(text("You allowed echo hello-from-run"))
         see(text("Looking at it."))
         XCTAssertFalse(app.buttons["Allow once"].exists)
-        XCTAssertTrue(text("may not have arrived").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(text("may not have arrived").waitForNonExistence(timeout: Self.slow))
         XCTAssertEqual(try host.heard, 2)
     }
 

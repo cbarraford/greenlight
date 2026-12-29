@@ -73,6 +73,9 @@ extension XCUIElement {
 
 /// What the tests of every screen share: empty hosts for each test, and an app that has never been paired.
 @MainActor class PhoneTest: XCTestCase {
+    /// How long anything may take to show, unless a test says otherwise. A hosted Mac has taken 23 s over a message that takes half a second elsewhere.
+    /// Under the 40 s the phone waits for more of a reply, so one that only came with the next ask still fails.
+    static let slow: TimeInterval = 30
     let host = HostControl(envKey: "GL_CONTROL")
     let host2 = HostControl(envKey: "GL_CONTROL2")
     let app = XCUIApplication()
@@ -124,7 +127,7 @@ extension XCUIElement {
     func pair(_ target: HostControl? = nil, open: ((URL) -> Void)? = nil) throws {
         try openPairLink(target, open: open)
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")  // it covers the tabs
+        XCTAssertTrue(app.buttons["pair"].goes(Self.slow), "the pairing sheet stayed open")  // it covers the tabs
     }
 
     /// Replaces what a field says, and waits until it says so: `typeText` can return while the simulator is still typing.
@@ -135,7 +138,7 @@ extension XCUIElement {
         let old = f.value as? String ?? "", had = old == f.placeholderValue ? "" : old
         if !had.isEmpty { f.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap() }  // past the words, so the deletes start at their end
         f.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: had.count) + text)
-        let ok = f.value as? String == text || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: 15) == .completed
+        let ok = f.value as? String == text || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "value == %@", text), evaluatedWith: f)], timeout: Self.slow) == .completed
         XCTAssertTrue(ok, "\(field) says \(f.value ?? "nothing"), not \(text)", line: line)
     }
 
@@ -147,17 +150,17 @@ extension XCUIElement {
         fill("Address", try XCTUnwrap(c["url"] as? String))
         fill("Code", try XCTUnwrap(c["code"] as? String))
         app.buttons["pair"].tap()
-        XCTAssertTrue(app.buttons["pair"].goes(15), "the pairing sheet stayed open")
+        XCTAssertTrue(app.buttons["pair"].goes(Self.slow), "the pairing sheet stayed open")
         app.navigationBars.buttons.firstMatch.tap()
     }
 
-    func see(_ e: XCUIElement, _ secs: TimeInterval = 15, line: UInt = #line) {
+    func see(_ e: XCUIElement, _ secs: TimeInterval = slow, line: UInt = #line) {
         XCTAssertTrue(e.comes(secs), "\(e) never showed\n\(app.debugDescription)", line: line)
     }
 
     func title(_ words: String, line: UInt = #line) {
         let wanted = app.staticTexts.matching(NSPredicate(format: "identifier == 'title' AND label == %@", words)).firstMatch
-        guard !wanted.comes(15) else { return }
+        guard !wanted.comes(Self.slow) else { return }
         let t = app.staticTexts["title"].firstMatch
         XCTFail("the title is \((try? t.snapshot())?.label ?? "gone"), not \(words)", line: line)
     }

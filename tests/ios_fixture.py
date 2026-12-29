@@ -579,6 +579,20 @@ def ios(env, *args):
         return {"ok": False, "error": (err or out)[-2000:]}
 
 
+def wait_for_push(udid, secs=240):
+    """Whether the simulator's push service has its tokens, which takes a minute or more after a boot. iOS 27.3 never gives one to an app
+    if SpringBoard last started before that, so the tests must not restart it any sooner."""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            log = subprocess.run(["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "1h", "--style", "compact", "--predicate",
+                                  'process == "apsd" AND eventMessage CONTAINS "Token acknowledged by"'], capture_output=True, text=True, timeout=60, check=False)
+            if "Token acknowledged by com." in log.stdout:  # the first line repeats the predicate
+                return True
+        time.sleep(2)
+    return False
+
+
 def export_shots(bundle, out):
     """The screenshots the tests attached, by name."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -595,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--shots", type=Path)
-    ap.add_argument("--preboot", action="store_true", help="wait for a cold simulator before xcodebuild starts its launch timer")
+    ap.add_argument("--preboot", action="store_true", help="wait for a cold simulator and its push service before xcodebuild starts its launch timer")
     ap.add_argument("--only", default="")
     ap.add_argument("--skip", default="")
     ap.add_argument("--device", default="")
@@ -636,6 +650,8 @@ def _run(a: argparse.Namespace) -> int:
         device = ["--device", a.device] if a.device else []
         if a.preboot:
             r = ios(real_env, "sim", "boot", "--cwd", project, *device)
+            if r.get("ok") and r.get("udid") and not wait_for_push(r["udid"]):
+                print("the simulator's push service never got a token; the push tests may fail", file=sys.stderr)
         if not a.preboot or r.get("ok"):
             r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
                     "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
