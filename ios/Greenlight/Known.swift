@@ -68,15 +68,15 @@ struct Known: Sendable {
 
     private var projectsFile: URL { root.appending(path: "projects") }
     var selectedProjects: [String] { (try? JSONDecoder().decode([String].self, from: Data(contentsOf: projectsFile))) ?? [] }
-    func saveSelectedProjects(_ now: [String], was: [String]) {
+    func saveSelectedProjects(_ now: [String], write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) {
         if now.isEmpty {
             try? FileManager.default.removeItem(at: projectsFile)
             return
         }
         ready()
-        if (try? JSONEncoder().encode(now).write(to: projectsFile, options: .atomic)) != nil { return }
+        if (try? write(JSONEncoder().encode(now), projectsFile)) != nil { return }
         // no room, say: the choice saved before stays, unless it names a project since taken off, whose host may be gone
-        if !Set(now).isSuperset(of: was) { try? FileManager.default.removeItem(at: projectsFile) }
+        if !Set(now).isSuperset(of: selectedProjects) { try? FileManager.default.removeItem(at: projectsFile) }
     }
 }
 

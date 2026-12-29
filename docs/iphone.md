@@ -266,6 +266,7 @@ Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a 
   adds the key. The sound of a call goes to that service; the host stores none of it. Revoking the phone ends its call within seconds.
 - What a host last said is kept in the app's own files, which iOS encrypts and keeps locked until the phone's first unlock after a restart. They're
   in no backup and go when you unpair the host or it revokes the phone. They never hold a token, a terminal's text or what an agent's menu asks.
+  A project you filter by goes with its host too. If nothing there named it any more, its name stays in the list until you untick it or no host is left.
 - The phone keeps its tokens in the Keychain, on that device only. It accepts `https://` addresses only, and follows no redirects.
 
 ## Test the app

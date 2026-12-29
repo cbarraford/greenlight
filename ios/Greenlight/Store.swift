@@ -100,7 +100,7 @@ struct Draft {
     var draft: ChiefDraft?                              // for the Chief tab to pick up
     var muted = false                                   // notifications are turned off for Greenlight in Settings
     var drafts: [Place: Draft] = [:]
-    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted(), was: oldValue.sorted()) } } }
+    private(set) var selectedProjects: Set<String> = [] { didSet { if selectedProjects != oldValue { known.saveSelectedProjects(selectedProjects.sorted()) } } }
     private(set) var held: [Held] = [] { didSet { known.hold(held, was: oldValue) } }  // answers waiting for their host
     private(set) var away: Away?                        // as the hosts keep them, or an edit on its way there; nil until one has said
     private(set) var awayUnsaved = false                // `away` is an edit no host has taken yet: `follow` tries again

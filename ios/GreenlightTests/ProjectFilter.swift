@@ -287,14 +287,15 @@ import Testing
         #expect(!two.loadingGoals)
     }
 
-    @Test func aChoiceThatCantBeSavedLeavesTheOneBefore() throws {
-        let known = Known(name: "test-" + UUID().uuidString), file = known.root.appending(path: "projects")
+    @Test func aChoiceThatCantBeSavedLeavesTheOneBefore() {
+        let known = Known(name: "test-" + UUID().uuidString), full = { (_: Data, _: URL) throws in throw CocoaError(.fileWriteOutOfSpace) }
         defer { try? FileManager.default.removeItem(at: known.root) }
-        try FileManager.default.createDirectory(at: file.appending(path: "in the way"), withIntermediateDirectories: true)  // nothing can be written over it
-        known.saveSelectedProjects(["acme/a", "acme/b"], was: ["acme/a"])
-        #expect(FileManager.default.fileExists(atPath: file.path))
-        known.saveSelectedProjects(["acme/b"], was: ["acme/a", "acme/b"])
-        #expect(!FileManager.default.fileExists(atPath: file.path), "a forgotten host's project can't come back after a restart")
+        known.saveSelectedProjects(["acme/a"])
+        known.saveSelectedProjects(["acme/a", "acme/b"], write: full)
+        known.saveSelectedProjects(["acme/a"], write: full)
+        #expect(known.selectedProjects == ["acme/a"], "one more ticked and unticked again, and neither saved")
+        known.saveSelectedProjects(["acme/b"], write: full)
+        #expect(known.selectedProjects.isEmpty, "a forgotten host's project can't come back after a restart")
     }
 
     /// Project names are what a host said, so they go with it. What another host also has stays chosen.
