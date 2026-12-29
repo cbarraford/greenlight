@@ -4147,7 +4147,9 @@ def _never_given(q, reason="never_auto"):
     """The question with no answer Greenlight may give for you, and a reason why it was asked."""
     raw_why = q.get("asked_why")
     why = dict(raw_why) if isinstance(raw_why, dict) else {"reason": "", "bar": None, "tree": ""}
-    return q | {"auto": None, "asked_why": why | ({"reason": reason} if not why.get("reason") else {})}
+    # one kept for you says so even when compose had a milder reason: yolo.answer_open leaves only never_auto questions alone
+    replaces = ("", None, "verbatim", "not_full_send") if reason == "never_auto" else ("", None)
+    return q | {"auto": None, "asked_why": why | ({"reason": reason} if why.get("reason") in replaces else {})}
 
 
 def _proactive_held_early(proactive, kind, text):
@@ -4205,11 +4207,11 @@ def ping(text, key=None, ws=(), kind=None, proactive=False, ask=False, *, auto_o
                 meta = {**(meta or {}), "asked_why": {"reason": "uncomposed", "bar": None, "tree": ""}}
         except Exception as e:  # noqa: BLE001 - the caller's own question still goes out
             diag.event("ping", ping_kind=kind, op="compose", err=type(e).__name__)
-            meta = {**(meta or {}), "asked_why": {"reason": "compose_error", "bar": None, "tree": ""}}
+            meta = {**(meta or {}), "asked_why": {"reason": "never_auto" if never_auto else "compose_error", "bar": None, "tree": ""}}
     if q:
         q["text"] = named(q["text"])
         block_auto = never_auto or proactive or verbatim or q.get("full_send") is False
-        q = _never_given(q, "not_full_send" if q.get("full_send") is False else ("verbatim" if verbatim else "never_auto")) if block_auto else q
+        q = _never_given(q, "never_auto" if never_auto else "not_full_send" if q.get("full_send") is False else "verbatim" if verbatim else "never_auto") if block_auto else q
     elif never_auto and not (meta or {}).get("asked_why"):
         meta = {**(meta or {}), "asked_why": {"reason": "never_auto", "bar": None, "tree": ""}}
     with (STATE / "ping.lock").open("w") as lock:

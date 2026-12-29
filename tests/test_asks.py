@@ -2347,6 +2347,17 @@ def test_verbatim_and_proactive_pings_get_structured_context_safely(member, gl_h
     assert "PR: #7 (draft) · CI passed" in rec["question"]
     assert "Its agent says: I need a decision about the footer." in rec["question"]
 
+    # 1b. One kept for you says never_auto, not verbatim or not_full_send: YOLO's answer_open goes by that reason if the workspace joins later
+    greenlight.ping("footer: agent stalled.\nOptions: Restart | Leave it", key="@stall:kept", ws=[r["id"]], kind="agent-stalled", never_auto=True, verbatim=True)
+    kept = decisions.load()[-1]
+    assert kept["key"] == "@stall:kept" and kept["asked_why"]["reason"] == "never_auto" and "Goal: Add a footer" in kept["question"]
+
+    with monkeypatch.context() as m:  # and when composing it fails
+        m.setattr(asks, "compose", lambda *a, **kw: 1 / 0)
+        greenlight.ping("footer: CI is down.\nOptions: Keep holding | Go on", key="@ci:kept", ws=[r["id"]], kind="ci-outage", never_auto=True, verbatim=True)
+    kept = decisions.load()[-1]
+    assert kept["key"] == "@ci:kept" and kept["asked_why"]["reason"] == "never_auto"
+
     # 2. Held proactive ping: spends zero model calls
     monkeypatch.setattr(autonomy, "gate", lambda *a, **kw: {"ok": False, "kind": "proactive", "score": 0, "threshold": 1, "acted": 0, "dismissed": 0, "waiting": 0})
     held = greenlight.ping("footer: quiet check-in?\nOptions: Check | Ignore", key="@pro-held", ws=[r["id"]], proactive=True)
