@@ -14,6 +14,7 @@ import away
 import decisions
 import greenlight
 import phone_api
+import phone_live
 import phone_push
 
 TOKEN = "ab" * 32
@@ -542,6 +543,7 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     (host.home / mod.OWNED_MARKER).write_text("1")
+    monkeypatch.setattr(phone_live, "connect", phone_live.connect)  # Control replaces it: put back for the next test in this process
     ctl = mod.Control(host.home, decisions, phone_api)
     try:
         ctl.stop()  # stop background HTTP + _push threads before testing ask() synchronously
