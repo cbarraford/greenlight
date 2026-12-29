@@ -407,6 +407,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         core.offerTick("k1", true); core.offered([items[1]])
         core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, items[1]])  // sent by hand meanwhile, and taken back
         check("runway: one you took back from the Runway comes back unticked", core.offerPicked == ["k2"])
+        core.offerTick("k1", true); core.offered([RunwayOffer(["key": "k1", "name": "a", "on": true])!])
+        core.offered([RunwayOffer(["key": "k1", "name": "a", "on": false])!, RunwayOffer(["key": "k3", "name": "c", "on": true])!])  // Not now, just as another got ready
+        check("runway: one you said Not now to is unticked, though the card stays for another", core.offerPicked == ["k3"])
         core.offered([]); core.offered(items)
         check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
         calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
@@ -1322,6 +1325,20 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         say("on", here, false); say("off", there, false); say("on", there, false); say("off", here, true)
         let old = mock.calls.count; say("off", there, true)
         check("runway: an old Undo leaves another window's newer send alone, and that one's own Undo works (\(old), \(mock.calls.count))", old == 3 && mock.calls.count == 4)
+        // Undone and sent again before the Undo's answer: the new send waits behind it, and its own Undo still works
+        var ran = [String](), waiting = [(RPCResult) -> Void]()
+        final class Held: RemoteExecutor {  // answers when the test says so, as a slow host would
+            let onRun: (String, @escaping (RPCResult) -> Void) -> Void
+            init(_ onRun: @escaping (String, @escaping (RPCResult) -> Void) -> Void) { self.onRun = onRun }
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process { onRun(remote, onFinish); return Process() }
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool, onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process { onFinish(RPCResult(stdout: "", exitCode: 0)); return Process() }
+        }
+        defaultExecutor = Held { cmd, done in ran.append(cmd.contains("fullsend on") ? "on" : "off"); waiting.append(done) }
+        let finish = { if !waiting.isEmpty { waiting.removeFirst()(RPCResult(stdout: #"{"ok": true, "name": "ws-two"}"#, exitCode: 0)) } }
+        say("on", here, false); finish(); say("off", here, true); say("on", here, false); say("off", here, true)
+        finish(); finish(); finish()
+        check("runway: an Undo still on its way doesn't count against the send after it (\(ran))", ran == ["on", "off", "on", "off"])
     }
     do {  // the confirmed merge as the pages post it, through to dash.py's stdin: without it the host checks nothing
         let saved = defaultExecutor, savedJS = callJSObserver, app = App(), web = WKWebView()

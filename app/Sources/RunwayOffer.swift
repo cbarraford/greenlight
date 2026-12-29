@@ -19,8 +19,8 @@ func sendWords(_ t: String) -> Bool {
 extension Core {
     /// The page's list. Ticks you changed stay as you left them.
     func offered(_ items: [RunwayOffer]) {
-        let had = Set(offer.map(\.id))
-        offerOff = items.isEmpty ? [] : offerOff.union(items.filter { !had.contains($0.id) && !$0.on }.map(\.id))  // one that leaves the card a while comes back as you left it
+        let kept = Set(offer.filter { !$0.on }.map(\.id))  // the page's word is news only when it changes: your ticks stand otherwise, also for one that leaves the card a while
+        offerOff = items.isEmpty ? [] : offerOff.union(items.filter { !$0.on && !kept.contains($0.id) }.map(\.id))
         if offer != items { offer = items }
         if !items.isEmpty { board?()?.offerPick(offerPicked) }
     }

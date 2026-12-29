@@ -3601,11 +3601,12 @@ const fsDrag = async (page, from) => {  // a pointer drag from an element onto t
   for (let go = 1; ; go++) {
     await el.hover();  // waits until it's still and on top
     const b = await el.boundingBox(), name = await el.getAttribute("data-dock");
+    await page.evaluate(() => addEventListener("pointerdown", e => { window.__down = e.target.closest?.("[data-dock]")?.dataset.dock }, {capture: true, once: true}));
     await page.mouse.down();
     await page.mouse.move(b.x + b.width / 2 + 30, b.y + b.height / 2 + 30, {steps: 3});
-    const held = await page.evaluate(() => ui.drag?.it.name);
-    if (!name || held === name) break;
-    assert.ok(go < 5, `picked up ${held}, not ${name}`);  // a board that moved between the two put a neighbour under the pointer: let go of it, and again
+    const [on, held] = await page.evaluate(() => [window.__down, ui.drag?.it.name]);
+    if (!name || on === name) { if (name) assert.equal(held, name, "the drag took another than the one it was pressed on"); break }
+    assert.ok(go < 5, `pressed on ${on}, not ${name}`);  // a board that moved between the two put a neighbour under the pointer: let go of it, and again
     await page.keyboard.press("Escape"); await page.mouse.up();
   }
   assert.ok(await page.isVisible("#strip"), "the landing strip is a visible drop target during the drag");
@@ -4511,6 +4512,12 @@ test("Chief offers: its buttons are about what the card showed, not one that got
   const last = async () => (await posts(page, "offer")).pop().items.map(x => [x.name, x.on]), key = n => page.evaluate(n => fsTwin(puckOf(n)), n);
   await upTo(page, 2, [threeWs[0]]); const a = await key("ws-a"); await upTo(page, 3, threeWs.slice(0, 2)); await page.evaluate(k => mc.offerNo([k]), a); assert.deepEqual(await last(), [["ws-a", false], ["ws-b", true]]);
   await upTo(page, 4, threeWs); const b = await key("ws-b"); await page.evaluate(([a, b]) => mc.offerSend([b], "o1", [a, b]), [a, b]); assert.deepEqual(await fsOps(page), ["on ws-b"]); assert.deepEqual((await last()).pop(), ["ws-c", true]);
+});
+test("landing strip: an agent that crashed on its question and came back at work hasn't answered it: its workspace stays", async page => {
+  const at = (h, st, x = {}) => ({...puck("ws-b", "B", st), _runHost: h, path: `/${h}/ws-b`, ...x}), a = {...puck("ws-a", "A", "waiting"), _runHost: "one"};
+  await upTo(page, 2, [a, at("one", "working"), at("two", "waiting")]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.answering), "ws-a");
+  await upTo(page, 3, [a, at("one", "working"), at("two", "waiting", {state: "crashed", agent: {state: "none"}})]); await upTo(page, 4, [a, at("one", "working"), at("two", "working")]);
+  await agentSaid(page, "ws-a", "one"); await page.waitForTimeout(2000); assert.deepEqual(await fsOps(page), ["on ws-a"]);
 });
 test("Chief offers: Not now holds however long the list is", async page => {
   await page.evaluate(() => { for (let i = 0; i < 6000; i++) OFFER.no.add("old" + i); offerKeep() }); await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.offerNo());

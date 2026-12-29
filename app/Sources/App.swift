@@ -40,7 +40,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     var checkIn = CheckInTracker()
     var fsConfQueue = FullSendConfQueue()
     /// One full send on, and the host it went to. Each page's last one is kept for its Undo, by the host it named: none, when it was sent before the second host loaded, and its Undo goes where it went.
-    final class SentTo { let name: String, host: String; var over = false; init(_ name: String, _ host: String) { self.name = name; self.host = host } }  // over: it failed, or its workspace came back since
+    final class SentTo { let name: String, host: String; var ran = false, over = false; init(_ name: String, _ host: String) { self.name = name; self.host = host } }  // ran: its turn came; over: it failed, or its workspace came back since
     var fsSentTo = [String: SentTo]()
     var fsRuns = [String: [() -> Void]]()  // full send on and off for one workspace, in the order they were asked: an Undo never overtakes its send
     var fsConfWebs = [String: WKWebView]()

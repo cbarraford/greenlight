@@ -10135,6 +10135,11 @@ function sendNextDrop(){  // after each draw
   if (!NEXT.k || NEXT.busy) return;
   const was = NEXT, {k, tw, seen} = was, o = {...was.o, at: null}, it = ui.puckByKey?.get(k);
   for (const p of nextLive()) nextSaw(asksOf(p), seen);
+  for (const s of seen.values()) if (!s.id) {  // each agent that asked. A crash before its answer is in loses the question, though it's back at work by the next scan
+    const r = ui.rawPuckByKey?.get(s.copy);
+    if (r && opens(r).some(x => !x.id && !x.out)) s.told = false;
+    else if (r?.state === "crashed" && !s.told) s.bad = true;
+  }
   const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
   if (sheetOn(k)) {
     was.wait = false;  // its sheet is up, whoever opened it: closing that is an answer
@@ -11418,7 +11423,7 @@ window.mc = {
       }
       else { st.sent = true; st.err = null; st.errAt = 0; st.sentAt = Date.now(); st.draft = ""; st.chat = null; if (!nt) setTimeout(() => { const cur = answeringPuck(); if (cur && wsKey(cur) === k && ui.ask[k] === st && !pingAsks(cur) && !(asking(cur) && askKey(ui.rawPuckByKey?.get(k) || cur) !== st.told) && !document.getElementById("areply")?.value) closeAnswer() }, 1800) }  // moved on already: never close the next one's sheet, or its next question's
     }
-    for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) x.bad = !!r.error;
+    for (const x of NEXT.seen?.values() || []) if (!x.id) for (const [k, st] of targets) if (x.copy === k && !st.pend) { x.bad = !!r.error; x.told = !r.error }
     NEXT.busy = false; nextHeard();
     render();
   },

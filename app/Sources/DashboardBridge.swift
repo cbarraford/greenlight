@@ -451,6 +451,7 @@ extension App {
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
                 inOrder("\(h)\n\(name)") { [weak self] next in
                     if undo, to.over { next(); return notGone(h) }  // while this waited
+                    to.ran = true
                     defaultExecutor.run("\(pyCmd(on: h))/dash.py fullsend \(op) \(shellQuote(name))", on: h, onFinish: { [weak self] result in
                         defer { next() }
                         chief.acted(name, "full send \(op)", result.exitCode, result.stdout)
@@ -461,7 +462,7 @@ extension App {
                             from.dashboardJS.fullsend(obj)
                             return  // only the asker's toast
                         }
-                        if op == "off" { for s in (self?.fsSentTo ?? [:]).values where s.host == h && s.name == name { s.over = true } }
+                        if op == "off" { for s in (self?.fsSentTo ?? [:]).values where s.ran && s.host == h && s.name == name { s.over = true } }  // not one waiting behind this
                         for w in self?.webs ?? [] where self?.readyDash.contains(ObjectIdentifier(w)) == true {
                             w.dashboardJS.fullsend(obj)
                         }
