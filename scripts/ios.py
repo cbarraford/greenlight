@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -809,19 +810,23 @@ def bootstrap_worktree(ws_path: str | Path = ".", force: bool = False) -> dict[s
 # ---- Per-worktree cloned Simulator management
 
 
-def _simctl_devices() -> list[dict[str, Any]]:
-    p = _run(["xcrun", "simctl", "list", "devices", "-j"], timeout=20)
+def _simctl_devices(device_set: str = "", *, available_only: bool = True) -> list[dict[str, Any]]:
+    argv = ["xcrun", "simctl", *(["--set", device_set] if device_set else []), "list", "devices", "-j"]
+    p = _run(argv, timeout=30 if device_set else 20)
     if p.returncode != 0:
         raise RuntimeError(f"simctl list devices failed: {(p.stderr or p.stdout).strip()[:300]}")
     try:
-        raw = json.loads(p.stdout).get("devices") or {}
+        parsed = json.loads(p.stdout)
     except ValueError as e:
         raise RuntimeError(f"simctl returned invalid JSON: {e}") from None
+    raw = parsed.get("devices") if isinstance(parsed, dict) else None
+    if not isinstance(raw, dict):
+        return []
     out: list[dict[str, Any]] = []
     for runtime, items in raw.items():
         if "iOS" not in str(runtime) or not isinstance(items, list):
             continue
-        out.extend({**d, "runtime": runtime} for d in items if isinstance(d, dict) and d.get("isAvailable", True))
+        out.extend({**d, "runtime": runtime} for d in items if isinstance(d, dict) and (not available_only or d.get("isAvailable", True)))
     return out
 
 
@@ -961,6 +966,9 @@ def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]
         _run(["xcrun", "simctl", "shutdown", udid], timeout=20)
         p = _run(["xcrun", "simctl", "delete", udid], timeout=30)
         removed_sim = p.returncode == 0
+    if sys.platform == "darwin":
+        sim_names = {f"{SIM_PREFIX}{workspace_slug(root)}", str((rec or {}).get("sim_name") or "")} - {""}
+        _delete_clones(sim_names.__contains__)
     dd = Path((rec or {}).get("derived_data") or derived_dir(root))
     if dd.is_dir():
         shutil.rmtree(dd, ignore_errors=True)
@@ -971,19 +979,37 @@ def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]
     }
 
 
+def _delete_clones(dead: Callable[[str], bool]) -> list[str]:
+    """Delete the clones xcodebuild spread a simulator's tests over, for each simulator that's `dead`. It does so itself, unless it was killed."""
+    clones = "xcrun", "simctl", "--set", "testing"  # Xcode keeps them apart from the other simulators
+    removed: list[str] = []
+    with contextlib.suppress(RuntimeError):
+        for dev in _simctl_devices("testing", available_only=False):
+            name, udid = str(dev.get("name") or ""), str(dev.get("udid") or "")
+            if udid and name.startswith("Clone ") and dead(name.partition(" of ")[2]):
+                _run([*clones, "shutdown", udid], timeout=20)
+                if _run([*clones, "delete", udid], timeout=30).returncode == 0:
+                    removed.append(name)
+    return removed
+
+
 def _prune_simctl_orphans(live_slugs: set[str]) -> list[str]:
     removed: list[str] = []
     if sys.platform != "darwin":
         return removed
+
+    def is_orphan(name: str) -> bool:
+        return name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs
+
     with contextlib.suppress(RuntimeError):
         for dev in _simctl_devices():
             name = str(dev.get("name") or "")
-            if name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs:
+            if is_orphan(name):
                 udid = str(dev["udid"])
                 _run(["xcrun", "simctl", "shutdown", udid], timeout=20)
                 if _run(["xcrun", "simctl", "delete", udid], timeout=30).returncode == 0:
                     removed.append(name)
-    return removed
+    return removed + _delete_clones(is_orphan)
 
 
 def prune_orphans() -> dict[str, Any]:
@@ -1334,14 +1360,18 @@ def test_app(
     only: str = "",
     mac_host: str = "",
     each_test_secs: int = 0,
+    workers: int = 1,
 ) -> dict[str, Any]:
-    """Run XCTest / Swift Testing on the worktree's cloned Simulator and parse .xcresult."""
+    """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
+    if workers < 1:
+        raise ValueError("--workers must be at least 1")
     extra = [
         *(["--scheme", scheme] if scheme else []),
         *(["--device", device] if device else []),
         *(["--test-plan", test_plan] if test_plan else []),
         *(["--only", only] if only else []),
         *(["--each-test-secs", str(each_test_secs)] if each_test_secs else []),
+        *(["--workers", str(workers)] if workers > 1 else []),
     ]
     if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra):
         return remote
@@ -1364,6 +1394,8 @@ def test_app(
         if each_test_secs:  # a test stuck this long fails by name, and the run goes on with the next
             argv.extend(["-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(each_test_secs),
                          "-maximum-test-execution-time-allowance", str(each_test_secs)])
+        if workers > 1:  # xcodebuild clones the simulator, and hands each clone a test class at a time
+            argv.extend(["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", str(workers)])
         argv.append("test")
         t0 = time.monotonic()
         p = _run(argv, cwd=root, timeout=SUITE_SECS)
@@ -1993,10 +2025,11 @@ def _build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name)
         for flag, default in (("--cwd", "."), ("--scheme", ""), ("--device", ""), ("--mac", ""), *extra):
             p.add_argument(flag, default=default)
-        if name == "test":
-            p.add_argument("--each-test-secs", type=int, default=0)
         if name == "run":
             p.add_argument("--launch-arg", action="append", default=[])
+        if name == "test":
+            p.add_argument("--each-test-secs", type=int, default=0)
+            p.add_argument("--workers", type=int, default=1)
         p.add_argument("--json", action="store_true")
 
     _add_ui_device_parsers(sub)
@@ -2012,7 +2045,7 @@ def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
         "bootstrap": lambda: bootstrap_worktree(a.path, force=a.force),
         "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac),
         "build": lambda: build_app(a.cwd, scheme=a.scheme, device=a.device, configuration=a.configuration, mac_host=a.mac),
-        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac, each_test_secs=a.each_test_secs),
+        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac, each_test_secs=a.each_test_secs, workers=a.workers),
         "run": lambda: run_app(a.cwd, scheme=a.scheme, device=a.device, launch_args=a.launch_arg, mac_host=a.mac),
         "ui": lambda: ui_action(a.subcmd, a.cwd, {k: getattr(a, k) for k in ui_keys}, mac_host=a.mac),
         "snap": lambda: snap_matrix(a.cwd, variants=a.variants.split(","), name=a.name, out_dir=a.out, status_bar=not a.no_status_bar, mac_host=a.mac),

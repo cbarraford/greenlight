@@ -973,6 +973,8 @@ if __name__ == "__main__":
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
     SIM.with_name("argv").write_text(" ".join(sys.argv[1:]))
+    if where := os.environ.get("GL_ENV"):
+        Path(where).write_text(json.dumps([sys.argv, os.environ["TEST_RUNNER_GL_CONTROL"], os.environ["TEST_RUNNER_GL_CONTROL2"]]))
     SIM.write_text("booted")
     if not os.environ.get("RUN_ENDS"):
         time.sleep(120)
@@ -1052,7 +1054,7 @@ def test_ios_fixture_keeps_its_folder_until_its_hosts_have_ended(tmp_path):
         _eventually((tmp_path / "deleted").exists)  # the simulator doesn't wait for them
         time.sleep(1)
         [folder] = (tmp_path / "temp").glob("gl-phone-*")
-        assert {"studio", "mini"} <= {f.name for f in folder.iterdir()}
+        assert {"studio", "mini"} <= {f.name for f in (folder / "0").iterdir()}
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, signal.SIGKILL)
@@ -1147,6 +1149,23 @@ def test_ios_fixture_gives_one_stuck_test_its_own_limit(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, check=False)
     assert "--each-test-secs 1200" in (tmp_path / "argv").read_text()
+
+
+def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", GL_ENV=str(tmp_path / "env"))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    argv, *hosts = json.loads((tmp_path / "env").read_text())
+    assert argv[argv.index("--workers") + 1] == "1"
+    assert [len(h.split(",")) for h in hosts] == [1, 1] and hosts[0] != hosts[1]
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--workers", "2"], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert p.returncode == 0, p.stderr
+    argv, *hosts = json.loads((tmp_path / "env").read_text())
+    assert argv[argv.index("--workers") + 1] == "2"
+    assert [len(h.split(",")) for h in hosts] == [2, 2] and len({u for h in hosts for u in h.split(",")}) == 4
+    for n in ("0", "-1"):
+        bad = subprocess.run([sys.executable, "tests/ios_fixture.py", "--workers", n], cwd=co, env=env, capture_output=True, text=True, check=False)
+        assert bad.returncode == 2 and "--workers" in bad.stderr
 
 
 def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):

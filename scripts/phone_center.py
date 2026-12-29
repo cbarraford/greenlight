@@ -86,6 +86,8 @@ def _find(ws: str) -> dict[str, Any] | None:
 
 def _term(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, Any]] | None:
     """(worktree, agent, terminal, what's on it) read now, whatever the agent is doing. By path: two repos can have a workspace of one name."""
+    if not p.get("path"):
+        return None  # its name alone could be another repo's workspace
     rows: list[dict[str, Any]] = []
     with contextlib.suppress(OSError, ValueError):  # no scan saved yet
         rows = (pane_ask._load_last_json(copy_data=False) or {}).get("rows") or []
@@ -226,7 +228,7 @@ def workspace(ws: str) -> dict[str, Any] | None:
     t, ag = _term(p), _agent(p)
     ask = _ask(p, t) if t else None
     life = p.get("life") or {}
-    said = "" if ask and not ask["options"] else last_said(p["path"])  # an open question is its last message
+    said = "" if ask and not ask["options"] or not p.get("path") else last_said(p["path"])  # an open question is its last message
     return {**_row(p), "goal_text": str(p.get("goal") or "")[:MAX_TEXT], "stages": list(STAGES), "stage": life.get("stage"), "at": str(life.get("sub_name") or ""),
             "do": str(life.get("do") or p.get("action") or "")[:600], "by": str(life.get("holder") or ""), "said": said, "ask": ask,
             "asks": [q["id"] for q in phone_loft.about(p, phone_answers.open_records())],

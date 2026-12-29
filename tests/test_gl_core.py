@@ -581,6 +581,8 @@ def test_evaluator_checks_and_evaluate() -> None:
     assert evaluator.blocked_merge({"detailed_merge_status": "need_rebase"}, {})[0] == "me"
     assert evaluator.blocked_merge({"detailed_merge_status": "ci_must_pass"}, {})[0] == "ci"
     assert evaluator.blocked_merge({"detailed_merge_status": "merge_request_blocked", "_blocked_by": [4]}, {})[0] == "dependency"
+    old_cache = {"detailed_merge_status": "merge_request_blocked", "_blocked_by": [1, 3], "_blocked_by_refs": [["acme/widgets", 3]]}
+    assert evaluator.blocked_merge(old_cache, {}, "acme/widgets")[1] == "waiting on !1, !3 to merge first"  # none is left out
     assert evaluator.blocked_merge({"detailed_merge_status": "blocked_status"}, {})[0] == "me"
     assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=gl)[0] == "greenlight"
     assert evaluator.audited_merge(ws, mr, ["glab", "mr", "merge"], gl=_fake_eval_gl(_audit_merge_verdict=lambda *_: {"pending": True}))[0] == "ci"

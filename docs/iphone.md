@@ -272,4 +272,4 @@ Chief runs on Claude or Codex here. Codex can only read: it can't ask you for a 
 make test-ios   # unit and UI tests in a simulator, against a real phone server with a throwaway GREENLIGHT_HOME
 ```
 
-`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots. With your own `GL_BUNDLE_ID`, `ios.py crashes` needs `--bundle-id`.
+`python3 tests/ios_fixture.py --keep --shots DIR` keeps the simulator for the next run and saves the screenshots. `--workers 2` spreads the test classes over two simulators: about a quarter faster, but it takes the whole Mac, and the first push tests can fail on a simulator that has just started. With your own `GL_BUNDLE_ID`, `ios.py crashes` needs `--bundle-id`.

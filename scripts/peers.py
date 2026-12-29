@@ -168,7 +168,7 @@ def _rows(data):
         row = {k: one_line(r.get(k)) for k in keys}
         if r.get("source_project"):
             row["source_project"] = one_line(r.get("source_project"))
-        row |= {k: "yes" for k in ("parked", "wakes") if r.get(k) is True}
+        row |= {k: "yes" for k in ("parked", "wakes", "stalled") if r.get(k) is True}
         if "full_send" in r:
             row["full_send"] = _full_send_field(r["full_send"])
         out.append(row)

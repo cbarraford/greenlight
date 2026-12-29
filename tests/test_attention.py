@@ -9,6 +9,7 @@ import pytest
 
 import attention
 import away
+import dash
 import decisions
 import fullsend
 import greenlight
@@ -437,6 +438,7 @@ def test_gitlab_cross_project_blocker_matches_only_its_project(tmp_path, monkeyp
     greenlight.scan(save=True)
     saved = {r["id"]: r for r in json.loads((tmp_path / "last.json").read_text())["rows"]}
     assert saved["w2"]["mr"]["blocked_by"] == [["acme/other", 1]]
+    assert saved["w2"]["next"]["action"] == "waiting on acme/other!1 to merge first"
     # Same-project !1 (acme/widgets) must NOT match a blocker from acme/other!1
     decisions.asked("Merge !1 now?\nOptions: Merge | Hold", "ping", key="w1", ws=["ws1"], kind="merge")
     assert attention.check(NOW) == []
@@ -454,6 +456,19 @@ def test_gitlab_cross_project_blocker_matches_only_its_project(tmp_path, monkeyp
         {"forge": "gitlab", "project": "acme/widgets"},
         _gl_mr(2) | {"_blocked_by": [1], "_discussions": [], "_approved_by": []},
     )
+
+
+def test_gitlab_blocker_in_a_project_it_doesnt_name_isnt_shown_as_this_ones(tmp_path, monkeypatch):
+    _setup_gitlab_scan(tmp_path, monkeypatch, {2: _gl_mr(2, project_id=42, detailed_merge_status="merge_request_blocked")})
+    orig_gl = greenlight.gl
+    monkeypatch.setattr(greenlight, "gl", lambda path: [
+        {"blocking_merge_request": {"iid": 1, "state": "opened", "project_id": 999}},
+        {"blocking_merge_request": {"iid": 3, "state": "opened", "project_id": 42}},
+    ] if path.endswith("/merge_requests/2/blocks") else orig_gl(path))
+    greenlight.scan(save=True)
+    saved = next(r for r in json.loads((tmp_path / "last.json").read_text())["rows"] if r["id"] == "w2")
+    assert saved["next"]["action"] == "waiting on !1 in another project, !3 to merge first"
+    assert saved["mr"]["blocked_by"] == [["acme/widgets", 3]]
 
 
 def test_one_forge_expired_login_interrupts_when_all_listings_fail(tmp_path, monkeypatch):
@@ -559,12 +574,23 @@ def test_outage_ping_transitions_legacy_answered_and_downgraded(tmp_path, monkey
     fail[0] = "auth"
     with pytest.raises(RuntimeError):
         greenlight.scan(save=True)
+    auth_rec = next(r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down")
+    assert "glab auth login" in auth_rec["question"]
     fail[0] = "network"
     with pytest.raises(RuntimeError):
         greenlight.scan(save=True)
     open_after = [r for r in decisions.load() if decisions.is_open(r) and r.get("key") == "@gitlab-down"]
     assert len(open_after) == 1 and open_after[0].get("outage_class") == "network"
     assert attention.check(NOW + 180) == []
+    # and says so, without a second banner: the app swaps its card for the new one, which its answer then names
+    asks = [e for e in greenlight.outbox_events() if e.get("text")]
+    assert open_after[0]["question"] == "GitLab unreachable: check your connection, then ↻."
+    assert (asks[-2]["record"], asks[-2]["delivery"]) == (auth_rec["id"], "banner")
+    assert (asks[-1]["record"], asks[-1]["delivery"]) == (open_after[0]["id"], "desk")
+    assert "auth login" not in asks[-1]["text"]
+    with pytest.raises(RuntimeError):
+        greenlight.scan(save=True)
+    assert len([e for e in greenlight.outbox_events() if e.get("text")]) == len(asks)  # said once
 
 
 def test_forge_outage_respects_other_forge_progress_and_non_auth_pings(host):
@@ -732,3 +758,82 @@ def test_expired_login_beside_blocking_question_through_real_scan_and_tick(tmp_p
 
     out2 = orchestrate.tick_and_auth()
     assert out2["phases"]["attention"]["done"] == []
+
+
+@pytest.mark.parametrize("action", ["escalate", "kill"])
+def test_a_stalled_agent_that_stops_everything_interrupts_through_real_scan_watchdog_and_tick(tmp_path, monkeypatch, action):
+    """The watchdog's `me` lives in its tick's rows only: last.json still says `working` (or `agent`, once killed)."""
+    import ade_basement
+    import guardrails
+    import orchestrate
+
+    mrs = {1: _gl_mr(1, head_pipeline={"id": 10, "status": "failed", "web_url": "https://gitlab.com/p/10"}),
+           2: _gl_mr(2, head_pipeline={"id": 20, "status": "running", "web_url": "https://gitlab.com/p/20"})}
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs)
+    working = {"state": "working", "agentType": "claude", "paneKey": "basement:%7", "terminal": "%7", "updatedAt": NOW * 1000}
+    agents, orca = [working], greenlight.orca
+
+    def with_agent(*a, **kw):
+        if a[:2] == ("terminal", "list"):
+            return {"terminals": [{"handle": "%7", "tabId": "basement", "leafId": "%7", "session": "mc-0123abcd"}] if agents else []}
+        if a[:2] == ("terminal", "read"):
+            return {"terminal": {"tail": ["Thinking"]}}
+        out = orca(*a, **kw)
+        for w in out.get("worktrees") or ():
+            if w.get("worktreeId") == "w1":
+                w["agents"] = list(agents)
+        return out
+
+    clock, watchdog = [NOW], guardrails.watchdog
+    monkeypatch.setattr(greenlight, "orca", with_agent)
+    monkeypatch.setattr(guardrails, "watchdog", lambda *a, **kw: watchdog(*a, now=clock[0], **kw))
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 0)
+    monkeypatch.setattr(guardrails.ade_common, "git", lambda _p, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a, **_kw: agents.clear() or "" if a[0] == "kill-session" else "")
+    members = {"w1": {"since": 1}, "w2": {"since": 1}}
+    monkeypatch.setattr(fullsend, "members", lambda **_kw: members)
+    monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: members.get(r["id"]))
+    monkeypatch.setattr(fullsend, "member", lambda _path, _card, wid, *_a, **_kw: members.get(wid))
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_minutes", 30)
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_action", action)
+    monkeypatch.setattr(orchestrate, "script", lambda name, *_a: (0, "" if name != "greenlight.py" else str(bool(greenlight.scan(save=True)))))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "plan_tick", lambda *_a, **_kw: [])  # what it would dispatch isn't under test
+    monkeypatch.setattr(peers, "boards", lambda *_a, **_kw: {})
+
+    def tick():
+        out = orchestrate.tick_and_auth()
+        assert out["phases"]["watchdog"]["ok"] and out["phases"]["attention"]["ok"], out["phases"]
+        return out["phases"]["watchdog"]["done"], out["phases"]["attention"]["done"]
+
+    assert tick() == ([], [])
+    clock[0] += 31 * 60
+    assert tick() == ([f"{'killed' if action == 'kill' else 'escalated'} stalled agent on ws1"], [])  # ws2's CI still runs
+    mrs.pop(2)
+    members.pop("w2")
+    assert tick() == ([], ["stopped"])
+    saved = next(r for r in json.loads((tmp_path / "last.json").read_text())["rows"] if r["id"] == "w1")
+    assert saved["next"]["owner"] == ("agent" if action == "kill" else "working")
+    assert tick() == ([], [])  # said once
+
+    # Its board tells another host too, whose own last question then stops everything: a `working` row there would hold it back.
+    listed = [r for r in peers._rows(dash.board_json()) if r["full_send"]]
+    assert [(r["name"], r["owner"], r.get("stalled")) for r in listed] == [("ws1", saved["next"]["owner"], "yes")]
+    with decisions.book() as recs:
+        next(r for r in recs if r["kind"] == "agent-stalled").pop("attention")
+    for theirs, sent in ([listed[0] | {"stalled": ""}], []), (listed, ["stopped"]):
+        monkeypatch.setattr(peers, "read_cache", lambda theirs=theirs: {"peers": {"box": {"rows": theirs}}})
+        assert attention.check(clock[0]) == sent
+
+
+@pytest.mark.parametrize("next_val", [None, "omit"])
+def test_stalled_row_with_missing_or_null_next_does_not_crash(host, next_val):
+    r = row(1, "working")
+    if next_val == "omit":
+        r.pop("next")
+    else:
+        r["next"] = None
+    host.full_send.add("w1")
+    host.scan(r)
+    host.ask(1, kind="agent-stalled", key="@watchdog:w1")
+    assert attention.check(NOW) == ["stopped"]

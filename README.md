@@ -285,7 +285,7 @@ List it in `tryout.hosts` in `config.json`, beside the main one in `tryout.host`
 "tryout": {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"]}
 ```
 
-When no host with a desktop can take the other jobs, they don't run and are reported as unproven. Naming a host with `--host` skips this rule.
+When no host with a desktop can take the other jobs, they don't run and are reported as unproven. The rule covers the machine you run it on too: list it by name or as `local`. Naming a host with `--host` skips this rule.
 
 ### Use your Mac as a second test host
 
@@ -517,8 +517,8 @@ Chief's calls use the model with System One's own call settings. The Full send v
 confidence-based pauses on forks, rig-only verify triage, and Full send written questions whenever the model answers, while hard safety
 boundaries still stop it (sign-offs, held merges, keep-draft goals, required forge approvals, audit blocks, destructive command guards,
 retry/loop caps, unprovable rewritten branches below 90% certainty, dirty worktrees, and unreachable models). YOLO also never asks you
-anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up (never a serious verifier fault, a weakened test or a skipped review), files side work as one follow-up
-issue per PR (GitHub repos you own), and parks a suspected secret or a step that can't go on. A daily digest lists what it decided, filed and parked. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
+anything about a PR: it takes the answer that merges soonest, accepts what's left once its tries are used up (never a serious verifier fault, a weakened test or a skipped review), adds bugs it left out to the repo's one open
+"Follow-ups" issue and drops nits (GitHub repos you own), and parks a suspected secret or a step that can't go on. A daily digest lists what it decided, filed and parked. `fullsend.py on|off <ws>` and `list` do the rest from a shell. With no workspace selected, Chief's moves draws fleet lanes across every full-send workspace (up to 500 kept moves each) with a longest-waiting needs-you banner, optional `max_concurrent_agents` cap in the summary line, and numbered cards for anything off (including slow running steps). Picking a lane or card opens that workspace's own swimlanes and log, recording what Chief did, which agent and model, how long each step and agent run took, and how sure each call was; closing it returns to the fleet at the same scroll.
 
 ## Diagnostics & privacy
 

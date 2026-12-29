@@ -774,11 +774,22 @@ def _real_path(p):
         return ""
 
 
+def _row_at(arg, rows):
+    """The scan row whose worktree is the folder `arg` names, or None."""
+    real = _real_path(arg)
+    hits = [r for r in rows if real and _real_path(r.get("path")) == real]
+    if len(hits) > 1:
+        raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
+    return hits[0] if hits else None
+
+
 def resolve_card_key(arg, project=None, rows=None):
     """Resolve a workspace name, exact card key, worktree path, or #N/!N MR ref against last.json. Returns (card_key, row|None)."""
     rows = _scan_rows(rows)
     m = MR_REF_RE.match((arg or "").strip())
     if m:
+        if not project and (row := _row_at(arg, rows)):  # a relative path can end in #N too: spaces/fix#12
+            return row["card"], row
         forge = "github" if m.group("sigil") == "#" else "gitlab"
         iid, proj = int(m.group("iid")), (project or m.group("proj") or "").strip()
         hits = [r for r in rows if (r.get("mr") or {}).get("iid") == iid and r.get("forge") == forge
@@ -796,12 +807,8 @@ def resolve_card_key(arg, project=None, rows=None):
         raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
     if len(by_name) == 1:
         return by_name[0]["card"], by_name[0]
-    real = _real_path(arg)
-    by_path = [r for r in rows if real and _real_path(r.get("path")) == real]
-    if len(by_path) > 1:
-        raise ValueError(f"ambiguous workspace {arg!r}: pass the exact card key")
-    if by_path:
-        return by_path[0]["card"], by_path[0]
+    if row := _row_at(arg, rows):
+        return row["card"], row
     if arg and path(arg).exists():
         return arg, None
     raise LookupError(f"no scanned workspace or card found for {arg!r}")

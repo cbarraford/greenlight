@@ -5,6 +5,7 @@ import SwiftUI
     @UIApplicationDelegateAdaptor private var push: Push
 
     init() {
+        if GreenlightApp.still { UIView.setAnimationsEnabled(false) }
         Lock.shared.start()
         // the count on Loft is of things that need you, so it isn't the system's red
         let bar = UITabBarAppearance()  // the floating bar ignores UITabBarItem's own badge colour
@@ -18,7 +19,7 @@ import SwiftUI
     }
 
     var body: some Scene {
-        WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look) }
+        WindowGroup { Root(push: push).environment(GreenlightApp.store).preferredColorScheme(GreenlightApp.look).transaction { if GreenlightApp.still { $0.disablesAnimations = true } } }
     }
 
     /// A UI test's launch argument: `-poll 600` is "600". Nothing in a release build.
@@ -31,6 +32,8 @@ import SwiftUI
     }
 
     static var look: ColorScheme? { argument("look").map { $0 == "dark" ? .dark : .light } }
+
+    static let still = argument("still") != nil  // nothing moves: XCTest waits for each animation to end
 
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
