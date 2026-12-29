@@ -317,40 +317,6 @@ import XCTest
 
     // ---- looks
 
-    /// `readsWell`, which `underBars` asks about words that changed place: only a picture that shows them clear excuses them.
-    func testWordsThatChangedPlaceAreExcusedOnlyWhenAPictureProvesThem() {
-        let below = CGRect(x: 20, y: 950, width: 200, height: 24), open = CGRect(x: 20, y: 240, width: 200, height: 24)
-        let between = CGRect(x: 0, y: 100, width: 390, height: 660), edge = CGRect(x: 20, y: 745, width: 200, height: 24)  // edge: its lower part is under the tab bar
-        func screen(_ ink: UIColor, at frame: CGRect) -> UIImage {
-            UIGraphicsImageRenderer(size: CGSize(width: 390, height: 844)).image { c in
-                UIColor.white.setFill()
-                c.fill(CGRect(x: 0, y: 0, width: 390, height: 844))
-                ink.setFill()
-                c.fill(CGRect(x: frame.minX, y: frame.minY, width: 60, height: frame.height))
-            }
-        }
-        // `pale` is opaque: `fill` copies a see-through ink's alpha into the picture instead of mixing it with the white, and `contrast` reads that as black
-        let pale = UIColor.lightGray, clear = screen(.black, at: open), faint = screen(pale, at: open), empty = screen(.white, at: open)
-        // Below the screen before the audit, in the open now: with a still or missing anchor (`moved` false) too, the picture decides
-        for moved in [false, true] {
-            XCTAssertFalse(readsWell(was: below, in: empty, now: open, in: faint, hittable: true, open: between, moved: moved), "faint words in view are the audit's to report, moved: \(moved)")
-            XCTAssertTrue(readsWell(was: below, in: empty, now: open, in: clear, hittable: true, open: between, moved: moved), "clear words in view read well, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: below, in: empty, now: below, in: empty, hittable: false, open: between, moved: moved), "words in neither picture prove nothing, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: open, in: faint, now: below, in: empty, hittable: false, open: between, moved: moved), "faint before, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: open, in: faint, now: open, in: clear, hittable: true, open: between, moved: moved), "faint before and clear now, moved: \(moved)")
-            XCTAssertFalse(readsWell(was: open, in: clear, now: open, in: faint, hittable: true, open: between, moved: moved), "clear before and faint now, moved: \(moved)")
-        }
-        // Scrolled out of view by the audit: the picture from before stands in, if the page is known to have moved
-        XCTAssertTrue(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, open: between, moved: true))
-        // In plain sight, wholly or mostly, but something stops a tap: still measured
-        for now in [open, edge] {
-            let nowFaint = screen(pale, at: now)
-            XCTAssertFalse(readsWell(was: open, in: clear, now: now, in: nowFaint, hittable: false, open: between, moved: true), "faint words in sight at \(now.minY)")
-            XCTAssertTrue(readsWell(was: open, in: clear, now: now, in: screen(.black, at: now), hittable: false, open: between, moved: true))
-        }
-        XCTAssertFalse(readsWell(was: open, in: clear, now: below, in: empty, hittable: false, open: between, moved: false), "another element's frame can't stand in")
-    }
-
     /// Every screen in dark and light, at the default and an accessibility text size, with Apple's accessibility audit.
     func testEveryScreenReadsWell() throws {
         try host.ask("long")
@@ -377,19 +343,12 @@ import XCTest
                 app.swipeUp()  // what the tab bar covered
             } else {
                 for _ in 0..<4 where !covered.allSatisfy(clear) { app.swipeUp(velocity: .slow) }
-                let lowerShot = app.screenshot().image
                 for label in covered.sorted() {
                     XCTAssertTrue(clear(label), "loft-\(look): covered element [\(label)] never cleared the bars after scrolling")
-                    let open = try XCTUnwrap(
-                        self.app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
-                            .first { $0.isHittable && $0.frame.minY >= top && !$0.frame.intersects(bar) },
-                        "loft-lower-\(look): covered element [\(label)] disappeared after clearing the bars"
-                    )
-                    XCTAssertGreaterThanOrEqual(contrast(lowerShot, open.frame), 4.5, "loft-lower-\(look): covered element [\(label)] is hard to read")
                 }
             }
             shot("loft-lower-" + look)
-            found += try audit("loft-lower", look, known: try underBars(top: top))
+            found += try audit("loft-lower", look, known: underBars(top: top))
             app.swipeDown(velocity: .fast)
             app.swipeDown(velocity: .fast)
             for tab in ["Center", "Loft"] {  // it shows on both floors

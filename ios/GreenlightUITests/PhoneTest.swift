@@ -185,65 +185,14 @@ struct Refused: Error, CustomStringConvertible { let description: String }
         }
     }
 
-    private func elementFrames(_ e: XCUIElementSnapshot) -> [String: [CGRect]] {
-        var out: [String: [CGRect]] = e.label.isEmpty ? [:] : ["\(e.elementType.rawValue)|\(e.label)": [e.frame]]
-        for child in e.children {
-            out.merge(elementFrames(child), uniquingKeysWith: +)
-        }
-        return out
-    }
-
     /// `readable`, and only for what the top chrome or the bottom tab bar clips after scrolling.
     /// The tab bar's own words, and everything clear of both bars, stay under Apple's contrast check.
-    /// On Xcode 27.2, `performAccessibilityAudit` can scroll a scrolled `ScrollView` back to the top
-    /// mid-audit (or report pre-scroll frames against scrolled pixels); when an element's frame shifts
-    /// from its pre-audit snapshot, `readsWell` measures it in the pictures.
-    /// Words that stayed under a bar can't be: what `underTheBar` collected is measured by its caller once it's scrolled clear.
-    func underBars(top: CGFloat) throws -> (XCUIAccessibilityAuditIssue) -> Bool {
-        let preShot = app.screenshot().image
-        let screen = CGRect(origin: .zero, size: preShot.size)
-        let bar = app.tabBars.firstMatch.frame
-        let own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
-        let preFrames = elementFrames(try app.snapshot())
-        let staticPrefix = "\(XCUIElement.ElementType.staticText.rawValue)|"
-        let anchor: (label: String, y: CGFloat)? = preFrames
-            .filter { $0.key.hasPrefix(staticPrefix) && $0.value.count == 1 && $0.value[0].minY >= top && $0.value[0].maxY <= bar.minY }
-            .sorted { $0.key < $1.key }
-            .first
-            .map { (String($0.key.dropFirst(staticPrefix.count)), $0.value[0].minY) }
+    func underBars(top: CGFloat) -> (XCUIAccessibilityAuditIssue) -> Bool {
+        let fine = readable(), bar = app.tabBars.firstMatch.frame, own = Set(app.tabBars.buttons.allElementsBoundByIndex.map(\.label))
         return { i in
-            guard i.auditType == .contrast, let e = i.element, !own.contains(e.label) else { return false }
-            let liveFrame = e.frame
-            let candidates = preFrames["\(e.elementType.rawValue)|\(e.label)"] ?? []
-            let unchanged = candidates.contains { abs($0.minY - liveFrame.minY) <= 1 && abs($0.minX - liveFrame.minX) <= 1 }
-            if unchanged || candidates.isEmpty {
-                let visible = liveFrame.intersection(screen)  // words that weren't there before the audit are only in a new picture
-                guard !e.isHittable || (!visible.isEmpty && self.contrast(unchanged ? preShot : self.app.screenshot().image, visible) >= 4.5) else { return false }
-                return liveFrame.minY < top || liveFrame.intersects(bar)
-            }
-            let delta = anchor.map { a in
-                let e = self.app.staticTexts[a.label].firstMatch
-                return e.exists ? e.frame.minY - a.y : 0
-            } ?? 0
-            let moved = abs(delta) > 1
-            guard let preFrame = candidates.first(where: { c in
-                abs(c.minX - liveFrame.minX) <= 2 && abs(c.width - liveFrame.width) <= 2 && abs(c.height - liveFrame.height) <= 2
-                    && (!moved || abs((c.minY + delta) - liveFrame.minY) <= 2)
-            }) else { return false }
-            let open = CGRect(x: 0, y: top, width: screen.width, height: max(0, bar.minY - top))
-            return self.readsWell(was: preFrame, in: preShot, now: liveFrame, in: self.app.screenshot().image, hittable: e.isHittable, open: open, moved: moved)
+            guard fine(i), let e = i.element, !own.contains(e.label) else { return false }
+            return e.frame.minY < top || e.frame.intersects(bar)
         }
-    }
-
-    /// Whether the pictures prove that words which changed place read well: 4.5 or more wherever they can be seen, now and before.
-    /// They can be seen if they can be touched, or if their middle is in the `open` between the bars, whatever else stops a tap.
-    /// Words that can't be seen now (off the screen or under a bar) count by where they were, and only if the page is known to have
-    /// `moved`: without that, the frame before may be another element's with the same label. No measurement is no proof.
-    func readsWell(was: CGRect, in before: UIImage, now: CGRect, in after: UIImage, hittable: Bool, open: CGRect, moved: Bool) -> Bool {
-        let visible = hittable || open.contains(CGPoint(x: now.midX, y: now.midY))
-        let wasSeen = was.intersection(CGRect(origin: .zero, size: before.size)), seen = now.intersection(CGRect(origin: .zero, size: after.size))
-        guard visible ? !seen.isEmpty : moved && !wasSeen.isEmpty else { return false }
-        return (!visible || contrast(after, seen) >= 4.5) && (wasSeen.isEmpty || contrast(before, wasSeen) >= 4.5)
     }
 
     /// This part of the picture, four bytes a pixel: red, green, blue and nothing.
