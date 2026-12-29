@@ -64,7 +64,7 @@ struct Hosts: View {
     private func state(_ h: Store.HostState) -> String {
         let when = h.updated.map { "updated \(ago($0))" } ?? "not reached yet"
         return switch h.trouble {
-        case nil: h.updated == nil ? "Connecting" : "Connected, \(when)"
+        case nil: h.fresh ? "Connected, \(when)" : "Connecting"
         case .unpaired: "It no longer knows this iPhone"
         case .notRunning: "Its phone server isn't running, \(when)"
         case .unreachable: "Can't reach it, \(when)"
@@ -101,7 +101,7 @@ private struct AwayHours: View {
             (hours, base) = (now, now)
         }
         .task(id: hours) {  // once a picker has stopped moving
-            guard hours != base, (try? await Task.sleep(for: .milliseconds(600))) != nil else { return }
+            guard hours != base, (try? await Task.sleep(for: .milliseconds(GreenlightApp.argument("settle").flatMap(Int.init) ?? 600))) != nil else { return }
             let new = hours
             (base, saving) = (new, true)
             await Task { await store.setAway(new) }.value  // its own task: the next edit cancels this one, not the save

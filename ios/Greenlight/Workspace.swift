@@ -8,8 +8,8 @@ struct Workspace: View {
     let pair: () -> Void
     @State private var page: SpacePage?
     @State private var etag: String?
+    @State private var updated: Date?          // when the page was last known to be right
     @State private var trouble: Trouble?
-    @State private var screen = Screened()
     @State private var fetch = 0               // goes up on each refresh, so an older one ending last is dropped
 
     private var words: String { get { store.drafts[place]?.words ?? "" } nonmutating set { store.drafts[place, default: Draft()].words = newValue } }
@@ -23,7 +23,7 @@ struct Workspace: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 if let host {
-                    if let trouble { problem(trouble, host) }
+                    if let trouble { Problem(host: host, trouble: trouble, from: updated, pair: pair) } else { Aged(at: updated) }
                     if let p = page { content(p) } else if trouble == nil { Skeleton(); Skeleton() }
                 } else {
                     Note(words: "This host is no longer paired.")
@@ -39,9 +39,7 @@ struct Workspace: View {
             if old.isEmpty { about = page?.ask?.seen }
             if new.isEmpty, unsure?.text != nil { unsure = nil }  // typed afresh, it's another message
         }
-        .onAppear { screen.on = true }
         .onDisappear {
-            screen.on = false
             if words.isEmpty, unsure == nil, note != nil { note = nil }  // nothing left here that it explains
         }
         .navigationTitle(page?.name ?? "")
@@ -53,7 +51,8 @@ struct Workspace: View {
                 }
             }
         }
-        .task {
+        .task(id: host?.host) {
+            etag = nil  // paired again: what was stored went with the old pairing
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: store.every)
@@ -63,25 +62,18 @@ struct Workspace: View {
 
     private func refresh() async {
         guard let h = host?.host else { return trouble = .unpaired }
+        if page == nil, let was = store.known.last(SpacePage.self, "space " + place.id, h) { (page, updated) = was }
         fetch += 1
         let mine = fetch
         do throws(Trouble) {
             let new = try await API.space(h, place.id, etag: etag)
             guard !Task.isCancelled, mine == fetch else { return }
-            if page == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
+            if etag == nil, let u = unsure, u.text == nil, new?.0.ask?.seen != u.seen { (unsure, note) = (nil, nil) }  // opened again, and that choice isn't offered any more
             if let new { (page, etag) = (new.0, new.etag) }
-            trouble = nil
+            store.keep(new?.0.kept, "space " + place.id, h)
+            (trouble, updated) = (nil, .now)
         } catch {
             if !Task.isCancelled, mine == fetch { trouble = error }
-        }
-    }
-
-    /// A host that's away says so on every screen. One that answers without this workspace no longer has it.
-    @ViewBuilder private func problem(_ t: Trouble, _ h: Store.HostState) -> some View {
-        if case .refused(let why) = t {
-            Note(words: why)
-        } else {
-            TroubleRow(host: h, trouble: t, pair: pair)
         }
     }
 
@@ -112,7 +104,7 @@ struct Workspace: View {
             }
             .card()
             .accessibilityElement(children: .contain)
-        } else if let q = store.asked.first(where: { $0.host.id == place.host && p.asks?.contains($0.q.id) == true }) {
+        } else if let q = store.asked.first(where: { $0.host.id == place.host && (p.asks?.contains($0.q.id) ?? ($0.q.workspace == p.name)) }) {
             VStack(alignment: .leading, spacing: DS.Space.s12) {
                 Text("Next: answer one question").type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
                 Text(q.q.question).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted)
@@ -181,22 +173,20 @@ struct Workspace: View {
     }
 
     private func line(_ p: SpacePage) -> some View {
-        let held = p.ask?.typed_held, ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && going == nil && held == nil
-        let prompt = held != nil ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
-        return VStack(alignment: .leading, spacing: DS.Space.s8) {
-            if let note { Note(words: note) }
-            HStack(alignment: .bottom, spacing: 0) {
-                WordsField(prompt: prompt, words: Binding { words } set: { words = $0 }).disabled(held != nil)
-                Button { Task { await send(Message(seen: about, key: nil, text: words), said: nil) } } label: {
-                    Group { if going?.text != nil { ProgressView() } else { Image(ds: "arrow-up", size: 20) } }
-                        .foregroundStyle(ready ? Color.goInk : .muted).frame(width: 44, height: 44).contentShape(.rect)
-                }
-                .buttonStyle(.plain).disabled(!ready).accessibilityLabel("Send")
+        let held = p.ask?.typed_held != nil
+        let prompt = held ? "Answered on your Mac" : p.ask == nil ? "Tell this agent something" : "Answer in your own words"
+        let asks = p.ask?.seen
+        // what was kept from last time says nothing of what's asked now, and words with no word back are the same message whatever is
+        let moved = etag != nil && !words.isEmpty && about != asks && unsure?.text != words && going == nil
+        return VStack(alignment: .leading, spacing: 0) {
+            if moved && !held {
+                Moved(words: asks == nil ? "Its agent no longer asks what it did when you started typing." : "Its agent asks something else than when you started typing.") { about = asks }
+                    .padding([.horizontal, .top], DS.Space.s16)
             }
-            .background(Color.surface, in: .rect(cornerRadius: DS.Radius.lg))
-            .overlay(RoundedRectangle(cornerRadius: DS.Radius.lg).strokeBorder(Color.edge))
+            Composer(prompt: prompt, words: Binding { words } set: { words = $0 }, note: moved ? nil : note, going: going?.text != nil, held: held, busy: going != nil, wait: moved) {
+                Task { await send(Message(seen: about, key: nil, text: words), said: nil) }
+            }
         }
-        .padding(DS.Space.s16)
         .background(Color.canvas)
     }
 
@@ -209,11 +199,9 @@ struct Workspace: View {
             let no = try await API.tell(h, place.id, m)
             guard going?.id == m.id else { return }  // its host was unpaired meanwhile, and what's here now was begun after
             unsure = nil
-            note = no?.why ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
+            note = no ?? (said.map { "Answered: \($0)" } ?? "Sent to its agent.")
             if no == nil, m.text != nil, words == m.text { words = "" }
             await refresh()
-            guard going?.id == m.id else { return }
-            if m.text != nil, no?.changed == true, screen.on { about = page?.ask?.seen }  // you've been told, and this is what's asked now: sending the words again answers that
         } catch {
             guard going?.id == m.id else { return }
             unsure = m
@@ -229,9 +217,6 @@ struct Workspace: View {
         }
     }
 }
-
-/// Whether a workspace's page is on screen. A message still on its way outlives the page, so it holds on to this.
-@MainActor private final class Screened { var on = true }
 
 private extension SpacePage.Agent {
     var mark: (icon: String, name: String) {

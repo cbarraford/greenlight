@@ -63,6 +63,7 @@ import bins  # noqa: E402
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl import config_store as _config_store, proc as _proc, repo_config as _repo_config  # noqa: E402
 from _gl import forge_limit  # noqa: E402
 from gl_core import (  # noqa: E402
@@ -175,6 +176,8 @@ OWNERS = _evaluator.OWNERS
 
 def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
     # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is tried `limit_tries` times
+    if phone_origin.held_run(cmd):
+        raise RuntimeError(phone_origin.WHY)
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
     if sub == "api" and "graphql" in cmd:
         sub = "graphql"  # GitHub counts these against another hourly allowance than the rest of `gh api`
@@ -941,6 +944,8 @@ def verify_triage(project, iid, sha, provable, rig_only=None):
 
 
 def verify_answer(project, iid, sha, act, by):
+    if act == "accept" and phone_origin.here():
+        return False
     return _verify_store.verify_answer(project, iid, sha, act, by, state=STATE, verifications_fn=verifications)
 
 
@@ -4645,7 +4650,13 @@ def stuck_moot(key, rec, row, card):
         fork_sig, _ = _asked_fork(card, key)
         if fork_sig and "@" in fork_sig:
             import orchestrate  # noqa: PLC0415
-            moved = _moved_to(fork_sig, orchestrate.sig(row))
+            now_sig = orchestrate.sig(row)
+            if orchestrate.legacy_push_fork_cleared(row, card, fork_sig):
+                moved = "situation changed: unpushed commit resolved"
+            elif orchestrate.fork_entry(row, card, s=now_sig)[0] == fork_sig:
+                moved = ""
+            else:
+                moved = _moved_to(fork_sig, now_sig)
         else:
             moved = _moved_to(f"{rec.get('step') or ''}@{rec.get('sha') or ''}", f"{nxt.get('step') or ''}@{mr['sha']}")
     if key.endswith(":dirty-ahead"):
@@ -4996,7 +5007,9 @@ def asking_holds(rows):
         r, card = rows[i], cards.get(keys[i])
         with contextlib.suppress(Exception):
             if card and _held_stuck_agent(r, card, records, steward=True) and not orchestrate.publish_unparks({**r, "card": keys[i]}, card, records):
-                v = card["forks"][orchestrate.sig(r)]
+                _, v = orchestrate.fork_entry(r, card)
+                if not v:
+                    continue
                 why = v.get("why") or "greenlight asked what to do next"
                 decision = orchestrate.fork_record(v, records) or {}
                 left = decision.get("answered")
@@ -5041,12 +5054,12 @@ def _held_stuck_agent(row, card, records, steward=False):
     if ws_state.would_reset(card, row):
         return False
     forks = card.get("forks")
-    if not isinstance(forks, dict):
+    if not isinstance(forks, dict) or not forks:
         return False
-    cached = forks.get(orchestrate.sig(row))
+    fork_key, cached = orchestrate.fork_entry(row, card)
     if not (isinstance(cached, dict) and cached.get("done") and cached.get("choice") == orchestrate.FORK[-1]):
         return False
-    if orchestrate.fork_superseded(row, cached, records):
+    if orchestrate.fork_superseded(row, cached, records, card=card, s=fork_key):
         return False
     pkey = cached.get("ping_key")
     if not pkey:
@@ -5416,6 +5429,7 @@ def main():
     if cmd == "repos":  # greenlight.py repos [list | add <path>... | rm <path>...]: the native engine's repos.json
         sys.exit(repos_cli(sys.argv[2:]))
     if cmd == "signoff":  # greenlight.py signoff <project> <iid|@branch> <stage>: the user signed off a custom stage
+        phone_origin.refuse()
         _ensure_state_dir()
         with (STATE / "signoffs.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -5429,6 +5443,7 @@ def main():
             os.replace(tmp, STATE / "signoffs.json")
         return
     if cmd == "verify":  # greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> --sha S [--summary T] ...
+        phone_origin.refuse()
         verify_cli(sys.argv[2:])
         return
     if cmd == "ios":  # greenlight.py ios <doctor|inspect|new|bootstrap|sim|build|test|run|ui|snap|crashes|device|cleanup> ...
