@@ -436,3 +436,375 @@ def test_the_trail_tells_graphql_from_rest(gl_home, monkeypatch):
     for cmd in (["gh", "api", "graphql"], ["gh", "api", "--hostname", "h", "graphql"], ["gh", "api", "repos/o/r"], ["gh", "pr", "view"]):
         greenlight.run(cmd)
     assert subs == ["graphql", "graphql", "api", "pr"]
+
+
+@pytest.fixture
+def native_gitlab(tmp_path, monkeypatch):
+    """Real git repo + main worktree + native GREENLIGHT_HOME with a fake `glab` on PATH."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    home = tmp_path / "gl_home"
+    home.mkdir()
+    main = tmp_path / "widgets"
+    main.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tmux_dir = tempfile.mkdtemp(prefix="gl-tgt-", dir="/tmp")  # noqa: S108 - short socket dir for macOS UNIX_PATH_MAX
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tester",
+        "GIT_AUTHOR_EMAIL": "tester",
+        "GIT_COMMITTER_NAME": "tester",
+        "GIT_COMMITTER_EMAIL": "tester",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def git(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    git(main, "init", "-q", "-b", "main")
+    git(main, "remote", "add", "origin", "https://gitlab.com/acme/widgets.git")
+    (main / "README.md").write_text("hi\n")
+    git(main, "add", "README.md")
+    git(main, "commit", "-q", "-m", "init")
+
+    spec = tmp_path / "glab_spec.json"
+    calls = tmp_path / "glab_calls.jsonl"
+    glab = bin_dir / "glab"
+    glab.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "spec = json.loads(open(os.environ['FAKE_GLAB_SPEC']).read())\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['FAKE_GLAB_CALLS'], 'a') as fh:\n"
+        "    fh.write(json.dumps(args) + '\\n')\n"
+        "endpoint = args[-1] if args else ''\n"
+        "for pat, err in spec.get('errors', {}).items():\n"
+        "    if pat in endpoint:\n"
+        "        sys.stderr.write(err + '\\n')\n"
+        "        sys.exit(1)\n"
+        "mrs = spec.get('mrs', {})\n"
+        "if 'merge_requests?state=opened' in endpoint:\n"
+        "    print(json.dumps([m for m in mrs.values() if m.get('state') == 'opened']))\n"
+        "elif 'merge_requests?source_branch=' in endpoint:\n"
+        "    br = endpoint.split('source_branch=', 1)[1].split('&', 1)[0]\n"
+        "    print(json.dumps([m for m in mrs.values() if m.get('source_branch') == br]))\n"
+        "elif '/milestones?state=active' in endpoint:\n"
+        "    print(json.dumps(spec.get('milestones', [])))\n"
+        "elif '/discussions' in endpoint:\n"
+        "    print('[]')\n"
+        "elif '/approvals' in endpoint:\n"
+        "    print(json.dumps({'approved_by': [], 'approvals_required': 0, 'approvals_left': 0, 'user_can_approve': True}))\n"
+        "elif '/merge_requests/' in endpoint:\n"
+        "    iid = endpoint.split('/merge_requests/', 1)[1].split('/', 1)[0].split('?', 1)[0]\n"
+        "    if iid not in mrs:\n"
+        "        sys.stderr.write('404 Not Found\\n')\n"
+        "        sys.exit(1)\n"
+        "    print(json.dumps(mrs[iid]))\n"
+        "else:\n"
+        "    print('[]')\n"
+    )
+    glab.chmod(0o755)
+    (home / "repos.json").write_text(json.dumps([str(main)]))
+    (home / "goals.json").write_text("{}")
+    (home / "me.json").write_text(json.dumps({"me": "octo"}))
+    (home / "imported.json").write_text("{}")
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(home))
+    monkeypatch.setenv("GREENLIGHT_ADE", "native")
+    monkeypatch.setenv("GREENLIGHT_ME", "octo")
+    monkeypatch.setenv("TMUX_TMPDIR", tmux_dir)
+    monkeypatch.setenv("FAKE_GLAB_SPEC", str(spec))
+    monkeypatch.setenv("FAKE_GLAB_CALLS", str(calls))
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(greenlight, "STATE", home)
+
+    def add_wt(branch, goal=""):
+        wt = tmp_path / f"wt-{branch}"
+        git(main, "worktree", "add", "-q", "-b", branch, str(wt), "main")
+        git(wt, "commit", "-q", "--allow-empty", "-m", f"work on {branch}")
+        if goal:
+            goals = json.loads((home / "goals.json").read_text())
+            goals[str(wt.resolve())] = goal
+            (home / "goals.json").write_text(json.dumps(goals))
+        return wt
+
+    def read_calls():
+        if not calls.exists():
+            return []
+        out = [json.loads(ln)[-1] for ln in calls.read_text().splitlines() if ln.strip()]
+        calls.write_text("")
+        return out
+
+    def run_cli(script_name, *args, ok=True):
+        p = subprocess.run([sys.executable, str(scripts / f"{script_name}.py"), *args],
+                           cwd=scripts.parent, capture_output=True, text=True, timeout=45)
+        assert (p.returncode == 0) == ok, (p.stdout, p.stderr)
+        return json.loads(p.stdout) if ok and "--json" in args else p
+
+    try:
+        yield SimpleNamespace(home=home, main=main, spec=spec, git=git, add_wt=add_wt, read_calls=read_calls, run_cli=run_cli)
+    finally:
+        shutil.rmtree(tmux_dir, ignore_errors=True)
+
+
+def _gl_mr_rec(iid, branch, *, author="octo", state="opened", target="main", milestone=None, fork=False, status="mergeable"):
+    return {
+        "iid": iid, "title": f"MR {iid}", "state": state, "draft": False,
+        "source_branch": branch, "target_branch": target, "sha": f"sha-{iid}",
+        "updated_at": "2026-01-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
+        "web_url": f"https://gitlab.com/acme/widgets/-/merge_requests/{iid}",
+        "author": {"username": author}, "assignees": [], "labels": [],
+        "detailed_merge_status": status, "has_conflicts": status == "conflict",
+        "source_project_id": 200 if fork else 100, "target_project_id": 100,
+        "milestone": {"title": milestone} if milestone else None,
+    }
+
+
+def test_targeted_gitlab_scan_real_native_worktrees(native_gitlab):
+    """Real native `greenlight.py scan --workspace` (no mocked _scan_rows / linked_mr) skips project listing."""
+    # Seed last.json with a full scan of one worktree so --workspace merges cleanly
+    # while later worktrees have NO prior row in last.json yet.
+    wt_plain = native_gitlab.add_wt("plain-feat", "Implement feature")
+    native_gitlab.spec.write_text(json.dumps({
+        "mrs": {
+            "5": _gl_mr_rec(5, "other-branch"),
+            "8": _gl_mr_rec(8, "topic"),
+            "12": _gl_mr_rec(12, "peer-branch", author="peer"),
+            "15": _gl_mr_rec(15, "plain-feat"),
+            "16": _gl_mr_rec(16, "dep-feat"),
+            "17": _gl_mr_rec(17, "live-feat"),
+            "25": _gl_mr_rec(25, "fork-topic", author="stranger", fork=True),
+            "26": _gl_mr_rec(26, "fork-topic"),
+            "34": _gl_mr_rec(34, "mr-12"),
+            "40": _gl_mr_rec(40, "mr-12-fix"),
+        },
+        "milestones": [{"title": "Release-1.2.3", "due_date": "2026-12-31"}],
+    }))
+    native_gitlab.run_cli("greenlight", "scan", "--json")
+    native_gitlab.read_calls()
+
+    # Add new native worktrees AFTER the full scan (no prev_rows entry, no linked_mr)
+    wt_goal = native_gitlab.add_wt("topic", "Merge !8: fix bug")
+    wt_rev = native_gitlab.add_wt("mr-12", "Review !12: peer change")
+    wt_suffixed = native_gitlab.add_wt("mr-12-fix", "Follow up on mr-12")
+    wt_dep = native_gitlab.add_wt("dep-feat", "Fix issue (after !5)")
+    wt_bad_ref = native_gitlab.add_wt("live-feat", "Relates to !999")
+    wt_fork_ref = native_gitlab.add_wt("fork-topic", "Merge !25: stranger fork same branch name")
+
+    # 1. Native worktree with goal 'Merge !8: ...' skips project-wide merge_requests?state=opened (3 glab calls)
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_goal), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 8
+    assert len(got_calls) == 3 and not any("state=opened" in c for c in got_calls), got_calls
+
+    # 2. Unpushed bare review checkout branch mr-12 skips project-wide listing (3 glab calls)
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_rev), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 12 and res["rows"][0]["mr"]["role"] == "review"
+    assert len(got_calls) == 3 and not any("state=opened" in c for c in got_calls), got_calls
+
+    # 3. Suffixed branch mr-12-fix must NOT use the named shortcut: open MR !40 from mr-12-fix wins over !12
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_suffixed), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 40 and any("state=opened" in c for c in got_calls), got_calls
+
+    # 4. Bare mr-12 that HAS been pushed (refs/remotes/origin/mr-12 exists) falls back to listing so !34 wins over !12
+    sha = native_gitlab.git(wt_rev, "rev-parse", "HEAD")
+    native_gitlab.git(wt_rev, "update-ref", "refs/remotes/origin/mr-12", sha)
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_rev), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 34 and any("state=opened" in c for c in got_calls), got_calls
+
+    # 5. Plain feature branch (no !N, no mr-N, no linked_mr) uses prev_mr from last.json (3 calls)
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_plain), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 15
+    assert len(got_calls) == 3 and not any("state=opened" in c for c in got_calls), got_calls
+
+    # 6. Goal with '(after !5)' does NOT mistake !5 for this workspace's MR (falls back to listing -> !16)
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_dep), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 16
+    assert any("state=opened" in c for c in got_calls) and not any("/merge_requests/5" in c for c in got_calls), got_calls
+
+    # 7. Bogus !999 in comment on a live repo falls back to listing on 404 and finds the real MR !17
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_bad_ref), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 17 and any("state=opened" in c for c in got_calls), got_calls
+
+    # 8. Stranger's fork MR !25 on same source_branch must NOT short-circuit: falls back to listing so own !26 wins
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_fork_ref), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["mr"]["iid"] == 26 and any("state=opened" in c for c in got_calls), got_calls
+
+    # 9. Milestone lifecycle still skips project-wide MR listing (fetches release milestone only when MR lacks one)
+    (native_gitlab.home / "lifecycles").mkdir(exist_ok=True)
+    (native_gitlab.home / "lifecycles" / "widgets.md").write_text("1. `mr_open`\n2. `milestone`\n3. `merge`\n")
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_goal), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["next"]["step"] == "milestone"
+    assert not any("state=opened" in c for c in got_calls) and any("/milestones" in c for c in got_calls), got_calls
+
+    # When MR already has a milestone, even /milestones is skipped
+    data = json.loads(native_gitlab.spec.read_text())
+    data["mrs"]["8"] = _gl_mr_rec(8, "topic", milestone="Release-1.2.3")
+    native_gitlab.spec.write_text(json.dumps(data))
+    res = native_gitlab.run_cli("greenlight", "scan", "--workspace", str(wt_goal), "--json")
+    got_calls = native_gitlab.read_calls()
+    assert res["rows"][0]["next"]["step"] != "milestone"
+    assert len(got_calls) == 3 and not any("state=opened" in c or "/milestones" in c for c in got_calls), got_calls
+
+
+def test_targeted_gitlab_scan_strict_errors_preserve_last_json_and_retry(native_gitlab, monkeypatch):
+    """404/429/503/401, subfetch 404, and stacked-target fallback listing failures raise (strict=True),
+    keep last.json intact, and make orchestrate.py tick --workspace exit non-zero so microtick._finish retries."""
+    wt_goal = native_gitlab.add_wt("topic", "Merge !8: fix bug")
+    native_gitlab.spec.write_text(json.dumps({"mrs": {"8": _gl_mr_rec(8, "topic")}}))
+    native_gitlab.run_cli("greenlight", "scan", "--json")
+    saved_before = (native_gitlab.home / "last.json").read_text()
+    native_gitlab.read_calls()
+
+    # All four forge failure classes (404 gone repo, 429, 503, 401) must fail loudly and leave last.json untouched
+    monkeypatch.setattr(greenlight.time, "sleep", lambda *_: None)
+    for err_msg in (
+        "HTTP 404 Not Found",
+        "HTTP 429 Too Many Requests",
+        "HTTP 503 Service Unavailable",
+        "HTTP 401 Unauthorized",
+    ):
+        native_gitlab.spec.write_text(json.dumps({"mrs": {}, "errors": {"merge_requests": err_msg}}))
+        greenlight._backoff["spent"] = 0.0
+        with pytest.raises(RuntimeError):
+            greenlight.scan(workspace=str(wt_goal), save=True)
+        assert (native_gitlab.home / "last.json").read_text() == saved_before, f"last.json overwritten on {err_msg}"
+        native_gitlab.read_calls()
+
+    # Subfetch 404 (/approvals on existing MR !8) must raise directly (no fallback listing, no error-row overwrite)
+    native_gitlab.spec.write_text(json.dumps({
+        "mrs": {"8": _gl_mr_rec(8, "topic")},
+        "errors": {"/approvals": "HTTP 404 Not Found"},
+    }))
+    with pytest.raises(RuntimeError):
+        greenlight.scan(workspace=str(wt_goal), save=True)
+    got_calls = native_gitlab.read_calls()
+    assert not any("state=opened" in c for c in got_calls), got_calls
+    assert (native_gitlab.home / "last.json").read_text() == saved_before
+
+    # Stacked-target fallback listing failure (mr_details succeeds, fallback list_projects fails with 503) must ALSO raise
+    native_gitlab.spec.write_text(json.dumps({
+        "mrs": {"8": _gl_mr_rec(8, "topic", target="parent-branch")},
+        "errors": {"state=opened": "HTTP 503 Service Unavailable"},
+    }))
+    with pytest.raises(RuntimeError):
+        greenlight.scan(workspace=str(wt_goal), save=True)
+    assert (native_gitlab.home / "last.json").read_text() == saved_before
+    native_gitlab.read_calls()
+
+    # Real CLI: orchestrate.py tick --workspace exits non-zero on transient 503 so microtick._finish retries with backoff
+    native_gitlab.spec.write_text(json.dumps({"mrs": {}, "errors": {"merge_requests": "HTTP 503 Service Unavailable"}}))
+    tick_p = native_gitlab.run_cli("orchestrate", "tick", "--workspace", str(wt_goal), "--json", ok=False)
+    assert (native_gitlab.home / "last.json").read_text() == saved_before
+    microtick.enqueue(str(wt_goal), "mr", now=1000.0, immediate=True)
+    k = microtick.key(microtick.workspace_root(str(wt_goal)))
+    assert microtick._claim(k, 1000.0) is not None
+    microtick._finish(k, tick_p.returncode, 1000.0, microtick.config())
+    rec = microtick._read(k)
+    assert rec.get("pending") is True and rec.get("failures") == 1 and rec.get("retry_at", 0) > 1000.0, rec
+
+
+def test_targeted_scan_leaves_unrelated_stack_edges_alone(gl_home, monkeypatch):
+    import stacks
+
+    row = {"forge": "gitlab", "project": "a/b", "linked_mr": 8, "_base_branch": "main",
+           "id": "work", "name": "work", "path": str(gl_home), "branch": "topic", "comment": ""}
+    mr = {"iid": 8, "target_branch": "main", "source_branch": "topic", "state": "opened", "sha": "a",
+          "updated_at": "now", "detailed_merge_status": "mergeable", "has_conflicts": False,
+          "author": {"username": "peer"}}
+    monkeypatch.setattr(greenlight, "_scan_inputs", lambda *_: ([], {}, {}))
+    monkeypatch.setattr(greenlight, "_scan_rows", lambda *_, **kw: ([row], 0, {}))
+    monkeypatch.setattr(greenlight, "lookup_branch", lambda _: ("topic", True))
+    monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("", []))
+    monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: pytest.fail("redundant listing"))
+
+    # Known stack (in prev_rows or stacks.json as child or parent) disables targeted shortcut
+    assert greenlight._targeted_gitlab_listing([row], {"work": {"stack": {"children": 1}}}) == (None, {})
+    (gl_home / "stacks.json").write_text(json.dumps({"edges": {"gitlab:a/b#9": {"forge": "gitlab", "project": "a/b", "iid": 9, "parent": 8}}}))
+    assert greenlight._targeted_gitlab_listing([row], {}) == (None, {})
+    # Unrelated stack edge in the same project stays untouched when targeted scan succeeds
+    (gl_home / "stacks.json").write_text(json.dumps({"edges": {"gitlab:a/b#99": {"forge": "gitlab", "project": "a/b", "iid": 99, "parent": 98, "seen": int(time.time())}}}))
+
+    calls = []
+    expect_scanned = [False]
+
+    def details(*args):
+        calls.append(args)
+        return mr.copy()
+
+    def evaluate(rows, prev, failed, scanner):
+        result = scanner.find_mr(rows[0])
+        assert bool(scanner.stack_ctx["scanned"]) == expect_scanned[0]
+        return [result]
+
+    monkeypatch.setattr(greenlight, "mr_details", details)
+    monkeypatch.setattr(greenlight, "_evaluate_rows", evaluate)
+    monkeypatch.setattr(greenlight, "_finish_rows", lambda rows, *_: rows)
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr]
+    assert len(calls) == 1
+    assert "gitlab:a/b#99" in stacks.load()["edges"]
+
+    # Closed linked MR stays targeted without listing and never duplicates mr_details
+    mr["sha"] = "new"
+    mr["state"] = "closed"
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr]
+    assert len(calls) == 2
+
+    # Stacked MR falls back to list_projects AND reuses prefetched mr when full fingerprint matches
+    mr.update(state="opened", target_branch="parent")
+    expect_scanned[0] = True
+    listed_calls = []
+
+    def fake_list(*args, **kw):
+        listed_calls.append(kw)
+        return ({}, {}, {}, {("a/b", 8): mr.copy()}, {})
+
+    monkeypatch.setattr(greenlight, "list_projects", fake_list)
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr]
+    assert len(calls) == 3 and len(listed_calls) == 1 and listed_calls[0].get("strict") is True
+
+    # Full-fingerprint mismatch (same updated_at & sha, but detailed_merge_status moved to conflict):
+    # MUST refetch via mr_details instead of serving stale prefetched MR or poisoning mr_cache.json
+    conflict_mr = mr | {"detailed_merge_status": "conflict", "has_conflicts": True}
+    detail_seq = [mr.copy(), conflict_mr.copy()]
+    monkeypatch.setattr(greenlight, "mr_details", lambda *args: calls.append(args) or detail_seq.pop(0))
+    monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: ({}, {}, {}, {("a/b", 8): conflict_mr.copy()}, {}))
+    got = greenlight._scan(save=False, only="work")["rows"][0]
+    assert got["detailed_merge_status"] == "conflict" and len(calls) == 5
+    cached = json.loads((gl_home / "mr_cache.json").read_text())["mrs"]["gitlab:a/b#8"]
+    assert cached["mr"]["detailed_merge_status"] == "conflict"
+
+    # Opened prefetched MR that closed before fallback list_projects (absent from open listing): MUST refetch
+    closed_mr = mr | {"state": "closed"}
+    detail_seq = [mr.copy(), closed_mr.copy()]
+    monkeypatch.setattr(greenlight, "mr_details", lambda *args: calls.append(args) or detail_seq.pop(0))
+    monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: ({}, {}, {}, {}, {}))
+    got = greenlight._scan(save=False, only="work")["rows"][0]
+    assert got["state"] == "closed" and len(calls) == 7
+
+    # Closed non-linked MR falls back to list_projects so a replacement open MR on the branch is found
+    row_unlinked = row | {"linked_mr": None, "comment": "Merge !8: fix"}
+    monkeypatch.setattr(greenlight, "_scan_rows", lambda *_, **kw: ([row_unlinked], 0, {}))
+    mr.update(state="closed", target_branch="main")
+    mr9 = mr | {"iid": 9, "state": "opened"}
+    monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: ({("a/b", "topic"): 9}, {}, {}, {("a/b", 9): mr9}, {}))
+    monkeypatch.setattr(greenlight, "mr_details", lambda proj, iid, forge="gitlab": (mr9 if iid == 9 else mr).copy())
+    assert greenlight._scan(save=False, only="work")["rows"] == [mr9]
