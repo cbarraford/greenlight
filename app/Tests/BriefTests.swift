@@ -133,6 +133,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.speakBriefs = true
     c.deliverBrief(sample, now: tMorning, calendar: cal)
     let spokeWhenSettingOn = c.voice.lastSpoken.contains("four merged overnight")
+    let headlineLeads = c.voice.stageQueued?.contains(#""lead":"Nothing needs you; 4 merged overnight""#) == true  // no banner carries it now
     let chiefDrewReset = !c.voice.chiefDrew  // next watch/checkIn turn must still draw on stage
     // While voice holds the floor (queued speech from above), a second brief does not cut in
     c.voice.lastSpoken = ""
@@ -148,8 +149,8 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.deliverBrief(sample, now: tMorning, calendar: cal)
     let silentWhenVoiceOff = c.voice.lastSpoken.isEmpty
     c.speakBriefs = false
-    check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; resets chiefDrew",
-          silentWhenSettingOff && spokeWhenSettingOn && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
+    check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; its headline leads the stage; resets chiefDrew",
+          silentWhenSettingOff && spokeWhenSettingOn && headlineLeads && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
 
     // 4b. Stale completion & mid-flight briefsEnabled=false guard; launch catch-up survives transient failure
     c.resetBriefRuntimeState()

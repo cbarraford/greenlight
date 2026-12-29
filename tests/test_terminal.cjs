@@ -2724,7 +2724,7 @@ test("alerts: greenlight's reading names how the turn ended; error or timeout no
   // error from dash.py turn: marks Stopped and notifies (never silently Finished)
   await page.evaluate(() => { document.hasFocus = () => false; pinged.clear() });
   const beforeErr = (await posts(page, "notify")).length;
-  await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(900);
+  await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(1000);
   await page.evaluate(s => term.turn({session: s, error: "exit 255"}), (await posts(page, "turn")).pop().session);
   assert.equal(await badge(), "Stopped", "an error answer marks Stopped");
   assert.equal((await posts(page, "notify")).length, beforeErr + 1, "an error answer notifies");
@@ -4025,13 +4025,18 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   assert.equal(await page.evaluate(() => tabs.filter(t => t.auto).length), 1);
   await page.evaluate(t => term.workspaces(t), w([], "none", "s2"));  // CI no longer failing: done, the tab goes
   assert.equal(await page.evaluate(() => tabs.filter(t => t.auto).length), 0);
-  assert.equal((await posts(page, "notify")).length, 1, "done: only the one that got stuck was told");
+  const silent = async why => {
+    assert.deepEqual((await posts(page, "notify")).map(n => [n.kind, n.title]), [["auto-run-stuck", "Fix CI · !7 needs you"]], `${why}: only the stuck run was told`);
+    assert.deepEqual(await page.evaluate(() => ["toast", "dlg"].filter(i => !$(i).hidden)), [], `${why}: no toast, no dialog`);
+  };
+  await silent("done");
   await page.evaluate(t => term.workspaces(t), w([{kind: "merge", auto: true, sha: "s2"}], "none", "s2"));
   assert.deepEqual((await posts(page, "tree")).pop(), {cmd: "tree", op: "auto-merge", path: "/w/ar"});
   await page.evaluate(() => term.tree({op: "auto-merge", path: "/w/ar", ok: true, ref: "!7", target: "main", how: "Squash"}));
-  assert.equal((await posts(page, "notify")).length, 1, "merged: nothing pops up");
+  await silent("merged");
   await page.evaluate(() => { autoMerge.add("/w/ar"); term.tree({op: "auto-merge", path: "/w/ar", error: "conflicts with main"}) });
   const no = (await posts(page, "notify")).pop(); assert.deepEqual([no.kind, no.title, no.body], ["auto-merge", "Didn't merge ar", "conflicts with main"], "a merge that fails is told");
+  assert.ok(await page.$eval("#dlg", d => d.hidden), "a notification, not a dialog");
   assert.deepEqual((await lastSave(page)).autoDone, ["/w/ar|ci|s1", "/w/ar|merge|s2"]);
 }, "?main=1");
 

@@ -528,8 +528,12 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
     c.roundTimes = ["04:00"]; c.lastRoundSlot = ""; c.emptySlot = ""; c.pendingRound = nil; c.recordedRoundSlots = []
     c.deskSettledSinceLastRound = 3
     let heldRound = c.checkRound(now: clock, calendar: cal)
-    check("away: a scheduled round at 04:05 fires with settled=3 and no banner",
-          heldRound?.settled == 3 && heldRound?.slot.hasSuffix(" 04:00") == true && c.lastBanner == nil)
+    let quietAtFour = c.lastBanner == nil
+    clock = at(8, 5)
+    let heldByRound = c.flushAwayHeld()
+    check("away: a scheduled round at 04:05 fires with settled=3 and posts no banner, then or held for the morning",
+          heldRound?.settled == 3 && heldRound?.slot.hasSuffix(" 04:00") == true && quietAtFour && heldByRound == 0 && c.lastBanner == nil)
+    clock = at(4, 5)
     // Rounds post no banner now; a held one from before still replays as it was
     c.notify(title: "Greenlight", body: "Round: 0 decisions, 3 settled without you", subtitle: nil, reply: false, id: "round:\(heldRound?.slot ?? "")",
              delivery: "banner", pingKind: "round", roundMeta: ["slot": heldRound?.slot ?? "", "settled": 3], now: clock, calendar: cal)
