@@ -359,6 +359,42 @@ def test_a_fetch_beside_a_failed_one_counts(fork, tmp_path, new_ws, monkeypatch)
     assert head == want and "warn" not in out
 
 
+def test_an_older_fetch_beside_a_failed_one_doesnt_count(fork, tmp_path, new_ws, monkeypatch):
+    main, up, real = fork["main"], fork["upstream_bare"], subprocess.run
+    older = _commit(up, tmp_path / "up", _git(main, "rev-parse", "upstream/main"), "refs/heads/main", "one.txt")
+    _git(main, "fetch", "-q", "upstream", "+refs/heads/main:refs/heads/older", "--refmap", "")  # its commits are here
+    _commit(up, tmp_path / "up", older, "refs/heads/main", "two.txt")
+
+    def run(cmd, *a, **kw):
+        if "--refmap=" in cmd:  # one that began before upstream moved on stores what it got, and this one's connection drops
+            _git(main, "update-ref", "refs/remotes/upstream/main", older)
+            kw["env"] = {**kw["env"], "GIT_SSH_COMMAND": "false"}
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(ade_common.subprocess, "run", run)
+    head, out = new_ws("dropped")
+    assert head == older and "may be behind" in out["warn"]
+
+
+def test_upstream_moving_back_to_what_we_had(fork, tmp_path, new_ws, monkeypatch):
+    """Its new default is still followed, though the fetch moves nothing."""
+    main, up, real = fork["main"], fork["upstream_bare"], subprocess.run
+    want = _commit(up, tmp_path / "up", _git(main, "rev-parse", "upstream/main"), "refs/heads/develop", "one.txt")
+    _git(main, "fetch", "-q", "upstream")
+    _git(main, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main")
+    _commit(up, tmp_path / "up", want, "refs/heads/develop", "two.txt")
+    _git(up, "symbolic-ref", "HEAD", "refs/heads/develop")
+
+    def run(cmd, *a, **kw):
+        if "--refmap=" in cmd:
+            _git(up, "update-ref", "refs/heads/develop", want)
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(ade_common.subprocess, "run", run)
+    head, out = new_ws("back")
+    assert head == want and "warn" not in out
+
+
 def test_a_tip_git_refuses_to_store_is_said(fork, tmp_path, new_ws):
     main, up = fork["main"], fork["upstream_bare"]
     old = _git(main, "rev-parse", "upstream/main")
