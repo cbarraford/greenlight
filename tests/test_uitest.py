@@ -3529,7 +3529,7 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     glance on that question with every answer; a machine that stops answering changes the icon and nothing else; the glance's
     question, quiet and can't-see states, light and dark."""
     run = uuid.uuid4().hex[:6]
-    keys = [f"@silence-{n}-{run}" for n in ("two", "many", "free1", "free2")]
+    keys = [f"@silence-{n}-{run}" for n in ("two", "many", "scroll", "free1", "free2")]
     box, scan = ui1.home / "outbox.jsonl", ui1.home / "last.json"
     orig = scan.read_text()
 
@@ -3558,18 +3558,18 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         wait_state(ui1, shown, f"the notification of {text!r}", timeout=20)
         return got
 
-    def shoot(tag: str) -> list:
-        ctl: list = []
+    def shoot(tag: str) -> dict:
+        last: dict = {}
         for theme in ("light", "dark"):
             assert ui1.action("setAppearance", to=theme)["ok"]
             r = ui1.action("glanceControls")
             assert r["ok"], r
-            ctl = r["controls"]
+            last = r
             shot = shot_dir / f"glance-{tag}-{theme}.png"
             assert ui1.screenshot(shot, window="glance")["ok"]
             assert_png(shot)
         assert ui1.action("setAppearance", to="system")["ok"]
-        return ctl
+        return last
 
     try:
         before = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] in ("idle", "lit"), "nothing waiting to start", timeout=20)
@@ -3577,7 +3577,9 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         scan.write_text(json.dumps(o | {"rows": [r for r in o["rows"] if (r.get("next") or {}).get("owner") != "me"]}))
         poke_stream(ui1)
         wait_state(ui1, lambda s: s["deskStatus"]["state"] == "clear", "no decision left", timeout=20)
-        quiet = len(shoot("quiet"))
+        quiet_res = shoot("quiet")
+        assert "glance:quiet" in quiet_res["tags"], quiet_res["tags"]
+        quiet = len(quiet_res["controls"])
 
         b = ask(keys[0], "Drop the old orders table?", "Keep it | Drop it")
         assert b["answers"] == ["Keep it", "Drop it"], b
@@ -3594,7 +3596,7 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         r = ui1.action("bannerClick", info=b, glance=True)
         assert r["answered"] is False and r["glance"] == b["questionID"], r
         # CSV (#0), JSON (#1), Parquet (#2), Excel (#3), Open (#4), Later (#5)
-        assert len(shoot("question")) == quiet + 6, "the glance shows every answer, Open and Later"
+        assert len(shoot("question")["controls"]) == quiet + 6, "the glance shows every answer, Open and Later"
         # Real click on Later (#5): closes the glance, clears picked, and keeps the question waiting
         press(ui1, "click:GlanceView#5@glance", timeout=5)
         st = wait_state(ui1, lambda s: not s["glanceVisible"] and s["glancePicked"] == "" and s["waitingCount"] == 1,
@@ -3607,30 +3609,41 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                         "4th option clicked in glance settles question", timeout=20)
         assert [q["answer"] for q in st["inbox"] if q["key"] == keys[1]][-1] == "Excel", st["inbox"]
 
+        # Scrolling question (>4 options): capture light/dark and scroll-click the 6th option (TOML) inside the ScrollView
+        bs = ask(keys[2], "Which config format should it emit?", "CSV | JSON | Parquet | Excel | YAML | TOML")
+        assert ui1.action("bannerClick", info=bs, glance=True)["glance"] == bs["questionID"]
+        shoot("question-scroll")
+        press(ui1, "click:id:glance:ans:5@glance", timeout=5)
+        st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"],
+                        "6th option scrolled and clicked in glance settles question", timeout=20)
+        assert [q["answer"] for q in st["inbox"] if q["key"] == keys[2]][-1] == "TOML", st["inbox"]
+
         # Two freeform questions: clicking the 2nd's notification then Answer… (#0) focuses the 2nd question in the inbox
-        _b1 = ask(keys[2], "First freeform question?")
-        b2 = ask(keys[3], "Second freeform question?")
+        ask(keys[3], "First freeform question?")
+        b2 = ask(keys[4], "Second freeform question?")
         assert ui1.action("bannerClick", info=b2, glance=True)["glance"] == b2["questionID"]
         press(ui1, "click:GlanceView#0@glance", timeout=5)
         st = wait_state(ui1, lambda s: s["inboxOpen"] and s["inboxFocusID"] == b2["questionID"],
                         "Answer… focuses the clicked freeform question in the inbox", timeout=15)
         assert st["inboxFocusID"] == b2["questionID"], st
         ui1.action("closeInbox")
-        for k in (keys[2], keys[3]):
+        for k in (keys[3], keys[4]):
             with open(box, "a") as f:
                 f.write(json.dumps({"ts": time.time(), "resolve": k, "why": "uitest done"}) + "\n")
         wait_state(ui1, lambda s: s["waitingCount"] == 0, "freeform questions resolved", timeout=20)
 
         ui1.action("lastBanner", clear=True)
         assert ui1.action("loseHost", secs=10)["lost"] == [], "a dropped connection gets time to come back"
+        conn_res = shoot("connecting")
+        assert "glance:connecting" in conn_res["tags"], conn_res["tags"]
         assert len(ui1.action("loseHost", secs=360)["lost"]) == 1
         st = ui1.state()
         assert st["menuBarMark"] == "lost" and st["menuBarCount"] == 0 and ui1.action("lastBanner")["info"] is None, st["menuBarMark"]
-        assert len(shoot("cant-see")) == quiet + 1, "Try again"
+        assert len(shoot("cant-see")["controls"]) == quiet + 1, "Try again"
         # Real click on Try again (#0): exercises retryLostHosts -> tailOutbox -> #start recovery
         press(ui1, "click:GlanceView#0@glance", timeout=5)
         wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "Try again reconnects and restores the mark", timeout=15)
-        print("ok  silence: answered on notification, Later/4th-option/Answer…/Try again real clicks, glance shot in 3 states")
+        print("ok  silence: answered on notification, Later/4th/6th-scroll/Answer…/Try again real clicks, glance shot in 5 states")
     finally:
         scan.write_text(orig)
         poke_stream(ui1)

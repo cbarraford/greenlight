@@ -85,7 +85,7 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
           cat.actions.map(\.identifier) == ["answer.0", "answer.1", "reply"] && cat.actions.prefix(2).map(\.title) == ["No", "Yes"]
           && cat.actions.allSatisfy { !$0.options.contains(.foreground) } && cat.identifier != BannerCategory.id(["Yes", "No"])
           && BannerCategory.id(["A\u{1f}B"]) != BannerCategory.id(["A", "B"]) && BannerCategory.id([]) == BannerCategory.plain)
-    // Category coordinator: launch serialization, fresh-install plain wait, concurrent identical options, and bounded pruning
+    // Category coordinator: pre-install queuing, launch serialization, fresh-install plain wait, concurrent options, in-flight/live pruning protection
     do {
         var now = Date(timeIntervalSince1970: 2_000_000)
         var loadDone: ((Set<String>, [UNNotificationCategory]) -> Void)?
@@ -99,8 +99,11 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
             schedule: { delay, work in scheduled.append((delay, work)) }
         )
         let keptOld = BannerCategory.category(["OldA", "OldB"])
+        // Enqueue BEFORE install() is even called (e.g. App.tick -> flushAwayHeld before BannerCategory.install): must queue without wiping macOS categories
+        coord.enqueue(answers: []) { posted.append("pre-plain") }
+        let noPreInstallSave = savedSets.isEmpty && posted.isEmpty
         coord.install()
-        // Enqueue while install() is still reading delivered notifications: must not overwrite macOS categories early
+        // Enqueue while install() is still reading delivered notifications: must also queue without overwriting
         coord.enqueue(answers: ["Yes", "No"]) { posted.append("q1") }
         let noEarlySave = savedSets.isEmpty && posted.isEmpty
         loadDone?(Set([keptOld.identifier]), [keptOld])  // fresh install: plain wasn't registered yet, keptOld is still shown
@@ -108,27 +111,39 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
             && savedSets[0].contains(keptOld.identifier)
             && savedSets[0].contains(BannerCategory.id(["Yes", "No"]))
             && savedSets[0].contains(BannerCategory.plain)
-            && scheduled.count == 1 && abs(scheduled[0].0 - BannerCategoryCoordinator.settleDelay) < 0.001
+            && scheduled.count == 2 && abs(scheduled[0].0 - BannerCategoryCoordinator.settleDelay) < 0.001
         // Second identical-option question arriving 0.05s later must also wait the remaining 0.25s, never posting early
         now = now.addingTimeInterval(0.05)
         coord.enqueue(answers: ["Yes", "No"]) { posted.append("q2") }
-        let secondWaits = posted.isEmpty && scheduled.count == 2 && abs(scheduled[1].0 - 0.25) < 0.001
-        // Fresh-install plain notification during the settle window also waits
-        coord.enqueue(answers: []) { posted.append("plain") }
-        let plainWaits = posted.isEmpty && scheduled.count == 3 && abs(scheduled[2].0 - 0.25) < 0.001
+        let secondWaits = posted.isEmpty && scheduled.count == 3 && abs(scheduled[2].0 - 0.25) < 0.001
         // Once past settleDelay, another identical-option notification posts synchronously
         now = now.addingTimeInterval(0.30)
         coord.enqueue(answers: ["Yes", "No"]) { posted.append("q3") }
         let readyImmediate = posted == ["q3"]
         for (_, work) in scheduled { work() }
-        // Bounded pruning keeps total categories <= maxCategories once earlier registrations settle, while preserving plain
+        scheduled.removeAll()
+        // Pruning protects both live waiting categories AND in-flight scheduled callbacks even after readyAt passes
+        let liveID = BannerCategory.id(["LiveA", "LiveB"])
+        coord.enqueue(answers: ["LiveA", "LiveB"]) {}
+        for (_, work) in scheduled { work() }
+        scheduled.removeAll()
+        let inFlightID = BannerCategory.id(["InFlightA", "InFlightB"])
+        coord.enqueue(answers: ["InFlightA", "InFlightB"]) { posted.append("inflight") }  // scheduled callback held back
+        let heldInFlight = scheduled.removeLast().1
         for i in 0..<(BannerCategoryCoordinator.maxCategories + 10) {
             now = now.addingTimeInterval(1.0)
-            coord.enqueue(answers: ["Opt\(i)"]) {}
+            coord.enqueue(answers: ["Opt\(i)"], live: [liveID]) {}
+            for (_, work) in scheduled { work() }
+            scheduled.removeAll()
         }
-        let bounded = coord.knownIDs.count <= BannerCategoryCoordinator.maxCategories && coord.knownIDs.contains(BannerCategory.plain)
-        check("banner category coordinator: serializes install, waits on concurrent identical options and fresh plain, prunes cache",
-              noEarlySave && mergedPreserved && secondWaits && plainWaits && readyImmediate && posted == ["q3", "q1", "q2", "plain"] && bounded)
+        let liveAndInFlightKept = coord.knownIDs.contains(liveID)
+            && coord.knownIDs.contains(inFlightID)
+            && coord.knownIDs.contains(BannerCategory.plain)
+            && coord.knownIDs.count <= BannerCategoryCoordinator.maxCategories
+        heldInFlight()
+        check("banner category coordinator: queues before/during install, waits on concurrent options, protects live & in-flight categories while pruning",
+              noPreInstallSave && noEarlySave && mergedPreserved && secondWaits && readyImmediate
+              && posted == ["q3", "pre-plain", "q1", "q2", "inflight"] && liveAndInFlightKept)
     }
     let main = Core(session: 0)  // the chat an answer goes to: only its notifications offer any
     main.awayCalendar = cal; main.awayClock = { clock }
@@ -136,24 +151,34 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     main.ping(#"{"text": "Use it?\nOptions: Yes | No", "key": "ws-n", "record": "r9", "ws": ["ws-n"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
     main.ping(#"{"interrupt": "r9", "why": "blocking", "stuck": 2}"#)
     let qnID = main.waiting.first { $0.key == "ws-n" }?.id
-    let gen1 = main.currentBannerGen("ws-n")
-    let stillValid = main.shouldDeliverBanner(id: "ws-n", gen: gen1, questionID: qnID)
-    // Superseding banner on the same workspace key invalidates gen1 so a delayed earlier post cannot overwrite it
+    let tok1 = main.beginPendingBanner(bid: "ws-n")
+    // Superseding banner on the same workspace key invalidates tok1 so a delayed earlier post cannot overwrite it
     main.ping(#"{"interrupt": "r9", "why": "reminder", "stuck": 3}"#)
-    let gen2 = main.currentBannerGen("ws-n")
-    let supersededStale = !main.shouldDeliverBanner(id: "ws-n", gen: gen1, questionID: qnID)
-        && main.shouldDeliverBanner(id: "ws-n", gen: gen2, questionID: qnID)
-    // Retracting the banner invalidates gen2 so a delayed post cannot resurrect it even while the question stays waiting
+    let supersededStale = !main.consumePendingBanner(bid: "ws-n", token: tok1, questionID: qnID)
+    // Retracting the banner invalidates a pending token even while the question stays waiting
+    let tok2 = main.beginPendingBanner(bid: "ws-n")
     main.retractBanners(["ws-n"])
-    let retractedStale = !main.shouldDeliverBanner(id: "ws-n", gen: gen2, questionID: qnID) && main.waiting.contains(where: { $0.id == qnID })
-    check("notification answers: carries answers and invalidates delayed post on supersede or retract",
-          main.lastBanner?["answers"] as? [String] == ["Yes", "No"] && stillValid && supersededStale && retractedStale)
-    // Core.handledToday counts auto-answered questions from today only (excludes yesterday and user-answered/undone)
-    let today = Date(), yesterday = Calendar.current.date(byAdding: .day, value: -1, to: today) ?? today.addingTimeInterval(-86400)
-    var qAutoToday = Question(text: "Auto today?", options: ["Yes"], ping: true, ts: today, key: "h1"); qAutoToday.auto = "Yes"
+    let retractedStale = !main.consumePendingBanner(bid: "ws-n", token: tok2, questionID: qnID) && main.waiting.contains(where: { $0.id == qnID })
+    // Identifier-less notification (id == nil, e.g. failed chat turn): retractChatBanners invalidates its generated bid token too
+    main.lastBanner = nil
+    main.notify(title: "Greenlight", body: "Turn failed", subtitle: nil, reply: true, id: nil, questionID: nil, freeform: true, pingKind: "chat")
+    let anonBid = main.lastBanner?["bannerID"] as? String ?? ""
+    let anonTok = main.beginPendingBanner(bid: anonBid)
+    main.retractChatBanners()
+    let anonRetracted = !anonBid.isEmpty && !main.consumePendingBanner(bid: anonBid, token: anonTok, questionID: nil)
+    // Consuming a valid token removes it so pendingBanners stays bounded at zero
+    let tok3 = main.beginPendingBanner(bid: "ws-n")
+    let consumedClean = main.consumePendingBanner(bid: "ws-n", token: tok3, questionID: qnID) && main.pendingBannerCount == 0
+    check("notification answers: carries answers and pending tokens cancel on supersede/retract (including id == nil) without growing",
+          supersededStale && retractedStale && anonRetracted && consumedClean)
+    // Core.handledToday counts auto-answered questions from today only (excludes yesterday, user-answered, and undone auto answers)
+    let startOfToday = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3600)
+    let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: startOfToday) ?? startOfToday.addingTimeInterval(-86400)
+    var qAutoToday = Question(text: "Auto today?", options: ["Yes"], ping: true, ts: startOfToday, key: "h1"); qAutoToday.auto = "Yes"
     var qAutoYest = Question(text: "Auto yesterday?", options: ["Yes"], ping: true, ts: yesterday, key: "h2"); qAutoYest.auto = "Yes"
-    var qUserToday = Question(text: "User today?", options: ["Yes"], ping: true, ts: today, key: "h3"); qUserToday.answer = "Yes"
-    main.questions = [qAutoToday, qAutoYest, qUserToday]
+    var qUserToday = Question(text: "User today?", options: ["Yes"], ping: true, ts: startOfToday, key: "h3"); qUserToday.answer = "Yes"
+    var qUndoneToday = Question(text: "Undone today?", options: ["Yes"], ping: true, ts: startOfToday, key: "h4"); qUndoneToday.auto = "Yes"; qUndoneToday.auto = nil
+    main.questions = [qAutoToday, qAutoYest, qUserToday, qUndoneToday]
     check("handledToday: counts today's auto-handled questions only", main.handledToday == 1)
     main.questions = []
 

@@ -402,8 +402,6 @@ enum GreenlightMark {
                     NSColor.black.setStroke()
                     x.lineWidth = stroke + 2.2 * scale  // >= 1px uniform cutout around all four arms and caps (§9.2)
                     x.stroke()
-                    NSColor.black.setFill()
-                    NSBezierPath(ovalIn: NSRect(x: cx - 1.6 * scale, y: cy - 1.6 * scale, width: 3.2 * scale, height: 3.2 * scale)).fill()
                     cg.restoreGState()
                 }
                 x.lineWidth = stroke

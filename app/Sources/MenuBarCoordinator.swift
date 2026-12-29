@@ -63,10 +63,9 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         glance.update(pucks: scoped, usage: usage, asked: asked)
         let desk = app.greenlight.currentDeskStatus(workingCount: glance.counts.working)
         if desk != glance.desk { glance.desk = desk }
-        let lost = app.greenlight.lostHosts()
-        if lost != glance.lost { glance.lost = lost }
-        let connecting = app.greenlight.connectingHosts()
-        if connecting != glance.connecting { glance.connecting = connecting }
+        let links = app.greenlight.hostLinkState()
+        if links.lost != glance.lost { glance.lost = links.lost }
+        if links.connecting != glance.connecting { glance.connecting = links.connecting }
         let frames = Core.outboxHosts.map { sameHost($0, host) ? app.dashStream.serverFrameAt : app.dashStream.localFrameAt }
         glance.heard = frames.min().flatMap { $0 == .distantPast ? nil : $0 }  // the quietest machine's last word
     }
@@ -76,7 +75,8 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
         guard let app else { return }
         let scopes = app.openWindowScopes().map(\.scope)
         let openApprovals = app.greenlight.pendingApprovalCount()
-        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working):\(app.greenlight.lostHosts().map { "\($0.key)\($0.working)" }):\(app.greenlight.connectingHosts().map(\.key))"
+        let links = app.greenlight.hostLinkState()
+        let deskSig = "\(app.greenlight.deskStateSig()):\(app.greenlight.questionsRev):\(app.greenlight.pucksRev):\(app.greenlight.approvalsRev):\(openApprovals):\(glance.counts.working):\(links.lost.map { "\($0.key)\($0.working)" }):\(links.connecting.map(\.key))"
         if lastGlanceScopes != scopes || lastDeskSig != deskSig {
             lastDeskSig = deskSig
             syncGlance(refreshPucks: lastGlanceScopes != scopes)
@@ -192,19 +192,13 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
     func glanceDid(_ a: GlanceAction) {
         guard let app else { return }
         app.noteCheckInAction()
-        if a.keepsGlanceOpen {
-            switch a {
-            case .quiet: app.greenlight.quiet.toggle(); syncGlance(refreshPucks: false)
-            case .answer(let qid, let option):
-                if let q = app.greenlight.waiting.first(where: { $0.id == qid }) { app.greenlight.recordPingOpen(q, via: "glance") }
-                answer(qid, option)
-            case .retry: app.greenlight.retryLostHosts(); syncGlance(refreshPucks: false)
-            default: break
-            }
-            return
-        }
-        closeGlance()
+        if !a.keepsGlanceOpen { closeGlance() }
         switch a {
+        case .quiet: app.greenlight.quiet.toggle(); syncGlance(refreshPucks: false)
+        case .answer(let qid, let option):
+            if let q = app.greenlight.waiting.first(where: { $0.id == qid }) { app.greenlight.recordPingOpen(q, via: "glance") }
+            answer(qid, option)
+        case .retry: app.greenlight.retryLostHosts(); syncGlance(refreshPucks: false)
         case .filter(let k):
             app.greenlight.inboxOpen = false; app.greenlight.settingsOpen = false
             app.show(); app.web(showing: "hex").dashboardJS.glance(k)
@@ -242,8 +236,8 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
             } else {
                 app.greenlight.openPage(name)
             }
+        case .later: break
         case .quit: NSApp.terminate(nil)
-        case .quiet, .answer, .later, .retry: break
         }
     }
 }
