@@ -43,7 +43,7 @@ import Testing
     @Test func aQuestionListedTwiceCountsOnceEverywhere() async throws {
         let a = try server(["q-1", "q-1"])
         defer { a.stop() }
-        let push = came("a", ["q-1"]), store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let push = came("a", ["q-1"]), store = testStore(StubVault(.success([host(a, "a")])))
         await Alerts.fill(push, hosts: [host(a, "a")])
         await store.refresh()
         #expect(push.badge == 1 && store.count == 1)
@@ -88,12 +88,12 @@ import Testing
     @Test func theBadgeWaitsForEveryHost() async throws {
         let a = try server(["q-1"]), b = try server([])
         defer { a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a"), host(b, "b")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a"), host(b, "b")])))
         #expect(store.count == nil && store.reached == [])
         b.stop()
         await store.refresh()
         #expect(store.count == nil && store.reached == ["a"], "b could have more")
-        let alone = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let alone = testStore(StubVault(.success([host(a, "a")])))
         await alone.refreshQuestions(host(a, "a"))
         #expect(alone.count == 1)
     }
@@ -101,7 +101,7 @@ import Testing
     @Test func aHostThatForgotThisPhoneHoldsNothingBack() async throws {
         let srv = try LocalHTTP { _ in .json(401, "{}") }
         defer { srv.stop() }
-        let a = host(srv, "studio"), store = Store(vault: StubVault(.success([a])), every: .seconds(600)), before = store.shown
+        let a = host(srv, "studio"), store = testStore(StubVault(.success([a]))), before = store.shown
         await store.refresh()
         #expect(store.count == 0 && store.shown != before, "or the badge it had would stay")
         let asked = Store.Asked(host: a, q: try question("q-1"))
@@ -111,19 +111,22 @@ import Testing
 
     @Test func aHostThatIsDownIsSaidToBe() async throws {
         let srv = try LocalHTTP { _ in .json(200, "{}") }
-        let a = host(srv, "studio"), store = Store(vault: StubVault(.success([a])), every: .seconds(600))
+        let a = host(srv, "studio"), store = testStore(StubVault(.success([a])))
         srv.stop()
         await store.refreshQuestions(a)
         let asked = Store.Asked(host: a, q: try question("q-1"))
-        #expect(await store.answer(asked, "Retry it") == false)
+        #expect(await store.answer(asked, "Retry it") && store.held.map(\.answer) == ["Retry it"], "it waits for its host")
         #expect(store.why(asked).hasPrefix("studio couldn't be reached"))
+        let unpaired = testStore(StubVault(.success([])))
+        #expect(await unpaired.answer(asked, "Retry it") == false)
+        #expect(unpaired.held.isEmpty, "nothing waits for a host this phone isn't paired with")
     }
 
     /// A Lock Screen answer can start the app: its list is empty because nothing was loaded, not because the question is settled.
     @Test func anAnswerToAChangedQuestionIsNotSettledByAnEmptyList() async throws {
         let srv = try LocalHTTP { $0.method == "POST" ? .json(409, #"{"did":"changed","why":"it changed"}"#) : .json(500, "{}") }
         defer { srv.stop() }
-        let store = Store(vault: StubVault(.success([host(srv, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(srv, "a")])))
         #expect(await store.answer(.init(host: host(srv, "a"), q: try question("q-1")), "Retry it") == false)
     }
 
@@ -135,7 +138,7 @@ import Testing
             return lists.next() == 1 ? .json(200, #"{"questions":[]}"#) : .json(500, "{}")
         }
         defer { srv.stop() }
-        let store = Store(vault: StubVault(.success([host(srv, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(srv, "a")])))
         await store.refresh()
         #expect(await store.answer(.init(host: host(srv, "a"), q: try question("q-1")), "Retry it") == false)
     }
@@ -144,9 +147,10 @@ import Testing
 
     private final class Shown: @unchecked Sendable {
         private let lock = NSLock()
-        private var kept: [String] = []
-        func add(_ c: UNNotificationContent) { lock.withLock { kept.append(c.body) } }
-        var bodies: [String] { lock.withLock { kept } }
+        private var kept: [(body: String, badge: NSNumber?)] = []
+        func add(_ c: UNNotificationContent) { lock.withLock { kept.append((c.body, c.badge)) } }
+        var bodies: [String] { lock.withLock { kept.map(\.body) } }
+        var badges: [NSNumber?] { lock.withLock { kept.map(\.badge) } }
         func first() async { while bodies.isEmpty, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) } }
     }
     /// `expire`: iOS runs out of patience while the host has the request in hand.
@@ -171,6 +175,7 @@ import Testing
         #expect(try await push(.success([host(srv, "a")])).bodies == ["Run q-1?"])
         #expect(try await push(.success([host(slow, "a")]), expire: gate).bodies == ["Something needs your answer."])
         #expect(try await push(.failure(.unavailable)).bodies == ["Something needs your answer."])
+        #expect(try await push(.failure(.unavailable)).badges == [nil], "no badge from a count nobody gave")
     }
 
     // ---- away hours
@@ -199,7 +204,7 @@ import Testing
         let old = Hours(away(60, at: 100)), new = Hours(away(120, at: 200))
         let a = try LocalHTTP { old.reply($0) }, b = try LocalHTTP { new.reply($0) }
         defer { a.stop(); b.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a"), host(b, "b")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a"), host(b, "b")])))
         await store.syncAway()
         #expect(old.now == away(120, at: 200) && new.now == old.now && store.away == old.now)
         await store.setAway(away(300, at: 0))
@@ -210,7 +215,7 @@ import Testing
         let hours = Hours(away(60, at: 100)), up = Counter()  // the first two requests fail
         let a = try LocalHTTP { up.next() <= 2 ? .json(500, "{}") : hours.reply($0) }
         defer { a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a")])))
         await store.setAway(away(300, at: 0))
         #expect(store.awayUnsaved && store.away?.start == 300)
         await store.syncAway()
@@ -221,7 +226,7 @@ import Testing
         let later = Hours(away(90, at: Date.now.timeIntervalSince1970 + 50)), once = Counter()
         let b = try LocalHTTP { once.next() == 1 ? .json(500, "{}") : later.reply($0) }
         defer { b.stop() }
-        let other = Store(vault: StubVault(.success([host(b, "b")])), every: .seconds(600))
+        let other = testStore(StubVault(.success([host(b, "b")])))
         await other.setAway(away(300, at: 0))
         await other.syncAway()
         #expect(!other.awayUnsaved && other.away?.start == 90 && later.now.start == 90)
@@ -235,7 +240,7 @@ import Testing
             return r.method == "POST" && saves.next() == 1 ? .json(500, "{}") : hours.reply(r)
         }
         defer { a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .milliseconds(20))
+        let store = testStore(StubVault(.success([host(a, "a")])), every: .milliseconds(20))
         await store.refresh()
         await store.setAway(away(300, at: 0))
         #expect(store.awayUnsaved)
@@ -250,7 +255,7 @@ import Testing
         let hours = Hours(away(60, at: 100), clock: 1000), saves = Counter()
         let a = try LocalHTTP { r in r.method == "POST" && saves.next() == 1 ? .json(500, "{}") : hours.reply(r) }
         defer { a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a")])))
         await store.setAway(away(300, at: 0))
         #expect(store.awayUnsaved && store.away?.start == 300)
         await store.setAway(away(320, at: 0))  // the one that failed isn't newer for its later time
@@ -269,7 +274,7 @@ import Testing
             return hours.reply(r)
         }
         defer { a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a")])))
         await store.setAway(away(300, at: 0))
         await store.syncAway()
         #expect(!store.awayUnsaved && store.away?.start == 90)
@@ -284,7 +289,7 @@ import Testing
             return reply
         }
         defer { gate.openAll(); a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a")])))
         let save = Task { await store.setAway(away(300, at: 0)) }
         try await gate.waitEntered()
         hours.edit(away(90, at: 1010))
@@ -306,7 +311,7 @@ import Testing
             return .json(500, "{}")
         }
         defer { gate.openAll(); a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a")])))
         let first = Task { await store.setAway(away(300, at: 0)) }
         try await gate.waitEntered()
         let second = Task { await store.setAway(away(320, at: 0)) }
@@ -323,7 +328,7 @@ import Testing
         let hours = Hours(away(60, at: Date.now.timeIntervalSince1970 + 50))
         let a = try LocalHTTP { hours.reply($0) }
         defer { a.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a")])))
         await store.syncAway()
         await store.setAway(away(300, at: 0))
         #expect(hours.now.start == 300 && store.away == hours.now)
@@ -335,7 +340,7 @@ import Testing
         let a = try LocalHTTP { r in up.next() == 1 ? .json(200, String(decoding: r.body, as: UTF8.self)) : .json(500, "{}") }
         let b = try LocalHTTP { r in r.method == "POST" && posts.next() <= 2 ? .json(500, "{}") : old.reply(r) }
         defer { a.stop(); b.stop() }
-        let store = Store(vault: StubVault(.success([host(a, "a"), host(b, "b")])), every: .seconds(600))
+        let store = testStore(StubVault(.success([host(a, "a"), host(b, "b")])))
         await store.setAway(away(300, at: 0))
         #expect(!store.awayUnsaved)
         for _ in 0..<2 {
@@ -350,10 +355,10 @@ import Testing
         let hours = Hours(away(60, tz: elsewhere, at: 100)), unset = Hours(away(180, tz: "", at: 0))
         let a = try LocalHTTP { hours.reply($0) }, b = try LocalHTTP { unset.reply($0) }
         defer { a.stop(); b.stop() }
-        await Store(vault: StubVault(.success([host(a, "a")])), every: .seconds(600)).syncAway()
+        await testStore(StubVault(.success([host(a, "a")]))).syncAway()
         #expect(hours.now.tz == TimeZone.current.identifier && hours.now.start == 60)
         #expect(hours.now.at > 100 && hours.now.at < 101, "an edit made at 101 on a host that's away still wins")
-        await Store(vault: StubVault(.success([host(b, "b")])), every: .seconds(600)).syncAway()
+        await testStore(StubVault(.success([host(b, "b")]))).syncAway()
         #expect(unset.now.at == 0, "nobody has set hours there, and this isn't setting them")
     }
 }

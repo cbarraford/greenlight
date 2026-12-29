@@ -192,6 +192,7 @@ def _merged(snap: dict[str, Any]) -> list[dict[str, Any]]:
             "part": sum(1 for x in ps if x["state"] == "part"),
             "of": len(ps),
             "summary": proof_summary(ps),
+            "proof": ps,
         })
     return out
 

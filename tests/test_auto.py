@@ -192,9 +192,13 @@ def test_kill_process_tree_and_process_start(gl_home):
 
     with (
         mock.patch.object(auto.Path, "read_text", side_effect=OSError("no procfs")),
+        mock.patch("_gl.proc.darwin_process_start", return_value=None) as native,
         mock.patch.object(auto.subprocess, "run", return_value=type("PS", (), {"stdout": "Fri Nov 20 21:00:00 2026\n"})()),
     ):
+        # A real process can own this fixture PID on a Mac. Exercise both paths deterministically.
         assert auto.process_start(phase) == "Fri Nov 20 21:00:00 2026"
+        native.return_value = "phase-birth"
+        assert auto.process_start(phase) == "phase-birth"
 
 
 def test_launchd_plist_format():
@@ -1121,7 +1125,7 @@ def test_failed_orchestrator_runs_attention_check_and_superseded_phone_push_stay
     monkeypatch.setattr(fullsend, "members", dict)
     monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: r["id"] == "w1" or None)
     monkeypatch.setattr(peers, "read_cache", lambda: {"peers": {}})
-    monkeypatch.setattr(phone_push, "_quiet_until", 0.0)
+    monkeypatch.setattr(phone_push, "_quiet", {})
     monkeypatch.setattr(phone_push, "_jwt", ("", 0.0, ""))
 
     sent = []

@@ -884,7 +884,8 @@ final class UITestServer {
                     ui.forwards = { n }
                     ui.held = { _, away in away ? .inUse : nil }  // not this Mac's real idle time
                     ui.stub(Updater.Hold(rawValue: s).map { .waiting($0) } ?? ["ready": .ready, "applying": .applying, "failed": .failed(text("note"))][s] ?? .idle,
-                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"))
+                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"),
+                            fixes: FixedBug.parse(req["fixes"]))
                     s == "idle" ? ui.close() : app.showUpdate(key: false)
                 }
                 var drawn = [String]()
@@ -1060,6 +1061,15 @@ final class UITestServer {
                       "start": app.greenlight.awayStartMinutes, "end": app.greenlight.awayEndMinutes,
                       "interrupt": app.greenlight.awayInterruptKinds, "flushed": flushed,
                       "lastBanner": app.greenlight.lastBanner ?? NSNull()])
+            case "olderBanner":  // --kind round --slot S --settled N | --kind morning-brief, each [--text T]: the banner an app from before silent news posted, through Core.notify (held while away)
+                let kind = req["kind"] as? String ?? "", slot = req["slot"] as? String ?? ""
+                guard kind == "morning-brief" || (kind == "round" && !slot.isEmpty) else { return done(["ok": false, "error": "kind: round (with slot) or morning-brief"]) }
+                let round: [String: Any]? = kind == "round" ? ["slot": slot, "settled": req["settled"] as? Int ?? 0] : nil
+                app.greenlight.lastBanner = nil
+                app.greenlight.notify(title: round == nil ? "\(app.greenlight.name): Morning brief" : app.greenlight.name, body: req["text"] as? String ?? "",
+                                      subtitle: nil, reply: false, id: "\(round == nil ? "brief" : "round"):\(slot)",
+                                      pingKind: kind, roundMeta: round, openChat: round == nil)
+                done(["ok": true, "info": app.greenlight.lastBanner ?? NSNull()])
             case "bannerClick":  // --info <a lastBanner's info>: the notification delegate's click on that banner (App.bannerClicked)
                 guard let info = req["info"] as? [String: Any] else { return done(["ok": false, "error": "missing info"]) }
                 app.bannerClicked(info)

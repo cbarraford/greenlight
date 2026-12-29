@@ -25,8 +25,16 @@ private func checkFeed(check: (String, Bool) -> Void) {
         do { _ = try Release.read(d, key: key, channel: channel, scheme: scheme); return nil } catch { return error as? Updater.Failure }
     }
     let good = Data(released.utf8), r = try? Release.read(good, key: unhex(releasedKey), channel: "stable")
-    check("update: a feed release.py signed is read", r?.version == "0.2.0" && r?.build == 7 && r?.speaks == 1 && r?.minMacOS == "15.0" && r?.notes == "- Faster\n"
+    check("update: a feed release.py signed is read", r?.version == "0.2.0" && r?.build == 7 && r?.commit == "abcdef0" && r?.speaks == 1 && r?.minMacOS == "15.0" && r?.notes == "- Faster\n"
           && r?.name == "Greenlight 0.2.0" && r?.app == .init(url: URL(string: "https://example.com/r/Greenlight-0.2.0.zip")!, sha256: SHA256.hash(data: Data("app".utf8)).map { String(format: "%02x", $0) }.joined(), size: 3))
+    let parsedFixes = FixedBug.parse([
+        ["id": "gle-abc", "record_ids": ["gle-abc", "issue:x/y#42"], "title": "Crash in adopt", "issue_number": 42, "issue_url": "https://github.com/x/y/issues/42"],
+        ["id": "bad", "title": "Unsafe link", "issue_url": "javascript:alert(1)"],
+        ["id": "", "title": "Empty id"],
+    ])
+    check("update: fixed bug notices parse valid items and strip non-https links",
+          parsedFixes.count == 2 && parsedFixes[0].label == "#42" && parsedFixes[0].recordIDs == ["gle-abc", "issue:x/y#42"]
+          && parsedFixes[0].issueURL?.absoluteString == "https://github.com/x/y/issues/42" && parsedFixes[1].issueURL == nil)
     let main = Release(channel: "main", version: "main-1234-abcdef0", notes: "A build of main at abcdef0: Fix it\n\nCommit: https://example.com/c\n", app: .init(url: URL(fileURLWithPath: "/"), sha256: "", size: 1))
     check("update: a main build is called by its number, and its channel is its own", main.name == "Greenlight main build 1234" && Release.name("main-") == "Greenlight main-"
           && Updater.home("main-1234-abcdef0") == "main" && Updater.home("0.2.0") == "stable" && Updater.home("") == "stable")
@@ -106,7 +114,7 @@ private func checkGenuine(_ dir: URL, check: (String, Bool) -> Void) {
 
 /// From a feed on disk to the hand-over, with a host in between; nothing here quits or swaps.
 private func checkRestart(_ dir: URL, check: (String, Bool) -> Void) {
-    let fm = FileManager.default, keys = ["updateTried", "updateUndo", "updateSkip", "updateLater", "updateLaterUntil", "updateChannel", "updateCheck"]
+    let fm = FileManager.default, keys = ["updateTried", "updateUndo", "updateSkip", "updateLater", "updateLaterUntil", "updateChannel", "updateCheck", "updateAnnouncedFixes"]
     let clean = { keys.forEach { ud.removeObject(forKey: $0) } }
     clean(); defer { clean() }
     let secret = Curve25519.Signing.PrivateKey(), feeds = dir.appendingPathComponent("feeds"), apps = dir.appendingPathComponent("apps")
@@ -194,4 +202,43 @@ private func checkRestart(_ dir: URL, check: (String, Bool) -> Void) {
     check("update: and that build isn't offered again, but the next one is", u.stage == .idle && u.noteTitle.contains("didn’t work here") && shown == 1)
     publish(10, sha: sha); u.check(); settled(u)
     check("update: the one after it is", u.stage == .ready && shown == 2)
+
+    // Fixed-bug notices (#1159): asked of every host before the prompt, told to every host once the new build is up, never after a rollback
+    let row: (String) -> String = { #"{"id": "\#($0)", "record_ids": ["\#($0)"], "title": "KeyError in adopt.py:rows", "issue_number": 42, "issue_url": "https://github.com/x/y/issues/42"}"# }
+    var acks = "{\"ok\": true}"
+    let bugs = MockExecutor { cmd, h, stdin in
+        if stdin.contains("fixes_for_update") { return RPCResult(stdout: "{\"ok\": true, \"fixes\": [\(row(h == "box" ? "gle-box" : "gle-mac"))]}", exitCode: 0) }
+        if stdin.contains("ack_fixes") { return RPCResult(stdout: h == "box" ? acks : "{\"ok\": true}", exitCode: 0) }
+        return RPCResult(stdout: cmd.contains("update.py swap") ? "" : stdin.isEmpty ? old : "{\"ok\": true}", exitCode: 0)
+    }
+    func asking(_ mine: Int) -> Updater { let u = updater(mine); u.executor = bugs; u.hosts = ["box", "local"]; u.asksFixes = true; return u }
+    func sent(_ op: String) -> [(on: String, ask: [String: Any])] {
+        bugs.calls.compactMap { c in
+            guard c.remote.hasSuffix("/diag.py bug"), let j = (try? JSONSerialization.jsonObject(with: Data(c.stdin.utf8))) as? [String: Any], j["op"] as? String == op else { return nil }
+            return (c.host, j)
+        }
+    }
+    u = asking(5); u.version = "0.2.0"
+    publish(11, sha: sha); u.check(); settled(u)
+    check("update: both hosts say which of your bugs the offered build fixes, and one bug is one row", u.stage == .ready && u.fixedBugs.count == 1
+          && Set(u.fixedBugs[0].recordIDs) == ["gle-box", "gle-mac"] && Set(sent("fixes_for_update").map(\.on)) == ["box", "local"]
+          && sent("fixes_for_update").allSatisfy { $0.ask["target_version"] as? String == "0.3.0" && $0.ask["target_build"] as? Int == 11 && $0.ask["current_version"] as? String == "0.2.0" })
+    quits = 0; u.restart(); spin { quits > 0 }
+    check("update: announced fix IDs are saved across the restart", Set(u.unackedFixes) == ["gle-box", "gle-mac"] && sent("ack_fixes").isEmpty)
+    Updater.launchctl("bootout", "gui/\(getuid())/\(Bundle.main.bundleIdentifier ?? "greenlight").update.\(getpid())")
+    try? "11\n".write(to: u.dir.appendingPathComponent("failed"), atomically: true, encoding: .utf8)
+    u = asking(5); u.reckon()
+    check("update: rollback does not mark fixes announced", sent("ack_fixes").isEmpty && u.unackedFixes.isEmpty)
+    ud.set(11, forKey: "updateTried"); ud.set(["gle-box", "gle-mac"], forKey: "updateAnnouncedFixes"); acks = ""
+    u = asking(11); u.version = "0.3.0"; u.reckon()
+    spin { ud.integer(forKey: "updateTried") == 0 }; RunLoop.main.run(until: Date() + 0.05)
+    check("update: a host that didn't answer is told again later", sent("ack_fixes").count == 2 && u.unackedFixes == ["gle-box", "gle-mac"])
+    bugs.reset(); u.auto = false; u.period = 0.05; u.healthy = 60; ud.set(11, forKey: "updateTried"); u.begin(); RunLoop.main.run(until: Date() + 0.2)
+    check("update: nothing is told while a restart is still being judged", sent("ack_fixes").isEmpty && u.unackedFixes.count == 2)
+    ud.removeObject(forKey: "updateTried"); spin { sent("ack_fixes").count >= 2 }
+    check("update: the timer tells it again, automatic checks or not", sent("ack_fixes").count >= 2 && u.unackedFixes.count == 2)
+    acks = "{\"ok\": true}"; spin { u.unackedFixes.isEmpty }
+    u = asking(11); u.version = "0.3.0"; u.auto = false; ud.set(["gle-box", "gle-mac"], forKey: "updateAnnouncedFixes"); bugs.reset(); u.begin()
+    check("update: the next launch tells it, once", sent("ack_fixes").count == 2 && u.unackedFixes.isEmpty
+          && sent("ack_fixes").allSatisfy { $0.ask["ids"] as? [String] == ["gle-box", "gle-mac"] && $0.ask["version"] as? String == "0.3.0" && $0.ask["via"] as? String == "update_prompt" })
 }

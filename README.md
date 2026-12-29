@@ -544,12 +544,17 @@ install hasn't seen before, and stays so until you file or skip it. The report h
 code, and you can read all of it first. Settings › General chooses between never asking, asking (the default) and filing new errors by
 itself, at most three a day. Failures from the network, a sign-in or a timeout don't count. `scripts/error_reports.py` does the work.
 
+Greenlight keeps a private list (`~/.greenlight/diag/bug-records.json`) of the bugs you hit or reported and asks GitHub how their issues
+are doing. When an update holds a merged fix for one, the update prompt says so; a fix that arrived another way is announced once in the
+footer. If a fixed error happens again on a version with the fix, the footer offers to reopen its issue, with the exact comment shown first.
+
 ## Layout
 
 | path | what |
 |---|---|
 | `SKILL.md` | the skill: how Claude Code runs Greenlight |
 | `AGENTS.md` | notes for coding agents (Codex, agy; `CLAUDE.md` and `GEMINI.md` point at it): the diagnostic trail and its privacy rules |
+| `PHILOSOPHY.md` | what Greenlight believes: which option wins when two both work; read it before changing how something behaves |
 | `scripts/greenlight.py` | scan, next step per workspace, report, pings |
 | `scripts/adopt.py` | a workspace for each open MR/PR of yours or awaiting your review |
 | `scripts/intake.py` | opt-in: a workspace for each allowlisted, tagged tracker issue (GitHub, GitLab, Linear, Jira), and the ticket hears when its MR opens and merges |
@@ -568,8 +573,11 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/phone_loft.py` | the phone's Loft: your goals and how each stands, what shipped, and what Chief decided |
 | `scripts/phone_runway.py` | the phone's Runway: Chief's tracks over five stages, recent step moves, and merged changes with recorded proof |
 | `scripts/phone_center.py` | the phone's Center: the board, one workspace, its terminal to read, and what may be typed to its agent |
+| `scripts/phone_chief.py` | the phone's own conversation with Chief: messages, streamed replies, what you allow, and the answers Chief acts on |
+| `scripts/phone_live.py` | the phone's Live Chat: a tunnel to OpenAI's or Gemini's voice service that keeps the key on the host |
+| `scripts/phone_origin.py` | what Chief may not do when a phone asked: merges, sign-offs, promotions, verdicts, trust, and commands off its list |
 | `scripts/orchestrate.py` | a greenlight run with no LLM session: adopt, scan, `next.cmd`, goal backfill, templated dispatch with state cards, cleanup; `decide.py` only at ambiguous forks (`plan` shows what a tick would do) |
-| `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (a stalled tmux agent is escalated, by default after 90 min; killed only on opt-in) |
+| `scripts/guardrails.py` | the orchestrator's guardrails: config `routing` (agent and model per step and repo), `orchestrator.max_concurrent_agents` (fleet-wide live agents), `quota_throttle_pct` (background headroom per harness, from usage.py's cache) and `watchdog_minutes` / `watchdog_action` (after 90 min by default, one retry for a confirmed stalled Full send agent, otherwise escalation and optional session termination) |
 | `scripts/ci_intel.py` | CI failure & flake intelligence for the tick: fingerprints failed job logs (bounded, cached fetches), holds N Fix CI agents behind one `@ci-outage` ping when a repo's base or its CI is broken, retries an infra failure, a verified flake or a job its target branch fails too once per (sha, job), leaving an aggregate GitHub `ci-gate` job out; `summary` / `flakes` / `classify` |
 | `scripts/ws_state.py` | per-workspace state cards (`~/.greenlight/state/<ws>.json`) carried into every dispatch and failover, and the top-K retrieval the chat uses instead of the whole board |
 | `scripts/conflict_radar.py` | the overlap radar: active sibling workspaces of one repo that change the same files (`file_overlap`) or the same lines (`hunk_conflict`), read-only from `git diff`; on scan rows and cards, warned in every brief, and the orchestrator merges the further-along sibling first (`show` lists them) |
@@ -578,6 +586,7 @@ itself, at most three a day. Failures from the network, a sign-in or a timeout d
 | `scripts/usage.py` | each agent's plan usage (Claude, Codex, pi through its Claude or ChatGPT sign-in, Antigravity and Gemini CLI through their Google sign-ins; OpenCode n/a) for the footer meters, read with the CLIs' own sign-ins and cached a minute |
 | `scripts/diag.py` | the diagnostic trail: structured, hashed events and the `summary`/`errors`/`tail`/`bench` queries (see `AGENTS.md`) |
 | `scripts/error_reports.py` | new crashes offered as public GitHub issues, behind `diag.py bug` and the footer's Report a new error |
+| `scripts/bug_notices.py` | the bugs you hit, followed from issue to merged fix to the build that holds it: the update prompt's and footer's “fixed” notices, and the offer to reopen |
 | `scripts/bench.py` | harness outcome scorecard, spend/token burn, step dwell, retry hotspots and +24 h decision outcome rates behind `diag.py bench` and the Center's Stats sheet |
 | `scripts/update.py` | versioned backend installs for over-the-air updates: `install`, a locked `swap` with a smoke test, `rollback`, `adopt` (see `docs/UPDATES.md`) |
 | `scripts/release.py` | builds and signs releases for the `stable` and `main` channels: version, backend tarball, notes, the signed feed (see `docs/RELEASING.md`) |
@@ -642,6 +651,7 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
 
 ### Prioritize native Mac checks

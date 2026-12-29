@@ -194,7 +194,9 @@ def tryout_prebake_context(r: dict[str, Any]) -> str:
         tags = []
         for g in gates:
             how = "reused CI" if g.get("reused_ci") else ("cached" if g.get("cached") else f"{g.get('secs', 0)}s")
-            tags.append(f"{g.get('name')} ({'pass' if g.get('ok') else 'FAIL'}, {how})")
+            detail = str(g.get("detail") or "")
+            passed = detail if detail.startswith("pass, ") else "pass"  # "pass, 2 left to CI": local_gates.outcome
+            tags.append(f"{g.get('name')} ({passed if g.get('ok') else 'FAIL'}, {how})")
         lines.append(f"- Hard gates: {', '.join(tags)}")
     shots = [str(s) for s in (pre.get("screenshots") or ()) if s]
     if shots:

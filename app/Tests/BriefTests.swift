@@ -44,7 +44,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           && Core.mergeBriefs(server: half("srv"), mac: nil) == half("srv")
           && Core.mergeBriefs(server: nil, mac: half("mac")) == nil)
 
-    // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat + 1 notification, zero budget spent
+    // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat with no notification, zero budget spent
     let c = Core(session: 0)
     defer { try? FileManager.default.removeItem(at: c.questionsURL); try? FileManager.default.removeItem(at: c.transcriptFile) }
     var cal = Calendar(identifier: .gregorian)
@@ -78,11 +78,19 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.awayClock = { tMorning }
     let firedMorning = c.checkBrief(now: tMorning, calendar: cal)
     let repeatMorning = c.checkBrief(now: utc(2026, 12, 16, 8, 35), calendar: cal)
-    let morningSilent = c.lastBanner == nil
+    check("quiet: the morning brief posts no banner", firedMorning == "morning" && c.lastBanner == nil)
+    // One an app from before silent news posted can still sit in Notification Center: it keeps its kind and text, opens the chat, costs no budget
+    c.notify(title: "\(c.name): Morning brief", body: "Nothing needs you; 4 merged overnight", subtitle: nil, reply: false,
+             id: "brief:2026-12-16 08:30", delivery: "banner", pingKind: "morning-brief", now: tMorning, calendar: cal, openChat: true)
+    let morningBanner = c.lastBanner
     let morningChatOk = c.msgs.last?.text == "**Morning brief** — Nothing needs you; 4 merged overnight." && c.missed == 1
-    check("brief: morning brief fires at first round even when empty, appends to chat, counts as missed, posts no banner, deduplicates, spends no budget",
+    check("brief: morning brief fires at first round even when empty, appends to chat, deduplicates; an older one's openChat banner keeps its kind and text, spends no budget",
           firedMorning == "morning" && repeatMorning == nil && runnerCalls.count == 1
-          && morningChatOk && morningSilent && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
+          && morningChatOk
+          && morningBanner?["pingKind"] as? String == "morning-brief"
+          && morningBanner?["text"] as? String == "Nothing needs you; 4 merged overnight"
+          && morningBanner?["openChat"] as? Bool == true
+          && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
 
     // Mid-day round fires neither brief nor handoff
     c.lastBanner = nil
@@ -95,10 +103,15 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let tEod = utc(2026, 12, 17, 0, 30)
     c.awayClock = { tEod }
     let firedEod = c.checkBrief(now: tEod, calendar: cal)
-    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat, posts no banner",
+    check("quiet: the end-of-day handoff counts as missed and posts no banner", firedEod == "handoff" && c.missed == 2 && c.lastBanner == nil)
+    c.notify(title: "\(c.name): End-of-day handoff", body: "2 running overnight · 1 held for the morning", subtitle: nil, reply: false,
+             id: "brief:2026-12-17 00:30", delivery: "banner", pingKind: "eod-handoff", now: tEod, calendar: cal, openChat: true)
+    let eodBanner = c.lastBanner
+    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat; an older one's eod-handoff banner opens it",
           firedEod == "handoff" && runnerCalls.last?.2 == "08:00"
           && c.msgs.last?.text.contains("**End-of-day handoff**") == true
-          && c.missed == 2 && c.lastBanner == nil)
+          && eodBanner?["pingKind"] as? String == "eod-handoff"
+          && eodBanner?["openChat"] as? Bool == true)
 
     // 3. briefsEnabled = false and secondary windows suppress briefs; transient failure retries after backoff
     c.awayClock = { tMorning }
@@ -133,6 +146,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.speakBriefs = true
     c.deliverBrief(sample, now: tMorning, calendar: cal)
     let spokeWhenSettingOn = c.voice.lastSpoken.contains("four merged overnight")
+    let headlineLeads = c.voice.stageQueued?.contains(#""lead":"Nothing needs you; 4 merged overnight""#) == true  // no banner carries it now
     let chiefDrewReset = !c.voice.chiefDrew  // next watch/checkIn turn must still draw on stage
     // While voice holds the floor (queued speech from above), a second brief does not cut in
     c.voice.lastSpoken = ""
@@ -150,6 +164,23 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.speakBriefs = false
     check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; resets chiefDrew",
           silentWhenSettingOff && spokeWhenSettingOn && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
+    check("brief voice: the brief's headline leads the voice stage", headlineLeads)
+    // The whole way from a due slot: the runner's own headline (nowhere else in its text) reaches the stage, for both briefs
+    func scheduledLead(_ kind: String, at now: Date, headline: String) -> Bool {
+        c.resetBriefRuntimeState(); c.awayClock = { now }; c.lastBanner = nil
+        c.voice.on = true; c.voice.hush(); c.speakBriefs = true
+        c.briefRunner = { k, _, _, done in
+            done(BriefPayload(kind: k, headline: headline, markdown: "**Scheduled brief** text", spoken: "Scheduled.", empty: false))
+        }
+        let fired = c.checkBrief(now: now, calendar: cal)
+        let lead = c.voice.stageQueued?.contains("\"lead\":\"\(headline)\"") == true
+        c.voice.hush(); c.voice.on = false; c.voice.lastSpoken = ""; c.speakBriefs = false
+        return fired == kind && lead && c.lastBanner == nil
+    }
+    let morningLead = scheduledLead("morning", at: tMorning, headline: "3 merged and 1 held")
+    let handoffLead = scheduledLead("handoff", at: tEod, headline: "5 running tonight")
+    c.awayClock = { tMorning }
+    check("brief voice: a scheduled brief's own headline leads the voice stage, morning and end of day, with no banner", morningLead && handoffLead)
 
     // 4b. Stale completion & mid-flight briefsEnabled=false guard; launch catch-up survives transient failure
     c.resetBriefRuntimeState()
