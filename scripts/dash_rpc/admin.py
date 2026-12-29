@@ -571,13 +571,12 @@ def _leave_gone(arg: str) -> dict[str, Any] | None:
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
-    real = ws_state._real_path(arg)
+    if ws_state._row_at(arg, ws_state._scan_rows()):
+        return None
     with fullsend._lock("fullsend-toggle.lock"):
-        hit = next(((p, m) for p, m in fullsend.members().items() if real and ws_state._real_path(p) == real), None)
-        if hit is None:
+        entry = fullsend.remove_at(arg)
+        if entry is None:
             return None
-        path, entry = hit
-        fullsend.remove_if_same(path, entry)  # puts Steward back too, only on this workspace's own card
         key = entry.get("card") or ""
         card = ws_state.load(key) if key else {}
         mine = bool(entry.get("id")) and card.get("id") == entry["id"]  # its name may be another workspace's by now
@@ -599,6 +598,8 @@ def fullsend_op(op: str, arg: str, *, source: DashDataSource | None = None) -> d
     import fullsend  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
+    if op == "off" and ws_state.MR_REF_RE.match(arg) and (out := _leave_gone(arg)):
+        return out  # a path first here too: another workspace may have the MR of that number
     try:
         key, row = ws_state.resolve_card_key(arg)
     except LookupError:

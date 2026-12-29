@@ -644,6 +644,38 @@ def test_cli_off_by_path_leaves_a_new_workspace_of_that_name_alone(gl_home: Path
     assert ws_state.load("ws-7") == before and before["steward"]
 
 
+def test_cli_off_by_path_beats_another_workspaces_pr_of_that_number(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = _row(str(tmp_path / "live"), name="live") | {"id": "wt-live", "project": "octo/fix"}
+    live["mr"]["iid"] = 12
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [live]}))
+    fullsend.set_member(live["path"], "live", "live", True, wid="wt-live", branch="b7")
+    fullsend.set_member(str(tmp_path / "octo/fix#12"), "gone", "gone", True, wid="wt-gone", branch="b1")
+    monkeypatch.chdir(tmp_path)
+    assert fullsend.main(["off", "octo/fix#12"]) == 0 and list(fullsend.members()) == [live["path"]]
+    assert fullsend.main(["off", "octo/fix#12"]) == 0 and not fullsend.members()  # no such folder in full send now: the PR
+
+
+@pytest.mark.parametrize(("writes", "rc"), [(1, 0), (99, 1)])
+def test_cli_off_by_path_survives_an_entry_rewritten_meanwhile(writes: int, rc: int, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    gone = str(tmp_path / "gone")
+    fullsend.set_member(gone, "gone", "gone", True, wid="wt-gone", branch="b1")
+    remove, left = fullsend.remove_if_same, [writes]
+
+    def raced(path: str, expected: dict[str, Any]) -> bool:
+        if left[0]:
+            left[0] -= 1
+            data = fullsend.load()
+            data["members"][path]["rebase"] = {"n": left[0]}
+            fullsend._save(data)
+        return remove(path, expected)
+
+    monkeypatch.setattr(fullsend, "remove_if_same", raced)
+    assert fullsend.main(["off", gone]) == rc
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is (rc == 0) and bool(fullsend.members()) is bool(rc)  # never says it's off while it's on
+
+
 def test_cli_off_works_from_a_deleted_worktree(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                capsys: pytest.CaptureFixture[str]) -> None:
     """A shell left in a removed worktree can still take its card out of full send, once the scan has dropped the row."""

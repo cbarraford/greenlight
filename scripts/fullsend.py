@@ -305,6 +305,17 @@ def remove_if_same(path, expected):
     return True
 
 
+def remove_at(folder):
+    """Remove the member whose worktree is, or was, the folder at this path. Returns its entry, or None when there is none."""
+    import ws_state  # noqa: PLC0415
+    real = ws_state._real_path(folder)
+    for _ in range(5):  # an entry rewritten since it was read (a rebase's record) is read again
+        hit = next(((p, m) for p, m in members().items() if real and ws_state._real_path(p) == real), None)
+        if hit is None or remove_if_same(*hit):  # puts Steward back too, only on that workspace's own card
+            return hit and hit[1]
+    raise ValueError(f"{folder}: its full send entry keeps changing, so it's still on. Try again")
+
+
 def _rebase_done(record, row):
     """True once the PR head has moved past the recorded rebase (pushed result or advanced off its original remote)."""
     mr_sha = (row.get("mr") or {}).get("sha")

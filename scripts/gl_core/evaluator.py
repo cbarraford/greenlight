@@ -502,8 +502,9 @@ def _blockers(mr: dict[str, Any], project: str) -> str:
         if not proj:
             return f"!{iid} in another project"  # GitLab didn't say which
         return f"!{iid}" if proj.lower() == project.lower() else f"{proj}!{iid}"
-    refs = mr.get("_blocked_by_refs")
-    return ", ".join([name(p, i) for p, i in refs] if refs else [f"!{i}" for i in mr["_blocked_by"]])  # no refs: cached before they were kept
+    refs, iids = mr.get("_blocked_by_refs") or [], mr["_blocked_by"]
+    # fewer refs than MRs: cached by a version that left some out
+    return ", ".join([name(p, i) for p, i in refs] if len(refs) == len(iids) else [f"!{i}" for i in iids])
 
 
 def blocked_merge(mr: dict[str, Any], opts: Any, project: str = "") -> tuple[str, str, Any]:
