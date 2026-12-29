@@ -609,7 +609,10 @@ import WidgetKit
         hostsLock.withLock { liveHosts = nil }
         await gate4.release()
         let entries4 = await fetch4.value
-        #expect(entries4.count == 1 && entries4[0].glance.oldest?.question.id == "q1" && entries4[0].glance.oldest?.reachable == false)
+        #expect(entries4.count == 1)
+        #expect(entries4[0].glance.oldest?.question.id == "q1")
+        #expect(entries4[0].glance.oldest?.reachable == false)
+        #expect(box4.loadKnown()?["a"]?.oldest?.id == "q1")
 
         // 5. Interactive answer + pairing change mid-fetch preserves A's newer answer instead of rolling back to stale q1.
         let b = try host("b")
@@ -634,7 +637,93 @@ import WidgetKit
         let entries5 = await fetch5.value
         #expect(entries5.count == 2)
         #expect(entries5[1].glance.oldest?.question.id == "q2")
+        #expect(entries5[1].glance.oldest?.reachable == true)
         #expect(box5.loadKnown()?["a"]?.oldest?.id == "q2")
+
+        // 6. Unreachable answer on A + unpairing B mid-fetch keeps A unreachable with its cached As of time.
+        let box6 = Glance.Box.files(known: dir.appending(path: "k6.json"), reply: dir.appending(path: "r6.json"))
+        let cachedAt = clock.now.addingTimeInterval(-300)
+        box6.saveKnown(Glance.look([(a, [q1]), (b, [])], was: [:], at: cachedAt).known)
+        hostsLock.withLock { liveHosts = [a, b] }
+        let gate6 = SyncGate()
+        let fetch6 = Task {
+            await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box6, clock: { clock.now }, fetch: { _ in
+                await gate6.arriveAndWait()
+                return [(a, [q1]), (b, [])]
+            })
+        }
+        await gate6.waitForArrival()
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box6, clock: { clock.now },
+            passcodeRefusal: { nil }, loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ throws(Trouble) in throw .unreachable },
+            fetch: { _, _ in [(b, [])] }
+        )
+        hostsLock.withLock { liveHosts = [a] }
+        await gate6.release()
+        let entries6 = await fetch6.value
+        #expect(entries6.count == 2)
+        #expect(entries6[1].glance.oldest?.question.id == "q1")
+        #expect(entries6[1].glance.oldest?.reachable == false)
+        #expect(entries6[1].glance.asOf == cachedAt)
+
+        // 7. Skipped saveIfSafe in answer (failed read + offline B) + unpairing B mid-fetch still preserves A's newer q2 from Reply.known.
+        let box7Lock = NSLock()
+        nonisolated(unsafe) var storedReply7: Glance.Reply?
+        let box7 = Glance.Box(
+            loadKnown: { nil },
+            saveKnown: { _ in },
+            loadReply: { box7Lock.withLock { storedReply7 } },
+            saveReply: { r in box7Lock.withLock { storedReply7 = r } },
+            clearReply: { box7Lock.withLock { storedReply7 = nil } }
+        )
+        hostsLock.withLock { liveHosts = [a, b] }
+        let gate7 = SyncGate()
+        let fetch7 = Task {
+            await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box7, clock: { clock.now }, fetch: { _ in
+                await gate7.arriveAndWait()
+                return [(a, [q1]), (b, nil)]
+            })
+        }
+        await gate7.waitForArrival()
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box7, clock: { clock.now },
+            passcodeRefusal: { nil }, loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ in .recorded },
+            fetch: { _, _ in [(a, [q2]), (b, nil)] }
+        )
+        hostsLock.withLock { liveHosts = [a] }
+        await gate7.release()
+        let entries7 = await fetch7.value
+        #expect(entries7.count == 2)
+        #expect(entries7[1].glance.oldest?.question.id == "q2")
+        #expect(entries7[1].glance.oldest?.reachable == true)
+
+        // 8. Nil-hostDevices reply (vault unavailable mid-fetch) still uses and saves fresh fetched results.
+        let box8 = Glance.Box.files(known: dir.appending(path: "k8.json"), reply: dir.appending(path: "r8.json"))
+        hostsLock.withLock { liveHosts = [a] }
+        let gate8 = SyncGate()
+        let fetch8 = Task {
+            await Glance.timeline(loadHosts: { hostsLock.withLock { liveHosts } }, box: box8, clock: { clock.now }, fetch: { _ in
+                await gate8.arriveAndWait()
+                return [(a, [q2])]
+            })
+        }
+        await gate8.waitForArrival()
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box8, clock: { clock.now },
+            passcodeRefusal: { nil }, loadHosts: { .failure(.unavailable) },
+            send: { _, _, _, _ in .recorded }, fetch: { _, _ in [] }
+        )
+        await gate8.release()
+        let entries8 = await fetch8.value
+        #expect(entries8.count == 2)
+        #expect(entries8[1].glance.oldest?.question.id == "q2")
+        #expect(entries8[1].glance.oldest?.reachable == true)
+        #expect(box8.loadKnown()?["a"]?.oldest?.id == "q2")
     }
 
     @Test func legacyKnownFileMigratesOnceAndTransientReadFailureDoesNotClobber() async throws {
@@ -692,6 +781,27 @@ import WidgetKit
 
         _ = await Glance.timeline(loadHosts: { [a] }, box: failingBox, clock: { t0 + 125 }, fetch: { _ in [(a, [q2])] })
         #expect(writeLock.withLock { writtenAccounts }.contains(prefix + "known"))  // full refresh safely saves
+
+        // 3. Sequenced read: pre-fetch read succeeds, post-fetch read fails -> offline host does NOT write stale known.
+        let seqLock = NSLock()
+        nonisolated(unsafe) var knownReads = 0
+        nonisolated(unsafe) var seqWrites = 0
+        let seqData = try JSONEncoder().encode(legacyKnown)
+        let seqBox = Glance.Box.keychain(
+            prefix: prefix,
+            read: { _, acct in
+                guard acct == prefix + "known" else { return .notFound }
+                let n = seqLock.withLock { knownReads += 1; return knownReads }
+                return n == 1 ? .data(seqData) : .failed
+            },
+            write: { _, _, acct in
+                if acct == prefix + "known" { seqLock.withLock { seqWrites += 1 } }
+                return true
+            },
+            delete: { _, _ in }
+        )
+        _ = await Glance.timeline(loadHosts: { [a] }, box: seqBox, clock: { t0 + 130 }, fetch: { _ in [(a, nil)] })
+        #expect(seqLock.withLock { seqWrites } == 0)
     }
 
     @Test func widgetAnswerAndTimelineOverRealHTTPAndKeychain() async throws {

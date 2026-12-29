@@ -74,6 +74,8 @@ struct Glance: Codable, Hashable, Sendable {
         let feedback: Feedback
         let glance: Glance?
         let hostDevices: Set<String>?
+        var reached: Set<String>? = nil
+        var known: [String: Known]? = nil
         let at: Date
     }
 
@@ -245,6 +247,7 @@ struct Glance: Codable, Hashable, Sendable {
         return glance
     }
 
+    /// Avoids overwriting persisted cache after a failed Keychain read unless every host answered this refresh.
     private static func saveIfSafe(_ known: [String: Known], loadedWas: [String: Known]?, lists: [(host: Host, questions: [Question]?)], to box: Box) {
         if loadedWas != nil || lists.allSatisfy({ $0.questions != nil }) {
             box.saveKnown(known)
@@ -281,22 +284,28 @@ struct Glance: Codable, Hashable, Sendable {
                 if let latestHosts = hosts {
                     let latestDevices = Set(latestHosts.map(\.device))
                     let latestReply = box.loadReply()
-                    if latestReply?.id != initialReply?.id, let latest = latestReply, let kept = latest.glance {
+                    if latestReply?.id != initialReply?.id, let latest = latestReply, latest.hostDevices != nil, let kept = latest.glance {
                         // An interactive answer completed while our fetch was in flight; never roll back its newer state.
                         activeReply = latest
                         if latest.hostDevices == latestDevices {
                             base = kept
                         } else {
                             let latestLoaded = box.loadKnown()
-                            let filtered = (latestLoaded ?? [:]).filter { latestDevices.contains($0.key) }
-                            if latestLoaded != nil { box.saveKnown(filtered) }
+                            var merged = (latestLoaded ?? loadedWas ?? [:]).filter { latestDevices.contains($0.key) }
+                            if let replyKnown = latest.known {
+                                for (dev, entry) in replyKnown where latestDevices.contains(dev) {
+                                    merged[dev] = entry
+                                }
+                            }
+                            if latestLoaded != nil { box.saveKnown(merged) }
                             let now = clock()
-                            let keptReached = Set(latest.hostDevices ?? []).intersection(latestDevices)
+                            let keptReached = Set(latest.reached ?? []).intersection(latestDevices)
                             var g = Glance(paired: !latestHosts.isEmpty)
                             for h in latestHosts where !keptReached.contains(h.device) {
-                                g.asOf = g.asOf ?? filtered[h.device]?.at ?? now
+                                let ts = merged[h.device]?.at ?? now
+                                g.asOf = min(g.asOf ?? ts, ts)
                             }
-                            g.add(filtered, reached: keptReached)
+                            g.add(merged, reached: keptReached)
                             base = g
                         }
                     } else {
@@ -351,13 +360,18 @@ struct Glance: Codable, Hashable, Sendable {
             duration: TimeInterval,
             scope: Feedback.Scope,
             glance: Glance?,
-            hosts: [Host]?
+            hosts: [Host]?,
+            reached: Set<String>? = nil,
+            known: [String: Known]? = nil
         ) -> Feedback {
             let doneAt = clock()
             let fb = Feedback(tone: tone, words: words, until: doneAt.addingTimeInterval(duration), scope: scope)
             let devices = hosts.map { Set($0.map(\.device)) }
-            box.saveReply(Reply(id: UUID(), feedback: fb, glance: glance, hostDevices: devices, at: doneAt))
+            box.saveReply(Reply(id: UUID(), feedback: fb, glance: glance, hostDevices: devices, reached: reached, known: known, at: doneAt))
             return fb
+        }
+        func reachedSet(_ lists: [(host: Host, questions: [Question]?)]) -> Set<String> {
+            Set(lists.compactMap { $0.questions == nil ? nil : $0.host.device })
         }
         if let why = passcodeRefusal() {
             return finish(.note, why, duration: 10, scope: .any, glance: nil, hosts: nil)
@@ -375,7 +389,7 @@ struct Glance: Codable, Hashable, Sendable {
             let lists = await fetch(hosts, nil)
             let (glance, known) = look(lists, was: was, at: clock())
             saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-            return finish(.note, "That host is no longer paired.", duration: 10, scope: .any, glance: glance, hosts: hosts)
+            return finish(.note, "That host is no longer paired.", duration: 10, scope: .any, glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
         }
         let outcome: Outcome
         do throws(Trouble) {
@@ -388,7 +402,7 @@ struct Glance: Codable, Hashable, Sendable {
                 let lists = rest + [(host, nil)]
                 let (glance, known) = look(lists, was: was, at: clock())
                 saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-                return finish(.note, "Can't reach \(host.name). Your answer may not have arrived.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts)
+                return finish(.note, "Can't reach \(host.name). Your answer may not have arrived.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
             case .unpaired:
                 var trimmedWas = was
                 trimmedWas.removeValue(forKey: device)
@@ -396,12 +410,12 @@ struct Glance: Codable, Hashable, Sendable {
                 let lists = others.isEmpty ? [] : await fetch(others, "")
                 let (glance, known) = look(lists, was: trimmedWas, at: clock())
                 saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-                return finish(.note, "\(host.name) no longer knows this iPhone.", duration: 10, scope: .any, glance: glance, hosts: hosts)
+                return finish(.note, "\(host.name) no longer knows this iPhone.", duration: 10, scope: .any, glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
             case .refused(let why):
                 let lists = await fetch(hosts, device)
                 let (glance, known) = look(lists, was: was, at: clock())
                 saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
-                return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts)
+                return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reachedSet(lists), known: known)
             }
         }
         var adjustedWas = was
@@ -415,17 +429,18 @@ struct Glance: Codable, Hashable, Sendable {
         let lists = await fetch(hosts, device)
         let (glance, known) = look(lists, was: adjustedWas, at: clock())
         saveIfSafe(known, loadedWas: loadedWas, lists: lists, to: box)
+        let reached = reachedSet(lists)
         switch outcome {
         case .recorded:
-            return finish(.sent, "Sent “\(choice)”", duration: 3, scope: .host(device), glance: glance, hosts: hosts)
+            return finish(.sent, "Sent “\(choice)”", duration: 3, scope: .host(device), glance: glance, hosts: hosts, reached: reached, known: known)
         case .passed:
-            return finish(.sent, "Sent to Chief: “\(choice)”", duration: 3, scope: .host(device), glance: glance, hosts: hosts)
+            return finish(.sent, "Sent to Chief: “\(choice)”", duration: 3, scope: .host(device), glance: glance, hosts: hosts, reached: reached, known: known)
         case .changed:
-            return finish(.note, "The question changed, so your answer wasn't sent.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts)
+            return finish(.note, "The question changed, so your answer wasn't sent.", duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reached, known: known)
         case .closed:
-            return finish(.note, "That question was already settled, so your answer wasn't sent.", duration: 10, scope: .host(device), glance: glance, hosts: hosts)
+            return finish(.note, "That question was already settled, so your answer wasn't sent.", duration: 10, scope: .host(device), glance: glance, hosts: hosts, reached: reached, known: known)
         case .held(let why):
-            return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts)
+            return finish(.note, why, duration: 10, scope: .question(device: device, id: questionID), glance: glance, hosts: hosts, reached: reached, known: known)
         }
     }
 
