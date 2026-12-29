@@ -352,7 +352,7 @@ def is_over(key, entry, row):
     return bool(entry.get("local", True)) and not os.path.exists(key)
 
 
-def prune(rows):
+def prune(rows, *, targeted=None):
     """Drop members whose work is over: its scan row shows the MR merged or closed, another worktree or branch now at its path,
     or (a worktree on this Mac's disk) the folder gone. A member on another host is never dropped for missing from one scan
     (an offline host, a detached HEAD). Returns the dropped keys."""
@@ -360,11 +360,20 @@ def prune(rows):
 
     with _lock():
         data = load()
-        gone = [k for k, v in data["members"].items() if is_over(k, v, by_path.get(k))]
+        gone = []
+        for k, v in data["members"].items():
+            row = by_path.get(k)
+            if row and (row.get("_stale_forge") or row.get("_mr_inconclusive") or row.get("rebase")):
+                continue
+            if targeted is not None and (not row or targeted.get(k) != v or not _same(v, row.get("id"), _branch(row))
+                                         or (row.get("mr") or {}).get("state") not in ("closed", "merged")):
+                continue
+            if is_over(k, v, row):
+                gone.append(k)
         removed = [data["members"].pop(k) for k in gone]
         cleaned = False
         for k, v in data["members"].items():
-            if "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
+            if targeted is None and "rebase" in v and (r := by_path.get(k)) is not None and _rebase_done(v["rebase"], r):
                 v.pop("rebase", None)
                 cleaned = True
         if gone or cleaned:

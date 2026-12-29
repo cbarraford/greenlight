@@ -1112,3 +1112,65 @@ def test_prebake_killed_worker_releases_lock_while_gate_lives(gl_home, git_repo,
     assert proc.wait(timeout=15) == 0
     with upd_lock.open("r+") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_job_completion_wakes_same_generation_once_even_when_event_lost(gl_home, tmp_path, monkeypatch):
+    import guardrails
+    path = _ws(tmp_path)
+    _scan(gl_home, {"id": "ws", "path": path, "next": {"owner": "working"}})
+    gen = fullsend.set_member(path, "ws", "ws", True)[0]["generation"]
+    job = {"generation": gen, "path": path, "waits": [1234]}
+    guardrails._save_watch({"ws": {"job": job}})
+    kill = mock.Mock()
+    monkeypatch.setattr(os, "kill", kill)
+    microtick.poll({path: {"working"}})
+    assert not microtick.entries()
+    job["waits"] = [1234, 1235]
+    guardrails._save_watch({"ws": {"job": job}})
+    kill.side_effect = [PermissionError, ProcessLookupError]
+    microtick.poll({path: {"working"}})
+    microtick._wake_finished_jobs()
+    assert kill.call_count == 3
+    guardrails._save_watch({})
+    microtick._wake_finished_jobs()
+    assert not (microtick.qdir() / ".jobs.json").exists()
+    queued, = microtick.entries()
+    assert queued["generation"] == gen and queued["reasons"] == {"job_done": 1}
+    assert queued["due"] == queued["first"]
+    fullsend.set_member(path, "ws", "ws", False)
+    runner = mock.Mock()
+    microtick.run_due(runner=runner)
+    assert not runner.called
+
+
+def test_targeted_prune_needs_current_forge_and_handoff(gl_home, tmp_path, monkeypatch):
+    path = _ws(tmp_path)
+    closed = {"path": path, "id": "ws", "branch": "branch", "mr": {"state": "closed", "iid": 1131}}
+    fullsend.set_member(path, "ws", "ws", True, wid="ws", branch="branch")
+    first = fullsend.members()
+    assert not fullsend.prune([], targeted=first)
+    assert not fullsend.prune([closed | {"_stale_forge": True}], targeted=first)
+    assert not fullsend.prune([closed | {"mr": None}], targeted=first)
+    fullsend.set_member(path, "ws", "ws", False)
+    fullsend.set_member(path, "ws", "ws", True, wid="ws", branch="branch")
+    assert not fullsend.prune([closed], targeted=first)
+    for flag in ("_mr_inconclusive", "rebase"):
+        assert not fullsend.prune([closed | {flag: True}], targeted=fullsend.members())
+    _scan(gl_home, closed | {"name": "ws"})
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "script", lambda *a: (0, ""))
+    rows, _ = orchestrate._scan_tick({"phases": {}}, path, fullsend.generation(closed))
+    assert not fullsend.members() and "_fs_generation" not in rows[0]
+
+
+def test_job_detection_failure_still_drains_queue(gl_home, tmp_path, monkeypatch):
+    import guardrails
+    path = _ws(tmp_path)
+    claimed = microtick.enqueue(path, "job_done", now=10, immediate=True)
+    monkeypatch.setattr(guardrails, "_load_watch", mock.Mock(side_effect=OSError))
+    monkeypatch.setattr(microtick.time, "time", lambda: 13)
+    monkeypatch.setattr(microtick, "run_tick", mock.Mock(return_value=0))
+    with mock.patch.object(microtick.diag, "event") as event:
+        microtick.watch(once=True)
+    assert claimed["job_done_at"] == 10 and not microtick.entries()[0]["pending"]
+    assert any(call.kwargs.get("wait_secs") == 3 for call in event.call_args_list)
