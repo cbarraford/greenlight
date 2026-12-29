@@ -2017,7 +2017,8 @@ def test_infrastructure_cannot_pass_or_trigger_a_fix(isolated_env, tmp_path):
     timeout = {"name": "test-ui", "ok": False, "timed_out": True}
     boot = {"name": "test-ios", "ok": False, "detail": "simctl bootstatus failed: timeout"}
     ios = tryout._gate_result("test-ios", 1, 12, "FAILED: iPhone tests, 12s", "iPhone tests failed: simctl bootstatus failed", False, 60)
-    for gate in (timeout, boot, ios, {**boot, "detail": "Failed to boot simulator"}):
+    listing = {**boot, "detail": "simctl list devices failed: xcrun timed out after 20s"}
+    for gate in (timeout, boot, ios, listing, {**boot, "detail": "Failed to boot simulator"}):
         grade = vg.grade_bundle({"tier": "full", "gates": [gate]})
         assert grade["verdict"] == "uncertain" and grade["failed_gates"] == []
         assert grade["infrastructure_gates"] == [gate["name"]] and "infrastructure" in grade["reason"]

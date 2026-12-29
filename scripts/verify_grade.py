@@ -377,7 +377,7 @@ def infrastructure_reason(g: dict[str, Any]) -> str:
     detail = str(g.get("detail") or "")
     if g.get("test_failed") or TEST_FAILURE.search(detail):
         return ""
-    if g.get("timed_out"):
+    if g.get("timed_out") or (not g.get("ok") and "simctl list devices failed: xcrun timed out" in detail):
         return "timeout"
     if g.get("infrastructure") in ("simulator boot failed", "host lost", "timeout"):
         return str(g["infrastructure"])

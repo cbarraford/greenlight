@@ -14,8 +14,10 @@ GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 
 def test_native_ci(tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
-           "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
-    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
+           "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
+    iphone = {"ios/Greenlight/App.swift", "scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", "tests/ios_fixture.py", ".github/workflows/tests.yml"}
+    perf = {"scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", ".github/workflows/tests.yml",
+            "scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
             "app/terminal.html", "tests/perf_baseline.json", "tests/bench_panes.py"}  # what runs the benchmark gate
 
     def git(*args):
@@ -31,6 +33,7 @@ def test_native_ci(tmp_path):
         ("tests/perf_baseline.json", False), ("tests/bench_panes.py", False), ("tests/test_dash.py", False),
         ("tests/answer_probe.js", True), ("tests/ssh_loopback.py", True), ("scripts/tryout.py", False), ("scripts/run_py_tests.py", True),
         ("tests/test_queue.cjs", True), (".github/actions/setup-playwright/action.yml", True),
+        *((path, path == ".github/workflows/tests.yml") for path in sorted(iphone)),
         ("app/dashboard.html", True), ("app/terminal.html", True), ("app/dashboard.html", True),
     ]:
         path = tmp_path / name
@@ -44,15 +47,17 @@ def test_native_ci(tmp_path):
         out = Path(env["GITHUB_OUTPUT"])
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env=env, cwd=tmp_path, check=True)
-        *rest, perf_line = out.read_text().splitlines(keepends=True)
+        *rest, perf_line, iphone_line = out.read_text().splitlines(keepends=True)
+        assert iphone_line == f"iphone={name in iphone}\n".lower(), name
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
         assert out.read_text() == f"app={app}\nnative={app}\npage={app}\n".lower(), name
-        # On main every job runs, whatever the commit touched.
+        # Main runs the desktop and performance jobs. The iPhone matrix is PR-only.
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
-        assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\n", name
+        assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\niphone=false\n", name
         ran = "success" if app else "skipped"
+        env.update(IPHONE=str(name in iphone).lower(), IPHONE_UI="success" if name in iphone else "skipped")
         env.update(APP=str(app).lower(), NATIVE=str(app).lower(), PAGE=str(app).lower(), PERF=str(name in perf).lower(), SWIFT=ran, NATIVE_UI=ran, JS=ran)
         for result in ("success", "failure", "cancelled", "skipped", ""):
             env["PERF_GATE"] = result
@@ -66,7 +71,7 @@ def test_native_ci(tmp_path):
 
     # Each job, and the gate, reads its own flag: an older main push may skip its Mac jobs but never the page tests.
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
-    for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf")):
+    for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone", "iphone")):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
         assert f"needs.changes.outputs.{flag} == 'true'" in section and section.count("needs.changes.outputs.") == 1, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW

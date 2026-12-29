@@ -1021,3 +1021,16 @@ def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path
     ios._print_human("test", res)
     printed = capsys.readouterr().out
     assert "FAIL: test Demo" in printed and "Suite Set Up" in printed
+
+
+@pytest.mark.parametrize("runner,list_secs,boot_secs", [("github-hosted", 120, 420), ("self-hosted", 20, 120)])
+def test_cold_hosted_simulator_timeouts(gl_home, monkeypatch, runner, list_secs, boot_secs):
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", runner)
+    with mock.patch.object(ios, "_run", return_value=_cp([], stdout=_sim_list_json())) as run:
+        assert ios._simctl_devices()
+        assert run.call_args.kwargs["timeout"] == list_secs
+        assert ios.boot_simulator("U1")["ok"]
+        run.assert_called_with(["xcrun", "simctl", "bootstatus", "U1", "-b"], timeout=boot_secs)
+        run.return_value = _cp([], 124, stderr="xcrun timed out")
+        with pytest.raises(RuntimeError, match="simctl list devices failed"):
+            ios._simctl_devices()
