@@ -35,7 +35,8 @@ func liveEvent(_ d: Data) -> LiveEvent {
 let liveRule = "You are the voice of Chief, an assistant whose answers come from a backend that can see the user's work. "
     + "Delegate every request the user makes to the backend, including small talk, goodbyes, and asking you to stop or to reset: "
     + "never answer from your own knowledge. While you wait, at most a few words of acknowledgement. "
-    + "When given text in <say> tags, read it aloud exactly, word for word, with nothing added, then stop. Stop speaking when the user interrupts."
+    + "When given text in <say> tags, read it aloud exactly, word for word, with nothing added, then stop. Stop speaking when the user interrupts. "
+    + "When told the user switched tabs, treat earlier turns as a separate conversation and stay silent until the user speaks."
 func liveStart(voice: String, instructions: String = liveRule) -> [String: Any] {
     ["type": "session.start", "session": ["model": LiveAPI.openAI.model, "instructions": instructions,
                                           "audio": ["format": ["type": "audio/pcm", "rate": 24000], "output": ["voice": voice]]]]
@@ -44,6 +45,16 @@ func liveStart(voice: String, instructions: String = liveRule) -> [String: Any] 
 /// read as "open parenthesis exit two close parenthesis" without the last sentence).
 func liveRead(_ delegation: String, _ text: String) -> [String: Any] {
     ["type": "session.instructions.append", "delegation_id": delegation, "content": sayExactly(text)]
+}
+/// Context note sent to a live voice service when switching chat tabs mid-call so earlier turns don't mix into the new tab.
+func tabSwitchNote(_ tabTitle: String) -> String {
+    let clean = tabTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    let name = clean.isEmpty ? "another tab" : "“\(clean)”"
+    return "The user switched to a different conversation tab (\(name)). Earlier turns belonged to the previous tab; "
+        + "treat this as a separate conversation and do not carry over or answer from earlier turns. Stay silent until the user speaks."
+}
+func liveSwitchTab(_ delegation: String, _ tabTitle: String) -> [String: Any] {
+    ["type": "session.instructions.append", "delegation_id": delegation, "content": tabSwitchNote(tabTitle)]
 }
 private let sayTagRe = try! NSRegularExpression(pattern: #"<\s*/?\s*say\b[^>]*>"#, options: [.caseInsensitive])
 private let liveCaptionRe = try! NSRegularExpression(pattern: #"\s*\[[^\]]*\]"#)

@@ -316,6 +316,49 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert st_cleared["lastChatRole"] == "note", st_cleared
     print(f"ok  Chat send -> stub reply -> chatClear -> toggleChat verified ({r_shot['bytes']} bytes)")
 
+    # Chief chat tabs: add a tab via real native click, chat in it, switch back to main (isolated), then close the extra tab
+    press(ui1, "click:id:chat-tab-add@dashboard")
+    st_t2 = wait_state(
+        ui1,
+        lambda s: s.get("activeChatTab") == "tab-1" and len(s.get("chatTabs") or []) == 2,
+        desc="second Chief chat tab opened",
+        timeout=15.0,
+    )
+    assert [t["id"] for t in st_t2["chatTabs"]] == ["main", "tab-1"], st_t2
+    assert ui1.action("sendChat", text="Summarize tab two status")["ok"]
+    st_t2_reply = wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and "Stub Chief reply" in s.get("lastChatText", ""),
+        desc="reply in second chat tab",
+        timeout=20.0,
+    )
+    assert st_t2_reply["activeChatTab"] == "tab-1", st_t2_reply
+    for mode in ("light", "dark"):
+        assert ui1.action("setAppearance", to=mode)["ok"]
+        s_tabs = shot_dir / f"chat-tabs-{mode}.png"
+        assert ui1.screenshot(s_tabs, window="dashboard")["ok"]
+        assert_png(s_tabs)
+    assert ui1.action("setAppearance", to="system")["ok"]
+    press(ui1, "click:id:chat-tab-main@dashboard")
+    st_main = wait_state(
+        ui1,
+        lambda s: s.get("activeChatTab") == "main" and "Context cleared" in s.get("lastChatText", ""),
+        desc="switched back to isolated main tab",
+        timeout=10.0,
+    )
+    assert st_main["activeChatTab"] == "main", st_main
+    press(ui1, "click:id:chat-tab-tab-1@dashboard")
+    wait_state(ui1, lambda s: s.get("activeChatTab") == "tab-1", desc="switched back to tab-1", timeout=10.0)
+    press(ui1, "click:id:chat-tab-close-tab-1@dashboard")
+    st_closed = wait_state(
+        ui1,
+        lambda s: s.get("activeChatTab") == "main" and [t["id"] for t in s.get("chatTabs") or []] == ["main"],
+        desc="closed tab-1 and returned to main",
+        timeout=15.0,
+    )
+    assert st_closed["activeChatTab"] == "main", st_closed
+    print(f"ok  Chief chat tabs: add, isolated chat, switch, screenshot, close verified ({s_tabs.stat().st_size} bytes)")
+
     # Inbox flow: ping x2 -> openInbox -> inboxConfirm -> clearInbox -> closeInbox
     ws_fix = str(ui1.root / "worktrees" / "fix-auth")
     ws_metrics = str(ui1.root / "worktrees" / "add-metrics")

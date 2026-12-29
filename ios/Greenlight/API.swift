@@ -246,6 +246,17 @@ struct Message: Encodable, Sendable {
     func same(_ o: Message) -> Bool { (key, text) == (o.key, o.text) && (text != nil || seen == o.seen) }
 }
 
+/// One Chief chat tab on a host (scripts/chat_tabs.py + phone_chief.py).
+struct ChatTab: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let running: Bool
+    let asking: Bool
+    let reply_at: Double
+
+    static let main = ChatTab(id: "main", title: "Main", running: false, asking: false, reply_at: 0)
+}
+
 /// One of your messages to Chief and its reply (scripts/phone_chief.py). kind: "you", "answer" (to a question) or "allowed".
 struct ChatLine: Codable, Identifiable, Hashable, Sendable {
     let id: String, kind: String, text: String, at: Double, about: String
@@ -268,11 +279,12 @@ struct Turn: Codable, Hashable, Sendable {
 struct Saying: Encodable, Sendable {
     var id = UUID().uuidString
     let text: String
+    var tab: String? = nil
 
     /// The same words as one with no word back are that one again. Not when that's the very message the host lists as `lost`: you ask for it anew.
-    static func next(_ text: String, after unsure: Saying?, lost: String? = nil) -> Saying {
-        if let unsure, unsure.text == text, lost?.hasSuffix(unsure.id) != true { return unsure }
-        return Saying(text: text)
+    static func next(_ text: String, after unsure: Saying?, lost: String? = nil, tab: String? = nil) -> Saying {
+        if let unsure, unsure.text == text, unsure.tab == tab, lost?.hasSuffix(unsure.id) != true { return unsure }
+        return Saying(text: text, tab: tab)
     }
 
     static let most = 4000  // the host counts Unicode scalars (phone_answers.MAX_TEXT)
@@ -286,8 +298,9 @@ struct Saying: Encodable, Sendable {
 struct Decision: Encodable, Sendable {
     var id = UUID().uuidString
     let asked: String, ids: [String], allow: Bool
+    var tab: String? = nil
     /// This one, or the one with no word back when it's the same: that keeps its id.
-    func after(_ unsure: Decision?) -> Decision { unsure.flatMap { (asked, ids, allow) == ($0.asked, $0.ids, $0.allow) ? $0 : nil } ?? self }
+    func after(_ unsure: Decision?) -> Decision { unsure.flatMap { (asked, ids, allow, tab) == ($0.asked, $0.ids, $0.allow, $0.tab) ? $0 : nil } ?? self }
 }
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
@@ -497,15 +510,57 @@ enum API {
         return try await page(About.self, h, "v1/host", nil)?.0.live
     }
 
-    struct Chat: Decodable, Sendable { let messages: [ChatLine] }
-    static func chief(_ h: Host, etag: String?) async throws(Trouble) -> (Chat, etag: String?)? { try await page(Chat.self, h, "v1/chief", etag) }
+    struct Chat: Decodable, Sendable {
+        let tab: String?
+        let tabs: [ChatTab]?
+        let selected: String?
+        let select_seq: Int?
+        let messages: [ChatLine]
+    }
+    static func chief(_ h: Host, tab: String? = nil, etag: String?) async throws(Trouble) -> (Chat, etag: String?)? {
+        var url = h.url.appending(path: "v1/chief")
+        if let tab { url = url.appending(queryItems: [.init(name: "tab", value: tab)]) }
+        let (code, data, tag) = try await call("GET", url, token: h.token, etag: etag, secs: usual)
+        if code == 304 { return nil }
+        guard code == 200 else { throw fault(code, data) }
+        return (try decode(Chat.self, data), tag)
+    }
 
     /// The reply once there's more of it than `after`, which can take the host 20 seconds. nil: it's no longer there.
-    static func turn(_ h: Host, _ id: String, after: Int) async throws(Trouble) -> Turn? {
-        let (code, data, _) = try await call("GET", h.url.appending(path: "v1/chief/turns/\(id)").appending(queryItems: [.init(name: "after", value: "\(after)")]), token: h.token, secs: 40)
+    static func turn(_ h: Host, _ id: String, tab: String? = nil, after: Int) async throws(Trouble) -> Turn? {
+        var items = [URLQueryItem(name: "after", value: "\(after)")]
+        if let tab { items.append(.init(name: "tab", value: tab)) }
+        let (code, data, _) = try await call("GET", h.url.appending(path: "v1/chief/turns/\(id)").appending(queryItems: items), token: h.token, secs: 40)
         if code == 404 { return nil }
         guard code == 200 else { throw fault(code, data) }
         return try decode(Turn.self, data)
+    }
+
+    /// Add a new Chief chat tab on `h`.
+    static func addChatTab(_ h: Host, title: String? = nil) async throws(Trouble) -> (tab: ChatTab, tabs: [ChatTab]) {
+        struct Created: Decodable {
+            struct RawTab: Decodable { let id: String, title: String }
+            let tab: RawTab, tabs: [RawTab]
+        }
+        let body: [String: String] = title.map { ["title": $0] } ?? [:]
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs"), token: h.token, body: body)
+        guard code == 200 else { throw fault(code, data) }
+        let c = try decode(Created.self, data)
+        let tab = ChatTab(id: c.tab.id, title: c.tab.title, running: false, asking: false, reply_at: 0)
+        let list = c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }
+        return (tab, list)
+    }
+
+    /// Close a Chief chat tab on `h`.
+    static func closeChatTab(_ h: Host, _ tabID: String) async throws(Trouble) -> [ChatTab] {
+        struct Closed: Decodable {
+            struct RawTab: Decodable { let id: String, title: String }
+            let tabs: [RawTab]
+        }
+        let (code, data, _) = try await call("DELETE", h.url.appending(path: "v1/chief/tabs/\(tabID)"), token: h.token)
+        guard code == 200 else { throw fault(code, data) }
+        let c = try decode(Closed.self, data)
+        return c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }
     }
 
     /// "send", "decide", "stop" or "clear". nil once it's done, else why not. Starting Chief can take the host a while.

@@ -393,4 +393,47 @@ import XCTest
         }
         XCTAssertEqual(found, [])
     }
+
+    /// Add, switch and close Chief tabs; a pending answer stays in the tab it was asked in and lights up that tab's badge.
+    func testTabsKeepPendingAnswersSeparateAndShowBadges() throws {
+        try chief()
+        see(app.buttons["chief-tab-main"])
+        // Ask in Main and hold the reply while switching to a new tab
+        write("Where are we? please wait")
+        see(text("Looking at"))
+        app.buttons["chief-tab-add"].tap()
+        see(app.buttons["chief-tab-tab-1"])
+        see(text("Ask about your goals"))
+
+        // Chat independently in Tab 2 while Main is still working
+        write("Hello from tab two")
+        see(text("You: Hello from tab two"))
+
+        // Release Main's reply while viewing Tab 2: Tab 2 stays clean and Main shows open-question indicator
+        try host("go")
+        try until("Main shows open question badge while Tab 2 is selected", 15) {
+            app.buttons["chief-tab-main"].label.contains("has open question")
+        }
+        XCTAssertFalse(text("Start it again").exists, "Main's reply stayed in Main")
+        shot("chief-tabs")
+
+        // Switch back to Main to see its reply and options
+        app.buttons["chief-tab-main"].tap()
+        see(app.buttons["Start it again"])
+
+        // A tab added on the host (e.g. from the Mac app or Chief) appears, can be renamed & selected by Chief, and closed
+        try host("add_tab", ["title": "From Mac", "select": "yes"])
+        see(app.buttons["chief-tab-tab-2"], 15)
+        try until("iPhone follows Chief's tab selection", 15) {
+            app.buttons["chief-tab-tab-2"].isSelected
+        }
+        try host("rename_tab", ["id": "tab-2", "title": "Chief Renamed"])
+        try until("iPhone shows Chief's renamed tab title", 15) {
+            app.buttons["chief-tab-tab-2"].label.contains("Chief Renamed")
+        }
+
+        // Close Tab 2 (currently selected)
+        app.buttons["chief-tab-close-tab-2"].tap()
+        XCTAssertTrue(app.buttons["chief-tab-tab-2"].waitForNonExistence(timeout: 10))
+    }
 }
