@@ -507,6 +507,101 @@ def _flow_spans(events, after, now):
                "unpublished_secs": elapsed if e.get("local") else 0, "publication_age": None if age is None else age + elapsed}
 
 
+def _latency(xs):
+    return {**_spread(xs), "p90": diag.pct(xs, .9) if xs else None}
+
+
+def _handoffs(events, now):
+    """Membership bounds a generation. A done flow alone says nothing about a forge merge."""
+    members: dict = {}
+    observed: dict = {}
+    ready: dict = {}
+    verifies: Counter = Counter()
+    for e in events:
+        gen = _tok(e.get("generation_h"))
+        if not gen or e["ts"] > now:
+            continue
+        if e.get("kind") == "full_send":
+            members[gen] = e
+        elif e.get("kind") == "flow":
+            observed.setdefault(gen, _num(e.get("observed")) or e["ts"])
+            if e.get("ready"):
+                ready.setdefault(gen, e["ts"])
+            elif e.get("to") != "done":
+                ready.pop(gen, None)
+            if e.get("reason"):
+                verifies[gen] += 1
+    return members, observed, ready, verifies
+
+
+def _assignments(events, after, now):
+    members, observed, ready, verifies = _handoffs(events, now)
+    durations, first, waits, ages, retries = [], [], [], [], []
+    missing = withdrawn = merged = closed = 0
+    for gen, e in members.items():
+        start, end = _num(e.get("enrolled")), _num(e.get("merged"))
+        if e.get("did") == "on":
+            if start is not None and start <= now:
+                ages.append(now - start)
+        elif end is None or start is None or not start <= end <= now:
+            if e["ts"] >= after:
+                if e.get("result") == "withdrawn":
+                    withdrawn += 1
+                elif e.get("result") in ("closed", "replaced"):
+                    closed += 1
+                else:
+                    missing += 1
+        elif end >= after:
+            merged += 1
+            durations.append(end - start)
+            if start <= observed.get(gen, math.inf) <= end:
+                first.append(end - observed[gen])
+            if start <= ready.get(gen, math.inf) <= end:
+                waits.append(end - ready[gen])
+            if verifies[gen]:
+                retries.append(verifies[gen] - 1)
+    days = (now - after) / 86400 if after and now > after else None
+    return {"merged": merged, "merges_per_day": round(merged / days, 3) if days else None,
+            "merges_per_hour": round(merged / (24 * days), 4) if days else None,
+            "enrollment_to_merge_secs": _latency(durations), "observed_to_merge_secs": _latency(first),
+            "ready_to_merge_secs": _latency(waits), "open_age_secs": _latency(ages),
+            "closed": closed, "withdrawn": withdrawn, "missing_evidence": missing, "verify_retries": _spread(retries),
+            "single_verify_merges": retries.count(0)}
+
+
+def _wall_time(intervals):
+    total = right = 0
+    for start, end in sorted(intervals):
+        total += max(0, end - max(right, start))
+        right = max(right, end)
+    return round(total, 3)
+
+
+def _infrastructure(events, after, now):
+    """Fleet-wide job timings. Slot waits can overlap other jobs, so report wall time separately."""
+    waits, runs, intervals, audits = [], [], [], []
+    gates: Counter = Counter()
+    for e in events:
+        if not after <= e["ts"] <= now:
+            continue
+        secs = _num(e.get("secs"))
+        if secs is None or secs < 0:
+            continue
+        if e.get("kind") == "audit" and e.get("op") == "gate":
+            audits.append(secs)
+        if e.get("kind") == "local_gate" and e.get("cached") is False and e.get("tree_h"):
+            if (tree := _tok(e.get("tree_h"))) and (name := _tok(e.get("name_h"))):
+                gates[(tree, name)] += 1
+        if e.get("kind") == "tryout" and e.get("op") == "run":
+            intervals.append((max(after, e["ts"] - secs), e["ts"]))
+            wait = _num(e.get("wait_secs"))
+            if wait is not None and 0 <= wait <= secs + .05:
+                waits.append(wait)
+                runs.append(max(0, secs - wait))
+    return {"queue_secs": _latency(waits), "non_queue_secs": _latency(runs), "tryout_wall_secs": _wall_time(intervals),
+            "audit_gate_secs": _spread(audits), "repeated_local_gates": sum(n - 1 for n in gates.values())}
+
+
 def full_send(events, after, now):
     """Split the first observed interval at the window boundary. A job can remain unpublished while it waits."""
     seconds: dict[str, float] = {}
@@ -531,7 +626,8 @@ def full_send(events, after, now):
             rounds[reason] = rounds.get(reason, 0) + 1
         if ws := _tok(e.get("ws_h")):
             ages[ws] = _num(e.get("publication_age"))
-    return {"workspaces": len(ages), "elapsed_secs": sum(seconds.values()), "seconds": seconds, "unpublished_secs": unpublished,
+    return {"assignments": _assignments(events, after, now), "fleet": _infrastructure(events, after, now),
+            "workspaces": len(ages), "elapsed_secs": sum(seconds.values()), "seconds": seconds, "unpublished_secs": unpublished,
             "decision_secs": seconds.get("human", 0) + seconds.get("approval", 0),
             "attempts": sum((+attempts).values()), "repeats": sum((+repeats).values()),
             "rounds": rounds, "publication_age_secs": _spread([age for age in ages.values() if age is not None])}
@@ -539,7 +635,7 @@ def full_send(events, after, now):
 
 def compute(after, now=None):
     """The whole bench payload since `after` (epoch seconds). Hashed and enum-like only, like the trail it reads."""
-    now = time.time() if now is None else now
+    now = round(time.time(), 3) if now is None else now  # match the trail timestamp precision
     trail = [e for e in diag.read(after, include_flow=True) if _num(e.get("ts")) is not None]
     events = [e for e in trail if e["ts"] >= after]
     runs, decisions = automation_runs(after), decision_records(after)

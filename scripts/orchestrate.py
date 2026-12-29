@@ -3247,7 +3247,13 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
         if r.get("path"):
             with contextlib.suppress(Exception):
                 if cur := fullsend.member(r["path"], wid=r.get("id")):
-                    fullsend.remove_if_same(r["path"], cur)
+                    iid = (r.get("mr") or {}).get("iid")
+                    result = None
+                    if iid and r.get("project") and r.get("forge"):
+                        result = task_forge_state("mr", r["project"], iid, r["forge"])
+                    if result != "opened":  # a queued merge still belongs to this handoff until the next scan
+                        stamp = fullsend.merge_time(result[1]) if isinstance(result, tuple) and result[0] == "merged" else None
+                        fullsend.remove_if_same(r["path"], cur, merged_ms=stamp, closed=result == "closed")
     # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
     log({"ws": name, "mr": _merge_ref(ref, cmd), "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
         | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),

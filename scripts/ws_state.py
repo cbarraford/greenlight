@@ -1045,11 +1045,13 @@ def record_flow(card, row, state, now):
         flow.pop("launch_pending", None)
     elif row.get("_flow_launch"):
         flow["launch_pending"] = True
-    flow.update(at=now, state=state)
+    nxt = row.get("next") or {}
+    flow.update(at=now, state=state, ready=nxt.get("step") == "merge" and nxt.get("owner") == "greenlight")
     if before == flow and not reason:
         return False
     card["flow"] = flow
     diag.event("flow", ts=now, ws_h=diag.h(card["ws"]), state=old, to=state, secs=now - at, tail_secs=now - edge,
+               generation_h=diag.h(generation), observed=flow["start"], ready=flow["ready"],
                recovery_h=diag.h((flow.get("recovery") or {}).get("key")), local="unpublished_since" in flow,
                live=state != "done" and (state != "working" or (row.get("agent") or {}).get("state") == "working"),
                unpublished_secs=local_secs, publication_age=now - flow["published"] if "published" in flow else None,

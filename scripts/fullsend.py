@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -247,7 +248,10 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
         _save(data)
         if previous:
             _restore_steward(previous, automatic=False)
-    diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
+    if previous:
+        _membership_event(previous, "replaced" if on else "withdrawn")
+    if on:
+        _membership_event(cur, "on")
     return cur, True
 
 
@@ -289,7 +293,22 @@ def _restore_steward(entry, *, automatic=True):
             ws_state.save(card)
 
 
-def remove_if_same(path, expected):
+def merge_time(value):
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError, OverflowError, OSError):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo:
+                return stamp.timestamp() * 1000
+    return None
+
+
+def _membership_event(entry, outcome, merged_ms=None):
+    diag.event("full_send", did="on" if outcome == "on" else "off", ws_h=diag.h(entry.get("name")),
+               generation_h=diag.h(entry.get("generation") or str(entry.get("since") or "legacy")), enrolled=entry.get("since"), result=outcome,
+               merged=merged_ms / 1000 if isinstance(merged_ms, int | float) else None)
+
+
+def remove_if_same(path, expected, *, merged_ms=None, closed=False):
     """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
     if not expected:
         return False
@@ -301,7 +320,7 @@ def remove_if_same(path, expected):
         del data["members"][key]
         _save(data)
         _restore_steward(expected)
-    diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
+    _membership_event(expected, "closed" if closed else "removed", merged_ms)
     return True
 
 
@@ -373,7 +392,10 @@ def prune(rows):
             for entry in removed:
                 _restore_steward(entry)
     for k, entry in zip(gone, removed):
-        diag.event("full_send", did="off", ws_h=diag.h(entry.get("name") or k))
+        row = by_path.get(k) or {}
+        mr = (row.get("mr") or {}) if _same(entry, row.get("id"), _branch(row)) else {}
+        merged_ms = merge_time(mr.get("merged_at")) if mr.get("state") == "merged" else None
+        _membership_event(entry, mr["state"] if mr.get("state") in ("merged", "closed") else "removed", merged_ms)
     return gone
 
 

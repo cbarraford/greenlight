@@ -338,7 +338,9 @@ def test_end_handoff_closes_work_even_if_steward_stays_on(home, monkeypatch, end
     saved = ws_state.load("one")
     assert saved["steward"] and saved["flow"]["state"] == "done"
     assert saved["flow"]["seconds"] == {"working": 75}
-    assert bench.compute(0, now=1200)["full_send"]["elapsed_secs"] == 75
+    stats = bench.compute(0, now=1200)["full_send"]
+    assert stats["elapsed_secs"] == 75
+    assert stats["assignments"]["closed"] == int(ending in ("closed", "replaced"))
 
 
 def test_full_send_agent_completion_excludes_waiting_and_stale_dispatch(home, monkeypatch):
@@ -656,3 +658,109 @@ def test_bench_skips_lone_surrogate_in_decision_repo_or_step(home):
     )
     out2 = bench.compute(0, now=t + 200)
     assert [r["harness"] for r in out2["outcomes"]["by_harness"]] == ["unknown"]
+
+
+def test_merge_latency_by_handoff(home, monkeypatch):
+    row = {"id": "wt", "path": str(home), "name": "one", "card": "one",
+           "mr": {"iid": 5, "state": "merged", "merged_at": "1970-01-01T00:02:00Z"}}
+    monkeypatch.setattr(time, "time", lambda: 90)
+    fullsend.set_member(str(home), "one", "one", True)
+    fullsend.set_member(str(home), "one", "one", False)
+    monkeypatch.setattr(time, "time", lambda: 100)
+    member, _ = fullsend.set_member(str(home), "one", "one", True)
+    diag.event("flow", generation_h=diag.h(member["generation"]), ts=115, ready=True, observed=105)
+    monkeypatch.setattr(time, "time", lambda: 130)
+    fullsend.prune([row])
+    fullsend.set_member(str(home), "one", "one", True)
+    row["mr"].pop("merged_at")
+    fullsend.prune([row])
+    fullsend.set_member(str(home), "one", "one", True)
+    stats = bench.compute(80, now=150)["full_send"]["assignments"]
+    assert stats["withdrawn"] == stats["missing_evidence"] == stats["merged"] == 1
+    assert stats["enrollment_to_merge_secs"]["p90"] == stats["open_age_secs"]["p50"] == 20
+    assert stats["observed_to_merge_secs"]["p50"] == 15
+    assert stats["ready_to_merge_secs"]["p50"] == 5
+
+
+def test_concurrent_tryouts():
+    job = {"kind": "tryout", "op": "run", "secs": 10, "wait_secs": 4}
+    gate = {"kind": "local_gate", "tree_h": "a", "name_h": "b", "cached": False, "secs": 2, "ts": 7}
+    stats = bench.full_send([dict(job, ts=10), dict(job, ts=13), gate, gate, dict(gate, cached=True)], 0, 15)["fleet"]
+    assert stats["tryout_wall_secs"] == 13
+    assert stats["queue_secs"]["p50"] == 4 and stats["non_queue_secs"]["p50"] == 6
+    assert stats["repeated_local_gates"] == 1
+
+
+def test_cleanup_merge_and_flow_before_window(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10)
+    entry, _ = fullsend.set_member(str(home), "example", "example", True)
+    row = {"_fs_generation": entry["generation"], "mr": {"iid": 2}}
+    card = ws_state.blank("example")
+    for at in (20, 30):
+        ws_state.record_flow(card, dict(row, _flow_launch="verify"), "working", at)
+    ws_state.record_flow(card, dict(row, next={"step": "merge", "owner": "me"}), "other", 35)
+    ws_state.record_flow(card, row, "other", 36)
+    ws_state.record_flow(card, dict(row, next={"step": "merge", "owner": "greenlight"}), "other", 36)
+    ws_state.save(card)
+    assert bench.compute(25, now=40)["full_send"]["assignments"]["open_age_secs"]["p50"] == 30
+    monkeypatch.setattr(time, "time", lambda: 60)
+    assert fullsend.remove_if_same(str(home), entry, merged_ms=50000)
+    stats = bench.compute(25, now=70)["full_send"]["assignments"]
+    assert stats["verify_retries"]["p50"] == 1 and stats["single_verify_merges"] == 0
+    assert stats["observed_to_merge_secs"]["p50"] == 30 and stats["ready_to_merge_secs"]["p50"] == 14
+    assert stats["merged"] == 1 and stats["merges_per_hour"] == 80
+
+
+def test_repeated_gate_emission(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100.9999)
+    import local_gates
+    monkeypatch.setattr(local_gates, "tracked_tree", lambda _: "clean")
+    gate = {"name": "unit", "cmd": "true", "timeout": 5}
+    for base in ("a", "a", "b"):
+        local_gates.run_gate(gate, home, "tree", "push", base, None)
+    diag.event("audit", op="gate", secs=4)
+    stats = bench.compute(0)["full_send"]["fleet"]
+    assert stats["repeated_local_gates"] == 1 and stats["audit_gate_secs"]["p95"] == 4
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_auto_merge_waits_for_forge_timestamp(home, monkeypatch, queued):
+    monkeypatch.setattr(time, "time", lambda: 100)
+    fullsend.set_member(str(home), "one", "one", True, wid="wt")
+    row = {"path": str(home), "id": "wt", "project": "demo", "forge": "github", "mr": {"iid": 2}, "next": {"step": "merge"}}
+    monkeypatch.setattr(time, "time", lambda: 150)
+    monkeypatch.setattr(orchestrate, "guard_merge", lambda _, cmd, *_args: (cmd, None))
+    monkeypatch.setattr(orchestrate, "run_cmd", lambda _: (True, "ok"))
+    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda *_, **kw: None)
+    monkeypatch.setattr(orchestrate.greenlight, "note", lambda *_: None)
+    monkeypatch.setattr(orchestrate.greenlight, "run", lambda *_, **kw: '{"state":"open"}' if queued else '{"merged_at":"1970-01-01T00:02:00Z"}')
+    orchestrate._act_cmd(row, "one", {"cmd": ["gh", "pr", "merge", "2"], "action": "merge"}, "one", "#2", {}, [])
+    if queued:
+        assert fullsend.member(str(home))
+        row["mr"].update(state="merged", merged_at="1970-01-01T00:02:00Z")
+        assert fullsend.prune([row])
+    assert bench.compute(0, now=160)["full_send"]["assignments"]["enrollment_to_merge_secs"]["p50"] == 20
+
+
+def test_rounded_slot_wait():
+    job = {"kind": "tryout", "ts": 4, "op": "run", "secs": 1.98, "wait_secs": 2}
+    assert bench.full_send([job], 0, 5)["fleet"]["non_queue_secs"]["p50"] == 0
+
+
+def test_incomplete_gate_identity():
+    event = {"kind": "local_gate", "ts": 1, "cached": False, "secs": 1, "tree_h": WS1}
+    assert bench.full_send([event, event], 0, 2)["fleet"]["repeated_local_gates"] == 0
+
+
+def test_cleanup_closed(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 100)
+    import cleanup
+    entry, _ = fullsend.set_member(str(home), "one", "one", True)
+    monkeypatch.setattr(cleanup, "_has_real_dirty", lambda *_, **kw: False)
+    monkeypatch.setattr(cleanup, "in_use", lambda *_: False)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *_, **kw: None)
+    wt = {"path": str(home), "agents": []}
+    cleanup._evaluate_removable(wt, None, str(home), set(), [{"state": "closed"}], "closed")
+    assert fullsend.remove_if_same(str(home), entry, closed=wt["closed"])
+    stats = bench.compute(0)["full_send"]["assignments"]
+    assert stats["closed"] == 1 and stats["missing_evidence"] == 0
