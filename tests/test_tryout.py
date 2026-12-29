@@ -510,7 +510,7 @@ def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolate
         with mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
             assert run("free")["ok"]
     waits = [c.kwargs["wait_secs"] for c in acquire.call_args_list]
-    assert waits == [600, 34200] and waits[1] > tryout.GATE_SECS["test-ios"]
+    assert waits == [600, 12600] and waits[1] > tryout.GATE_SECS["test-ios"]
 
 
 def test_verify_grade_edges_png_filters_and_cli(isolated_env, tmp_path, capsys):
@@ -1408,29 +1408,58 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
     assert limits(["typecheck"], {}) == (None, 1200)
-    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 46500)  # iOS queue cap + gate
-    assert limits(["test-ios", "test-ui"], {}) == (None, 48300)  # the iPhone pool is counted once
+    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 17700)  # iOS queue cap + gate
+    assert limits(["test-ios", "test-ui"], {}) == (None, 19500)  # the iPhone pool is counted once
     assert limits(["bughunt-fuzz"], {}) == (None, 4500)
-    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 12342)
-    assert limits(["test-ios"], {"split_pools": False}) == (None, 12300)
+    assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 5142)
+    assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
     assert limits(["test-ios"], {}, 40) == (10, 40)
 
 
 def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
-    """Its 107 UI tests take about two hours on the test Mac, and the gate must outlast ios.py's own limit."""
-    import ios
-
+    """Its 13 UI tests take about eight minutes on an idle Mac, before the build."""
     _, _, tryout, *_ = isolated_env
     given = {}
     with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
         for g in ("test-ios", "typecheck"):
             tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
-        assert given == {"test-ios": 11100, "typecheck": None}  # None: the runner's own 600
-        assert given["test-ios"] >= ios.SUITE_SECS + 300
+        assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
         assert given["test-ios"] == 40
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
     assert 1 <= given["test-ios"] <= 40
+
+
+def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    given = []
+
+    def gate(name, **kw):
+        with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **k: given.append(k.get("timeout")) or {"name": g, "ok": True}):
+            tryout._invoke_gate(tmp_path, name, [], None, None, **kw)
+        return given[-1]
+
+    def says(limits):
+        (tmp_path / ".greenlight-tryout.json").write_text(json.dumps({"gate_secs": limits}))
+
+    says({"test-ios": 11100})
+    assert [gate("test-ios"), gate("typecheck"), gate("test-ios", gate_timeout=40)] == [11100, None, 40]
+    with mock.patch.object(tryout, "_run_remote_tryout") as remote:
+        tryout._execute_pending_gates("mini", tmp_path, tmp_path, ["test-ios"], "full", "remote", tryout.load_config(tmp_path), ["test-ios"], False, False, True)
+    assert remote.call_args.kwargs["ssh_timeout"] == 1200 + 11100 + 3 * (11100 + 300)
+    with mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)), \
+            mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+        tryout.exec_local(tmp_path, tmp_path / "out", ["test-ios"], "ios", tmp_path / "locks", min_free_gb=0, split_pools=True)
+    assert [c.kwargs["wait_secs"] for c in acquire.call_args_list] == [3 * (11100 + 300)]
+    says({"test-ios": 60, "typecheck": 30})  # never less than what every checkout gets
+    assert [gate("test-ios"), gate("typecheck")] == [3900, 600]
+    says({"test-ios": 10**9})
+    assert gate("test-ios") == tryout.MAX_GATE_SECS
+    for bad in ("soon", None, True, 1.5):
+        says({"test-ios": bad})
+        assert gate("test-ios") == 3900
+    says(["test-ios"])
+    assert gate("test-ios") == 3900
 
 
 def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, monkeypatch, capsys):

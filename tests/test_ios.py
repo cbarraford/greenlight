@@ -139,25 +139,56 @@ def test_this_repos_iphone_app_says_its_bundle_id():
     assert f"GL_BUNDLE_ID = {said}\n" in (app / "Config/App.xcconfig").read_text()
 
 
-def test_a_ui_suite_gets_three_hours_and_a_stuck_test_its_own_limit(gl_home, tmp_path, monkeypatch):
+def test_a_ui_suite_gets_an_hour(gl_home, tmp_path, monkeypatch):
     (tmp_path / "App.xcodeproj").mkdir()
     limits = {}
     monkeypatch.setattr(ios.sys, "platform", "darwin")
     monkeypatch.setattr(ios, "ensure_simulator", lambda *_, **__: {"udid": "U"})
-    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: limits.update({argv[-1]: timeout, "argv": argv}) or _cp(argv))
+    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: limits.update({argv[-1]: timeout}) or _cp(argv))
     ios.test_app(tmp_path, scheme="App")
-    assert limits["test"] == 10800 and "-test-timeouts-enabled" not in limits["argv"]
-    assert ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", "--each-test-secs", "1200", "--json"]) in (0, 1)
-    assert " ".join(limits["argv"]).endswith("-test-timeouts-enabled YES -default-test-execution-time-allowance 1200 "
-                                             "-maximum-test-execution-time-allowance 1200 test")
+    assert limits["test"] == 3600
 
 
-def test_the_whole_iphone_suite_fits_its_limit():
-    """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac."""
-    ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
-    tests = sum(len(re.findall(r"^    func test\w+\(\)", f.read_text(), re.M)) for f in ui.glob("*.swift"))
+def test_a_suite_can_ask_for_longer_and_for_a_limit_on_each_test(gl_home, tmp_path, monkeypatch):
+    (tmp_path / "App.xcodeproj").mkdir()
+    ran = []
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    monkeypatch.setattr(ios, "ensure_simulator", lambda *_, **__: {"udid": "U"})
+    monkeypatch.setattr(ios, "_run", lambda argv, timeout=300, **_: ran.append((argv, timeout)) or _cp(argv))
+    def test(*more):
+        ran.clear()
+        ios.main(["test", "--cwd", str(tmp_path), "--scheme", "App", *more, "--json"])
+        return next((" ".join(argv), secs) for argv, secs in ran if argv[-1] == "test")
+    argv, secs = test()
+    assert secs == 3600 and "-test-timeouts-enabled" not in argv
+    argv, secs = test("--each-test-secs", "1200", "--suite-secs", "10800")
+    assert secs == 10800 and argv.endswith("-test-timeouts-enabled YES -default-test-execution-time-allowance 1200 "
+                                           "-maximum-test-execution-time-allowance 1200 test")
+    with pytest.raises(ValueError, match="suite-secs"):
+        ios.test_app(tmp_path, scheme="App", suite_secs=0)
+
+
+def test_the_whole_iphone_suite_fits_its_limits():
+    """A UI test takes 63 s on the test Mac (the median), and the limit leaves half as much again for the build and a busy Mac.
+    The gate must outlast it, or a stuck run leaves no log."""
+    import ios_fixture
+    import tryout
+    repo = Path(__file__).resolve().parent.parent
+    tests = sum(len(re.findall(r"^    func test\w+\(\)", f.read_text(), re.M)) for f in (repo / "ios/GreenlightUITests").glob("*.swift"))
     assert tests, "no test found: has their form changed?"
-    assert tests * 90 <= ios.SUITE_SECS, "raise SUITE_SECS (scripts/ios.py) and GATE_SECS (scripts/tryout.py), or drop tests"
+    assert tests * 90 <= ios_fixture.SUITE_SECS, "raise SUITE_SECS (tests/ios_fixture.py) and gate_secs (.greenlight-tryout.json), or drop tests"
+    asked = json.loads((repo / ".greenlight-tryout.json").read_text())
+    assert tryout.gate_secs(asked, "test-ios") == asked["gate_secs"]["test-ios"] >= ios_fixture.SUITE_SECS + 300
+
+
+def test_a_remote_mac_gets_the_suites_limits_too(gl_home, tmp_path, monkeypatch):
+    import ios_bridge
+    seen = []
+    monkeypatch.setattr(ios.sys, "platform", "linux")
+    monkeypatch.setattr(ios_bridge, "run_remote", lambda _host, _p, args, **_kw: seen.append(args) or {"ok": True})
+    ios.test_app(tmp_path, mac_host="builder-mac")
+    ios.test_app(tmp_path, mac_host="builder-mac", each_test_secs=60, suite_secs=7200)
+    assert seen == [["test"], ["test", "--each-test-secs", "60", "--suite-secs", "7200"]]
 
 
 def test_only_the_push_tests_restart_springboard():
@@ -702,8 +733,7 @@ def test_ios_error_branches_and_remote_delegation(gl_home, tmp_path, monkeypatch
     seen = []
     monkeypatch.setattr(ios_bridge, "run_remote", lambda host, p, args, **_kw: seen.append((host, args)) or {"ok": True, "bridge": host})
     assert ios.build_app(ws)["bridge"] == "builder-mac"
-    assert ios.test_app(ws, each_test_secs=60)["bridge"] == "builder-mac"
-    assert seen[-1][1][-2:] == ["--each-test-secs", "60"]
+    assert ios.test_app(ws)["bridge"] == "builder-mac"
     assert ios.run_app(ws)["bridge"] == "builder-mac"
     assert ios.snap_matrix(ws)["bridge"] == "builder-mac"
     assert ios.list_devices(ws_path=ws)["bridge"] == "builder-mac"

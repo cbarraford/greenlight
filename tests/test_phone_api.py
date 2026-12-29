@@ -1148,7 +1148,7 @@ def test_ios_fixture_survives_any_trouble_with_the_shots(tmp_path, xcrun, said):
 def test_ios_fixture_gives_one_stuck_test_its_own_limit(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py"], cwd=co, env=env, capture_output=True, check=False)
-    assert "--each-test-secs 1200" in (tmp_path / "argv").read_text()
+    assert "--each-test-secs 1200 --suite-secs 10800" in (tmp_path / "argv").read_text()
 
 
 def test_ios_fixture_gives_each_simulator_its_own_hosts(tmp_path):

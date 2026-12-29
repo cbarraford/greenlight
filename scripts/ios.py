@@ -43,7 +43,7 @@ import diag  # noqa: E402
 DEFAULT_DEVICE = "iPhone 16"
 DEFAULT_MIN_IOS = "17.0"
 MIN_DISK_GB = 20.0
-SUITE_SECS = 3 * 3600  # one xcodebuild test run: the iPhone app's 107 UI tests take about two hours on a small Mac
+SUITE_SECS = 3600  # one xcodebuild test run; a longer suite asks for more with --suite-secs
 SIM_PREFIX = "gl-"
 BASE_SIM_PREFIX = "Greenlight-Base-"
 SKIP_DIRS = frozenset({".git", "DerivedData", ".build", "Pods", "node_modules", ".swiftpm", "Carthage"})
@@ -1360,17 +1360,21 @@ def test_app(
     only: str = "",
     mac_host: str = "",
     each_test_secs: int = 0,
+    suite_secs: int = SUITE_SECS,
     workers: int = 1,
 ) -> dict[str, Any]:
     """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
     if workers < 1:
         raise ValueError("--workers must be at least 1")
+    if suite_secs < 1:
+        raise ValueError("--suite-secs must be at least 1")
     extra = [
         *(["--scheme", scheme] if scheme else []),
         *(["--device", device] if device else []),
         *(["--test-plan", test_plan] if test_plan else []),
         *(["--only", only] if only else []),
         *(["--each-test-secs", str(each_test_secs)] if each_test_secs else []),
+        *(["--suite-secs", str(suite_secs)] if suite_secs != SUITE_SECS else []),
         *(["--workers", str(workers)] if workers > 1 else []),
     ]
     if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra):
@@ -1398,7 +1402,7 @@ def test_app(
             argv.extend(["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", str(workers)])
         argv.append("test")
         t0 = time.monotonic()
-        p = _run(argv, cwd=root, timeout=SUITE_SECS)
+        p = _run(argv, cwd=root, timeout=suite_secs)
         secs = round(time.monotonic() - t0, 2)
         combined = p.stdout + ("\n" + p.stderr if p.stderr else "")
         build_info = parse_xcodebuild_output(combined)
@@ -2029,6 +2033,7 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument("--launch-arg", action="append", default=[])
         if name == "test":
             p.add_argument("--each-test-secs", type=int, default=0)
+            p.add_argument("--suite-secs", type=int, default=SUITE_SECS)
             p.add_argument("--workers", type=int, default=1)
         p.add_argument("--json", action="store_true")
 
@@ -2045,7 +2050,7 @@ def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
         "bootstrap": lambda: bootstrap_worktree(a.path, force=a.force),
         "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac),
         "build": lambda: build_app(a.cwd, scheme=a.scheme, device=a.device, configuration=a.configuration, mac_host=a.mac),
-        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac, each_test_secs=a.each_test_secs, workers=a.workers),
+        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers),
         "run": lambda: run_app(a.cwd, scheme=a.scheme, device=a.device, launch_args=a.launch_arg, mac_host=a.mac),
         "ui": lambda: ui_action(a.subcmd, a.cwd, {k: getattr(a, k) for k in ui_keys}, mac_host=a.mac),
         "snap": lambda: snap_matrix(a.cwd, variants=a.variants.split(","), name=a.name, out_dir=a.out, status_bar=not a.no_status_bar, mac_host=a.mac),

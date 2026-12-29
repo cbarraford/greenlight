@@ -82,9 +82,10 @@ GATE_CMDS: dict[str, list[str]] = {
 }
 DEFAULT_GATE_SECS = 600
 GATE_SECS = {
-    "test-ios": 3 * 3600 + 300,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
+    "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
     "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
 }
+MAX_GATE_SECS = 4 * 3600  # the most a checkout can ask for one gate
 IOS_WAIT_SECS = (GATE_SECS["test-ios"] + 300) * 3  # up to three whole suites (and their cleanup) ahead in its queue
 UITEST_BUILD_SECS = 600
 UITEST_START_SECS = 180
@@ -210,6 +211,21 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
     if os.environ.get("GREENLIGHT_TRYOUT_HOST"):
         cfg["host"] = os.environ["GREENLIGHT_TRYOUT_HOST"].strip()
     return cfg
+
+
+def gate_secs(cfg: dict[str, Any], gate: str) -> int:
+    """A gate's own limit (0: the runner's default). A checkout whose suite needs longer says so in its .greenlight-tryout.json:
+    {"gate_secs": {"test-ios": 11100}}. It can't ask for less than the default, nor for more than MAX_GATE_SECS."""
+    asked, default = cfg.get("gate_secs"), GATE_SECS.get(gate, 0)
+    secs = asked.get(gate) if isinstance(asked, dict) else None
+    if not isinstance(secs, int) or isinstance(secs, bool):
+        return default
+    return max(default or DEFAULT_GATE_SECS, min(secs, MAX_GATE_SECS))
+
+
+def ios_wait_secs(cfg: dict[str, Any]) -> int:
+    """Up to three whole suites (and their cleanup) ahead in its queue, each as long as this checkout's."""
+    return max(IOS_WAIT_SECS, (gate_secs(cfg, "test-ios") + 300) * 3)
 
 
 def workspace_slug(ws_path: str | Path) -> str:
@@ -976,7 +992,7 @@ def _remaining_timeout(deadline: float | None, default_to: int | None) -> int | 
 def _invoke_gate(cwd: Path, g: str, argv: list[str], cancel_event: threading.Event | None,
                  extra_env: dict[str, str] | None, gate_timeout: int | None = None,
                  deadline: float | None = None) -> dict[str, Any]:
-    eff_to = _remaining_timeout(deadline, gate_timeout or GATE_SECS.get(g))
+    eff_to = _remaining_timeout(deadline, gate_timeout or gate_secs(load_config(cwd), g) or None)
     if eff_to is not None and eff_to <= 0:
         return {"name": g, "ok": False, "rc": 124, "secs": 0.0, "timed_out": True, "budget_clipped": True, "detail": "skipped (budget exceeded)"}
     kw: dict[str, Any] = {}
@@ -1275,7 +1291,7 @@ def exec_local(
         return {"ok": False, "error": f"insufficient disk space on {runner_label}: {free_gb} GB free < {min_free_gb} GB"}
 
     gui_wait = GUI_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
-    ios_wait = IOS_WAIT_SECS if slot_wait_secs is None else slot_wait_secs
+    ios_wait = ios_wait_secs(load_config(cwd)) if slot_wait_secs is None else slot_wait_secs
     if slot_wait_secs is None:
         slot_wait_secs = DEFAULT_SLOT_WAIT_SECS
     gate_list = list(gates)
@@ -2174,9 +2190,9 @@ def _execute_pending_gates(
     eff_budget = _finite_budget(budget_secs)
     slot_wait = min(15, max(1, int(eff_budget // 4))) if eff_budget is not None else cfg_wait
     gate_to = max(10, int(eff_budget)) if eff_budget is not None else None
-    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(GATE_SECS.get(g, 0) for g in pending)
+    ssh_to = max(15, int(eff_budget)) if eff_budget is not None else 1200 + sum(gate_secs(cfg, g) for g in pending)
     if eff_budget is None and split_pools and IOS_REMOTE_GATES.intersection(pending):
-        ssh_to += slot_wait or IOS_WAIT_SECS  # its own pool's wait
+        ssh_to += slot_wait or ios_wait_secs(cfg)  # its own pool's wait
     if eff_budget is None and (want_screenshots or want_fuzz or GUI_REMOTE_GATES.intersection(pending)):
         # Flat runs acquire host capacity before the desktop. Split runs may queue in two other pools.
         cpu_pool = bool(CPU_REMOTE_GATES.intersection(pending))
