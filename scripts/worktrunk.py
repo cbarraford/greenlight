@@ -156,14 +156,14 @@ def _default_base(repo):
 
 def fork_base(repo):
     """(base, warning). base: the base remote's default branch on a fork clone, where wt would start from origin's stale copy;
-    else None, wt's own choice. warning: "" unless that remote couldn't be asked, so the branch may start behind it."""
+    else None, wt's own choice. warning: "" unless that remote didn't answer, so base is what was fetched before."""
     if (remote := ade_common.base_remote_name(repo)) == "origin":
         return None, ""
-    fresh = ade_common.learn_base_head(repo)
-    ref = _default_base(repo) or ""
-    base = (ade_common.git(repo, "rev-parse", "--abbrev-ref", ref) or ref) if ref.startswith(f"{remote}/") else None
-    return base, "" if fresh else (f"Couldn't get the latest default branch from {remote}, so the workspace starts from "
-                                   + (f"{base} as last fetched" if base else "your fork's copy") + " and may be behind")
+    if base := ade_common.learn_base_head(repo):
+        return base, ""
+    ref = _default_base(repo) or "HEAD"  # never None: create() would ask again
+    base = ade_common.git(repo, "rev-parse", "--abbrev-ref", ref) or ref
+    return base, f"Couldn't get the latest default branch from {remote}, so the workspace starts from {base} as it was here and may be behind"
 
 
 def create(repo, branch, base=None):

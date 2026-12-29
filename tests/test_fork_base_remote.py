@@ -278,14 +278,62 @@ def test_a_new_workspace_offline_says_it_may_be_behind(fork, new_ws, monkeypatch
     monkeypatch.setenv("GIT_SSH_COMMAND", "false")
     head, out = new_ws("offline")
     assert head == _git(main, "rev-parse", "upstream/main")
-    assert "from upstream" in out["warn"] and "upstream/main as last fetched and may be behind" in out["warn"]
+    assert "from upstream" in out["warn"] and "starts from upstream/main as it was here and may be behind" in out["warn"]
     assert "warn" not in new_ws("named", base="origin/main")[1]  # the base was the user's own: nothing to ask
+
+
+def test_a_new_workspace_offline_with_upstream_never_fetched_asks_once(fork, tmp_path, new_ws, monkeypatch):
+    main, asked = fork["main"], tmp_path / "asked"
+    for ref in _git(main, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream").splitlines():
+        _git(main, "update-ref", "--no-deref", "-d", ref)
+    monkeypatch.setenv("GIT_SSH_COMMAND", f"echo asked >> '{asked}'; false")
+    head, out = new_ws("offline")
+    assert head == _git(main, "rev-parse", "origin/main") and "starts from origin/main as it was here" in out["warn"]
+    assert asked.read_text() == "asked\n"
+
+
+def test_refreshing_upstream_moves_only_its_own_refs(fork, tmp_path, new_ws):
+    main, up = fork["main"], fork["upstream_bare"]
+    old = _git(main, "rev-parse", "upstream/main")
+    want = _commit(up, tmp_path / "up", old, "refs/heads/main", "later.txt")
+    _git(up, "tag", "upstream/HEAD", old)  # following it would make the base ambiguous
+    _git(main, "branch", "mine", "feat")
+    _git(main, "config", "--add", "remote.upstream.fetch", "+refs/heads/main:refs/heads/mine")
+    head, out = new_ws("tidy")
+    assert head == want == _git(main, "rev-parse", "refs/remotes/upstream/main") and "warn" not in out
+    assert _git(main, "rev-parse", "mine") == _git(main, "rev-parse", "feat") and not _git(main, "tag")
+
+
+def test_upstreams_answer_wins_over_refs_that_cant_be_moved(fork, tmp_path, new_ws):
+    main, up = fork["main"], fork["upstream_bare"]
+    old = _git(main, "rev-parse", "upstream/main")
+    want = _commit(up, tmp_path / "up", old, "refs/heads/develop", "dev.txt")
+    _git(up, "symbolic-ref", "HEAD", "refs/heads/develop")
+    lock = main / ".git" / "refs" / "remotes" / "upstream" / "HEAD.lock"
+    lock.touch()  # another git is writing upstream/HEAD
+    head, out = new_ws("locked")
+    assert head == want and "warn" not in out
+    lock.unlink()
+    _git(up, "branch", "-m", "main", "main/v2")  # the stale upstream/main is in the way of upstream/main/v2
+    want = _commit(up, tmp_path / "up", old, "refs/heads/main/v2", "v2.txt")
+    _git(up, "symbolic-ref", "HEAD", "refs/heads/main/v2")
+    head, out = new_ws("nested")
+    assert head == want and "warn" not in out and _git(main, "rev-parse", "upstream/main") == old
+
+
+def test_a_default_branch_named_head_moves_nothing(fork, tmp_path):
+    main, up = fork["main"], fork["upstream_bare"]
+    old = _git(main, "rev-parse", "upstream/main")
+    _commit(up, tmp_path / "up", old, "refs/heads/HEAD", "odd.txt")
+    _git(up, "symbolic-ref", "HEAD", "refs/heads/HEAD")
+    assert worktrunk.fork_base(str(main))[1]
+    assert _git(main, "rev-parse", "upstream/main") == _git(main, "rev-parse", "upstream/HEAD") == old
 
 
 def test_a_clone_that_is_no_fork_asks_no_remote(plain):
     with mock.patch.object(ade_common.subprocess, "run", side_effect=AssertionError("asked")):
         assert worktrunk.fork_base(str(plain["main"])) == (None, "")
-        assert ade_common.learn_base_head(str(plain["main"]))
+        assert not ade_common.learn_base_head(str(plain["main"]))
 
 
 # ---- Full send recovery and pre-bake ----

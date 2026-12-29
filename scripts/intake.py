@@ -524,8 +524,7 @@ def create_ws(c):
     """A worktree for the issue on a fresh `issue-<id>-<slug>` branch off the base remote's default branch, goal set, no agent."""
     path = c["ade"]["path"]
     adopt.git(path, "fetch", greenlight.ade_common.base_remote_name(path))
-    greenlight.ade_common.learn_base_head(path)
-    base = default_base(path)
+    base = greenlight.ade_common.learn_base_head(path) or default_base(path)
     create_name, restore_sha = adopt._prepare_branch(path, c["name"], base)
     try:
         res = greenlight.orca("worktree", "create", "--name", create_name, "--repo", c["ade"]["id"], "--base-branch", base,
