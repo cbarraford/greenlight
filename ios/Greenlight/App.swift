@@ -35,6 +35,8 @@ import SwiftUI
 
     static let still = argument("still") != nil  // nothing moves: XCTest waits for each animation to end
 
+    static let runwayDefaults: UserDefaults? = argument("vault").flatMap { UserDefaults(suiteName: "test-runway-" + $0) }
+
     private static func makeStore() -> Store {
         #if DEBUG && targetEnvironment(simulator)
         if argument("fresh") != nil {  // the notification tests need the one the widget and Notify read
@@ -59,7 +61,7 @@ enum Screen: Hashable {
     case space(Place), terminal(Place)
 }
 
-enum Floor: Hashable { case loft, center, chief }
+enum Floor: Hashable { case loft, runway, center, chief }
 
 /// A pairing to confirm: from a link, or empty to type one in.
 struct PairRequest: Identifiable {
@@ -72,6 +74,7 @@ struct Root: View {
     @Environment(\.scenePhase) private var phase
     let push: Push
     @State private var loft: [Screen] = []
+    @State private var runway: [Screen] = []
     @State private var center: [Screen] = []
     @State private var pairing: PairRequest?
     @AppStorage(Chief.chosenKey) private var chiefHost = ""
@@ -82,6 +85,7 @@ struct Root: View {
         TabView(selection: $store.floor) {
             Tab(value: Floor.loft) { stack($loft) { Loft(path: $loft) { pairing = PairRequest() } } } label: { name("Loft", "bolt") }
                 .badge(store.asked.count)
+            Tab(value: Floor.runway) { stack($runway) { Runway(path: $runway) { pairing = PairRequest() } } } label: { name("Runway", "ci") }
             Tab(value: Floor.center) { stack($center) { Center(path: $center) { pairing = PairRequest() } } } label: { name("Center", "hex") }
             Tab(value: Floor.chief) { NavigationStack { Chief { pairing = PairRequest() } } } label: { name("Chief", "chat") }
         }

@@ -21,13 +21,13 @@ final class LocalHTTP: @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [Req] = []
     private let board: Bool
-    private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp
+    private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp, runway: @Sendable (Req) -> Resp
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var requests: [Req] { lock.withLock { _requests } }
 
-    /// loft: what it says of its goals. `board`: it has a Center, and `handler` answers for it too. Most of these hosts only have questions.
-    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, board: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
-        (self.board, self.handler, self.loft) = (board, handler, loft)
+    /// loft/runway: what it says of its goals and Runway. `board`: it has a Center, and `handler` answers for it too. Most of these hosts only have questions.
+    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, runway: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, board: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
+        (self.board, self.handler, self.loft, self.runway) = (board, handler, loft, runway)
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(s >= 0)
         var one: Int32 = 1
@@ -94,7 +94,7 @@ final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
+        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/runway" ? runway(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
         if resp.status == 0 { return }  // the connection ends with no answer
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
@@ -1691,5 +1691,445 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         try await first.value
         #expect(!gate.timedOut)
         #expect(!store.pairing && store.hosts.count == 1)
+    }
+}
+
+@Suite struct RunwayTests {
+    private func trackJSON(
+        id: String, pr: Int? = nil, ref: String = "", title: String = "Change",
+        kind: String = "track", say: String = "Being reviewed", waiting: Bool = false,
+        stage: String = "Review", pos: Double = 0.3, back: Bool = false,
+        at: Double = 1000, since: Double = 500, askedAt: Double = 0, moves: String = "[]"
+    ) -> String {
+        let prVal = pr.map(String.init) ?? "null"
+        return """
+        {"id":"\(id)","workspace":"ws-\(id)","pr":\(prVal),"ref":"\(ref)","title":"\(title)","kind":"\(kind)","say":"\(say)","waiting":\(waiting),"stage":"\(stage)","pos":\(pos),"back":\(back),"at":\(at),"since":\(since),"asked_at":\(askedAt),"moves":\(moves)}
+        """
+    }
+
+    private func mergedJSON(
+        id: String, pr: Int = 1, ref: String = "#1", title: String = "Merged",
+        at: Double = 1000, checked: Int = 7, part: Int = 0, of: Int = 7,
+        summary: String = "All checked", proof: String? = nil
+    ) -> String {
+        let proofField = proof.map { #","proof":\#($0)"# } ?? ""
+        return """
+        {"id":"\(id)","pr":\(pr),"ref":"\(ref)","title":"\(title)","at":\(at),"checked":\(checked),"part":\(part),"of":\(of),"summary":"\(summary)"\(proofField)}
+        """
+    }
+
+    private func runwayResp(_ tracks: [String], merged: [String] = []) -> LocalHTTP.Resp {
+        .json(200, #"{"stages":["Build","Review","Check","Try it out","Merge"],"tracks":[\#(tracks.joined(separator: ","))],"merged":[\#(merged.joined(separator: ","))]}"#)
+    }
+
+    @Test func runwayDecodesAndHandlesOlderHostsAndUnknownTokens() throws {
+        let json = """
+        {"stages":["Build","Review","Check","Try it out","Merge"],
+         "tracks":[{"id":"shop #1","workspace":"w1","pr":1,"ref":"#1","title":"One","kind":"future_kind","say":"S","waiting":false,"stage":"Build","pos":1.5,"back":false,"at":100,"since":50,"asked_at":0,"moves":[]}],
+         "merged":[
+           {"id":"shop #2","pr":2,"ref":"#2","title":"With proof","at":200,"checked":1,"part":1,"of":3,"summary":"1 not checked, 1 partly",
+            "proof":[{"name":"Does the job","state":"full"},{"name":"Security","state":"part"},{"name":"Speed","state":"unknown"}]},
+           {"id":"shop #3","pr":3,"ref":"#3","title":"Older host","at":100,"checked":2,"part":1,"of":4,"summary":"1 not checked, 1 partly"},
+           {"id":"shop #4","pr":4,"ref":"#4","title":"Huge of","at":90,"checked":0,"part":0,"of":9223372036854775807,"summary":"No proof recorded"},
+           {"id":"shop #5","pr":5,"ref":"#5","title":"Negative of","at":80,"checked":2,"part":1,"of":-5,"summary":"No proof recorded"}
+         ]}
+        """
+        let page = try JSONDecoder().decode(RunwayPage.self, from: Data(json.utf8))
+        #expect(page.tracks[0].kind == .track)
+        #expect(page.tracks[0].clampedPos == 1.0)
+        #expect(page.merged[0].marks == [.full, .part, .none])
+        #expect(page.merged[1].proof == nil)
+        #expect(page.merged[1].marks == [.full, .full, .part, .none])
+        #expect(page.merged[2].marks.count == RunwayPage.Merged.maxMarks)
+        #expect(page.merged[3].marks.isEmpty)
+    }
+
+    @Test func trackProgressAndVisitWindowMatchTheMacsRules() {
+        let moves = [
+            RunwayPage.Move(at: 100, from: 0.0, to: 0.3),
+            RunwayPage.Move(at: 200, from: 0.3, to: 0.7),
+            RunwayPage.Move(at: 300, from: 0.7, to: 0.5),
+        ]
+        let sentBackTrack = RunwayPage.Track(
+            id: "shop #9", workspace: "w", pr: 9, ref: "#9", title: "T",
+            kind: .track, say: "Being checked", waiting: false, stage: "Check",
+            pos: 0.5, back: true, at: 300, since: 50, asked_at: 0, moves: moves
+        )
+        // Looked at t=250 (when at 0.7): now at 0.5 -> sent back, not moved forward
+        let p250 = sentBackTrack.progress(since: 250)
+        #expect(p250.sentBack && !p250.moved && abs(p250.was - 0.5) < 0.001)
+        // Looked at t=150 (when at 0.3): now at 0.5 -> moved forward from 0.3, not sent back
+        let p150 = sentBackTrack.progress(since: 150)
+        #expect(!p150.sentBack && p150.moved && abs(p150.was - 0.3) < 0.001)
+        // Looked at t=350 (after last move): stationary
+        let p350 = sentBackTrack.progress(since: 350)
+        #expect(!p350.sentBack && !p350.moved && abs(p350.was - 0.5) < 0.001)
+
+        // Waiting dependency is never flagged sent back
+        let waitingTrack = RunwayPage.Track(
+            id: "shop #10", workspace: "w", pr: 10, ref: "#10", title: "W",
+            kind: .track, say: "Waiting on #12 to merge", waiting: true, stage: "Check",
+            pos: 0.5, back: false, at: 300, since: 50, asked_at: 0, moves: moves
+        )
+        #expect(!waitingTrack.progress(since: 250).sentBack)
+
+        // Visit window (RWY_GAP = 900s): online visit, periodic updates while watching, and offline visits never advance `seen`
+        let first = Runway.looked(now: 100_000, seen: 0, since: 0, fresh: true)
+        #expect(first.since == 100_000 - 86_400 && first.seen == 100_000 && first.save)
+        let soon = Runway.looked(now: 100_030, seen: first.seen, since: first.since, fresh: true)
+        #expect(soon.since == first.since && !soon.save)
+        // Watching continuously for 20 minutes updates `seen` every minute so leaving and returning 2m later stays in the same visit.
+        let tick1 = Runway.looked(now: 100_600, seen: first.seen, since: first.since, fresh: true)
+        let tick2 = Runway.looked(now: 101_200, seen: tick1.seen, since: tick1.since, fresh: true)
+        let backSoon = Runway.looked(now: 101_320, seen: tick2.seen, since: tick2.since, fresh: true)
+        #expect(backSoon.since == first.since && tick2.seen == 101_200)
+        // Offline open 20 minutes later does NOT advance `seen`, so reconnecting 30 minutes later still uses `tick2.seen` (101_200).
+        let offline = Runway.looked(now: 102_400, seen: tick2.seen, since: tick2.since, fresh: false)
+        #expect(!offline.save && offline.seen == tick2.seen)
+        let reconnected = Runway.looked(now: 103_400, seen: offline.seen, since: tick2.since, fresh: true)
+        #expect(reconnected.since == tick2.seen && reconnected.seen == 103_400 && reconnected.save)
+
+        // TrackRow elapsed times advance as `now` advances
+        let t1 = TrackRow.statusLine(track: sentBackTrack, sentBack: false, now: Date(timeIntervalSince1970: 600))
+        let t2 = TrackRow.statusLine(track: sentBackTrack, sentBack: false, now: Date(timeIntervalSince1970: 4200))
+        #expect(t1.status == "Being checked, 5m" && t1.had == "9m")
+        #expect(t2.status == "Being checked, 1h" && t2.had == "1h")
+    }
+
+    @Test func mergedDayFormatsOldMergesAsDatesNeverAWeekAgo() {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = .gmt
+        let locale = Locale(identifier: "en_US")
+        let noon = 1_798_027_200.0  // Wednesday 2026-12-23, 12:00 UTC
+        let now = Date(timeIntervalSince1970: noon)
+        #expect(Runway.mergedDay(noon - 3600, now: now, in: utc, locale: locale) == "Today")
+        #expect(Runway.mergedDay(noon - 24 * 3600, now: now, in: utc, locale: locale) == "Yesterday")
+        #expect(Runway.mergedDay(noon - 3 * 86400, now: now, in: utc, locale: locale) == "Sunday")
+        let oldSameYear = Runway.mergedDay(noon - 10 * 86400, now: now, in: utc, locale: locale)
+        #expect(oldSameYear == "Dec 13" && oldSameYear != "A week ago")
+        let oldPrevYear = Runway.mergedDay(noon - 400 * 86400, now: now, in: utc, locale: locale)
+        #expect(oldPrevYear.contains("2025") && oldPrevYear != "A week ago")
+        #expect(Runway.mergedDay(0, now: now, in: utc, locale: locale) == "")
+        #expect(Runway.mergedDay(.nan, now: now, in: utc, locale: locale) == "")
+        #expect(Runway.mergedDay(1e30, now: now, in: utc, locale: locale) == "")
+    }
+
+    @Test @MainActor func runwayParkedAndUndrivenGoalsControlHeadingAndSubtitle() async throws {
+        // 1. A lone parked change needs you and is NOT counted as "Chief has the one change."
+        let parkedSrv = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #22", "needs", driven: 1)]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #22", pr: 22, ref: "#22", title: "Parked", kind: "parked", say: "Parked. Nothing happens until you unpark it")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { parkedSrv.stop() }
+        let s1 = testStore(StubVault(.success([Host(url: parkedSrv.url, name: "studio", token: "t", device: "d")])))
+        await s1.refresh()
+        #expect(Runway.title(s1) == "One change needs you")
+        #expect(Runway.subtitle(tracks: s1.runwayTracks, merged: s1.runwayMerged, goals: s1.goals, since: 1000) == nil)
+        #expect(Runway.matchesTrack(s1.runwayTracks[0], since: 1000, query: "needs you"))
+
+        // 2. Urgent goal without Chief when Chief drives nothing -> heading judges goals (never "Nothing needs you").
+        let undrivenOnly = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #30", "move", driven: 0)]) },
+            runway: { _ in self.runwayResp([]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { undrivenOnly.stop() }
+        let s2 = testStore(StubVault(.success([Host(url: undrivenOnly.url, name: "studio", token: "t", device: "d")])))
+        await s2.refresh()
+        #expect(Runway.title(s2) == "One goal ready for you")
+        #expect(Runway.subtitle(tracks: s2.runwayTracks, merged: s2.runwayMerged, goals: s2.goals, since: 1000) == "Chief isn't driving anything yet.")
+
+        // 3. Calm Chief track + urgent undriven goal -> "Chief needs nothing from you" + count under it.
+        let mixed = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #30", "move", driven: 0), goalJSON("shop #31", "track", driven: 1)]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #31", pr: 31, ref: "#31", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { mixed.stop() }
+        let s3 = testStore(StubVault(.success([Host(url: mixed.url, name: "studio", token: "t", device: "d")])))
+        await s3.refresh()
+        #expect(Runway.title(s3) == "Chief needs nothing from you")
+        #expect(Runway.subtitle(tracks: s3.runwayTracks, merged: s3.runwayMerged, goals: s3.goals, knowsRunway: s3.knowsRunway, since: 1000) == "Chief has the one change. 1 goal without Chief could use a look.")
+
+        // 4. Two-PR stack with 1 calm Chief track and 1 urgent undriven sibling (goal has driven=1, kind=move) -> heading surfaces it.
+        let partialStack = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "move", driven: 1)]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "Part 1", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { partialStack.stop() }
+        let s4 = testStore(StubVault(.success([Host(url: partialStack.url, name: "studio", token: "t", device: "d")])))
+        await s4.refresh()
+        #expect(Runway.title(s4) == "One goal ready for you")
+
+        // 5. Failed /v1/loft never yields "Nothing needs you" (with or without calm tracks).
+        let failedLoftCalm = try LocalHTTP(
+            loft: { _ in .json(500, "{}") },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #9", pr: 9, ref: "#9", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        let failedLoftEmpty = try LocalHTTP(
+            loft: { _ in .json(500, "{}") },
+            runway: { _ in self.runwayResp([]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { failedLoftCalm.stop(); failedLoftEmpty.stop() }
+        let s5 = testStore(StubVault(.success([Host(url: failedLoftCalm.url, name: "studio", token: "t", device: "d")])))
+        await s5.refresh()
+        #expect(Runway.title(s5) == "No questions that it knows of")
+        let s6 = testStore(StubVault(.success([Host(url: failedLoftEmpty.url, name: "studio", token: "t", device: "d")])))
+        await s6.refresh()
+        #expect(Runway.title(s6) == "No questions that it knows of")
+
+        // 6. Delayed /v1/loft while calm /v1/runway already arrived says "Checking your hosts", not "Nothing needs you".
+        let loftGate = AsyncGate()
+        let slowLoft = try LocalHTTP(
+            loft: { _ in loftGate.blockRequest(); return loftJSON([goalJSON("shop #9", "track", driven: 1)]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #9", pr: 9, ref: "#9", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { loftGate.openAll(); slowLoft.stop() }
+        let s7 = testStore(StubVault(.success([Host(url: slowLoft.url, name: "studio", token: "t", device: "d")])))
+        let refreshTask = Task { await s7.refresh() }
+        try await loftGate.waitEntered()
+        for _ in 0..<200 where s7.runwayTracks.isEmpty || s7.unheard { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(Runway.title(s7) == "Checking your hosts")
+        loftGate.open()
+        await refreshTask.value
+        #expect(Runway.title(s7) == "Nothing needs you")
+
+        // 7. Each guard on "Chief isn't driving anything yet." holds on its own:
+        // (a) failed /v1/runway with driven=0 goals -> nil
+        let failedRunwayUndriven = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #40", "track", driven: 0)]) },
+            runway: { _ in .json(404, "{}") }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        // (b) successful empty /v1/runway with driven=1 goal -> nil
+        let emptyRunwayDriven = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #41", "track", driven: 1)]) },
+            runway: { _ in self.runwayResp([]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        // (c) heading never undercounts when more driven goals are ready than ready tracks (1 ready track, 3 ready driven goals)
+        let threeReady = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "move", driven: 1), goalJSON("shop #2", "move", driven: 1), goalJSON("shop #3", "move", driven: 1)]) },
+            runway: { _ in self.runwayResp([
+                self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "A", kind: "move"),
+                self.trackJSON(id: "shop #2", pr: 2, ref: "#2", title: "B", kind: "track"),
+                self.trackJSON(id: "shop #3", pr: 3, ref: "#3", title: "C", kind: "track"),
+            ]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { failedRunwayUndriven.stop(); emptyRunwayDriven.stop(); threeReady.stop() }
+        let s8 = testStore(StubVault(.success([Host(url: failedRunwayUndriven.url, name: "studio", token: "t", device: "d")])))
+        await s8.refresh()
+        #expect(!s8.knowsRunway && Runway.subtitle(tracks: s8.runwayTracks, merged: s8.runwayMerged, goals: s8.goals, knowsRunway: s8.knowsRunway, since: 1000) == nil)
+        let s9 = testStore(StubVault(.success([Host(url: emptyRunwayDriven.url, name: "studio", token: "t", device: "d")])))
+        await s9.refresh()
+        #expect(s9.knowsRunway && Runway.subtitle(tracks: s9.runwayTracks, merged: s9.runwayMerged, goals: s9.goals, knowsRunway: s9.knowsRunway, since: 1000) == nil)
+        let s10 = testStore(StubVault(.success([Host(url: threeReady.url, name: "studio", token: "t", device: "d")])))
+        await s10.refresh()
+        #expect(Runway.title(s10) == "3 goals ready for you")
+
+        // (d) equivalent off-track and needs-you cases with more driven goals than matching tracks
+        let twoOff = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "off", driven: 1), goalJSON("shop #2", "off", driven: 1)]) },
+            runway: { _ in self.runwayResp([
+                self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "A", kind: "off"),
+                self.trackJSON(id: "shop #2", pr: 2, ref: "#2", title: "B", kind: "track"),
+            ]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        let twoNeeds = try LocalHTTP(
+            loft: { _ in loftJSON([goalJSON("shop #1", "needs", driven: 1), goalJSON("shop #2", "needs", driven: 1)]) },
+            runway: { _ in self.runwayResp([
+                self.trackJSON(id: "shop #1", pr: 1, ref: "#1", title: "A", kind: "needs"),
+                self.trackJSON(id: "shop #2", pr: 2, ref: "#2", title: "B", kind: "track"),
+            ]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { twoOff.stop(); twoNeeds.stop() }
+        let s11 = testStore(StubVault(.success([Host(url: twoOff.url, name: "studio", token: "t", device: "d")])))
+        await s11.refresh()
+        #expect(Runway.title(s11) == "2 goals off track")
+        let s12 = testStore(StubVault(.success([Host(url: twoNeeds.url, name: "studio", token: "t", device: "d")])))
+        await s12.refresh()
+        #expect(Runway.title(s12) == "2 goals need you")
+    }
+
+    @Test @MainActor func runwayReportsAgeWhenCachedLoftIsSlowOrFails() async throws {
+        let oldDate = Date.now.addingTimeInterval(-3 * 3600)
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+        let savedLoft = try JSONDecoder().decode(LoftPage.self, from: Data(#"{"goals":[{\#(goalJSON("shop #1", "move", driven: 1).dropFirst())],"shipped":[],"decided":[],"confidence":"bold"}"#.utf8))
+
+        // Slow /v1/loft while /v1/runway and /v1/questions already answered: runwayAsOf surfaces the stale cached Loft age.
+        let loftGate = AsyncGate()
+        let slowSrv = try LocalHTTP(
+            loft: { _ in loftGate.blockRequest(); return loftJSON([]) },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #9", pr: 9, ref: "#9", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { loftGate.openAll(); slowSrv.stop() }
+        let h1 = Host(url: slowSrv.url, name: "studio", token: "t", device: "d1")
+        known.keep(savedLoft, "loft", h1, at: oldDate)
+        let s1 = Store(vault: StubVault(.success([h1])), known: known, every: .seconds(600))
+        let task = Task { await s1.refresh() }
+        try await loftGate.waitEntered()
+        for _ in 0..<200 where !s1.hasFreshRunway || s1.unheard { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(s1.hasFreshRunway && !s1.unheard)
+        #expect(s1.runwayAsOf != nil, "stale cached Loft must surface its age while /v1/loft is slow")
+        loftGate.open()
+        await task.value
+        #expect(s1.runwayAsOf == nil)
+
+        // Failing /v1/loft over a stale cached Loft still surfaces its age via runwayAsOf.
+        let failSrv = try LocalHTTP(
+            loft: { _ in .json(500, "{}") },
+            runway: { _ in self.runwayResp([self.trackJSON(id: "shop #9", pr: 9, ref: "#9", title: "Calm", kind: "track")]) }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { failSrv.stop() }
+        let h2 = Host(url: failSrv.url, name: "studio", token: "t", device: "d2")
+        known.keep(savedLoft, "loft", h2, at: oldDate)
+        let s2 = Store(vault: StubVault(.success([h2])), known: known, every: .seconds(600))
+        await s2.refresh()
+        #expect(s2.runwayAsOf != nil, "failing /v1/loft over cached goals must surface the stale age")
+    }
+
+    @Test @MainActor func hasFreshRunwayRequiresFreshRunwayFetchNotJustFreshQuestions() async throws {
+        let runwayCalls = Counter()
+        let srv = try LocalHTTP(
+            loft: { _ in loftJSON([]) },
+            runway: { _ in
+                if runwayCalls.next() == 1 {
+                    return LocalHTTP.Resp.json(200, #"{"stages":["Build","Review","Check","Try it out","Merge"],"tracks":[\#(self.trackJSON(id: "shop #5", pr: 5, ref: "#5", title: "Cached"))],"merged":[]}"#, headers: [("ETag", #""rwy-1""#)])
+                }
+                return LocalHTTP.Resp(status: 304, headers: [("ETag", #""rwy-1""#)], body: Data())
+            }
+        ) { _ in .json(200, #"{"questions":[]}"#) }
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { srv.stop(); try? FileManager.default.removeItem(at: known.root) }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+
+        let first = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
+        await first.refresh()
+        #expect(first.hasFreshRunway)
+        first.rest()
+        #expect(!first.hasFreshRunway, "backgrounding clears Runway freshness until /v1/runway answers again")
+        // Resuming with 304 Not Modified restores hasFreshRunway.
+        await first.refresh()
+        #expect(first.hasFreshRunway, "304 on /v1/runway after rest() restores freshness")
+
+        // Fresh questions + cached Runway + failing /v1/runway must NOT count as fresh Runway.
+        let badRunway = try LocalHTTP(loft: { _ in loftJSON([]) }, runway: { _ in .json(500, "{}") }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { badRunway.stop() }
+        let host2 = Host(url: badRunway.url, name: "studio", token: "t", device: "d2")
+        known.keep(RunwayPage(stages: ["Build", "Review", "Check", "Try it out", "Merge"], tracks: first.runwayTracks.map(\.track), merged: []), "runway", host2)
+        let second = Store(vault: StubVault(.success([host2])), known: known, every: .seconds(600))
+        await second.refresh()
+        #expect(second.hosts[0].fresh && second.hosts[0].runway != nil && !second.hasFreshRunway)
+    }
+
+    @Test @MainActor func runwayMergesTwoHostsOrdersTracksAndSetsHeading() async throws {
+        let a = try LocalHTTP(runway: { _ in
+            self.runwayResp(
+                [
+                    self.trackJSON(id: "shop #50", pr: 50, ref: "#50", title: "Later build", kind: "track", stage: "Build", pos: 0.1),
+                    self.trackJSON(id: "shop #10", pr: 10, ref: "#10", title: "Shared PR", kind: "track", stage: "Check", pos: 0.5),
+                    self.trackJSON(id: "shop #101", pr: 101, ref: "#101", title: "Stale merged track", kind: "move", stage: "Merge", pos: 0.9),
+                    self.trackJSON(id: "shop local", title: "Host A local", kind: "track", stage: "Review", pos: 0.3),
+                ],
+                merged: [
+                    self.mergedJSON(id: "shop #100", pr: 100, ref: "#100", title: "First", at: 505, checked: 0, part: 0, of: 7, summary: "No proof recorded"),
+                ]
+            )
+        }) { _ in .json(200, #"{"questions":[]}"#) }
+        let b = try LocalHTTP(runway: { _ in
+            self.runwayResp(
+                [
+                    self.trackJSON(id: "shop #10", pr: 10, ref: "#10", title: "Shared PR", kind: "needs", say: "Waiting on your answer", stage: "Check", pos: 0.5),
+                    self.trackJSON(id: "shop #20", pr: 20, ref: "#20", title: "Earlier build", kind: "track", stage: "Build", pos: 0.1),
+                    self.trackJSON(id: "shop local", title: "Host B local", kind: "track", stage: "Review", pos: 0.3),
+                ],
+                merged: [
+                    self.mergedJSON(id: "shop #100", pr: 100, ref: "#100", title: "First", at: 500, checked: 7, part: 0, of: 7, summary: "All checked"),
+                    self.mergedJSON(id: "shop #101", pr: 101, ref: "#101", title: "Newest", at: 900),
+                ]
+            )
+        }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { a.stop(); b.stop() }
+
+        let hosts = [Host(url: a.url, name: "a", token: "t", device: "da"), Host(url: b.url, name: "b", token: "t", device: "db")]
+        let store = testStore(StubVault(.success(hosts)))
+        await store.refresh()
+
+        // Earliest stage first, then highest PR number; shared PR #10 deduplicates to urgent copy; PR #101 merged on host B is excluded from tracks; non-PR local workspaces both stay.
+        #expect(store.runwayTracks.map(\.track.title) == ["Later build", "Earlier build", "Host A local", "Host B local", "Shared PR"])
+        #expect(store.runwayTracks.last?.track.kind == .needs && store.runwayTracks.last?.host.name == "b")
+        // Merged newest first; recorded proof survives even when another host reports a slightly later timestamp with no proof.
+        #expect(store.runwayMerged.map(\.id) == ["shop #101", "shop #100"])
+        #expect(store.runwayMerged.last?.checked == 7 && store.runwayMerged.last?.at == 505 && store.runwayMerged.last?.summary == "All checked")
+        // Heading reflects urgent track even with no open question.
+        #expect(Runway.title(store) == "One change needs you")
+        #expect(Runway.subtitle(tracks: store.runwayTracks, merged: store.runwayMerged, since: 600) == "Chief has the other 4 changes. 1 merged since you last looked.")
+    }
+
+    @Test @MainActor func runwaySearchAndElapsedCoverTracksMergedProofAndEdgeValues() {
+        let host = Host(url: URL(string: "https://studio.example.ts.net")!, name: "studio", token: "t", device: "d")
+        let track = RunwayPage.Track(
+            id: "shop #41", workspace: "w", pr: 41, ref: "#41", title: "Fix retry queue",
+            kind: .track, say: "Being reviewed", waiting: false, stage: "Review",
+            pos: 0.3, back: true, at: 300, since: 50, asked_at: 0,
+            moves: [RunwayPage.Move(at: 300, from: 0.7, to: 0.3)]
+        )
+        let item = Store.RunwayItem(host: host, track: track)
+        #expect(Runway.matchesTrack(item, since: 200, query: "sent back review"))
+        #expect(Runway.matchesTrack(item, since: 200, query: "#41 retry"))
+        #expect(!Runway.matchesTrack(item, since: 200, query: "webhooks"))
+
+        let merged = RunwayPage.Merged(
+            id: "shop #91", pr: 91, ref: "#91", title: "Ship payment webhooks",
+            at: 1000, checked: 5, part: 1, of: 7, summary: "Security not checked, 1 partly",
+            proof: [.init(name: "Does the job", state: .full), .init(name: "Security", state: .none), .init(name: "Speed", state: .part)]
+        )
+        let unverified = RunwayPage.Merged(
+            id: "shop #88", pr: 88, ref: "#88", title: "Update changelog wording",
+            at: 900, checked: 0, part: 0, of: 7, summary: "No proof recorded",
+            proof: [.init(name: "Does the job", state: .none), .init(name: "Security", state: .none)]
+        )
+        #expect(Runway.matchesMerged(merged, query: "security not checked"))
+        #expect(Runway.matchesMerged(merged, query: "#91 webhooks"))
+        #expect(Runway.matchesMerged(merged, query: "speed partly"))
+        #expect(!Runway.matchesMerged(merged, query: "refunds"))
+        #expect(!Runway.matchesMerged(unverified, query: "security"), "unchecked rows with No proof recorded don't false-match quality names")
+
+        let movedLabel = TrackRow.accessibilityLabel(track: track, hostName: "studio", showHost: true, moved: true, status: "Being reviewed, 5m", had: "1h", since: 100, now: Date(timeIntervalSince1970: 700))
+        let stillLabel = TrackRow.accessibilityLabel(track: track, hostName: "studio", showHost: false, moved: false, status: "Being reviewed, 5m", had: "1h", since: 100, now: Date(timeIntervalSince1970: 700))
+        #expect(movedLabel.contains("moved since 10m ago") && movedLabel.contains("on studio"))
+        #expect(!stillLabel.contains("moved since") && !stillLabel.contains("on studio"))
+
+        #expect(Runway.elapsed(-5) == "" && Runway.elapsed(0) == "" && Runway.elapsed(.nan) == "" && Runway.elapsed(1e30) == "")
+        #expect(Runway.elapsed(30) == "<1m" && Runway.elapsed(720) == "12m" && Runway.elapsed(7300) == "2h" && Runway.elapsed(200_000) == "2d")
+    }
+
+    @Test @MainActor func runwayCacheSurvivesRestartAndDropsOnRevoke() async throws {
+        let srv = try LocalHTTP(runway: { _ in self.runwayResp([self.trackJSON(id: "shop #5", pr: 5, ref: "#5", title: "Cached change")]) }) { _ in
+            .json(200, #"{"questions":[]}"#)
+        }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let first = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
+        await first.refresh()
+        #expect(first.runwayTracks.map(\.track.title) == ["Cached change"])
+        srv.stop()
+
+        // Reloading Store against a stopped host restores Runway from cache.
+        let second = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
+        #expect(second.runwayTracks.map(\.track.title) == ["Cached change"])
+        await second.refresh()
+        #expect(second.offline && Runway.title(second) == "Can't reach your host")
+        #expect(second.runwayTracks.map(\.track.title) == ["Cached change"])
+
+        // A 401 drops the cached Runway page too.
+        let revoked = try LocalHTTP(runway: { _ in .json(401, "{}") }) { _ in .json(401, "{}") }
+        defer { revoked.stop() }
+        let revHost = Host(url: revoked.url, name: "studio", token: "t", device: "d2")
+        known.keep(RunwayPage(stages: ["Build", "Review", "Check", "Try it out", "Merge"], tracks: first.runwayTracks.map(\.track), merged: []), "runway", revHost)
+        let third = Store(vault: StubVault(.success([revHost])), known: known, every: .seconds(600))
+        #expect(third.runwayTracks.count == 1)
+        await third.refresh()
+        #expect(third.hosts[0].trouble == .unpaired && third.runwayTracks.isEmpty)
+        #expect(known.last(RunwayPage.self, "runway", revHost) == nil)
     }
 }

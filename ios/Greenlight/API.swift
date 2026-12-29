@@ -59,6 +59,7 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
         case needs, off, move, track, quiet, done
         init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .quiet }
         var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
+        var urgent: Bool { self == .needs || self == .off || self == .move }
     }
     struct Progress: Codable, Hashable, Sendable { let done: Int, of: Int, unit: String }
     /// One of its workspaces. A PR open in two is one part.
@@ -78,6 +79,91 @@ struct Goal: Codable, Identifiable, Hashable, Sendable {
     var parts: [Part]?          // most urgent first; an older host sends none
 
     var detail: String { progress.of > 1 ? "\(say). \(progress.done) of \(progress.of) \(progress.unit) done" : say }
+}
+
+/// One host's Runway: Chief's tracks over five stages, step moves and recent merges (scripts/phone_runway.py).
+struct RunwayPage: Codable, Hashable, Sendable {
+    struct Move: Codable, Hashable, Sendable {
+        let at: Double
+        let from: Double?
+        let to: Double?
+    }
+    /// Most urgent first. A word this app doesn't know yet counts as track.
+    enum Kind: String, Codable, CaseIterable, Sendable {
+        case needs, off, move, track, parked
+        init(from d: any Decoder) throws { self = Kind(rawValue: try d.singleValueContainer().decode(String.self)) ?? .track }
+        var rank: Int { Kind.allCases.firstIndex(of: self) ?? 0 }
+        var urgent: Bool { self == .needs || self == .off || self == .move }
+    }
+    struct Track: Codable, Identifiable, Hashable, Sendable {
+        let id: String
+        let workspace: String
+        let pr: Int?
+        let ref: String
+        let title: String
+        let kind: Kind
+        let say: String
+        let waiting: Bool
+        let stage: String
+        let pos: Double
+        let back: Bool
+        let at: Double
+        let since: Double
+        let asked_at: Double
+        let moves: [Move]
+
+        var clampedPos: Double { pos.isFinite ? min(max(pos, 0), 1) : 0.05 }
+
+        /// Where this change stood at `looked`, and whether it moved forward or was sent back since then (rwyTrack + sentBack in app/dashboard.html).
+        func progress(since looked: Double) -> (was: Double, moved: Bool, sentBack: Bool) {
+            let now = clampedPos
+            guard looked > 0 else { return (now, false, back) }
+            var was: Double?
+            for mv in moves {
+                if mv.at <= looked { was = mv.to } else if was == nil { was = mv.from }
+            }
+            let rawWas = was.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
+            let start = rawWas.map { min($0, now) } ?? now
+            let moved = now - start > 0.001
+            let wentBack = (rawWas.map { $0 > now + 0.001 } ?? false) && kind == .track && !waiting
+            return (start, moved, wentBack)
+        }
+    }
+    struct Proof: Codable, Hashable, Sendable {
+        enum State: String, Codable, Sendable {
+            case full, part, none
+            init(from d: any Decoder) throws { self = State(rawValue: try d.singleValueContainer().decode(String.self)) ?? .none }
+        }
+        let name: String
+        let state: State
+    }
+    struct Merged: Codable, Identifiable, Hashable, Sendable {
+        static let maxMarks = 16
+
+        let id: String
+        let pr: Int?
+        let ref: String
+        let title: String
+        let at: Double
+        let checked: Int
+        let part: Int
+        let of: Int
+        let summary: String
+        var proof: [Proof]?
+
+        /// One mark per quality in order; bounded so malformed payloads never over-allocate.
+        var marks: [Proof.State] {
+            if let proof, !proof.isEmpty { return proof.prefix(Self.maxMarks).map(\.state) }
+            let total = min(max(of, 0), Self.maxMarks)
+            let full = max(0, min(checked, total))
+            let partial = max(0, min(part, total - full))
+            let none = max(0, total - full - partial)
+            return Array(repeating: .full, count: full) + Array(repeating: .part, count: partial) + Array(repeating: .none, count: none)
+        }
+    }
+    let stages: [String]
+    let tracks: [Track]
+    let merged: [Merged]
 }
 
 /// One host's workspaces (scripts/phone_center.py).
@@ -318,6 +404,8 @@ enum API {
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
+
+    static func runway(_ h: Host, etag: String?) async throws(Trouble) -> (RunwayPage, etag: String?)? { try await page(RunwayPage.self, h, "v1/runway", etag) }
 
     static func board(_ h: Host, etag: String?) async throws(Trouble) -> (BoardPage, etag: String?)? { try await page(BoardPage.self, h, "v1/center", etag) }
     static func space(_ h: Host, _ id: String, etag: String?) async throws(Trouble) -> (SpacePage, etag: String?)? { try await page(SpacePage.self, h, "v1/center/\(id)", etag) }
