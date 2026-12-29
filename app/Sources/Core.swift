@@ -645,13 +645,16 @@ final class Core: ObservableObject {
     /// meanwhile. A delivery that fails (answerBack) reopens it, held with that banner, or leaves it closed; one that lands settles it.
     private var answersSending: [UUID: (banner: HeldBanner?, closed: String?, at: Int)] = [:], answerSeq = 0  // at: answerSeq, not a clock
     /// The answers on their way: a page that opens meanwhile hears of them, since a question leaves the inbox at the click.
-    var answersOut: [(q: Question, text: String)] { questions.compactMap { q in q.answer.flatMap { t in answersSending[q.id].flatMap { $0.closed == nil ? (q, t) : nil } } } }
+    var answersOut: [(q: Question, text: String)] {
+        questions.compactMap { q in q.answer.flatMap { t in answersSending[q.id].flatMap { $0.closed == nil && !answersRecorded.contains(q.id) ? (q, t) : nil } } }
+    }
+    private var answersRecorded = Set<UUID>()  // their host has them ("sent"): only Chief's turn about them is still to come
     /// mc.answerState's argument.
     func answerPayload(_ q: Question, _ text: String, _ state: String, _ why: String?) -> [String: Any] {
         ["id": q.id.uuidString, "ts": q.ts.timeIntervalSince1970, "ws": q.targetWorkspaces, "q": q.text, "text": text, "options": q.options, "state": state,
          "why": why as Any? ?? NSNull()].merging(hostFields(q)) { $1 }
     }
-    private func settleAnswer(_ id: UUID) { answersSending.removeValue(forKey: id); unmarkSending(id) }
+    private func settleAnswer(_ id: UUID) { answersRecorded.remove(id); answersSending.removeValue(forKey: id); unmarkSending(id) }
     /// Its saved Question.sending goes too: this run heard how the answer ended, so a relaunch has nothing to reconcile.
     private func unmarkSending(_ id: UUID) {
         launchPending.remove(id)
@@ -734,6 +737,8 @@ final class Core: ObservableObject {
             onAnswer(q, text, "failed", why)
         }
     }
+    /// Its host has it, and Chief's turn about it is still to come.
+    func answerRecorded(_ q: Question, _ text: String) { answersRecorded.insert(q.id); onAnswer(q, text, "sent", nil) }
     /// Delivered (decisions.py's tick, or the turn that carried it finished): it stays answered, and a failure can't reopen it any more.
     func answerLanded(_ q: Question, _ text: String, _ state: String) { settleAnswer(q.id); onAnswer(q, text, state, nil) }
     private func closeSending(where match: (Question) -> Bool, as closed: String) {  // the first close stands: a later resolve of its successor doesn't rename it
@@ -1392,7 +1397,7 @@ final class Core: ObservableObject {
         if replyingTo == q.id { replyingTo = nil; replyText = "" }
         if q.answer == nil && (doSend || text != "(dismissed)") {  // a ✕ never sends, so never comes back
             answerSeq += 1
-            answersSending[q.id] = (savedHeld, nil, answerSeq)
+            answersSending[q.id] = (savedHeld, nil, answerSeq); answersRecorded.remove(q.id)
             if answersSending.count > 20,  // a lost turn's or a queued one Clear kept: the oldest goes, never this one
                let oldest = answersSending.filter({ $0.key != q.id }).min(by: { $0.value.at < $1.value.at })?.key {
                 answersSending.removeValue(forKey: oldest)  // its saved mark stays: unconfirmed, a relaunch reconciles it if this run never hears back
@@ -1424,7 +1429,7 @@ final class Core: ObservableObject {
                 sink.msgs.append(Msg(.you, text)); sink.msgs.append(Msg(.note, r["said"] as? String ?? "Sent."))
                 self.answerLanded(q, text, r["agent"] as? Bool == true ? "sent" : "done")
             case "chief":  // recorded (an id), or Chief's turn records it: Sent once it has; its turn's end is the last word
-                if r["id"] != nil { self.onAnswer(q, text, "sent", nil) }
+                if r["id"] != nil { self.answerRecorded(q, text) }
                 sink.send(msg, shown: text, on: h, answering: Answering(q: q, text: text, recorded: r["id"] != nil, owner: sink === self ? nil : self))
             case "stale":  // closed or answered otherwise there: it stays closed here too; the dashboard offers a question written for now
                 let closed = self.answersSending.removeValue(forKey: q.id)?.closed  // superseded here first: that stands over a later resolve's reason

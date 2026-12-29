@@ -447,6 +447,9 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
               went == "srv" && theirs == "local" && app.fullSendHost("off", "ws-u", named: nil, undo: true, page: at, fallback: "srv") == "srv"
               && app.fullSendHost("off", "ws-u", named: nil, undo: false, page: at, fallback: "srv") == "local"
               && app.fullSendHost("off", "ws-u", named: "local", undo: true, page: at, fallback: "srv") == "local")
+        app.fsSentTo[app.fsSentKey("ws-u", at)] = nil  // as when it failed
+        check("runway: an Undo of a send that failed goes nowhere, whoever else sent one of the name", app.fullSendHost("off", "ws-u", named: nil, undo: true, page: at, fallback: "srv") == nil
+              && app.fullSendHost("off", "ws-u", named: nil, undo: true, page: ObjectIdentifier(other), fallback: "srv") == "local")
     }
     check("dwim: snapshot facts trimmed for dwim.py", dwimPucks([["name": "a", "page": ["big": 1], "agent": ["state": "working", "last": "x"]]]).first.map {
         $0["page"] == nil && ($0["agent"] as? [String: String]) == ["state": "working"] && $0["name"] as? String == "a" } == true)

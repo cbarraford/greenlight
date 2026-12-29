@@ -4365,6 +4365,16 @@ test("landing strip: Undo of one sent before the second host's workspaces loaded
   await upTo(page, 2, [at("", false)]); await tell(page, "send ws-a"); await upTo(page, 3, [at("local"), at("srv")]); await page.click("#toast-act"); assert.deepEqual(await ops(), [["on", "", false], ["off", "", true]]);
   await word("on", "srv"); await word("off", "srv"); await upTo(page, 4, [at("local"), at("srv", false)]); assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "nothing held any more"); assert.deepEqual(await chiefs(), ["local"]);
 });
+test("landing strip: Undo of one sent before its host was known, once the app has said which: it's back on the board at once", async page => {
+  const at = h => ({...threeWs[0], ...(h && {_runHost: h}), path: `/${h}/ws-a`});
+  await upTo(page, 2, [at("")]); await page.evaluate(() => mc.offerSend([wsKey(puckOf("ws-a"))], "o1")); await upTo(page, 3, [at("local"), at("srv")]); await page.evaluate(() => mc.fullsend({ok: true, op: "on", name: "ws-a", host: "srv", full_send: true}));
+  await page.click("#toast-act"); assert.deepEqual(await page.evaluate(() => [fsPucks().length, document.querySelectorAll("#main .cell[data-name='ws-a']").length > 0]), [0, true]); assert.ok((await posts(page, "offer")).pop().items.some(x => x.name === "ws-a"));
+  await page.evaluate(() => mc.fullsend({ok: false, op: "off", name: "ws-a", host: "srv", error: "it hadn't gone"})); assert.deepEqual(await page.evaluate(() => ui.fsing), {}, "nothing to take back: nothing held");
+});
+test("landing strip: an answer that went through counts, though loading its question had failed", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => sendAnswer(puckOf("ws-a"), "Go"));
+  await page.evaluate(() => { mc.asked({name: "ws-a", error: "timeout"}); mc.answered({name: "ws-a", ok: true}) }); await page.waitForTimeout(2000); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]);
+});
 test("Tell Chief: a name two repos have stays Chief's to read once one of them has gone", async page => {
   const other = {...threeWs[0], path: "/other/ws-a", project: "x/other", repo: "other"};
   await upTo(page, 2, [threeWs[0], other]); assert.equal(await tell(page, "send ws-a"), null); await upTo(page, 3, [{...threeWs[0], full_send: true}, other]); assert.equal(await tell(page, "send ws-a", "m2"), null); assert.deepEqual(await fsOps(page), []);
