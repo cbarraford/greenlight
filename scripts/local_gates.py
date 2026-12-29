@@ -4,7 +4,7 @@
     local_gates.py list [--path DIR] [--project OWNER/REPO]
     local_gates.py run  [--path DIR] [--project OWNER/REPO] [--target BRANCH] [--on push|verify] [--parallel] [--json]
                         exit 0 every matching gate passed (or none matched), 3 one failed or timed out
-    local_gates.py pre-push   this repo's pre-push hook: `make lint` and `make typecheck`, or the passes the push gate just stored
+    local_gates.py pre-push   this repo's pre-push hook: `make lint`, or the pass the push gate just stored, then `make typecheck`
 
 A lifecycle declares its gates in a `## Local Checks` section, one bullet each:
 
@@ -29,10 +29,11 @@ one inside the worktree under test (a PR branch can't choose the commands run on
 
 Each result is cached per (worktree, gate, command) in $GREENLIGHT_HOME/stages/, valid for one tree and base: the
 tree is the worktree as it is on disk (HEAD^{tree} when clean, uncommitted and untracked files included otherwise), the
-base is the merge-base with the target (and, for the commands `_toolchain_id` names, one set of tools), so an unchanged tree answers in milliseconds and any edit runs the gate again.
+base is the merge-base with the target, so an unchanged tree answers in milliseconds and any edit runs the gate again.
 Passes are cached; a failure for FAIL_TTL seconds and only for the orchestrator (`verify`: the push gate, which an agent
 reruns by hand, always runs a failed gate again), never a timeout, a command that couldn't start, or a gate that edited
 the worktree. A gate must not change or delete a tracked file: one that does fails (untracked output, a report or build dir, is fine).
+A passing command that prints `left to CI: <what>` lines passed only in part: the report and the verifier's evidence say how many.
 One bullet is one line; a line that can't be parsed is reported and counted in diag, never run, and so is a bullet
 wrapped onto a second line (the line after it starts with a backtick or holds `Glob:`/`Timeout:`/`On:`): run with
 only its first line's settings, it would skip files or time out early. A caller with a deadline (orchestrate's tick) passes a budget: a gate whose timeout doesn't
@@ -234,33 +235,18 @@ def tree_of(path):
         return None
 
 
-def _toolchain(gate):
-    try:
-        return _toolchain_id(gate)
-    except (OSError, subprocess.SubprocessError):
-        return uuid.uuid4().hex  # unknown toolchain, never match a prior pass
-
-
-def _toolchain_id(gate):
-    if gate["cmd"] not in ("make lint", "make typecheck", "python3 scripts/run_py_tests.py --changed --jobs 2"):
-        return None
+def _toolchain():
+    """The tools and settings `make lint` runs with. Every pass records it; only a gate with `tools` set (the pre-push hook's) compares it."""
+    names = ["make", "uv", "ruff", "shellcheck", "node"]
+    if not shutil.which("uv"):  # the hook's own `uv run` puts another python3 first on PATH: it would never match the push gate
+        names.append("python3")
     tools = []
-    if gate["cmd"] == "make typecheck":
-        if sys.platform != "darwin":
-            return uuid.uuid4().hex  # remote toolchain identity is unavailable
-        sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-        tools.append((sdk, os.stat(sdk).st_mtime_ns, 0))
-    names = ["make", "uv", "ruff", "shellcheck", "node", "mypy", "swiftc", "xcrun", "git", "pytest"]
-    if not (gate["cmd"].startswith("make ") and shutil.which("uv")):  # make's scripts run through uv when it's there, and the
-        names.append("python3")  # pre-push hook's own `uv run` puts another python3 first on PATH: it would never match the push gate
-    for tool in names:
-        exe = shutil.which(tool)
-        if exe:
+    for exe in filter(None, map(shutil.which, names)):
+        with contextlib.suppress(OSError):
             st = os.stat(exe)
             tools.append((os.path.realpath(exe), st.st_size, st.st_mtime_ns))
-    env = {k: os.environ.get(k) for k in ("PY", "PYTHONPATH", "VIRTUAL_ENV", "DEVELOPER_DIR", "SDKROOT",
-                                         "MAKEFLAGS", "NODE_PATH", "SWIFTC", "UV_PYTHON")}
-    return hashlib.sha256(json.dumps([sys.platform, tools, env]).encode()).hexdigest()
+    env = {k: os.environ.get(k) for k in ("CI", "PY", "PYTHONPATH", "VIRTUAL_ENV", "MAKEFLAGS", "NODE_PATH", "UV_PYTHON")}
+    return hashlib.sha256(json.dumps([tools, env]).encode()).hexdigest()
 
 
 def _cache_file(path, gate):
@@ -279,7 +265,7 @@ def cached(path, gate, tree, base=None):
         return None
     if not isinstance(rec, dict) or rec.get("tree") != tree or rec.get("base") != base:
         return None
-    if rec.get("toolchain") != _toolchain(gate):
+    if gate.get("tools") and rec.get("toolchain") != _toolchain():
         return None
     if rec.get("result") == "pass":
         return rec
@@ -321,7 +307,7 @@ def store(path, gate, tree, rec, base=None):
         f = _cache_file(path, gate)
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            tmp.write_text(json.dumps(rec | {"base": base, "ts": int(time.time()), "toolchain": _toolchain(gate)}))
+            tmp.write_text(json.dumps(rec | {"base": base, "ts": int(time.time()), "toolchain": _toolchain()}))
             tmp.replace(f)
         except OSError:
             with contextlib.suppress(OSError):
@@ -429,7 +415,8 @@ def execute(gate, path):
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     p.wait(timeout=5)
         out = _tail(buf) + note
-    return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)}
+    left = len(re.findall(r"(?m)^left to CI: ", out)) if result == "pass" else 0
+    return {"result": result, "rc": p.returncode, "secs": round(time.monotonic() - t, 3), "tail": sanitize(out)} | ({"left": left} if left else {})
 
 
 def tracked_tree(path):
@@ -639,11 +626,16 @@ def run(path, project=None, phase="push", target=None, sha="HEAD", gates=None, b
     return out
 
 
+def outcome(rec):
+    """`pass`, `fail`, `timeout`, or how much of a pass was left to CI."""
+    return rec["result"] + (f", {rec['left']} left to CI" if rec.get("left") else "")
+
+
 def report(res, indent=""):
     """The lines an agent reads: one per gate that ran, then the failing gate's output tail."""
     lines = []
     for r in res.get("ran") or []:
-        how = f"{r['result']}" + (f", exit {r['rc']}" if r["result"] == "fail" else "") + (", cached" if r.get("cached") else f", {r.get('secs', 0):.1f}s")
+        how = outcome(r) + (f", exit {r['rc']}" if r["result"] == "fail" else "") + (", cached" if r.get("cached") else f", {r.get('secs', 0):.1f}s")
         lines.append(f"{indent}local gate {r['name']}: {how}")
     if f := res.get("failed"):
         lines.append(f"{indent}LOCAL GATE FAILED {f['name']} ({f['result']}" + (f", exit {f['rc']}" if f["result"] == "fail" else "") + ")")
@@ -686,17 +678,21 @@ def _arg(args, flag, default=None):
 
 
 def pre_push(root):
-    """Fixed hook requirements, independent of the lifecycle. Only reuse a clean checkout with a known base."""
-    gates: list[dict] = [{"name": name, "cmd": "make " + name, "timeout": limit, "on": ["push"], "globs": []}
-             for name, limit in (("lint", 300), ("typecheck", 900))]
-    if not merge_base(root, "main") or dirty(root) is not False or untracked(root) != set():
-        for gate in gates:
-            if rc := subprocess.run(["make", gate["name"]], cwd=root, check=False).returncode:
-                return rc
-        return 0
-    result = run(root, phase="push", target="main", gates=gates)
-    print("\n".join(report(result)))
-    return 0 if result["complete"] and result["tree"] == tree_of(root) else 3
+    """`make lint`, or the push gate's pass for this tree, base and tools, then `make typecheck`. Whatever the lifecycle says;
+    reuse needs a clean checkout with a known base."""
+    todo = ["lint", "typecheck"]
+    if merge_base(root, "main") and dirty(root) is False and untracked(root) == set():
+        # name, command and timeout are the lifecycle's `lint` check: they key the cache
+        gate = {"name": "lint", "cmd": "make lint", "timeout": 300, "on": ["push"], "globs": [], "tools": True}
+        result = run(root, phase="push", target="main", gates=[gate])
+        print("\n".join(report(result)), flush=True)
+        if not result["complete"]:
+            return 3
+        todo = ["typecheck"]
+    for name in todo:
+        if rc := subprocess.run(["make", name], cwd=root, check=False).returncode:
+            return rc
+    return 0
 
 
 def main(argv=None):

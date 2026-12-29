@@ -1081,12 +1081,20 @@ def test_invalid_check_stops_the_whole_batch(branch, gl_home):
     assert res["outcomes"] == {"first": "unrun"} and not (branch / "ran").exists()
 
 
-def test_pre_push_reuses_exact_checks(branch, monkeypatch):
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _lint_check():
+    """The `lint` check this repo's own lifecycle declares: the one the push gate runs, whose pass the hook must find."""
+    gates, _ = local_gates.parse((ROOT / ".greenlight/lifecycle.md").read_text())
+    return next(g for g in gates if g["name"] == "lint") | {"globs": []}
+
+
+def test_pre_push_reuses_the_push_gates_lint(branch, monkeypatch):
     (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/checks\n")
     _git(branch, "add", "Makefile")
     _git(branch, "commit", "-qm", "checks")
-    gate = {"name": "lint", "cmd": "make lint", "globs": [], "on": ["push"], "timeout": 300}
-    assert local_gates.run(str(branch), gates=[gate], target="main")["complete"]
+    assert local_gates.run(str(branch), gates=[_lint_check()], target="main")["complete"]
     if shutil.which("uv"):  # the hook runs under `uv run`, which puts its own python3 first on PATH
         fake = branch / ".git/uvbin"
         fake.mkdir()
@@ -1095,13 +1103,40 @@ def test_pre_push_reuses_exact_checks(branch, monkeypatch):
         monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
         assert shutil.which("python3") == str(fake / "python3")
     assert local_gates.pre_push(str(branch)) == 0
-    assert local_gates.pre_push(str(branch)) == 0
     checks = branch / ".git/checks"
-    expected = ["lint", "typecheck"] if sys.platform == "darwin" else ["lint", "typecheck", "typecheck"]
-    assert checks.read_text().splitlines() == expected
-    monkeypatch.setenv("SDKROOT", "other")
+    assert checks.read_text().splitlines() == ["lint", "typecheck"]
+    monkeypatch.setenv("CI", "other")  # other settings: the hook runs lint itself
     assert local_gates.pre_push(str(branch)) == 0
-    assert checks.read_text().splitlines() == expected + ["lint", "typecheck"]
+    assert checks.read_text().splitlines() == ["lint", "typecheck", "lint", "typecheck"]
+
+
+def test_the_pre_push_hook_runs_the_checks_on_a_real_push(branch):
+    (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/checks\n\t@test ! -e .git/broken\n")
+    shutil.rmtree(branch / "scripts")
+    (branch / "scripts").symlink_to(ROOT / "scripts")
+    _git(branch, "add", "-A")
+    _git(branch, "commit", "-qm", "checks")
+    shutil.copy(ROOT / ".githooks/pre-push", branch / ".git/hooks/pre-push")
+    push = ["git", "-C", str(branch), "push", "-q", "origin", "feat"]
+    (branch / ".git/broken").touch()
+    assert subprocess.run(push, capture_output=True).returncode != 0
+    assert (branch / ".git/checks").read_text().splitlines() == ["lint"]
+    (branch / ".git/broken").unlink()
+    done = subprocess.run(push, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert (branch / ".git/checks").read_text().splitlines() == ["lint", "lint", "typecheck"]
+
+
+def test_only_the_hook_compares_tools(branch, monkeypatch):
+    # Another repo's `make typecheck` keeps its cached answer, a failure's too, whatever tools this host has.
+    (branch / "Makefile").write_text("typecheck:\n\t@echo ran >> .git/checks; false\n")
+    _git(branch, "add", "Makefile")
+    _git(branch, "commit", "-qm", "checks")
+    gate = {"name": "typecheck", "cmd": "make typecheck", "globs": [], "on": ["verify"], "timeout": 60}
+    for ci in ("", "other"):
+        monkeypatch.setenv("CI", ci)
+        assert not local_gates.run(str(branch), phase="verify", gates=[gate], target="main")["ok"]
+    assert (branch / ".git/checks").read_text() == "ran\n"
 
 
 def test_changed_suites(branch):
@@ -1113,6 +1148,9 @@ def test_changed_suites(branch):
     for name in [*names, "test_unrelated.py"]:
         (folder / name).write_text("def test_unit():\n    assert False\n")
     assert set(run_py_tests._collect_suites(folder, False, names)[1]) == {folder / name for name in names}
+    for script, suite in (("local_gates.py", "test_local_verify_gates.py"), ("orch/planner.py", "test_orch_core.py"),
+                          ("dash_rpc/trees.py", "test_dash_rpc.py"), ("run_py_tests.py", "test_coverage_harnesses.py")):
+        assert suite in run_py_tests._focused_tests([f"scripts/{script}"]) and (ROOT / "tests" / suite).exists()
 
 
 def test_audit_equivalent_batches(monkeypatch, branch):
@@ -1173,13 +1211,36 @@ def test_a_focused_run_out_of_time_is_not_a_failure(branch, monkeypatch, capsys)
     folder = branch / "tests"
     folder.mkdir()
     (folder / "test_tool.py").write_text("import time\nprint('x' * 999)\ntime.sleep(60)\n")
-    (folder / "test_quick.py").write_text("raise SystemExit(1)\n")
+    (folder / "test_quick.py").write_text("print(1)\nraise SystemExit(1)\n")
     argv = ["--changed", "--jobs", "1", "--tests-dir", str(folder)]
     assert run_py_tests.main(argv) == 1  # the short one ran first, and its failure counts
     out = capsys.readouterr()
     assert "left to CI: tests/test_tool.py" in out.out and "FAILED 1 test suite(s): tests/test_quick.py" in out.err
     (folder / "test_quick.py").unlink()
     assert run_py_tests.main(argv) == 0
+    assert "ok  0 of 1 job(s) passed" in capsys.readouterr().out
+
+
+def test_a_focused_run_out_of_time_never_hides_a_failure(branch, monkeypatch):
+    import run_py_tests
+    monkeypatch.setattr(run_py_tests, "ROOT", branch)
+    monkeypatch.setattr(run_py_tests, "FOCUS_SECS", 20)
+    folder = branch / "tests"
+    folder.mkdir()
+    (folder / "test_tool.py").write_text("import time\ndef test_broken():\n    assert False\ndef test_hangs():\n    time.sleep(90)\n")
+    assert run_py_tests.main(["--changed", "--tests-dir", str(folder)]) == 1
+
+
+def test_a_partial_pass_says_so(branch):
+    # To the agent, and in the verifier's evidence: a check that left tests to CI isn't a plain green one.
+    import tryout
+    gate = {"name": "focused", "cmd": f"{PY} -c \"print('left to CI: a'); print('left to CI: b')\"", "globs": [], "on": ["verify"], "timeout": 60}
+    for _ in range(2):  # fresh, then cached
+        res = local_gates.run(str(branch), phase="verify", gates=[gate], target="main")
+        assert res["complete"] and "local gate focused: pass, 2 left to CI, " in "\n".join(local_gates.report(res))
+    bundle = {"ok": True}
+    tryout._append_local_checks(bundle, str(branch), [gate], "HEAD", "origin/main", None)
+    assert bundle["ok"] and bundle["gates"][0]["detail"] == "pass, 2 left to CI"
 
 
 def test_a_focused_run_never_queues_behind_a_whole_one(branch, monkeypatch, tmp_path):
