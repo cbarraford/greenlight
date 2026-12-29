@@ -493,7 +493,8 @@ class Control:
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
         ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
         if self.pucks == "crowded":  # more than a widget has room for
-            ps += [{**ps[1], "name": f"extra-{i}", "path": f"/work/extra-{i}", "goal": f"One more thing to do, number {i}", "mr": {}} for i in range(1, 13)]
+            busy = next(p for p in ps if p["name"] == "sign-in-form")
+            ps += [{**busy, "name": f"extra-{i}", "path": f"/work/extra-{i}", "goal": f"One more thing to do, number {i}", "mr": {}} for i in range(1, 13)]
         if self.pucks == "opened":
             next(p for p in ps if p["name"] == "receipts").update(state="working", mr={"ref": "#30", "web_url": "https://example.com/30", "state": "opened"})
         return {"pucks": ps, "scanned": 1}

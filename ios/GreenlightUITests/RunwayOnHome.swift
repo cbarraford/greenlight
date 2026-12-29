@@ -62,7 +62,7 @@ import XCTest
         press(phone.buttons["Done"])
     }
 
-    /// The gallery's dots say "Page 4 of 4". The Home Screen's own are still there behind it, higher up.
+    /// The gallery's dots say "Page 4 of 6". The Home Screen's own are still there behind it, higher up.
     private func galleryPage() -> (at: Int, of: Int)? {
         let dots = phone.pageIndicators.allElementsBoundByIndex.max { $0.frame.minY < $1.frame.minY }
         let n = (dots?.value as? String ?? "").split(separator: " ").compactMap { Int($0) }
@@ -78,7 +78,12 @@ import XCTest
         XCUIDevice.shared.press(.home)  // closes the gallery too
         RunLoop.current.run(until: .now + 1)
         for _ in 0..<4 {
-            guard let w = installed else { return }
+            guard var w = installed else { return }
+            for _ in 0..<3 where w.frame.minX >= phone.frame.width {  // Home, pressed on the Home Screen, turns to its first page
+                phone.swipeLeft()
+                RunLoop.current.run(until: .now + 1)
+                w = installed ?? w
+            }
             w.press(forDuration: 1.5)
             press(phone.buttons["Remove Widget"])
             press(phone.alerts.buttons["Remove"])
@@ -144,6 +149,8 @@ import XCTest
         let first = widget("sign-in, Needs you")
         see(first, 60)
         XCTAssertTrue(widget("receipts, Crashed").exists)
+        let was = XCUIDevice.shared.appearance
+        defer { XCUIDevice.shared.appearance = was }
         for look in [XCUIDevice.Appearance.dark, .light] {
             XCUIDevice.shared.appearance = look
             RunLoop.current.run(until: .now + 2)
@@ -187,28 +194,29 @@ import XCTest
         try addWidget(.centerSmall)
         let hexes = widget("Showing 8 of 19")
         see(hexes, 60)
+        XCTAssertNotNil(installed, "removeWidgets wouldn't find it")
+        XCTAssertFalse(widget("As of ").exists, "its host answers")
         snap("center-home-small")
         hexes.tap()
         title("Center")
 
+        // Each time the app hears first: that changes what it knows of its hosts, which is when it asks iOS for new widgets
+        let away = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Can't reach studio")).firstMatch
         try host("stop")
-        reload()
+        see(away, 30)
+        XCUIDevice.shared.press(.home)
         see(widget("As of "), 60)
         XCTAssertTrue(widget("Showing 8 of 19").exists, "it keeps the last board it had")
         snap("center-home-small-away")
 
         try host("start")
-        try host("revoke")
         press(widget("Showing 8 of 19"))
-        reload()
+        XCTAssertTrue(away.goes(30), "never back")
+        try host("revoke")
+        see(app.buttons["Pair again…"], 30)
+        XCUIDevice.shared.press(.home)
         see(widget("Pair a host"), 60)
         XCTAssertFalse(widget("Showing").exists, "a host that took this phone off still shows its workspaces")
         snap("center-home-small-revoked")
-    }
-
-    /// Leaves the app, which asks iOS for new widgets, once it has heard how the host is now.
-    private func reload() {
-        RunLoop.current.run(until: .now + 3)
-        XCUIDevice.shared.press(.home)
     }
 }
