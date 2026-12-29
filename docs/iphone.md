@@ -77,8 +77,8 @@ forgotten. Do this again for each host.
 
 ## Notifications
 
-A phone gets a push when a question starts to hold you up: one whose kind raises a banner on the Mac (Settings › Notifications), outside
-your away hours. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
+A phone gets a push when only you can answer a question and work is stuck behind it: another workspace waits on it, or all full-send work
+has stopped. One reminder follows if more gets stuck; your away hours hold both. The host sends it straight to Apple. The push says "Something needs your answer" and names the question by an id; the
 phone fetches the words over Tailscale before it shows them. With Tailscale off, you see only that line.
 
 Touch and hold a notification to answer it. The phone asks you to unlock it first, and Greenlight doesn't ask for Face ID again: anyone holding your
