@@ -10091,7 +10091,7 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   for (const p of ps) if (!of(p)) { const xs = asksIn(ps, fsTwin(p)); asks.set(fsTwin(p), xs); nextSaw(xs, seen) }
   const trust = [...asks.values()].flat().filter(x => x.trust).map(x => x.p);
   if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
-  ps = ps.filter(p => !of(p).some(x => x.trust) && !nextLost(fsTwin(p), of(p), seen) && !nextDown(fsTwin(p), seen));
+  ps = ps.filter(p => !of(p).some(x => x.trust) && !nextLost(fsTwin(p), of(p), seen) && !nextDown(p, seen));
   const todo = ps.flatMap(of), x = todo.find(x => !x.out) || todo[0]; NEXT = {};
   if ((!x || x.out) && was.k && sheetOn(was.k)) closeAnswer();  // nothing more to ask: its sheet goes, and the landing shows
   if (!x) {
@@ -10109,12 +10109,12 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   openAnswer(ui.puckByKey?.get(next.k) || p);
 }
 const isDown = k => ui.rawPuckByKey?.get(k)?.state === "crashed";
-const nextDown = (tw, seen) => [...seen.values()].some(s => s.tw === tw && s.id && !s.down && isDown(s.copy));  // it crashed since it was asked: it stays, whatever the answer
+const nextDown = (p, seen) => { const ks = copiesOf(p).map(wsKey); return [...seen.values()].some(s => s.tw === fsTwin(p) && s.id && [s.copy, ...ks].some(k => isDown(k) && !s.down.has(k))) };  // a copy of it crashed since it was asked: it stays, whatever the answer
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
    workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
    its last answer delivered (bad: it wasn't) */
 function nextSaw(xs, seen){
-  for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); const s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, down: isDown(wsKey(p))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
+  for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); const s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, down: new Set([p, ...copiesOf(p)].map(wsKey).filter(isDown))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
 }
 const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.bad && !open.some(x => !x.id && wsKey(x.p) === s.copy)));
 const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => p && !fsOn(p));  // what's still to go: Chief may have it by now

@@ -4590,6 +4590,15 @@ test("landing strip: an agent that crashed on its trust prompt, behind another's
   await upTo(page, 3, [a, trust]); await upTo(page, 4, [a, {...threeWs[1], state: "crashed", agent: {state: "none"}}]); await upTo(page, 5, [a, threeWs[1]]);
   await agentSaid(page, "ws-a"); await page.waitForTimeout(2000); assert.deepEqual(await fsOps(page), ["on ws-a"]);
 });
+test("landing strip: a workspace on two hosts stays when either copy crashes after Greenlight asked, and goes when that copy had crashed before", async page => {
+  const at = (h, x = {}) => ({...threeWs[0], _runHost: h, path: `/${h}/ws-a`, ...x}), down = {state: "crashed", agent: {state: "none"}}, ask = id => ping(id, ["ws-a"], {host: "two", primary: false});
+  const q = ask("q1"); await upTo(page, 2, [at("one"), at("two")]); await bells(page, q); await tell(page, "send ws-a"); await redis(page, q);
+  await upTo(page, 3, [at("one", down), at("two")]); await pingSaid(page, q, "sent"); await page.waitForTimeout(100); assert.deepEqual(await fsOps(page), [], "crashed with the answer on its way");
+  const r = ask("q2"); await upTo(page, 4, [at("one"), at("two")]); await bells(page, r); await tell(page, "send ws-a"); await page.waitForFunction(() => ui.answering === "ws-a");
+  await upTo(page, 5, [at("one", down), at("two")]); await redis(page, r); await bells(page); await pingSaid(page, r, "sending", "sent"); await page.waitForTimeout(100); assert.deepEqual(await fsOps(page), [], "crashed with the question open");
+  const s = ask("q3"); await bells(page, s); await page.evaluate(() => { runwaySend([puckOf("ws-a")]) }); await redis(page, s); await bells(page); await pingSaid(page, s, "sending", "sent");
+  await page.waitForTimeout(100); assert.ok((await fsOps(page)).includes("on ws-a"), "it had crashed before it was asked");
+});
 test("Chief offers: Not now holds however long the list is", async page => {
   await page.evaluate(() => { for (let i = 0; i < 6000; i++) OFFER.no.add("old" + i); offerKeep() }); await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.offerNo());
   assert.equal(await page.evaluate(() => OFFER.no.has("old0") && JSON.parse(localGet("offerNo")).length === 5000), true); assert.deepEqual((await posts(page, "offer")).pop().items, []);
