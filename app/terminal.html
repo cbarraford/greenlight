@@ -6127,19 +6127,19 @@ function portsFill(box, ws, o){
   }
 }
 // an agent that finished, wants you, or says so (OSC 9/777): each marks its tab, and only one that can't go on without you notifies,
-// once per change; none for the pane you're looking at or auto-run's tabs. p.told: this idle stop already notified (cleared on visit or a new working turn)
+// once per change; a finish is a toast while the window has focus. None for the pane you're looking at or auto-run's tabs. p.told: this idle stop already notified (cleared on visit or a new working turn)
 var pinged = new Map();
 function ping(p, what, text, why){
   if (p.tab.auto || (p === cur?.focus && document.hasFocus())) return;
   const done = / finished$/.test(what), news = done || what === "says";
   p.told = !!(p.bell && p.told);
   p.bell = true; p.why = why || (done ? "Finished" : "Asking");
-  if (news) return;  // before the 10 s limit, so a question right after it still gets through
   if (Date.now() - (pinged.get(p.id) || 0) < 10e3) return;
+  const ws = wsName(p.tab.ws), pop = t => toast(t, {sub: String(text).slice(0, 120), act: ["Show", () => focusPane(p)]});
+  if (news) return void (done && document.hasFocus() && pop(`${ws} finished`));  // starts no 10 s limit, so a question right after it still gets through
   p.told = true;
   pinged.set(p.id, Date.now());
-  const ws = wsName(p.tab.ws);
-  if (document.hasFocus()) return toast(why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`, {sub: String(text).slice(0, 120), act: ["Show", () => focusPane(p)]});
+  if (document.hasFocus()) return pop(why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`);
   post({cmd: "notify", kind: "agent-waiting", title: `${ws}: ${what}`, body: String(text).slice(0, 300), pane: p.id, session: p.session, ws: p.tab.ws || ""});  // its banner, clicked: this pane (term.showPane)
 }
 function badgeSync(){ const n = [...panes.values()].filter(p => p.bell && tabInView(p.tab) && hasStatus(p)).length, w = $("shead")?.querySelector(".wait");
