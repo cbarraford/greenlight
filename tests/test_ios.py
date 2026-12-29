@@ -198,7 +198,10 @@ def test_only_the_push_tests_restart_springboard():
     """They wait for it to come back. A restart anywhere else leaves the next test's app launch to freeze XCTest."""
     ui = Path(__file__).resolve().parent.parent / "ios/GreenlightUITests"
     uses = {(f.name, line.strip()) for f in ui.glob("*.swift") for line in f.read_text().splitlines() if "com.apple.springboard" in line}
-    others = [line for name, line in uses if name != "Notifications.swift"]
+    home = "AnswersOnHome.swift"  # adds a widget to the Home Screen, so it presses SpringBoard's buttons
+    assert [line for name, line in uses if name == home] == ['private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")']
+    assert not re.search(r"\bphone\s*\.\s*(terminate|launch|activate)\b", (ui / home).read_text()), "it may not restart SpringBoard"
+    others = [line for name, line in uses if name not in ("Notifications.swift", home)]
     assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
 
 

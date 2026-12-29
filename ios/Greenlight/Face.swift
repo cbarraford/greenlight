@@ -539,6 +539,7 @@ struct AnswerQuestionIntent: AppIntent {
 /// The widget at each size it comes in.
 struct Face: View {
     let glance: Glance, family: WidgetFamily
+    @Environment(\.dynamicTypeSize) private var textSize
 
     var body: some View {
         switch family {
@@ -551,7 +552,7 @@ struct Face: View {
             .accessibilityElement()
             .accessibilityLabel(glance.words)
         case .accessoryRectangular: lines(DS.Space.s2).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        case .systemMedium: medium.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        case .systemMedium: medium.dynamicTypeSize(...DynamicTypeSize.accessibility1).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         default: lines(DS.Space.s8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
@@ -573,7 +574,7 @@ struct Face: View {
         if let fb = glance.feedback, fb.tone == .sent {
             VStack(alignment: .leading, spacing: DS.Space.s8) {
                 Icon("check", 20).foregroundStyle(Color.goInk)
-                Text(fb.words).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink).lineLimit(2).privacySensitive()
+                Text(fb.words).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink).lineLimit(textSize.isAccessibilitySize ? 1 : 2).privacySensitive()
                 if let n = glance.count, n > 0 {
                     Text(n == 1 ? "1 more waiting" : "\(n) more waiting").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted).monospacedDigit()
                 } else if glance.unsure {
@@ -584,7 +585,12 @@ struct Face: View {
             }
             .accessibilityElement(children: .combine)
         } else if let pick = glance.oldest {
-            mediumQuestion(pick)
+            ViewThatFits(in: .vertical) {  // the widget never grows, so larger words leave room for fewer of them; a tap opens the rest
+                mediumQuestion(pick)
+                mediumQuestion(pick, lines: 1)
+                mediumQuestion(pick, header: false, lines: 1)
+                if glance.feedback?.tone == .note { mediumQuestion(pick, header: false, lines: 1, footer: false) }  // the answers are back once the note goes
+            }
         } else {
             VStack(alignment: .leading, spacing: DS.Space.s8) {
                 Icon(glance.icon).foregroundStyle(glance.icon == "check" ? Color.goInk : glance.icon == "alert" ? .muted : .needs)
@@ -612,7 +618,7 @@ struct Face: View {
         return [choices[0], choices[pickIndex]]
     }
 
-    private func mediumQuestion(_ pick: Glance.Pick) -> some View {
+    private func mediumQuestion(_ pick: Glance.Pick, header: Bool = true, lines: Int = 2, footer: Bool = true) -> some View {
         let q = pick.question
         let open = q.options.filter { $0.held == nil }
         let shown = Self.visibleOptions(for: q)
@@ -622,20 +628,22 @@ struct Face: View {
         let hasNote = glance.feedback?.tone == .note
 
         return VStack(alignment: .leading, spacing: DS.Space.s4) {
-            HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
-                Icon(pick.reachable ? "needs-fill" : "alert", 12).foregroundStyle(pick.reachable ? Color.needs : .muted)
-                Text(q.headline)
-                    .type(DS.TypeRole.label, 500)
-                    .foregroundStyle(pick.reachable ? Color.needs : .muted)
-                    .lineLimit(1)
-                    .privacySensitive()
-                Spacer(minLength: DS.Space.s4)
-                if let n = glance.count, n > 1 {
-                    Text("1 of \(n)")
-                        .type(DS.TypeRole.labelSm)
-                        .monospacedDigit()
-                        .foregroundStyle(Color.muted)
-                        .fixedSize()
+            if header {
+                HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
+                    Icon(pick.reachable ? "needs-fill" : "alert", 12).foregroundStyle(pick.reachable ? Color.needs : .muted)
+                    Text(q.headline)
+                        .type(DS.TypeRole.label, 500)
+                        .foregroundStyle(pick.reachable ? Color.needs : .muted)
+                        .lineLimit(1)
+                        .privacySensitive()
+                    Spacer(minLength: DS.Space.s4)
+                    if let n = glance.count, n > 1 {
+                        Text("1 of \(n)")
+                            .type(DS.TypeRole.labelSm)
+                            .monospacedDigit()
+                            .foregroundStyle(Color.muted)
+                            .fixedSize()
+                    }
                 }
             }
             if let fb = glance.feedback, fb.tone == .note {
@@ -644,11 +652,13 @@ struct Face: View {
             Text(q.question)
                 .type(DS.TypeRole.titleSm)
                 .foregroundStyle(Color.ink)
-                .lineLimit(hasNote ? 1 : 2)
+                .lineLimit(hasNote ? 1 : lines)
                 .privacySensitive()
                 .invalidatableContent()
             Spacer(minLength: DS.Space.s4)
-            if !pick.reachable {
+            if !footer {
+                EmptyView()
+            } else if !pick.reachable {
                 HStack(spacing: DS.Space.s4) {
                     Text(glance.asOfText ?? "Can't reach \(pick.hostName)")
                         .type(DS.TypeRole.caption)
@@ -680,6 +690,7 @@ struct Face: View {
                         .accessibilityLabel("\(extra) more \(extra == 1 ? "answer" : "answers") in Greenlight")
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)  // both answers as tall as the taller one, at any text size
                 .invalidatableContent()
             }
         }
@@ -701,7 +712,7 @@ struct Face: View {
                         .privacySensitive()
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: uniformPickHeight ? 36 : 32)
+            .frame(maxWidth: .infinity, minHeight: uniformPickHeight ? 36 : 32, maxHeight: .infinity)
             .padding(.horizontal, DS.Space.s8)
             .padding(.vertical, DS.Space.s4)
             .background(Color.raised, in: .rect(cornerRadius: DS.Radius.sm))

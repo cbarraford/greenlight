@@ -914,6 +914,39 @@ import WidgetKit
         }
     }
 
+    /// Every text size, on the smallest iPhone's medium widget: words that need more room than there is are cut off at the top and the bottom.
+    @Test func mediumWidgetFitsAtEveryTextSize() throws {
+        let opts = ["Keep the rows it could read and list the others", "Throw it away and start again", "Ask me later"].map { Question.Option(label: $0, does: "", held: nil) }
+        let words = "The import finished with 14 rows it couldn't read. Keep the rows it did read, or throw the import away and start again?"
+        let long = try question("Last year's orders, imported from the old shop", asked: 10, id: "q", text: words, options: opts, suggest: .init(choice: opts[0].label, agree: 4, count: 5))
+        let held = try question("Search index", asked: 10, id: "h", text: words, options: [.init(label: "Merge it", does: "", held: "Merging stays on your Mac, where you can read the whole change first.")])
+        let note = Glance.Feedback(tone: .note, words: "That question was already settled, so your answer wasn't sent.", until: .distantFuture)
+        func pick(_ q: Question, _ reachable: Bool = true) -> Glance.Pick { .init(device: "a", hostName: "studio", question: q, reachable: reachable) }
+        let states: [String: Glance] = [
+            "asks": Glance(count: 12, oldest: pick(long)),
+            "note": Glance(count: 12, oldest: pick(long), feedback: note),
+            "held": Glance(count: 1, oldest: pick(held)),
+            "away": Glance(count: 12, asOf: Date(timeIntervalSince1970: 1_800_000_000), oldest: pick(long, false)),
+            "sent": Glance(count: 1, feedback: .init(tone: .sent, words: "Sent “\(opts[0].label)”", until: .distantFuture)),
+            "settled": Glance(count: 0, feedback: note),
+        ]
+        let room = CGSize(width: 329 - 32, height: 155 - 32)
+        for (state, glance) in states {
+            for size in DynamicTypeSize.allCases {
+                let face = Face(glance: glance, family: .systemMedium).environment(\.dynamicTypeSize, size)
+                let needs = UIHostingController(rootView: face).sizeThatFits(in: room)
+                // a point more is only rounding to whole pixels
+                #expect(needs.height <= room.height + 1 && needs.width <= room.width + 1, "\(state) at \(size) needs \(needs)")
+                guard [.large, .xxxLarge, .accessibility5].contains(size) else { continue }
+                for look in [ColorScheme.light, .dark] {
+                    let r = ImageRenderer(content: face.frame(width: room.width, height: room.height).padding(16).background(Color.canvas).environment(\.colorScheme, look))
+                    r.scale = 3
+                    Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-widget-fit-\(state)-\(size)-\(look == .dark ? "dark" : "light").png")
+                }
+            }
+        }
+    }
+
     @Test func aPushSaysWhichHostAndQuestion() throws {
         let q = try question("Sign-in", asked: 5)
         let about = Alerts.About(["host": "a", "question": "Sign-in", "ask": String(decoding: try JSONEncoder().encode(q), as: UTF8.self)])
