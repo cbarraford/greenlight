@@ -15,13 +15,6 @@ import WidgetKit
                  options: options, suggest: suggest, typed_held: typedHeld)
     }
 
-    private struct FakeVault: HostVault {
-        let result: Result<[Host], Vault.LoadError>
-        func load() -> Result<[Host], Vault.LoadError> { result }
-        func save(_: [Host]) -> Bool { true }
-        func clear() -> Bool { true }
-    }
-
     @Test func countsEveryHostAndNamesTheOldest() throws {
         let (a, b) = (try host("a"), try host("b")), t0 = Date(timeIntervalSince1970: 1_000_000)
         let first = Glance.look([(a, [try question("Sign-in", asked: 20)]), (b, [try question("Export", asked: 10)])], was: [:], at: t0)
@@ -94,21 +87,41 @@ import WidgetKit
         #expect(AppLink(AppLink.loft.url) == .loft)
         let qLink = AppLink.question(device: "dev-1", id: "abc-2")
         #expect(AppLink(qLink.url) == qLink)
-        // Extra parameters are ignored; unknown hosts or schemes are refused.
+        // Extra parameters are ignored; unknown hosts, schemes, or blank identifiers are refused.
         #expect(AppLink(try #require(URL(string: "greenlight://question?host=dev-1&id=abc-2&answer=Yes"))) == qLink)
         #expect(AppLink(try #require(URL(string: "greenlight://answer?host=dev-1&id=abc-2&choice=Yes"))) == nil)
         #expect(AppLink(try #require(URL(string: "greenlight://question?host=dev-1"))) == nil)
         #expect(AppLink(try #require(URL(string: "greenlight://question?id=abc-2"))) == nil)
+        #expect(AppLink(try #require(URL(string: "greenlight://question?host=dev-1&id=%20"))) == nil)
+        #expect(AppLink(try #require(URL(string: "greenlight://question?host=%20%0A&id=abc-2"))) == nil)
         #expect(AppLink(try #require(URL(string: "https://example.com/question?host=a&id=b"))) == nil)
     }
 
-    @Test func storeOpenRoutesQuestionAndMarksSettledDoubt() throws {
-        let a = try host("a")
-        let store = Store(vault: FakeVault(result: .success([a])), known: Known(name: "test-\(UUID().uuidString)"))
+    @Test func storeOpenRoutesQuestionAndMarksSettledDoubt() async throws {
+        let srv = try LocalHTTP { req in
+            guard req.path == "/v1/questions" else { return .json(404, "{}") }
+            return .json(200, #"{"questions":[{"id":"q-known","seen":"s","kind":"asked","question":"?","asked":10,"workspace":"w","worktree_id":null,"goal":"Sign-in","step":null,"mr":null,"typed_held":"","options":[]}]}"#)
+        }
+        defer { srv.stop() }
+        let a = try JSONDecoder().decode(Host.self, from: Data(#"{"url":"\#(srv.url.absoluteString)","name":"studio","token":"t","device":"a"}"#.utf8))
+        let vault = StubVault(.failure(.unavailable))
+        let store = testStore(vault)
         defer { store.known.forgetAll() }
+        #expect(store.vaultError == .unavailable)
 
+        // Recover from .unavailable vault on link open.
+        vault.loadResult = .success([a])
         #expect(store.open(.loft) == nil)
         #expect(store.route == .loft)
+        #expect(store.hosts.count == 1)
+
+        // Refresh so `fresh` is genuinely true, then verify known vs unknown ids.
+        await store.refreshQuestions(a)
+        #expect(store.hosts.first?.fresh == true)
+
+        #expect(store.open(.question(device: "a", id: "q-known")) == a)
+        #expect(store.route == .answer(Store.Asked.id(a, "q-known")))
+        #expect(store.hosts.first?.fresh == true)
 
         let opened = store.open(.question(device: "a", id: "q-9"))
         #expect(opened == a)
@@ -120,152 +133,412 @@ import WidgetKit
         #expect(store.route == .loft)
     }
 
-    @Test func answerIntentRequiresUnlock() {
+    @Test func answerIntentRequiresUnlockAndIsNotDiscoverable() async throws {
         #expect(AnswerQuestionIntent.authenticationPolicy == .requiresLocalDeviceAuthentication)
+        #expect(AnswerQuestionIntent.isDiscoverable == false)
+        defer { Glance.Box.clearKeychain(prefix: "widget-") }
+        let intent = AnswerQuestionIntent(device: "missing-\(UUID().uuidString)", questionID: "q", seen: "s", choice: "Yes")
+        _ = try await intent.perform()
+        #expect(Glance.Box.shared.loadReply()?.feedback.tone == .note)
+    }
+
+    @Test func visibleOptionsKeepChiefsPickWhenThirdOrLater() throws {
+        let opts = [
+            Question.Option(label: "First", does: "1", held: nil),
+            Question.Option(label: "Second", does: "2", held: nil),
+            Question.Option(label: "Third", does: "3", held: nil),
+            Question.Option(label: "Fourth", does: "4", held: nil),
+        ]
+        let qNoPick = try question("Sign-in", asked: 10, id: "q1", options: opts)
+        #expect(Face.visibleOptions(for: qNoPick).map(\.label) == ["First", "Second"])
+
+        let qThirdPick = try question("Sign-in", asked: 10, id: "q2", options: opts, suggest: .init(choice: "Third", agree: 4, count: 5))
+        #expect(Face.visibleOptions(for: qThirdPick).map(\.label) == ["First", "Third"])
     }
 
     private actor CallLog {
         var sent: [(String, String, String)] = []
+        var fetched: [([String], String?)] = []
         func record(_ id: String, _ seen: String, _ choice: String) { sent.append((id, seen, choice)) }
-        func reset() { sent = [] }
+        func recordFetch(_ hosts: [Host], _ first: String?) { fetched.append((hosts.map(\.device), first)) }
+        func reset() { sent = []; fetched = [] }
         var count: Int { sent.count }
+    }
+
+    private final class ClockBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: Date
+        init(_ initial: Date) { self.current = initial }
+        var now: Date { lock.withLock { current } }
+        func advance(by seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+        func set(_ date: Date) { lock.withLock { current = date } }
+    }
+
+    private actor SyncGate {
+        private var arrived = false
+        private var waiter: CheckedContinuation<Void, Never>?
+        private var releaseWaiter: CheckedContinuation<Void, Never>?
+        private var released = false
+
+        func arriveAndWait() async {
+            arrived = true
+            waiter?.resume()
+            waiter = nil
+            if !released {
+                await withCheckedContinuation { releaseWaiter = $0 }
+            }
+        }
+
+        func waitForArrival() async {
+            if !arrived {
+                await withCheckedContinuation { waiter = $0 }
+            }
+        }
+
+        func release() {
+            released = true
+            releaseWaiter?.resume()
+            releaseWaiter = nil
+        }
     }
 
     @Test func widgetAnswerOutcomesAndTimelineTransitions() async throws {
         let dir = URL.temporaryDirectory.appending(path: "widget-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let knownFile = dir.appending(path: "known.json")
-        let replyFile = dir.appending(path: "reply.json")
+        let box = Glance.Box.files(known: dir.appending(path: "known.json"), reply: dir.appending(path: "reply.json"))
 
         let a = try host("a")
+        let b = try host("b")
         let opts = [Question.Option(label: "Retry it", does: "Runs again", held: nil),
                     Question.Option(label: "Leave it", does: "Nothing", held: nil)]
         let q1 = try question("Sign-in", asked: 10, id: "q1", seen: "s1", text: "Run the job again?", options: opts)
         let q2 = try question("Export", asked: 20, id: "q2", seen: "s2", text: "Ship the export?", options: opts)
-        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_800_000_000))
         let log = CallLog()
 
-        // 1. Recorded: sends seen, shows confirmation then transitions to next question.
+        // 1. Recorded with slow network (6s): feedback window starts AFTER network finishes, and timeline fast path skips fetch.
+        let tStart = clock.now
         let recorded = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
-            send: { _, id, seen, choice in await log.record(id, seen, choice); return .recorded },
-            fetch: { _ in [(a, [q2])] }
+            send: { _, id, seen, choice in
+                clock.advance(by: 4)
+                await log.record(id, seen, choice)
+                return .recorded
+            },
+            fetch: { hosts, first in
+                clock.advance(by: 2)
+                await log.recordFetch(hosts, first)
+                return [(a, [q2])]
+            }
         )
         let sentArgs = await log.sent
         #expect(sentArgs.count == 1 && sentArgs[0] == ("q1", "s1", "Retry it"))
+        #expect(await log.fetched.first?.1 == "a")
         #expect(recorded.tone == .sent && recorded.words.contains("Retry it"))
-        let entries = await Glance.timeline(hosts: [a], knownFile: knownFile, replyFile: replyFile, now: t0, fetch: { _ in [(a, [q2])] })
+        #expect(recorded.until == tStart.addingTimeInterval(9))  // 6s network + full 3s display window
+
+        await log.reset()
+        clock.advance(by: 0.5)
+        let entries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { hosts in await log.recordFetch(hosts, nil); return [(a, [q2])] })
+        #expect(await log.fetched.isEmpty)  // < 2s fast path reuses cached glance
         #expect(entries.count == 2)
         #expect(entries[0].glance.feedback?.tone == .sent)
         #expect(entries[1].date == recorded.until)
         #expect(entries[1].glance.feedback == nil)
         #expect(entries[1].glance.oldest?.question.id == "q2")
 
+        // Fast path is invalidated if hosts change (unpairing drops cached glance & feedback).
+        let unpairedNow = await Glance.timeline(hosts: [], box: box, clock: { clock.now }, fetch: { _ in [] })
+        #expect(unpairedNow.count == 1)
+        #expect(unpairedNow[0].glance.words == "Pair a host")
+        #expect(unpairedNow[0].glance.feedback == nil)
+
+        // Expired reply is cleaned up once `now >= until`.
+        clock.advance(by: 5)
+        let afterExpiry = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q2])] })
+        #expect(afterExpiry.count == 1 && afterExpiry[0].glance.feedback == nil)
+        #expect(box.loadReply() == nil)
+
         // 2. Passed to Chief.
         let passed = await Glance.answer(
             device: "a", questionID: "q2", seen: "s2", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
             send: { _, _, _, _ in .passed },
-            fetch: { _ in [(a, [])] }
+            fetch: { _, _ in [(a, [])] }
         )
         #expect(passed.tone == .sent && passed.words.contains("Chief"))
 
-        // 3. Changed: never resends, reloads updated question, says why.
+        // 3. Changed: never resends, reloads updated question, says why, and doesn't leak note onto unrelated question.
         let q1New = try question("Sign-in", asked: 10, id: "q1", seen: "s1-new", text: "Failed three times. Run again?", options: opts)
         await log.reset()
         let changed = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
             send: { _, id, seen, choice in await log.record(id, seen, choice); return .changed },
-            fetch: { _ in [(a, [q1New])] }
+            fetch: { _, _ in [(a, [q1New])] }
         )
         #expect(await log.count == 1)
         #expect(changed.tone == .note && changed.words.contains("changed"))
-        let changedEntries = await Glance.timeline(hosts: [a], knownFile: knownFile, replyFile: replyFile, now: t0, fetch: { _ in [(a, [q1New])] })
+        let changedEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q1New])] })
         #expect(changedEntries[0].glance.oldest?.question.seen == "s1-new")
         #expect(changedEntries[0].glance.feedback?.words.contains("changed") == true)
+
+        // After the 2s fast path, if another question is now oldest, the q1 note doesn't attach to q2.
+        clock.advance(by: 3)
+        let otherQEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q2])] })
+        #expect(otherQEntries.count == 1 && otherQEntries[0].glance.oldest?.question.id == "q2")
+        #expect(otherQEntries[0].glance.feedback == nil)
 
         // 4. Closed: never resends, reloads, says why.
         await log.reset()
         let closed = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
             send: { _, id, seen, choice in await log.record(id, seen, choice); return .closed },
-            fetch: { _ in [(a, [])] }
+            fetch: { _, _ in [(a, [])] }
         )
         #expect(await log.count == 1)
         #expect(closed.tone == .note && closed.words.contains("settled"))
 
-        // 5. Held on Mac.
+        // 5. Held on Mac & explicit server refusal.
         let held = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Merge it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
             send: { _, _, _, _ in .held("Merges stay on your Mac.") },
-            fetch: { _ in [(a, [q1])] }
+            fetch: { _, _ in [(a, [q1])] }
         )
         #expect(held.tone == .note && held.words == "Merges stay on your Mac.")
 
-        // 6. Unreachable host: keeps last known question with As of and no working buttons.
-        _ = await Glance.timeline(hosts: [a], knownFile: knownFile, replyFile: replyFile, now: t0 - 300, fetch: { _ in [(a, [q1])] })
-        let unreachable = await Glance.answer(
-            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+        let refused = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Merge it",
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
-            send: { _, _, _, _ throws(Trouble) in throw .unreachable },
-            fetch: { _ in [(a, nil)] }
+            send: { _, _, _, _ throws(Trouble) in throw .refused("Too many requests.") },
+            fetch: { _, _ in [(a, [q1])] }
         )
-        #expect(unreachable.tone == .note && unreachable.words.contains("Can't reach"))
-        let downEntries = await Glance.timeline(hosts: [a], knownFile: knownFile, replyFile: replyFile, now: t0, fetch: { _ in [(a, nil)] })
+        #expect(refused.tone == .note && refused.words == "Too many requests.")
+
+        // 6. Unreachable & notRunning: honest uncertain wording, doesn't re-fetch dead host, preserves As of & full 10s note after 10s timeout.
+        box.clearReply()
+        _ = await Glance.timeline(hosts: [a], box: box, clock: { clock.now.addingTimeInterval(-300) }, fetch: { _ in [(a, [q1])] })
+        await log.reset()
+        let tBeforeTimeout = clock.now
+        let unreachable = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil },
+            loadHosts: { .success([a]) },
+            send: { _, _, _, _ throws(Trouble) in clock.advance(by: 10); throw .unreachable },
+            fetch: { hosts, first in await log.recordFetch(hosts, first); return [] }
+        )
+        #expect(await log.fetched.isEmpty)  // sole unreachable host is not re-fetched
+        #expect(unreachable.tone == .note && unreachable.words.contains("may not have arrived"))
+        #expect(unreachable.until == tBeforeTimeout.addingTimeInterval(20))  // 10s timeout + full 10s display
+        let downEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, nil)] })
+        #expect(downEntries.count == 2)
         #expect(downEntries[0].glance.oldest?.reachable == false)
         #expect(downEntries[0].glance.asOf != nil)
+        #expect(downEntries[0].glance.feedback?.words.contains("may not have arrived") == true)
 
-        // 7. No passcode: refuses without calling host.
+        await log.reset()
+        let notRunning = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil },
+            loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ throws(Trouble) in throw .notRunning },
+            fetch: { hosts, first in await log.recordFetch(hosts, first); return [(b, [q2])] }
+        )
+        #expect(await log.fetched.first?.0 == ["b"])  // only other host fetched, never dead host `a`
+        #expect(notRunning.tone == .note && notRunning.words.contains("may not have arrived"))
+
+        // 7. Revoked host (.unpaired): removes revoked host from cached known instead of lingering.
+        await log.reset()
+        let revoked = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil },
+            loadHosts: { .success([a]) },
+            send: { _, _, _, _ throws(Trouble) in throw .unpaired },
+            fetch: { hosts, first in await log.recordFetch(hosts, first); return [] }
+        )
+        #expect(await log.fetched.isEmpty)
+        #expect(revoked.tone == .note && revoked.words.contains("no longer knows"))
+        #expect(box.loadKnown()["a"] == nil)
+
+        // 8. adjustedWas + Glance.add: host A had 2 questions, answers q1, then A drops off while B has q2 -> B's question is shown, not hidden!
+        let q1b = try question("Sign-in 2", asked: 30, id: "q1b", seen: "s1b", text: "Second on A?", options: opts)
+        box.clearReply()
+        _ = await Glance.timeline(hosts: [a, b], box: box, clock: { clock.now }, fetch: { _ in [(a, [q1, q1b]), (b, [q2])] })
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil },
+            loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ in .recorded },
+            fetch: { _, _ in [(a, nil), (b, [q2])] }
+        )
+        let afterPartial = await Glance.timeline(hosts: [a, b], box: box, clock: { clock.now }, fetch: { _ in [(a, nil), (b, [q2])] })
+        #expect(afterPartial[1].glance.count == 2)
+        #expect(afterPartial[1].glance.oldest?.device == "b")
+        #expect(afterPartial[1].glance.oldest?.question.id == "q2")
+        #expect(afterPartial[1].glance.oldest?.reachable == true)
+        #expect(afterPartial[1].glance.link == AppLink.question(device: "b", id: "q2").url)
+
+        // 9. No passcode, missing local device, unavailable vault, corrupt vault: never send.
         await log.reset()
         let noPass = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { Passcode.missing },
             loadHosts: { .success([a]) },
             send: { _, id, seen, choice in await log.record(id, seen, choice); return .recorded },
-            fetch: { _ in [(a, [q1])] }
+            fetch: { _, _ in [(a, [q1])] }
         )
         #expect(await log.count == 0)
         #expect(noPass.tone == .note && noPass.words == Passcode.missing)
+        let noPassEntries = await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in [(a, [q1])] })
+        #expect(noPassEntries.count == 2 && noPassEntries[0].glance.feedback?.words == Passcode.missing)
 
-        // 8. Unpaired host & locked vault: never send.
         await log.reset()
         let unpaired = await Glance.answer(
             device: "missing", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .success([a]) },
             send: { _, id, seen, choice in await log.record(id, seen, choice); return .recorded },
-            fetch: { _ in [(a, [q1])] }
+            fetch: { _, _ in [(a, [q1])] }
         )
         #expect(await log.count == 0 && unpaired.words.contains("no longer paired"))
 
         let locked = await Glance.answer(
             device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
-            knownFile: knownFile, replyFile: replyFile, now: t0,
+            box: box, clock: { clock.now },
             passcodeRefusal: { nil },
             loadHosts: { .failure(.unavailable) },
             send: { _, id, seen, choice in await log.record(id, seen, choice); return .recorded },
-            fetch: { _ in [(a, [q1])] }
+            fetch: { _, _ in [(a, [q1])] }
         )
         #expect(await log.count == 0 && locked.words.contains("Unlock"))
+
+        let corrupt = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil },
+            loadHosts: { .failure(.corrupt) },
+            send: { _, id, seen, choice in await log.record(id, seen, choice); return .recorded },
+            fetch: { _, _ in [(a, [q1])] }
+        )
+        #expect(await log.count == 0 && corrupt.words == Vault.LoadError.corrupt.message)
+    }
+
+    @Test func timelineFetchDoesNotOverwriteNewerConcurrentAnswer() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "widget-race-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let box = Glance.Box.files(known: dir.appending(path: "known.json"), reply: dir.appending(path: "reply.json"))
+
+        let a = try host("a")
+        let q1 = try question("Sign-in", asked: 10, id: "q1", seen: "s1")
+        let q2 = try question("Export", asked: 20, id: "q2", seen: "s2")
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_800_000_000))
+
+        // Seed an expired reply so `timeline` will want to fetch and later clear it.
+        _ = await Glance.answer(
+            device: "a", questionID: "q0", seen: "s0", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil }, loadHosts: { .success([a]) },
+            send: { _, _, _, _ in .recorded }, fetch: { _, _ in [(a, [q1])] }
+        )
+        clock.advance(by: 10)  // old reply expired
+
+        let gate = SyncGate()
+        let staleFetch = Task {
+            await Glance.timeline(hosts: [a], box: box, clock: { clock.now }, fetch: { _ in
+                await gate.arriveAndWait()
+                return [(a, [q1])]  // stale pre-answer list
+            })
+        }
+        await gate.waitForArrival()
+
+        // While the stale refresh is suspended, an interactive answer settles q1 and saves q2 + fresh reply.
+        let newer = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { clock.now },
+            passcodeRefusal: { nil }, loadHosts: { .success([a]) },
+            send: { _, _, _, _ in .recorded }, fetch: { _, _ in [(a, [q2])] }
+        )
+        await gate.release()
+        let entries = await staleFetch.value
+
+        #expect(entries.count == 2)
+        #expect(entries[0].glance.feedback == newer)
+        #expect(entries[1].glance.oldest?.question.id == "q2")
+        #expect(box.loadKnown()["a"]?.oldest?.id == "q2")  // not overwritten with stale q1
+        #expect(box.loadReply()?.feedback == newer)  // newer reply was not deleted
+    }
+
+    @Test func widgetAnswerAndTimelineOverRealHTTPAndKeychain() async throws {
+        let prefix = "widget-test-\(UUID().uuidString)-"
+        let box = Glance.Box.keychain(prefix: prefix)
+        defer { Glance.Box.clearKeychain(prefix: prefix) }
+
+        let answered = NSLock()
+        nonisolated(unsafe) var isSettled = false
+        let srv = try LocalHTTP { req in
+            if req.method == "POST", req.path == "/v1/questions/q1/answer" {
+                answered.withLock { isSettled = true }
+                return .json(200, #"{"did":"tick"}"#)
+            }
+            if req.method == "POST", req.path == "/v1/questions/a%2Fb/answer" {
+                return .json(200, #"{"did":"tick"}"#)
+            }
+            if req.method == "GET", req.path == "/v1/questions" {
+                let done = answered.withLock { isSettled }
+                if done { return .json(200, #"{"questions":[]}"#) }
+                return .json(200, #"{"questions":[{"id":"q1","seen":"s1","kind":"asked","question":"Run again?","asked":10,"workspace":"w","worktree_id":null,"goal":"Sign-in","step":null,"mr":null,"typed_held":"","options":[{"label":"Retry it","does":"Runs again","held":null}]}]}"#)
+            }
+            return .json(404, "{}")
+        }
+        defer { srv.stop() }
+        let a = try JSONDecoder().decode(Host.self, from: Data(#"{"url":"\#(srv.url.absoluteString)","name":"studio","token":"t","device":"a"}"#.utf8))
+
+        // Path-segment safety: `/` in id is percent-encoded; `..` is refused locally without hitting the server.
+        let encoded = try await API.answer(a, id: "a/b", seen: "s", "Retry it")
+        #expect(encoded == .recorded)
+        await #expect(throws: Trouble.self) {
+            _ = try await API.answer(a, id: "..", seen: "s", "Retry it")
+        }
+
+        // Full default API.answer + API.questions path over LocalHTTP and shared Keychain Box.
+        let fb = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box,
+            passcodeRefusal: { nil },
+            loadHosts: { .success([a]) }
+        )
+        #expect(fb.tone == .sent && fb.words.contains("Retry it"))
+        let post = try #require(srv.requests.first { $0.method == "POST" && $0.path == "/v1/questions/q1/answer" })
+        let body = try JSONDecoder().decode([String: String].self, from: post.body)
+        #expect(body == ["seen": "s1", "answer": "Retry it"])
+
+        let entries = await Glance.timeline(hosts: [a], box: box)
+        #expect(entries.count == 2)
+        #expect(entries[0].glance.feedback?.tone == .sent)
+        #expect(entries[1].glance.count == 0)
     }
 
     /// Pictures of each face, for looking at next to the design.
@@ -311,9 +584,9 @@ import WidgetKit
         let mediumOnly: [String: Glance] = [
             "more": Glance(count: 1, about: "Faster sign-in", oldest: .init(device: "a", hostName: "studio", question: qMore, reachable: true)),
             "held": Glance(count: 1, about: "Search index", oldest: .init(device: "a", hostName: "studio", question: qHeld, reachable: true)),
-            "sent": Glance(count: 1, about: "Export", feedback: .init(tone: .sent, words: "Sent “Retry it”", at: t0, until: t0 + 3)),
+            "sent": Glance(count: 1, about: "Export", feedback: .init(tone: .sent, words: "Sent “Retry it”", until: t0 + 3)),
             "changed": Glance(count: 1, about: "Faster sign-in", oldest: .init(device: "a", hostName: "studio", question: qPick, reachable: true),
-                              feedback: .init(tone: .note, words: "The question changed, so your answer wasn't sent.", at: t0, until: t0 + 10)),
+                              feedback: .init(tone: .note, words: "The question changed, so your answer wasn't sent.", until: t0 + 10)),
         ]
         for (state, glance) in mediumOnly {
             for look in [ColorScheme.light, .dark] {
@@ -349,11 +622,15 @@ import WidgetKit
 
     /// Before the first unlock the Keychain can't be read. That isn't having no hosts: what was known stands, with its date.
     @Test func aLockedKeychainForgetsNothing() async throws {
-        let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file) }
+        let dir = URL.temporaryDirectory.appending(path: "widget-locked-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appending(path: "known.json")
+        let box = Glance.Box.files(known: file, reply: dir.appending(path: "reply.json"))
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         try JSONEncoder().encode(Glance.look([(try host("a"), [try question("Export", asked: 10)])], was: [:], at: t0).known).write(to: file)
-        let locked = await Glance.ask(nil, file: file)
+        let entries = await Glance.timeline(hosts: nil, box: box)
+        let locked = try #require(entries.first?.glance)
         #expect((locked.words, locked.about, locked.asOf) == ("1 answer needed", "Export", t0))
         #expect(locked.detail?.hasPrefix("As of ") == true && locked.detail?.contains("waiting") == false)
         #expect(locked.oldest?.reachable == false)

@@ -463,4 +463,31 @@ import XCTest
         }
         XCTAssertEqual(found, [])
     }
+
+    func testWidgetLinksOpenQuestionSettledAndLoftWithoutAnswering() throws {
+        let q1 = try host.ask("job", mins: 20)
+        let q2 = try host.ask("long", mins: 5)
+        launch()
+        try pair()
+        title("Two answers needed")
+
+        let devices = try XCTUnwrap(try host("state")["devices"] as? [String])
+        let device = try XCTUnwrap(devices.first)
+
+        // Opening a question link navigates straight to that question and never records an answer.
+        app.open(try XCTUnwrap(URL(string: "greenlight://question?host=\(device)&id=\(q2)&answer=Retry+it")))
+        see(app.buttons["send"])
+        see(app.staticTexts["2 of 2"])
+        XCTAssertEqual(try host.answers, [])
+
+        // Opening a settled question link explains that it is already settled.
+        try host("answer", ["id": q2, "text": "Throw it away and start again"])
+        app.open(try XCTUnwrap(URL(string: "greenlight://question?host=\(device)&id=\(q2)")))
+        see(app.staticTexts["This one is settled"])
+
+        // Opening the Loft link returns to Loft with the remaining question.
+        app.open(try XCTUnwrap(URL(string: "greenlight://loft")))
+        title("One answer needed")
+        _ = q1
+    }
 }

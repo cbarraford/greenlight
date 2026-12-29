@@ -373,8 +373,9 @@ enum AppLink: Hashable, Sendable {
         switch host {
         case "loft": self = .loft
         case "question":
-            guard let device = q.first(where: { $0.name == "host" })?.value, !device.isEmpty,
-                  let id = q.first(where: { $0.name == "id" })?.value, !id.isEmpty else { return nil }
+            let device = q.first(where: { $0.name == "host" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let id = q.first(where: { $0.name == "id" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !device.isEmpty, !id.isEmpty else { return nil }
             self = .question(device: device, id: id)
         default: return nil
         }
@@ -527,7 +528,10 @@ enum API {
 
     /// Sends an answer using the `id` and `seen` shown on screen or in a widget.
     static func answer(_ h: Host, id: String, seen: String, _ answer: String) async throws(Trouble) -> Outcome {
-        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/questions/\(id)/answer"), token: h.token, body: ["seen": seen, "answer": answer])
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != ".", clean != ".." else { throw Trouble.refused("That question link isn't valid.") }
+        let url = h.url.appending(component: "v1").appending(component: "questions").appending(component: clean).appending(component: "answer")
+        let (code, data, _) = try await call("POST", url, token: h.token, body: ["seen": seen, "answer": answer])
         let f = try? JSONDecoder().decode(Fault.self, from: data)
         switch f?.did {
         case "changed": return .changed

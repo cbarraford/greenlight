@@ -59,10 +59,10 @@ struct Provider: TimelineProvider {
 
     func getTimeline(in _: Context, completion: @escaping @Sendable (Timeline<Entry>) -> Void) {
         Task {
-            let now = Date.now
-            let raw = await Glance.timeline(hosts: try? Vault().load().get(), now: now)
+            let raw = await Glance.timeline(hosts: try? Vault().load().get())
             let entries = raw.map { Entry(date: $0.date, glance: $0.glance) }
-            completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(15 * 60))))
+            let next = (entries.first?.date ?? Date.now).addingTimeInterval(15 * 60)
+            completion(Timeline(entries: entries, policy: .after(next)))
         }
     }
 }
