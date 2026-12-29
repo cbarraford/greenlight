@@ -344,6 +344,31 @@ def test_upstream_moving_between_the_question_and_the_fetch(fork, tmp_path, new_
     assert head == newer == _git(main, "rev-parse", "upstream/main") and "warn" not in out
 
 
+def test_a_fetch_beside_a_failed_one_counts(fork, tmp_path, new_ws, monkeypatch):
+    main, up, real = fork["main"], fork["upstream_bare"], subprocess.run
+    want = _commit(up, tmp_path / "up", _git(main, "rev-parse", "upstream/main"), "refs/heads/main", "later.txt")
+
+    def run(cmd, *a, **kw):
+        if "--refmap=" in cmd:  # another fetch finishes first, and this one's connection drops
+            _git(main, "fetch", "-q", "upstream")
+            kw["env"] = {**kw["env"], "GIT_SSH_COMMAND": "false"}
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(ade_common.subprocess, "run", run)
+    head, out = new_ws("beside")
+    assert head == want and "warn" not in out
+
+
+def test_a_tip_git_refuses_to_store_is_said(fork, tmp_path, new_ws):
+    main, up = fork["main"], fork["upstream_bare"]
+    old = _git(main, "rev-parse", "upstream/main")
+    root = _commit(up, tmp_path / "up", old, "refs/heads/main", "one.txt")
+    _commit(up, tmp_path / "up", root, "refs/heads/main", "two.txt")
+    (up / "shallow").write_text(root + "\n")  # git fetch exits 0 here and moves nothing
+    head, out = new_ws("shallow")
+    assert head == old and "may be behind" in out["warn"]
+
+
 @pytest.mark.parametrize("name", ["main:refs/heads/mine", "main:refs/tags/v1", "*"])
 def test_a_remotes_default_branch_is_never_read_as_a_refspec(fork, monkeypatch, name):
     main, real = fork["main"], subprocess.run

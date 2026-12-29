@@ -238,24 +238,23 @@ def learn_base_head(path):
     def ask(*args, timeout=20):
         p = subprocess.run(bins.argv(["git", "-C", str(path), *args]), capture_output=True, stdin=subprocess.DEVNULL, text=True,
                            errors="replace", timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-        return p.stdout if p.returncode == 0 else None
+        return p.stdout if p.returncode == 0 else ""
 
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        said = ask("ls-remote", "--symref", rem, "HEAD") or ""
+        said = ask("ls-remote", "--symref", rem, "HEAD")
         head = re.search(r"^ref: refs/heads/(?!HEAD\t)([^\s:*]+)\tHEAD$", said, re.M)  # the remote's own words: never a refspec
         tip = re.search(r"^([0-9a-f]{40,64})\tHEAD$", said, re.M)
         if not head or not tip:
             return ""
         ref, cached = f"refs/remotes/{rem}/{head[1]}", f"refs/remotes/{rem}/HEAD"
 
-        def current():
-            return git(path, "rev-parse", "--verify", "-q", ref) == tip[1]
-
-        # Only that ref: no tags, nothing the user's own refspecs map, and not the FETCH_HEAD an agent here may be about to
-        # use. When it fails, a fetch beside this one may have done it
-        if not current() and ask("fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", rem,
-                                 f"+refs/heads/{head[1]}:{ref}", timeout=180) is None and not current():
-            return ""
+        if (had := git(path, "rev-parse", "--verify", "-q", ref)) != tip[1]:
+            # Only that ref: no tags, nothing the user's own refspecs map, and not the FETCH_HEAD an agent here may be about to use
+            ask("fetch", "-q", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", rem,
+                f"+refs/heads/{head[1]}:{ref}", timeout=180)
+            # whether it moved, not how git ended: a fetch beside this one may have done it, and git exits 0 when it refuses a shallow remote's
+            if git(path, "rev-parse", "--verify", "-q", ref) in ("", had):
+                return ""
         if git(path, "symbolic-ref", "-q", cached) != ref:
             git(path, "symbolic-ref", cached, ref)  # for the next reader; the answer doesn't depend on it
         return git(path, "rev-parse", "--abbrev-ref", ref)
