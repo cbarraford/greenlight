@@ -290,6 +290,16 @@ extension XCUIElement {
         return ratios[ratios.count * 99 / 100]  // not the last few: one stray pixel isn't a letter
     }
 
+    /// Scrolls on until no line is half under the status bar, where iOS blurs it.
+    func clearOfTheClock() {
+        let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch.frame.maxY
+        for _ in 0..<12 {
+            guard app.staticTexts.allElementsBoundByIndex.map(\.frame).contains(where: { $0.minY < bar && $0.maxY > bar - 24 }) else { return }
+            let from = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.6))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(.init(dx: 0, dy: -24)), withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+    }
+
     /// Asks the host, or anything else that takes a moment, until it's so.
     func until(_ what: String, _ secs: TimeInterval = 30, line: UInt = #line, _ so: () throws -> Bool) throws {
         let end = Date.now + secs

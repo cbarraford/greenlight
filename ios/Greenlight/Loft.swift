@@ -91,7 +91,7 @@ private struct Welcome: View {
     }
 }
 
-private struct VaultTrouble: View {
+struct VaultTrouble: View {
     @Environment(Store.self) private var store
     let error: Vault.LoadError
     @State private var confirmingReset = false
