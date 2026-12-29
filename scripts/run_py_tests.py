@@ -539,7 +539,7 @@ def _child_env(env, n):
 
 # Scripts and packages whose tests go by another name
 TESTED_BY = {"local_gates": ("test_local_verify_gates.py",), "run_py_tests": ("test_coverage_harnesses.py", "test_local_verify_gates.py"),
-             "orch": ("test_orch_core.py",), "_gl": ("test_gl_foundation.py", "test_gl_primitives.py"), "harnesses": ("test_harnesses_contract.py",),
+             "orch": ("test_orch_core.py",), "_gl": ("test_gl_foundation.py", "test_gl_primitives.py"), "harnesses": ("test_harnesses_contract.py",), "uitest": ("test_uitest_unit.py",),
              "capture_job": ("test_preview_runs.py",), "harnesses_gen": ("test_harnesses_contract.py",), "telemetry_gen": ("test_contracts_gen.py",)}
 
 
@@ -654,10 +654,8 @@ def main(argv=None):
     if args.changed and not (scripts or pytests or bad):
         print("left to CI: every test, none is named after this diff's files")
         return 0
-    for f in files:
-        names = _focused_tests([f])
-        if names and not any((Path(args.tests_dir) / n).exists() for n in names):
-            print(f"left to CI: {f}, no test file is named after it")
+    ran = {p.name for p in (*scripts, *pytests, *(p for p, _ in bad))}
+    untested = [f for f in files if (names := _focused_tests([f])) and not names & ran]
     failed: list[str] = []
     left_out: list[str] = []
     for path, why in bad:
@@ -685,7 +683,7 @@ def main(argv=None):
         if use_cov and not failed:
             cov_errs = _emit_coverage(args.coverage, env, json_path=args.json, fail_under=args.fail_under, min_file=args.min_file)
 
-    for label in left_out:  # local_gates.py counts these lines
+    for label in [*left_out, *(f"{f}, none of its tests ran here" for f in untested)]:  # local_gates.py counts these lines, at the end of our output
         print(f"left to CI: {label}", flush=True)
     if failed:
         print(f"FAILED {len(failed)} test suite(s): {', '.join(failed)}", file=sys.stderr)

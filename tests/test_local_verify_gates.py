@@ -1151,7 +1151,8 @@ def test_changed_suites(branch):
     for script, suite in (("local_gates.py", "test_local_verify_gates.py"), ("orch/planner.py", "test_orch_core.py"),
                           ("dash_rpc/trees.py", "test_dash_rpc.py"), ("run_py_tests.py", "test_coverage_harnesses.py"), ("run_py_tests.py", "test_local_verify_gates.py"),
                           ("_gl/proc.py", "test_gl_foundation.py"), ("_gl/redaction.py", "test_gl_primitives.py"),
-                          ("_gl/telemetry_gen.py", "test_contracts_gen.py"), ("harnesses/claude.py", "test_harnesses_contract.py")):
+                          ("_gl/telemetry_gen.py", "test_contracts_gen.py"), ("_gl/capture_job.py", "test_preview_runs.py"),
+                          ("_gl/harnesses_gen.py", "test_harnesses_contract.py"), ("uitest.py", "test_uitest_unit.py"), ("harnesses/claude.py", "test_harnesses_contract.py")):
         assert suite in run_py_tests._focused_tests([f"scripts/{script}"]) and (ROOT / "tests" / suite).exists()
 
 
@@ -1256,11 +1257,14 @@ def test_a_script_with_no_suite_is_left_to_ci(branch, monkeypatch, capsys):
     import run_py_tests
     monkeypatch.setattr(run_py_tests, "ROOT", branch)
     (branch / "tests").mkdir(exist_ok=True)
-    (branch / "tests/test_tool.py").write_text("def test_ok():\n    pass\n")
-    monkeypatch.setattr(local_gates, "touched", lambda *_: ["scripts/tool.py", "scripts/orphan.py", "docs/a.md"])
+    for name in ("test_tool.py", "test_uitest_l1.py"):
+        (branch / "tests" / name).write_text("def test_ok():\n    pass\n")
+    monkeypatch.setattr(local_gates, "touched", lambda *_: ["scripts/tool.py", "scripts/orphan.py", "tests/test_uitest_l1.py", "docs/a.md"])
     assert run_py_tests.main(["--changed", "--tests-dir", str(branch / "tests")]) == 0
-    assert [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("left to CI")] == [
-        "left to CI: scripts/orphan.py, no test file is named after it"]
+    out = capsys.readouterr().out
+    # after the workers' output: the gate counts these lines in its last 200 KB
+    assert out[out.index("ran 1 worker job"):].splitlines()[1:3] == [
+        f"left to CI: {f}, none of its tests ran here" for f in ("scripts/orphan.py", "tests/test_uitest_l1.py")]
 
 
 def test_a_partial_pass_says_so(branch):
