@@ -1430,6 +1430,38 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     assert 1 <= given["test-ios"] <= 40
 
 
+def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    given = []
+
+    def gate(name, **kw):
+        with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **k: given.append(k.get("timeout")) or {"name": g, "ok": True}):
+            tryout._invoke_gate(tmp_path, name, [], None, None, **kw)
+        return given[-1]
+
+    def says(limits):
+        (tmp_path / ".greenlight-tryout.json").write_text(json.dumps({"gate_secs": limits}))
+
+    says({"test-ios": 11100})
+    assert [gate("test-ios"), gate("typecheck"), gate("test-ios", gate_timeout=40)] == [11100, None, 40]
+    with mock.patch.object(tryout, "_run_remote_tryout") as remote:
+        tryout._execute_pending_gates("mini", tmp_path, tmp_path, ["test-ios"], "full", "remote", tryout.load_config(tmp_path), ["test-ios"], False, False, True)
+    assert remote.call_args.kwargs["ssh_timeout"] == 1200 + 11100 + 3 * (11100 + 300)
+    with mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)), \
+            mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+        tryout.exec_local(tmp_path, tmp_path / "out", ["test-ios"], "ios", tmp_path / "locks", min_free_gb=0, split_pools=True)
+    assert [c.kwargs["wait_secs"] for c in acquire.call_args_list] == [3 * (11100 + 300)]
+    says({"test-ios": 60, "typecheck": 30})  # never less than what every checkout gets
+    assert [gate("test-ios"), gate("typecheck")] == [3900, None]
+    says({"test-ios": 10**9})
+    assert gate("test-ios") == tryout.MAX_GATE_SECS
+    for bad in ("soon", None, True, 1.5):
+        says({"test-ios": bad})
+        assert gate("test-ios") == 3900
+    says(["test-ios"])
+    assert gate("test-ios") == 3900
+
+
 def test_a_run_records_how_long_it_queued_for_its_slots(isolated_env, tmp_path, monkeypatch, capsys):
     _, _, tryout, _, _, _, diag = isolated_env
     locks = tmp_path / "locks"
@@ -1652,6 +1684,18 @@ def test_bughunt_fuzz_gets_1500s_and_outlasts_prebake_budget(isolated_env, tmp_p
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is True
         tryout.gate_cache_store("tree-fuzz", "base-fuzz", {"name": "bughunt-fuzz", "ok": True})
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is False
+
+
+def test_a_checkouts_longer_gate_outlasts_the_prebake_budget_too(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    import orchestrate
+
+    with mock.patch.object(tryout, "_tree_and_base", return_value=("tree-long", "base-long")):
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is False
+        (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 1800}}')
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is True
+        (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 600}}')  # what it gets anyway
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 360) is False
 
 
 def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):

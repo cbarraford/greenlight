@@ -14,10 +14,9 @@ struct Center: View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s16) {
                 header(spots)
+                Troubles(from: \.boardPage.updated, pair: pair)
                 ForEach(store.hosts) { h in
-                    if let t = h.trouble {
-                        TroubleRow(host: h, trouble: t, pair: pair)
-                    } else if h.boardPage.failed {
+                    if h.trouble == nil, h.boardPage.failed {
                         Text("The board on \(h.host.name) didn't load. Greenlight keeps trying.").type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
                     }
                 }
@@ -44,7 +43,8 @@ struct Center: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: DS.Space.s2) {
                     Text("Center").type(DS.TypeRole.titleLg).foregroundStyle(Color.ink).accessibilityAddTraits(.isHeader).accessibilityIdentifier("title")
-                    if !store.hosts.isEmpty, !store.loadingBoard { Text(working(spots)).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
+                    if store.hosts.contains(where: { $0.boardPage.page != nil }), !store.loadingBoard {  // no board, no claim about agents
+                        Text(working(spots)).type(DS.TypeRole.titleSm, 400).foregroundStyle(Color.muted) }
                 }
                 Spacer()
                 if !size.isAccessibilitySize, !spots.isEmpty {
@@ -73,8 +73,9 @@ struct Center: View {
 
     private func working(_ spots: [Store.Spot]) -> String {
         let busy = spots.filter { $0.space.agent == "working" }, on = Set(busy.map(\.host.name))
-        guard !busy.isEmpty else { return "No agent is working" }
-        return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")"
+        let was = store.oldest(store.hosts.filter { h in busy.isEmpty || busy.contains { $0.host == h.host } }.map(\.boardPage.updated))  // what they knew then, not what is
+        guard !busy.isEmpty else { return was == nil ? "No agent is working" : "No agent was working" }
+        return "\(busy.count) \(busy.count == 1 ? "agent" : "agents") \(was == nil ? "" : busy.count == 1 ? "was " : "were ")working on \(on.count == 1 ? on.first ?? "" : "\(on.count) hosts")\(was.map { " " + ago($0) } ?? "")"
     }
 
     private func board(_ spots: [Store.Spot]) -> some View {
@@ -104,7 +105,7 @@ struct Center: View {
     }
 
     @ViewBuilder private var connected: some View {
-        if store.hosts.allSatisfy({ $0.trouble == nil }) {
+        if store.hosts.allSatisfy({ $0.trouble == nil && $0.fresh }) {
             HStack(spacing: DS.Space.s8) { Icon("host"); Text("Connected over Tailscale").fixedSize() }
         }
     }

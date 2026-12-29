@@ -77,17 +77,22 @@ struct WordsField: View {
     let prompt: String
     @Binding var words: String
     @FocusState private var typing: Bool
+    @Environment(\.dynamicTypeSize) private var size
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             if words.isEmpty { Text(prompt).foregroundStyle(Color.muted).accessibilityHidden(true) }  // a field's own prompt is cut off at one line
             TextField("", text: $words, axis: .vertical).lineLimit(1...6).focused($typing).accessibilityLabel(prompt)
+                .id(size)  // a field that grew with the text size stays that tall when the size goes back, unless it's a new one
         }
         .accessibilityElement(children: .contain).accessibilityIdentifier("words")
         .type(DS.TypeRole.title, 400)
         .padding(DS.Space.s12).contentShape(.rect).onTapGesture { typing = true }
     }
 }
+
+/// Whether a page is old enough to say so.
+func isOld(_ then: Date, now: Date = .now) -> Bool { now.timeIntervalSince(then) >= 60 }
 
 /// "12m ago", as the Mac app writes it. Safe on extreme or non-finite timestamps.
 func ago(_ then: Date, now: Date = .now) -> String {

@@ -36,6 +36,15 @@ struct Glance: Hashable {
         return glance
     }
 
+    /// Asks the hosts, and keeps what they say for next time. `hosts` is nil when the pairings can't be read.
+    static func ask(_ hosts: [Host]?, file: URL = .cachesDirectory.appending(path: "known.json")) async -> Glance {
+        let was = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Known].self, from: $0) } ?? [:]
+        guard let hosts else { return unread(was: was) }
+        let (glance, known) = look(await API.questions(hosts), was: was)
+        try? JSONEncoder().encode(known).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return glance
+    }
+
     private mutating func add(_ known: [String: Known]) {
         if !known.isEmpty { count = known.values.reduce(0) { $0 + $1.count } }
         about = known.values.filter { $0.count > 0 }.min { $0.asked < $1.asked }?.about

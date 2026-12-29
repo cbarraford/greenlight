@@ -20,6 +20,7 @@ struct Question: Codable, Identifiable, Hashable, Sendable {
     let workspace: String?, goal: String?
     let options: [Option]
     var suggest: Suggestion?
+    var typed_held: String?  // why it can't be answered in your own words
 
     /// What Chief would pick, and how often you picked the same: `agree` of the last `count` like it.
     struct Suggestion: Codable, Hashable, Sendable {
@@ -109,11 +110,13 @@ struct SpacePage: Codable, Hashable, Sendable {
     let goal_text: String
     let stages: [String], stage: String?, at: String
     let `do`: String, by: String, said: String
-    let ask: Ask?
+    var ask: Ask?
     var asks: [String]?  // Question.id, the ones about it
     let agent: Agent
     let terminal: Bool
     var link: URL? { URL(string: url).flatMap { $0.scheme == "https" ? $0 : nil } }
+    /// What the phone may store: what its agent asks is read off the terminal.
+    var kept: SpacePage { var p = self; p.ask = nil; return p }
 }
 
 /// Something typed or pressed for an agent. The host types an `id` once, so sending it again after a lost reply is safe.
@@ -122,6 +125,50 @@ struct Message: Encodable, Sendable {
     let seen: String?, key: String?, text: String?
     /// Words are the same whatever is asked by now: the first try may have answered it. A choice's key means something else on another question.
     func same(_ o: Message) -> Bool { (key, text) == (o.key, o.text) && (text != nil || seen == o.seen) }
+}
+
+/// One of your messages to Chief and its reply (scripts/phone_chief.py). kind: "you", "answer" (to a question) or "allowed".
+struct ChatLine: Codable, Identifiable, Hashable, Sendable {
+    let id: String, kind: String, text: String, at: Double, about: String
+    let lost: String?       // "unsure": it may not have reached Chief
+    let decided: String?    // "allowed" or "denied": what its reply asked for
+    var why: String?        // why nothing came of allowing it: it can be allowed again
+    var reply: Turn?
+}
+
+/// Chief's reply so far. `rev` grows with it.
+struct Turn: Codable, Hashable, Sendable {
+    struct Step: Codable, Hashable, Sendable { let title: String, ok: Bool? }
+    struct Approval: Codable, Hashable, Sendable { let id: String, tool: String, what: String, held: Bool }
+    let turn: String, rev: Int, state: String, text: String, status: String
+    let steps: [Step], options: [String], approvals: [Approval]
+    var over: Bool { state != "running" }
+}
+
+/// The host takes an `id` once, so sending one again after a lost reply is safe.
+struct Saying: Encodable, Sendable {
+    var id = UUID().uuidString
+    let text: String
+
+    /// The same words as one with no word back are that one again. Not when that's the very message the host lists as `lost`: you ask for it anew.
+    static func next(_ text: String, after unsure: Saying?, lost: String? = nil) -> Saying {
+        if let unsure, unsure.text == text, lost?.hasSuffix(unsure.id) != true { return unsure }
+        return Saying(text: text)
+    }
+
+    static let most = 4000  // the host counts Unicode scalars (phone_answers.MAX_TEXT)
+    /// What sending a lost message again says. An answer names its question, as far as that fits.
+    static func again(_ l: ChatLine) -> String {
+        let about = l.about.unicodeScalars, room = most - "My answer to “…”: ".unicodeScalars.count - l.text.unicodeScalars.count
+        if about.isEmpty || room < 20 { return l.text }
+        return "My answer to “\(about.count > room ? String(about.prefix(room)) + "…" : l.about)”: \(l.text)"
+    }
+}
+struct Decision: Encodable, Sendable {
+    var id = UUID().uuidString
+    let asked: String, ids: [String], allow: Bool
+    /// This one, or the one with no word back when it's the same: that keeps its id.
+    func after(_ unsure: Decision?) -> Decision { unsure.flatMap { (asked, ids, allow) == ($0.asked, $0.ids, $0.allow) ? $0 : nil } ?? self }
 }
 
 /// When Greenlight holds what would interrupt you, as every host keeps it (scripts/away.py). The newest edit, by `at`, wins.
@@ -141,6 +188,7 @@ enum Trouble: Error, Equatable {
 /// What the host did with an answer.
 enum Outcome: Equatable {
     case recorded
+    case passed             // to Chief, who carries it out
     case closed             // answered or closed already
     case changed            // not the question this phone showed: nothing was recorded
     case held(String)
@@ -198,16 +246,21 @@ struct PairLink: Hashable, Sendable {
 /// Calls to one phone server.
 enum API {
     private static let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 10
-        #if DEBUG
-        let args = CommandLine.arguments  // a UI test's launch argument, as in App.swift, which the widget doesn't have
-        if let i = args.firstIndex(of: "-timeout"), args.count > i + 1, let secs = Double(args[i + 1]) { c.timeoutIntervalForRequest = secs }
-        #endif
+        let c = URLSessionConfiguration.ephemeral  // each request has its own time limit, which counts over one set here
         c.httpCookieStorage = nil
         c.urlCache = nil
         return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
     }()
+
+    /// How long a host gets to answer, in seconds, unless a call says otherwise.
+    static let usual: TimeInterval = limit(CommandLine.arguments)
+    static func limit(_ args: [String]) -> TimeInterval {
+        #if DEBUG
+        // a UI test's launch argument, as in App.swift, which the widget doesn't have
+        if let i = args.firstIndex(of: "-timeout"), args.count > i + 1, let secs = Double(args[i + 1]) { return secs }
+        #endif
+        return 10
+    }
 
     /// Never follow a redirect: it would carry the token to another address.
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -216,8 +269,8 @@ enum API {
 
     private struct Fault: Decodable { let why: String?, did: String? }
 
-    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil) async throws(Trouble) -> (Int, Data, String?) {
-        var r = URLRequest(url: url)
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = usual) async throws(Trouble) -> (Int, Data, String?) {
+        var r = URLRequest(url: url, timeoutInterval: secs)
         r.httpMethod = method
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let etag { r.setValue(etag, forHTTPHeaderField: "If-None-Match") }
@@ -225,8 +278,15 @@ enum API {
             r.httpBody = try? JSONEncoder().encode(body)
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        guard let (data, reply) = try? await session.data(for: r), let http = reply as? HTTPURLResponse else { throw .unreachable }
+        var got = await load(r)
+        // a connection kept from before the phone moved networks is found dead on its next use; reading again is always safe
+        if case .failure(let e) = got, method == "GET", (e as? URLError)?.code == .networkConnectionLost, (try? await Task.sleep(for: .milliseconds(500))) != nil { got = await load(r) }
+        guard case .success(let (data, reply)) = got, let http = reply as? HTTPURLResponse else { throw .unreachable }
         return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
+    }
+
+    private static func load(_ r: URLRequest) async -> Result<(Data, URLResponse), any Error> {
+        do { return .success(try await session.data(for: r)) } catch { return .failure(error) }
     }
 
     private static func fault(_ code: Int, _ data: Data) -> Trouble {
@@ -251,10 +311,10 @@ enum API {
     }
 
     /// The host's open questions, each id once so the app, the badge and the widget count the same, or nil when they're the ones `etag` came with.
-    static func questions(_ h: Host, etag: String?) async throws(Trouble) -> (questions: [Question], etag: String?)? {
+    static func questions(_ h: Host, etag: String?, secs: TimeInterval = usual) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
         var ids = Set<String>()
-        return try await page(Page.self, h, "v1/questions", etag).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.1) }
+        return try await page(Page.self, h, "v1/questions", etag, secs).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.1) }
     }
 
     static func loft(_ h: Host, etag: String?) async throws(Trouble) -> (LoftPage, etag: String?)? { try await page(LoftPage.self, h, "v1/loft", etag) }
@@ -267,16 +327,41 @@ enum API {
         return try await page(Page.self, h, "v1/center/\(id)/terminal", etag).map { ($0.0.lines, $0.1) }
     }
 
-    /// nil once its agent has it, else why not, and whether that's because it asks something else now.
-    static func tell(_ h: Host, _ id: String, _ m: Message) async throws(Trouble) -> (why: String, changed: Bool)? {
+    /// nil once its agent has it, else why not.
+    static func tell(_ h: Host, _ id: String, _ m: Message) async throws(Trouble) -> String? {
         let (code, data, _) = try await call("POST", h.url.appending(path: "v1/center/\(id)/tell"), token: h.token, body: m)
         let f = try? JSONDecoder().decode(Fault.self, from: data)
         guard let did = f?.did else { throw fault(code, data) }
-        return did == "sent" ? nil : (f?.why ?? "Its agent didn't take that.", did == "changed")
+        return did == "sent" ? nil : f?.why ?? "Its agent didn't take that."
     }
 
-    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?) async throws(Trouble) -> (T, etag: String?)? {
-        let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag)
+    /// The voice service this host's Live Chat goes to, or nil without one.
+    static func voice(_ h: Host) async throws(Trouble) -> String? {
+        struct About: Decodable { let live: String? }
+        return try await page(About.self, h, "v1/host", nil)?.0.live
+    }
+
+    struct Chat: Decodable, Sendable { let messages: [ChatLine] }
+    static func chief(_ h: Host, etag: String?) async throws(Trouble) -> (Chat, etag: String?)? { try await page(Chat.self, h, "v1/chief", etag) }
+
+    /// The reply once there's more of it than `after`, which can take the host 20 seconds. nil: it's no longer there.
+    static func turn(_ h: Host, _ id: String, after: Int) async throws(Trouble) -> Turn? {
+        let (code, data, _) = try await call("GET", h.url.appending(path: "v1/chief/turns/\(id)").appending(queryItems: [.init(name: "after", value: "\(after)")]), token: h.token, secs: 40)
+        if code == 404 { return nil }
+        guard code == 200 else { throw fault(code, data) }
+        return try decode(Turn.self, data)
+    }
+
+    /// "send", "decide", "stop" or "clear". nil once it's done, else why not. Starting Chief can take the host a while.
+    static func chief(_ h: Host, _ op: String, _ body: any Encodable & Sendable = [String: String]()) async throws(Trouble) -> String? {
+        let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/\(op)"), token: h.token, body: body, secs: 30)
+        if code == 200 { return nil }
+        guard let f = try? JSONDecoder().decode(Fault.self, from: data), f.did != nil else { throw fault(code, data) }
+        return f.why ?? "Chief didn't take that."
+    }
+
+    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?, _ secs: TimeInterval = usual) async throws(Trouble) -> (T, etag: String?)? {
+        let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag, secs: secs)
         if code == 304 { return nil }
         guard code == 200 else { throw fault(code, data) }
         return (try decode(T.self, data), tag)
@@ -291,14 +376,16 @@ enum API {
         case "held": return .held(f?.why ?? "This one is answered on your Mac.")
         case "stale", "gone": return .closed
         case "tick" where code == 200: return .recorded
+        case "chief" where code == 200: return .passed
         default: throw fault(code, data)
         }
     }
 
-    /// Each host's open questions, asked all at once; nil for one that didn't answer.
-    static func questions(_ hosts: [Host]) async -> [(host: Host, questions: [Question]?)] {
+    /// Each host's open questions, asked all at once; nil for one that didn't answer. `first`: the host that matters here, by this
+    /// phone's id there. The others get 3 seconds, so one that's off doesn't hold it up.
+    static func questions(_ hosts: [Host], first: String? = nil) async -> [(host: Host, questions: [Question]?)] {
         await withTaskGroup(of: (Host, [Question]?).self) { group in
-            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil))?.questions) } }
+            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil, secs: first == nil || first == h.device ? usual : 3))?.questions) } }
             return await group.reduce(into: []) { $0.append(($1.0, $1.1)) }
         }
     }
