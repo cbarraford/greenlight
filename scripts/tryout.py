@@ -161,6 +161,15 @@ def _resolve_host(host: str, cfg: dict[str, Any], needs_mac: bool) -> str:
     return "local" if chosen != "local" and not tryout_worker.is_worker_host(chosen) and _is_this_machine(chosen) else chosen
 
 
+def host_max_slots(cfg: dict[str, Any], host: str, pool: str = "") -> int:
+    """How many jobs of one kind `host` runs at once: its own `tryout.host_slots` entry, else `tryout.max_slots`. A Mac has one desktop."""
+    if pool == "gui":
+        return 1
+    per_host = cfg.get("host_slots")
+    own = tryout_worker.safe_int(per_host.get(host)) if isinstance(per_host, dict) else 0
+    return own if own > 0 else int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
+
+
 def validate_host(host: str) -> str:
     h = (host or "").strip()
     if h in ("", "local"):
@@ -181,6 +190,7 @@ def load_config(cwd: str | Path = ".") -> dict[str, Any]:
         "allow_workers": True,
         "remote_root": DEFAULT_REMOTE_ROOT,
         "max_slots": DEFAULT_MAX_SLOTS,
+        "host_slots": {},
         "local_max_slots": default_local_max_slots(),
         "min_free_gb": DEFAULT_MIN_FREE_GB,
         "gc_hours": DEFAULT_GC_HOURS,
@@ -1848,10 +1858,9 @@ def select_remote_host(
     if len(candidates) == 1 and not tryout_worker.is_worker_host(candidates[0]):
         return candidates[0]
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
-    max_slots = int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
     probes: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=min(4, len(candidates))) as ex:
-        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, max_slots, needs_window): h for h in candidates}
+        futs = {ex.submit(_probe_host_slot, h, remote_root, pool, host_max_slots(cfg, h, pool), needs_window): h for h in candidates}
         for fut in as_completed(futs):
             probes[futs[fut]] = fut.result()
 
@@ -2036,9 +2045,8 @@ def _select_windowless_split_host(
         return None
     pool = _pool_for_gates(wl_gates, False, False)
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
-    max_slots = int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)
     for h in others:
-        info = _probe_host_slot(h, remote_root, pool, max_slots, False)
+        info = _probe_host_slot(h, remote_root, pool, host_max_slots(cfg, h, pool), False)
         if info.get("reachable") and info.get("eligible", True) and not info.get("busy"):
             return h
     return None
@@ -2440,7 +2448,7 @@ def _run_remote_tryout(
     flags = [
         "_exec-local", "--cwd", shlex.quote(r_path), "--out", r_out_sh, "--slot-dir", r_locks_sh,
         "--tier", shlex.quote(tier), "--gates", shlex.quote(",".join(gates)),
-        "--max-slots", str(int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS)),
+        "--max-slots", str(host_max_slots(cfg, host)),
         "--min-free-gb", str(float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB)),
         "--gc-hours", str(float(cfg.get("gc_hours") or DEFAULT_GC_HOURS)),
         "--runner-label", shlex.quote(host),
@@ -2635,7 +2643,7 @@ def _run_worker_tryout(
         "want_fuzz": want_fuzz, "want_screenshots": want_screenshots,
         "needs_window": tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz),
         "fail_fast": fail_fast, "split_pools": split_pools,
-        "max_slots": int(cfg.get("max_slots") or DEFAULT_MAX_SLOTS),
+        "max_slots": host_max_slots(cfg, host),
         "min_free_gb": float(cfg.get("min_free_gb") or DEFAULT_MIN_FREE_GB),
         "gc_hours": float(cfg.get("gc_hours") or DEFAULT_GC_HOURS),
         "slot_wait_secs": slot_wait_secs, "budget_secs": worker_budget,

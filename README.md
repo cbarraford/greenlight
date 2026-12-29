@@ -304,6 +304,8 @@ sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00
 
 Check with `pmset -g sched`, or clear repeating schedules later with `sudo pmset repeat cancel`.
 
+Each test Mac runs one job of each kind at a time (`tryout.max_slots` in `config.json`). To let one bigger Mac take more, give it its own number: `"tryout": {"host_slots": {"spare": 2}}`. Jobs that open the app always run one at a time.
+
 ## Agent harnesses
 
 `harness.py` builds every headless agent command. Each harness runs with safe permissions unless you opt into bypass:
