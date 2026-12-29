@@ -461,6 +461,7 @@ def run_jobs(jobs, workers, gh, budget=None, left_out=None):
             return None
         if timed_out and left < JOB_TIMEOUT:
             left_out.append(label)
+            print("\n".join([f"--- {label}: out of time after", *out.rstrip().splitlines()[-6:]]), flush=True)
             return None
         return label, 124 if timed_out else p.returncode, out, time.monotonic() - t0
 
@@ -537,7 +538,8 @@ def _child_env(env, n):
 
 
 # Scripts and packages whose tests go by another name
-TESTED_BY = {"local_gates": "test_local_verify_gates.py", "run_py_tests": "test_coverage_harnesses.py", "orch": "test_orch_core.py"}
+TESTED_BY = {"local_gates": ("test_local_verify_gates.py",), "run_py_tests": ("test_coverage_harnesses.py", "test_local_verify_gates.py"),
+             "orch": ("test_orch_core.py",), "_gl": ("test_gl_core.py", "test_gl_foundation.py"), "harnesses": ("test_harnesses_contract.py",)}
 
 
 def _focused_tests(files):
@@ -550,7 +552,7 @@ def _focused_tests(files):
                 names.add(path.name)
             elif "scripts" in path.parts:
                 parts = path.with_suffix("").parts
-                names |= {TESTED_BY.get(n, f"test_{n}.py") for n in parts[parts.index("scripts") + 1:]}  # its package's tests too
+                names.update(*(TESTED_BY.get(n, (f"test_{n}.py",)) for n in parts[parts.index("scripts") + 1:]))  # its package's tests too
     return names
 
 
@@ -647,7 +649,7 @@ def main(argv=None):
         selected = _focused_tests(files)
     scripts, pytests, bad = _collect_suites(args.tests_dir, args.include_ui, selected)
     if args.changed and not (scripts or pytests or bad):
-        print("No direct Python tests for this diff")
+        print("left to CI: every test, none is named after this diff's files")
         return 0
     failed: list[str] = []
     left_out: list[str] = []
@@ -663,7 +665,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="gl-cov-", ignore_cleanup_errors=True) as cov_dir, lock:
         env = _prepare_cov_env(Path(cov_dir)) if use_cov else None
         jobs = _suite_commands(scripts, pytests, args.jobs, use_cov)
-        if args.changed:  # on a budget: the short ones first, and pytest stops at a failure, so running out of time never hides one
+        if args.changed:  # on a budget: the short ones first, and pytest stops at a failure, so a slow test after it never hides one
             jobs = [(lbl, [*cmd, "-x"] if lbl.startswith("pytest ") else cmd) for lbl, cmd in reversed(jobs)]
         # script suites leave their mkdtemp folders behind (hundreds a run): they go with ours. pytest keeps its own last few.
         script_tmp = Path(cov_dir) / "t"

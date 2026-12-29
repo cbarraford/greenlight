@@ -1149,7 +1149,8 @@ def test_changed_suites(branch):
         (folder / name).write_text("def test_unit():\n    assert False\n")
     assert set(run_py_tests._collect_suites(folder, False, names)[1]) == {folder / name for name in names}
     for script, suite in (("local_gates.py", "test_local_verify_gates.py"), ("orch/planner.py", "test_orch_core.py"),
-                          ("dash_rpc/trees.py", "test_dash_rpc.py"), ("run_py_tests.py", "test_coverage_harnesses.py")):
+                          ("dash_rpc/trees.py", "test_dash_rpc.py"), ("run_py_tests.py", "test_coverage_harnesses.py"), ("run_py_tests.py", "test_local_verify_gates.py"),
+                          ("_gl/proc.py", "test_gl_foundation.py"), ("harnesses/claude.py", "test_harnesses_contract.py")):
         assert suite in run_py_tests._focused_tests([f"scripts/{script}"]) and (ROOT / "tests" / suite).exists()
 
 
@@ -1185,10 +1186,11 @@ def test_pre_push_failure_and_dirty_fallback(branch):
     assert (branch / ".git/dirty").read_text().splitlines() == ["lint", "typecheck"]
 
 
-def test_focus_requires_readable_diff(branch, monkeypatch):
+def test_focus_requires_readable_diff(branch, monkeypatch, capsys):
     import run_py_tests
     monkeypatch.setattr(run_py_tests, "ROOT", branch)
     assert run_py_tests.main(["--changed", "--tests-dir", str(branch / "tests")]) == 0
+    assert "left to CI: every test" in capsys.readouterr().out  # nothing ran: not a plain pass
     monkeypatch.setattr(local_gates, "touched", lambda *_: None)
     with pytest.raises(SystemExit, match="2"):
         run_py_tests.main(["--changed"])
@@ -1210,12 +1212,12 @@ def test_a_focused_run_out_of_time_is_not_a_failure(branch, monkeypatch, capsys)
     monkeypatch.setattr(run_py_tests, "FOCUS_SECS", 6)
     folder = branch / "tests"
     folder.mkdir()
-    (folder / "test_tool.py").write_text("import time\nprint('x' * 999)\ntime.sleep(60)\n")
+    (folder / "test_tool.py").write_text("import time\nprint('x' * 999)\nprint('so far', flush=True)\ntime.sleep(60)\n")
     (folder / "test_quick.py").write_text("print(1)\nraise SystemExit(1)\n")
     argv = ["--changed", "--jobs", "1", "--tests-dir", str(folder)]
     assert run_py_tests.main(argv) == 1  # the short one ran first, and its failure counts
     out = capsys.readouterr()
-    assert "left to CI: tests/test_tool.py" in out.out and "FAILED 1 test suite(s): tests/test_quick.py" in out.err
+    assert "left to CI: tests/test_tool.py" in out.out and "so far" in out.out and "FAILED 1 test suite(s): tests/test_quick.py" in out.err
     (folder / "test_quick.py").unlink()
     assert run_py_tests.main(argv) == 0
     assert "ok  0 of 1 job(s) passed" in capsys.readouterr().out
@@ -1234,6 +1236,7 @@ def test_a_focused_run_out_of_time_never_hides_a_failure(branch, monkeypatch):
 def test_a_partial_pass_says_so(branch):
     # To the agent, and in the verifier's evidence: a check that left tests to CI isn't a plain green one.
     import tryout
+    from orch import briefs
     gate = {"name": "focused", "cmd": f"{PY} -c \"print('left to CI: a'); print('left to CI: b')\"", "globs": [], "on": ["verify"], "timeout": 60}
     for _ in range(2):  # fresh, then cached
         res = local_gates.run(str(branch), phase="verify", gates=[gate], target="main")
@@ -1241,6 +1244,8 @@ def test_a_partial_pass_says_so(branch):
     bundle = {"ok": True}
     tryout._append_local_checks(bundle, str(branch), [gate], "HEAD", "origin/main", None)
     assert bundle["ok"] and bundle["gates"][0]["detail"] == "pass, 2 left to CI"
+    brief = briefs.tryout_prebake_context({"_tryout_prebake": bundle | {"gates": [*bundle["gates"], {"name": "lint", "ok": True, "secs": 1}]}})
+    assert "focused (pass, 2 left to CI, cached), lint (pass, 1s)" in brief
 
 
 def test_a_focused_run_never_queues_behind_a_whole_one(branch, monkeypatch, tmp_path):
