@@ -246,16 +246,21 @@ struct PairLink: Hashable, Sendable {
 /// Calls to one phone server.
 enum API {
     private static let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.timeoutIntervalForRequest = 10
-        #if DEBUG
-        let args = CommandLine.arguments  // a UI test's launch argument, as in App.swift, which the widget doesn't have
-        if let i = args.firstIndex(of: "-timeout"), args.count > i + 1, let secs = Double(args[i + 1]) { c.timeoutIntervalForRequest = secs }
-        #endif
+        let c = URLSessionConfiguration.ephemeral  // each request has its own time limit, which counts over one set here
         c.httpCookieStorage = nil
         c.urlCache = nil
         return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
     }()
+
+    /// How long a host gets to answer, in seconds, unless a call says otherwise.
+    static let usual: TimeInterval = limit(CommandLine.arguments)
+    static func limit(_ args: [String]) -> TimeInterval {
+        #if DEBUG
+        // a UI test's launch argument, as in App.swift, which the widget doesn't have
+        if let i = args.firstIndex(of: "-timeout"), args.count > i + 1, let secs = Double(args[i + 1]) { return secs }
+        #endif
+        return 10
+    }
 
     /// Never follow a redirect: it would carry the token to another address.
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -264,7 +269,7 @@ enum API {
 
     private struct Fault: Decodable { let why: String?, did: String? }
 
-    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = 10) async throws(Trouble) -> (Int, Data, String?) {
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = usual) async throws(Trouble) -> (Int, Data, String?) {
         var r = URLRequest(url: url, timeoutInterval: secs)
         r.httpMethod = method
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -306,7 +311,7 @@ enum API {
     }
 
     /// The host's open questions, each id once so the app, the badge and the widget count the same, or nil when they're the ones `etag` came with.
-    static func questions(_ h: Host, etag: String?, secs: TimeInterval = 10) async throws(Trouble) -> (questions: [Question], etag: String?)? {
+    static func questions(_ h: Host, etag: String?, secs: TimeInterval = usual) async throws(Trouble) -> (questions: [Question], etag: String?)? {
         struct Page: Decodable { let questions: [Question] }
         var ids = Set<String>()
         return try await page(Page.self, h, "v1/questions", etag, secs).map { ($0.0.questions.filter { ids.insert($0.id).inserted }, $0.1) }
@@ -355,7 +360,7 @@ enum API {
         return f.why ?? "Chief didn't take that."
     }
 
-    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?, _ secs: TimeInterval = 10) async throws(Trouble) -> (T, etag: String?)? {
+    private static func page<T: Decodable>(_: T.Type, _ h: Host, _ path: String, _ etag: String?, _ secs: TimeInterval = usual) async throws(Trouble) -> (T, etag: String?)? {
         let (code, data, tag) = try await call("GET", h.url.appending(path: path), token: h.token, etag: etag, secs: secs)
         if code == 304 { return nil }
         guard code == 200 else { throw fault(code, data) }
@@ -380,7 +385,7 @@ enum API {
     /// phone's id there. The others get 3 seconds, so one that's off doesn't hold it up.
     static func questions(_ hosts: [Host], first: String? = nil) async -> [(host: Host, questions: [Question]?)] {
         await withTaskGroup(of: (Host, [Question]?).self) { group in
-            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil, secs: first == nil || first == h.device ? 10 : 3))?.questions) } }
+            for h in hosts { group.addTask { (h, (try? await questions(h, etag: nil, secs: first == nil || first == h.device ? usual : 3))?.questions) } }
             return await group.reduce(into: []) { $0.append(($1.0, $1.1)) }
         }
     }

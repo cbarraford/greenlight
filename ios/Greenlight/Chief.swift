@@ -63,7 +63,9 @@ private struct Talk: View {
     @State private var tries = 0            // goes up with each: the same one sent again may be over before the screen is drawn
 
     /// What `.task` runs for: a new one starts over.
-    private struct Beat: Hashable { let phase: ScenePhase, beat: Int }
+    private struct Beat: Hashable { let phase: ScenePhase, beat: Int, reached: Bool }
+    /// What's on screen: nothing of a host that took this phone off.
+    private var shown: [ChatLine]? { host.trouble == .unpaired ? nil : lines }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
 
     /// What this phone asked last in a call, once nothing more will come for it: its reply is whole, or it was lost.
@@ -74,11 +76,24 @@ private struct Talk: View {
 
     private var busy: Bool { going != nil || deciding }
 
-    /// Said by the message field. The conversation above it is scrolled to its end, so this is also where it's called an old one.
-    private var notes: String? {
-        guard lines != nil, host.trouble == nil, let trouble else { return note }
-        if case .refused(let why) = trouble { return [note, "\(why) This may be out of date."].compactMap(\.self).joined(separator: "\n") }
-        return note ?? said(trouble, "this may be out of date.")
+    /// Why the conversation may be an old one, and how old. By the message field: the conversation is scrolled to its end, so nobody would see it above.
+    @ViewBuilder private var standing: some View {
+        let talk = shown?.isEmpty == false
+        Group {
+            if let t = host.trouble {
+                if talk { Note(words: "\(t.head(host.host.name)). \(t.detail(updated))", aloud: t.head(host.host.name)) }
+            } else if let trouble {
+                if shown != nil { Note(words: outdated(trouble, updated.flatMap { isOld($0) ? ": it's from \(ago($0))." : nil } ?? "."), aloud: outdated(trouble, ".")) }
+            } else if talk, let updated, isOld(updated) { Aged(at: updated) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding([.horizontal, .top], DS.Space.s16)
+        .background(Color.canvas)
+    }
+
+    private func outdated(_ t: Trouble, _ end: String) -> String {
+        if case .refused(let why) = t { return "\(why) This may be out of date\(end)" }
+        return said(t, "this may be out of date\(end)")
     }
 
     var body: some View {
@@ -88,12 +103,12 @@ private struct Talk: View {
                     .toolbar(.hidden, for: .navigationBar, .tabBar)
             } else { chat }
         }
-        .task(id: Beat(phase: phase, beat: beat)) {
+        .task(id: Beat(phase: phase, beat: beat, reached: host.trouble == nil)) {  // a host that's back is asked at once, whatever still waits for its answer
             guard phase == .active else { return }
             if lines == nil, let was = store.known.last([ChatLine].self, "chief", host.host) { (lines, updated) = was }
             while !Task.isCancelled {
                 await refresh()
-                if running != nil { await follow() } else { try? await Task.sleep(for: store.every) }
+                if running != nil, trouble != .unreachable, trouble != .notRunning { await follow() } else { try? await Task.sleep(for: store.every) }
             }
         }
         .task(id: "\(phase) \(host.trouble == nil)") { if phase == .active, voice == nil { voice = try? await API.voice(host.host) } }
@@ -122,27 +137,32 @@ private struct Talk: View {
     private var chat: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if let t = host.trouble {
-                    TroubleRow(host: host, trouble: t, from: updated, pair: pair)
-                } else if let trouble {
-                    if lines == nil { Problem(host: host, trouble: trouble, from: nil, pair: pair) }  // else the note over the message box says it
-                } else { Aged(at: updated) }
-                if let lines {
-                    if lines.isEmpty { empty }
-                    ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
+                if shown?.isEmpty != false {  // else it's said over the message box
+                    if let t = host.trouble {
+                        TroubleRow(host: host, trouble: t, from: updated, pair: pair)
+                    } else if let trouble {
+                        if shown == nil { Problem(host: host, trouble: trouble, from: nil, pair: pair) }
+                    } else { Aged(at: updated) }
+                }
+                if let shown {
+                    if shown.isEmpty { empty }
+                    ForEach(shown) { l in line(l, last: l.id == shown.last?.id) }
                 } else if host.trouble == nil, trouble == nil { Skeleton() }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(DS.Space.s16)
         }
-        .defaultScrollAnchor(lines?.isEmpty == false ? .bottom : .top)
+        .defaultScrollAnchor(shown?.isEmpty == false ? .bottom : .top)
         .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
-        .id(lines?.isEmpty != false)  // the anchor counts when a scroll view first appears, so a conversation gets one of its own, also after an empty one
+        .id(shown?.isEmpty != false)  // the anchor counts when a scroll view first appears, so a conversation gets one of its own, also after an empty one
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
-                Composer(prompt: "Ask Chief", words: $words, note: notes, going: going != nil, busy: deciding, stop: running == nil ? nil : { stop(lines?.last?.id) }) {
-                    Task { await send(words) }
+                VStack(spacing: 0) {
+                    standing
+                    Composer(prompt: "Ask Chief", words: $words, note: note, going: going != nil, busy: deciding, stop: running == nil ? nil : { stop(lines?.last?.id) }) {
+                        Task { await send(words) }
+                    }
                 }
             }
         }
@@ -183,7 +203,7 @@ private struct Talk: View {
 
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
-            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
+            if shown?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
             if voice != nil, host.trouble == nil {
                 Button { dialing = true } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize().disabled(dialing)
             }
@@ -217,7 +237,7 @@ private struct Talk: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.leading, DS.Space.s48)
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("You: \(l.text)")
+                .accessibilityLabel((l.about.isEmpty ? "" : "Your answer to “\(l.about)”. ") + "You: \(l.text)")
             }
             if l.lost != nil { missing(l, last: last) }
             if let r = l.reply { reply(r, l, last: last) }
@@ -405,6 +425,7 @@ private struct Talk: View {
             guard let got, !Task.isCancelled, let i = lines?.lastIndex(where: { $0.reply?.turn == got.turn }) else { return }
             lines?[i].reply = got
             (etag, updated) = (nil, .now)
+            if got.over { store.keep(lines, "chief", host.host) }  // the next look may never come
         }
     }
 
@@ -440,6 +461,7 @@ private struct Talk: View {
     private static let unheard = "your answer may not have arrived. This shows it once it has."
 
     private func decide(_ l: ChatLine, _ open: [Turn.Approval], _ yes: Bool) {
+        guard !busy else { return }
         let d = Decision(asked: l.id, ids: open.map(\.id), allow: yes).after(undecided)
         (deciding, mine, tries) = (true, d.id, tries + 1)
         Task {

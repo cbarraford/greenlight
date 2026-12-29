@@ -228,8 +228,8 @@ struct TroubleRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
-            Label { Text(head).type(DS.TypeRole.titleSm) } icon: { Icon("alert") }.foregroundStyle(Color.ink)
-            Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Label { Text(trouble.head(host.host.name)).type(DS.TypeRole.titleSm) } icon: { Icon("alert") }.foregroundStyle(Color.ink)
+            Text(trouble.detail(from)).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             if trouble == .unpaired {
                 Button("Pair again…", action: pair).buttonStyle(.ds(.secondary))
             } else {
@@ -238,19 +238,22 @@ struct TroubleRow: View {
         }
         .card()
     }
+}
 
-    private var head: String {
-        switch trouble {
-        case .unreachable: "Can't reach \(host.host.name)"
-        case .notRunning: "Greenlight isn't running on \(host.host.name)"
-        case .unpaired: "\(host.host.name) no longer knows this iPhone"
-        case .refused: "\(host.host.name) turned this iPhone away"
+extension Trouble {
+    func head(_ host: String) -> String {
+        switch self {
+        case .unreachable: "Can't reach \(host)"
+        case .notRunning: "Greenlight isn't running on \(host)"
+        case .unpaired: "\(host) no longer knows this iPhone"
+        case .refused: "\(host) turned this iPhone away"
         }
     }
 
-    private var detail: String {
+    /// What to do about it. `from`: when what's shown was last known to be right.
+    func detail(_ from: Date?) -> String {
         let suffix = from.map { " Showing what it knew \(ago($0))." } ?? ""
-        return switch trouble {
+        return switch self {
         case .unreachable: "Check that Tailscale is on here and on the host." + suffix
         case .notRunning: "On the host, run phone_api.py check to see what's missing." + suffix
         case .unpaired: "It was taken off on the host."
@@ -342,6 +345,7 @@ struct About: View {
 /// Why the last answer wasn't recorded.
 struct Note: View {
     let words: String
+    var aloud: String?  // what VoiceOver says when it appears: for words that go on to change by themselves, as an age does
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.Space.s8) {
             Icon("alert", 12)
@@ -350,6 +354,6 @@ struct Note: View {
         .foregroundStyle(Color.ink)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("note")
-        .onChange(of: words, initial: true) { AccessibilityNotification.Announcement(words).post() }
+        .onChange(of: aloud ?? words, initial: true) { AccessibilityNotification.Announcement(aloud ?? words).post() }
     }
 }

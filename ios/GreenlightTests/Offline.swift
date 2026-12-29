@@ -73,6 +73,11 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: file.path), "it can't be sent after a restart")
     }
 
+    @Test func aHostGetsTenSecondsUnlessATestSaysOtherwise() {
+        #expect(API.limit(["Greenlight"]) == 10 && API.limit(["Greenlight", "-timeout"]) == 10 && API.limit(["Greenlight", "-timeout", "60"]) == 60)
+        #expect(API.usual == 10)
+    }
+
     @Test func aPageIsOldAfterAMinute() {
         let now = Date.now
         #expect(!isOld(now - 59, now: now) && isOld(now - 60, now: now))

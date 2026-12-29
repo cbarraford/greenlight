@@ -239,6 +239,21 @@ import XCTest
         XCTAssertEqual(try host.typed, [])
     }
 
+    /// `-timeout` counts: `testALateReplyLeavesWhatWasBegunAfterPairingAgain` proves nothing without it.
+    func testAReplyLaterThanTheUsualLimitIsWaitedForWhenTold() throws {
+        try center()
+        relaunch(["-timeout", "60"])
+        app.tabBars.buttons["Center"].tap()
+        see(hex("sign-in"))
+        hex("sign-in").tap()
+        see(text("Where should sessions be kept?"))
+        type("Keep it in memory")
+        try host("delay", ["secs": "13", "path": "/tell"])
+        app.buttons["Send"].tap()
+        see(text("Sent to its agent"), 30)
+        XCTAssertFalse(text("may not have arrived").exists)
+    }
+
     /// The reply to a message sent before this iPhone was paired again is about nothing on screen now.
     func testALateReplyLeavesWhatWasBegunAfterPairingAgain() throws {
         try center()

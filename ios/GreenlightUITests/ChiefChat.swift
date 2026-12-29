@@ -52,6 +52,48 @@ import XCTest
         XCTAssertFalse(text("Reply 1 of 12.").isHittable, "all of it fits, so this shows nothing")
     }
 
+    /// What's wrong and how old this is stay on screen, though a long conversation is scrolled to its end.
+    func testALongConversationSaysThatItsHostIsAway() throws {
+        try chief()
+        see(text("Ask about your goals"))
+        try host("talked")
+        try until("the conversation opens at its end", 15) { text("Reply 12 of 12.").exists && text("Reply 12 of 12.").isHittable }
+        try host("stop")
+        for (look, args) in [("now", nil)] + Self.looks.map({ ($0.0, Optional($0.1)) }) {
+            if let args {
+                relaunch(args)
+                app.tabBars.buttons["Chief"].tap()
+            }
+            see(text("Can't reach studio"))
+            try until("the reason and the age are on screen (\(look))", 10) { text("Can't reach studio").isHittable && text("Showing what it knew").isHittable }
+            shot("chief-away-" + look)
+        }
+        relaunch([])
+        app.tabBars.buttons["Chief"].tap()
+        try host("start")
+        XCTAssertTrue(text("Can't reach studio").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(text("Reply 12 of 12.").isHittable)
+        try host("revoke")
+        see(app.buttons["Pair again…"])
+        XCTAssertTrue(app.buttons["Pair again…"].isHittable)
+        XCTAssertFalse(app.buttons["Start over"].exists)
+        XCTAssertFalse(text("Reply 12 of 12.").exists, "it's a host this phone no longer has")
+    }
+
+    /// The phone waits up to 40 seconds for more of a reply. A host that went away and came back meanwhile is asked afresh.
+    func testAReplyGoesOnAsSoonAsItsHostIsBack() throws {
+        try chief()
+        try host("delay", ["secs": "60", "path": "/v1/chief/turns"])
+        write("Look at this, please wait")
+        see(app.buttons["Stop"])
+        try host("stop")
+        see(text("Can't reach studio"))
+        try host("start")
+        try host("go")
+        see(app.buttons["Yes"], 15)
+        XCTAssertEqual(try host.heard, 1)
+    }
+
     func testAllowAndDeny() throws {
         try chief()
         write("Please add a task")
@@ -223,6 +265,7 @@ import XCTest
         app.tabBars.buttons["Chief"].tap()
         see(text("The nightly job failed twice"))
         see(text("You: Only the lint job"))
+        see(text("Your answer to “"))
         shot("chief-answer")
     }
 
@@ -252,6 +295,7 @@ import XCTest
         app.buttons["Leave it"].tap()
         see(app.buttons["Yes"])
         write("Please add a task")
+        see(app.buttons["Allow once"])  // the host has it
         for (look, args) in Self.looks {
             relaunch(args)
             app.tabBars.buttons["Chief"].tap()
