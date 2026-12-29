@@ -9,6 +9,7 @@ import pytest
 
 import attention
 import away
+import dash
 import decisions
 import fullsend
 import greenlight
@@ -732,3 +733,69 @@ def test_expired_login_beside_blocking_question_through_real_scan_and_tick(tmp_p
 
     out2 = orchestrate.tick_and_auth()
     assert out2["phases"]["attention"]["done"] == []
+
+
+@pytest.mark.parametrize("action", ["escalate", "kill"])
+def test_a_stalled_agent_that_stops_everything_interrupts_through_real_scan_watchdog_and_tick(tmp_path, monkeypatch, action):
+    """The watchdog's `me` lives in its tick's rows only: last.json still says `working` (or `agent`, once killed)."""
+    import ade_basement
+    import guardrails
+    import orchestrate
+
+    mrs = {1: _gl_mr(1, head_pipeline={"id": 10, "status": "failed", "web_url": "https://gitlab.com/p/10"}),
+           2: _gl_mr(2, head_pipeline={"id": 20, "status": "running", "web_url": "https://gitlab.com/p/20"})}
+    _setup_gitlab_scan(tmp_path, monkeypatch, mrs)
+    working = {"state": "working", "agentType": "claude", "paneKey": "basement:%7", "terminal": "%7", "updatedAt": NOW * 1000}
+    agents, orca = [working], greenlight.orca
+
+    def with_agent(*a, **kw):
+        if a[:2] == ("terminal", "list"):
+            return {"terminals": [{"handle": "%7", "tabId": "basement", "leafId": "%7", "session": "mc-0123abcd"}] if agents else []}
+        if a[:2] == ("terminal", "read"):
+            return {"terminal": {"tail": ["Thinking"]}}
+        out = orca(*a, **kw)
+        for w in out.get("worktrees") or ():
+            if w.get("worktreeId") == "w1":
+                w["agents"] = list(agents)
+        return out
+
+    clock, watchdog = [NOW], guardrails.watchdog
+    monkeypatch.setattr(greenlight, "orca", with_agent)
+    monkeypatch.setattr(guardrails, "watchdog", lambda *a, **kw: watchdog(*a, now=clock[0], **kw))
+    monkeypatch.setattr(guardrails, "_asleep", lambda: 0)
+    monkeypatch.setattr(guardrails.ade_common, "git", lambda _p, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a, **_kw: agents.clear() or "" if a[0] == "kill-session" else "")
+    members = {"w1": {"since": 1}, "w2": {"since": 1}}
+    monkeypatch.setattr(fullsend, "members", lambda **_kw: members)
+    monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: members.get(r["id"]))
+    monkeypatch.setattr(fullsend, "member", lambda _path, _card, wid, *_a, **_kw: members.get(wid))
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_minutes", 30)
+    monkeypatch.setitem(orchestrate.OPTS, "watchdog_action", action)
+    monkeypatch.setattr(orchestrate, "script", lambda name, *_a: (0, "" if name != "greenlight.py" else str(bool(greenlight.scan(save=True)))))
+    monkeypatch.setattr(orchestrate, "phase_auth", list)
+    monkeypatch.setattr(orchestrate, "plan_tick", lambda *_a, **_kw: [])  # what it would dispatch isn't under test
+    monkeypatch.setattr(peers, "boards", lambda *_a, **_kw: {})
+
+    def tick():
+        out = orchestrate.tick_and_auth()
+        assert out["phases"]["watchdog"]["ok"] and out["phases"]["attention"]["ok"], out["phases"]
+        return out["phases"]["watchdog"]["done"], out["phases"]["attention"]["done"]
+
+    assert tick() == ([], [])
+    clock[0] += 31 * 60
+    assert tick() == ([f"{'killed' if action == 'kill' else 'escalated'} stalled agent on ws1"], [])  # ws2's CI still runs
+    mrs.pop(2)
+    members.pop("w2")
+    assert tick() == ([], ["stopped"])
+    saved = next(r for r in json.loads((tmp_path / "last.json").read_text())["rows"] if r["id"] == "w1")
+    assert saved["next"]["owner"] == ("agent" if action == "kill" else "working")
+    assert tick() == ([], [])  # said once
+
+    # Its board tells another host too, whose own last question then stops everything: a `working` row there would hold it back.
+    listed = [r for r in peers._rows(dash.board_json()) if r["full_send"]]
+    assert [(r["name"], r["owner"], r.get("stalled")) for r in listed] == [("ws1", saved["next"]["owner"], "yes")]
+    with decisions.book() as recs:
+        next(r for r in recs if r["kind"] == "agent-stalled").pop("attention")
+    for theirs, sent in ([listed[0] | {"stalled": ""}], []), (listed, ["stopped"]):
+        monkeypatch.setattr(peers, "read_cache", lambda theirs=theirs: {"peers": {"box": {"rows": theirs}}})
+        assert attention.check(clock[0]) == sent
