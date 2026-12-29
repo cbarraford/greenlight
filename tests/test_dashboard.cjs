@@ -4312,6 +4312,17 @@ for (const [what, asks] of [["Greenlight's question", null], ["a trust prompt", 
     if (asks) await upTo(page, 3, [puck("ws-a", "A", "waiting"), asks]); else await bells(page, ping("q1", ["ws-b"]));
     await page.mouse.up(); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []); assert.notEqual(await page.evaluate(() => ui.answering), "ws-a");
   });
+test("landing strip: a sheet you open yourself while an answer is on its way closes when you close it, and the rest go", async page => {
+  const q = ping("q1", ["ws-a"]);
+  await upTo(page, 2, threeWs.slice(0, 2)); await bells(page, q); await tell(page, "send ws-a ws-b"); await redis(page, q); await bells(page); await pingSaid(page, q, "sending");
+  await upTo(page, 3, [puck("ws-a", "A", "waiting"), threeWs[1]]); await page.evaluate(() => openAnswer(puckOf("ws-a"))); await page.waitForSelector("#areply:enabled"); await page.keyboard.press("Escape"); await page.waitForTimeout(50);
+  assert.equal(await page.locator(".sheet").count(), 0, "another question of its came up"); assert.deepEqual(await fsOps(page), ["on ws-b"]);
+});
+test("landing strip: closed while its answer is on its way, opened again and closed once that failed, its sheet stays closed and the rest go", async page => {
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => sendAnswer(puckOf("ws-a"), "Go")); await page.keyboard.press("Escape"); await page.waitForTimeout(50);
+  await page.evaluate(() => { openAnswer(puckOf("ws-a")); mc.answered({name: "ws-a", error: "offline"}) }); await page.waitForTimeout(50); await page.keyboard.press("Escape"); await page.waitForTimeout(50);
+  assert.equal(await page.locator(".sheet").count(), 0); assert.deepEqual(await fsOps(page), ["on ws-b"]);
+});
 test("Chief offers: one held in a scan that came during a press stays, from the card and from the chat", async page => {
   await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => wsKey(puckOf(n)))), hold = {...threeWs[1], goal: "HOLD: not yet"};
   const b = await page.locator("#bar").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + 3); await page.mouse.down(); await upTo(page, 3, [threeWs[0], hold]);

@@ -10044,6 +10044,7 @@ function sendNextDrop(){  // after each draw
   for (const p of nextLive()) nextSaw(asksOf(p), seen);
   const all = nextOpen(was), on = all.filter(x => wsKey(x.p) === k);
   if (ui.answeringKey === k) {
+    was.wait = false;  // its sheet is up, whoever opened it: closing that is an answer
     const up = all => all.some(x => wsKey(x.p) === k && x.tok === was.tok && !(x.id && x.out)), lost = all => nextLost(tw, all, seen), mine = was.tok.startsWith("agent\n") && !lost(all);
     if (it && trustSheet(it)) { if (nextLive().some(p => fsTwin(p) !== tw)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o)); else { NEXT = {}; if (arr(o.trust).length) queueMicrotask(() => note("Answer its trust prompt first", trustSay(o.trust))) } }  // can't be answered there: the rest go on, and it's to be sent again
     else if (on.some(x => x.out && x.id && x.tok === was.tok)) queueMicrotask(() => NEXT === was && askNext(nextLive(), o));  // answered from the inbox: on to the next
