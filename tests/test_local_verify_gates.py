@@ -1110,6 +1110,105 @@ def test_pre_push_reuses_the_push_gates_lint(branch, monkeypatch):
     assert checks.read_text().splitlines() == ["lint", "typecheck", "lint", "typecheck"]
 
 
+def test_pre_push_reruns_lint_when_clean_git_status_has_changed_lint_settings(branch, monkeypatch):
+    """A clean git status can still hold changed lint config (ignored ruff.toml) or tool env (NODE_OPTIONS)."""
+    assert shutil.which("ruff") and shutil.which("node")
+    (branch / "scripts" / "check.js").write_text("var x = 1;\n")
+    (branch / "Makefile").write_text(
+        "lint:\n\truff check scripts/\n\tnode --check scripts/check.js\n"
+        + ("\tuv run --no-project python -c pass\n" if shutil.which("uv") else "")
+        + "typecheck:\n\t@true\n"
+    )
+    _git(branch, "add", "Makefile", "scripts/check.js")
+    _git(branch, "commit", "-qm", "real lint")
+    assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
+    assert local_gates.pre_push(str(branch)) == 0
+
+    # Excluded local ruff.toml keeps `git status` clean while making `ruff check` fail on `x = 1`.
+    exclude = branch / ".git/info/exclude"
+    exclude.write_text(exclude.read_text() + "\nscripts/ruff.toml\nscripts/base.toml\nGNUmakefile\n.python-version\n")
+    (branch / "scripts/ruff.toml").write_text('line-length = 3\n[lint]\nselect = ["E501"]\n')
+    assert _git(branch, "status", "--porcelain") == ""
+    assert local_gates.pre_push(str(branch)) != 0
+
+    # Ruff `extend` loads an external file, so edits to that file must never hit cache.
+    (branch / "scripts/base.toml").write_text("[lint]\nselect = []\n")
+    (branch / "scripts/ruff.toml").write_text('extend = "base.toml"\n')
+    assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
+    (branch / "scripts/base.toml").write_text('line-length = 3\n[lint]\nselect = ["E501"]\n')
+    assert local_gates.pre_push(str(branch)) != 0
+    (branch / "scripts/ruff.toml").unlink()
+    (branch / "scripts/base.toml").unlink()
+
+    # Excluded GNUmakefile overrides Makefile while keeping `git status` clean.
+    assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
+    (branch / "GNUmakefile").write_text("lint:\n\t@exit 2\ntypecheck:\n\t@true\n")
+    assert _git(branch, "status", "--porcelain") == ""
+    assert local_gates.pre_push(str(branch)) != 0
+    (branch / "GNUmakefile").unlink()
+
+    # Excluded .python-version changes uv's selected interpreter while keeping `git status` clean.
+    assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
+    before_tc = local_gates._toolchain(str(branch))
+    (branch / ".python-version").write_text("2.7\n")
+    assert _git(branch, "status", "--porcelain") == ""
+    assert local_gates._toolchain(str(branch)) != before_tc
+    if shutil.which("uv"):
+        assert local_gates.pre_push(str(branch)) != 0
+    (branch / ".python-version").unlink()
+
+    # Restoring the clean config lets a fresh pass be cached, then NODE_OPTIONS invalidates it.
+    assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
+    assert local_gates.pre_push(str(branch)) == 0
+    monkeypatch.setenv("NODE_OPTIONS", "--input-type=module")
+    assert local_gates.pre_push(str(branch)) != 0
+
+    # Uncertain toolchain inputs fail closed (even when both stored and current hashes are None).
+    monkeypatch.delenv("NODE_OPTIONS")
+    with (mock.patch.object(local_gates, "_lint_config_paths", return_value=None),
+          mock.patch.object(local_gates, "execute", wraps=local_gates.execute) as ex):
+        assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
+        assert local_gates.pre_push(str(branch)) == 0
+    assert ex.call_count == 2
+
+
+@pytest.mark.parametrize("kind", [
+    "parent_ruff", "xdg_ruff", "xdg_shellcheck", "xdg_uv_pin", "ignored_py", "env_makefiles", "env_uv_config",
+])
+def test_toolchain_detects_external_and_ignored_lint_inputs(branch, tmp_path, monkeypatch, kind):
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    base = local_gates._toolchain(str(branch))
+    assert base is not None
+    if kind == "parent_ruff":
+        (branch.parent / "ruff.toml").write_text("line-length = 3\n")
+        assert local_gates._toolchain(str(branch)) != base
+    elif kind == "xdg_ruff":
+        (xdg / "ruff").mkdir(parents=True)
+        (xdg / "ruff/ruff.toml").write_text("line-length = 3\n")
+        assert local_gates._toolchain(str(branch)) != base
+    elif kind == "xdg_shellcheck":
+        xdg.mkdir(parents=True)
+        (xdg / "shellcheckrc").write_text("disable=SC2086\n")
+        assert local_gates._toolchain(str(branch)) != base
+    elif kind == "xdg_uv_pin":
+        (xdg / "uv").mkdir(parents=True)
+        (xdg / "uv/.python-version").write_text("2.7\n")
+        assert local_gates._toolchain(str(branch)) != base
+    elif kind == "ignored_py":
+        excl = branch / ".git/info/exclude"
+        excl.write_text(excl.read_text() + "\nscripts/ignored_bad.py\n")
+        (branch / "scripts/ignored_bad.py").write_text("x = 1\n")
+        assert local_gates._toolchain(str(branch)) != base
+    elif kind == "env_makefiles":
+        monkeypatch.setenv("MAKEFILES", "/tmp/extra.mk")
+        assert local_gates._toolchain(str(branch)) is None
+    elif kind == "env_uv_config":
+        monkeypatch.setenv("UV_CONFIG_FILE", "/tmp/uv.toml")
+        assert local_gates._toolchain(str(branch)) is None
+
+
 def test_the_pre_push_hook_runs_the_checks_on_a_real_push(branch):
     (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/checks\n\t@test ! -e .git/broken\n")
     shutil.rmtree(branch / "scripts")

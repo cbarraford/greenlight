@@ -57,6 +57,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import uuid
 from pathlib import Path
 
@@ -235,18 +236,99 @@ def tree_of(path):
         return None
 
 
-def _toolchain():
-    """The tools and settings `make lint` runs with. Every pass records it; only a gate with `tools` set (the pre-push hook's) compares it."""
+_TOOL_ENV_KEYS = frozenset({"CI", "PY", "VIRTUAL_ENV", "CONDA_PREFIX", "HOME", "MFLAGS", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS"})
+_TOOL_ENV_PREFIXES = ("RUFF_", "NODE_", "PYTHON", "SHELLCHECK", "MAKE", "GNUMAKE", "UV_")
+_TOOL_ENV_IGNORE = frozenset({"UV_RUN_RECURSION_DEPTH"})
+_TOOL_ENV_UNCERTAIN = ("MAKEFILES", "NODE_OPTIONS", "UV_CONFIG_FILE", "UV_ENV_FILE")
+_RUFF_CONFIG_NAMES = frozenset({"ruff.toml", ".ruff.toml", "pyproject.toml"})
+_LINT_CONFIG_NAMES = (*sorted(_RUFF_CONFIG_NAMES), ".shellcheckrc", "shellcheckrc", "package.json", ".python-version", ".python-versions", "uv.toml", ".gitignore", ".ignore")
+_IGNORED_LINT_SPECS = (
+    *(f":(glob)**/{name}" for name in (*_LINT_CONFIG_NAMES, "GNUmakefile", "makefile")),
+    "scripts/*.py", "tests/*.py", "scripts/*.sh", "scripts/*.cjs",
+    "tests/*.cjs", "tests/*.js", "app/*.html", "app/*.js", "app/web/*.js",
+    "app/Sources/*.swift", "ios/*.swift", "brand/*.svg",
+    ":(exclude)node_modules/**", ":(exclude)**/node_modules/**",
+    ":(exclude).venv/**", ":(exclude)**/.venv/**",
+)
+
+
+def _ruff_extends(data: bytes) -> bool:
+    """Whether a ruff TOML config uses `extend` (or can't be parsed, so callers fail closed)."""
+    try:
+        parsed = tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return True
+    if "extend" in parsed:
+        return True
+    tool = parsed.get("tool")
+    ruff = tool.get("ruff") if isinstance(tool, dict) else None
+    return isinstance(ruff, dict) and "extend" in ruff
+
+
+def _lint_config_paths(path):
+    """Config and ignored lint-input paths that affect `make lint` outside the git tree, or None when uncertain."""
+    root = Path(os.path.realpath(str(path)))
+    ignored = _git(root, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--full-name", "--", *_IGNORED_LINT_SPECS)
+    excl = _git(root, "rev-parse", "--git-path", "info/exclude")
+    if ignored is None or excl is None:
+        return None
+    paths = [root / rel for rel in ignored.split("\0") if rel]
+    paths.append(root / excl.strip())
+    if global_excl := (_git(root, "config", "--path", "core.excludesFile") or "").strip():
+        paths.append(Path(global_excl))
+    for parent in root.parents:
+        paths.extend(parent / name for name in _LINT_CONFIG_NAMES)
+    home = Path.home()
+    xdg = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else home / ".config"
+    for base in (xdg / "ruff", home / "Library/Application Support/ruff"):
+        paths.extend(base / name for name in sorted(_RUFF_CONFIG_NAMES))
+    paths.extend((xdg / "shellcheckrc", home / ".shellcheckrc", xdg / "git/ignore",
+                  xdg / "uv/uv.toml", xdg / "uv/.python-version", xdg / "uv/.python-versions",
+                  home / "Library/Application Support/uv/uv.toml", Path("/etc/uv/uv.toml")))
+    return paths
+
+
+def _toolchain(path):
+    """The tools, env and external/ignored lint settings `make lint` runs with, or None when uncertain.
+    Every lint pass records it; only a gate with `tools` set (the pre-push hook's) compares it."""
+    if any(os.environ.get(k) for k in _TOOL_ENV_UNCERTAIN):
+        return None  # env vars that can load arbitrary external files: rerun lint rather than guess
     names = ["make", "uv", "ruff", "shellcheck", "node"]
     if not shutil.which("uv"):  # the hook's own `uv run` puts another python3 first on PATH: it would never match the push gate
         names.append("python3")
-    tools = []
-    for exe in filter(None, map(shutil.which, names)):
-        with contextlib.suppress(OSError):
+    tools: list[tuple[str, str | None, int, int]] = []
+    for name in names:
+        exe = shutil.which(name)
+        if exe is None:
+            tools.append((name, None, 0, 0))
+            continue
+        try:
             st = os.stat(exe)
-            tools.append((os.path.realpath(exe), st.st_size, st.st_mtime_ns))
-    env = {k: os.environ.get(k) for k in ("CI", "SHELLCHECK_OPTS", "PY", "PYTHONPATH", "VIRTUAL_ENV", "MAKEFLAGS", "NODE_PATH", "UV_PYTHON")}
-    return hashlib.sha256(json.dumps([tools, env]).encode()).hexdigest()
+        except OSError:
+            return None
+        tools.append((name, os.path.realpath(exe), st.st_size, st.st_mtime_ns))
+    env = sorted((k, v) for k, v in os.environ.items()
+                 if k not in _TOOL_ENV_IGNORE and (k in _TOOL_ENV_KEYS or k.startswith(_TOOL_ENV_PREFIXES)))
+    config_paths = _lint_config_paths(path)
+    if config_paths is None:
+        return None
+    configs = []
+    for p in sorted({os.path.normpath(str(x)) for x in config_paths}):
+        fp = Path(p)
+        try:
+            if (not fp.exists() and not fp.is_symlink()) or fp.is_dir():
+                continue
+            if fp.name in _RUFF_CONFIG_NAMES:
+                data = fp.read_bytes()
+                if _ruff_extends(data):
+                    return None  # ruff `extend` loads another file (or config is malformed): rerun lint
+                configs.append((p, hashlib.sha256(data).hexdigest()))
+            else:
+                with fp.open("rb") as fh:
+                    configs.append((p, hashlib.file_digest(fh, "sha256").hexdigest()))
+        except OSError:
+            return None
+    return hashlib.sha256(json.dumps([tools, env, configs]).encode()).hexdigest()
 
 
 def _cache_file(path, gate):
@@ -265,8 +347,10 @@ def cached(path, gate, tree, base=None):
         return None
     if not isinstance(rec, dict) or rec.get("tree") != tree or rec.get("base") != base:
         return None
-    if gate.get("tools") and rec.get("toolchain") != _toolchain():
-        return None
+    if gate.get("tools"):
+        tc = _toolchain(path)
+        if not tc or rec.get("toolchain") != tc:
+            return None
     if rec.get("result") == "pass":
         return rec
     fresh = time.time() - float(rec.get("ts") or 0) < FAIL_TTL
@@ -307,7 +391,8 @@ def store(path, gate, tree, rec, base=None):
         f = _cache_file(path, gate)
         tmp = f.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            tmp.write_text(json.dumps(rec | {"base": base, "ts": int(time.time()), "toolchain": _toolchain()}))
+            tc = _toolchain(path) if rec["result"] == "pass" and (gate.get("tools") or (gate["name"] == "lint" and gate["cmd"] == "make lint")) else None
+            tmp.write_text(json.dumps(rec | {"base": base, "ts": int(time.time()), "toolchain": tc}))
             tmp.replace(f)
         except OSError:
             with contextlib.suppress(OSError):
