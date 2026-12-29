@@ -134,14 +134,36 @@ def _disk_tab_numbers() -> set[int]:
     return nums
 
 
-def _default_doc(now: int | None = None) -> dict[str, Any]:
+def _live_disk_tab_numbers() -> list[int]:
+    """Sorted numbers of existing non-.closed chat-tab-<n> / chat-phone-tab-<n> directories on disk."""
+    nums: set[int] = set()
+    home = paths.state_path()
+    if not home.is_dir():
+        return []
+    with contextlib.suppress(OSError):
+        for entry in home.iterdir():
+            if not entry.is_dir():
+                continue
+            if (m := ORPHAN_DIR_RE.fullmatch(entry.name)) and not (entry / ".closed").exists():
+                nums.add(int(m[1][4:]))
+    return sorted(nums)
+
+
+def _default_doc(now: int | None = None, *, recover_live: bool = False) -> dict[str, Any]:
     ts = int(time.time()) if now is None else now
     disk = _disk_tab_numbers()
     nxt = (max(disk) + 1) if disk else 1
+    tabs: list[dict[str, Any]] = [{"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts}]
+    if recover_live:
+        for n in _live_disk_tab_numbers():
+            if len(tabs) >= MAX_TABS:
+                break
+            tid = f"tab-{n}"
+            tabs.append({"id": tid, "title": default_title_for(tid), "created": ts, "updated": ts})
     return {
         "next": nxt,
         "rev": 0,
-        "tabs": [{"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts}],
+        "tabs": tabs,
         "selected": MAIN_ID,
         "select_seq": 0,
     }
@@ -181,7 +203,7 @@ def _read_unlocked(f: Path) -> dict[str, Any]:
         doc = None
     if not _whole(doc):
         state_io.set_aside(f, _whole)
-        recovered = _default_doc()
+        recovered = _default_doc(recover_live=True)
         seed = max(1, time.time_ns() // 1_000_000)
         recovered["rev"] = seed
         recovered["select_seq"] = seed
@@ -279,6 +301,8 @@ def _runner_alive_in(folder: Path) -> bool:
     for p in records:
         try:
             rec = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                continue
             pid = int(rec.get("pid") or 0)
             if pid <= 0:
                 continue

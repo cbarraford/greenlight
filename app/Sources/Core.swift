@@ -332,21 +332,16 @@ final class Core: ObservableObject {
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
     @Published var readingByTab = [String: Int]()  // per-(host, tab) files being read off the main thread; Send and spoken turns wait for their own tab
-    var reading: Int {
-        get { readingCount(forTab: activeTabID, on: chatHost) }
-        set { setReadingCount(newValue, forTab: activeTabID, on: chatHost) }
-    }
+    var reading: Int { readingCount(forTab: activeTabID, on: chatHost) }
     func readingCount(forTab tabID: String, on originHost: String) -> Int {
         readingByTab[tabStateKey(tabID, on: originHost)] ?? 0
     }
-    private func setReadingCount(_ count: Int, forTab tabID: String, on originHost: String) {
-        let key = tabStateKey(tabID, on: originHost)
-        let clamped = max(0, count)
-        readingByTab[key] = clamped == 0 ? nil : clamped
-        if clamped == 0 { next(forTab: tabID, on: originHost) }
-    }
     private func adjustReading(_ delta: Int, tab: String, origin: String) {
-        setReadingCount(readingCount(forTab: tab, on: origin) + delta, forTab: tab, on: origin)
+        guard delta != 0 else { return }
+        let key = tabStateKey(tab, on: origin)
+        let clamped = max(0, readingCount(forTab: tab, on: origin) + delta)
+        readingByTab[key] = clamped == 0 ? nil : clamped
+        if clamped == 0 { next(forTab: tab, on: origin) }
     }
     let reader = DispatchQueue(label: "greenlight.attach", qos: .userInitiated)  // one at a time: files land in the order they came
     func attach(_ urls: [URL]) { read { urls.map(chatFile(at:)) } }
@@ -1849,7 +1844,10 @@ final class Core: ObservableObject {
         let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
         if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
             let originTab = activeTabID, originHost = chatHost
-            return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t, tab: originTab, origin: originHost) }
+            return dwim(t, source: "chat") { [weak self] note in
+                guard let self, !self.closed, self.tabExists(originTab, on: originHost) else { return }
+                self.send(note + t, shown: t, tab: originTab, origin: originHost)
+            }
         }
         // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
         // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
@@ -1936,7 +1934,8 @@ final class Core: ObservableObject {
             var blockedHosts = Set<String>()
             guard let i = queue.firstIndex(where: { q in
                 let h = hostNorm(q.on ?? origin)
-                if clearingCount(on: h, tab: tid) > 0 || blockedHosts.contains(h) { return false }
+                let rt = sameHost(h, origin) ? tid : ChatTabInfo.mainID
+                if clearingCount(on: h, tab: rt) > 0 || blockedHosts.contains(h) { return false }
                 if q.waits && tabReading > 0 { blockedHosts.insert(h); return false }
                 return true
             }) else { return carryOn() }  // nothing to send: one held back by the turn that just ended
@@ -1951,7 +1950,8 @@ final class Core: ObservableObject {
         var blockedHosts = Set<String>()
         guard let i = bg.queue.firstIndex(where: { q in
             let h = hostNorm(q.on ?? origin)
-            if clearingCount(on: h, tab: tid) > 0 || blockedHosts.contains(h) { return false }
+            let rt = sameHost(h, origin) ? tid : ChatTabInfo.mainID
+            if clearingCount(on: h, tab: rt) > 0 || blockedHosts.contains(h) { return false }
             if q.waits && tabReading > 0 { blockedHosts.insert(h); return false }
             return true
         }) else { return }
@@ -1969,19 +1969,23 @@ final class Core: ObservableObject {
         active()
         let destOrigin = targetOrigin ?? chatHost
         let destTab = targetTab ?? activeTabID
-        if session == 0, let a = answering, !a.q.ping, syncedTabHosts.contains(hostNorm(destOrigin)),
-           hostTabs[hostNorm(destOrigin)]?.contains(where: { $0.id == destTab }) == false {
-            let owner = a.owner ?? self
-            if a.recorded || a.owner == nil { owner.settleAnswer(a.q.id) }
-            else { owner.answerBack(a.q, a.text, "failed", "tab was closed") }
+        let active = isActiveTab(destTab, on: destOrigin)
+        let tabKnownClosed = !active && (session > 0 ? !tabExists(destTab, on: destOrigin)
+            : (syncedTabHosts.contains(hostNorm(destOrigin)) && hostTabs[hostNorm(destOrigin)]?.contains(where: { $0.id == destTab }) == false))
+        if tabKnownClosed {
+            if let a = answering, !a.q.ping {
+                let owner = a.owner ?? self
+                if a.recorded || a.owner == nil { owner.settleAnswer(a.q.id) }
+                else { owner.answerBack(a.q, a.text, "failed", "tab was closed") }
+            }
             return
         }
-        let active = isActiveTab(destTab, on: destOrigin)
         let h = target ?? destOrigin
+        let remoteTab = sameHost(h, destOrigin) ? destTab : ChatTabInfo.mainID
         if active {
             if answering == nil { retractChatBanners() }
             newerMessage()  // a newer message: the user moved on, or told Chief themselves
-            if run != nil || clearingCount(on: h, tab: destTab) > 0 {
+            if run != nil || clearingCount(on: h, tab: remoteTab) > 0 {
                 queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering))
                 return
             }  // after Clear's `new`: it deletes attachments
@@ -2018,7 +2022,7 @@ final class Core: ObservableObject {
         }
         // Background tab (same host or another host): preserves full queue, attachments, and origin host
         let bg = ensureTabState(destTab, on: destOrigin)
-        if bg.run != nil || clearingCount(on: h, tab: destTab) > 0 {
+        if bg.run != nil || clearingCount(on: h, tab: remoteTab) > 0 {
             bg.queue.append(Queued(text: text, shown: shown, files: fs, spoken: spoken, on: target, call: call, answering: answering))
             return
         }
@@ -2029,7 +2033,6 @@ final class Core: ObservableObject {
         }
         bg.msgs.append(Msg(.you, you))
         let onChat = sameHost(h, destOrigin)
-        let remoteTab = onChat ? destTab : ChatTabInfo.mainID
         if !onChat { bg.msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked.")) }
         saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: destTab, on: destOrigin))
         let payload = (onChat && spoken && voice.on) ? voiceNote + text : text
@@ -2256,11 +2259,9 @@ final class Core: ObservableObject {
     /// Switching project in the project selector clears the chat context and starts a fresh chat on that project's host.
     func switchProject(to targetHost: String, label projectLabel: String) {
         let prevChatHost = chatHost
-        let prevRunHost = run?.runHost ?? prevChatHost
-        let prevRunTab = run?.remoteTabID ?? activeTabID
         let prevTab = activeTabID
         let note = switchProjectNote(project: projectLabel, host: targetHost)
-        resetLocalState(keepQueue: false, clearAttached: true, note: note)
+        resetLocalState(keepQueue: false, clearAttached: true, note: note)  // stops any in-flight run (including cross-host) without wiping another host's Main
         if !sameHost(prevChatHost, targetHost) {
             switchTabsHost(from: prevChatHost, to: targetHost)
             resetLocalState(keepQueue: false, clearAttached: true, note: note)
@@ -2269,7 +2270,6 @@ final class Core: ObservableObject {
         var clearedKeys = Set<String>()
         let targets: [(runHost: String, tab: String, origin: String)] = [
             (prevChatHost, prevTab, prevChatHost),
-            (prevRunHost, prevRunTab, prevChatHost),
             (targetHost, activeTabID, chatHost),
         ]
         for t in targets {
@@ -2335,41 +2335,50 @@ final class Core: ObservableObject {
 
     /// Resumes every turn saved when the app last quit mid-reply (both active and background tabs), restoring each into its owning tab.
     func resumeTurn() {
-        var pending: [(rec: [String: Any], fromLost: Bool, legacyKey: String?, mapKey: String?, entryKey: String?)] = []
+        func removeSource(legacyKey: String?, mapKey: String?, entryKey: String?) {
+            if let lk = legacyKey {
+                ud.removeObject(forKey: lk)
+            } else if let mk = mapKey, let ek = entryKey, var map = ud.dictionary(forKey: mk) as? [String: [String: Any]] {
+                map.removeValue(forKey: ek)
+                if map.isEmpty { ud.removeObject(forKey: mk) } else { ud.set(map, forKey: mk) }
+            }
+        }
+        var pending: [(rec: [String: Any], legacyKey: String?, mapKey: String?, entryKey: String?)] = []
         if run == nil, let key = [pendingKey, lostKey].first(where: { ud.dictionary(forKey: $0) != nil }),
            let p = ud.dictionary(forKey: key) {
-            pending.append((p, key == lostKey, key, nil, nil))
+            pending.append((p, key, nil, nil))
         }
         for mapKey in [pendingTurnsKey, lostTurnsKey] {
             if let map = ud.dictionary(forKey: mapKey) as? [String: [String: Any]] {
                 for (ek, p) in map {
-                    pending.append((p, mapKey == lostTurnsKey, nil, mapKey, ek))
+                    pending.append((p, nil, mapKey, ek))
                 }
             }
         }
         for item in pending {
             let p = item.rec
             guard let id = p["id"] as? String, id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
-                if let lk = item.legacyKey { ud.removeObject(forKey: lk) }
-                else if let mk = item.mapKey, let ek = item.entryKey, var map = ud.dictionary(forKey: mk) as? [String: [String: Any]] {
-                    map.removeValue(forKey: ek)
-                    if map.isEmpty { ud.removeObject(forKey: mk) } else { ud.set(map, forKey: mk) }
-                }
+                removeSource(legacyKey: item.legacyKey, mapKey: item.mapKey, entryKey: item.entryKey)
                 continue
             }
             let tabID = (p["tab"] as? String).flatMap { ChatTabInfo.isValidID($0) ? $0 : nil } ?? ChatTabInfo.mainID
             let originHost = (p["origin"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? chatHost
             let runHost = (p["host"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? originHost
             let active = isActiveTab(tabID, on: originHost)
-            if active && run != nil { continue }
-            if !active && tabStates[tabStateKey(tabID, on: originHost)]?.run != nil { continue }
+            let alreadyOwned = (active && run != nil) || (!active && tabStates[tabStateKey(tabID, on: originHost)]?.run != nil)
+            if alreadyOwned {
+                if let ek = item.entryKey, ek != tabStateKey(tabID, on: originHost) {
+                    removeSource(legacyKey: item.legacyKey, mapKey: item.mapKey, entryKey: ek)
+                }
+                continue
+            }
+            removeSource(legacyKey: item.legacyKey, mapKey: item.mapKey, entryKey: item.entryKey)
             let r = Run(p["question"] as? String ?? "The reply in progress", on: runHost)
             r.tabID = tabID; r.originHost = originHost
             if !sameHost(r.runHost, originHost) { r.meterStale = true }
             r.watch = p["watch"] as? Bool ?? false; r.checkIn = p["checkIn"] as? Bool ?? false
             r.turnId = id; r.model = model; r.resumed = true
             savePendingTurn(r, id)
-            if item.fromLost { removePendingTurn(tabID: tabID, originHost: originHost, lost: true) }
             if active { run = r } else { ensureTabState(tabID, on: originHost).run = r }
             tabsRev &+= 1
             log(.chief, name, .status, "picking up the reply that was running when Greenlight quit")
