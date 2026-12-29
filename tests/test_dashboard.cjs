@@ -4368,6 +4368,23 @@ test("landing strip: an agent that still waits five minutes after your answer ca
   await page.evaluate(() => mc.asked({name: "ws-a", key: askKey(puckOf("ws-a")), question: "Which one?", options: []})); await page.waitForSelector("#areply:enabled"); await page.fill("#areply", "Again"); await page.evaluate(() => { ui.answerAt = 0 }); await page.keyboard.press("Enter"); await page.waitForTimeout(50);
   assert.equal(await n(), was + 1);
 });
+test("landing strip: Undo before the app says which host it was sent to waits for that; another window's send of the name doesn't change it", async page => {
+  const at = h => ({...threeWs[0], ...(h && {_runHost: h}), path: `/${h}/ws-a`}), both = [{...at("local"), full_send: true}, {...at("srv"), full_send: true}], ops = async () => (await posts(page, "fullsend")).map(m => [m.op, m.host || ""]);
+  const word = (host, ok = true) => page.evaluate(([host, ok]) => mc.fullsend({ok, op: "on", name: "ws-a", host, full_send: ok, ...(!ok && {error: "offline"})}), [host, ok]), reset = () => page.evaluate(() => { ui.fsing = {}; ui.fsTwinOf = {} });
+  await upTo(page, 2, [at("")]); await tell(page, "send ws-a"); await upTo(page, 3, both); await page.click("#toast-act"); assert.deepEqual(await ops(), [["on", ""]], "not known yet");
+  await word("srv"); assert.deepEqual(await ops(), [["on", ""], ["off", "srv"]]); await word("srv"); assert.equal((await ops()).length, 2, "once");
+  await reset(); await upTo(page, 4, [at("")]); await tell(page, "send ws-a", "m2"); await word("srv"); await word("local"); await upTo(page, 5, both); await page.click("#toast-act"); assert.deepEqual((await ops()).slice(2), [["on", ""], ["off", "srv"]], "another window's");
+  await reset(); await upTo(page, 6, [at("")]); await tell(page, "send ws-a", "m3"); await upTo(page, 7, both); await page.click("#toast-act"); await word("srv", false); await word("srv"); assert.deepEqual((await ops()).slice(4), [["on", ""]], "one that failed has nothing to undo");
+});
+test("Tell Chief: a name two repos have stays Chief's to read once one of them has gone", async page => {
+  const other = {...threeWs[0], path: "/other/ws-a", project: "x/other", repo: "other"};
+  await upTo(page, 2, [threeWs[0], other]); assert.equal(await tell(page, "send ws-a"), null); await upTo(page, 3, [{...threeWs[0], full_send: true}, other]); assert.equal(await tell(page, "send ws-a", "m2"), null); assert.deepEqual(await fsOps(page), []);
+});
+test("landing strip: word of another workspace's answer doesn't close a sheet whose own answer is going", async page => {
+  const z = ping("qz", ["ws-c"]);
+  await upTo(page, 2, [puck("ws-a", "A", "waiting"), ...threeWs.slice(1)]); await bells(page, z); await tell(page, "send ws-a"); await page.waitForSelector("#areply:enabled"); await page.evaluate(() => sendAnswer(puckOf("ws-a"), "Go"));
+  await pingSaid(page, z, "sent"); await page.waitForTimeout(50); assert.equal(await page.evaluate(() => ui.answering), "ws-a");
+});
 test("landing strip: an agent that never took up a chat message can be answered once the chat is over", async page => {
   const a = puck("ws-a", "A", "waiting"), asked = () => page.evaluate(() => mc.asked({name: "ws-a", key: askKey(puckOf("ws-a")), question: "Which one?", options: [], chat: true}));
   await upTo(page, 2, [a]); await tell(page, "send ws-a"); await page.waitForSelector("#areply"); await asked(); await page.waitForSelector("#areply:enabled");
