@@ -78,12 +78,18 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     c.awayClock = { tMorning }
     let firedMorning = c.checkBrief(now: tMorning, calendar: cal)
     let repeatMorning = c.checkBrief(now: utc(2026, 12, 16, 8, 35), calendar: cal)
-    let morningSilent = c.lastBanner == nil
+    check("quiet: the morning brief posts no banner", firedMorning == "morning" && c.lastBanner == nil)
+    // One an app from before silent news posted can still sit in Notification Center: it keeps its kind and text, opens the chat, costs no budget
+    c.notify(title: "\(c.name): Morning brief", body: "Nothing needs you; 4 merged overnight", subtitle: nil, reply: false,
+             id: "brief:2026-12-16 08:30", delivery: "banner", pingKind: "morning-brief", now: tMorning, calendar: cal, openChat: true)
+    let morningBanner = c.lastBanner
     let morningChatOk = c.msgs.last?.text == "**Morning brief** — Nothing needs you; 4 merged overnight." && c.missed == 1
-    check("brief: morning brief fires at first round even when empty, appends to chat, counts as missed, posts no banner, deduplicates, spends no budget",
+    check("brief: morning brief fires at first round even when empty, appends to chat, deduplicates; an older one's openChat banner keeps its kind and text, spends no budget",
           firedMorning == "morning" && repeatMorning == nil && runnerCalls.count == 1
           && morningChatOk
-          && morningSilent
+          && morningBanner?["pingKind"] as? String == "morning-brief"
+          && morningBanner?["text"] as? String == "Nothing needs you; 4 merged overnight"
+          && morningBanner?["openChat"] as? Bool == true
           && c.bannerBudgetUsed(on: tMorning, calendar: cal) == 0)
 
     // Mid-day round fires neither brief nor handoff
@@ -97,10 +103,15 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     let tEod = utc(2026, 12, 17, 0, 30)
     c.awayClock = { tEod }
     let firedEod = c.checkBrief(now: tEod, calendar: cal)
-    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat, posts no banner",
+    check("quiet: the end-of-day handoff counts as missed and posts no banner", firedEod == "handoff" && c.missed == 2 && c.lastBanner == nil)
+    c.notify(title: "\(c.name): End-of-day handoff", body: "2 running overnight · 1 held for the morning", subtitle: nil, reply: false,
+             id: "brief:2026-12-17 00:30", delivery: "banner", pingKind: "eod-handoff", now: tEod, calendar: cal, openChat: true)
+    let eodBanner = c.lastBanner
+    check("brief: EOD handoff fires at last day round with awayUntil, appends to chat; an older one's eod-handoff banner opens it",
           firedEod == "handoff" && runnerCalls.last?.2 == "08:00"
           && c.msgs.last?.text.contains("**End-of-day handoff**") == true
-          && c.missed == 2 && c.lastBanner == nil)
+          && eodBanner?["pingKind"] as? String == "eod-handoff"
+          && eodBanner?["openChat"] as? Bool == true)
 
     // 3. briefsEnabled = false and secondary windows suppress briefs; transient failure retries after backoff
     c.awayClock = { tMorning }

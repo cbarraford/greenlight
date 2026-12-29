@@ -171,14 +171,22 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     // Add one ready-to-merge puck on the board so N = 2 (1 waiting desk ping + 1 raised puck)
     c.pucks = [["name": "land-ws", "path": "/w/land-ws", "state": "raised", "owner": "me", "hidden": false]]
     let atRound = c.checkRound(now: utc(2026, 12, 14, 8, 30), calendar: cal)
+    let roundSilent = c.lastBanner == nil && c.pendingRound?.n == 2 && c.pendingRound?.settled == 2
+    // One an app from before silent news posted can still sit in Notification Center: it keeps its text, kind and settled count, costs no budget
+    c.notify(title: c.name, body: "Round: 2 decisions, 2 settled without you", subtitle: nil, reply: false, id: "round:2026-12-14 08:30",
+             delivery: "banner", pingKind: "round", roundMeta: ["slot": "2026-12-14 08:30", "settled": 2], now: utc(2026, 12, 14, 8, 30), calendar: cal)
     let roundBanner = c.lastBanner
+    c.lastBanner = nil
     let repeatRound = c.checkRound(now: utc(2026, 12, 14, 8, 35), calendar: cal)
+    check("quiet: a round, and a second look at its slot, post no banner; its counts wait in pendingRound", roundSilent && c.lastBanner == nil)
     let dqPings = (c.decisions["pings"] as? [[String: Any]]) ?? []
     let dqRound = c.decisions["round"] as? [String: Any]
-    check("desk round: fires at 08:30 with exact count and settled, deduplicates slot, posts no banner, exposes kind+round in decisions",
+    check("desk round: fires at 08:30 with exact count and settled, deduplicates slot, spends no banner budget, exposes kind+round in decisions",
           beforeRound == nil
           && atRound?.n == 2 && atRound?.settled == 2
-          && roundBanner == nil && c.pendingRound?.n == 2 && c.pendingRound?.settled == 2
+          && roundBanner?["text"] as? String == "Round: 2 decisions, 2 settled without you"
+          && roundBanner?["pingKind"] as? String == "round"
+          && ((roundBanner?["round"] as? [String: Any])?["settled"] as? Int == 2)
           && repeatRound == nil
           && c.deskSettledSinceLastRound == 0
           && c.bannerBudgetUsed(on: utc(2026, 12, 14, 8, 30), calendar: cal) == 0
@@ -294,7 +302,7 @@ func runDeskUnitTests(check: (String, Bool) -> Void) {
     let waitedOut = c.checkRound(now: utc(2026, 12, 16, 8, 43).addingTimeInterval(Core.deskReadyWait), calendar: cal)
     check("desk round: a launch waits for the board before announcing or emptying a slot, then catches up with every workspace",
           early == nil && untouched && stillWaiting == nil && caughtUp?.n == 3 && caughtUp?.slot == "2026-12-16 08:30"
-          && c.lastBanner == nil && c.pendingRound?.n == 3 && waitedOut?.n == 3)
+          && c.lastBanner == nil && c.pendingRound?.n == 3 && c.pendingRound?.settled == 0 && waitedOut?.n == 3)
     // Past the wait with a host still out, an empty board isn't known empty: the slot stays open for its workspaces (review)
     c.lastRoundSlot = ""; c.emptySlot = ""; c.pucks = []
     let outEmpty = c.checkRound(now: utc(2026, 12, 16, 8, 50), calendar: cal)
