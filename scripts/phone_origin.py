@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+import shlex
 import time
 import unicodedata
 
@@ -71,7 +72,9 @@ UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uf
 ZSH = re.compile(r"\^|(?:^|[\s;&|'])=")
 QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
 # A redirect that writes and reads nothing, whole and outside quotes. Never across a newline: that would join two commands into one
-QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>[ \t]?/dev/null|<[ \t]?/dev/null)(?=[ \t\n;|]|$)")
+QUIET = re.compile(rf"({QUOTED.pattern})|(?<![ \t])[ \t]+(?:2>&1|[12]?>[ \t]?/dev/null|0?<[ \t]?/dev/null)(?=[ \t\n;|&]|$)")
+# Unquoted `~/` at the start of a word (never bare `~`, `~user`, `~+`, or mid-word `~`), matching bash and zsh tilde expansion
+_TILDE = re.compile(rf"({QUOTED.pattern})|(^|[ \t;|&])~/")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 _GREP_LINKS = re.compile(r"--de|--di|-[^-]*[RSd]")
 _GREP_RECURSIVE = re.compile(r"--rec|-[^-]*r")
@@ -220,11 +223,62 @@ def readable(path: str, deep: bool = False, *, perms: dict[str, list[str]] | Non
     return in_reach(real, perms["additionalDirectories"]) and not any(within(real, r) for r in kept_out) and not secret(real)
 
 
+def _quotes_clean(cmd: str) -> bool:
+    """Linear O(N) check that quotes are balanced and no unquoted backslash exists (guards against quadratic QUOTED backtracking)."""
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\":
+            return False
+        if c == "'":
+            j = cmd.find("'", i + 1)
+            if j == -1:
+                return False
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < n and cmd[i] != '"':
+                i += 2 if cmd[i] == "\\" else 1
+            if i >= n:
+                return False
+            i += 1
+        else:
+            i += 1
+    return True
+
+
+def _normalize_cmd(cmd: str) -> str | None:
+    """Strip no-op /dev/null redirects and expand unquoted word-initial `~/` to $HOME/ (quoted so spaces stay one word)."""
+    if not _quotes_clean(cmd):
+        return None
+    text = QUIET.sub(lambda m: m[1] if m[1] is not None else " ", cmd)
+    if "~/" not in text:
+        return text
+    qhome: str | None = None
+    bad = False
+
+    def _sub(m: re.Match[str]) -> str:
+        nonlocal qhome, bad
+        if m[1] is not None:
+            return m[1]
+        if qhome is None:
+            home_dir = os.path.expanduser("~")
+            if not os.path.isabs(home_dir) or any(ord(c) < 0x20 or ord(c) == 0x7f for c in home_dir):
+                bad = True
+                return m[0]
+            qhome = shlex.quote(home_dir)
+        return f"{m[2]}{qhome}/"
+
+    out = _TILDE.sub(_sub, text)
+    return None if bad else out
+
+
 def _plain_segments(text: str) -> tuple[list[tuple[list[str], bool]], list[str]] | None:
     import chief_perms  # noqa: PLC0415
-    if not LITERAL.fullmatch(text) or ZSH.search(QUOTED.sub("'", text)):
+    norm = _normalize_cmd(text)
+    if norm is None or not LITERAL.fullmatch(norm) or ZSH.search(QUOTED.sub("'", norm)):
         return None
-    return chief_perms._segments_with_ops(text)
+    return chief_perms._segments_with_ops(norm)
 
 
 def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None = None,
@@ -353,8 +407,7 @@ def may_tell(cmd: object, cwd: str, *, limits: _WalkLimits | None = None) -> boo
         return False
     if len(cmd) > HOOK_CMD_MAX:
         return True
-    text = QUIET.sub(lambda m: m[1] or "", cmd)
-    parsed = _plain_segments(text)
+    parsed = _plain_segments(cmd)
     if parsed is None:
         return True
     parts, ops = parsed
@@ -423,6 +476,17 @@ def _names(argv: list[str]) -> set[str]:
     return {" ".join([os.path.basename(argv[1]), *argv[2:n]]) for n in range(3, 6)} if argv[0] == "python3" and len(argv) > 1 else set()
 
 
+def _is_our_script(path: str, scripts_dir: str) -> bool:
+    if not os.path.isabs(path) or ".." in path.split("/"):
+        return False
+    canon = os.path.realpath(scripts_dir)
+    allowed = {scripts_dir, canon}
+    skill_exp = os.path.expanduser("~/.claude/skills/greenlight/scripts")
+    if os.path.realpath(skill_exp) == canon:
+        allowed.add(skill_exp)
+    return os.path.dirname(path) in allowed and os.path.realpath(path) == os.path.join(canon, os.path.basename(path))
+
+
 def _part_ok(argv: list[str], scripts_dir: str) -> bool:
     head, rest = argv[0], argv[1:]
     if head in PLAIN:
@@ -432,7 +496,7 @@ def _part_ok(argv: list[str], scripts_dir: str) -> bool:
         return _forge_ok(argv)
     if head == "git":
         return _git_ok(argv)
-    if head == "python3" and rest and os.path.dirname(rest[0]) == scripts_dir:
+    if head == "python3" and rest and _is_our_script(rest[0], scripts_dir):
         if (mine := [os.path.basename(rest[0]), *rest[1:]])[:2] == ["dash.py", "park"]:
             return mine[3:] == ["on"]
         return bool(_names(argv) & (SCRIPTS | SCRIPT_DEEPER))
@@ -445,7 +509,8 @@ def held_command(cmd: str) -> str | None:
     import phone_answers  # noqa: PLC0415
     if UNSEEN.search(cmd) or any(unicodedata.category(c) == "Cf" for c in cmd):
         return WHY  # what the phone shows isn't all there is
-    parts = chief_perms._segments(cmd) if LITERAL.fullmatch(cmd) else None
+    text = _normalize_cmd(cmd)
+    parts = chief_perms._segments(text) if text is not None and LITERAL.fullmatch(text) else None
     if parts is None or not all(_part_ok(argv, chief_perms.SCRIPTS) for argv, _ in parts):
         return WHY
     if any(piped and argv[0] == "python3" and before[0] != "echo" for (before, _), (argv, piped) in zip(parts, parts[1:], strict=False)):

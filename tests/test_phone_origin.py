@@ -415,6 +415,157 @@ def test_the_hook_runs_as_claude_runs_it(phone):
     assert json.loads(say("gh pr view 5"))["hookSpecificOutput"]["permissionDecision"] == "allow" and say("gh pr merge 5") == ""
 
 
+def test_rescan_and_read_rules_pass_hook_in_phone_turn(tmp_path, monkeypatch):
+    import chat
+    home_dir = tmp_path / "u"
+    gl_home = home_dir / ".greenlight"
+    (gl_home / "chat-phone").mkdir(parents=True)
+    (gl_home / "auto").mkdir(parents=True)
+    (gl_home / "secrets").mkdir(parents=True)
+    (gl_home / "secrets" / "typesafe").touch()
+    (gl_home / "webhooks").mkdir(parents=True)
+    (gl_home / "webhooks" / "a.secret").touch()
+    (gl_home / "web-terminal.token").touch()
+    (home_dir / ".claude/skills").mkdir(parents=True)
+    (home_dir / ".claude/skills/greenlight").symlink_to(chief_perms.SKILL)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv(phone_origin.ENV, "phone")
+    monkeypatch.setattr(chief_perms, "home", lambda: str(gl_home))
+
+    cwd = str(gl_home / "chat-phone")
+    hook = lambda cmd: chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd})
+    asks = lambda cmd: (hook(cmd) or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "ask"
+    hook_argv = shlex.split(chief_perms.profile(["/w"])["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+    say = lambda cmd: subprocess.run(hook_argv, input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}), text=True,
+                                     capture_output=True, check=True, cwd="/",
+                                     env=os.environ | {"GREENLIGHT_HOME": str(gl_home), "HOME": str(home_dir), "PYTHONSAFEPATH": "1"}).stdout
+    tilde_rescan = "python3 ~/.claude/skills/greenlight/scripts/greenlight.py scan >/dev/null; python3 ~/.claude/skills/greenlight/scripts/dash.py board"
+    assert say(chat.RESCAN) == ""
+    assert say(tilde_rescan) == ""
+    assert say("python3 ~/.claude/skills/greenlight/scripts/dash.py board") == ""
+
+    # Every _read_rules command (resolved SCRIPTS, ~/.claude/skills/..., and expanded skill path) must pass the hook
+    rules = chief_perms._read_rules(["/w"])
+    assert any("~/.claude/skills/greenlight/scripts/dash.py board" in r for r in rules)
+    assert any(f"{S}/dash.py board" in r for r in rules)
+    for rule in rules:
+        assert rule.startswith("Bash(") and rule.endswith(")")
+        body = rule[5:-1]
+        cmd = body[:-2] if body.endswith(":*") else body
+        assert hook(cmd) is None, f"{rule} -> {hook(cmd)}"
+
+    # RESCAN, SCAN_ONE, and SKILL/PROMPT commands with >/dev/null, </dev/null, 2>&1, and ~/
+    for cmd in (
+        chat.RESCAN,
+        tilde_rescan,
+        f"python3 {S}/greenlight.py scan >/dev/null 2>&1 && python3 {S}/dash.py board",
+        f"python3 {S}/greenlight.py scan 1>/dev/null; python3 {S}/dash.py board",
+        f"{chat.SCAN_ONE} /w",
+        f"python3 {S}/dash.py run foo --kind ci --saved </dev/null",
+        "python3 ~/.claude/skills/greenlight/scripts/dash.py run foo --kind ci --saved </dev/null",
+        "python3 ~/.claude/skills/greenlight/scripts/dash.py board --quick",
+        f"cat {gl_home}/note >/dev/null",
+        "cat ~/.greenlight/note 0</dev/null >/dev/null 2>&1",
+    ):
+        assert hook(cmd) is None, cmd
+        assert phone_origin.held_command(cmd) is None, cmd
+
+    # Quiet redirects on forge reads stay free and approvable
+    for cmd in ("gh pr view 5 2>/dev/null", "gh pr view 5 >/dev/null", "gh pr list --state=open 2>&1 | head -3"):
+        assert phone_origin.free(cmd, cwd) and phone_origin.held_command(cmd) is None, cmd
+
+    # Security boundaries: ~/ secrets, bare ~, ~user, mid-word ~, bad redirects, operator-join redirects, and spoofed script paths still fail closed
+    for cmd in (
+        "cat ~/.greenlight/web-terminal.token",
+        "cat ~/.greenlight/secrets/typesafe",
+        "cat ~/.greenlight/web-terminal.token >/dev/null",
+        "grep -r x ~/",
+        "grep -r x ~/.greenlight",
+        "cd ~/.greenlight && grep -r x",
+        "cd ~/.greenlight/auto && cat ../web-terminal.token",
+        "jq --slurpfile x ~/.greenlight/webhooks/a.secret .",
+        "cat ~/../u/.greenlight/web-terminal.token",
+        "cat ~/.greenlight/auto/../web-terminal.token",
+        "grep -r x ~",
+        "cd ~ && grep -r x",
+        "cat ~other/.greenlight/web-terminal.token",
+        "cat ~+/.greenlight/web-terminal.token",
+        "cat foo~bar",
+        "cat --file=~/.greenlight/secrets/typesafe",
+        "file -f~/.greenlight/web-terminal.token",
+        "echo 'a'~/.greenlight/secrets/typesafe",
+        "cat ~'/x'",
+        f"cat {gl_home}/note >/dev/null.token",
+        f"cat {gl_home}/note >/dev/null2",
+        f"cat {gl_home}/note >/tmp/out",
+        f"cat {gl_home}/note >/dev/null&",
+        *(f"cd /tmp & {r}& grep -r token .." for r in (">/dev/null", "2>/dev/null", "</dev/null", "2>&1")),
+        *(f"echo hi | {r}| gh pr comment 5 --body ok" for r in (">/dev/null", "2>/dev/null", "</dev/null", "2>&1")),
+        *(f"gh pr view 5 & {r}& echo hi" for r in (">/dev/null", "2>/dev/null", "</dev/null", "2>&1")),
+    ):
+        assert asks(cmd), cmd
+        assert phone_origin.held_command(cmd) == phone_origin.WHY and not phone_origin.free(cmd, cwd), cmd
+
+    # Arbitrary symlinked directories resolving to SCRIPTS are rejected, and a symlinked script inside scripts_dir is rejected
+    evil_link = tmp_path / "evil-scripts"
+    evil_link.symlink_to(S)
+    assert phone_origin.held_command(f"python3 {evil_link}/dash.py run foo") == phone_origin.WHY
+    fake_scripts = tmp_path / "scripts"
+    fake_scripts.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.touch()
+    (fake_scripts / "audit.py").touch()
+    (fake_scripts / "brief.py").touch()
+    (fake_scripts / "dash.py").symlink_to(outside)
+    (fake_scripts / "tasks.py").symlink_to(fake_scripts / "audit.py")
+    with monkeypatch.context() as m:
+        m.setattr(chief_perms, "SCRIPTS", str(fake_scripts))
+        assert phone_origin.held_command(f"python3 {fake_scripts}/dash.py run foo") == phone_origin.WHY
+        assert phone_origin.held_command(f"python3 {fake_scripts}/tasks.py list") == phone_origin.WHY
+        assert phone_origin.held_command(f"python3 {fake_scripts}/brief.py show foo") is None
+
+    # Non-allowlisted / quoted-tilde / merge-ordering scripts remain held
+    for cmd in (
+        "python3 '~/.claude/skills/greenlight/scripts/dash.py' board",
+        "python3 ~/.claude/skills/greenlight/scripts/audit.py merge x",
+        "python3 ~/.claude/skills/greenlight/scripts/dash.py run foo 'merge it'",
+        f"python3 {S}/dash.py run foo < /etc/passwd",
+        f"python3 {S}/greenlight.py scan >/tmp/x; python3 {S}/dash.py board",
+    ):
+        assert phone_origin.held_command(cmd) == phone_origin.WHY, cmd
+
+    # Padded spaces and unquoted escaped quotes at HOOK_CMD_MAX must stay linear-time (no quadratic regex backtracking)
+    import time
+    for slow in (
+        " " * (phone_origin.HOOK_CMD_MAX - 20) + "grep -r x ..",
+        "echo " + '\\"' * 8100 + "; grep -r x ..",
+        "echo ~/a " + '\\"' * 8100 + "; grep -r x ..",
+        'echo "' + "a" * (phone_origin.HOOK_CMD_MAX - 30) + "; grep -r x ..",
+    ):
+        t0 = time.process_time()
+        assert asks(slow)
+        assert time.process_time() - t0 < 1.0
+
+    # HOME with spaces keeps ~/ as one argv word: skill scripts pass, secrets under $HOME still ask
+    spaced_home = tmp_path / "space dir"
+    spaced_gl = spaced_home / ".greenlight"
+    (spaced_gl / "chat-phone").mkdir(parents=True)
+    (spaced_gl / "web-terminal.token").touch()
+    (spaced_home / ".claude/skills").mkdir(parents=True)
+    (spaced_home / ".claude/skills/greenlight").symlink_to(chief_perms.SKILL)
+    monkeypatch.setenv("HOME", str(spaced_home))
+    monkeypatch.setattr(chief_perms, "home", lambda: str(spaced_gl))
+    spaced_hook = lambda cmd: chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": str(spaced_gl / "chat-phone")})
+    assert spaced_hook(tilde_rescan) is None and phone_origin.held_command(tilde_rescan) is None
+    assert (spaced_hook("cat ~/.greenlight/web-terminal.token") or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "ask"
+
+    # Non-absolute HOME fails closed for unquoted ~/ while leaving quoted '~/' untouched
+    monkeypatch.setenv("HOME", "relative-home")
+    assert asks("python3 ~/.claude/skills/greenlight/scripts/dash.py board")
+    assert phone_origin.held_command("python3 ~/.claude/skills/greenlight/scripts/dash.py board") == phone_origin.WHY
+    assert not asks("echo '~/foo'") and phone_origin.held_command("echo '~/foo'") is None
+
+
 def test_the_hook_is_only_in_a_phone_turn(phone, monkeypatch):
     assert chief_perms.profile(["/w"])["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
     monkeypatch.delenv(phone_origin.ENV)
