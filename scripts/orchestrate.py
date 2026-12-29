@@ -3550,7 +3550,16 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
         if r.get("path"):
             with contextlib.suppress(Exception):
                 if cur := fullsend.member(r["path"], wid=r.get("id")):
-                    fullsend.remove_if_same(r["path"], cur)
+                    iid = (r.get("mr") or {}).get("iid")
+                    result = None
+                    if iid and r.get("project") and r.get("forge"):
+                        result = task_forge_state("mr", r["project"], iid, r["forge"])
+                    if result != "opened":  # a queued or locked merge still belongs to this handoff until the next scan
+                        if isinstance(result, tuple) and result[0] == "merged":
+                            stamp, is_merged = fullsend.merge_time(result[1]), True
+                        else:
+                            stamp, is_merged = None, False
+                        fullsend.remove_if_same(r["path"], cur, merged_ms=stamp, closed=result == "closed", merged=is_merged)
     # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
     log({"ws": name, "mr": _merge_ref(ref, cmd), "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
         | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),
@@ -4616,7 +4625,9 @@ def task_forge_state(kind, project, number, forge):
                 return "merged", got["merged_at"]
             return {"open": "opened"}.get(got.get("state"), got.get("state"))
         got = greenlight.gl(f"projects/{greenlight.pid(project)}/{'merge_requests' if kind == 'mr' else 'issues'}/{number}")
-        return ("merged", got.get("merged_at")) if got.get("state") == "merged" else got.get("state")
+        if got.get("state") == "merged":
+            return "merged", got.get("merged_at")
+        return {"locked": "opened"}.get(got.get("state"), got.get("state"))
     except Exception:  # noqa: BLE001 - a lookup that fails only means the task is checked again next hour
         return None
 
