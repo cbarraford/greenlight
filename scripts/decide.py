@@ -163,7 +163,8 @@ def norm_q(q):
         raise ValueError(f"unknown question type {kind!r}")
     out = {"type": kind, "context": str(q.get("context") or "")}
     if kind == "bool" and q.get("evidence"):
-        out["evidence"] = True
+        ev = q["evidence"]
+        out["evidence"] = ev.strip() if isinstance(ev, str) and ev.strip() else True
     if kind == "choice":
         opts = q.get("options") or []
         opts = {str(k): str(v or "") for k, v in opts.items()} if isinstance(opts, dict) else {str(o): "" for o in opts}
@@ -334,8 +335,12 @@ def haiku_prompt(state, qs):
         k = keys[n] = f"q{i}"
         ctx = f" (context: {q['context']})" if q["context"] else ""
         if q["type"] == "bool":
-            ev = (" Also give evidence: if rejecting, 'file or changed symbol: why outside the goal', else an empty string."
-                  if q.get("evidence") else " Give no other field.")  # on its own question's line: alone, Haiku gave evidence everywhere
+            ev_spec = q.get("evidence")
+            if ev_spec:
+                hint = ev_spec if isinstance(ev_spec, str) else "'file or changed symbol: why outside the goal'"
+                ev = f" Also give evidence: if rejecting, {hint}, else an empty string."
+            else:
+                ev = " Give no other field."  # on its own question's line: alone, Haiku gave evidence everywhere
             lines.append(f"{k}: yes/no: {q['question']} Give p_yes, the probability the answer is yes.{ev}{ctx}")  # before the context: a diff buries it
             fields = {"p_yes": {"type": "number"}}
             if q.get("evidence"):
