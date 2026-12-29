@@ -143,14 +143,19 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
             {"id": 15, "name": "pending-job", "status": "in_progress", "conclusion": None},
         ]
     })
-    # Only GitHub Actions' own checks on this very commit count.
-    ci_payload = json.dumps({"check_runs": [{**c, "app": {"slug": "github-actions"}, "head_sha": sha} for c in json.loads(ci_payload)["check_runs"]]})
+    # Only GitHub Actions' own checks on this very commit count: these don't say whose they are.
+    with mock.patch.object(tryout.shutil, "which", return_value="/usr/bin/gh"), \
+         mock.patch.object(tryout, "_is_clean_worktree", return_value=True), \
+         mock.patch.object(tryout, "_github_repo_slug", return_value="acme/greenlight"), \
+         mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["gh"], 0, ci_payload, "")) as asked:
+        assert tryout.fetch_green_ci_checks(repo, sha) == set() and asked.call_count == 1
+    proven = [{**c, "app": {"slug": "github-actions"}, "head_sha": sha} for c in json.loads(ci_payload)["check_runs"]]
     with mock.patch.object(tryout.shutil, "which", return_value="/usr/bin/gh"), \
          mock.patch("subprocess.run", side_effect=[
              subprocess.CompletedProcess(["git"], 0, f"{sha}\n", ""),  # rev-parse HEAD
              subprocess.CompletedProcess(["git"], 0, "", ""),  # status --porcelain (clean)
              subprocess.CompletedProcess(["git"], 0, "https://github.com/acme/greenlight.git\n", ""),
-             subprocess.CompletedProcess(["gh"], 0, ci_payload, ""),
+             subprocess.CompletedProcess(["gh"], 0, json.dumps({"check_runs": proven}), ""),
          ]):
         green = tryout.fetch_green_ci_checks(repo, sha)
     # Newer failed webkit run (#13) must override older green run (#12).

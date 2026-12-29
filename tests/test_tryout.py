@@ -495,7 +495,7 @@ def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeyp
 def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_path, monkeypatch):
     """`heavy_slots` goes only to the Mac it names, and the wait covers an iPhone suite the checkout gave more time."""
     _, _, tryout, *_ = isolated_env
-    cfg = {"max_slots": 1, "heavy_slots": {"spare": 2}, "remote_root": str(tmp_path), "gate_secs": {"test-ios": 11100}}
+    cfg = {"max_slots": 1, "host_slots": {"spare": 3}, "heavy_slots": {"spare": 2}, "remote_root": str(tmp_path), "gate_secs": {"test-ios": 11100}}
     sent: list[tuple[str, int]] = []
 
     def ssh(_host, cmd, *_a, **kw):
@@ -509,6 +509,7 @@ def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_pat
             tryout._run_remote_tryout(host, tmp_path, tmp_path / "out", ["typecheck"], "swift", str(tmp_path), cfg, False, False)
     assert ["GREENLIGHT_TRYOUT_HEAVY_SLOTS=2" in cmd for cmd, _ in sent] == [False, True]
     assert "GREENLIGHT_TRYOUT_HEAVY_SLOTS" not in sent[0][0]
+    assert ["--max-slots 1" in sent[0][0], "--max-slots 3" in sent[1][0]] == [True, True], "a Mac can have both limits"
     assert [secs for _, secs in sent] == [1200 + 11100 + 300] * 2
     monkeypatch.setenv("GREENLIGHT_TRYOUT_HEAVY_SLOTS", "2")
     with mock.patch.object(tryout, "exec_local", return_value={"ok": True}) as execute:
