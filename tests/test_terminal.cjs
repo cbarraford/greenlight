@@ -4073,6 +4073,9 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
     return [p, await p.evaluate(() => paneOf(tabs.find(t => t.auto)).map(x => [x.bell, x.why]))] };
   const [back, marked] = await again(await page.evaluate(() => snapObj()));
   assert.deepEqual(marked, [[true, "Stopped"]], "still marked after a restart");
+  assert.deepEqual(await back.evaluate(() => { const s = snapObj(); s.cur = tabs.findIndex(t => t.auto);
+    document.hasFocus = () => false; term.closeAll(); term.restore(s);
+    return [!!cur.auto, cur.focus.bell, cur.focus.why] }), [true, true, "Stopped"], "its tab was the open one, restored behind Center: still marked");
   await back.evaluate(() => show(tabs.find(t => t.auto)));
   const [seen, clear] = await again(await back.evaluate(() => snapObj()));
   assert.equal(clear[0][0], false, "looked at: a restart doesn't bring the mark back");

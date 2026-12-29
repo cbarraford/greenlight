@@ -2102,7 +2102,7 @@ function show(tab, fitted = false, navigate = !hist.nav){
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
   showOnly(tab);
-  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // after the fit: the first frame is at its final size
+  paneOf(tab).forEach(p => { if (navigate || document.hasFocus()) p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // a restore behind another floor is no visit: the bell stays. After the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
   warmFocused();
 }
