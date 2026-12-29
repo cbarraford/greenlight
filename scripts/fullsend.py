@@ -308,7 +308,7 @@ def _membership_event(entry, outcome, merged_ms=None):
                merged=merged_ms / 1000 if isinstance(merged_ms, int | float) else None)
 
 
-def remove_if_same(path, expected, *, merged_ms=None, closed=False):
+def remove_if_same(path, expected, *, merged_ms=None, closed=False, withdrawn=False):
     """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
     if not expected:
         return False
@@ -320,7 +320,8 @@ def remove_if_same(path, expected, *, merged_ms=None, closed=False):
         del data["members"][key]
         _save(data)
         _restore_steward(expected)
-    _membership_event(expected, "closed" if closed else "removed", merged_ms)
+    outcome = "closed" if closed else "withdrawn" if withdrawn else "removed"
+    _membership_event(expected, outcome, merged_ms)
     return True
 
 
@@ -338,7 +339,7 @@ def remove_at(folder):
         if hit is None:
             return entry  # not None once seen: a prune took it out meanwhile, so it was this one that was meant
         entry = hit[1]
-        if remove_if_same(*hit):  # puts Steward back too, only on that workspace's own card
+        if remove_if_same(*hit, withdrawn=True):  # puts Steward back too, only on that workspace's own card
             return entry
     raise ValueError(f"{folder}: its full send entry keeps changing, so it's still on. Try again")
 

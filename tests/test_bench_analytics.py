@@ -764,3 +764,62 @@ def test_cleanup_closed(home, monkeypatch):
     assert fullsend.remove_if_same(str(home), entry, closed=wt["closed"])
     stats = bench.compute(0)["full_send"]["assignments"]
     assert stats["closed"] == 1 and stats["missing_evidence"] == 0
+
+
+def test_fullsend_off_after_scan_loss_counts_withdrawn(home, tmp_path):
+    ws_scanned, ws_dropped = tmp_path / "ws-scanned", tmp_path / "ws-dropped"
+    ws_scanned.mkdir()
+    ws_dropped.mkdir()
+    rows = [
+        {"id": "wt-a", "name": "ws-scanned", "card": "ws-scanned", "path": str(ws_scanned), "goal": "ship a"},
+        {"id": "wt-b", "name": "ws-dropped", "card": "ws-dropped", "path": str(ws_dropped), "goal": "ship b"},
+    ]
+    (home / "last.json").write_text(json.dumps({"rows": rows}))
+    assert fullsend.main(["on", str(ws_scanned)]) == 0
+    assert fullsend.main(["on", str(ws_dropped)]) == 0
+    (home / "last.json").write_text(json.dumps({"rows": [rows[0]]}))  # drop ws-dropped from scan
+    assert fullsend.main(["off", str(ws_scanned)]) == 0
+    assert fullsend.main(["off", str(ws_dropped)]) == 0
+    stats = bench.compute(0)["full_send"]["assignments"]
+    assert stats["withdrawn"] == 2 and stats["missing_evidence"] == 0
+
+
+def test_local_gates_without_merge_base_do_not_inflate_repeats(home, tmp_path):
+    import subprocess
+
+    import local_gates
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=git_env)
+
+    git("init", "-b", "main")
+    (repo / "a.txt").write_text("base\n")
+    git("add", "a.txt")
+    git("commit", "-m", "base")
+    git("checkout", "-b", "feat")
+    (repo / "a.txt").write_text("feat\n")
+    git("commit", "-am", "feat")
+    for orphan in ("root-a", "root-b"):
+        git("checkout", "--orphan", orphan)
+        git("rm", "-rf", ".")
+        (repo / f"{orphan}.txt").write_text(orphan + "\n")
+        git("add", ".")
+        git("commit", "-m", orphan)
+    git("checkout", "feat")
+
+    gate = {"name": "failcheck", "cmd": "false", "globs": [], "timeout": 10, "on": ["push"]}
+    # Two runs against the real shared base -> 1 genuine repeat.
+    for target in ("main", "main", "root-a", "root-b", "nope-1", "nope-2"):
+        res = local_gates.run(str(repo), phase="push", target=target, gates=[gate])
+        assert not res["ok"]
+    # Parallel mode without a shared merge base also omits tree_h.
+    gate2 = {"name": "passcheck", "cmd": "true", "globs": [], "timeout": 10, "on": ["push"]}
+    for target in ("root-a", "root-b"):
+        local_gates.run(str(repo), phase="push", target=target, gates=[gate, gate2], parallel=True)
+    stats = bench.compute(0)["full_send"]["fleet"]
+    assert stats["repeated_local_gates"] == 1

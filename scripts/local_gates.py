@@ -427,9 +427,13 @@ def dirty(path):
     return None if out is None else bool(out.strip())
 
 
+def _tree_h(tree, base):
+    return diag.h((tree, base)) if tree and base else None
+
+
 def run_gate(gate, path, tree, phase, base, hit_rec):
     """One gate: hit_rec (run()'s cache lookup, None for a miss), else a fresh run. A gate that edits a tracked file fails."""
-    with diag.span("local_gate", tree_h=diag.h((tree, base)) if tree else None, on=phase, name_h=diag.h(gate["name"])) as d:
+    with diag.span("local_gate", tree_h=_tree_h(tree, base), on=phase, name_h=diag.h(gate["name"])) as d:
         rec = hit_rec
         hit = rec is not None
         if not hit:
@@ -513,7 +517,7 @@ def _run_parallel_gates(todo, path, tree, phase, base, end):
         hit = hits[g["name"]]
         if hit is not None:
             rec = hit | {"name": g["name"], "cached": True}
-            diag.event("local_gate", tree_h=diag.h((tree, base)) if tree else None, on=phase, name_h=diag.h(g["name"]), result=rec["result"],
+            diag.event("local_gate", tree_h=_tree_h(tree, base), on=phase, name_h=diag.h(g["name"]), result=rec["result"],
                        rc=rec.get("rc"), cached=True, secs=0.0, gate_secs=rec.get("secs"),
                        edited=bool(rec.get("edited")), ok=True)
         else:
@@ -524,7 +528,7 @@ def _run_parallel_gates(todo, path, tree, phase, base, end):
                 if len(exec_names) > 1:
                     rec["edited_batch"] = exec_names
             store(path, g, tree, rec, base)
-            diag.event("local_gate", tree_h=diag.h((tree, base)) if tree else None, on=phase, name_h=diag.h(g["name"]), result=rec["result"],
+            diag.event("local_gate", tree_h=_tree_h(tree, base), on=phase, name_h=diag.h(g["name"]), result=rec["result"],
                        rc=rec.get("rc"), cached=False, secs=rec.get("secs"), gate_secs=rec.get("secs"),
                        edited=bool(rec.get("edited")), ok=True)
             rec = rec | {"name": g["name"], "cached": False}
