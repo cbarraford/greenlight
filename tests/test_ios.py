@@ -662,7 +662,8 @@ def test_ios_error_branches_and_remote_delegation(gl_home, tmp_path, monkeypatch
     seen = []
     monkeypatch.setattr(ios_bridge, "run_remote", lambda host, p, args, **_kw: seen.append((host, args)) or {"ok": True, "bridge": host})
     assert ios.build_app(ws)["bridge"] == "builder-mac"
-    assert ios.test_app(ws)["bridge"] == "builder-mac"
+    assert ios.test_app(ws, each_test_secs=60)["bridge"] == "builder-mac"
+    assert seen[-1][1][-2:] == ["--each-test-secs", "60"]
     assert ios.run_app(ws)["bridge"] == "builder-mac"
     assert ios.snap_matrix(ws)["bridge"] == "builder-mac"
     assert ios.list_devices(ws_path=ws)["bridge"] == "builder-mac"
