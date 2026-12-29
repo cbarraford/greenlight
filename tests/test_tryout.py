@@ -1452,7 +1452,7 @@ def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path)
         tryout.exec_local(tmp_path, tmp_path / "out", ["test-ios"], "ios", tmp_path / "locks", min_free_gb=0, split_pools=True)
     assert [c.kwargs["wait_secs"] for c in acquire.call_args_list] == [3 * (11100 + 300)]
     says({"test-ios": 60, "typecheck": 30})  # never less than what every checkout gets
-    assert [gate("test-ios"), gate("typecheck")] == [3900, 600]
+    assert [gate("test-ios"), gate("typecheck")] == [3900, None]
     says({"test-ios": 10**9})
     assert gate("test-ios") == tryout.MAX_GATE_SECS
     for bad in ("soon", None, True, 1.5):
@@ -1684,6 +1684,18 @@ def test_bughunt_fuzz_gets_1500s_and_outlasts_prebake_budget(isolated_env, tmp_p
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is True
         tryout.gate_cache_store("tree-fuzz", "base-fuzz", {"name": "bughunt-fuzz", "ok": True})
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["bughunt-fuzz"], orchestrate.GATE_BUDGET) is False
+
+
+def test_a_checkouts_longer_gate_outlasts_the_prebake_budget_too(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    import orchestrate
+
+    with mock.patch.object(tryout, "_tree_and_base", return_value=("tree-long", "base-long")):
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is False
+        (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 1800}}')
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is True
+        (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 600}}')  # what it gets anyway
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 360) is False
 
 
 def test_ios_slot_queues_fifo_up_to_its_cap(isolated_env, tmp_path):

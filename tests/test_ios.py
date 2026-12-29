@@ -181,14 +181,17 @@ def test_the_whole_iphone_suite_fits_its_limits():
     assert tryout.gate_secs(asked, "test-ios") == asked["gate_secs"]["test-ios"] >= ios_fixture.SUITE_SECS + 300
 
 
-def test_a_remote_mac_gets_the_suites_limits_too(gl_home, tmp_path, monkeypatch):
+def test_a_remote_mac_gets_the_suites_limits_too_and_ssh_outlasts_them(gl_home, tmp_path, monkeypatch):
     import ios_bridge
-    seen = []
+    ran = []
     monkeypatch.setattr(ios.sys, "platform", "linux")
-    monkeypatch.setattr(ios_bridge, "run_remote", lambda _host, _p, args, **_kw: seen.append(args) or {"ok": True})
+    monkeypatch.setattr(ios_bridge, "sync_to_mac", lambda *_: {"ok": True, "remote_path": "/w"})
+    monkeypatch.setattr(ios_bridge, "_ssh_run", lambda _host, cmd, timeout=0, **_: ran.append((cmd, timeout)) or subprocess.CompletedProcess([], 0, b'{"ok": false}', b""))
     ios.test_app(tmp_path, mac_host="builder-mac")
     ios.test_app(tmp_path, mac_host="builder-mac", each_test_secs=60, suite_secs=7200)
-    assert seen == [["test"], ["test", "--each-test-secs", "60", "--suite-secs", "7200"]]
+    ios.build_app(tmp_path, mac_host="builder-mac")
+    assert [secs for _, secs in ran] == [4200, 7800, 1200]
+    assert "--suite-secs" not in ran[0][0] and "--each-test-secs 60 --suite-secs 7200" in ran[1][0]
 
 
 def test_only_the_push_tests_restart_springboard():

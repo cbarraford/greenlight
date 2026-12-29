@@ -1293,7 +1293,7 @@ def _xcodebuild_base_argv(info: dict[str, Any], scheme: str, udid: str, configur
 # ---- Build, Test, Run
 
 
-def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str]) -> dict[str, Any] | None:
+def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str], secs: int = 1200) -> dict[str, Any] | None:
     cfg = load_ios_config(ws_path)
     host = mac_host.strip() or str(cfg.get("mac_host") or "").strip()
     if sys.platform == "darwin" and not mac_host.strip():
@@ -1307,7 +1307,7 @@ def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args
         return None
     import ios_bridge
 
-    return ios_bridge.run_remote(host, ws_path, [cmd, *extra_args])
+    return ios_bridge.run_remote(host, ws_path, [cmd, *extra_args], secs=secs)
 
 
 def build_app(
@@ -1360,8 +1360,8 @@ def test_app(
     only: str = "",
     mac_host: str = "",
     each_test_secs: int = 0,
-    suite_secs: int = SUITE_SECS,
     workers: int = 1,
+    suite_secs: int = SUITE_SECS,
 ) -> dict[str, Any]:
     """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
     if workers < 1:
@@ -1377,7 +1377,7 @@ def test_app(
         *(["--suite-secs", str(suite_secs)] if suite_secs != SUITE_SECS else []),
         *(["--workers", str(workers)] if workers > 1 else []),
     ]
-    if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra):
+    if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra, secs=max(1200, suite_secs + 600)):
         return remote
     root = Path(ws_path).resolve()
     with diag.span("ios", op="test"):
