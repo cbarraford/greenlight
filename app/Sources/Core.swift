@@ -2603,16 +2603,23 @@ final class Core: ObservableObject {
             if questions[i].answer == nil { notify(for: questions[i]) }
             return
         }
-        if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner)
+        if let oldKey = j["reopen"] as? String {  // situation dedupe reopened an auto-resolved ping quietly (no new banner), or a revoked phone's answer was undone
             let newKey = (j["key"] as? String) ?? (oldKey.isEmpty ? nil : oldKey)
             let recId = j["record"] as? String
+            let revoked = j["revoked"] as? Bool ?? false
             let ts = (j["ts"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             let matchesKeyOrRec: (Question) -> Bool = { q in
                 (recId != nil && q.record == recId) || (!oldKey.isEmpty && q.key == oldKey) || (newKey != nil && q.key == newKey)
             }
-            if let i = questions.lastIndex(where: { mine($0) && ($0.answer?.hasPrefix("(resolved:") == true) && matchesKeyOrRec($0) }) {
+            let revivable: (Question) -> Bool = { q in
+                mine(q) && (revoked ? (recId != nil && q.record == recId && q.answer != nil)
+                                    : ((q.answer?.hasPrefix("(resolved:") == true) && matchesKeyOrRec(q)))
+            }
+            if let i = questions.lastIndex(where: revivable) {
                 var q = questions[i]
                 q.answer = nil
+                q.answeredAt = nil
+                q.sending = nil
                 q.key = newKey
                 q.ts = ts
                 if let r = recId { q.record = r }
@@ -2627,6 +2634,7 @@ final class Core: ObservableObject {
                     q.ws = w  // a board ping lives on its cards; never move one that already names its own
                 }
                 questions[i] = q
+                onQuestionsChanged()
             } else if let text = j["question"] as? String, !text.isEmpty,
                       !questions.contains(where: { mine($0) && $0.answer == nil && matchesKeyOrRec($0) }) {
                 let ws = (j["ws"] as? [String])?.filter { !$0.isEmpty }
@@ -2638,6 +2646,7 @@ final class Core: ObservableObject {
                 q.host = h
                 q.deferredToRound = true  // quiet reopen posts no banner (#650)
                 questions.append(q)
+                onQuestionsChanged()
             }
             return
         }

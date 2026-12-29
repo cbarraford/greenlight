@@ -63,6 +63,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import ade_common  # noqa: E402
 import diag  # noqa: E402
 import lifestage  # noqa: E402
 
@@ -192,7 +193,7 @@ def head_sha(path):
 
 
 def base_ref(path, target=None):
-    for ref in ([f"origin/{target}", target] if target else []) + ["origin/HEAD", "origin/main", "origin/master"]:
+    for ref in ([*ade_common.target_refs(path, target), target] if target else []) + ade_common.default_branch_refs(path):
         if ref and (_git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}") or "").strip():
             return ref
     return None

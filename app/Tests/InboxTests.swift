@@ -64,6 +64,23 @@ func runInboxUnitTests(_ c: Core, check: (String, Bool) -> Void) {
           c.openQuestions.contains { $0.key == "@hold" && $0.deliveryPolicy == "board" && $0.kind == "agent-stuck" }
           && !c.waiting.contains { $0.key == "@hold" } && c.lastBanner == nil)
     c.ping(#"{"resolve": "@hold", "why": "done"}"#)
+    // a revoked phone's untaken Chief answer reopens only that exact record in place, clearing its answer and notifying observers
+    var revokedChanges = 0
+    c.onQuestionsChanged = { revokedChanges += 1 }
+    c.ping(#"{"text": "ws-rev: lint only?\nOptions: Retry | Skip", "key": "@rev-k", "record": "rec-rev-1"}"#)
+    c.ping(#"{"resolve_record": "rec-rev-1", "reason": "answered on your phone", "answered": "Only the lint job"}"#)
+    c.ping(#"{"text": "ws-rev: other?\nOptions: Yes | No", "key": "@rev-k", "record": "rec-rev-2"}"#)
+    c.ping(#"{"resolve_record": "rec-rev-2", "reason": "answered on your phone", "answered": "Keep it"}"#)
+    revokedChanges = 0
+    c.lastBanner = nil
+    c.ping(#"{"reopen": "@rev-k", "key": "@rev-k", "record": "rec-rev-1", "revoked": true, "question": "ws-rev: lint only?", "options": ["Retry", "Skip"]}"#)
+    let rev1 = c.questions.filter { $0.record == "rec-rev-1" }
+    let rev2 = c.questions.filter { $0.record == "rec-rev-2" }
+    check("inbox: revoked reopen revives exact answered record in place without duplicates",
+          rev1.count == 1 && rev1[0].answer == nil && rev1[0].answeredAt == nil && c.waiting.contains(where: { $0.record == "rec-rev-1" })
+          && rev2.count == 1 && rev2[0].answer == "Keep it" && revokedChanges == 1 && c.lastBanner == nil)
+    c.onQuestionsChanged = {}
+    c.ping(#"{"resolve_record": "rec-rev-1", "reason": "answered on your phone", "answered": "Retry"}"#)
     // a second outbox (this Mac's beside the server's): its own `seen`, its pings answer here, and each host's resolve closes only its own
     ud.removeObject(forKey: "seen-\(hostNorm(host))"); ud.set(9, forKey: "seen")
     check("inbox: the count from before per-host keys still holds for `host`", c.seen() == 9)

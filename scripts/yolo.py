@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_common  # noqa: E402
 import decisions  # noqa: E402
 import diag  # noqa: E402
 from _gl import state_io  # noqa: E402
@@ -233,7 +234,7 @@ def _refusal(row, recs, text):
     if not PUSH_RE.search(text):
         return None
     head = local_gates.head_sha(row["path"])
-    target = local_gates._git(row["path"], "rev-parse", "--verify", f"refs/remotes/origin/{(row.get('mr') or {}).get('target_branch')}")
+    target = local_gates._git(row["path"], "rev-parse", "--verify", ade_common.target_ref(row["path"], (row.get("mr") or {}).get("target_branch")))
     block = audit.push_objection(row, head, target.strip()) if head and target else None
     if not block:
         return None
