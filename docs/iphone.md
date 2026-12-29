@@ -223,6 +223,7 @@ To turn the whole thing off, set `"enabled": false`; the server stops within a m
 
 - **See** the open questions on that host, and what each answer does.
 - **See** your goals there and how each stands, the questions and workspaces of each, what shipped lately, and what Chief decided in the last day.
+- **See** Runway: what needs you on top, a five-stage track (Build, Review, Check, Try it out, Merge) for each change Chief is driving, and recent merges with what was checked, which you can hide or search.
 - **Answer** one. An answer carries a fingerprint of the question the phone showed. If the question changed since (its words, its
   answers, or the commit it's about), the answer is refused and nothing is recorded. Sending the same answer again is safe: it runs once.
 - An answer on any device closes the question on the others. The first one wins.

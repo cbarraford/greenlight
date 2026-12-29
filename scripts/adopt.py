@@ -620,6 +620,8 @@ def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, cr
         return "skip", "covered: a workspace already has it", True
     if created.get(k, 0) > rows_ts:
         return "skip", "covered: created by an earlier adopt run, not scanned yet", True
+    if c["forge"] == "gitlab" and c["role"] == "review" and c["draft"] and k not in dismissed:
+        return "skip", "someone else's draft", True
     skip_reason, ok = _check_tombstone_and_review(c, dismissed)
     if skip_reason is not None:
         return "skip", skip_reason, ok

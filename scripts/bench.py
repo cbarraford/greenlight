@@ -41,6 +41,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import decisions as decisions_mod  # noqa: E402
 import diag  # noqa: E402
+import fullsend  # noqa: E402
 
 COST_HARNESSES = frozenset({"claude"})  # the harnesses whose cost_cents is their own exact figure (DESIGN.md §11: no invented prices)
 GATE_OPS = frozenset({"gate", "review"})
@@ -507,7 +508,137 @@ def _flow_spans(events, after, now):
                "unpublished_secs": elapsed if e.get("local") else 0, "publication_age": None if age is None else age + elapsed}
 
 
-def full_send(events, after, now):
+def _latency(xs):
+    return {**_spread(xs), "p90": diag.pct(xs, .9) if xs else None}
+
+
+def _handoffs(events, now):
+    """Membership bounds a generation. A done flow alone says nothing about a forge merge."""
+    enrolled = set()
+    departures: dict = {}
+    observed: dict = {}
+    ready: dict = {}
+    verifies: Counter = Counter()
+    for e in events:
+        gen = _tok(e.get("generation_h"))
+        if not gen or e["ts"] > now:
+            continue
+        if e.get("kind") == "full_send":
+            if e.get("did") == "on":
+                enrolled.add(gen)
+            else:
+                departures[gen] = e
+        elif e.get("kind") == "flow":
+            observed.setdefault(gen, _num(e.get("observed")) or e["ts"])
+            if e.get("ready"):
+                if (at := _num(e.get("ready_at"))) is not None:
+                    ready[gen] = at
+                else:
+                    ready.setdefault(gen, e["ts"])
+            elif e.get("to") != "done":
+                ready.pop(gen, None)
+            if e.get("reason"):
+                verifies[gen] += 1
+    return departures, observed, ready, verifies, enrolled
+
+
+_UNSET: Any = object()
+
+
+def _trail_start(now: float | None = None, base: Path | None = None) -> float | None:
+    """Oldest finite event timestamp retained in the backend trail (events.jsonl and its rotated copies)."""
+    base = diag.path() if base is None else base
+    oldest: float | None = None
+    for f in [Path(f"{base}.{i}") for i in range(diag.KEEP, 0, -1)] + [base]:
+        with contextlib.suppress(OSError), open(f, errors="replace") as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError):
+                    r = json.loads(line)
+                    if isinstance(r, dict) and (ts := _num(r.get("ts"))) is not None and (now is None or ts <= now):
+                        oldest = ts if oldest is None or ts < oldest else oldest
+    return oldest
+
+
+def _covered_days(events, after, now, trail_start):
+    if trail_start is _UNSET:
+        trail_start = min((ts for e in events if (ts := _num(e.get("ts"))) is not None and ts <= now), default=None)
+    covered_from = max(after or 0, trail_start) if trail_start is not None else None
+    return (now - covered_from) / 86400 if covered_from is not None and now > covered_from else None
+
+
+def _assignments(events, after, now, trail_start=_UNSET):
+    departures, observed, ready, verifies, enrolled = _handoffs(events, now)
+    # Live membership outlasts rotated enrollment records. Never emit identifiers from the snapshot.
+    ages = [now - start for m in fullsend.members().values() if not m.get("joining")
+            and (start := _num(m.get("since"))) is not None and 0 <= start <= now]
+    durations, first, waits, retries = [], [], [], []
+    partial = 0
+    missing = withdrawn = merged = closed = 0
+    for gen, e in departures.items():
+        start, end = _num(e.get("enrolled")), _num(e.get("merged"))
+        if end is None or start is None or not start <= end <= now:
+            if e["ts"] >= after:
+                if e.get("result") == "withdrawn":
+                    withdrawn += 1
+                elif e.get("result") in ("closed", "replaced"):
+                    closed += 1
+                else:
+                    missing += 1
+        elif end >= after:
+            merged += 1
+            durations.append(end - start)
+            if start <= observed.get(gen, math.inf) <= end:
+                first.append(end - observed[gen])
+            if start <= ready.get(gen, math.inf) <= end:
+                waits.append(end - ready[gen])
+            if gen not in enrolled:  # Earlier launches may have rotated out with the enrollment.
+                partial += 1
+            elif verifies[gen]:
+                retries.append(verifies[gen] - 1)
+    days = _covered_days(events, after, now, trail_start)
+    return {"merged": merged, "covered_days": round(days, 3) if days else None,
+            "merges_per_day": round(merged / days, 3) if days else None,
+            "merges_per_hour": round(merged / (24 * days), 4) if days else None,
+            "enrollment_to_merge_secs": _latency(durations), "observed_to_merge_secs": _latency(first),
+            "ready_to_merge_secs": _latency(waits), "open_age_secs": _latency(ages),
+            "closed": closed, "withdrawn": withdrawn, "missing_evidence": missing, "verify_retries": _spread(retries),
+            "single_verify_merges": retries.count(0), "partial_histories": partial}
+
+
+def _wall_time(intervals):
+    total = right = 0
+    for start, end in sorted(intervals):
+        total += max(0, end - max(right, start))
+        right = max(right, end)
+    return round(total, 3)
+
+
+def _infrastructure(events, after, now):
+    """Fleet-wide job timings. Slot waits can overlap other jobs, so report wall time separately."""
+    waits, runs, intervals, audits = [], [], [], []
+    gates: Counter = Counter()
+    for e in events:
+        if not after <= e["ts"] <= now:
+            continue
+        secs = _num(e.get("secs"))
+        if secs is None or secs < 0:
+            continue
+        if e.get("kind") == "audit" and e.get("op") == "gate":
+            audits.append(secs)
+        if e.get("kind") == "local_gate" and e.get("cached") is False and e.get("tree_h"):
+            if (tree := _tok(e.get("tree_h"))) and (name := _tok(e.get("name_h"))):
+                gates[(tree, name)] += 1
+        if e.get("kind") == "tryout" and e.get("op") == "run":
+            intervals.append((max(after, e["ts"] - secs), e["ts"]))
+            wait = _num(e.get("wait_secs"))
+            if wait is not None and 0 <= wait <= secs + .05:
+                waits.append(wait)
+                runs.append(max(0, secs - wait))
+    return {"queue_secs": _latency(waits), "non_queue_secs": _latency(runs), "tryout_wall_secs": _wall_time(intervals),
+            "audit_gate_secs": _spread(audits), "repeated_local_gates": sum(n - 1 for n in gates.values())}
+
+
+def full_send(events, after, now, *, trail_start=_UNSET):
     """Split the first observed interval at the window boundary. A job can remain unpublished while it waits."""
     seconds: dict[str, float] = {}
     rounds: dict[str, int] = {}
@@ -531,7 +662,8 @@ def full_send(events, after, now):
             rounds[reason] = rounds.get(reason, 0) + 1
         if ws := _tok(e.get("ws_h")):
             ages[ws] = _num(e.get("publication_age"))
-    return {"workspaces": len(ages), "elapsed_secs": sum(seconds.values()), "seconds": seconds, "unpublished_secs": unpublished,
+    return {"assignments": _assignments(events, after, now, trail_start=trail_start), "fleet": _infrastructure(events, after, now),
+            "workspaces": len(ages), "elapsed_secs": sum(seconds.values()), "seconds": seconds, "unpublished_secs": unpublished,
             "decision_secs": seconds.get("human", 0) + seconds.get("approval", 0),
             "attempts": sum((+attempts).values()), "repeats": sum((+repeats).values()),
             "rounds": rounds, "publication_age_secs": _spread([age for age in ages.values() if age is not None])}
@@ -539,7 +671,7 @@ def full_send(events, after, now):
 
 def compute(after, now=None):
     """The whole bench payload since `after` (epoch seconds). Hashed and enum-like only, like the trail it reads."""
-    now = time.time() if now is None else now
+    now = round(time.time(), 3) if now is None else now  # match the trail timestamp precision
     trail = [e for e in diag.read(after, include_flow=True) if _num(e.get("ts")) is not None]
     events = [e for e in trail if e["ts"] >= after]
     runs, decisions = automation_runs(after), decision_records(after)
@@ -551,7 +683,7 @@ def compute(after, now=None):
             "spend": sp, "scorecard": cards, "steps": steps, "dwell": dwell(events, decisions), "hotspots": hotspots(ds),
             "repeats": repeats(decisions),
             "outcomes": outcomes(after, ds),
-            "full_send": full_send(trail, after, now),
+            "full_send": full_send(trail, after, now, trail_start=_trail_start(now=now)),
             "notes": {"cost": "cost_cents is the harness's own figure, reported by Claude only; other harnesses show tokens, never a price",
                       "n": "every rate and average sits beside its sample count; read a small n as a hint, not a result"}}
 
