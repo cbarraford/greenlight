@@ -1977,6 +1977,11 @@ def is_verified_push(d):
     return sig_s.startswith("verified-push@") or (sig_s.startswith("verified@") and d.get("role") == "push")
 
 
+def is_verified_publish(d):
+    """True when dispatch record `d` was a Full send `publish@` turn during step `verified`."""
+    return d.get("step") == "verified" and str(d.get("sig") or "").startswith("publish@")
+
+
 def _push_moved_on(d, kind, at, head, v, dispatches, same):
     """A `verified` push-only turn moved on once the PR head left it, a verifier ran on it, or a verdict landed there."""
     pr = at.split(":", 1)[1] if kind == "verified-push" and ":" in at else at
@@ -2036,7 +2041,7 @@ def _local_work_checked(path: str, mr_sha: str) -> tuple[dict, bool]:
                 ab_ahead = int(parts[0][1:])
         elif ln and not ln.startswith("#"):
             dirty += 1
-    ahead, confirmed = 0, True
+    ahead, confirmed = 0, bool(mr_sha and head)
     if mr_sha:
         if head and head != mr_sha:
             cnt = (git(path, "rev-list", "--count", f"{mr_sha}..HEAD") or "").strip()
@@ -2050,16 +2055,11 @@ def _local_work_checked(path: str, mr_sha: str) -> tuple[dict, bool]:
     return ({"dirty": dirty, "ahead": ahead} if (dirty or ahead) else {}), confirmed
 
 
-def _local_work_v2(path: str, mr_sha: str) -> dict:
-    """Single-fork fast path using `git status --porcelain=v2 --branch`."""
-    return _local_work_checked(path, mr_sha)[0]
-
-
 def local_work(path, mr_sha=""):
     """Check whether a worktree has uncommitted files or unpushed local commits."""
     if not path:
         return {}
-    return _local_work_v2(path, mr_sha or "")
+    return _local_work_checked(path, mr_sha or "")[0]
 
 
 def local_summary(local):
@@ -2194,7 +2194,7 @@ def _is_resolved_push_attempt(d, local):
     """True when a failed push attempt at step `verified` is confirmed cleared by local git inspection."""
     if is_verified_push(d):
         return not local.get("ahead")
-    if d.get("step") == "verified" and str(d.get("sig") or "").startswith("publish@"):
+    if is_verified_publish(d):
         return not local.get("ahead") and not local.get("dirty")
     return False
 
@@ -2220,14 +2220,16 @@ def stage_attempts(card, row, *, check_local=False, local_cache=None, live_agent
         return None
     if check_local and row.get("path"):
         lkey = (row["path"], sha)
-        has_push = any(is_verified_push(d) or (d.get("step") == "verified" and str(d.get("sig") or "").startswith("publish@")) for d in failed)
-        confirmed = False
-        if local_cache is not None and lkey in local_cache and not (has_push and not local_cache[lkey].get("ahead")):
-            local = local_cache[lkey]
+        has_push = any(is_verified_push(d) or is_verified_publish(d) for d in failed)
+        cached = local_cache.get(lkey) if local_cache is not None else None
+        if isinstance(cached, tuple) and len(cached) == 2:
+            local, confirmed = cached
+        elif isinstance(cached, dict) and not (has_push and not cached.get("ahead")):
+            local, confirmed = cached, False
         else:
             local, confirmed = _local_work_checked(row["path"], sha or "")
             if local_cache is not None:
-                local_cache[lkey] = local
+                local_cache[lkey] = (local, confirmed)
         if confirmed and has_push:
             failed = [d for d in failed if not _is_resolved_push_attempt(d, local)]
             if not failed:

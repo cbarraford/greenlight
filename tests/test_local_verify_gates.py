@@ -1143,6 +1143,99 @@ def test_full_send_parked_verified_row_keeps_verified_sig_when_ahead(branch, gl_
     card["dispatches"] = card["dispatches"][:1]
     ws_state.save(card)
     assert ws_state.stage_attempts(ws_state.load("v"), r, check_local=True) is None
+    # Missing PR SHA cannot confirm local clearance for publish@
+    no_sha = {**r, "mr": {**r["mr"], "sha": ""}}
+    assert ws_state.stage_attempts(ws_state.load("v"), no_sha, check_local=True) is not None
+
+
+def test_round2_regressions_parked_conflict_limit_open_question_clear_legacy_fork_and_drift(signed_in_agents, branch, gl_home, monkeypatch):
+    """Cover Round 2 review findings: conflict retry cap in parked(), Full send open_question clear,
+    new MAX_SAME_STEP fork on a legacy push card, drop_superseded recheck failure, and reverse post-prep drift."""
+    import fullsend
+
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha = r["mr"]["sha"]
+    ws_state.observe(r)
+    now = int(time.time())
+
+    # 1. parked() must NOT clear a no_conflicts fork whose MAX_AUTO_ATTEMPTS budget is already spent
+    fullsend.set_member(str(branch), "v", "v", True, wid=r["id"], branch="feat")
+    _commit_ahead(branch, "a.py")
+    local_sha = _git(branch, "rev-parse", "HEAD")
+    conflict_row = {
+        **r,
+        "next": {"step": "no_conflicts", "owner": "agent", "action": "Resolve conflicts"},
+        "mr": {**r["mr"], "conflicts": True, "target_branch": "main"},
+    }
+    card = ws_state.load("v")
+    card["forks"][f"no_conflicts@{pr_sha}"] = {
+        "choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "human_only": True,
+        "conflict_target": "old-target-sha", "ts": now + 10,
+    }
+    ws_state.save(card)
+    with mock.patch.object(fullsend, "conflict_target", return_value="new-target-sha"):
+        assert orchestrate.parked(conflict_row, {"v": ws_state.load("v")}, [])
+
+    # 2. Full send verified-push@L:P fork stays parked and open after open_question clears with L still ahead
+    card = ws_state.load("v")
+    push_key = f"verified-push@{local_sha}:{pr_sha}"
+    card["forks"] = {
+        push_key: {"choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ping_key": "@stuck:v:push", "ts": now + 10},
+    }
+    ws_state.save(card)
+    rec_push = {"key": "@stuck:v:push", "ts": now + 10, "step": "verified", "sha": pr_sha}
+    assert not orchestrate.open_question(r)
+    assert orchestrate.sig(r) == f"verified@{pr_sha}"
+    assert orchestrate.parked(r, {"v": ws_state.load("v")}, [rec_push])
+    assert greenlight._held_stuck_agent(r, ws_state.load("v"), [rec_push])
+    assert greenlight.stuck_moot("@stuck:v:push", rec_push, r, ws_state.load("v")) == ""
+
+    # 3. Legacy push card + 2 older no-verdict verifiers: a NEW MAX_SAME_STEP fork at verified@P is NOT retired as a legacy push fork
+    fullsend.set_member(str(branch), "v", "v", False)
+    _git(branch, "reset", "-q", "--hard", pr_sha)
+    card = ws_state.load("v")
+    card["dispatches"] = [
+        {"ts": now - 300, "agent": "agy", "step": "verified", "sig": f"verified@{pr_sha}", "sha": pr_sha, "mr_iid": 1, "role": "push", "pending": False},
+        {"ts": now - 600, "agent": "claude", "step": "verified", "sig": "verified@1111aaaa", "sha": "1111aaaa", "mr_iid": 1, "role": "verify", "pending": False},
+        {"ts": now - 900, "agent": "codex", "step": "verified", "sig": "verified@2222bbbb", "sha": "2222bbbb", "mr_iid": 1, "role": "verify", "pending": False},
+    ]
+    card["forks"] = {}
+    ws_state.save(card)
+    assert orchestrate.set_fork("v", f"verified@{pr_sha}", {
+        "choice": orchestrate.FORK[-1], "done": True, "provider": "user", "ping_key": "@stuck:v:cap",
+        "why": "2 dispatches for step verified haven't passed it", "ts": now,
+    })
+    rec_cap = {"key": "@stuck:v:cap", "ts": now, "step": "verified", "sha": pr_sha}
+    assert not orchestrate.fork_superseded(r, ws_state.load("v")["forks"][f"verified@{pr_sha}"], [rec_cap], card=ws_state.load("v"), s=f"verified@{pr_sha}")
+    assert greenlight.stuck_moot("@stuck:v:cap", rec_cap, r, ws_state.load("v")) == ""
+    act_cap = orchestrate.plan([r], {}, judge=True)[0]
+    assert act_cap["do"] == "fork" and act_cap["verdict"]["done"] and act_cap["verdict"]["choice"] == orchestrate.FORK[-1], act_cap
+
+    # 4. drop_superseded fails closed (keeps fork and ping) when second _push_head_cleared check returns False
+    card = ws_state.load("v")
+    card["forks"] = {
+        f"verified@{pr_sha}": {"choice": orchestrate.FORK[-1], "done": True, "provider": "rule", "ping_key": "@stuck:v:leg", "ts": now - 200},
+    }
+    ws_state.save(card)
+    resolved_pings = []
+    with mock.patch.object(orchestrate, "_push_head_cleared", return_value=False), \
+            mock.patch.object(greenlight, "pinged", return_value={"@stuck:v:leg": now - 200}), \
+            mock.patch.object(greenlight, "resolve", side_effect=lambda *a: resolved_pings.append(a)):
+        assert not orchestrate.drop_superseded(r, f"verified@{pr_sha}", ws_state.load("v")["forks"][f"verified@{pr_sha}"], ws_state.load("v"))
+    assert not resolved_pings and f"verified@{pr_sha}" in ws_state.load("v")["forks"]
+
+    # 5. Post-preparation drift check refuses a planned verified-push@ whose role degraded to verify between checks
+    live = {"worktreeId": r["id"], "branch": "feat", "linkedPR": 1, "comment": "", "agents": []}
+    launched = []
+    with mock.patch.object(orchestrate, "live_worktree", return_value=live), \
+            mock.patch.object(orchestrate, "current_mr_state", side_effect=orchestrate.scanned_mr_state), \
+            mock.patch.object(greenlight, "orca", return_value={"worktrees": []}), \
+            mock.patch.object(orchestrate, "_verified_push_drifted", return_value=False), \
+            mock.patch.object(orchestrate, "prebake_tryout", return_value=None), \
+            mock.patch.object(orchestrate, "launch", side_effect=lambda *a, **_kw: launched.append(a)):
+        out = orchestrate.act_one(r, r["name"], {"do": "dispatch", "sig": push_key}, {})
+    assert "local commits changed" in out[0] and not launched, out
 
 
 def test_verified_dispatch_under_hold_still_pushes_first(signed_in_agents, branch, gl_home, monkeypatch):

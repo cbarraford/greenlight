@@ -4618,10 +4618,10 @@ def stuck_moot(key, rec, row, card):
         if fork_sig and "@" in fork_sig:
             import orchestrate  # noqa: PLC0415
             now_sig = orchestrate.sig(row)
-            if orchestrate.legacy_push_fork_key(card, now_sig, mr["sha"]) == fork_sig:
-                moved = ""
-            elif orchestrate._legacy_push_only_fork(card, fork_sig) and orchestrate._push_head_cleared(row):
+            if orchestrate.legacy_push_fork_cleared(row, card, fork_sig):
                 moved = "situation changed: unpushed commit resolved"
+            elif orchestrate.fork_entry(row, card, s=now_sig)[0] == fork_sig:
+                moved = ""
             else:
                 moved = _moved_to(fork_sig, now_sig)
         else:

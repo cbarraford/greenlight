@@ -344,12 +344,21 @@ def _same_sha(a, b):
     return bool(a and b) and (a.startswith(b) or b.startswith(a))
 
 
-def _legacy_push_only_fork(card, key):
-    """True when `key` is a `verified@<sha>` fork whose recorded dispatches at that key are all legacy `role='push'`."""
-    if not key.startswith("verified@") or key not in (card.get("forks") or {}):
+def _legacy_push_only_dispatches(card, key):
+    """True when `key` is a `verified@<sha>` key whose recorded dispatches are all legacy `role='push'`."""
+    if not key.startswith("verified@"):
         return False
     prior = [d for d in card.get("dispatches") or [] if d.get("sig") == key]
     return bool(prior) and all(d.get("role") == "push" for d in prior)
+
+
+def _legacy_push_only_fork(card, key):
+    """True when `key` is an un-migrated legacy `verified@<sha>` fork whose recorded dispatches are all `role='push'`."""
+    forks = card.get("forks") or {}
+    if key not in forks or not _legacy_push_only_dispatches(card, key):
+        return False
+    v = forks.get(key)
+    return isinstance(v, dict) and not v.get("for_verify")
 
 
 def legacy_push_fork_key(card, s, pr_sha=""):
@@ -360,8 +369,14 @@ def legacy_push_fork_key(card, s, pr_sha=""):
     return legacy if _legacy_push_only_fork(card, legacy) else None
 
 
+def legacy_push_fork_cleared(r, card, key):
+    """True when `key` is a legacy `verified@<sha>` push-only fork and git confirms zero commits ahead."""
+    return bool(key) and _legacy_push_only_fork(card, key) and _push_head_cleared(r)
+
+
 def fork_entry(r, card, *, s=None):
-    """Return `(fork_key, verdict)` for row `r`, falling back to a legacy `verified@<pr>` push fork while ahead."""
+    """Return `(fork_key, verdict)` for row `r`, mapping legacy `verified@<pr>` push forks while ahead and
+    preserving `verified-push@<local>:<pr>` forks if `sig(r)` flips to `verified@<pr>` while `<local>` stays ahead."""
     forks = card.get("forks") if isinstance(card, dict) else None
     if not isinstance(forks, dict) or not forks:
         return None, None
@@ -371,6 +386,12 @@ def fork_entry(r, card, *, s=None):
     pr_sha = (r.get("mr") or {}).get("sha") or ""
     if legacy := legacy_push_fork_key(card, cur, pr_sha):
         return legacy, forks[legacy]
+    if cur.startswith("verified@") and pr_sha and may_push(r) and any(k.startswith("verified-push@") for k in forks):
+        local = head(r)
+        if local and local != pr_sha:
+            push_key = f"verified-push@{local}:{pr_sha}"
+            if push_key in forks:
+                return push_key, forks[push_key]
     return None, None
 
 
@@ -394,7 +415,7 @@ def _dispatch_moved_on(d, r, dispatches, *, cleared=_UNSET):
         if not may_push(r):
             return True
         return _push_head_cleared(r) if cleared is _UNSET else bool(cleared)
-    if str(d.get("sig") or "").startswith("publish@") and d.get("step") == "verified" and fullsend.is_member(r):
+    if ws_state.is_verified_publish(d) and fullsend.is_member(r):
         return fullsend.relation(r) in ("synchronized", "behind")
     return False
 
@@ -448,7 +469,7 @@ def ci_superseded(r, f, records):
 
 
 def fork_superseded(r, f, records, *, allow_conflict_reset=True, card=None, s=None):
-    if f and card and s and _legacy_push_only_fork(card, s) and _push_head_cleared(r):
+    if f and card and s and legacy_push_fork_cleared(r, card, s):
         return True
     if f and f.get("conflict_target") and _conflict_turn(r) and fullsend.is_member(r):
         if not allow_conflict_reset:
@@ -463,13 +484,15 @@ def drop_superseded(r, s, f, card):
     answered its question since the tick read the journal (checked after the close, which never closes an answered one), the card changed,
     or a write failed."""
     try:
-        legacy_push = _legacy_push_only_fork(card, s) and _push_head_cleared(r)
+        is_legacy_push = _legacy_push_only_fork(card, s)
+        if is_legacy_push and not _push_head_cleared(r):
+            return False
         if f.get("ping_key") in greenlight.pinged():
-            reason = ("the unpushed commit was dropped; ready to verify" if legacy_push else
+            reason = ("the unpushed commit was dropped; ready to verify" if is_legacy_push else
                       "the conflict target changed" if f.get("conflict_target") else
                       "the CI run it asked about was re-run and failed again: a new situation")
             greenlight.resolve(f["ping_key"], reason)
-        if not legacy_push and _human_verdict(f, ws_state.decision_records()):
+        if not is_legacy_push and _human_verdict(f, ws_state.decision_records()):
             return False
         return set_fork(r["card"], s, None, ws_state.fork_token(card))
     except Exception:  # noqa: BLE001 - the outbox or the card couldn't be written: the verdict stays, so the next tick retries
@@ -496,7 +519,7 @@ def fork(r, card, *, s=None):
         return f"a {same[0]['agent']} dispatch for this same situation ({s}) didn't move it"
     has_vpush = step == "verified" and any(ws_state.is_verified_push(d) for d in card["dispatches"])
     cleared = _push_head_cleared(r) if has_vpush else _UNSET
-    if has_vpush and not s.startswith("verified-push@") and may_push(r) and not cleared:
+    if has_vpush and s.startswith("verified@") and may_push(r) and not cleared:
         stuck_push = [d for d in card["dispatches"]
                       if ws_state.is_verified_push(d) and _same_sha(_push_pr_sha(d), pr_sha)
                       and not ws_state.moved_on(d, r, card["dispatches"])
@@ -1988,15 +2011,10 @@ def parked(r, cards, records):
     forks = card.get("forks") or {}
     if not forks:
         return False
-    s = sig(r)
-    fork_key, v = fork_entry(r, card, s=s)
-    if not v and fullsend.is_member(r) and s.startswith("verified-push@"):
-        legacy = f"verified@{mr.get('sha') or ''}"
-        if legacy in forks:
-            fork_key, v = legacy, forks[legacy]
+    fork_key, v = fork_entry(r, card)
     if not (v and v.get("done") and v.get("choice") == FORK[-1]):
         return False
-    if fork_superseded(r, v, records, card=card, s=fork_key):
+    if legacy_push_fork_cleared(r, card, fork_key):
         return False
     answered = fork_answer(v, records)
     return (not (answered and answered.get("choice") == 0) and not stale_for_full_send(r, v, answered)
@@ -2450,7 +2468,10 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                 c["steward_expecting_from_sha"] = (r.get("mr") or {}).get("sha") or c.get("sha") or ""
                 c["steward_last_agent_state"] = "working"
             if verdict:
-                c["forks"][s] = verdict | {"done": True}
+                saved_v = verdict | {"done": True}
+                if s.startswith("verified@") and _legacy_push_only_dispatches(c, s):
+                    saved_v["for_verify"] = True
+                c["forks"][s] = saved_v
                 if legacy := legacy_push_fork_key(c, s, (r.get("mr") or {}).get("sha") or ""):
                     c["forks"].pop(legacy, None)
         else:
@@ -2487,7 +2508,9 @@ def set_fork(name, s, v, expected=None, decision=None):
         if v is None:
             c["forks"].pop(s, None)
         else:
-            c["forks"][s] = v
+            c["forks"][s] = v | {"for_verify": True} if s.startswith("verified@") and _legacy_push_only_dispatches(c, s) else v
+            if legacy := legacy_push_fork_key(c, s, _push_pr_sha({"sig": s})):
+                c["forks"].pop(legacy, None)
         if decision:
             c["decisions_made"] = ws_state.push(c["decisions_made"], decision)
             c["noted_decisions"] = ws_state.push(c.get("noted_decisions", []), decision)
@@ -4039,7 +4062,8 @@ def _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers):
     r, gate, tryout_failed, early = _prepare_verified_turn(r, name, key, ref, v)
     if early:
         return early
-    if dispatch_role(r) == "push" and sig(r) != str(a.get("sig") or ""):
+    planned_sig = str(a.get("sig") or "")
+    if (dispatch_role(r) == "push" and sig(r) != planned_sig) or (planned_sig.startswith("verified-push@") and dispatch_role(r) != "push"):
         return [f"left {name}: local commits changed since scan; dispatch needs a fresh plan"]
     if handoff_pane:
         r = {**r, "_handoff_pane": handoff_pane}
