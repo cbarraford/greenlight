@@ -29,6 +29,7 @@ jobs:
       native: ${{ steps.filter.outputs.native }}
       page: ${{ steps.filter.outputs.page }}
       perf: ${{ steps.filter.outputs.perf }}
+      iphone: ${{ steps.filter.outputs.iphone }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -50,11 +51,14 @@ jobs:
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.
           perf_paths=(.github/workflows/tests.yml scripts/ app/*.html app/vendor/
             tests/{bench_dashboard.py,bench_panes.py,perf_memory.cjs,js_harness.cjs,perf_baseline.json})
-          app=true native=true page=true perf=true
+          app=true native=true page=true perf=true iphone=false
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             app=$(changed "${app_paths[@]}")
             native=$app page=$app
             perf=$(changed "${perf_paths[@]}")
+            if [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then
+              iphone=$(changed ios/ scripts/ios.py scripts/phone_*.py scripts/away.py tests/ios_fixture.py .github/workflows/tests.yml)
+            fi
           fi
           # An older main push whose `changes` job ran late must not replace a newer push's waiting Mac jobs. It skips its
           # Swift job, or both its native UI jobs, only once it sees that newer push runs have scheduled the same ones.
@@ -95,6 +99,7 @@ jobs:
           echo "native=$native" >> "$GITHUB_OUTPUT"
           echo "page=$page" >> "$GITHUB_OUTPUT"
           echo "perf=$perf" >> "$GITHUB_OUTPUT"
+          echo "iphone=$iphone" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
@@ -193,6 +198,62 @@ jobs:
           browser: chromium
       - name: Key make perf benchmarks against their baseline
         run: python3 scripts/perf_gate.py
+
+  # The remaining shard includes new tests by default. Only the test Mac can get the push token.
+  iphone:
+    name: iphone (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: pair-and-answer
+            flag: --only
+            tests: GreenlightUITests/PairAndAnswer
+          - shard: board
+            flag: --only
+            tests: GreenlightUITests/CenterBoard
+          - shard: chief
+            flag: --only
+            tests: GreenlightUITests/ChiefChat
+          - shard: live
+            flag: --only
+            tests: GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale
+          - shard: remaining
+            flag: --skip
+            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications/testATapOpensTheQuestionAndAMergeHasNoButton
+    needs: changes
+    if: needs.changes.outputs.iphone == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Select Xcode 27.2 and get XcodeGen
+        run: |
+          set -euo pipefail
+          developer="/Applications/Xcode_27.2.app/Contents/Developer"
+          test -d "$developer"
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Run the tests
+        env:
+          FLAG: ${{ matrix.flag }}
+          TESTS: ${{ matrix.tests }}
+        run: |
+          set -euo pipefail
+          # A cold simulator can take over two minutes. Retry startup once, before running any tests.
+          boot=(python3 scripts/ios.py sim boot --cwd ios --device "iPhone 18 Pro")
+          "${boot[@]}" || "${boot[@]}"
+          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" "$FLAG" "$TESTS"
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: iphone-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ~/.greenlight/ios/logs
+            ~/Library/Logs/DiagnosticReports
 
   macos-swift:
     name: macos-swift (swift)
@@ -320,7 +381,7 @@ jobs:
             /tmp/gl-uitest-*/shots
 
   ci-gate:
-    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui]
+    needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone]
     if: always() && !cancelled()
     permissions:
       contents: read
@@ -338,6 +399,8 @@ jobs:
           JS: ${{ needs.js-playwright.result }}
           PERF: ${{ needs.changes.outputs.perf }}
           PERF_GATE: ${{ needs.perf-gate.result }}
+          IPHONE: ${{ needs.changes.outputs.iphone }}
+          IPHONE_UI: ${{ needs.iphone.result }}
           SWIFT: ${{ needs.macos-swift.result }}
           NATIVE_UI: ${{ needs.macos-native-ui.result }}
           GH_TOKEN: ${{ github.token }}
@@ -352,6 +415,8 @@ jobs:
           [ "$PY" = "success" ] || exit 1
           case "$PAGE:$JS" in true:success | false:skipped) ;; *) exit 1 ;; esac
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
+          echo "iphone:          $IPHONE_UI (required=$IPHONE)"
+          case "$IPHONE:$IPHONE_UI" in true:success | false:skipped) ;; *) exit 1 ;; esac
           check_mac() {
             local result="$1" label="$2" job_prefix="$3" needed="$4"
             if [ "$needed" = "true" ]; then

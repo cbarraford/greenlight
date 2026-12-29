@@ -103,7 +103,7 @@ GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-sn
 GATE_CACHE_PRUNE_DAYS = 14
 # Tuple keys list the shards of one suite: they stand in for its gate only when every shard is green.
 CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
-    ("iphone (pair-and-answer)", "iphone (board)", "iphone (remaining)"): ("test-ios-ci",),
+    ("iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"): ("test-ios-ci",),
     "python-and-lint": ("lint", "test-py"),
     "js-playwright (chromium)": ("test-js",),
     "js-playwright (webkit)": ("test-webkit",),

@@ -165,7 +165,7 @@ chmod 755 "{tmux}"
 def test_gate_requires_both_jobs():
     gate = job("ci-gate")
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
-    assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
+    assert needs and {"python-and-lint", "macos-native-ui", "iphone"} <= set(needs.group(1).split(", "))
     assert "continue-on-error" not in WORKFLOW
 
 
@@ -201,6 +201,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "cbarraford/greenlight",
+        "IPHONE": "false", "IPHONE_UI": "skipped",
         "GITHUB_RUN_ID": "1001",
         "GITHUB_RUN_NUMBER": "101",
         "GITHUB_REF_NAME": "main",
@@ -339,7 +340,7 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_th
             subprocess.run(["bash", "-ec", flt], cwd=tmp_path, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
-    every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
+    every = {"iphone": "false", "app": "true", "native": "true", "page": "true", "perf": "true"}
     no_mac = {**every, "app": "false", "native": "false"}
     swift, (floors, settings, multi) = "macos-swift (swift)", NATIVE_SHARDS
     ok = {"changes": "success"}
@@ -493,3 +494,14 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
                                path_override=str(no_flock_bin))
     assert venv_no_flock == tmp_path / "temp/venv/bin"
     assert not (tmp_path / "temp/venv.uv").exists()
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "skipped", "cancelled", ""])
+def test_required_iphone_matrix_must_pass(result):
+    gate = job("ci-gate")
+    assert "IPHONE_UI: ${{ needs.iphone.result }}" in gate
+    assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone")
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    env = _gate_env(GITHUB_EVENT_NAME="pull_request", IPHONE="true", IPHONE_UI=result)
+    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) is (result == "success"), p.stdout + p.stderr
