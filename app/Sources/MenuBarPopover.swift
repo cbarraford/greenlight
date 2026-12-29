@@ -122,29 +122,37 @@ func glanceQuestionOpen(_ q: Question) -> (title: String, action: GlanceAction) 
     return (type ? "Answer…" : "Open", type ? .inbox(q.id) : (q.about.map { .open($0) } ?? .inbox(q.id)))
 }
 
-/// Status line shown instead of "All clear" when the Desk is `.clear` yet Needs or Blocked chips are non-zero.
+/// Status line shown instead of "All clear" when the Desk is `.clear` yet Needs, Blocked, or a waiting prompt exists.
 struct GlanceAttentionLine: Equatable { let glyph: String; let line: String; let detail: String; let crashed: Bool }
 func glanceAttentionLine(counts: GlanceCounts) -> GlanceAttentionLine? {
     if counts.blocked > 0 && counts.needs > 0 {
-        return GlanceAttentionLine(glyph: "crashed-fill", line: "\(counts.needs) need you · \(counts.blocked) blocked",
-                                   detail: "Open Greenlight Center to review blocked and waiting workspaces.", crashed: true)
+        let verb = counts.needs == 1 ? "needs" : "need"
+        return GlanceAttentionLine(glyph: "crashed-fill", line: "\(counts.needs) \(verb) you · \(counts.blocked) blocked",
+                                   detail: "Some workspaces need your attention or stopped with an error.", crashed: true)
     }
     if counts.blocked > 0 {
         let noun = counts.blocked == 1 ? "workspace is" : "workspaces are"
         return GlanceAttentionLine(glyph: "crashed-fill", line: "\(counts.blocked) \(noun) blocked",
-                                   detail: "Open Greenlight Center to check what stopped.", crashed: true)
+                                   detail: "A workspace stopped with an error.", crashed: true)
     }
     if counts.needs > 0 {
         let noun = counts.needs == 1 ? "workspace needs" : "workspaces need"
         return GlanceAttentionLine(glyph: "needs-fill", line: "\(counts.needs) \(noun) you",
-                                   detail: "Open Greenlight Center to review what needs you.", crashed: false)
+                                   detail: "A workspace needs your attention.", crashed: false)
     }
     return nil
 }
 
-/// Whether the Glance can truthfully show the quiet/connecting view (no pending Desk round, waiting prompt, or needs/blocked chips).
-func glanceShowsQuiet(desk: DeskStatus, prompt: GlancePrompt?, counts: GlanceCounts) -> Bool {
-    desk.state == .clear && prompt == nil && glanceAttentionLine(counts: counts) == nil
+/// Single source of truth for the Glance header when no question is pinned and no machine is lost.
+enum GlanceHeaderState: Equatable { case desk, attention(GlanceAttentionLine), quiet }
+func glanceHeaderState(desk: DeskStatus, prompt: GlancePrompt?, counts: GlanceCounts) -> GlanceHeaderState {
+    if desk.state != .clear { return .desk }
+    if let note = glanceAttentionLine(counts: counts) { return .attention(note) }
+    if prompt != nil {
+        return .attention(GlanceAttentionLine(glyph: "needs-fill", line: "1 workspace needs you",
+                                              detail: "An agent is waiting on your answer.", crashed: false))
+    }
+    return .quiet
 }
 
 /// Headline and subtitle for the quiet/connecting view: never says "Nothing needs you" while a machine hasn't answered,
@@ -162,10 +170,12 @@ func glanceQuietCopy(quiet: Bool, awayUntil: String?, connecting: [String]) -> (
     return ("Nothing needs you", "You’ll hear from me if that changes.")
 }
 
-/// Large option lists or long/multi-line questions scroll inside a bounded container so answers and controls never clip offscreen.
+/// Large option lists or long/wrapped multi-line questions scroll inside a bounded container so answers and controls never clip offscreen.
 func glanceQuestionScrolls(_ q: Question) -> Bool {
-    q.options.count > 4 || q.label.1.count > 400
-        || q.label.1.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count > 12
+    if q.options.count > 4 || q.label.1.count > 400 { return true }
+    let visualLines = q.label.1.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        .reduce(0) { $0 + max(1, ($1.count + 41) / 42) }
+    return visualLines > 12
 }
 
 /// Machines in a sentence: "one", "one and two", "one, two and three".
@@ -243,9 +253,11 @@ struct GlanceView: View {
             if let q = topQuestion { question(q, more: visibleWaiting.filter { $0.id != q.id }.count) }
             if !g.lost.isEmpty { cantSee }
             else if topQuestion == nil {
-                if g.desk.state != .clear || g.prompt != nil { deskLine }
-                else if let note = glanceAttentionLine(counts: g.counts) { attentionLine(note) }
-                else { allQuiet }
+                switch glanceHeaderState(desk: g.desk, prompt: g.prompt, counts: g.counts) {
+                case .desk: deskLine
+                case .attention(let note): attentionLine(note)
+                case .quiet: allQuiet
+                }
             }
             strip
             if topQuestion == nil {
@@ -283,18 +295,29 @@ struct GlanceView: View {
     }
 
     private func attentionLine(_ note: GlanceAttentionLine) -> some View {
+        statusLine(glyph: note.glyph, glyphInk: note.crashed ? StatusInk.crashed : StatusInk.needs,
+                   text: note.line, bold: true, textInk: fg,
+                   fill: Color(note.crashed ? DS.Palette.statusCrashedBg : DS.Palette.statusNeedsBg, dark: isDark),
+                   detail: note.detail)
+            .background(UITestTag(id: "glance:attention"))
+    }
+
+    private func statusLine(glyph: String, glyphInk: Color, text: String, bold: Bool, textInk: Color, fill: Color?, detail: String) -> some View {
         HStack(spacing: DS.Space.s8) {
-            Image(ds: note.glyph, size: 12).foregroundColor(note.crashed ? StatusInk.crashed : StatusInk.needs).accessibilityHidden(true)
-            Text(note.line)
-                .font(ds(DS.TypeRole.label).monospacedDigit()).fontWeight(.semibold)
-                .foregroundColor(fg).lineLimit(1).truncationMode(.tail)
+            Image(ds: glyph, size: 12).foregroundColor(glyphInk).accessibilityHidden(true)
+            Text(text)
+                .font(ds(DS.TypeRole.label).monospacedDigit())
+                .fontWeight(bold ? .semibold : .medium)
+                .foregroundColor(textInk)
+                .lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, DS.Space.s8).padding(.vertical, DS.Space.s4)
-        .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(Color(note.crashed ? DS.Palette.statusCrashedBg : DS.Palette.statusNeedsBg, dark: isDark)))
-        .background(UITestTag(id: "glance:attention"))
-        .help(note.detail)
-        .accessibilityElement(children: .combine).accessibilityLabel("\(note.line). \(note.detail)")
+        .padding(.horizontal, fill != nil ? DS.Space.s8 : 0)
+        .padding(.vertical, fill != nil ? DS.Space.s4 : 0)
+        .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fill ?? .clear))
+        .help(detail)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(detail.isEmpty ? text : "\(text). \(detail)")
     }
 
     var cantSee: some View {
@@ -361,21 +384,8 @@ struct GlanceView: View {
             case .bannerWaiting: return Color(DS.Palette.statusNeedsBg, dark: isDark)
             }
         }()
-        return HStack(spacing: DS.Space.s8) {
-            Image(ds: glyph, size: 12).foregroundColor(glyphInk).accessibilityHidden(true)
-            Text(d.line)
-                .font(ds(DS.TypeRole.label).monospacedDigit())
-                .fontWeight(d.state == .bannerWaiting ? .semibold : .medium)
-                .foregroundColor(textInk)
-                .lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, fill != nil ? DS.Space.s8 : 0)
-        .padding(.vertical, fill != nil ? DS.Space.s4 : 0)
-        .background(RoundedRectangle(cornerRadius: DS.Radius.sm).fill(fill ?? .clear))
-        .help(d.detail)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(d.detail.isEmpty ? d.line : "\(d.line). \(d.detail)")
+        return statusLine(glyph: glyph, glyphInk: glyphInk, text: d.line, bold: d.state == .bannerWaiting,
+                          textInk: textInk, fill: fill, detail: d.detail)
     }
 
     var roundAction: some View {

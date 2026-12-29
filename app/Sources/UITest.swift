@@ -1257,13 +1257,20 @@ final class UITestServer {
                 guard let win = UITestServer.glanceWin, let keys = UITestServer.firstView(in: win, named: "GlanceView").map(UITestServer.keyViews) else {
                     return done(["ok": false, "error": "no glance"])
                 }
-                var tags = [String]()
+                var tags = [String](), clippedTags = [String]()
                 _ = UITestServer.firstView(in: win) { v in
-                    if v is UITestTag.TagView, let id = v.identifier?.rawValue { tags.append(id) }
+                    if v is UITestTag.TagView, let id = v.identifier?.rawValue {
+                        tags.append(id)
+                        if let scroll = v.enclosingScrollView {
+                            let seen = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
+                            let at = v.convert(v.bounds, to: nil)
+                            if !seen.contains(at) { clippedTags.append(id) }
+                        }
+                    }
                     return false
                 }
                 let fs = keys.map { $0.convert($0.bounds, to: nil) }.map { [Double($0.minX), Double($0.minY), Double($0.width), Double($0.height)] }
-                done(["ok": true, "width": Double(win.contentView?.bounds.width ?? 0), "controls": fs, "tags": tags])
+                done(["ok": true, "width": Double(win.contentView?.bounds.width ?? 0), "controls": fs, "tags": tags, "clippedTags": clippedTags])
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
