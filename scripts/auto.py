@@ -581,6 +581,10 @@ def execute(name):
                     dedupe=False,
                     meta={"valid_while": {"automation": name, "failed_ts": rec.get("ts") or int(time.time())}},
                 )
+                if a.get("kind") == "orchestrator":  # a tick that crashed never got to its own check
+                    with contextlib.suppress(Exception), diag.span("attention", op="check"):
+                        import attention  # noqa: PLC0415
+                        attention.check()
             elif rec["status"] == "ok" and fail_key in pinged():
                 resolve(fail_key, f"automation {name} succeeded")
         finally:

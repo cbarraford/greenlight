@@ -1970,10 +1970,12 @@ with mock.patch.object(orchestrate, "script", side_effect=_mc_script), \
         mock.patch.object(orchestrate, "phase_ci", lambda rows, cards, **kw: {"ok": True}), \
         mock.patch.object(orchestrate, "phase_tasks", lambda *a, **kw: {"ok": True}), \
         mock.patch.object(orchestrate, "_stop_merged_agents", lambda rows: []), \
+        mock.patch.object(orchestrate, "_stop_outdated_verifiers", lambda rows, cards: [r["name"] for r in rows if r["card"] in cards]), \
         mock.patch.object(_peers_mod, "poke_cleanup", side_effect=lambda: (_mc_poked.append(1), ["peer-box"])[1]), \
         mock.patch.object(greenlight, "note", lambda *a, **k: None):
     _mc_out = orchestrate.tick(workspace=str(_mc_wt))
 assert ("cleanup.py", ("apply",)) in _mc_scripts, _mc_scripts
+assert _mc_out["phases"]["stop_outdated"] == {"ok": True, "stopped": ["merge-mt"]}, _mc_out
 assert _mc_poked == [1] and _mc_out["phases"]["peer_cleanup"] == {"ok": True, "n": 1}, _mc_out
 assert _fs_mod.member(str(_mc_wt)) is None
 
