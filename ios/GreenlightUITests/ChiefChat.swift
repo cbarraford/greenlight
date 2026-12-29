@@ -59,15 +59,24 @@ import XCTest
         try host("talked")
         try until("the conversation opens at its end", 15) { text("Reply 12 of 12.").exists && text("Reply 12 of 12.").isHittable }
         try host("stop")
-        for (look, args) in [("now", nil)] + Self.looks.map({ ($0.0, Optional($0.1)) }) {
-            if let args {
-                relaunch(args)
-                app.tabBars.buttons["Chief"].tap()
-            }
+        func onScreen(_ look: String) throws {
             see(text("Can't reach studio"))
             try until("the reason and the age are on screen (\(look))", 10) { text("Can't reach studio").isHittable && text("Showing what it knew").isHittable }
             shot("chief-away-" + look)
         }
+        try onScreen("now")
+        XCTAssertTrue(app.buttons["Try again"].isHittable)
+        var found: [String] = []
+        for (look, args) in Self.looks {
+            relaunch(args)
+            app.tabBars.buttons["Chief"].tap()
+            try onScreen(look)
+            found += try audit("chief-away", look, wide: true, known: readable())
+        }
+        XCTAssertEqual(found, [])
+        relaunch(["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        app.tabBars.buttons["Chief"].tap()
+        try onScreen("largest")
         relaunch([])
         app.tabBars.buttons["Chief"].tap()
         try host("start")
@@ -78,6 +87,9 @@ import XCTest
         XCTAssertTrue(app.buttons["Pair again…"].isHittable)
         XCTAssertFalse(app.buttons["Start over"].exists)
         XCTAssertFalse(text("Reply 12 of 12.").exists, "it's a host this phone no longer has")
+        try host("stop")  // now it can't say that any more
+        see(text("Can't reach studio"))
+        XCTAssertFalse(text("Reply 12 of 12.").exists, "it's forgotten, not only hidden")
     }
 
     /// The phone waits up to 40 seconds for more of a reply. A host that went away and came back meanwhile is asked afresh.
@@ -85,13 +97,29 @@ import XCTest
         try chief()
         try host("delay", ["secs": "60", "path": "/v1/chief/turns"])
         write("Look at this, please wait")
-        see(app.buttons["Stop"])
+        try until("the phone waits for more of it") { try !host.delaying }
         try host("stop")
         see(text("Can't reach studio"))
         try host("start")
         try host("go")
         see(app.buttons["Yes"], 15)
         XCTAssertEqual(try host.heard, 1)
+    }
+
+    /// The conversation can't be read again after the reply ends, so only what the reply itself brought is there to keep.
+    func testAFinishedReplyIsKeptAtOnce() throws {
+        try chief()
+        write("Look at this, please wait")
+        see(text("Looking at"))
+        RunLoop.current.run(until: .now + 2)  // the look right after sending is over, and the phone waits for more
+        try host("blind")
+        try host("go")
+        see(app.buttons["Yes"])
+        try host("stop")
+        relaunch([])
+        app.tabBars.buttons["Chief"].tap()
+        see(app.buttons["Yes"])
+        XCTAssertFalse(app.buttons["Stop"].exists)
     }
 
     func testAllowAndDeny() throws {

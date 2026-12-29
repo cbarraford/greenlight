@@ -39,6 +39,7 @@ struct Chief: View {
 private struct Talk: View {
     @Environment(Store.self) private var store
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var size
     let host: Store.HostState
     @Binding var words: String
     @Binding var unsure: Saying?
@@ -64,8 +65,6 @@ private struct Talk: View {
 
     /// What `.task` runs for: a new one starts over.
     private struct Beat: Hashable { let phase: ScenePhase, beat: Int, reached: Bool }
-    /// What's on screen: nothing of a host that took this phone off.
-    private var shown: [ChatLine]? { host.trouble == .unpaired ? nil : lines }
     private var running: Turn? { lines?.last?.reply.flatMap { $0.over ? nil : $0 } }
 
     /// What this phone asked last in a call, once nothing more will come for it: its reply is whole, or it was lost.
@@ -78,17 +77,26 @@ private struct Talk: View {
 
     /// Why the conversation may be an old one, and how old. By the message field: the conversation is scrolled to its end, so nobody would see it above.
     @ViewBuilder private var standing: some View {
-        let talk = shown?.isEmpty == false
+        let talk = lines?.isEmpty == false
         Group {
             if let t = host.trouble {
-                if talk { Note(words: "\(t.head(host.host.name)). \(t.detail(updated))", aloud: t.head(host.host.name)) }
+                if talk { away(t) }
             } else if let trouble {
-                if shown != nil { Note(words: outdated(trouble, updated.flatMap { isOld($0) ? ": it's from \(ago($0))." : nil } ?? "."), aloud: outdated(trouble, ".")) }
+                if lines != nil { Note(words: outdated(trouble, updated.flatMap { isOld($0) ? ": it's from \(ago($0))." : nil } ?? "."), aloud: outdated(trouble, ".")) }
             } else if talk, let updated, isOld(updated) { Aged(at: updated) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding([.horizontal, .top], DS.Space.s16)
         .background(Color.canvas)
+    }
+
+    /// Big words need the room, and so does why a message didn't go: then it's only what's wrong and how old this is.
+    private func away(_ t: Trouble) -> some View {
+        let roomy = !size.isAccessibilitySize && note == nil, head = t.head(host.host.name)
+        return VStack(alignment: .leading, spacing: 0) {
+            Note(words: [head + ".", roomy ? t.advice : nil, t.age(updated)].compactMap(\.self).joined(separator: " "), aloud: head)
+            if roomy { Button("Try again") { Task { await store.refresh() } }.buttonStyle(.ds(.quiet)).padding(.leading, -DS.Space.s12) }
+        }
     }
 
     private func outdated(_ t: Trouble, _ end: String) -> String {
@@ -112,6 +120,7 @@ private struct Talk: View {
             }
         }
         .task(id: "\(phase) \(host.trouble == nil)") { if phase == .active, voice == nil { voice = try? await API.voice(host.host) } }
+        .onChange(of: host.trouble == .unpaired, initial: true) { if host.trouble == .unpaired { (lines, etag, updated) = (nil, nil, nil) } }  // as the store forgets its pages
         .onChange(of: running == nil) { was, over in
             if !was, over, call == nil, let said = lines?.last?.reply?.text { AccessibilityNotification.Announcement("Chief: \(said)").post() }
         }
@@ -137,24 +146,24 @@ private struct Talk: View {
     private var chat: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.Space.s24) {
-                if shown?.isEmpty != false {  // else it's said over the message box
+                if lines?.isEmpty != false {  // else it's said over the message box
                     if let t = host.trouble {
                         TroubleRow(host: host, trouble: t, from: updated, pair: pair)
                     } else if let trouble {
-                        if shown == nil { Problem(host: host, trouble: trouble, from: nil, pair: pair) }
+                        if lines == nil { Problem(host: host, trouble: trouble, from: nil, pair: pair) }
                     } else { Aged(at: updated) }
                 }
-                if let shown {
-                    if shown.isEmpty { empty }
-                    ForEach(shown) { l in line(l, last: l.id == shown.last?.id) }
+                if let lines {
+                    if lines.isEmpty { empty }
+                    ForEach(lines) { l in line(l, last: l.id == lines.last?.id) }
                 } else if host.trouble == nil, trouble == nil { Skeleton() }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(DS.Space.s16)
         }
-        .defaultScrollAnchor(shown?.isEmpty == false ? .bottom : .top)
+        .defaultScrollAnchor(lines?.isEmpty == false ? .bottom : .top)
         .defaultScrollAnchor(.top, for: .alignment)  // a short conversation starts under the title
-        .id(shown?.isEmpty != false)  // the anchor counts when a scroll view first appears, so a conversation gets one of its own, also after an empty one
+        .id(lines?.isEmpty != false)  // the anchor counts when a scroll view first appears, so a conversation gets one of its own, also after an empty one
         .scrollDismissesKeyboard(.interactively)
         .safeAreaInset(edge: .bottom) {
             if host.trouble != .unpaired {
@@ -203,7 +212,7 @@ private struct Talk: View {
 
     private var actions: some View {
         HStack(spacing: DS.Space.s8) {
-            if shown?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
+            if lines?.isEmpty == false { Button("Start over") { clearing = true }.buttonStyle(.ds(.quiet)).disabled(running != nil || busy) }
             if voice != nil, host.trouble == nil {
                 Button { dialing = true } label: { HStack(spacing: DS.Space.s8) { Icon("waveform", 16); Text("Live Chat") } }.buttonStyle(.ds(.secondary)).fixedSize().disabled(dialing)
             }

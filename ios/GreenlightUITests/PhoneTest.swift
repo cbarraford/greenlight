@@ -38,6 +38,7 @@ struct HostControl {
     var answers: [String] { get throws { try self("state")["answers"] as? [String] ?? [] } }
     var typed: [String] { get throws { try self("state")["typed"] as? [String] ?? [] } }
     var heard: Int { get throws { try self("state")["heard"] as? Int ?? -1 } }  // messages Chief got
+    var delaying: Bool { get throws { try self("state")["delaying"] as? Bool ?? true } }  // the request that `delay` holds hasn't come yet
     var phones: Int { get throws { try self("state")["phones"] as? Int ?? -1 } }
 }
 

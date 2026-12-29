@@ -229,7 +229,7 @@ struct TroubleRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.s8) {
             Label { Text(trouble.head(host.host.name)).type(DS.TypeRole.titleSm) } icon: { Icon("alert") }.foregroundStyle(Color.ink)
-            Text(trouble.detail(from)).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
+            Text([trouble.advice, trouble.age(from)].compactMap(\.self).joined(separator: " ")).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted)
             if trouble == .unpaired {
                 Button("Pair again…", action: pair).buttonStyle(.ds(.secondary))
             } else {
@@ -250,16 +250,18 @@ extension Trouble {
         }
     }
 
-    /// What to do about it. `from`: when what's shown was last known to be right.
-    func detail(_ from: Date?) -> String {
-        let suffix = from.map { " Showing what it knew \(ago($0))." } ?? ""
-        return switch self {
-        case .unreachable: "Check that Tailscale is on here and on the host." + suffix
-        case .notRunning: "On the host, run phone_api.py check to see what's missing." + suffix
+    /// What to do about it.
+    var advice: String {
+        switch self {
+        case .unreachable: "Check that Tailscale is on here and on the host."
+        case .notRunning: "On the host, run phone_api.py check to see what's missing."
         case .unpaired: "It was taken off on the host."
         case .refused(let why): why
         }
     }
+
+    /// `from`: when what's shown was last known to be right. Nothing is shown of a host that took this phone off.
+    func age(_ from: Date?) -> String? { self == .unpaired ? nil : from.map { "Showing what it knew \(ago($0))." } }
 }
 
 struct Skeleton: View {
