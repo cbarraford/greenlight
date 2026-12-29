@@ -121,50 +121,49 @@ def phone_dir(tab_id: str) -> Path:
     return paths.state_path("chat-phone" if tab_id == MAIN_ID else f"chat-phone-{tab_id}")
 
 
-def _disk_tab_numbers() -> set[int]:
-    """Numbers of existing chat-tab-<n> / chat-phone-tab-<n> folders on disk so IDs are never reused onto orphans."""
-    nums: set[int] = set()
+def _scan_disk_tabs() -> tuple[set[int], list[int]]:
+    """Single scan of state_path returning `(all_tab_nums, live_tab_nums)` where `live` excludes any tab marked `.closed`."""
+    all_nums: set[int] = set()
+    closed_nums: set[int] = set()
     home = paths.state_path()
     if not home.is_dir():
-        return nums
-    with contextlib.suppress(OSError):
-        for entry in home.iterdir():
-            if m := ORPHAN_DIR_RE.fullmatch(entry.name):
-                nums.add(int(m[1][4:]))
-    return nums
-
-
-def _live_disk_tab_numbers() -> list[int]:
-    """Sorted numbers of existing non-.closed chat-tab-<n> / chat-phone-tab-<n> directories on disk."""
-    nums: set[int] = set()
-    home = paths.state_path()
-    if not home.is_dir():
-        return []
+        return all_nums, []
     with contextlib.suppress(OSError):
         for entry in home.iterdir():
             if not entry.is_dir():
                 continue
-            if (m := ORPHAN_DIR_RE.fullmatch(entry.name)) and not (entry / ".closed").exists():
-                nums.add(int(m[1][4:]))
-    return sorted(nums)
+            if m := ORPHAN_DIR_RE.fullmatch(entry.name):
+                n = int(m[1][4:])
+                all_nums.add(n)
+                if (entry / ".closed").exists():
+                    closed_nums.add(n)
+    return all_nums, sorted(all_nums - closed_nums)
+
+
+def _disk_tab_numbers() -> set[int]:
+    """Numbers of existing chat-tab-<n> / chat-phone-tab-<n> folders on disk so IDs are never reused onto orphans."""
+    return _scan_disk_tabs()[0]
 
 
 def _default_doc(now: int | None = None, *, recover_live: bool = False) -> dict[str, Any]:
     ts = int(time.time()) if now is None else now
-    disk = _disk_tab_numbers()
+    disk, live = _scan_disk_tabs()
     nxt = (max(disk) + 1) if disk else 1
-    tabs: list[dict[str, Any]] = [{"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts}]
-    if recover_live:
-        for n in _live_disk_tab_numbers():
-            if len(tabs) >= MAX_TABS:
-                break
+    tabs: list[dict[str, Any]] = []
+    if recover_live and live:
+        kept = live[-MAX_TABS:]
+        if len(kept) < MAX_TABS:
+            tabs.append({"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts})
+        for n in kept:
             tid = f"tab-{n}"
             tabs.append({"id": tid, "title": default_title_for(tid), "created": ts, "updated": ts})
+    else:
+        tabs.append({"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts})
     return {
         "next": nxt,
         "rev": 0,
         "tabs": tabs,
-        "selected": MAIN_ID,
+        "selected": str(tabs[0]["id"]),
         "select_seq": 0,
     }
 

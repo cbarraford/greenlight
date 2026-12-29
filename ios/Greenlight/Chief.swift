@@ -404,17 +404,15 @@ private struct Talk: View {
     }
 
     private func applyTabMeta(_ hostTabs: [ChatTab], rev: Int?, selected: String?, selectSeq: Int?, activeTab: String) {
-        let outcome = ChiefTabMetaSync.apply(
+        guard let outcome = ChiefTabMetaSync.apply(
             hostTabs: hostTabs, rev: rev, selected: selected, selectSeq: selectSeq,
             activeTab: activeTab, selectedTab: selectedTab,
             lastTabsRev: &lastTabsRev, tabsBooted: &tabsBooted, lastSelectSeq: &lastSelectSeq,
             seenReplyAt: &seenReplyAt,
             trackedKeys: Set(states.keys).union(seenReplyAt.keys).union(tabWords.keys).union(tabUnsure.keys).union(tabUndecided.keys)
-        )
-        guard outcome.accepted else { return }
+        ) else { return }
         for gone in outcome.prunedIDs {
             states.removeValue(forKey: gone)
-            seenReplyAt.removeValue(forKey: gone)
             tabWords.removeValue(forKey: gone)
             tabUnsure.removeValue(forKey: gone)
             tabUndecided.removeValue(forKey: gone)
@@ -422,8 +420,8 @@ private struct Talk: View {
         if let ct = clearingTab, !outcome.validIDs.contains(ct) { clearingTab = nil }
         tabs = hostTabs
         store.keep(hostTabs, "chief-tabs", host.host)
-        if let switchTo = outcome.selectTabID, switchTo != selectedTab {
-            selectTab(switchTo)
+        if let switchTo = outcome.selectTabID {
+            selectTab(switchTo, saveOldDraft: outcome.validIDs.contains(selectedTab))
         }
     }
 
@@ -940,7 +938,6 @@ private struct HostMenu: View, Equatable {
 /// Pure tab-metadata reconciliation used by `Talk.applyTabMeta` (and unit-tested in `GreenlightTests`).
 enum ChiefTabMetaSync {
     struct Outcome: Equatable, Sendable {
-        let accepted: Bool
         let validIDs: Set<String>
         let prunedIDs: Set<String>
         let selectTabID: String?
@@ -951,12 +948,10 @@ enum ChiefTabMetaSync {
         activeTab: String, selectedTab: String,
         lastTabsRev: inout Int, tabsBooted: inout Bool, lastSelectSeq: inout Int,
         seenReplyAt: inout [String: Double], trackedKeys: Set<String>
-    ) -> Outcome {
-        guard !hostTabs.isEmpty else { return Outcome(accepted: false, validIDs: [], prunedIDs: [], selectTabID: nil) }
+    ) -> Outcome? {
+        guard !hostTabs.isEmpty else { return nil }
         let incomingRev = rev ?? 0
-        if lastTabsRev > 0, incomingRev < lastTabsRev {
-            return Outcome(accepted: false, validIDs: [], prunedIDs: [], selectTabID: nil)
-        }
+        if lastTabsRev > 0, incomingRev < lastTabsRev { return nil }
         if incomingRev > 0 { lastTabsRev = incomingRev }
         let wasBooted = tabsBooted
         if !wasBooted, let seq = selectSeq {
@@ -966,14 +961,15 @@ enum ChiefTabMetaSync {
         }
         let validIDs = Set(hostTabs.map(\.id))
         let prunedIDs = trackedKeys.subtracting(validIDs)
+        for gone in prunedIDs { seenReplyAt.removeValue(forKey: gone) }
         if let active = hostTabs.first(where: { $0.id == activeTab }), activeTab == selectedTab {
             seenReplyAt[activeTab] = max(seenReplyAt[activeTab] ?? 0, active.reply_at)
         }
         var selectTabID: String?
         if wasBooted, let seq = selectSeq, seq > lastSelectSeq, let wanted = selected, validIDs.contains(wanted) {
             lastSelectSeq = seq
-            selectTabID = wanted
+            if wanted != selectedTab { selectTabID = wanted }
         }
-        return Outcome(accepted: true, validIDs: validIDs, prunedIDs: prunedIDs, selectTabID: selectTabID)
+        return Outcome(validIDs: validIDs, prunedIDs: prunedIDs, selectTabID: selectTabID)
     }
 }

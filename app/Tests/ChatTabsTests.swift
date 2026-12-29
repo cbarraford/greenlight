@@ -488,18 +488,22 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let origGrace = DwimStore.launchGrace
     DwimStore.launchGrace = 0.05
     defer { DwimStore.launchGrace = origGrace }
-    dwimExec.planHandler = { _, done in
-        done(RPCResult(stdout: #"{"route":"direct","verb":"launch","launch":true,"toast":"Launched ws-1","actions":[{"verb":"launch"}]}"#, stderrTail: "", exitCode: 0))
-    }
+    var applyCalls = 0
+    var delayedPlanDone: ((RPCResult) -> Void)?
+    dwimExec.planHandler = { _, done in delayedPlanDone = done }
     dwimExec.applyHandler = { done in
+        applyCalls += 1
         done(RPCResult(stdout: #"{"done":["ws-1"],"errors":[],"unchanged":[]}"#, stderrTail: "", exitCode: 0))
     }
     dwimCore.dwim("start ws-1", source: "chat") { _ in }
-    dwimCore.switchTab(to: "main")  // switch away during launch grace
+    dwimCore.switchTab(to: "main")  // switch away BEFORE plan returns and during launch grace
+    delayedPlanDone?(RPCResult(stdout: #"{"route":"direct","verb":"launch","launch":true,"toast":"Launched ws-1","actions":[{"verb":"launch"}]}"#, stderrTail: "", exitCode: 0))
     RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-    check("DWIM delayed launch after tab switch delivers completion note to originating tab-1, not active main",
-          !dwimCore.msgs.contains(where: { $0.text.contains("Launched ws-1") })
-          && dwimCore.tabStates[dwimCore.tabStateKey("tab-1", on: dwimCore.chatHost)]?.msgs.contains(where: { $0.text.contains("Launched ws-1") }) == true)
+    let tab1Msgs = dwimCore.tabStates[dwimCore.tabStateKey("tab-1", on: dwimCore.chatHost)]?.msgs ?? []
+    check("DWIM delayed plan + launch after tab switch runs apply once and delivers exact completion to tab-1, not main",
+          applyCalls == 1
+          && !dwimCore.msgs.contains(where: { $0.text.contains("Launched ws-1") })
+          && tab1Msgs.contains(where: { $0.text == "Launched ws-1" }))
     // Delayed DWIM fallback after originating tab closes must NOT send into or resurrect closed tab
     dwimCore.addTab(title: "ClosingDwim")  // activeTabID = tab-2
     var deferredPlan: ((RPCResult) -> Void)?
@@ -526,6 +530,64 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     ud.removeObject(forKey: rLeak.lostKey)
     ud.removeObject(forKey: rLeak.pendingTurnsKey)
     ud.removeObject(forKey: rLeak.lostTurnsKey)
+
+    // 4d. Re-review Round 3 Mac regressions:
+    // - F2: Cross-host answer queued in background tab behind another host's Main clear wakes when clear finishes
+    let f2Exec = ChatTabsExec()
+    f2Exec.deferredClearFinishes = [{}]  // hold hostB `chat.py new`
+    let f2 = Core(session: 0, executor: f2Exec)
+    f2.chatHost = "hostb"
+    f2.tabs = [ChatTabInfo.mainDefault()]
+    f2.hostTabs["hostb"] = f2.tabs
+    f2.hostTabs["hosta"] = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-2", title: "A2", created: 1, updated: 1)]
+    f2.clear()  // starts deferred `chat.py new` on hostb:main
+    let bgStreamsBefore = f2Exec.runStreams.count
+    f2.send("Answer for hostB from background hostA:tab-2", shown: "Yes", on: "hostb", tab: "tab-2", origin: "hosta")
+    let heldWhileClearing = f2Exec.runStreams.count == bgStreamsBefore
+        && f2.tabStates[f2.tabStateKey("tab-2", on: "hosta")]?.queue.count == 1
+    let finishHostBClear = f2Exec.deferredClearFinishes.removeLast()
+    f2Exec.deferredClearFinishes = []
+    finishHostBClear()
+    check("background cross-host answer queued behind another host's Main clear drains once clear finishes",
+          heldWhileClearing && f2Exec.runStreams.count == bgStreamsBefore + 1
+          && f2.tabStates[f2.tabStateKey("tab-2", on: "hosta")]?.queue.isEmpty == true)
+
+    // - F3: Delayed stale close response does NOT remove a tab present in a newer authoritative snapshot
+    final class StaleCloseExec: RemoteExecutor {
+        var finishClose: ((RPCResult) -> Void)?
+        @discardableResult
+        func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+            if remote.contains("chat_tabs.py close") { finishClose = onFinish; return Process() }
+            onFinish(RPCResult(stdout: "{}", stderrTail: "", exitCode: 0))
+            return Process()
+        }
+        @discardableResult
+        func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                    onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                    onFinish: @escaping (RPCResult) -> Void) -> Process { Process() }
+    }
+    let staleCloseExec = StaleCloseExec()
+    let f3 = Core(session: 0, executor: staleCloseExec)
+    f3.chatHost = "local"
+    let t1Info = ChatTabInfo(id: "tab-1", title: "Recovered", created: 1, updated: 1)
+    f3.meetTabs([ChatTabInfo.mainDefault(), t1Info], rev: 10, from: "local")
+    f3.closeTab("tab-1")
+    // Newer authoritative snapshot arrives (e.g. rev 20 containing tab-1) BEFORE delayed close reply (rev 11)
+    f3.meetTabs([ChatTabInfo.mainDefault(), t1Info], rev: 20, from: "local")
+    staleCloseExec.finishClose?(RPCResult(stdout: #"{"ok":true,"rev":11,"tabs":[{"id":"main","title":"Main","created":1,"updated":1}]}"#, stderrTail: "", exitCode: 0))
+    check("delayed lower-rev closeTab reply does not remove tab-1 after newer snapshot already includes it",
+          f3.tabs.map(\.id) == ["main", "tab-1"])
+
+    // - Secondary window restoreSecondaryTabs preserves Main's context and asksPlainly badge when Main is kept
+    let secKeep = Core(session: 10, executor: mockExec)
+    let plainQ = Msg(.greenlight, "Should I deploy?")
+    plainQ.asksPlainly = true
+    secKeep.msgs = [plainQ]
+    secKeep.context = 8800
+    secKeep.restoreSecondaryTabs([ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-1", title: "T1", created: 1, updated: 1)], nextTab: 2, active: "tab-1")
+    check("restoreSecondaryTabs preserves Main's context and open-question badge when switching to saved active tab",
+          secKeep.activeTabID == "tab-1" && secKeep.tabHasOpenQuestion("main")
+          && secKeep.tabStates[secKeep.tabStateKey("main", on: secKeep.chatHost)]?.context == 8800)
 
     // 5. Live voice tab switch protocol payloads + tabSwitchGen guard against delayed hand-offs
     let openAISwitch = LiveAPI.openAI.switchTab("deleg_123", "Deploy check")
