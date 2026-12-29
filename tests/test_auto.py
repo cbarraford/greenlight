@@ -1121,7 +1121,7 @@ def test_failed_orchestrator_runs_attention_check_and_superseded_phone_push_stay
     monkeypatch.setattr(fullsend, "members", dict)
     monkeypatch.setattr(fullsend, "entry", lambda r, snapshot=None: r["id"] == "w1" or None)
     monkeypatch.setattr(peers, "read_cache", lambda: {"peers": {}})
-    monkeypatch.setattr(phone_push, "_quiet_until", 0.0)
+    monkeypatch.setattr(phone_push, "_quiet", {})
     monkeypatch.setattr(phone_push, "_jwt", ("", 0.0, ""))
 
     sent = []

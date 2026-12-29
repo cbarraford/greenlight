@@ -63,6 +63,7 @@ import bins  # noqa: E402
 import ade  # noqa: E402
 import ade_common  # noqa: E402
 import diag  # noqa: E402
+import phone_origin  # noqa: E402
 from _gl import config_store as _config_store, proc as _proc, repo_config as _repo_config  # noqa: E402
 from _gl import forge_limit  # noqa: E402
 from gl_core import (  # noqa: E402
@@ -175,6 +176,8 @@ OWNERS = _evaluator.OWNERS
 
 def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_TRIES):
     # tries > 1: retry timeouts and transient failures (GitLab blips) with short backoff; a forge's 429 is tried `limit_tries` times
+    if phone_origin.held_run(cmd):
+        raise RuntimeError(phone_origin.WHY)
     sub = cmd[1] if len(cmd) > 1 and re.fullmatch(r"[a-z][a-z-]{0,20}", cmd[1]) else None  # "api", "mr": never an argument
     if sub == "api" and "graphql" in cmd:
         sub = "graphql"  # GitHub counts these against another hourly allowance than the rest of `gh api`
@@ -941,6 +944,8 @@ def verify_triage(project, iid, sha, provable, rig_only=None):
 
 
 def verify_answer(project, iid, sha, act, by):
+    if act == "accept" and phone_origin.here():
+        return False
     return _verify_store.verify_answer(project, iid, sha, act, by, state=STATE, verifications_fn=verifications)
 
 
@@ -5424,6 +5429,7 @@ def main():
     if cmd == "repos":  # greenlight.py repos [list | add <path>... | rm <path>...]: the native engine's repos.json
         sys.exit(repos_cli(sys.argv[2:]))
     if cmd == "signoff":  # greenlight.py signoff <project> <iid|@branch> <stage>: the user signed off a custom stage
+        phone_origin.refuse()
         _ensure_state_dir()
         with (STATE / "signoffs.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -5437,6 +5443,7 @@ def main():
             os.replace(tmp, STATE / "signoffs.json")
         return
     if cmd == "verify":  # greenlight.py verify <project> <iid> <pass|fail|uncertain|reset> --sha S [--summary T] ...
+        phone_origin.refuse()
         verify_cli(sys.argv[2:])
         return
     if cmd == "ios":  # greenlight.py ios <doctor|inspect|new|bootstrap|sim|build|test|run|ui|snap|crashes|device|cleanup> ...

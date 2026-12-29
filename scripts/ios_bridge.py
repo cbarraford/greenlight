@@ -294,6 +294,7 @@ def run_remote(
     sync: bool = True,
     pull_artifacts: bool = True,
     script: str = "ios.py",
+    secs: int = 1200,
 ) -> dict[str, Any]:
     """Sync worktree to Mac (if requested), execute `<script> <ios_args> --json`, and pull back visual artifacts."""
     if script not in _ALLOWED_SCRIPTS:
@@ -313,7 +314,7 @@ def run_remote(
     cwd_sh = shlex.quote(remote_cwd) if remote_cwd.startswith("/") else _remote_shell_path(remote_cwd)
     cmd = _build_remote_cmd(code_sh, script, ios_args, cwd_sh)
     with diag.span("ios_bridge", op="exec"):
-        p = _ssh_run(host, cmd, timeout=1200)
+        p = _ssh_run(host, cmd, timeout=secs)
     raw = p.stdout.decode(errors="replace").strip()
     err = p.stderr.decode(errors="replace").strip()
     try:

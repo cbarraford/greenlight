@@ -14,13 +14,14 @@ import json
 import re
 import subprocess
 import time
-from pathlib import Path
 from typing import Any, NamedTuple
 
 import attention
 import away
 import decisions
 import diag
+import phone_chief
+import phone_live
 from _gl import config_store
 
 APPLE = {False: "https://api.push.apple.com", True: "https://api.sandbox.push.apple.com"}
@@ -31,7 +32,8 @@ MAX_IDS = 50  # in one push: Apple takes 4 KB
 FRESH_SECS = 15  # a question newer than this may have come after the phone last asked for the list
 GONE = {"Unregistered", "BadDeviceToken", "DeviceTokenNotForTopic", "ExpiredToken"}  # this phone's push token is no good: it sends a new one when it opens
 _jwt: tuple[str, float, str] = ("", 0.0, "")  # (settings it was made from, when, token)
-_quiet_until = 0.0
+_quiet: dict[str, float] = {}  # by phone: not tried again until then
+CHIEF = "chief:"  # what a phone was told: a question's id, or this and the message Chief waits under
 
 
 class NotSent(Exception):
@@ -49,12 +51,7 @@ def settings() -> dict[str, str] | None:
     out = {f: v for f in ("key", "key_id", "team_id") if isinstance(raw, dict) and isinstance(v := raw.get(f), str) and v}
     if len(out) != 3 or not all(re.fullmatch(r"[A-Z0-9]{10}", out[f]) for f in ("key_id", "team_id")):
         raise ValueError('config.json phone.push needs "key" (the .p8 file), "key_id" and "team_id" (10 characters each)')
-    key = Path(out["key"]).expanduser()
-    if not key.is_file():
-        raise ValueError(f"phone.push.key: there is no file at {out['key']}")
-    if key.stat().st_mode & 0o077:
-        raise ValueError(f"phone.push.key can be read by others. Run: chmod 600 {out['key']}")
-    return out | {"key": str(key)}
+    return out | {"key": str(phone_live.private_file("phone.push.key", out["key"]))}
 
 
 def _b64(raw: bytes) -> str:
@@ -133,6 +130,9 @@ def news(rec: dict[str, Any], att: dict[str, Any] | None) -> str | None:
 def payload(device: str, ids: list[str], *, quiet: bool = False) -> dict[str, Any]:
     """`host`: this phone's own id here, so it knows which of its hosts is asking. Never a word of the question.
     `quiet`: passive replacement for a superseded question so the phone keeps the live id without a second buzz."""
+    if ids[0].startswith(CHIEF):
+        return {"aps": {"alert": {"title": "Greenlight", "body": "Chief needs your OK to go on."}, "sound": "default", "mutable-content": 1, "thread-id": "chief"},
+                "host": device, "chief": ids[0]}
     body = "Something needs your answer." if len(ids) == 1 else f"{len(ids)} things need your answer."
     aps: dict[str, Any] = {"alert": {"title": "Greenlight", "body": body}, "mutable-content": 1, "category": "question", "thread-id": "questions"}
     if quiet:
@@ -255,6 +255,21 @@ def _retire_replaced(told: list[str], ids: dict[str, list[str]], new: list[tuple
     return out
 
 
+def _push_new(
+    cfg: dict[str, str], devices: Any, phone: dict[str, Any], told: list[str], ids: dict[str, list[str]], new: list[tuple[str, str]], now: float,
+) -> list[str]:
+    """One push for all of `new`, remembered as told."""
+    tags = [tag for tag, _ in new]
+    send(cfg, phone["push"], payload(phone["id"], [rid for _, rid in new]), tags[0] if len(tags) == 1 else f"several {tags[0]}", now)
+    before = set(told)
+    for tag, rid in new:
+        origin = tag.rstrip("+")
+        _record_pushed(ids, origin, rid, seed_origin=origin in before)
+    told = _retire_replaced(told, ids, new) + tags
+    _note(devices, phone, told, ids)
+    return told
+
+
 def _push_phone(cfg: dict[str, str], devices: Any, d: dict[str, Any], snap: _OpenSnap, now: float) -> bool:
     """Sync one phone's notifications; returns False on a retryable NotSent failure."""
     told = list(d["push"].get("told") or ())
@@ -271,14 +286,10 @@ def _push_phone(cfg: dict[str, str], devices: Any, d: dict[str, Any], snap: _Ope
         try:
             if closed_ids:
                 told = _retract_closed(cfg, devices, d, told, ids, closed, closed_ids, snap, now)
-            if new:
-                new_tags, new_ids = [tag for tag, _ in new], [rid for _, rid in new]
-                send(cfg, d["push"], payload(d["id"], new_ids), new_tags[0] if len(new_tags) == 1 else f"several {new_tags[0]}", now)
-                for tag, rid in new:
-                    origin = tag.rstrip("+")
-                    _record_pushed(ids, origin, rid, seed_origin=origin in told_set)
-                told = _retire_replaced(told, ids, new) + new_tags
-                _note(devices, d, told, ids)
+            # Chief's is a push of its own: the phone finds the others' words among the questions, and would drop it
+            for batch in ([n for n in new if not n[0].startswith(CHIEF)], [n for n in new if n[0].startswith(CHIEF)]):
+                if batch:
+                    told = _push_new(cfg, devices, d, told, ids, batch, now)
             for tag, rid in updates:
                 send(cfg, d["push"], payload(d["id"], [rid], quiet=True), tag, now)
                 _record_pushed(ids, tag.rstrip("+"), rid, seed_origin=True)
@@ -300,27 +311,32 @@ def _push_phone(cfg: dict[str, str], devices: Any, d: dict[str, Any], snap: _Ope
 def tick(devices: Any, now: float | None = None) -> None:
     """Tell each phone what's new since the last tick, and what closed. `devices`: phone_api's, which keeps each phone's
     `push` {"token", "topic", "sandbox", "told": [question ids]}."""
-    global _quiet_until
     now = time.time() if now is None else now
     with devices() as doc:
         phones = [d for d in doc["devices"] if d.get("push")]
-    if not phones or now < _quiet_until or (cfg := settings()) is None:
+    if not phones or (cfg := settings()) is None:
         return
     hours = away.load()
     all_recs = decisions.load()
     open_pings = [(idx, r) for idx, r in enumerate(all_recs) if r.get("via") == "ping" and decisions.is_open(r)]
     open_items = [(n, r["id"]) for idx, r in open_pings if (n := news(r, attention.sent(r, all_recs, idx)))]
     ping_ids = {r["id"] for _, r in open_pings}
+    due = [] if away.holds("", now, hours) else list(open_items)
+    if waits := phone_chief.waiting():  # its approval is no question of the journal's, but it blocks Chief the same way
+        chief = (CHIEF + waits, CHIEF + waits)
+        open_items.append(chief)
+        ping_ids.add(chief[1])
+        due += [] if away.holds("chief", now, hours) else [chief]
     snap = _OpenSnap(
         items=open_items,
-        due=[] if away.holds("", now, hours) else open_items,
+        due=due,
         origins={tag.rstrip("+") for tag, _ in open_items} | ping_ids,
         active_rids={rid for _, rid in open_items},
         ping_ids=ping_ids,
     )
     for d in phones:
-        if not _push_phone(cfg, devices, d, snap, now):
-            _quiet_until = now + RETRY_SECS
+        if now >= _quiet.get(d["id"], 0) and not _push_phone(cfg, devices, d, snap, now):
+            _quiet[d["id"]] = now + RETRY_SECS
 
 
 def _note(devices: Any, phone: dict[str, Any], told: list[str] | None, ids: dict[str, list[str]] | None = None) -> None:
@@ -369,6 +385,8 @@ def register(devices: Any, device: str, doc: dict[str, Any]) -> bool:
                             told.append(n)
                             if r["id"] != (origin := n.rstrip("+")):
                                 ids[origin] = [r["id"]]
+                    if waits := phone_chief.waiting():
+                        told.append(CHIEF + waits)
                     push = {"token": tok, "topic": topic, "sandbox": sandbox, "told": told} | ({"ids": ids} if ids else {})
                 d["push"] = push
     return True
