@@ -4122,7 +4122,7 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   const kept = await lastSave(page), later = await boot(page.context().browser(), kept, "", w([], "none", "s2"));
   assert.deepEqual([await rowBell(later), await why(later)], [1, ["Didn't mergeconflicts with main"]], "a restart keeps it: that head isn't tried again");
   assert.deepEqual(later._errs, []); await later.close();
-  const bad = await boot(page.context().browser(), {...kept, mergeNo: {"/w/ar": {sha: "s2", error: {toString: null}}}}, "", w([], "none", "s2"));
+  const bad = await boot(page.context().browser(), {...kept, mergeNo: {"/w/ar|merge|s2": {toString: null}}}, "", w([], "none", "s2"));
   assert.deepEqual([await rowBell(bad), await why(bad), bad._errs], [0, [], []], "a damaged entry is ignored"); await bad.close();
   await page.evaluate(t => term.workspaces(t), merged);
   assert.deepEqual([await rowBell(page), await why(page)], [0, []], "merged after all: gone");
@@ -4130,11 +4130,22 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   assert.deepEqual([await rowBell(page), await why(page)], [0, []], "a new head: gone");
   await page.evaluate(() => term.tree({op: "auto-merge", path: "/w/ar", error: "too late"}));
   assert.deepEqual([await rowBell(page), await why(page)], [0, []], "an answer for the old head doesn't mark the new one");
+  assert.deepEqual((await lastSave(page)).autoDone, ["/w/ar|ci|s1", "/w/ar|merge|s2"]);
+  // one auto-merge at a time: a newer head waits for the first answer, which is then that first head's
+  const tries = async () => (await posts(page, "tree")).filter(m => m.op === "auto-merge").length, mv = s => w([{kind: "merge", auto: true, sha: s}], "none", s), n0 = await tries();
+  await page.evaluate(t => term.workspaces(t), mv("s4")); assert.equal(await tries(), n0 + 1);
+  await page.evaluate(t => term.workspaces(t), mv("s5")); assert.equal(await tries(), n0 + 1, "s5 waits while s4's is out");
+  await page.evaluate(() => term.tree({op: "auto-merge", path: "/w/ar", error: "s4 is behind"}));
+  assert.deepEqual([await rowBell(page), await why(page)], [0, []], "s4's failure isn't s5's");
+  await page.evaluate(t => term.workspaces(t), mv("s5")); assert.equal(await tries(), n0 + 2, "then s5 goes");
+  await page.evaluate(() => term.tree({op: "auto-merge", path: "/w/ar", error: "s5 is behind"}));
+  assert.deepEqual(await why(page), ["Didn't merges5 is behind"]);
+  await page.evaluate(t => term.workspaces(t), mv("s4"));
+  assert.deepEqual([await tries(), await why(page)], [n0 + 2, ["Didn't merges4 is behind"]], "s4 again: not tried twice, and its own reason");
   // one you started, after auto-run tried the same workspace: you're waiting on it, so it answers in a dialog
   await page.evaluate(() => term.tree({op: "merge", path: "/w/ar", error: "conflicts with main"}));
   await page.waitForFunction(() => !$("dlg").hidden && $("dlg").textContent.includes("conflicts with main"));
   await page.keyboard.press("Escape"); await page.waitForSelector("#dlg[hidden]", {state: "attached"});
-  assert.deepEqual((await lastSave(page)).autoDone, ["/w/ar|ci|s1", "/w/ar|merge|s2"]);
 }, "?main=1");
 
 test("auto-run: never in a dev copy, its main window included", async page => {

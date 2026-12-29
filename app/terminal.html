@@ -3427,10 +3427,11 @@ function readyDone(o){
   else box.replaceChildren(I.check(), h("span", null, h("b", null, `${o.ref} is ready for review`), h("small", null, "Out of draft")));
 }
 function mergeDone(o){
-  if (o.op === "auto-merge") {  // merged: the board says so. Not merged: its row and card say so until its MR moves on, over nothing you're typing in
+  if (o.op === "auto-merge") {
+    merging.delete(o.path);  // merged: the board says so. Not merged: its row and card say so until its MR moves on, over nothing you're typing in
     if (!o.error) return;
-    const at = `${o.path}|merge|`, sha = autoDone.findLast(k => k.startsWith(at))?.slice(at.length);  // the head it tried: a scan may have moved the row on since
-    if (sha) mergeNo = Object.fromEntries([...Object.entries(mergeNo).filter(([p]) => p !== o.path), [o.path, {sha, error: String(o.error).slice(0, 300)}]].slice(-50));
+    const k = autoDone.findLast(k => String(k).startsWith(`${o.path}|merge|`));  // the head it tried: a scan may have moved the row on since
+    if (k) mergeNo = Object.fromEntries([...Object.entries(mergeNo), [k, String(o.error).slice(0, 300)]].slice(-50));
     save(); render(); cardSync(o.path);
     return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: `Didn't merge ${wsName(o.path)}`, body: o.error});
   }
@@ -7139,8 +7140,9 @@ window.term = {
 let MAIN = q.get("main") === "1";
 const DEV = q.get("dev") || "";
 let autoDone = [];  // "path|kind|sha" tried; saved with the layout
-let mergeNo = {};  // path → {sha, error}: an auto-run's merge that failed, on the head it tried; saved with the layout, since no head is tried twice (one that comes back still has it)
-const mergeFail = w => { const f = w?.mr?.state === "opened" && Object.hasOwn(mergeNo, w.path) && mergeNo[w.path]; return f && typeof f.error === "string" && f.sha === w.mr.sha ? f.error : "" };
+let mergeNo = {};  // autoDone's key → why: an auto-run's merge that failed, on the head it tried; saved with the layout, since no head is tried twice (one that comes back still has it)
+const mergeFail = w => { const k = `${w?.path}|merge|${w?.mr?.sha}`, f = w?.mr?.state === "opened" && Object.hasOwn(mergeNo, k) && mergeNo[k]; return typeof f === "string" ? f : "" };
+const merging = new Map();  // path → when: its auto-merge still out. One at a time, so an answer is always the last head's; 5 min covers dash.py's own limits
 const AUTO_NAME = {ci: () => "Fix CI", conflicts: () => "Fix conflicts", review: () => "Review", threads: x => `Resolve ${x.n} thread${x.n > 1 ? "s" : ""}`};
 const tabBusy = t => paneOf(t).some(p => Date.now() - (p.out || 0) < 5000);  // output in the last 5s: Claude Code's TUI animates its spinner while it works, tool calls included, and goes quiet when idle (its title doesn't change). ponytail: a pane tailing a log reads busy
 function autoRun(){
@@ -7161,8 +7163,9 @@ function autoRun(){
     }
     const key = x => `${w.path}|${x.kind}|${x.sha}`, x = mv.find(x => x.auto && !(w.attempts?.stuck && x.kind !== "merge") && !autoDone.includes(key(x)));  // the most urgent not yet tried on this head
     if (!x || here.some(t => t.auto || t.job === x.kind || tabBusy(t)) || w.agent === "working" || w.external) continue;
+    if (x.kind === "merge" && Date.now() - (merging.get(w.path) || 0) < 300e3) continue;  // the next look starts it
     autoDone = [...autoDone, key(x)].slice(-300); save();
-    if (x.kind === "merge") { post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
+    if (x.kind === "merge") { merging.set(w.path, Date.now()); post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
     post({cmd: "tree", op: "attempt", path: w.path, text: JSON.stringify({kind: x.kind, agent: x.agent || defAgent, source: "autorun"})});
     hist.nav = true;  // a tab that doesn't take focus is no visit: Back and Forward stay as you left them
     try {
