@@ -5139,7 +5139,7 @@ $("sdv").onpointerdown = e => {
 // the layout, saved through the app so restarts (and reboots) bring it back: each pane by its tmux session
 const normSavedTitle = t => t.replace(/^[⠀-⣿]/, "⠋");
 const ser = n => n.classList.contains("pane")
-  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
+  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.bell && n._p.tab.auto?.told ? {stopped: true} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
 const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, lookBase, skinHist, acct: acctCfg,
@@ -5163,6 +5163,7 @@ function build(tab, n, mounts){
     const {p, mount} = newPane(tab, undefined, n.s);
     if (n.keep === true) p.keep = true;
     if (n.st === "work") { p.st = "work"; p.workAt = Date.now(); p.workShow = true }
+    if (n.stopped === true) { p.bell = true; p.why = "Stopped" }  // an auto-run you haven't looked at yet: nothing else marks it again
     if (typeof n.title === "string") p.title = n.title;
     if (n.resume && typeof n.resume === "object" && Array.isArray(n.resume.argv)) {
       const clean = validResumeArgv(n.resume.argv);

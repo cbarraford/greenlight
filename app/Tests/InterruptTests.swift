@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 
 // MARK: the one rule: only a question its host says can't wait notifies
 
@@ -93,6 +94,9 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
     let heir = open("ws-d")
     check("interrupt: a question asked anew inherits the interrupt quietly",
           heir.count == 1 && heir[0].record == "r5" && heir[0].interrupt?.stuck == 2 && shown() == heir[0].id.uuidString && c.lastBanner?["passive"] as? Bool == true)
+
+    check("interrupt: with Greenlight in front, the quiet one stays in Notification Center and the others pop up",
+          App.presentation(.passive) == [.list] && App.presentation(.active) == [.banner, .sound])
 
     // …at night too, and it isn't held to sound in the morning
     clock = at(4); c.lastBanner = nil; ask("ws-d", "r5b", text: "Use the old API after all?")

@@ -4068,6 +4068,15 @@ test("auto-run: the main window runs a marked move once per head, in an unfocuse
   // the Mac app shows no banner for it, so its tab has to say so: a bell in the sidebar, and its reason
   assert.deepEqual(await page.evaluate(() => paneOf(tabs.find(t => t.auto)).map(p => [p.bell, p.why])), [[true, "Stopped"]], "a stopped run is marked");
   assert.ok(await page.$$eval('#side svg[data-icon="bell"], #side svg[data-icon="bell-fill"]', x => x.length), "and the sidebar draws the bell");
+  // a restart keeps the mark until you look at the tab, and only until then: told is saved, so nothing would mark it again
+  const again = async saved => { const p = await boot(page.context().browser(), saved, "", pushed(w([ci]), "s1"));
+    return [p, await p.evaluate(() => paneOf(tabs.find(t => t.auto)).map(x => [x.bell, x.why]))] };
+  const [back, marked] = await again(await page.evaluate(() => snapObj()));
+  assert.deepEqual(marked, [[true, "Stopped"]], "still marked after a restart");
+  await back.evaluate(() => show(tabs.find(t => t.auto)));
+  const [seen, clear] = await again(await back.evaluate(() => snapObj()));
+  assert.equal(clear[0][0], false, "looked at: a restart doesn't bring the mark back");
+  assert.deepEqual([...back._errs, ...seen._errs], []); await back.close(); await seen.close();
   const run = w([], "none", "s2"); run.trees[0].mr.pipeline = "running";
   await page.evaluate(t => term.workspaces(t), run);  // CI running on the fix: not done yet
   assert.equal(await page.evaluate(() => tabs.filter(t => t.auto).length), 1);
