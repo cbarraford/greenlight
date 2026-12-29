@@ -10,7 +10,10 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY G
 
 # Lint and typecheck only: CI runs every test suite on the PR, and test-py here took minutes on a loaded Mac
 # (a gated push timed out at 900 s). Run `make test-py` yourself when a change needs it before CI sees it.
-if command -v uv >/dev/null 2>&1; then
+if ! grep -qs '"pre-push"' scripts/local_gates.py; then  # this file can be the main checkout's and the branch an older one
+    make lint
+    make typecheck
+elif command -v uv >/dev/null 2>&1; then
     uv run --no-project python scripts/local_gates.py pre-push
 else
     python3 scripts/local_gates.py pre-push

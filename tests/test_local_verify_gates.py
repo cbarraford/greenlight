@@ -1127,6 +1127,19 @@ def test_the_pre_push_hook_runs_the_checks_on_a_real_push(branch):
     assert (branch / ".git/checks").read_text().splitlines() == ["lint", "lint", "typecheck"]
 
 
+@pytest.mark.parametrize("old", ["import sys; sys.exit(2)  # knows no such command\n", None])
+def test_the_pre_push_hook_on_an_older_branch(branch, old):
+    # core.hooksPath can name the main checkout: its hook then runs in every worktree, whatever commit that is on.
+    (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/checks\n\t@test ! -e .git/broken\n")
+    if old:
+        (branch / "scripts/local_gates.py").write_text(old)
+    hook = [str(ROOT / ".githooks/pre-push"), "origin", "x"]
+    assert subprocess.run(hook, cwd=branch, capture_output=True).returncode == 0
+    (branch / ".git/broken").touch()
+    assert subprocess.run(hook, cwd=branch, capture_output=True).returncode != 0
+    assert (branch / ".git/checks").read_text().splitlines() == ["lint", "typecheck", "lint"]
+
+
 def test_only_the_hook_compares_tools(branch, monkeypatch):
     # Another repo's `make typecheck` keeps its cached answer, a failure's too, whatever tools this host has.
     (branch / "Makefile").write_text("typecheck:\n\t@echo ran >> .git/checks; false\n")
