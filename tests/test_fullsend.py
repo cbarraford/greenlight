@@ -655,6 +655,18 @@ def test_cli_off_by_path_beats_another_workspaces_pr_of_that_number(gl_home: Pat
     assert fullsend.main(["off", "octo/fix#12"]) == 0 and not fullsend.members()  # no such folder in full send now: the PR
 
 
+def test_cli_off_by_path_never_falls_through_to_a_pr_when_a_prune_wins(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    live = _row(str(tmp_path / "live"), name="live") | {"id": "wt-live", "project": "octo/fix"}
+    live["mr"]["iid"] = 12
+    (gl_home / "last.json").write_text(json.dumps({"ts": int(time.time()), "rows": [live]}))
+    fullsend.set_member(live["path"], "live", "live", True, wid="wt-live", branch="b7")
+    fullsend.set_member(str(tmp_path / "octo/fix#12"), "gone", "gone", True, wid="wt-gone", branch="b1")
+    monkeypatch.chdir(tmp_path)
+    remove = fullsend.remove_if_same
+    monkeypatch.setattr(fullsend, "remove_if_same", lambda p, m: remove(p, m) and False)  # another process took it out first
+    assert fullsend.main(["off", "octo/fix#12"]) == 0 and list(fullsend.members()) == [live["path"]]
+
+
 @pytest.mark.parametrize(("writes", "rc"), [(1, 0), (99, 1)])
 def test_cli_off_by_path_survives_an_entry_rewritten_meanwhile(writes: int, rc: int, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                capsys: pytest.CaptureFixture[str]) -> None:
