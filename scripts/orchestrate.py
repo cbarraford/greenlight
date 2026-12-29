@@ -1076,6 +1076,10 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         agent, sub = subscriptions.split(keyed)
         try:
             prompt = brief(r, card, handoff)
+            last = (card.get("dispatches") or [{}])[0]
+            if last.get("stalled"):
+                prompt += ("\nThe preceding session stalled. Inspect git status and the diff before continuing. "
+                           "Preserve uncommitted work, including untracked files. Check for running jobs before repeating them.")
         except Exception as exc:
             return None, f"rejected: could not prepare the brief ({type(exc).__name__})"
         if i and (reason := _fallback_rejection(r, peers, assignment, exhausted)):
@@ -1085,6 +1089,8 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
             return None, reason
         mine = pick is not None and (agent, model) == pick[:2]
         effort = full_send[2] if full_send else pick[2] if mine else None
+        LAST_LAUNCH.pop("session", None)
+        LAST_LAUNCH.pop("handle", None)
         LAST_LAUNCH.pop("waiting", None)
         LAST_LAUNCH.pop("status", None)
         LAST_LAUNCH.update(model=model or "", effort=effort or "")
@@ -1095,6 +1101,8 @@ def dispatch(r, card, first=None, why_handoff="", assignment=None, exhausted=(),
         try:
             res = launch(agent, r["id"], prompt, **({"model": model} if model else {}), **({"effort": effort} if effort else {}),
                          **({"subscription": sub} if sub != "default" else {}))
+            if isinstance(res, dict) and isinstance(res.get("terminal"), dict):
+                LAST_LAUNCH.update({k: res["terminal"][k] for k in ("handle", "session") if res["terminal"].get(k)})
             if isinstance(res, dict) and res.get("waiting") == "trust":
                 LAST_LAUNCH["waiting"] = "trust"
                 LAST_LAUNCH["status"] = res.get("status") or "sent, waiting on a trust prompt"
@@ -2160,6 +2168,11 @@ def _plan_agent(r, card, nxt, n, limit, limit_why, judge, records, generation):
         if recovery["do"] == "dispatch" and n >= limit:
             return _waiting_for_slot(recovery, limit_why), False, records
         return recovery, recovery["do"] == "dispatch", records
+    if (generation and latest and latest.get("stalled") and latest == card["dispatches"][0]
+            and latest.get("generation") == generation and latest.get("assignment") == ws_state.situation_token(card)
+            and attempts < MAX_AUTO_ATTEMPTS and not waiting and not card["forks"].get(s) and not open_question(r)
+            and not held(r) and not _conflict_turn(r)):
+        return ({"do": "skip", "why": limit_why}, False, records) if n >= limit else ({"do": "dispatch", "sig": s}, True, records)
     if generation and _conflict_turn(r):
         if r.get("_unpublished") or open_question(r):
             return {"do": "skip", "state": "human", "why": "Waiting for your answer before touching local work", "unasked": True}, False, records
@@ -4239,6 +4252,7 @@ def _scan_tick(out, workspace, generation):
     except Exception as e:  # noqa: BLE001 - an outage ping that can't be sent never stops the tick
         out["phases"]["auth"] = {"ok": False, "error": str(e)[:200]}
     tick_started = time.time()
+    handoffs = fullsend.members() if workspace else {}
     adopt_created = False
     if not workspace:
         code, text = script("adopt.py", "apply")
@@ -4281,6 +4295,11 @@ def _scan_tick(out, workspace, generation):
         rows = [r for r in rows if fullsend.generation(r) == generation]
         for row in rows:
             row["_fs_generation"] = generation
+    if workspace and any((r.get("mr") or {}).get("state") in ("closed", "merged") for r in rows):
+        gone = fullsend.prune(rows, targeted=handoffs)
+        for row in rows:
+            if fullsend.norm(row.get("path")) in gone:
+                row.pop("_fs_generation", None)
     for row in rows:
         row["_workspace_tick"] = bool(workspace)
     if workspace and not rows:
