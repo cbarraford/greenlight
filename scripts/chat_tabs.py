@@ -121,27 +121,44 @@ def phone_dir(tab_id: str) -> Path:
     return paths.state_path("chat-phone" if tab_id == MAIN_ID else f"chat-phone-{tab_id}")
 
 
+def main_closed_marker() -> Path:
+    """Durable marker written when `main` is explicitly closed so corrupt-registry recovery never drops a live Main."""
+    d = paths.state_path("chat-tab-locks")
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d / "main.closed"
+
+
 def _scan_disk_tabs() -> tuple[set[int], list[int]]:
-    """Single scan of state_path returning `(all_tab_nums, live_tab_nums)` where `live` excludes any tab marked `.closed`."""
+    """Single scan of state_path returning `(all_tab_nums, live_tab_nums)`.
+    Every matching filename (including regular files) reserves its number in `all_tab_nums`.
+    Per-entry OSError during `is_dir()`/`.closed` inspection never truncates later entries."""
     all_nums: set[int] = set()
+    dir_nums: set[int] = set()
     closed_nums: set[int] = set()
     home = paths.state_path()
-    if not home.is_dir():
+    try:
+        entries = list(home.iterdir()) if home.is_dir() else []
+    except OSError:
         return all_nums, []
-    with contextlib.suppress(OSError):
-        for entry in home.iterdir():
+    for entry in entries:
+        m = ORPHAN_DIR_RE.fullmatch(entry.name)
+        if not m:
+            continue
+        n = int(m[1][4:])
+        all_nums.add(n)
+        try:
             if not entry.is_dir():
                 continue
-            if m := ORPHAN_DIR_RE.fullmatch(entry.name):
-                n = int(m[1][4:])
-                all_nums.add(n)
-                if (entry / ".closed").exists():
-                    closed_nums.add(n)
-    return all_nums, sorted(all_nums - closed_nums)
+            dir_nums.add(n)
+            if (entry / ".closed").exists():
+                closed_nums.add(n)
+        except OSError:
+            continue
+    return all_nums, sorted(dir_nums - closed_nums)
 
 
 def _disk_tab_numbers() -> set[int]:
-    """Numbers of existing chat-tab-<n> / chat-phone-tab-<n> folders on disk so IDs are never reused onto orphans."""
+    """Numbers of existing chat-tab-<n> / chat-phone-tab-<n> entries on disk so IDs are never reused onto orphans."""
     return _scan_disk_tabs()[0]
 
 
@@ -149,16 +166,18 @@ def _default_doc(now: int | None = None, *, recover_live: bool = False) -> dict[
     ts = int(time.time()) if now is None else now
     disk, live = _scan_disk_tabs()
     nxt = (max(disk) + 1) if disk else 1
+    main_closed = recover_live and main_closed_marker().exists() and bool(live)
+    cap = MAX_TABS if main_closed else MAX_TABS - 1
+    kept = live[-cap:] if recover_live and cap > 0 else []
     tabs: list[dict[str, Any]] = []
-    if recover_live and live:
-        kept = live[-MAX_TABS:]
-        if len(kept) < MAX_TABS:
-            tabs.append({"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts})
-        for n in kept:
-            tid = f"tab-{n}"
-            tabs.append({"id": tid, "title": default_title_for(tid), "created": ts, "updated": ts})
-    else:
+    if not main_closed:
         tabs.append({"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts})
+        if recover_live:
+            with contextlib.suppress(OSError):
+                main_closed_marker().unlink()
+    for n in kept:
+        tid = f"tab-{n}"
+        tabs.append({"id": tid, "title": default_title_for(tid), "created": ts, "updated": ts})
     return {
         "next": nxt,
         "rev": 0,
@@ -446,6 +465,9 @@ def _cleanup_dir(folder: Path, *, remove_dir: bool, stop: bool = True) -> None:
         with contextlib.suppress(OSError):
             (folder / marker).touch(mode=0o600)
         return
+    if remove_dir:
+        with contextlib.suppress(OSError):
+            (folder / ".closed").touch(mode=0o600)  # durable before stop/new/rmtree so interrupted closes never resurrect on recovery
     if stop:
         _run_chat_cmd(folder, "stop")
     _run_chat_cmd(folder, "new")
@@ -483,6 +505,9 @@ def close(tab_id: str) -> dict[str, Any]:
                 doc["selected"], doc["select_seq"] = fallback, seq
                 sel_event = (fallback, seq)
             out_tabs, cur_rev = _commit_and_notify(doc, selected=sel_event)
+            if tab_id == MAIN_ID:
+                with contextlib.suppress(OSError):
+                    main_closed_marker().touch(mode=0o600)
             cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
         remove_dir = tab_id != MAIN_ID
         _cleanup_dir(mac_dir(tab_id), remove_dir=remove_dir)
