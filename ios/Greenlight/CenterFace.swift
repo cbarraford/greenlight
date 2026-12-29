@@ -33,18 +33,15 @@ struct CenterGlance: Codable, Hashable, Sendable {
         at: Date = .now
     ) -> (glance: CenterGlance, known: [String: Known]) {
         var known: [String: Known] = [:]
-        var glance = CenterGlance(paired: !now.isEmpty)
-        var anyActive = false
+        var glance = CenterGlance(paired: now.contains { $0.reply != .revoked })
         for (host, reply) in now {
             switch reply {
             case .ok(let board):
-                anyActive = true
                 known[host.device] = Known(hostName: host.name, spaces: board.workspaces, at: at)
             case .revoked:
                 // Phone was revoked by this host: drop its cached workspaces immediately.
                 continue
             case .offline:
-                anyActive = true
                 if let old = was[host.device] {
                     known[host.device] = old
                     glance.asOf = min(glance.asOf ?? old.at, old.at)
@@ -52,9 +49,6 @@ struct CenterGlance: Codable, Hashable, Sendable {
                     glance.asOf = glance.asOf ?? at
                 }
             }
-        }
-        if !now.isEmpty && !anyActive {
-            glance.paired = false
         }
         glance.add(known, order: now.map(\.host.device))
         return (glance, known)
@@ -107,7 +101,7 @@ struct CenterGlance: Codable, Hashable, Sendable {
         }
         items = all.filter { item in
             guard !item.space.project.isEmpty && !item.space.ref.isEmpty else { return true }
-            return best[prKey(item)].map { $0.device == item.device } ?? true
+            return best[prKey(item)]?.device == item.device
                 || perHostCount["\(item.device) \(prKey(item))", default: 0] > 1
         }
         .sorted { ($0.space.state.rank, $0.space.name, $0.hostName, $0.space.id) < ($1.space.state.rank, $1.space.name, $1.hostName, $1.space.id) }
@@ -156,7 +150,7 @@ struct CenterGlance: Codable, Hashable, Sendable {
         }
         var parts: [String] = []
         if moreCount(limit: limit) > 0 {
-            parts.append("Showing \(min(limit, items.count)) of \(items.count)")
+            parts.append("Showing \(limit) of \(items.count)")
         }
         parts.append(countsSummary)
         if let asOfText { parts.append(asOfText) }
@@ -337,7 +331,7 @@ struct CenterFace: View {
 
     /// Accessible large widget: switches to compact hex-badged rows at accessibility text sizes (matching Center.swift) so large words never collapse the board.
     private var largeAccessibleFace: some View {
-        let limit = textSize >= .accessibility3 ? 3 : 4
+        let limit = textSize >= .accessibility3 ? (glance.asOf == nil ? 3 : 2) : 4
         let shown = glance.shown(limit: limit)
 
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
@@ -365,15 +359,21 @@ struct CenterFace: View {
                         HStack(spacing: DS.Space.s8) {
                             Hex(space: item.space, style: .widgetBadge)
                                 .frame(width: 24, height: 28)
-                            Text(item.space.name)
-                                .type(DS.TypeRole.bodyCopy, 500)
-                                .foregroundStyle(fullColor ? Color.ink : .primary)
-                                .lineLimit(1)
-                                .privacySensitive()
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(item.space.name)
+                                    .type(DS.TypeRole.bodyCopy, 500)
+                                    .foregroundStyle(fullColor ? Color.ink : .primary)
+                                    .lineLimit(1)
+                                    .privacySensitive()
+                                Text(item.space.state.words)
+                                    .type(DS.TypeRole.caption, 500)
+                                    .foregroundStyle(fullColor ? item.space.state.ink : .secondary)
+                                    .lineLimit(1)
+                            }
                             Spacer(minLength: 0)
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(redactions.contains(.privacy) ? item.space.state.words : "\(item.space.name), \(item.space.state.words)")
+                        .accessibilityLabel(item.space.widgetLabel(redacted: redactions.contains(.privacy)))
                     }
                 }
             }

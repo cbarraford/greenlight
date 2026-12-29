@@ -1660,6 +1660,26 @@ private extension Glance.Box {
         let tied = try #require(edge.items.first { $0.space.ref == "#50" })
         #expect(tied.device == "z")
         #expect(edge.items.filter { $0.space.ref == "#50" }.count == 1)
+
+        // formatAsOf: same day (time only), same year (month + day, no year), different year (includes year).
+        let cal = Calendar.current
+        let refNow = try #require(cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 15, minute: 30)))
+        let sameDay = try #require(cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 9, minute: 5)))
+        let sameYear = try #require(cal.date(from: DateComponents(year: 2026, month: 3, day: 4, hour: 9, minute: 5)))
+        let priorYear = try #require(cal.date(from: DateComponents(year: 2025, month: 12, day: 28, hour: 9, minute: 5)))
+        let fDay = CenterGlance.formatAsOf(sameDay, now: refNow)
+        let fYear = CenterGlance.formatAsOf(sameYear, now: refNow)
+        let fPrior = CenterGlance.formatAsOf(priorYear, now: refNow)
+        let mar = sameYear.formatted(.dateTime.month(.abbreviated))
+        let jun = sameDay.formatted(.dateTime.month(.abbreviated))
+        #expect(fDay.hasPrefix("As of ") && !fDay.contains("2026") && !fDay.contains(jun))
+        #expect(fYear.hasPrefix("As of ") && fYear.contains(mar) && !fYear.contains("2026"))
+        #expect(fPrior.hasPrefix("As of ") && fPrior.contains("2025"))
+
+        // Privacy-redacted VoiceOver label omits workspace name while keeping state words.
+        let sampleSpace = space("p1", name: "secret-branch", state: .ci, ref: "#4")
+        #expect(sampleSpace.widgetLabel(redacted: false) == "secret-branch, CI")
+        #expect(sampleSpace.widgetLabel(redacted: true) == "CI")
     }
 
     @Test func centerAskPersistsFallsBackErasesRevokedAndUnpaired() async throws {
@@ -1767,7 +1787,7 @@ private extension Glance.Box {
             r.scale = 3
             Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-standby.png")
         }
-        // Accessibility text sizes (AX2 and AX5) for both small and large: zero icon collision or layout collapse.
+        // Accessibility text sizes (AX2 and AX5) for small and large, plus monochrome CI vs Waiting rows.
         for (tag, a11y) in [("a11y2", DynamicTypeSize.accessibility2), ("a11y5", DynamicTypeSize.accessibility5)] {
             for (size, family, box) in sizes {
                 let face = CenterFace(glance: states["old"]!, family: family)
@@ -1780,7 +1800,20 @@ private extension Glance.Box {
                 Attachment.record(try #require(r.uiImage?.pngData()), named: "shot-center-\(size)-\(tag).png")
             }
         }
-        // Stale 100-workspace small widget (checks overflow + previous-day As of stay legible) and 1-workspace centered small widget.
+        let ciAndQuiet = [
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("c1", name: "audit", state: .ci, ref: "#7")),
+            CenterGlance.Item(device: "a", hostName: "studio", space: space("q1", name: "cache", state: .quiet, ref: "#10")),
+        ]
+        let a11yMono = CenterFace(glance: CenterGlance(loaded: true, items: ciAndQuiet), family: .systemLarge)
+            .padding(16).frame(width: 360, height: 376).background(Color.canvas)
+            .environment(\.colorScheme, .dark)
+            .environment(\.widgetMonochrome, true)
+            .environment(\.dynamicTypeSize, .accessibility3)
+        let a11yMonoR = ImageRenderer(content: a11yMono)
+        a11yMonoR.scale = 3
+        Attachment.record(try #require(a11yMonoR.uiImage?.pngData()), named: "shot-center-large-a11y-standby-ci-quiet.png")
+
+        // Stale 100-workspace small widget (overflow + As of) and 1-workspace centered small widget.
         let hundred = (0..<100).map { i in
             CenterGlance.Item(device: "a", hostName: "studio", space: space("h\(i)", name: "ws-\(i)", state: i == 0 ? .needs : .working, ref: "#\(i + 1)"))
         }

@@ -183,8 +183,15 @@ struct Hex: View {
         switch style {
         case .app: "\(space.name), \(bare ? "no PR" : space.ref), \(space.state.words). \(space.title)"
         case .widgetNamed, .widgetCompact, .widgetBadge:
-            redactions.contains(.privacy) ? space.state.words : "\(space.name), \(space.state.words)"
+            space.widgetLabel(redacted: redactions.contains(.privacy))
         }
+    }
+}
+
+extension Space {
+    /// VoiceOver label for a workspace in a widget, withholding the workspace name when redacted for privacy.
+    func widgetLabel(redacted: Bool) -> String {
+        redacted ? state.words : "\(name), \(state.words)"
     }
 }
 
