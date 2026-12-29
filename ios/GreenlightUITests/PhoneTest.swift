@@ -3,11 +3,12 @@ import XCTest
 /// The host's side of a test: tests/ios_fixture.py's `Control`.
 struct HostControl {
     let base: URL
-    init(envKey: String = "GL_CONTROL") {
-        let env = ProcessInfo.processInfo.environment, all = (env[envKey] ?? "").split(separator: ",")
+    init(envKey: String = "GL_CONTROL", env: [String: String] = ProcessInfo.processInfo.environment) {
+        let all = (env[envKey] ?? "").split(separator: ",")
         // One host for each simulator the tests are spread over, and xcodebuild names those "Clone 2 of …". Without one of its own a test fails, not shares.
-        let name = (env["SIMULATOR_DEVICE_NAME"] ?? "").split(separator: " "), mine = name.first == "Clone" && name.count > 1 ? Int(name[1]) ?? 0 : 1
-        base = URL(string: all.indices.contains(mine - 1) ? String(all[mine - 1]) : "http://127.0.0.1:1")!
+        let name = (env["SIMULATOR_DEVICE_NAME"] ?? "").split(separator: " ")
+        let mine = name.first == "Clone" ? (name.count > 1 ? Int(name[1]) ?? 0 : 0) : (all.count == 1 ? 1 : 0)
+        base = (all.indices.contains(mine - 1) ? URL(string: String(all[mine - 1])) : nil) ?? URL(string: "http://127.0.0.1:1")!
     }
 
     @discardableResult func callAsFunction(_ path: String, _ args: [String: String] = [:]) throws -> [String: Any] {
@@ -35,6 +36,24 @@ struct HostControl {
 }
 
 struct Refused: Error, CustomStringConvertible { let description: String }
+
+/// Parallel simulators must each pick their own host, and fail closed instead of sharing one.
+final class HostControlTests: XCTestCase {
+    func testPicksOwnHostOrFailsClosed() {
+        let one = "http://127.0.0.1:1111", two = "http://127.0.0.1:2222", pair = "\(one),\(two)", dead = "http://127.0.0.1:1"
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "Clone 1 of gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": one, "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 1 of gl-ws"]).base.absoluteString, one)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, two)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": "Clone 3 of gl-ws"]).base.absoluteString, dead)
+        for bad in ["", "gl-ws", "Clone", "Clone two of gl-ws", "Clone 0 of gl-ws", "Clone -1 of gl-ws"] {
+            XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": bad]).base.absoluteString, dead, bad)
+        }
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair]).base.absoluteString, dead)
+    }
+}
 
 extension XCUIElement {
     // XCTest's own waits first look after a whole second, and mostly what they wait for is there already
@@ -126,10 +145,10 @@ extension XCUIElement {
     }
 
     func title(_ words: String, line: UInt = #line) {
-        let t = app.staticTexts["title"]
-        see(t, line: line)
-        let ok = t.label == words || XCTWaiter.wait(for: [expectation(for: NSPredicate(format: "label == %@", words), evaluatedWith: t)], timeout: 15) == .completed
-        XCTAssertTrue(ok, "the title is \(t.exists ? t.label : "gone"), not \(words)", line: line)
+        let wanted = app.staticTexts.matching(NSPredicate(format: "identifier == 'title' AND label == %@", words)).firstMatch
+        guard !wanted.comes(15) else { return }
+        let t = app.staticTexts["title"].firstMatch
+        XCTFail("the title is \((try? t.snapshot())?.label ?? "gone"), not \(words)", line: line)
     }
 
     func shot(_ name: String) {

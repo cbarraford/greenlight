@@ -809,19 +809,23 @@ def bootstrap_worktree(ws_path: str | Path = ".", force: bool = False) -> dict[s
 # ---- Per-worktree cloned Simulator management
 
 
-def _simctl_devices() -> list[dict[str, Any]]:
-    p = _run(["xcrun", "simctl", "list", "devices", "-j"], timeout=20)
+def _simctl_devices(device_set: str = "", *, available_only: bool = True) -> list[dict[str, Any]]:
+    argv = ["xcrun", "simctl", *(["--set", device_set] if device_set else []), "list", "devices", "-j"]
+    p = _run(argv, timeout=30 if device_set else 20)
     if p.returncode != 0:
         raise RuntimeError(f"simctl list devices failed: {(p.stderr or p.stdout).strip()[:300]}")
     try:
-        raw = json.loads(p.stdout).get("devices") or {}
+        parsed = json.loads(p.stdout)
     except ValueError as e:
         raise RuntimeError(f"simctl returned invalid JSON: {e}") from None
+    raw = parsed.get("devices") if isinstance(parsed, dict) else None
+    if not isinstance(raw, dict):
+        return []
     out: list[dict[str, Any]] = []
     for runtime, items in raw.items():
         if "iOS" not in str(runtime) or not isinstance(items, list):
             continue
-        out.extend({**d, "runtime": runtime} for d in items if isinstance(d, dict) and d.get("isAvailable", True))
+        out.extend({**d, "runtime": runtime} for d in items if isinstance(d, dict) and (not available_only or d.get("isAvailable", True)))
     return out
 
 
@@ -962,7 +966,8 @@ def cleanup_workspace(ws_path: str | Path, mac_host: str = "") -> dict[str, Any]
         p = _run(["xcrun", "simctl", "delete", udid], timeout=30)
         removed_sim = p.returncode == 0
     if sys.platform == "darwin":
-        _delete_clones(f"{SIM_PREFIX}{workspace_slug(root)}".__eq__)
+        sim_names = {f"{SIM_PREFIX}{workspace_slug(root)}", str((rec or {}).get("sim_name") or "")} - {""}
+        _delete_clones(sim_names.__contains__)
     dd = Path((rec or {}).get("derived_data") or derived_dir(root))
     if dd.is_dir():
         shutil.rmtree(dd, ignore_errors=True)
@@ -977,16 +982,13 @@ def _delete_clones(dead: Callable[[str], bool]) -> list[str]:
     """Delete the clones xcodebuild spread a simulator's tests over, for each simulator that's `dead`. It does so itself, unless it was killed."""
     clones = "xcrun", "simctl", "--set", "testing"  # Xcode keeps them apart from the other simulators
     removed: list[str] = []
-    try:
-        found = json.loads(_run([*clones, "list", "devices", "-j"], timeout=30).stdout)["devices"]
-    except (ValueError, KeyError, TypeError):
-        return removed
-    for dev in (d for devs in found.values() for d in devs):
-        name = str(dev.get("name") or "")
-        if name.startswith("Clone ") and dead(name.partition(" of ")[2]):
-            _run([*clones, "shutdown", str(dev["udid"])], timeout=20)
-            if _run([*clones, "delete", str(dev["udid"])], timeout=30).returncode == 0:
-                removed.append(name)
+    with contextlib.suppress(RuntimeError):
+        for dev in _simctl_devices("testing", available_only=False):
+            name, udid = str(dev.get("name") or ""), str(dev.get("udid") or "")
+            if udid and name.startswith("Clone ") and dead(name.partition(" of ")[2]):
+                _run([*clones, "shutdown", udid], timeout=20)
+                if _run([*clones, "delete", udid], timeout=30).returncode == 0:
+                    removed.append(name)
     return removed
 
 
@@ -994,15 +996,19 @@ def _prune_simctl_orphans(live_slugs: set[str]) -> list[str]:
     removed: list[str] = []
     if sys.platform != "darwin":
         return removed
+
+    def is_orphan(name: str) -> bool:
+        return name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs
+
     with contextlib.suppress(RuntimeError):
         for dev in _simctl_devices():
             name = str(dev.get("name") or "")
-            if name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs:
+            if is_orphan(name):
                 udid = str(dev["udid"])
                 _run(["xcrun", "simctl", "shutdown", udid], timeout=20)
                 if _run(["xcrun", "simctl", "delete", udid], timeout=30).returncode == 0:
                     removed.append(name)
-    return removed + _delete_clones(lambda name: name.startswith(SIM_PREFIX) and name[len(SIM_PREFIX):] not in live_slugs)
+    return removed + _delete_clones(is_orphan)
 
 
 def prune_orphans() -> dict[str, Any]:
@@ -1355,6 +1361,8 @@ def test_app(
     workers: int = 1,
 ) -> dict[str, Any]:
     """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
+    if workers < 1:
+        raise ValueError("--workers must be at least 1")
     extra = [
         *(["--scheme", scheme] if scheme else []),
         *(["--device", device] if device else []),

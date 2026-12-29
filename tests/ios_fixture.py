@@ -464,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host-worker", nargs=2, metavar=("NAME", "HOME"), help=argparse.SUPPRESS)
     ap.add_argument("--janitor", metavar="PROJECT", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.workers < 0:
+        ap.error("--workers must be >= 0")
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
