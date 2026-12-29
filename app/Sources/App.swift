@@ -1811,27 +1811,62 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             try? held.write(to: url, options: .atomic)
         }
     }
-    /// Wires the terminal pages' flow control, and restarts one that hangs while you're using the app. In the background macOS
-    /// may slow a page to a crawl, so silence there proves nothing. WebKit reloads a page whose process ended, and the
-    /// sessions live in tmux, so the tabs come back as they were.
+    /// Wires the terminal pages' flow control, and restarts one that hangs while you're using the app. In the background,
+    /// with the screen off, or while a window is hidden macOS may slow a page to a crawl, so silence there proves nothing.
+    /// WebKit reloads a page whose process ended, and the sessions live in tmux, so the tabs come back as they were.
     func watchTermPages() {
         termFeedBatcher.onPause = { [weak self] web, tid, on in
-            guard let self, let wid = self.termWins.first(where: { $0.value.contentView === web })?.key else { return }
-            let id = "\(wid):\(tid)"
-            if !self.termBridge.pause(id: id, on) { self.ptys[id]?.pause(on) }
+            self?.pauseTermPane(web: web, tid: tid, on: on)
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.termFeedBatcher.resetSilent()
+        }
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.didWakeNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.termFeedBatcher.resetSilent()
+            }
         }
         let every: TimeInterval = 5, ticks = 4
         let t = Timer(timeInterval: every, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, uitest || NSApp.isActive else { return }  // --uitest never takes the front
-                for web in self.termFeedBatcher.silent(ticks: ticks) {
-                    Diag.event("page_hang", ["page": Diag.page(web.url), "secs": every * Double(ticks)])
-                    if let pid = Diag.spiPid(web, "_webProcessIdentifier") { kill(pid, SIGKILL) } else { web.reload() }
-                }
+                self?.checkTermPageHangs(ticks: ticks, every: every)
             }
         }
         t.tolerance = 1
         RunLoop.main.add(t, forMode: .common)
+    }
+    func pauseTermPane(web: WKWebView, tid: Int, on: Bool) {
+        guard let wid = termId(web) else { return }
+        let id = "\(wid):\(tid)"
+        if !termBridge.pause(id: id, on) { ptys[id]?.pause(on) }
+    }
+    func checkTermPageHangs(
+        ticks: Int = 4,
+        every: TimeInterval = 5,
+        active: Bool? = nil,
+        screenOn: Bool? = nil,
+        isVisible: ((WKWebView) -> Bool)? = nil,
+        webPid: ((WKWebView) -> pid_t?)? = nil,
+        killPid: ((pid_t) -> Int32)? = nil,
+        reload: ((WKWebView) -> Void)? = nil
+    ) {
+        let isActive = active ?? (uitest || NSApp.isActive)  // --uitest never takes the front
+        let isOn = screenOn ?? (uitest || dashStream.isScreenOn)
+        let watching: [WKWebView]
+        if isActive && isOn {
+            let visible = isVisible ?? { [weak self] web in uitest || (self?.dashStream.isWebVisible(web) ?? false) }
+            watching = termWebs.filter(visible)
+        } else {
+            watching = []
+        }
+        for web in termFeedBatcher.silent(ticks: ticks, watching: watching) {
+            Diag.event("page_hang", ["page": Diag.page(web.url), "secs": every * Double(ticks)])
+            let pid = webPid.map { $0(web) } ?? Diag.spiPid(web, "_webProcessIdentifier")
+            let killFn = killPid ?? { kill($0, SIGKILL) }
+            if let pid, pid > 0, pid != getpid(), killFn(pid) == 0 { continue }
+            if let reload { reload(web) } else { web.reload() }
+        }
     }
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         let parts = id.split(separator: ":", maxSplits: 1)
@@ -2617,7 +2652,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
                     return
                 }
-                if let web { self.termFeedBatcher.flush(web: web) }
+                if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
                 self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
                 web?.terminalJS.exited(tid: tid, code: Int(code))
             }
@@ -2661,7 +2696,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 onExit: { [weak self, weak web] code in
                     cancelWd()
                     guard let self, !fellBack else { return }
-                    if let web { self.termFeedBatcher.flush(web: web) }
+                    if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
                     self.ptyCleanup[id] = nil; self.ptySize[id] = nil
                     if !gotPrompt && code != 0 {
@@ -2766,7 +2801,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
                 return
             }
-            if let web { self.termFeedBatcher.flush(web: web) }
+            if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
             if let muxSlot, !gotOutput, code != 0 {
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)

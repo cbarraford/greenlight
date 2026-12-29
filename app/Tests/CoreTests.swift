@@ -3689,8 +3689,11 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         pump(10) { code != nil }
         check("pty: a paused pane sends nothing, and all of it once it goes on", held == 0 && got.filter { $0 == 0x7A }.count == 300_000 && code == 0)
         stopped.start(cols: 80, rows: 24, cmd: "sleep 30"); stopped.pause(true); stopped.stop()
-        var dropped: Pty? = Pty(); dropped?.start(cols: 80, rows: 24, cmd: "exit 0"); dropped?.pause(true); dropped = nil
-        check("pty: a paused pane can be stopped or dropped", dropped == nil)
+        var droppedGot = 0
+        var dropped: Pty? = Pty(); dropped?.onOutput = { _ in droppedGot += 1 }
+        dropped?.start(cols: 80, rows: 24, cmd: "echo hi; exit 0"); dropped?.pause(true); dropped = nil
+        pump(0.15) { false }
+        check("pty: a paused pane can be stopped or dropped without crashing or spinning", dropped == nil && droppedGot == 0)
     }
 
     // 14. Fast terminal tab launch: direct Pty exec, SshMux socket/args, and paneLaunch (no outer login shells)

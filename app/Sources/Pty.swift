@@ -2,8 +2,8 @@ import Foundation
 
 /// A pseudo-terminal child process, for the Basement's terminal.
 final class Pty {
-    private(set) var pid: pid_t = 0, exe = ""  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
-    private var fd: Int32 = -1, src: DispatchSourceRead?, paused = false
+    private(set) var pid: pid_t = 0, exe = "", paused = false  // exe: what it runs (--uitest's state: never a real ssh in a fixture)
+    private var fd: Int32 = -1, src: DispatchSourceRead?
     private let writeQ = DispatchQueue(label: "greenlight.pty.write")
     private let readQ = DispatchQueue(label: "greenlight.pty.read", qos: .userInteractive)
     var onOutput: (Data) -> Void = { _ in }
@@ -53,7 +53,7 @@ final class Pty {
         let encodeBase64 = (onOutputBase64 != nil)
         let s = DispatchSource.makeReadSource(fileDescriptor: master, queue: readQ)
         s.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self else { s.cancel(); return }
             var combined = Data()
             var buf = [UInt8](repeating: 0, count: 16384)
             var eof = false
@@ -140,7 +140,7 @@ final class Pty {
         paused = on
         if on { src.suspend() } else { src.resume() }
     }
-    deinit { pause(false) }
+    deinit { src?.cancel(); pause(false) }
 
     func resize(cols: Int, rows: Int) {
         guard fd >= 0 else { return }

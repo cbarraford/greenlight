@@ -363,7 +363,9 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
     do {
         let web = WKWebView(frame: .zero)
         let batcher = TermFeedBatcher()
+        var clock: TimeInterval = 10.0
         var batches = [[(Int, String)]](), answers = [() -> Void](), pauses = [String]()
+        batcher.now = { clock }
         batcher.dispatch = { _, chunks, done in batches.append(chunks); answers.append(done) }
         batcher.onPause = { _, tid, on in pauses.append("\(tid)\(on ? "+" : "-")") }
         func answer() { if !answers.isEmpty { answers.removeFirst()() } }
@@ -373,19 +375,34 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let n = TermFeedBatcher.pauseB64Bytes / chunk.count + 1
         for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
         check("feed: a flood waits here, not in WebKit, and pauses only the pane that floods", batches.count == 1 && pauses == ["1+"])
-        while batches.count < 3 { answer() }
+        while batches.count < 3 && !answers.isEmpty { answer() }
         let stillPaused = pauses == ["1+"]
         while !answers.isEmpty { answer() }
         check("feed: each answer sends one more batch, all of it arrives, and the pane goes on once",
               stillPaused && batches.count == n + 1 && batches.dropFirst().allSatisfy { $0.count == 1 } && pauses == ["1+", "1-"])
 
-        batches = []
-        batcher.enqueue(web: web, tid: 1, b64: chunk)
-        batcher.enqueue(web: web, tid: 1, b64: "MQ==")
-        batcher.flush(web: web)
-        check("feed: flush sends the rest without waiting for the page", batches.count == 2 && batches[1][0].1 == "MQ==")
+        // Per-pane flush drains only the exiting pane without dumping or unpausing a flooding sibling
+        clock += 1; batches = []; pauses = []
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
+        batcher.flush(web: web, tid: 2)
+        let siblingIsolated = batches.count == 2 && batches[1].count == 1 && batches[1][0].0 == 2 && pauses == ["1+"]
+        while !answers.isEmpty { answer() }
+        check("feed: per-pane flush sends only the exiting pane and keeps a flooding sibling paused",
+              siblingIsolated && batches.count == n + 2 && pauses == ["1+", "1-"])
 
-        pauses = []
+        // Per-pane clear unpauses a closed paused pane while keeping siblings untouched
+        clock += 1; batches = []; pauses = []
+        batcher.enqueue(web: web, tid: 3, b64: "Mw==")
+        for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
+        batcher.clear(web: web, tid: 1)
+        let clearUnpaused = pauses == ["1+", "1-"]
+        while !answers.isEmpty { answer() }
+        check("feed: per-pane clear unpauses a closed paused pane", clearUnpaused && batches.count == 1)
+
+        clock += 1; pauses = []
+        batcher.enqueue(web: web, tid: 2, b64: "Mg==")
         for _ in 0..<n { batcher.enqueue(web: web, tid: 1, b64: chunk) }
         batcher.clear(web: web)
         let late = answers; answers = []; batches = []
@@ -395,10 +412,105 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         check("feed: a reload lets a paused pane go on, and an answer from before it counts for nothing",
               pauses == ["1+", "1-"] && batches.count == 1)
 
+        // Busy-page hang detection, idle-page hang detection, and silence reset when hidden/inactive
         let quiet = (0..<4).map { _ in batcher.silent(ticks: 3).count }
         while !answers.isEmpty { answer() }
-        let after = (0..<9).map { _ in let r = batcher.silent(ticks: 3).count; answer(); return r }
-        check("feed: a page that answers nothing is found, one that answers isn't", quiet == [0, 0, 0, 1] && after.allSatisfy { $0 == 0 })
+        batches = []
+        let idleQuiet = (0..<4).map { _ in batcher.silent(ticks: 3, watching: [web]).count }
+        let sentIdleProbe = batches.count == 1 && batches[0].isEmpty
+        while !answers.isEmpty { answer() }
+        let after = (0..<9).map { _ in let r = batcher.silent(ticks: 3, watching: [web]).count; answer(); return r }
+        // Hidden/inactive reset: 2 silent ticks, then hidden (watching: []) resets counter so return needs a full 3 ticks
+        _ = batcher.silent(ticks: 3, watching: [web])  // probes idle page (inFlight=1)
+        let beforeHide = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        let whileHidden = batcher.silent(ticks: 3, watching: []).count
+        let afterReturn = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        // A never-enqueued page (or one just cleared on reload) is still probed when passed in `watching`
+        let freshWeb = WKWebView(frame: .zero)
+        batches = []
+        let freshQuiet = (0..<3).map { _ in batcher.silent(ticks: 2, watching: [freshWeb]).count }
+        let freshProbed = batches.count == 1 && batches[0].isEmpty
+        check("feed: silent detects busy, idle and fresh hung pages and resets across hidden/inactive gaps",
+              quiet == [0, 0, 0, 1] && idleQuiet == [0, 0, 0, 1] && sentIdleProbe && after.allSatisfy { $0 == 0 }
+                && beforeHide == [0, 0] && whileHidden == 0 && afterReturn == [0, 0, 1]
+                && freshQuiet == [0, 0, 1] && freshProbed)
+    }
+
+    // 2c. Real WKWebView.callJSTermFeedBatch(_:done:) and App pauseTermPane / checkTermPageHangs wiring
+    MainActor.assumeIsolated {
+        func pump(_ secs: Double, until done: () -> Bool) {
+            let end = Date() + secs
+            while !done(), Date() < end { RunLoop.main.run(until: Date() + 0.02) }
+        }
+        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        web.loadHTMLString("<!doctype html><script>window.got=[];window.term={feed:(t,d)=>got.push([t,d]),feedBatch:b=>got.push(...b)};window.ready=1;</script>", baseURL: nil)
+        var loaded = false
+        pump(5) {
+            if !loaded { web.evaluateJavaScript("window.ready") { v, _ in if (v as? Int) == 1 { loaded = true } } }
+            return loaded
+        }
+        var doneCount = 0
+        web.callJSTermFeedBatch([]) { doneCount += 1 }
+        web.callJSTermFeedBatch([(1, "!!!not-base64!!!")]) { doneCount += 1 }
+        web.callJSTermFeedBatch([(1, "MQ==")]) { doneCount += 1 }
+        web.callJSTermFeedBatch([(2, "Mg=="), (3, "Mw==")]) { doneCount += 1 }
+        pump(5) { doneCount == 4 }
+        var gotJSON: String?
+        web.evaluateJavaScript("JSON.stringify(window.got)") { v, _ in gotJSON = v as? String }
+        pump(5) { gotJSON != nil }
+        check("feed: real callJSTermFeedBatch always invokes done (including empty/invalid probes) and delivers valid chunks",
+              loaded && doneCount == 4 && gotJSON == #"[[1,"MQ=="],[2,"Mg=="],[3,"Mw=="]]"#)
+
+        // Production App wiring: onPause routes to termBridge first, falls back to local Pty; checkTermPageHangs gates and falls back to reload
+        let app = App()
+        var bridgeMsgs = [[String: Any]]()
+        app.termBridge.registerReadyBridgeForTesting(host: "local", primaryHost: "local") { bridgeMsgs.append($0) }
+        _ = app.termBridge.open(id: "7:1", host: "local", session: "mc-p1", cwd: "/tmp", cols: 80, rows: 24, run: "", from: "",
+                                hooks: TermBridgePool.PaneHooks(onOpened: { _ in }, onOutput: { _, _ in }, onExit: { _ in }))
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [], backing: .buffered, defer: false)
+        win.contentView = web
+        app.termWins[7] = win
+        let localPty = Pty(); localPty.start(cols: 80, rows: 24, cmd: "sleep 30")
+        app.ptys["7:2"] = localPty
+        bridgeMsgs = []
+        app.pauseTermPane(web: web, tid: 1, on: true)
+        app.pauseTermPane(web: web, tid: 1, on: false)
+        app.pauseTermPane(web: web, tid: 2, on: true)
+        let localPausedOn = localPty.paused
+        app.pauseTermPane(web: web, tid: 2, on: false)
+        let localPausedOff = !localPty.paused
+        localPty.stop()
+        app.termBridge.stopAll()
+        let bridgePausedOk = bridgeMsgs.count == 2
+            && bridgeMsgs[0]["op"] as? String == "pause" && bridgeMsgs[0]["id"] as? String == "7:1" && bridgeMsgs[0]["on"] as? Bool == true
+            && bridgeMsgs[1]["op"] as? String == "pause" && bridgeMsgs[1]["id"] as? String == "7:1" && bridgeMsgs[1]["on"] as? Bool == false
+
+        var probes = 0, killed = [pid_t](), reloaded = 0
+        app.termFeedBatcher.dispatch = { _, _, _ in probes += 1 }
+        // Inactive / screen off / hidden window must neither probe nor restart
+        app.checkTermPageHangs(ticks: 2, active: false, screenOn: true, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        app.checkTermPageHangs(ticks: 2, active: true, screenOn: false, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in false }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        let gatedQuiet = probes == 0 && killed.isEmpty && reloaded == 0
+        // Visible hung page: valid PID + kill==0 kills without reload
+        for _ in 0..<3 {
+            app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        }
+        let killedOk = killed == [4242] && reloaded == 0
+        // Failed kill (-1) or self-PID falls back to web.reload() and never kills self
+        killed = []
+        for _ in 0..<2 {
+            app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in true }, webPid: { _ in 4242 }, killPid: { killed.append($0); return -1 }, reload: { _ in reloaded += 1 })
+        }
+        let failedKillReloaded = killed == [4242] && reloaded == 1
+        killed = []
+        for _ in 0..<2 {
+            app.checkTermPageHangs(ticks: 2, active: true, screenOn: true, isVisible: { _ in true }, webPid: { _ in getpid() }, killPid: { killed.append($0); return 0 }, reload: { _ in reloaded += 1 })
+        }
+        let selfPidBlocked = killed.isEmpty && reloaded == 2
+        app.termFeedBatcher.clear(web: web)
+        check("feed: App pauseTermPane routes bridge vs Pty and checkTermPageHangs gates visibility and falls back to reload",
+              bridgePausedOk && localPausedOn && localPausedOff && gatedQuiet && killedOk && failedKillReloaded && selfPidBlocked)
     }
 
     // 3. SshMux.rpcArgs shape for ControlMaster RPC reuse
@@ -1272,10 +1384,17 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
             && sentMsgs[2]["op"] as? String == "warm"
             && sentMsgs[2]["cwd"] as? String == "/w/repo"
             && sentMsgs[2]["from"] as? String == "mc-prev"
+        let pauseOn = pool.pause(id: "0:1", true)
+        let pauseOff = pool.pause(id: "0:1", false)
+        let pauseMissing = !pool.pause(id: "0:99", true)
+        let pauseSentOk = pauseOn && pauseOff && pauseMissing && sentMsgs.count == 5
+            && sentMsgs[3]["op"] as? String == "pause" && sentMsgs[3]["id"] as? String == "0:1" && sentMsgs[3]["on"] as? Bool == true
+            && sentMsgs[4]["op"] as? String == "pause" && sentMsgs[4]["id"] as? String == "0:1" && sentMsgs[4]["on"] as? Bool == false
         pool.stopAll()
-        check("perf: TermBridgePool primes warm shell on ready for local/primary and immediately replenishes after open()",
+        let pauseClosed = !pool.pause(id: "0:1", true)
+        check("perf: TermBridgePool primes warm shell on ready for local/primary, replenishes after open(), and routes pause()",
               readyLocal?["op"] == "warm" && readyPrimary?["op"] == "warm" && readyOther == nil
-                && primedOnReady && replenishedAfterOpen)
+                && primedOnReady && replenishedAfterOpen && pauseSentOk && pauseClosed)
 
         // 14i. Diag screen-off hang suppression & 200-entry in-memory js_error ring buffer
         let hangFilterOk =

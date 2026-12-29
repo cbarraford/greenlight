@@ -1137,6 +1137,24 @@ class TermBridge:
         if fresh_mark:
             self.fresh_mark = fresh_mark
 
+    def _handle_turn(self, msg: dict[str, Any]) -> None:
+        req_id = sanitize_text(msg.get("id"))
+        session = valid_session(msg.get("session"))
+        if not req_id:
+            return
+        if not session:
+            self.send({"e": "turn", "id": req_id, "result": {"error": "invalid_session"}})
+        elif getattr(self, "_bg_thread", None) is not None:
+            self._bg_jobs.put(("turn", (req_id, session)))
+        else:
+            self.send({"e": "turn", "id": req_id, "result": self._run_turn(session)})
+
+    def _handle_metrics(self) -> None:
+        if getattr(self, "_bg_thread", None) is not None:
+            self._bg_jobs.put(("metrics", None))
+        else:
+            self.send({"e": "metrics", "metrics": host_metrics.collect()})
+
     def _handle_message(self, msg: dict[str, Any]) -> None:
         op = msg.get("op")
         if op == "open":
@@ -1152,24 +1170,13 @@ class TermBridge:
         elif op == "warm":
             self.pool.warm(self._pane_dir(msg))
         elif op == "turn":
-            req_id = sanitize_text(msg.get("id"))
-            session = valid_session(msg.get("session"))
-            if req_id:
-                if not session:
-                    self.send({"e": "turn", "id": req_id, "result": {"error": "invalid_session"}})
-                elif getattr(self, "_bg_thread", None) is not None:
-                    self._bg_jobs.put(("turn", (req_id, session)))
-                else:
-                    self.send({"e": "turn", "id": req_id, "result": self._run_turn(session)})
+            self._handle_turn(msg)
         elif op == "kill":
             self._handle_kill(msg)
         elif op == "config":
             self._handle_config(msg)
         elif op == "metrics":
-            if getattr(self, "_bg_thread", None) is not None:
-                self._bg_jobs.put(("metrics", None))
-            else:
-                self.send({"e": "metrics", "metrics": host_metrics.collect()})
+            self._handle_metrics()
         elif op == "ping":
             self.pool.wait_pending_kills(timeout=2.0)
             self.send({"e": "pong"})
