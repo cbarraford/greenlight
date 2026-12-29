@@ -461,7 +461,7 @@ def test_removing_a_phone_leaves_another_phones_work(srv, chief):  # noqa: F811
 def test_removing_a_phone_stops_the_answer_chief_acts_on(srv, chief):  # noqa: F811
     q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
     send(srv, lost, listed(srv, lost)[0], "please wait")
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     settled(srv, kept, "running")
     assert phone_chief.worker() == rec_of(q["id"])["device"] == device_of(lost)
     phone_api.revoke(device_of(lost))
@@ -521,7 +521,7 @@ def relayed(q, secs=20):
     end = time.monotonic() + secs
     while rec_of(q["id"])["chief"] != {"state": "sent"}:
         assert time.monotonic() < end, "never handed over"
-        phone_chief.relay(phone_api._paired())
+        phone_chief.relay(phone_api._paired_lock)
         time.sleep(0.05)
 
 
@@ -548,7 +548,7 @@ def test_an_answer_from_a_phone_since_taken_off_goes_nowhere(srv, chief):  # noq
     send(srv, lost, listed(srv, lost)[0], "Only the lint job")
     assert rec_of(q["id"])["chief"] == {"state": "waiting"} and listed(srv, kept) == []
     phone_api.revoke(rec_of(q["id"])["device"])
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert messages(srv, kept) == [] and heard(chief) == []
     assert rec_of(q["id"])["answer"] is None and "chief" not in rec_of(q["id"])
     [shown] = listed(srv, kept)  # and the question is open again
@@ -560,7 +560,7 @@ def test_an_answer_waits_for_chief_to_be_free(srv, chief):  # noqa: F811
     say(srv, token, "please wait", "message-1")
     settled(srv, token, "running")
     send(srv, token, listed(srv, token)[0], "Only the lint job")
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert rec_of(q["id"])["chief"] == {"state": "waiting"} and len(messages(srv, token)) == 1
     (chief / "go").touch()
     settled(srv, token)
@@ -573,7 +573,7 @@ def test_an_answer_waits_for_an_open_approval(srv, chief, monkeypatch):  # noqa:
     say(srv, token, "add a task", "message-1")
     m = settled(srv, token)
     send(srv, token, listed(srv, token)[0], "Only the lint job")
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert len(messages(srv, token)) == 1 and rec_of(q["id"])["chief"] == {"state": "waiting"}
     with monkeypatch.context() as c:  # one nobody gave for an hour can't be given any more
         c.setattr(phone_chief, "APPROVAL_TTL", 0)
@@ -590,9 +590,9 @@ def test_an_answer_no_model_could_take_is_tried_again(srv, chief, monkeypatch): 
     limits = phone_chief.folder().parent / "provider-limits.json"
     until = time.time() + 3600
     limits.write_text(json.dumps({h: {"until": until, "at": time.time()} for h in ("claude", "codex", "agy", "opencode", "pi", "gemini")}))
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert "usage limits" in settled(srv, token, "failed")["reply"]["text"]
-    phone_chief.relay(phone_api._paired())  # not at once
+    phone_chief.relay(phone_api._paired_lock)  # not at once
     assert rec_of(q["id"])["chief"] == {"state": "waiting"} and len(messages(srv, token)) == 1 and heard(chief) == []
     limits.unlink()
     monkeypatch.setattr(phone_chief, "ANSWER_RETRY", 0)
@@ -608,9 +608,9 @@ def test_an_answer_its_model_refused_is_tried_again_with_what_you_denied(srv, ch
     decide(srv, token, "denial-1", m["id"], [m["reply"]["approvals"][0]["id"]], False)
     send(srv, token, listed(srv, token)[0], "Only the lint job")
     (chief / "limit").touch()
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     settled(srv, token, "failed")
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert rec_of(q["id"])["chief"] == {"state": "waiting"} and len(messages(srv, token)) == 2
     unlimited(chief)
     monkeypatch.setattr(phone_chief, "ANSWER_RETRY", 0)
@@ -630,10 +630,10 @@ def test_starting_over_keeps_an_answer_no_model_took_but_not_what_you_denied(srv
     decide(srv, token, "denial-1", m["id"], [m["reply"]["approvals"][0]["id"]], False)
     send(srv, token, listed(srv, token)[0], "Only the lint job")
     (chief / "limit").touch()
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     settled(srv, token, "failed")
     assert phone_chief.clear() == {"did": "cleared"} and messages(srv, token) == []
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert rec_of(q["id"])["chief"] == {"state": "waiting"}
     settled(srv, token, "failed")
     unlimited(chief)
@@ -664,10 +664,10 @@ def test_a_stop_that_comes_too_late_leaves_the_next_answer_alone(srv, chief):  #
     q, token = ask(), paired(srv)
     send(srv, token, listed(srv, token)[0], "Only the lint job")
     (chief / "limit").touch()
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     settled(srv, token, "failed")
     assert phone_chief.stop() == {"did": "stopped"}
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     assert rec_of(q["id"])["chief"] == {"state": "waiting"}
 
 
@@ -698,7 +698,7 @@ def test_each_try_waits_longer(srv, chief, monkeypatch):  # noqa: F811
 def test_an_answer_you_stopped_is_not_tried_again(srv, chief):  # noqa: F811
     q, token = ask(), paired(srv)
     send(srv, token, listed(srv, token)[0], "Only the lint job")
-    phone_chief.relay(phone_api._paired())
+    phone_chief.relay(phone_api._paired_lock)
     phone_chief.stop()
     relayed(q)
     assert len(messages(srv, token)) == 1
@@ -721,7 +721,7 @@ def test_an_answer_that_could_not_reach_chief_is_tried_again(srv, chief, monkeyp
     with monkeypatch.context() as m:
         m.setattr(phone_chief, "CHAT", chief / "missing.py")
         with pytest.raises(OSError):
-            phone_chief.relay(phone_api._paired())
+            phone_chief.relay(phone_api._paired_lock)
     assert messages(srv, token) == [] and rec_of(q["id"])["chief"] == {"state": "waiting"}
     relayed(q)
     assert settled(srv, token)["kind"] == "answer"
@@ -776,6 +776,7 @@ def test_an_answer_for_chief_leaves_every_screen_once(srv, chief, home, monkeypa
 
 
 def test_relay_reads_pairing_after_loading_decisions(srv, chief):  # noqa: F811
+    import contextlib
     q, token = ask(), paired(srv)
     send(srv, token, listed(srv, token)[0], "Only the lint job")
     order: list[str] = []
@@ -785,9 +786,11 @@ def test_relay_reads_pairing_after_loading_decisions(srv, chief):  # noqa: F811
         order.append("decisions")
         return real_load()
 
+    @contextlib.contextmanager
     def tracked_paired():
         order.append("paired")
-        return phone_api._paired()
+        with phone_api._paired_lock() as ids:
+            yield ids
 
     decisions.load = tracked_load
     try:
@@ -801,10 +804,10 @@ def test_relay_reads_pairing_after_loading_decisions(srv, chief):  # noqa: F811
 def test_revoking_after_dispatch_does_not_reopen_already_delivered_answer(srv, chief):  # noqa: F811
     q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
     send(srv, lost, listed(srv, lost)[0], "Only the lint job")
-    phone_chief.relay(phone_api._paired)
+    phone_chief.relay(phone_api._paired_lock)
     settled(srv, kept)  # Chief took and finished the answer
     phone_api.revoke(device_of(lost))
-    phone_chief.relay(phone_api._paired)
+    phone_chief.relay(phone_api._paired_lock)
     rec = rec_of(q["id"])
     assert rec["answer"] == "Only the lint job" and rec["chief"] == {"state": "sent"}
 
@@ -812,7 +815,7 @@ def test_revoking_after_dispatch_does_not_reopen_already_delivered_answer(srv, c
 def test_worker_falls_back_to_decision_device_for_legacy_answer(srv, chief):  # noqa: F811
     _, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
     send(srv, lost, listed(srv, lost)[0], "please wait")
-    phone_chief.relay(phone_api._paired)
+    phone_chief.relay(phone_api._paired_lock)
     settled(srv, kept, "running")
     with phone_chief._thread() as doc:
         doc["messages"][-1].pop("by", None)  # simulate turn started before `by` existed
@@ -875,8 +878,8 @@ def test_relay_skips_dispatch_when_revoked_after_heard_check(srv, chief, monkeyp
     dev = device_of(lost)
     real_heard = phone_chief._heard
 
-    def revoke_after_heard(mid):
-        res = real_heard(mid)
+    def revoke_after_heard(mid, **kw):
+        res = real_heard(mid, **kw)
         phone_api.revoke(dev)
         assert phone_api._let_go()
         return res
@@ -1050,3 +1053,88 @@ def test_stop_turn_cancelled_and_failure_propagation(srv, chief, monkeypatch):  
         m.setattr(phone_chief, "_alive", lambda _t: True)
         m.setattr(phone_chief, "_quick", lambda _cmd: next(quick_results))
         assert phone_chief.stop(only="dev1")["did"] == "failed" and phone_chief.worker() == "dev1"
+
+
+def test_reopen_clears_retirement_attention_and_head_and_emits_outbox(srv, chief, home):  # noqa: F811
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    with decisions.book() as recs:
+        recs[0]["attention"] = {"sent": 100}
+        recs[0]["answered_head"] = "deadbeef"
+    assert send(srv, lost, listed(srv, lost)[0], "Only the lint job").code == 200
+    assert rec_of(q["id"]).get("retired") is True
+    phone_api.revoke(device_of(lost))
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "retired" not in rec and "answered_head" not in rec and "chief" not in rec
+    assert rec["attention"] is None and rec.get("attention_gen") == 1
+    box = [json.loads(line) for line in (home / "outbox.jsonl").read_text().splitlines()]
+    reopens = [e for e in box if e.get("record") == q["id"] and "reopen" in e]
+    assert len(reopens) == 1 and reopens[0]["revoked"] is True and reopens[0]["question"] == q["question"]
+    # Answering the reopened question again retires it anew on the outbox
+    assert send(srv, kept, listed(srv, kept)[0], "Second answer").code == 200
+    box2 = [json.loads(line) for line in (home / "outbox.jsonl").read_text().splitlines()]
+    retires = [e for e in box2 if e.get("resolve_record") == q["id"]]
+    assert [e["answered"] for e in retires] == ["Only the lint job", "Second answer"]
+
+
+def test_manual_stop_racing_before_let_go_still_reopens_revoked_untaken_answer(srv, chief):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    phone_api.revoke(device_of(lost))
+    # Another paired phone taps Stop before _let_go() runs
+    assert call(srv, "POST", "/v1/chief/stop", {}, token=kept).code == 200
+    settled(srv, kept, "failed")
+    assert phone_api._let_go()
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec
+
+
+def test_manual_stop_just_before_revoke_still_reopens_untaken_answer(srv, chief):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    assert call(srv, "POST", "/v1/chief/stop", {}, token=kept).code == 200
+    phone_api.revoke(device_of(lost))
+    settled(srv, kept, "failed")
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec
+
+
+def test_direct_send_and_decide_paused_in_tidied_are_refused_after_revoke(srv, chief, monkeypatch):  # noqa: F811
+    # 1. Direct send paused in _tidied() while revoke runs -> 401 and no turn starts
+    token = paired(srv, "Lost")
+    dev = device_of(token)
+    real_tidied = phone_chief._tidied
+
+    def revoke_during_tidied():
+        real_tidied()
+        assert phone_api.main(["revoke", dev]) == 0
+
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_tidied", revoke_during_tidied)
+        r = say(srv, token, "hello after revoke", "msg-paused-1")
+    assert r.code == 401 and heard(chief) == [] and phone_chief.worker() is None
+
+    # 2. Direct decide(allow=True) paused in _tidied() while revoke runs -> 401 and approval not executed
+    token2, kept = paired(srv, "Lost2"), paired(srv, "Kept")
+    dev2 = device_of(token2)
+    say(srv, token2, "add a task", "msg-ask-1")
+    m_asked = settled(srv, token2)
+    aid = m_asked["reply"]["approvals"][0]["id"]
+    before_heard = len(heard(chief))
+
+    def revoke2_during_tidied():
+        real_tidied()
+        assert phone_api.main(["revoke", dev2]) == 0
+
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_tidied", revoke2_during_tidied)
+        r2 = decide(srv, token2, "approve-paused-1", m_asked["id"], [aid], True)
+    assert r2.code == 401 and len(heard(chief)) == before_heard and messages(srv, kept)[-1].get("decided") is None

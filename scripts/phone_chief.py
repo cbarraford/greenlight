@@ -342,32 +342,25 @@ def _asking(doc: dict[str, Any]) -> bool:
         return False
 
 
-@contextlib.contextmanager
-def _paired_view(paired: Container[str] | Callable[[], Any]) -> Iterator[Container[str]]:
-    val = paired() if callable(paired) else paired
-    if isinstance(val, contextlib.AbstractContextManager):
-        with val as active:
-            yield active
-    else:
-        yield val
+PairedLock = Callable[[], contextlib.AbstractContextManager[Container[str]]]
 
 
 @contextlib.contextmanager
-def _authorized_thread(by: str, paired: Container[str] | Callable[[], Any] | None) -> Iterator[tuple[dict[str, Any], bool]]:
+def _authorized_thread(by: str, paired: PairedLock | None) -> Iterator[tuple[dict[str, Any], bool]]:
     """Take phone.lock (SH) -> thread.lock (EX), verify `by` is paired, then release phone.lock while holding thread.lock."""
     if paired is None:
         with _thread() as doc:
             yield doc, True
         return
     with contextlib.ExitStack() as thread_stack:
-        with _paired_view(paired) as active:
+        with paired() as active:
             doc = thread_stack.enter_context(_thread())
             ok = by in active
         yield doc, ok
 
 
 def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None, by: str = "",
-         paired: Container[str] | Callable[[], Any] | None = None) -> dict[str, Any]:
+         paired: PairedLock | None = None) -> dict[str, Any]:
     """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent;
     "revoked": `by` was unpaired before Chief could take it. `by`: the phone it's from, when `mid` doesn't start with it."""
     _tidied()
@@ -381,13 +374,15 @@ def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str |
         return _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})}, body if body is not None else text, [])
 
 
-def decide(mid: str, asked: str, ids: list[str], yes: bool) -> dict[str, Any]:
+def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
     """Allow or deny what Chief was refused in its reply to `asked`: exactly the calls the phone showed, once, for one more turn."""
     if yes:
         _tidied()
-    with _thread() as doc:
+    with _authorized_thread(by, paired) as (doc, ok):
         if mid in doc["ids"]:
             return {"did": "sent"}
+        if not ok:
+            return {"did": "revoked"}
         m = doc["messages"][-1] if doc["messages"] else {}
         items = [i for i in (m.get("reply") or {}).get("approvals") or [] if not i["held"]]
         if m.get("id") != asked or m.get("decided") or not items or sorted(ids) != sorted(i["id"] for i in items):
@@ -431,6 +426,7 @@ def _worker(doc: dict[str, Any]) -> str | None:
         return str(by)
     if m["kind"] != "answer":
         return str(m["id"]).partition(":")[0]
+    # Fallback only for an in-flight answer turn started before `by` was recorded on thread messages.
     for r in decisions.load():
         if f"answer-{r.get('id')}-{r.get('answered_ns')}" == m["id"] and r.get("device"):
             return str(r["device"])
@@ -485,9 +481,27 @@ def _stop_turn(tid: str) -> bool:
     return _quick("stop")  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
 
 
-def stop(of: tuple[str, ...] = (), *, only: str | None = None) -> dict[str, Any]:
+@contextlib.contextmanager
+def _stop_thread(by: str, paired: PairedLock | None) -> Iterator[tuple[dict[str, Any], bool, bool]]:
+    """Acquire phone.lock (SH) -> thread.lock (EX) when `paired` is given; yield (doc, caller_ok, worker_paired)."""
+    if paired is None:
+        with _thread() as doc:
+            yield doc, True, True
+        return
+    with contextlib.ExitStack() as thread_stack:
+        with paired() as active:
+            doc = thread_stack.enter_context(_thread())
+            caller_ok = not by or by in active
+            w = _worker(doc)
+            worker_paired = w is None or w in active
+        yield doc, caller_ok, worker_paired
+
+
+def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
     """Stop the last message's reply. `of`: only if that message goes by one of these ids. `only`: just what this phone started."""
-    with _thread() as doc:  # held throughout, or this could stop a turn that started meanwhile
+    with _stop_thread(by, paired) as (doc, caller_ok, worker_paired):  # held throughout, or this could stop a turn that started meanwhile
+        if not caller_ok:
+            return {"did": "revoked"}
         if of and (not doc["messages"] or doc["messages"][-1]["id"] not in of):
             return {"did": "stopped"}
         if only is not None and _worker(doc) != only:
@@ -498,17 +512,19 @@ def stop(of: tuple[str, ...] = (), *, only: str | None = None) -> dict[str, Any]
             running = bool(m.get("turn") and not m.get("reply"))
             if running and not _stop_turn(m["turn"]):
                 return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
-            if only is not None:
+            if only is not None or (running and not worker_paired):
                 m["stopped"] = "revoked"  # untaken answers from a revoked phone reopen instead of closing
             elif running and m.get("stopped") != "revoked":
                 m["stopped"] = True  # relay doesn't try this one again
     return {"did": "stopped"}
 
 
-def clear() -> dict[str, Any]:
+def clear(*, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
     """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
     _tidied()
-    with _thread() as doc:
+    with _authorized_thread(by, paired) as (doc, ok):
+        if not ok:
+            return {"did": "revoked"}
         if _running(doc):  # its log goes, and with it whether a model has the answer it carries
             return dict(BUSY)
         if not _quick("new"):
@@ -522,36 +538,52 @@ def clear() -> dict[str, Any]:
 
 # ---- answers Chief acts on
 
-def _heard(mid: str) -> bool | None:
+def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None) -> bool | None:
     """Whether an answer sent before got to a model. None: not known yet. One that didn't is forgotten, to be sent again."""
+    check_stopped_revoked = False
     with _thread() as doc:
         m: dict[str, Any] = next((m for m in doc["messages"] if m["id"] == mid), {})
         if not m.get("turn"):
             return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
         r = m.get("reply") or read_turn(m["turn"])
-        if r["took"] or m.get("stopped") is True:
-            _tries.pop(mid, None)
-            return True
         if r["state"] == "running":
             return None
-        if m.get("stopped") == "revoked":
+        if r["took"]:
+            _tries.pop(mid, None)
+            return True
+        if m.get("stopped") is True:
+            if paired is None or not by:
+                _tries.pop(mid, None)
+                return True
+            check_stopped_revoked = True
+        elif m.get("stopped") == "revoked":
             _tries.pop(mid, None)
             _forget(doc, mid)
             return False
-        if time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
+        elif time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
             return None
-        _tries[mid] = _tries.get(mid, 0) + 1
-        _forget(doc, mid)
-        return False
+        else:
+            _tries[mid] = _tries.get(mid, 0) + 1
+            _forget(doc, mid)
+            return False
+    if check_stopped_revoked and paired is not None:
+        with _authorized_thread(by, paired) as (doc, ok):
+            m = next((m for m in doc["messages"] if m["id"] == mid), {})
+            if not m.get("turn"):
+                return mid in doc["ids"]
+            r = m.get("reply") or read_turn(m["turn"])
+            if r["state"] == "running":
+                return None
+            if r["took"] or ok:
+                _tries.pop(mid, None)
+                return True
+            _tries.pop(mid, None)
+            _forget(doc, mid)
+            return False
+    return True
 
 
-def _reopen(x: dict[str, Any]) -> None:
-    x.update(answer=None, answered=None, answer_via=None, choice=None)
-    for k in ("answered_ns", "chief", "device", "picked"):
-        x.pop(k, None)
-
-
-def relay(paired: Container[str] | Callable[[], Any]) -> None:
+def relay(paired: PairedLock) -> None:
     """Hand Chief the oldest answer a phone gave that no tick carries out (decisions.land), and mark it once a model has it. One from
     a phone that is no longer paired goes nowhere: its question is open again, unless Chief already heard it."""
     waiting = [r for r in decisions.load() if (r.get("chief") or {}).get("state") == "waiting"]
@@ -562,21 +594,27 @@ def relay(paired: Container[str] | Callable[[], Any]) -> None:
     reopen = False
     if live:
         mid = f"answer-{r['id']}-{r['answered_ns']}"
-        heard = _heard(mid)
+        by = str(r.get("device") or "")
+        heard = _heard(mid, by=by, paired=paired)
         if heard is None:
             return
         if heard is False:
             body = f"{decisions.REPLY['notification']}{r['question']}\")\n{r['answer']}"
-            did = send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=str(r.get("device") or ""), paired=paired)["did"]
+            did = send(mid, r["answer"], kind="answer", about=r["question"], body=body, by=by, paired=paired)["did"]
             if did == "failed":
                 raise OSError("Chief couldn't be started")
             if did != "revoked":
                 return
             reopen = True
+    reopened: dict[str, Any] | None = None
     with decisions.book() as recs:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
                 if reopen:
-                    _reopen(x)
+                    was_retired = decisions.undo_answer(x)
+                    if was_retired or x.get("via") == "ping":
+                        reopened = dict(x)
                 else:
                     x["chief"] = {"state": "sent"}
+    if reopened is not None:
+        decisions.emit_revoked_reopen(reopened)

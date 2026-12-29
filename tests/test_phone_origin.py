@@ -31,6 +31,7 @@ def phone(gl_home, monkeypatch):
     "gh pr create --title x --body y", "gh pr create --title=x --body '- one thing' --draft", "glab mr create -t x -d y --yes", "gh run rerun 5 | head -3", "glab issue note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
     "gh pr list --search merge", f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", f"python3 {S}/dash.py run fix-merge-conflicts",
     f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'", f"python3 {S}/dash.py run merge-fix 'carry on'",
+    # Stricter phone read policy moves `/tmp/x` and `--jq` to test_the_phone_may_not_read_past_chiefs_folders; keep literal `$` and `{}` cases here
     "echo 'foo$'", f"python3 {S}/dash.py run merge-held 'carry on'", f"python3 {S}/dash.py run foo 'Merge the main branch in and fix the conflicts'", r"echo '${x:=1} $[1]'",
     r'gh pr comment 5 --body "a \\ b"', "gh pr comment 5 --body '{a: .b}'", "gh pr comment 5 --body 'costs 5$'",
 ])
@@ -234,6 +235,10 @@ def test_what_could_print_a_secret_is_asked_about(phone):
                 "! grep -R x /w", "if grep -R x /w; then echo hi; fi",
                 f"cat {phone}/*", f"cat {phone}/web{{-,}}terminal.token",
                 f"cd {phone} && grep -r x", f"cd {phone}/auto && cat ../x.token", f"cd {phone}/auto && cat up/x.token", f"cd {phone}/auto; cd ..; cat x.token",
+                "cd turns | grep -r token ..", "cd nosuch ; grep -r token ..", "cd nosuch || grep -r token ..",
+                "true || cd turns && grep -r token ..", "cd nosuch && echo ok || grep -r token ..",
+                "sort --files0-from=list", "wc --files0-from=list", r"printf '../web-terminal.%s\0' token | sort --files0-from=-",
+                "tar --files-from=list",
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
                 "printf '../web-terminal.%s' token | xargs head", "printf '../web-terminal.%s' token | /usr/bin/xargs head",
                 "printf '../web-terminal.%s' token | timeout 5 xargs head", "printf '../web-terminal.%s' token | env xargs head",
@@ -281,6 +286,45 @@ def test_hook_cli_fails_closed_on_bad_input(phone):
     assert r.returncode == 0
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
     assert chief_perms.hook({"tool_name": "Bash", "tool_input": "not-a-dict"}) is None
+
+
+def test_hook_bounds_repeated_walks_budget_and_deadline(phone, monkeypatch):
+    import time
+    chat = phone / "chat"
+    chat.mkdir()
+    verify = phone / "verify"
+    verify.mkdir()
+    for i in range(40):
+        (verify / f"f{i}").touch()
+    # 1. Excessive word count fails closed fast (no 10 s timeout bypass)
+    huge_cmd = "grep -rh x " + "../verify " * 350 + ".."
+    t0 = time.monotonic()
+    res = chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": huge_cmd}, "cwd": str(chat)})
+    assert res == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+    assert time.monotonic() - t0 < 1.0
+    assert not phone_origin.free("gh pr view 5 | " + huge_cmd, str(chat))
+    # 2. Shared walk budget across distinct subtrees fails closed for both may_tell and free
+    d1, d2 = phone / "d1", phone / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    for d in (d1, d2):
+        for i in range(6):
+            (d / f"a{i}").touch()
+    with monkeypatch.context() as m:
+        m.setattr(phone_origin, "WALK_BUDGET", 8)
+        assert phone_origin.may_tell(f"grep -r x {d1} {d2}", str(chat))
+        assert not phone_origin.free(f"gh pr view 5; grep -r x {d1} {d2}", str(chat))
+        # Repeated path hits cache and stays within budget
+        assert not phone_origin.may_tell(f"grep -r x {d1} {d1} {d1}", str(chat))
+    # 3. Internal deadline expiry fails closed for both may_tell and free
+    with monkeypatch.context() as m:
+        m.setattr(phone_origin, "HOOK_DEADLINE_SECS", 0.0)
+        assert phone_origin.may_tell(f"grep -r x {d1}", str(chat))
+        assert not phone_origin.free(f"gh pr view 5; grep -r x {d1}", str(chat))
+    # 4. Command length cap fails closed
+    long_cmd = "echo " + "a" * (phone_origin.HOOK_CMD_MAX + 1)
+    assert phone_origin.may_tell(long_cmd, str(chat))
+    assert not phone_origin.free("gh pr view 5 | " + long_cmd, str(chat))
 
 
 def test_a_link_out_of_a_workspace_is_not_followed(phone, tmp_path_factory):

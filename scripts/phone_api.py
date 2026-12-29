@@ -181,6 +181,13 @@ def allow(device: str) -> bool:
 
 
 @contextlib.contextmanager
+def _active_paired_lock() -> Iterator[set[str]]:
+    """Currently active paired phone ids (excluding historical `was` ids) while holding phone.lock (SH)."""
+    with _devices() as doc:
+        yield {str(d["id"]) for d in doc["devices"] if not d.get("pending")}
+
+
+@contextlib.contextmanager
 def _paired_lock() -> Iterator[set[str]]:
     """Paired phone ids while holding phone.lock (SH), so relay can take thread.lock before releasing it."""
     with _devices() as doc:
@@ -540,12 +547,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with diag.span("phone", op=f"chief_{op}", name_h=diag.h(device)) as sp:
             mid = f"{device}:{doc.get('id')}"
             if op == "send":
-                res = phone_chief.send(mid, str(text).strip())
+                res = phone_chief.send(mid, str(text).strip(), by=device, paired=_active_paired_lock)
             elif op == "decide":
-                res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True)
+                res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True, by=device, paired=_active_paired_lock)
+            elif op == "stop":
+                res = phone_chief.stop((of, f"{device}:{of}") if of else (), by=device, paired=_paired_lock)
             else:
-                res = phone_chief.stop((of, f"{device}:{of}") if of else ()) if op == "stop" else phone_chief.clear()
+                res = phone_chief.clear(by=device, paired=_active_paired_lock)
             sp["did"] = res["did"]
+        if res["did"] == "revoked":
+            return self._refuse(401, "unpaired", "This phone isn't paired with this host.")
         return self._reply(STATUS.get(res["did"], 500), res)
 
     def _settings(self, path: str, device: str, doc: dict[str, Any]) -> None:

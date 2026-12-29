@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import unicodedata
 
 ENV = "GREENLIGHT_FROM"
@@ -71,7 +72,14 @@ QUOTED = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*\"""")
 # A redirect that writes and reads nothing, whole and outside quotes. Never across a newline: that would join two commands into one
 QUIET = re.compile(rf"({QUOTED.pattern})|[ \t]+(?:2>&1|2>[ \t]?/dev/null|<[ \t]?/dev/null)(?=[ \t\n;|]|$)")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
+_GREP_LINKS = re.compile(r"--de|--di|-[^-]*[RSd]")
+_GREP_RECURSIVE = re.compile(r"--rec|-[^-]*r")
+_FILE_LIST_FLAG = re.compile(r"--files(?:0|-from)")
 SHORT_FLAG_MAX = 64  # cap single-dash prefix scan before failing closed (guards against O(N^2) long-arg DoS)
+HOOK_CMD_MAX = 16_384  # cap hook command length before failing closed
+HOOK_WORDS_MAX = 256  # cap total argv words inspected per hook invocation
+WALK_BUDGET = 5000  # max filesystem entries walked across an entire hook invocation
+HOOK_DEADLINE_SECS = 3.0  # internal deadline well under Claude's 10 s PreToolUse hook timeout
 PREFIX_WRAPPERS = frozenset({
     "xargs", "env", "nice", "nohup", "time", "timeout", "stdbuf", "command", "exec",
     "sudo", "doas", "builtin", "eval", "watch", "parallel",
@@ -107,60 +115,89 @@ def _raise_oserror(err: OSError) -> None:
     raise err
 
 
-def _has_secret(real: str) -> bool:
-    """Whether `real` is an ancestor of the state folder, `diag`, or a folder inside the state folder containing any secret."""
-    import chief_perms  # noqa: PLC0415
-    home_real = os.path.realpath(chief_perms.home())
-    low, home_low = real.lower(), home_real.lower()
-    common = os.path.commonpath([low, home_low])
-    if common == low or low == os.path.join(home_low, "diag"):
-        return True
-    if common != home_low:
-        return False
-    if secret(real):
-        return True
-    if not os.path.isdir(real):
-        return False
-    seen = 0
+def _entry_is_secret(root: str, name: str) -> bool:
+    p = os.path.join(root, name)
+    return secret(p) if os.path.islink(p) else _secret_name(name)
+
+
+def _walk_has_secret(real: str, rem: list[int], deadline: float | None) -> bool | None:
+    """Return True/False when the subtree walk completes cleanly, or None when budget/deadline forced fail-closed."""
     try:
         for root, dirs, files in os.walk(real, followlinks=False, onerror=_raise_oserror):
-            seen += len(dirs) + len(files)
-            if seen > 5000:
-                return True  # fail closed on huge subtrees inside the state folder
-            for name in (*files, *dirs):
-                p = os.path.join(root, name)
-                if os.path.islink(p):
-                    if secret(p):
-                        return True
-                elif _secret_name(name):
-                    return True
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+            rem[0] -= len(dirs) + len(files)
+            if rem[0] < 0:
+                return None
+            if any(_entry_is_secret(root, name) for name in (*files, *dirs)):
+                return True
     except OSError:
         return True  # fail closed on unreadable subtrees inside the state folder
     return False
 
 
+def _has_secret(real: str, *, cache: dict[str, bool] | None = None, budget: list[int] | None = None,
+                deadline: float | None = None) -> bool:
+    """Whether `real` is an ancestor of the state folder, `diag`, or a folder inside the state folder containing any secret."""
+    if cache is not None and real in cache:
+        return cache[real]
+    if deadline is not None and time.monotonic() >= deadline:
+        return True
+    import chief_perms  # noqa: PLC0415
+    home_real = os.path.realpath(chief_perms.home())
+    low, home_low = real.lower(), home_real.lower()
+    common = os.path.commonpath([low, home_low])
+    if common == low or low == os.path.join(home_low, "diag"):
+        res = True
+    elif common != home_low:
+        res = False
+    elif secret(real):
+        res = True
+    elif not os.path.isdir(real):
+        res = False
+    else:
+        walked = _walk_has_secret(real, budget if budget is not None else [WALK_BUDGET], deadline)
+        if walked is None:
+            return True  # budget or deadline exhausted: fail closed without caching partial walk
+        res = walked
+    if cache is not None:
+        cache[real] = res
+    return res
+
+
 def in_reach(path: str, roots: list[str] | None = None) -> bool:
-    """Whether this is in one of Chief's own folders at all, a secret or not: where a key of the user's own doesn't belong."""
+    """Whether this is inside one of Chief's own folders at all, a secret or not."""
     import chief_perms  # noqa: PLC0415 - it imports this module
     real = os.path.realpath(path)
     dirs = chief_perms.profile()["permissions"]["additionalDirectories"] if roots is None else roots
     return any(os.path.commonpath([real, r]) == r for r in map(os.path.realpath, dirs))
 
 
-def readable(path: str, deep: bool = False) -> bool:
+def readable(path: str, deep: bool = False, *, perms: dict[str, list[str]] | None = None,
+             cache: dict[str, bool] | None = None, budget: list[int] | None = None,
+             deadline: float | None = None) -> bool:
     """Whether Chief may read this file or folder without asking: one of its own folders, and no secret or other window's workspace.
     Links are followed first. `deep`: everything below it too."""
     import chief_perms  # noqa: PLC0415 - it imports this module
     real = os.path.realpath(path)
     within = lambda p, r: os.path.commonpath([p, r]) == r
-    perms = chief_perms.profile()["permissions"]
+    perms = chief_perms.profile()["permissions"] if perms is None else perms
     kept_out = [os.path.realpath(r) for r in chief_perms.excluded_dirs(perms)]
-    if deep and (any(within(r, real) for r in kept_out) or _has_secret(real)):
+    if deep and (any(within(r, real) for r in kept_out) or _has_secret(real, cache=cache, budget=budget, deadline=deadline)):
         return False
     return in_reach(real, perms["additionalDirectories"]) and not any(within(real, r) for r in kept_out) and not secret(real)
 
 
-def _plain_ok(argv: list[str], cwd: str) -> bool:
+def _plain_segments(text: str) -> tuple[list[tuple[list[str], bool]], list[str]] | None:
+    import chief_perms  # noqa: PLC0415
+    if not LITERAL.fullmatch(text) or ZSH.search(QUOTED.sub("'", text)):
+        return None
+    return chief_perms._segments_with_ops(text)
+
+
+def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None = None,
+              cache: dict[str, bool] | None = None, budget: list[int] | None = None,
+              deadline: float | None = None) -> bool:
     """A command that only prints. The files it names must be ones Chief may read."""
     head, rest = argv[0], argv[1:]
     if head in NO_FILES:
@@ -173,15 +210,18 @@ def _plain_ok(argv: list[str], cwd: str) -> bool:
         return False
     files = [a for a in rest if a not in flags and a != "-"]
     if head in GREPS:
-        if any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in flags):  # follows links out of the folder it searches
+        if any(_GREP_LINKS.match(a) for a in flags):  # follows links out of the folder it searches
             return False
         bare = all(GREP_BARE.fullmatch(a) for a in flags)
-        recursive = any(re.match(r"--rec|-[^-]*r", a) for a in flags)
+        recursive = any(_GREP_RECURSIVE.match(a) for a in flags)
         if files and bare:
             files = files[1:]  # what it looks for. With any other flag that could be a file, so it's checked as one
         if recursive and (not files or not bare):
             files.append(cwd)
-    return all(".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS) for a in files)
+    return all(
+        ".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS, perms=perms, cache=cache, budget=budget, deadline=deadline)
+        for a in files
+    )
 
 
 def forge_read(argv: list[str]) -> bool:
@@ -211,10 +251,22 @@ def forge_read(argv: list[str]) -> bool:
 def free(cmd: object, cwd: str) -> bool:
     """Whether the phone's Chief may run this without a tap (chief_perms.hook): forge reads, and what only prints them."""
     import chief_perms  # noqa: PLC0415
-    plain = isinstance(cmd, str) and LITERAL.fullmatch(cmd) and not ZSH.search(QUOTED.sub("'", cmd))
-    parts = chief_perms._segments(cmd) if plain else None
-    return bool(parts) and any(argv[0] in FORGE for argv, _ in parts or []) and all(
-        forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd) for argv, _ in parts or [])
+    if not isinstance(cmd, str) or len(cmd) > HOOK_CMD_MAX:
+        return False
+    parsed = _plain_segments(cmd)
+    if not parsed:
+        return False
+    parts, _ = parsed
+    if sum(len(argv) for argv, _ in parts) > HOOK_WORDS_MAX or not any(argv[0] in FORGE for argv, _ in parts):
+        return False
+    perms = chief_perms.profile()["permissions"]
+    cache: dict[str, bool] = {}
+    budget = [WALK_BUDGET]
+    deadline = time.monotonic() + HOOK_DEADLINE_SECS
+    return all(
+        forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd, perms=perms, cache=cache, budget=budget, deadline=deadline)
+        for argv, _ in parts
+    )
 
 
 def _word_paths(word: str) -> list[str] | None:
@@ -245,8 +297,17 @@ def _follows_links(cmd_name: str, args: list[str], cwd: str) -> bool:
             return True
         return any(os.path.isdir(os.path.join(cwd, p)) for a in args for p in (_word_paths(a) or ()))
     return (cmd_name == "rg" and any(a == "--follow" or re.match(r"-[^-]*L", a) for a in args)
-            or cmd_name in GREPS and any(re.match(r"--de|--di|-[^-]*[RSd]", a) for a in args)
+            or cmd_name in GREPS and any(_GREP_LINKS.match(a) for a in args)
             or cmd_name == "find" and any(a in ("-L", "-follow") for a in args))
+
+
+def _cd_unsafe(parts: list[tuple[list[str], bool]], ops: list[str]) -> bool:
+    moves = [argv for argv, _ in parts if argv[0] == "cd"]
+    if not moves:
+        return False
+    if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
+        return True
+    return len(parts) > 1 and (parts[0][0][0] != "cd" or ops[0] != "&&" or any(op in (";", "||") for op in ops))
 
 
 def may_tell(cmd: object, cwd: str) -> bool:
@@ -255,27 +316,33 @@ def may_tell(cmd: object, cwd: str) -> bool:
     import chief_perms  # noqa: PLC0415
     if not isinstance(cmd, str) or not cmd.strip():
         return False
-    text = QUIET.sub(lambda m: m[1] or "", cmd)
-    parts = chief_perms._segments(text) if LITERAL.fullmatch(text) and not ZSH.search(QUOTED.sub("'", text)) else None
-    if parts is None:
+    if len(cmd) > HOOK_CMD_MAX:
         return True
-    moves = [argv for argv, _ in parts if argv[0] == "cd"]
-    if len(moves) > 1 or any(len(argv) != 2 or argv[1].startswith("-") for argv in moves):
-        return True  # what follows could be read from anywhere
+    text = QUIET.sub(lambda m: m[1] or "", cmd)
+    parsed = _plain_segments(text)
+    if parsed is None:
+        return True
+    parts, ops = parsed
+    if sum(len(argv) for argv, _ in parts) > HOOK_WORDS_MAX or _cd_unsafe(parts, ops):
+        return True
+    cache: dict[str, bool] = {}
+    budget = [WALK_BUDGET]
+    deadline = time.monotonic() + HOOK_DEADLINE_SECS
     for argv, _ in parts:
         cmd_name = os.path.basename(argv[0])
-        if "=" in argv[0] or cmd_name in PREFIX_WRAPPERS or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:]):
-            return True  # env assignments, shell keywords, wrappers and stdin-built commands can hide what is read
-        if _follows_links(cmd_name, argv[1:], cwd):
-            return True  # recursive/directory link-following can reach the state folder from any workspace
-        here_too = cmd_name == "rg" or cmd_name in GREPS and any(re.match(r"--rec|-[^-]*r", a) for a in argv[1:])
+        if ("=" in argv[0] or cmd_name in PREFIX_WRAPPERS
+                or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:])
+                or any(_FILE_LIST_FLAG.match(a) for a in argv[1:])
+                or _follows_links(cmd_name, argv[1:], cwd)):
+            return True
+        here_too = cmd_name == "rg" or cmd_name in GREPS and any(_GREP_RECURSIVE.match(a) for a in argv[1:])
         for word in (*argv[1:], *(["."] if here_too else [])):
             paths = _word_paths(word)
-            if paths is None:
+            if paths is None or time.monotonic() >= deadline:
                 return True
             for name in paths:
                 real = os.path.realpath(os.path.join(cwd, name))
-                if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real):
+                if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real, cache=cache, budget=budget, deadline=deadline):
                     return True
         if argv[0] == "cd":
             cwd = os.path.realpath(os.path.join(cwd, argv[1]))

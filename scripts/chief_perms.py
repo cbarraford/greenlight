@@ -181,9 +181,9 @@ def hook(event):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": says}} if says else None
 
 
-def _segments(cmd):
-    """The command's simple commands, split on && || ; | (each with whether a pipe feeds it), or None: a redirect,
-    subshell, substitution, background job or anything else shlex can't read plainly."""
+def _segments_with_ops(cmd):
+    """The command's simple commands (each with whether a pipe feeds it) and the joining operators between them,
+    or None on a redirect, subshell, substitution, background job, or anything else shlex can't read plainly."""
     if "$(" in cmd or "`" in cmd or "\n" in cmd or "<<" in cmd:
         return None
     lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
@@ -194,6 +194,7 @@ def _segments(cmd):
     except ValueError:
         return None
     segs: list[tuple[list[str], bool]] = []
+    ops: list[str] = []
     cur: list[str] = []
     piped = False
     for t in toks:
@@ -201,6 +202,7 @@ def _segments(cmd):
             if not cur:
                 return None
             segs.append((cur, piped))
+            ops.append(t)
             cur, piped = [], t == "|"
         elif t and set(t) <= set("();<>&|"):
             return None
@@ -208,7 +210,14 @@ def _segments(cmd):
             cur.append(t)
     if not cur:
         return None
-    return segs + [(cur, piped)]
+    return segs + [(cur, piped)], ops
+
+
+def _segments(cmd):
+    """The command's simple commands, split on && || ; | (each with whether a pipe feeds it), or None: a redirect,
+    subshell, substitution, background job or anything else shlex can't read plainly."""
+    res = _segments_with_ops(cmd)
+    return None if res is None else res[0]
 
 
 def _prefix(argv):
@@ -403,8 +412,8 @@ def chief_args(engine, settings):
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["hook"]:
-    diag.install("chief_perms")
     try:
+        diag.install("chief_perms")
         answer = hook(json.load(sys.stdin))
     except Exception:  # noqa: BLE001 - fail closed so Claude asks instead of auto-allowing
         answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}

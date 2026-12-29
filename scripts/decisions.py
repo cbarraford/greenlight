@@ -865,6 +865,35 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
                 microtick.enqueue(row["path"], "auto_answer" if via in ("auto", "deadline") else "answer", blocking=now, immediate=now)
 
 
+def undo_answer(r: dict[str, Any]) -> bool:
+    """Undo a recorded answer that was never acted on, returning the record to open.
+    Returns True when the answer had already been retired to the outbox."""
+    was_retired = bool(r.get("retired"))
+    r.update(answer=None, answered=None, answer_via=None, choice=None)
+    for k in ("answered_ns", "answered_head", "chief", "device", "picked", "retired"):
+        r.pop(k, None)
+    if r.get("via") == "ping":
+        r["attention"] = None
+        r["attention_gen"] = _next_attention_gen(r)
+    return was_retired
+
+
+def emit_revoked_reopen(rec: dict[str, Any]) -> bool:
+    """Tell screens to reopen a ping whose phone answer was undone before Chief took it."""
+    ev: dict[str, Any] = {
+        "reopen": str(rec.get("key") or ""),
+        "record": rec["id"],
+        "revoked": True,
+        "question": str(rec.get("question") or ""),
+        "options": list(rec.get("shown") or rec.get("options") or []),
+        "ts": int(time.time()),
+    }
+    for src, dst in (("key", "key"), ("ws", "ws"), ("delivery", "delivery"), ("kind", "ping_kind"), ("deadline", "deadline")):
+        if rec.get(src):
+            ev[dst] = rec[src]
+    return _emit_outbox(ev)
+
+
 def _follow_superseded_chat(recs, rec, chat):
     """Follow a superseded chat record's `superseded_by` chain to an exact-match open successor in the same chat."""
     by_id = {r.get("id"): r for r in recs if r.get("via") == "chat" and r.get("chat") == chat}

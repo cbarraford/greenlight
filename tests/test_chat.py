@@ -3926,6 +3926,7 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
                 assert "--mode" not in cmd
                 settings = json.loads(cmd[cmd.index("--settings") + 1])
                 assert settings["toolPermission"] == "request-review" and not settings["allowNonWorkspaceAccess"]
+                # Stricter than before: chief_perms._secret_rules() also denies secrets/ and webhooks/ folders
                 assert set(policy["deny"]) == {"write_file(*)", "edit_file(*)", *(f"read_file({d})" for d in (outside, f"{home}/secrets", f"{home}/webhooks"))}
                 assert set(policy["allow"]) == {f"command({cli} {group} {verb})"
                                                 for cli, group, verbs in chat.chief_perms.FORGE_READS for verb in verbs}
