@@ -478,7 +478,6 @@ final class TermFeedBatcher {
         weak var web: WKWebView?
         let gen: Int  // an answer from before a `clear(web:)` must not count for the entry made after it
         var chunks: [(Int, String)] = []
-        var head = 0
         var bytes: Int = 0
         var held = [Int: Int]()  // the bytes waiting here, by pane
         var paused = Set<Int>()
@@ -487,7 +486,6 @@ final class TermFeedBatcher {
         var inFlight = 0, answered = 0
         var seenAnswered = -1, silentTicks = 0  // for `silent()`
         init(web: WKWebView, gen: Int) { self.web = web; self.gen = gen }
-        var isEmpty: Bool { head >= chunks.count }
     }
 
     static let flushInterval: TimeInterval = 0.006  // 6ms (~166Hz ceiling, well inside a 16ms frame)
@@ -509,7 +507,7 @@ final class TermFeedBatcher {
         guard !b64.isEmpty else { return }
         let key = ObjectIdentifier(web), n = b64.utf8.count
         let e = entry(web)
-        if e.isEmpty && e.inFlight == 0 && n <= Self.immediateEchoMaxB64 && (now() - e.lastFlushAt) >= Self.immediateEchoGap {
+        if e.chunks.isEmpty && e.inFlight == 0 && n <= Self.immediateEchoMaxB64 && (now() - e.lastFlushAt) >= Self.immediateEchoGap {
             send(key, web, [(tid, b64)])
             return
         }
@@ -533,22 +531,24 @@ final class TermFeedBatcher {
         guard let tid else { take(key, upTo: .max); return }
         guard let e = entries[key] else { return }
         guard let web = e.web else { entries[key] = nil; return }
-        let heldBytes = e.held.removeValue(forKey: tid) ?? 0
-        let resume = e.paused.remove(tid) != nil
-        guard heldBytes > 0 || resume else { return }
-        var batch = [(Int, String)]()
-        if heldBytes > 0 {
-            var kept = [(Int, String)]()
-            kept.reserveCapacity(e.chunks.count - e.head)
-            for chunk in e.chunks[e.head...] {
-                if chunk.0 == tid { batch.append(chunk) } else { kept.append(chunk) }
-            }
-            e.chunks = kept; e.head = 0
-            e.bytes = max(0, e.bytes - heldBytes)
-            if e.isEmpty { e.work?.cancel(); e.work = nil }
-        }
+        let (batch, resume) = removePane(e, tid: tid)
         if !batch.isEmpty { send(key, web, batch) }
         if resume { onPause(web, tid, false) }
+    }
+
+    private func removePane(_ e: Entry, tid: Int) -> ([(Int, String)], Bool) {
+        let heldBytes = e.held.removeValue(forKey: tid) ?? 0
+        let resume = e.paused.remove(tid) != nil
+        guard heldBytes > 0 else { return ([], resume) }
+        var removed = [(Int, String)](), kept = [(Int, String)]()
+        kept.reserveCapacity(e.chunks.count)
+        for chunk in e.chunks {
+            if chunk.0 == tid { removed.append(chunk) } else { kept.append(chunk) }
+        }
+        e.chunks = kept
+        e.bytes -= heldBytes
+        if e.chunks.isEmpty { e.work?.cancel(); e.work = nil }
+        return (removed, resume)
     }
 
     private func entry(_ web: WKWebView) -> Entry {
@@ -570,17 +570,10 @@ final class TermFeedBatcher {
         guard let e = entries[key] else { return }
         e.work?.cancel(); e.work = nil
         guard let web = e.web else { entries[key] = nil; return }
-        var end = e.head, size = 0
-        while end < e.chunks.count && size < cap { size += e.chunks[end].1.utf8.count; end += 1 }
-        let batch = Array(e.chunks[e.head..<end])
-        e.head = end
-        if e.head == e.chunks.count {
-            e.chunks.removeAll(keepingCapacity: e.chunks.capacity <= 1024)
-            e.head = 0
-        } else if e.head >= 256 && e.head * 2 >= e.chunks.count {
-            e.chunks.removeFirst(e.head)
-            e.head = 0
-        }
+        var n = 0, size = 0
+        while n < e.chunks.count && size < cap { size += e.chunks[n].1.utf8.count; n += 1 }
+        let batch = Array(e.chunks.prefix(n))
+        e.chunks.removeFirst(n)
         e.bytes -= size
         for (tid, b64) in batch {
             let left = e.held[tid, default: 0] - b64.utf8.count
@@ -601,7 +594,7 @@ final class TermFeedBatcher {
             guard let self, let e = self.entries[key], e.gen == gen else { return }
             e.inFlight -= 1
             e.answered += 1
-            if e.inFlight == 0 && !e.isEmpty && e.work == nil { self.pump(key) }
+            if e.inFlight == 0 && !e.chunks.isEmpty && e.work == nil { self.pump(key) }
         }
     }
 
@@ -646,18 +639,9 @@ final class TermFeedBatcher {
 
     /// Drops buffered chunks for one closed pane without affecting sibling panes in the same window.
     func clear(web: WKWebView, tid: Int) {
-        let key = ObjectIdentifier(web)
-        guard let e = entries[key] else { return }
-        let dropped = e.held.removeValue(forKey: tid) ?? 0
-        if dropped > 0 {
-            var kept = [(Int, String)]()
-            kept.reserveCapacity(e.chunks.count - e.head)
-            for chunk in e.chunks[e.head...] where chunk.0 != tid { kept.append(chunk) }
-            e.chunks = kept; e.head = 0
-            e.bytes = max(0, e.bytes - dropped)
-            if e.isEmpty { e.work?.cancel(); e.work = nil }
-        }
-        if e.paused.remove(tid) != nil { onPause(web, tid, false) }
+        guard let e = entries[ObjectIdentifier(web)] else { return }
+        let (_, resume) = removePane(e, tid: tid)
+        if resume { onPause(web, tid, false) }
     }
 
     /// Drops all buffered chunks for a reloading or closing webview.

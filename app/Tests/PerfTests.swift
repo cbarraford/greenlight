@@ -425,14 +425,19 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let beforeHide = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
         let whileHidden = batcher.silent(ticks: 3, watching: []).count
         let afterReturn = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        // Mid-interval resetSilent() (resign/sleep/wake between timer ticks) also requires a full 3 fresh ticks
+        let beforeReset = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
+        batcher.resetSilent()
+        let afterReset = [batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count, batcher.silent(ticks: 3, watching: [web]).count]
         // A never-enqueued page (or one just cleared on reload) is still probed when passed in `watching`
         let freshWeb = WKWebView(frame: .zero)
         batches = []
         let freshQuiet = (0..<3).map { _ in batcher.silent(ticks: 2, watching: [freshWeb]).count }
         let freshProbed = batches.count == 1 && batches[0].isEmpty
-        check("feed: silent detects busy, idle and fresh hung pages and resets across hidden/inactive gaps",
+        check("feed: silent detects busy, idle and fresh hung pages and resets across hidden/inactive/wake gaps",
               quiet == [0, 0, 0, 1] && idleQuiet == [0, 0, 0, 1] && sentIdleProbe && after.allSatisfy { $0 == 0 }
                 && beforeHide == [0, 0] && whileHidden == 0 && afterReturn == [0, 0, 1]
+                && beforeReset == [0, 0] && afterReset == [0, 0, 1]
                 && freshQuiet == [0, 0, 1] && freshProbed)
     }
 
@@ -484,6 +489,8 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         let bridgePausedOk = bridgeMsgs.count == 2
             && bridgeMsgs[0]["op"] as? String == "pause" && bridgeMsgs[0]["id"] as? String == "7:1" && bridgeMsgs[0]["on"] as? Bool == true
             && bridgeMsgs[1]["op"] as? String == "pause" && bridgeMsgs[1]["id"] as? String == "7:1" && bridgeMsgs[1]["on"] as? Bool == false
+        check("feed: App pauseTermPane routes bridged panes via termBridge and local panes via Pty",
+              bridgePausedOk && localPausedOn && localPausedOff)
 
         var probes = 0, killed = [pid_t](), reloaded = 0
         app.termFeedBatcher.dispatch = { _, _, _ in probes += 1 }
@@ -509,8 +516,8 @@ func runPerfOfflineUnitTests(check: (String, Bool) -> Void) {
         }
         let selfPidBlocked = killed.isEmpty && reloaded == 2
         app.termFeedBatcher.clear(web: web)
-        check("feed: App pauseTermPane routes bridge vs Pty and checkTermPageHangs gates visibility and falls back to reload",
-              bridgePausedOk && localPausedOn && localPausedOff && gatedQuiet && killedOk && failedKillReloaded && selfPidBlocked)
+        check("feed: App checkTermPageHangs gates on visibility/screen/active and falls back to reload on kill failure or self-PID",
+              gatedQuiet && killedOk && failedKillReloaded && selfPidBlocked)
     }
 
     // 3. SshMux.rpcArgs shape for ControlMaster RPC reuse
