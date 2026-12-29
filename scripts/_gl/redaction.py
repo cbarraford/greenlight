@@ -72,12 +72,13 @@ def redact_secrets(text: str, *, joined: bool = False) -> str:
 
 # What a model quotes is often cut short, unquoted or JSON: a credential's name with any value after it, a token's prefix with
 # any tail, a login in a URL, or any long run of letters and digits.
+_QUOTED_ASSIGN = r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*"
 _QUOTED_NAME_RE = re.compile(
-    r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private|auth|signing|encryption)[_-]?key)[\w-]*"
-    r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*"
-    r"|\bauthorization[\"'`\\]*\s*[:=]\s*[\"'`\\]*(?:bearer|basic)\s+"
-    r"|\b(?:bearer|basic)\s+(?=\S*(?:[\d=]|(?-i:[a-z][A-Z])))")  # without the header's name, not the plain words "basic authentication"
-_QUOTED_VALUE_RE = re.compile(r"""\\(["'])(?:(?!\\\1).)*(?:\\\1|$)|"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
+    r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private|auth|signing|encryption)[_-]?key)[\w-]*" + _QUOTED_ASSIGN
+    + r"|\bauthorization" + _QUOTED_ASSIGN + r"[\"'`\\]*(?:bearer|basic)\s+"
+    # without the header's name, only what looks random: not "basic authentication", "Basic JavaScript" or an email address
+    r"|\b(?:bearer|basic)\s+(?![^\s,;]*@)(?=\S*[\d=]|(?-i:(?=[A-Za-z+/]*[a-z][A-Z])[A-Za-z+/]{12}))")
+_QUOTED_VALUE_RE = re.compile(r"""\\(["'])(?:\\\\(?:\\.|[^\\])|(?!\\\1).)*|"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
 _QUOTED_TOKEN_RE = re.compile(
     r"(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AIza|AKIA|ASIA|eyJ|(?<![A-Za-z0-9])sk-)[\w.-]{4,}"
     r"|(?<![\w+=-])(?=[A-Za-z_+=-]*\d)(?=[\d_+=-]*[A-Za-z])[\w+=-]{32,}")

@@ -461,11 +461,14 @@ _STRING = r"""\\.|(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)
 _STRIP_SLASH_NOISE_RE = re.compile(_STRING + r"|/\*.*?(?:\*/|$)|//.*$")
 _STRIP_HASH_NOISE_RE = re.compile(_STRING + r"|#.*$")  # not `//`: in Python that's a division, with code after it
 _SKIP_KEY_RE = re.compile(r"""["'`](skip|only|todo|fixme)["'`]""")
-_JS_SKIP_RE = re.compile(  # a focused `fit(`, `test["skip"]`, and the options `skip: true`, `{ skip }`, on the test's line or their own;
-    # a number is a page's offset
-    r"^\s*fit\s*\(|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)\s*\[\s*(?:skip|only|todo|fixme)\s*\]"
-    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|\d+)\b))|(?:only|todo)\s*:\s*true\b)")
-_BARE_SKIP_RE = re.compile(r"(?:^|&&|\|\||[;{()]|\b(?:then|else|do|and|or)\b)\s*skip\b(?!\s*[=.\[:-])|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
+_RUNNER = r"\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)"
+_JS_SKIP_RE = re.compile(  # a focused `fit(`, `test["skip"]`, `t["skip"](`, and the options `skip: true`, `{ skip }`, on the test's line
+    # or their own; a lone number is a page's offset
+    r"^\s*fit\s*\(|" + _RUNNER + r"\s*\[\s*(?:skip|only|todo|fixme)\s*\]|\w\s*\[\s*skip\s*\]\s*\("
+    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|\d+)\s*(?:[,;})]|$)))|(?:only|todo)\s*:\s*true\b)")
+_BARE_SKIP_RE = re.compile(  # `skip` as a statement, not a variable: `${skip}`, `page(skip)`, `skip += 1`, `skip > 0` and `skip, n = …` aren't
+    r"(?:^|&&|\|\||[;)]|(?<!\$)\{|\b(?:then|else|do)\b)\s*skip\b(?![:-]|\s*(?:[=.\[,)?]|(?:[<>*/%+]|-=)=?\s))"
+    r"|\b(?:and|or|return)\s+skip\s*\"\"|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
 _DOT_SKIP_RE = re.compile(r"\.skip\s*\((?!\s*\d)")  # `testInfo.skip()`; not `.skip(3)`, nor any `.skip(n)` in Rust, Java, Swift…: an iterator's
 WEAK_RE = re.compile(
     r"@(?:\w+\.)*(?:skip|skip[iI]f|skipUnless|expectedFailure|xfail|Disabled|Ignore)\b"
@@ -473,8 +476,8 @@ WEAK_RE = re.compile(
     r"|(?<!def )(?<!func )(?<!function )(?<![\w.])(?:skip|skip[iI]f|skipUnless|xfail|importorskip)\s*\("
     r"|\bpytest\.skip\s*\("
     r"|\.(?:skip[iI]f|skipUnless|skipTest|xfail|importorskip)\s*\("
-    r"|\braise\s+(?:\w+\.)*SkipTest\b"
-    r"|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)(?:\?\.|\.)(?:skip|skipIf|only|fixme|todo)\b"
+    r"|\braise[\s(]+(?:\w+\.)*SkipTest\b"
+    r"|" + _RUNNER + r"(?:\?\.|\.)(?:skip|skipIf|only|fixme|todo)\b"
     r"|\b(?:xit|xtest|xdescribe|xcontext)\b"
     r"|\b(?:fdescribe|fcontext)\s*\("
     r"|(?:\b(?:[tbf]|tb|tc)\b|\.[Tt]\(\))\.Skip(?:f|Now)?\s*\("
@@ -2303,7 +2306,8 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
-_CITED_LINE_RE = re.compile(r"(?<![\w./:@-])[\w./-]+\.[A-Za-z]\w*:\d+\b")  # not a URL's or an IP address's port
+# `a.py:7` at the quote's start, or `src/a.py:7` anywhere. A bare name further in could be a host and its port: that settles nothing.
+_CITED_LINE_RE = re.compile(r"(?:^[\w./-]+\.[^\W\d]\w*|(?<![\w./:@?&=-])[\w.-]*/[\w./-]*\.\w+):\d+\b(?![/?#])")
 
 
 def _has_objection_evidence(base, f, checks, push):

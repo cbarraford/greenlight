@@ -390,12 +390,17 @@ for _raw_quote, _needle in (
     ('{\\"password\\": \\"' + _pw_quote_val + '\\"}', _pw_quote_val),
     ('password = "' + _pw_quote_val + '\\', _pw_quote_val),
     ('{\\"passphrase\\": \\"made up words\\"}', "up words"),
+    (json.dumps(json.dumps({"password": 'made"up words'})), "up words"),
+    (json.dumps(json.dumps({"password": "made\\"}) + " x"), "made"),
     ("credentials => 'made up words'", "up words"),
     ("pwd := `made up words`", "up words"),
     *((f"{_key}=hunter", "hunter") for _key in ("passwd", "secret", "token", "access_key", "private-key", "auth_key", "signing_key", "encryption_key")),
     ("Authorization: Basic " + "ZmFrZTpmYWtl", "ZmFr"),
     ('"authorization": "Bearer ' + "abcdefghijkl" + '"', "abcdefghijkl"),
+    *((_auth + '"Bearer ' + "abcdefghijkl" + '"', "abcdefghijkl")
+      for _auth in ('headers["Authorization"] = ', '"Authorization" => ', "authorization := ")),
     ("sent Basic " + "ZmFrZTpmYWtl", "ZmFr"),
+    ("sent Basic " + "ZmFrZQ==", "ZmFr"),
     *((f"found {_pre}abcdwxyz here", "wxyz") for _pre in ("github_pat_", "glpat-", "xoxb-", "AIza", "AKIA", "ASIA", "eyJ", "sk-")),
     ('\tpassword = "' + _pw_quote_val + '\\password = "' + _pw_quote_val, _pw_quote_val),
     ("x" * 470 + " ghp_" + "Z" * 25, "ZZZZZ"),
@@ -411,6 +416,8 @@ for _raw_quote, _needle in (
 # Personal data and plain prose come through whole
 for _plain in ("'Jane Doe', 123 Elm St — a street address", "https://host.example:8080/a is a risk-assessment page",
                "https://host.example:8080?user=jane_doe", "See https://host.example:8080. A personal blog", "Basic authentication for Jane",
+               "Basic JavaScript course by Jane Doe", "Bearer McDonald, 12 Elm St", "Basic janeDoeSmith9@" + "private-mail.test",
+               "https://host.example:8080#jane_doe",
                "a" * 40, "1" * 40, "jane@" + "private-mail.test"):
     assert audit._redact_safe_evidence(_plain) == _plain, audit._redact_safe_evidence(_plain)
 # Direct lines()/summary() calls also redact real secrets in a SafeToPublish model failure while keeping personal-data quotes
@@ -492,6 +499,26 @@ for _benign_path, _benign_line in (
     ("tests/run_test.sh", '    skip=1'),
     ("tests/run_test.sh", '    [ -n "$CI" ] && skip=1'),
     ("tests/run_test.sh", '    skip-check --all'),
+    ("tests/run_test.sh", '    echo ${skip}'),
+    ("tests/run_test.sh", '    if (( skip > 0 )); then echo ok; fi'),
+    ("tests/run_test.sh", '    modes=(skip retry)'),
+    ("tests/run_test.sh", '    echo run and skip'),
+    ("tests/run_test.sh", '    skip) shift ;;'),
+    ("spec/a_spec.rb", '    expect(rows.drop(skip)).to eq []'),
+    ("spec/a_spec.rb", '    def page(skip, limit)'),
+    ("spec/a_spec.rb", '    return if empty and skip'),
+    ("spec/a_spec.rb", '    rows.each { skip += 1 }'),
+    ("spec/a_spec.rb", '    rows.each { skip -= 1 }'),
+    ("spec/a_spec.rb", '    rows.select { skip > 1 }'),
+    ("spec/a_spec.rb", '    skip.times { step }'),
+    ("spec/a_spec.rb", '    skip[0] ? a : b'),
+    ("spec/a_spec.rb", '    skip ? a : b'),
+    ("test/a_test.exs", '    {skip, limit} = bounds()'),
+    ("tests/test_x.py", '    reader.skip(3)'),
+    ("tests/test_ui.spec.js", '    cursor.skip(3);'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: false }, () => {});'),
+    ("tests/test_ui.spec.js", '    find({ limit: 5, skip: 10 });'),
+    ("tests/test_ui.spec.js", '    const s = rows["skip"];'),
     ("spec/a_spec.rb", '    it "opens", skip: false do'),
     ("spec/a_spec.rb", '    page({ skip: false })'),
     ("spec/a_spec.rb", '    row = {"skip": 3}'),
@@ -567,6 +594,16 @@ for _real_path, _real_line in (
     ("tests/a.bats", '  if [ "$CI" = 1 ]; then skip; fi'),
     ("tests/a.bats", '  Darwin) skip "linux only" ;;'),
     ("tests/run_test.sh", '  skip "later"'),
+    ("tests/a.bats", '  [ -x "$BIN" ] || { echo no; skip "no binary"; }'),
+    ("tests/a.bats", '  if [ -x "$BIN" ]; then run it; else skip "no binary"; fi'),
+    ("tests/a.bats", '  skip - not ready'),
+    ("tests/a.bats", '  skip "later" >/dev/null'),
+    ("spec/a_spec.rb", '    skip :flaky'),
+    ("spec/a_spec.rb", '    skip if offline'),
+    ("spec/a_spec.rb", '    online? or skip "offline"'),
+    ("spec/a_spec.rb", '    offline? and skip "offline"'),
+    ("spec/a_spec.rb", '    skip <<~WHY'),
+    ("spec/a_spec.rb", '    return skip "later" if offline'),
     ("spec/a_spec.rb", '    it("opens") { skip "flaky" }'),
     ("spec/a_spec.rb", '    it "opens" do skip "flaky" end'),
     ("tests/test_x.py", '    pytest.skip(404 == status and "missing" or "offline")'),
@@ -574,6 +611,7 @@ for _real_path, _real_line in (
     ("tests/test_x.py", '    np = pytest.importorskip("numpy")'),
     ("tests/test_x.py", '    np = importorskip("numpy")'),
     ("tests/test_x.py", '    raise unittest.case.SkipTest("later")'),
+    ("tests/test_x.py", '    raise (unittest.SkipTest("later"))'),
     ("tests/test_x.py", '    run = case.skipIf(old, "flaky")(run)'),
     ("tests/test_x.py", '    run = case.skipUnless(new, "flaky")(run)'),
     ("tests/test_x.py", '    run = unittest.expectedFailure(run)'),
@@ -583,6 +621,12 @@ for _real_path, _real_line in (
     ("tests/test_ui.spec.js", '    fcontext("suite", () => {});'),
     ("tests/test_ui.spec.js", '    test[ "only" ]("opens", () => {});'),
     ("tests/test_ui.spec.js", '    it["todo"]("opens");'),
+    *(("tests/test_ui.spec.js", f'    const run = ci ? {_runner}["skip"] : {_runner};')
+      for _runner in ("describe", "context", "suite", "specify", "bench", "serial", "parallel", "step")),
+    ("tests/test_ui.spec.js", '    t["skip"]("flaky");'),
+    ("tests/test_ui.spec.js", '    this["skip"]();'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: 1 === mode }, () => {});'),
+    ("tests/test_ui.spec.js", '    test("opens", { skip: false || isCI }, () => {});'),
     ("tests/test_ui.spec.js", '    test.concurrent["skip"]("opens", () => {});'),
     ("tests/test_ui.spec.js", '      todo: true,'),
     ("tests/FooTests.swift", '    @Suite(.disabled("flaky")) struct A {}'),
@@ -3378,10 +3422,14 @@ for _sq_second, _sq_ok in ((True, True), (False, False)):
         assert all("'x = 1' looks odd" in audit.summary(r) for r in (_qf_push, _qf_merge)), (_qf_push, _qf_merge)
 # A quote that names its file:line, wherever in the quote, settles the block; a URL's or an address's port is no citation
 for _cited, _settles in (("src/a.py:7: Jane Doe", True), ("Jane Doe in src/a.py:7", True), ("`src/a.py:7` has Jane Doe", True),
-                         ("Jane Doe at https://host.example:8080/a", False), ("10.0.0.5:22 is a private host", False), ("Jane Doe", False)):
+                         ("app.py:2 names Jane Doe", True), ("Jane Doe in docs/man.1:33", True),
+                         ("Jane Doe at https://host.example:8080/a", False), ("10.0.0.5:22 is a private host", False), ("Jane Doe", False),
+                         ("host.example:8080/a has Jane Doe", False), ("private host db.internal:5432", False),
+                         ("`db.internal:5432` is a private host", False), ("DB_HOST=db.internal:5432", False),
+                         ("Jane Doe at https://host.example/?next=a/b.example:8080", False), ("Jane Doe (user.id:42)", False)):
     _cited_res = {"ok": False, "failed": [{"check": "no_secrets_or_pii", "contract": "SafeToPublish", "p_broken": 0.9, "provider": "haiku"}],
                   "checks": {"no_secrets_or_pii": {"p": 0.1, "ok": False, "evidence": _cited}}}
-    assert audit._has_objection_evidence("no_secrets_or_pii", _cited_res["failed"][0], _cited_res["checks"], True) is _settles, _cited
+    assert (audit._merge_rejudge_candidate(_cited_res, push=True) is None) is _settles, _cited
 # A merge audit blocked on two contracts keeps the second judge's quote too
 with mock.patch.object(fake, "batch", side_effect=_safe_rejudge_quote("123 Elm St — street address")):
     _mq_first = {**_sq_first, "failed": [*_sq_first["failed"], {"check": "tests_not_weakened", "contract": "GenuineFix", "question": "",
