@@ -1179,3 +1179,13 @@ def test_a_filtered_iphone_run_needs_evidence(tmp_path, counts):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": counts}))
     p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications"], cwd=co, env=env, capture_output=True, text=True)
     assert p.returncode == 1 and "Selected iPhone tests did not all run" in p.stderr
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_iphone_preboot_must_succeed_before_launch(tmp_path, ready):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1" if ready else "", RESULT=json.dumps({"tests": {"passed": 1}}))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications", "--device", "phone"],
+                       cwd=co, env=env, capture_output=True, text=True)
+    last = (tmp_path / "argv").read_text()
+    assert (p.returncode == 0) is ready and "--device phone" in last
+    assert last.startswith("test ") if ready else last.startswith("sim boot ")

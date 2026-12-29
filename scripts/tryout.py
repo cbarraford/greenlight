@@ -78,7 +78,7 @@ GATE_CMDS: dict[str, list[str]] = {
     "test-swift": ["make", "test-swift"],
     "test-ui": ["make", "test-ui"],
     "test-ios": ["make", "test-ios"],
-    "test-ios-push": ["python3", "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications"],
+    "test-ios-push": ["python3", "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
 DEFAULT_GATE_SECS = 600

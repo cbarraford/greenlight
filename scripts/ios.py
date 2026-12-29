@@ -810,11 +810,16 @@ def bootstrap_worktree(ws_path: str | Path = ".", force: bool = False) -> dict[s
 # ---- Per-worktree cloned Simulator management
 
 
+def _cold_simulator() -> bool:
+    """CI and the iPhone fixture start freshly cloned devices, even on the local test Mac."""
+    return os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" or bool(os.environ.get("TEST_RUNNER_GL_CONTROL"))
+
+
 def _simctl_devices(device_set: str = "", *, available_only: bool = True) -> list[dict[str, Any]]:
     argv = ["xcrun", "simctl", *(["--set", device_set] if device_set else []), "list", "devices", "-j"]
     # On hosted Macs even listing devices can block behind a cold boot.
     timeout = 30 if device_set else 20
-    p = _run(argv, timeout=120 if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" else timeout)
+    p = _run(argv, timeout=120 if _cold_simulator() else timeout)
     if p.returncode != 0:
         raise RuntimeError(f"simctl list devices failed: {(p.stderr or p.stdout).strip()[:300]}")
     try:
@@ -902,7 +907,7 @@ def boot_simulator(udid: str) -> dict[str, Any]:
     if p.returncode != 0 and "Unable to boot device in current state: Booted" not in (p.stderr + p.stdout):
         raise RuntimeError(f"simctl boot failed: {(p.stderr or p.stdout).strip()[:300]}")
     # Let CoreSimulator finish starting instead of interrupting it at two minutes on a hosted Mac.
-    timeout = 420 if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" else 120
+    timeout = 420 if _cold_simulator() else 120
     wait = _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=timeout)
     if wait.returncode != 0:
         raise RuntimeError(f"simctl bootstatus failed: {(wait.stderr or wait.stdout).strip()[:300]}")

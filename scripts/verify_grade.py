@@ -381,7 +381,7 @@ def infrastructure_reason(g: dict[str, Any]) -> str:
         return "timeout"
     if g.get("infrastructure") in ("simulator boot failed", "host lost", "timeout"):
         return str(g["infrastructure"])
-    if not g.get("ok") and re.search(r"simctl boot(?:status)? failed|failed to boot (?:the )?simulator|simulator failed to boot", detail, re.I):
+    if not g.get("ok") and re.search(r"simctl boot(?:status)? failed|(?:failed|unable|timed out trying) to boot (?:the )?simulator|simulator failed to boot", detail, re.I):
         return "simulator boot failed"
     return ""
 

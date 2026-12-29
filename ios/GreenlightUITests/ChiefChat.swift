@@ -34,8 +34,15 @@ import XCTest
         app.buttons["Leave it"].tap()
         see(text("You: Leave it"))
         try until("Chief heard the choice") { try host.heard == 2 }
-        app.buttons["Start over"].tap()
-        app.buttons.matching(NSPredicate(format: "label == 'Start over'")).element(boundBy: 1).tap()
+        // The host sees the choice before its answer finishes. The toolbar action stays disabled until then.
+        let start = app.buttons["Start over"]
+        try until("the conversation can be cleared") { start.isEnabled && start.isHittable }
+        start.tap()
+        see(text("Start over with Chief?"))
+        // The confirmation can hide the toolbar from accessibility, leaving only one matching button.
+        let buttons = app.buttons.matching(NSPredicate(format: "label == 'Start over'"))
+        try until("the confirmation is ready") { buttons.allElementsBoundByIndex.contains { $0.isHittable } }
+        try XCTUnwrap(buttons.allElementsBoundByIndex.last { $0.isHittable }).tap()
         see(text("Ask about your goals"))
     }
 
@@ -291,13 +298,19 @@ import XCTest
         try pair(host2)
         app.tabBars.buttons["Chief"].tap()
         func field() -> XCUIElement { app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch }
-        func turn(_ from: String, to: String) { app.buttons["Host: \(from)"].tap(); app.buttons[to].tap(); see(app.buttons["Host: \(to)"]) }
+        func turn(_ from: String, to: String) throws {
+            app.buttons["Host: \(from)"].tap()
+            let choice = app.buttons[to]
+            try until("the host menu can be tapped") { choice.exists && choice.isHittable }
+            choice.tap()
+            see(app.buttons["Host: \(to)"])
+        }
         see(app.buttons["Host: studio"])
         field().tap()
         field().typeText("Only for studio")
-        turn("studio", to: "mini")
+        try turn("studio", to: "mini")
         XCTAssertFalse((field().value as? String ?? "").contains("Only for studio"))
-        turn("mini", to: "studio")
+        try turn("mini", to: "studio")
         XCTAssertTrue((field().value as? String ?? "").contains("Only for studio"))
     }
 

@@ -1023,9 +1023,12 @@ def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path
     assert "FAIL: test Demo" in printed and "Suite Set Up" in printed
 
 
-@pytest.mark.parametrize("runner,list_secs,boot_secs", [("github-hosted", 120, 420), ("self-hosted", 20, 120)])
-def test_cold_hosted_simulator_timeouts(gl_home, monkeypatch, runner, list_secs, boot_secs):
+@pytest.mark.parametrize("runner,fixture,list_secs,boot_secs", [
+    ("github-hosted", "", 120, 420), ("self-hosted", "", 20, 120), ("self-hosted", "fixture", 120, 420),
+])
+def test_cold_hosted_simulator_timeouts(gl_home, monkeypatch, runner, fixture, list_secs, boot_secs):
     monkeypatch.setenv("RUNNER_ENVIRONMENT", runner)
+    monkeypatch.setenv("TEST_RUNNER_GL_CONTROL", fixture)
     with mock.patch.object(ios, "_run", return_value=_cp([], stdout=_sim_list_json())) as run:
         assert ios._simctl_devices()
         assert run.call_args.kwargs["timeout"] == list_secs

@@ -595,6 +595,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--shots", type=Path)
+    ap.add_argument("--preboot", action="store_true", help="wait for a cold simulator before xcodebuild starts its launch timer")
     ap.add_argument("--only", default="")
     ap.add_argument("--skip", default="")
     ap.add_argument("--device", default="")
@@ -632,8 +633,12 @@ def _run(a: argparse.Namespace) -> int:
                 urls.append(url)
             real_env[env] = ",".join(urls)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS), "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []),
-                *(["--skip", a.skip] if a.skip else []), *(["--device", a.device] if a.device else []))
+        device = ["--device", a.device] if a.device else []
+        if a.preboot:
+            r = ios(real_env, "sim", "boot", "--cwd", project, *device)
+        if not a.preboot or r.get("ok"):
+            r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
+                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
         counts = r.get("tests") or {}
         if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):
             r.update(ok=False, error="Selected iPhone tests did not all run")

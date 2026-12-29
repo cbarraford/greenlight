@@ -27,8 +27,8 @@ import XCTest
         try state("Chief is working on it")
         shot("live-thinking")
         try host("go")
-        see(app.buttons["Start it again"])
         try until("it was read out") { try read.count == 1 }
+        see(app.buttons["Start it again"])
         let aloud = try read[0]
         XCTAssertTrue(aloud.contains("Sign-in waits on you"), "without its marks: \(aloud)")
         XCTAssertTrue(aloud.hasSuffix("You could say: Start it again, or Leave it."), aloud)
@@ -238,8 +238,8 @@ import XCTest
         see(field)
         try host("cut")
         try host("say", ["words": "Where are we?"])
-        see(app.buttons["Leave it"])
         try until("what went wrong and the answer were read out") { try read.count == 2 }
+        see(app.buttons["Leave it"])
         XCTAssertEqual(field.value as? String, "Where are we?", "the words are kept")
         app.buttons["Send"].tap()
         try until("the answer is read out again") { try read.count == 3 }

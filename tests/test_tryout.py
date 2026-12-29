@@ -2018,7 +2018,9 @@ def test_infrastructure_cannot_pass_or_trigger_a_fix(isolated_env, tmp_path):
     boot = {"name": "test-ios", "ok": False, "detail": "simctl bootstatus failed: timeout"}
     ios = tryout._gate_result("test-ios", 1, 12, "FAILED: iPhone tests, 12s", "iPhone tests failed: simctl bootstatus failed", False, 60)
     listing = {**boot, "detail": "simctl list devices failed: xcrun timed out after 20s"}
-    for gate in (timeout, boot, ios, listing, {**boot, "detail": "Failed to boot simulator"}):
+    launchd = {**boot, "detail": "Unable to boot the Simulator. launchd failed to respond."}
+    launch_timeout = {**boot, "detail": "Timed out trying to boot simulator after waiting 60.00s."}
+    for gate in (timeout, boot, ios, listing, launchd, launch_timeout, {**boot, "detail": "Failed to boot simulator"}):
         grade = vg.grade_bundle({"tier": "full", "gates": [gate]})
         assert grade["verdict"] == "uncertain" and grade["failed_gates"] == []
         assert grade["infrastructure_gates"] == [gate["name"]] and "infrastructure" in grade["reason"]
@@ -2105,7 +2107,7 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"}
     workflow = (SCRIPTS.parent / ".github/workflows/tests.yml").read_text()
     assert {f"iphone ({x})" for x in re.findall(r"- shard: ([\w-]+)", workflow)} == checks
-    assert tryout.GATE_CMDS["test-ios-push"][-2:] == ["--only", "GreenlightUITests/Notifications"]
+    assert tryout.GATE_CMDS["test-ios-push"][-3:] == ["--preboot", "--only", "GreenlightUITests/Notifications"]
     assert tryout.GATE_CMDS["test-ios-push"][-1] in workflow
     selected = [test for group in re.findall(r"flag: --only\s+tests: (\S+)", workflow) for test in group.split(",")]
     excluded = re.findall(r"flag: --skip\s+tests: (\S+)", workflow)
