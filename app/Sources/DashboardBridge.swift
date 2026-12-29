@@ -299,8 +299,8 @@ extension App {
             })
             trackCancelableRPC(slotKey, token: token, proc: proc)
 
-        case .bug(let op, let id, let upto, let never, let auto):
-            bugCommand(op, id: id, upto: upto, never: never, auto: auto, from: from, host: winHost)
+        case .bug(let op, let id, let upto, let never, let auto, let form, let ids, let shown):
+            bugCommand(op, id: id, upto: upto, never: never, auto: auto, form: form, ids: ids, shown: shown, from: from, host: winHost)
 
         case .copyText(let text):
             // Share log…'s Copy: text the page already redacted (logshare).

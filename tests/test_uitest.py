@@ -1786,7 +1786,15 @@ def verify_update(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     r = ui1.action("update", stage="ready", version="0.2.0", notes=notes)
     assert r["visible"], r
     until("asks", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
+    assert "update:fixes" not in r["drawn"], r
     shot("ready")
+    fixes = [
+        {"id": "gle-fixoneabcdef", "title": "KeyError in adopt.py:rows", "issue_number": 42, "issue_url": "https://github.com/cbarraford/greenlight/issues/42"},
+        {"id": "issue:cbarraford/greenlight#51", "title": "The sidebar goes blank after renaming a project", "issue_number": 51, "issue_url": "https://github.com/cbarraford/greenlight/issues/51"},
+    ]
+    ui1.action("update", stage="ready", version="0.2.0", notes=notes, fixes=fixes)
+    until("asks with fixed bugs", lambda r: asking | {"update:notes", "update:fixes"} <= set(r["drawn"]))
+    shot("ready-fixes")
     ui1.action("update", stage="ready", version="main-1234-abcdef0", forwards=1,
                notes="A build of main at abcdef0: Terminals reopen faster (#812)\n\nCommit: https://github.com/cbarraford/greenlight/commit/abcdef0\n")
     until("asks for a main build", lambda r: asking | {"update:notes"} <= set(r["drawn"]))
