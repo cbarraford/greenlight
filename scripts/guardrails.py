@@ -330,6 +330,8 @@ def _observe(rec, r, card, fp, now):
     """The watch record after this observation (a new pane or new progress restarts the stall clock)."""
     pane = (r.get("agent") or {}).get("pane_key")
     if not rec or rec.get("pane") != pane:
+        if rec and rec.get("pinged"):  # its question was about the agent that was there before
+            greenlight.resolve(rec["pinged"], "another agent took over")
         return {"since": _started(card, now), "changed": now, "fp": fp, "pane": pane}
     if rec.get("fp") != fp:
         if rec.get("pinged"):

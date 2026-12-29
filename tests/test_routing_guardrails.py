@@ -637,6 +637,22 @@ def test_watchdog_kill_is_opt_in(watch, monkeypatch):
     assert after["next"]["owner"] == "agent" and guardrails._load_watch() == {}
 
 
+@pytest.mark.parametrize("action", ["escalate", "kill"])
+def test_another_agent_taking_over_closes_the_stall_question(watch, monkeypatch, action):
+    pane, pings, resolved, _ = watch
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "")
+    opts, t0 = OPTS_W | {"watchdog_action": action}, time.time()
+    guardrails.watchdog([_working()], {}, opts, now=t0)
+    guardrails.watchdog([_working()], {}, opts, now=t0 + 31 * 60)
+    assert len(pings) == 1 and not resolved
+    r = _working()
+    r["agent"]["pane_key"] = "basement:%9"
+    monkeypatch.setattr(greenlight, "orca", lambda *a, **k: (
+        {"terminals": [{"handle": "%9", "tabId": "basement", "leafId": "%9"}]} if a[1] == "list" else pane.orca(*a, **k)))
+    assert guardrails.watchdog([r], {}, opts, now=t0 + 32 * 60) == []
+    assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
+
+
 def test_phase_me_skips_watchdog_rows(gl_home, monkeypatch):
     r = _working()
     r["next"] = {**r["next"], "owner": "me", "action": "agent stalled"}
