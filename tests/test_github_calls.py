@@ -448,10 +448,10 @@ def test_targeted_scan_leaves_unrelated_stack_edges_alone(gl_home, monkeypatch):
     monkeypatch.setattr(greenlight, "lookup_branch", lambda _: ("topic", True))
     monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("", ["milestone"]))
     monkeypatch.setattr(greenlight, "list_projects", lambda *_, **kw: pytest.fail("redundant listing"))
-    assert not greenlight._linked_gitlab([row], {})
+    assert not greenlight._targeted_gitlab_iid([row], {})
     monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("", []))
-    assert not greenlight._linked_gitlab([row], {"work": {"stack": {"children": 1}}})
-    assert not greenlight._linked_gitlab([row | {"linked_mr": None}], {})
+    assert not greenlight._targeted_gitlab_iid([row], {"work": {"stack": {"children": 1}}})
+    assert not greenlight._targeted_gitlab_iid([row | {"linked_mr": None}], {})
     calls = []
     def details(*args):
         calls.append(args)
@@ -489,4 +489,215 @@ def test_targeted_scan_leaves_unrelated_stack_edges_alone(gl_home, monkeypatch):
     assert greenlight._previous_scan()[1]["work"]["next"]["cmd"]  # the old answer could be acted on
     stale = greenlight._scan(save=False, only="work")["rows"][0]
     assert stale["mr"]["sha"] == "old" and stale["_stale_forge"] and stale["_stale_class"] == "rate_limit"
+    assert "cmd" not in stale["next"] and "cmd" not in stale["_base_next"]
+
+
+def _gl_mr_payload(iid, source_branch, sha, *, target_branch="main", state="opened", author="peer", fork=False):
+    return {
+        "iid": iid, "title": f"MR {iid}", "state": state, "source_branch": source_branch,
+        "target_branch": target_branch, "sha": sha, "updated_at": "2026-01-01T00:00:00Z",
+        "web_url": f"https://gitlab.com/acme/proj/-/merge_requests/{iid}",
+        "draft": False, "has_conflicts": False, "blocking_discussions_resolved": True,
+        "detailed_merge_status": "mergeable", "labels": [], "assignees": [], "reviewers": [],
+        "author": {"username": author}, "source_project_id": 2 if fork else 1, "target_project_id": 1,
+        "head_pipeline": {"status": "success"},
+    }
+
+
+def test_native_worktree_targeted_gitlab_scan(gl_home, tmp_path, monkeypatch):
+    import subprocess
+    import urllib.parse
+    import ade_basement
+
+    def git(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    main_repo = tmp_path / "proj"
+    main_repo.mkdir()
+    git(main_repo, "init", "-b", "main")
+    git(main_repo, "config", "user.email", "t@example.com")
+    git(main_repo, "config", "user.name", "Test")
+    git(main_repo, "remote", "add", "origin", "https://gitlab.com/acme/proj.git")
+    (main_repo / "a.txt").write_text("base\n")
+    git(main_repo, "add", "a.txt")
+    git(main_repo, "commit", "-m", "init")
+
+    # Real native worktrees: Review !42 on source branch, mr-42 holding !42's tip, plain author branch, and mr-12-fix with its own MR.
+    wt_review = tmp_path / "wt-review"
+    wt_named = tmp_path / "wt-named"
+    wt_author = tmp_path / "wt-author"
+    wt_named_own = tmp_path / "wt-named-own"
+    git(main_repo, "worktree", "add", "-b", "feat/review", str(wt_review), "main")
+    (wt_review / "f.txt").write_text("wt-review\n")
+    git(wt_review, "add", "f.txt")
+    git(wt_review, "commit", "-m", "wt-review")
+    sha_review = git(wt_review, "rev-parse", "HEAD")
+
+    git(main_repo, "worktree", "add", "-b", "mr-42", str(wt_named), sha_review)
+    git(main_repo, "worktree", "add", "-b", "feat/author", str(wt_author), "main")
+    # Build mr-12-fix on top of !12's commit + 1 own commit so !12 is an ancestor of mr-12-fix.
+    git(main_repo, "worktree", "add", "-b", "mr-12-fix", str(wt_named_own), sha_review)
+    for wt in (wt_author, wt_named_own):
+        (wt / "f.txt").write_text(wt.name + "\n")
+        git(wt, "add", "f.txt")
+        git(wt, "commit", "-m", wt.name)
+    sha_author = git(wt_author, "rev-parse", "HEAD")
+    sha_named_own = git(wt_named_own, "rev-parse", "HEAD")
+
+    ade_basement.register(str(main_repo))
+    ade_basement.set_goal(str(wt_review.resolve()), "Review !42: Check patch")
+    ade_basement.set_goal(str(wt_author.resolve()), "Fix the bug")
+    monkeypatch.setattr(ade_basement, "panes", list)
+    monkeypatch.setattr(ade_basement.external, "by_worktree_safe", lambda _paths: {})
+    monkeypatch.setattr(greenlight, "_me", lambda: "me")
+    monkeypatch.setattr(greenlight, "lifecycle", lambda _: ("", []))
+
+    mrs: dict[int, dict] = {
+        12: _gl_mr_payload(12, "other/branch", sha_review, author="peer"),
+        42: _gl_mr_payload(42, "feat/review", sha_review, author="peer"),
+        57: _gl_mr_payload(57, "mr-12-fix", sha_named_own, author="me"),
+        99: _gl_mr_payload(99, "feat/author", sha_author, author="me"),
+    }
+    gl_calls: list[str] = []
+
+    def fake_gl_all(endpoint):
+        gl_calls.append(f"all:{endpoint}")
+        if endpoint.endswith("/merge_requests?state=opened"):
+            return [m.copy() for m in mrs.values() if m["state"] == "opened"]
+        return []
+
+    def fake_gl(endpoint):
+        gl_calls.append(f"gl:{endpoint}")
+        if "/merge_requests?" in endpoint:
+            sb = (urllib.parse.parse_qs(urllib.parse.urlsplit(endpoint).query).get("source_branch") or [""])[0]
+            return [m.copy() for m in mrs.values() if m["source_branch"] == sb]
+        if endpoint.endswith("/approvals"):
+            return {"approved_by": [], "approvals_left": 0}
+        if endpoint.endswith("/discussions"):
+            return []
+        if endpoint.endswith("/pipelines") or "/versions" in endpoint:
+            return []
+        for iid, m in mrs.items():
+            if endpoint.endswith(f"/merge_requests/{iid}"):
+                return m.copy()
+        err = RuntimeError(f"404: {endpoint}")
+        vars(err).update(_gl_tool="glab", _gl_class="not_found")
+        raise err
+
+    monkeypatch.setattr(greenlight, "gl_all", fake_gl_all)
+    monkeypatch.setattr(greenlight, "gl", fake_gl)
+
+    # 1. Full scan seeds last.json via real native worktree discovery (linked_mr is None for all rows).
+    full = greenlight.scan(save=True)
+    by_path = {r["path"]: r for r in full["rows"]}
+    assert by_path[str(wt_review.resolve())]["linked_mr"] is None
+    assert by_path[str(wt_review.resolve())]["mr"]["iid"] == 42
+    assert by_path[str(wt_named.resolve())]["mr"]["iid"] == 42
+    assert by_path[str(wt_author.resolve())]["mr"]["iid"] == 99
+    assert by_path[str(wt_named_own.resolve())]["mr"]["iid"] == 57
+
+    # 2. Focused scan on Review !42 by path: 0 project-listing calls, direct read of !42.
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_review))
+    assert res["rows"][0]["linked_mr"] is None and res["rows"][0]["mr"]["iid"] == 42
+    assert not any("merge_requests?state=opened" in c for c in gl_calls)
+
+    # 3. Focused scan on mr-42 by path AND by name: 0 project-listing calls, direct read of !42.
+    for target in (str(wt_named), "wt-named"):
+        gl_calls.clear()
+        res = greenlight._scan(save=False, only=target)
+        assert res["rows"][0]["linked_mr"] is None and res["rows"][0]["mr"]["iid"] == 42
+        assert not any("merge_requests?state=opened" in c for c in gl_calls)
+
+    # 4. Focused scan on mr-12-fix without prior row: !12 does not hold tip -> falls back to listing and finds !57.
+    saved = json.loads((greenlight.STATE / "last.json").read_text())
+    saved_no_57 = saved | {"rows": [r for r in saved["rows"] if r["path"] != str(wt_named_own.resolve())]}
+    (greenlight.STATE / "last.json").write_text(json.dumps(saved_no_57))
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_named_own))
+    assert res["rows"][0]["mr"]["iid"] == 57
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+    (greenlight.STATE / "last.json").write_text(json.dumps(saved))
+
+    # 5. Focused scan on plain author worktree (no !N, no mr-N) uses prior open row: 0 listing calls.
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_author))
+    assert res["rows"][0]["linked_mr"] is None and res["rows"][0]["mr"]["iid"] == 99
+    assert not any("merge_requests?state=opened" in c for c in gl_calls)
+
+    # 6. Upstream-first precedence: if upstream changes away from local branch, direct read falls back to listing.
+    git(wt_review, "config", "branch.feat/review.merge", "refs/heads/feat/other")
+    mrs[60] = _gl_mr_payload(60, "feat/other", sha_review, author="me")
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_review))
+    assert res["rows"][0]["mr"]["iid"] == 60
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+    git(wt_review, "config", "--unset", "branch.feat/review.merge")
+    del mrs[60]
+
+    # 7. Prior row disagreeing with comment selects prior row over stale comment.
+    assert greenlight._targeted_gitlab_iid(
+        [{"forge": "gitlab", "project": "acme/proj", "id": "w", "branch": "feat/author",
+          "_base_branch": "main", "comment": "Review !42"}],
+        {"w": {"forge": "gitlab", "project": "acme/proj", "branch": "feat/author", "mr": {"iid": 99, "state": "opened"}}},
+    ) == (99, "prev")
+
+    # 8. Reused branch: !99 merges and !100 opens on feat/author -> falls back to listing and finds !100.
+    mrs[99]["state"] = "merged"
+    mrs[99]["merged_at"] = "2026-01-01T00:00:00Z"
+    mrs[100] = _gl_mr_payload(100, "feat/author", sha_author, author="me")
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_author))
+    assert res["rows"][0]["mr"]["iid"] == 100
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+
+    # 9. Deleted prior MR (404): falls back to listing, finds replacement !100 (and returns None when none exists).
+    del mrs[99]
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_author))
+    assert res["rows"][0]["mr"]["iid"] == 100
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+    del mrs[100]
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_author))
+    assert res["rows"][0]["mr"] is None and res["rows"][0]["next"]["step"] != "error"
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+
+    # 10. Retargeted MR on Review !42 -> falls back to listing without refetching !42 twice.
+    mrs[42]["target_branch"] = "parent"
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_review))
+    assert res["rows"][0]["mr"]["iid"] == 42
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+    assert sum(c.endswith("/merge_requests/42") for c in gl_calls) == 1
+
+    # 11. Stranger's fork on prior row without holding its tip -> falls back, by_branch finds !99, is_ours rejects it.
+    mrs[99] = _gl_mr_payload(99, "feat/author", "deadbeef" * 5, author="stranger", fork=True)
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_author))
+    assert res["rows"][0]["mr"] is None and res["rows"][0]["next"]["step"] != "error"
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+    assert any("source_branch=feat%2Fauthor" in c for c in gl_calls)
+    assert sum(c.endswith("/merge_requests/99") for c in gl_calls) == 1
+
+    # 12. Merged MR with no replacement on a newly recreated branch -> falls back, reuses !99 once, is_ours rejects.
+    mrs[99] = _gl_mr_payload(99, "feat/author", "deadbeef" * 5, state="merged", author="me")
+    mrs[99]["merged_at"] = "2020-01-01T00:00:00Z"
+    gl_calls.clear()
+    res = greenlight._scan(save=False, only=str(wt_author))
+    assert res["rows"][0]["mr"] is None and res["rows"][0]["next"]["step"] != "error"
+    assert any("merge_requests?state=opened" in c for c in gl_calls)
+    assert any("source_branch=feat%2Fauthor" in c for c in gl_calls)
+    assert sum(c.endswith("/merge_requests/99") for c in gl_calls) == 1
+
+    # 13. Rate-limit on native targeted direct read preserves prior row stale and strips cmd.
+    mrs[42]["target_branch"] = "main"
+    def limited(endpoint):
+        err = RuntimeError("429")
+        vars(err).update(_gl_tool="glab", _gl_class="rate_limit")
+        raise err
+
+    monkeypatch.setattr(greenlight, "gl", limited)
+    stale = greenlight._scan(save=False, only=str(wt_review))["rows"][0]
+    assert stale["mr"]["iid"] == 42 and stale["_stale_forge"] and stale["_stale_class"] == "rate_limit"
     assert "cmd" not in stale["next"] and "cmd" not in stale["_base_next"]
