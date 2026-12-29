@@ -326,21 +326,23 @@ def test_a_killed_runs_clones_go_with_their_workspace(gl_home, tmp_path, monkeyp
     ios.save_workspace_record(other, {})
     names = [f"Clone 1 of gl-{ios.workspace_slug(mine)}", "Clone 2 of gl-mine-legacy",
              f"Clone 1 of gl-{ios.workspace_slug(other)}", "Clone 1 of gl-gone-00000000", "Clone 1 of iPhone 16"]
-    clones = [{"udid": n, "name": n, "isAvailable": False} for n in names]
+    clones = [{"name": f"Clone 9 of gl-{ios.workspace_slug(mine)}", "isAvailable": False}, *[{"udid": n, "name": n, "isAvailable": False} for n in names]]
 
     def fake_run(argv, **_kw):
         if argv[:4] == ["xcrun", "simctl", "--set", "testing"]:
             if argv[4] == "list":
                 return _cp(argv, 0, _sim_list_json(clones))
+            if argv[4] in ("shutdown", "delete"):
+                assert argv[5], "must not call simctl with empty udid"
             if argv[4] == "delete":
-                clones[:] = [c for c in clones if c["udid"] != argv[5]]
+                clones[:] = [c for c in clones if c.get("udid") != argv[5]]
         return _cp(argv, 0, _sim_list_json([]) if "list" in argv else "")
 
     monkeypatch.setattr(ios, "_run", fake_run)
     ios.cleanup_workspace(mine)
-    assert [c["name"] for c in clones] == names[2:]
+    assert [c["name"] for c in clones if c.get("udid")] == names[2:]
     assert ios.prune_orphans()["removed_sims"] == ["Clone 1 of gl-gone-00000000"]
-    assert [c["name"] for c in clones] == [names[2], "Clone 1 of iPhone 16"]
+    assert [c["name"] for c in clones if c.get("udid")] == [names[2], "Clone 1 of iPhone 16"]
     monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 0, json.dumps({"devices": None})))
     assert ios._delete_clones(lambda _n: True) == []
 

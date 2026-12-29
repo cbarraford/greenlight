@@ -7,7 +7,12 @@ struct HostControl {
         let all = (env[envKey] ?? "").split(separator: ",")
         // One host for each simulator the tests are spread over, and xcodebuild names those "Clone 2 of …". Without one of its own a test fails, not shares.
         let name = (env["SIMULATOR_DEVICE_NAME"] ?? "").split(separator: " ")
-        let mine = name.first == "Clone" ? (name.count > 1 ? Int(name[1]) ?? 0 : 0) : (all.count == 1 ? 1 : 0)
+        let mine: Int
+        if name.first == "Clone" {
+            mine = name.dropFirst().first.flatMap { Int($0) } ?? 0
+        } else {
+            mine = all.count == 1 ? 1 : 0
+        }
         base = (all.indices.contains(mine - 1) ? URL(string: String(all[mine - 1])) : nil) ?? URL(string: "http://127.0.0.1:1")!
     }
 
@@ -52,6 +57,8 @@ final class HostControlTests: XCTestCase {
             XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair, "SIMULATOR_DEVICE_NAME": bad]).base.absoluteString, dead, bad)
         }
         XCTAssertEqual(HostControl(env: ["GL_CONTROL": pair]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": "http://127.0.0.1:bad"]).base.absoluteString, dead)
+        XCTAssertEqual(HostControl(env: ["GL_CONTROL": "\(one),http://127.0.0.1:bad", "SIMULATOR_DEVICE_NAME": "Clone 2 of gl-ws"]).base.absoluteString, dead)
     }
 }
 
