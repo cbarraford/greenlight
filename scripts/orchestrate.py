@@ -377,9 +377,16 @@ def legacy_push_fork_cleared(r, card, key):
     return bool(key) and _is_push_only_fork(card, key) and _push_head_cleared(r)
 
 
+def _spend_bridged_fork(card, source):
+    """Drop the `verified@<pr>` verdict a push turn launched on (`source`, from _load_cached_fork): one "dispatch again" is
+    one launch, not one for every later commit, nor one that outranks a later answer about the push."""
+    if source and (card["forks"].get(source["key"]) or {}).get("ts") == source["ts"]:
+        card["forks"].pop(source["key"])
+
+
 def fork_entry(r, card, *, s=None):
     """Return `(fork_key, verdict)` for row `r`, bridging legacy/push forks at `verified@<pr>` while ahead,
-    Full send `verified@<pr>` forks while an open question flips `sig()` to `verified-push@`, and
+    parked `verified@<pr>` forks while a clean local commit flips `sig()` to `verified-push@`, and
     `verified-push@<local>:<pr>` forks if `sig()` flips back to `verified@<pr>` while `<local>` stays ahead."""
     forks = card.get("forks") if isinstance(card, dict) else None
     if not isinstance(forks, dict) or not forks:
@@ -390,7 +397,7 @@ def fork_entry(r, card, *, s=None):
     pr_sha = (r.get("mr") or {}).get("sha") or ""
     if legacy := legacy_push_fork_key(card, cur, pr_sha):
         return legacy, forks[legacy]
-    if cur.startswith("verified-push@") and pr_sha and fullsend.is_member(r):
+    if cur.startswith("verified-push@") and pr_sha:
         base = f"verified@{pr_sha}"
         if isinstance(forks.get(base), dict) and forks[base].get("choice") == FORK[-1]:
             return base, forks[base]
@@ -2172,8 +2179,14 @@ def _tag_push_fork(verdict, is_push_fork):
 
 
 def _load_cached_fork(r, card, s, records):
-    """Load the cached fork verdict (and decision records if needed), normalizing interrupted retries."""
-    _, cached = fork_entry(r, card, s=s)
+    """Load the cached fork verdict (and decision records if needed), normalizing interrupted retries.
+    A parked `verified@<pr>` verdict read for a push names its source in `bridged`: it's saved there (set_fork) until a launch spends it.
+    A push's verdict read for `verified@<pr>` (a dirty or diverged tree) keeps its cause wherever it is saved next."""
+    key, cached = fork_entry(r, card, s=s)
+    if cached and s.startswith("verified@"):
+        cached = _tag_push_fork(cached, key.startswith("verified-push@") or _is_push_only_fork(card, key))
+    elif cached and key != s and not _is_push_only_fork(card, key):
+        cached = cached | {"bridged": {"key": key, "ts": cached.get("ts")}}
     if cached and cached.get("ping_key"):
         if records is None:
             records = ws_state.decision_records()
@@ -2256,6 +2269,8 @@ def _judge_new_fork(r, card, nxt, s, why, stale, generation, *, push_fork=False)
         if stale.get("retry_model"):
             return None, {"do": "skip", "why": f"Full send model unavailable, retry scheduled (try {fails} of {REJUDGE_TRIES})"}
         return None, {"do": "skip", "why": f"the full-send model didn't answer (try {fails} of {REJUDGE_TRIES}); its question stays open"}
+    if stale and stale.get("bridged"):
+        cached["bridged"] = stale["bridged"]
     if not set_fork(r["card"], s, cached, ws_state.fork_token(card)):
         return None, {"do": "skip", "why": "card changed while judging; retry from the current situation"}
     if fullsend.is_member(r):
@@ -2485,6 +2500,7 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
                                 "assignment": assignment, "pending": True, "role": role or dispatch_role(r),
                                 **({"handoff_pane": hpane} if hpane else {}),
                                 **({"one_turn": True} if s.startswith("publish@") else {}),  # fixes and pushes (publish_brief)
+                                **({"spends": verdict["bridged"]} if verdict and verdict.get("bridged") else {}),
                                 **({"generation": generation} if generation else {}), **ci_mark(r)}] + c["dispatches"]
         elif pending:
             if expected and assignment != expected:
@@ -2499,8 +2515,9 @@ def record_dispatch(r, s, agent=None, verdict=None, expected=None, role=None):
             if c.get("steward"):
                 c["steward_expecting_from_sha"] = (r.get("mr") or {}).get("sha") or c.get("sha") or ""
                 c["steward_last_agent_state"] = "working"
+            _spend_bridged_fork(c, pending.pop("spends", None))
             if verdict:
-                saved_v = verdict | {"done": True}
+                saved_v = {k: x for k, x in verdict.items() if k != "bridged"} | {"done": True}
                 if s.startswith("verified@") and pending.get("role") != "push":
                     saved_v.pop("push_fork", None)
                 if s.startswith("verified@") and not saved_v.get("push_fork") and _legacy_push_only_dispatches(c, s):
@@ -2530,11 +2547,16 @@ def mark_interrupted(r, s, assignment=None):
         for d in c["dispatches"]:
             if d.get("sig") == s and d.get("pending") and (assignment is None or d.get("assignment") == assignment):
                 d.update(agent="launch interrupted", pending=False, judged=True)
+                _spend_bridged_fork(c, d.pop("spends", None))  # it may have started: only a new answer launches again
                 break
         ws_state.save(c)
 
 
 def set_fork(name, s, v, expected=None, decision=None):
+    """Save (or with None, drop) the verdict for `s`. One still asking you stays under the key it was read from (`bridged`),
+    so its question has one home whatever is committed, undone or throttled before a launch."""
+    if v and v.get("bridged") and v.get("choice") == FORK[-1]:
+        s, v = v["bridged"]["key"], {k: x for k, x in v.items() if k != "bridged"}
     with ws_state.lock():
         c = ws_state.load(name)
         if expected is not None and ws_state.fork_token(c) != expected:
@@ -4135,7 +4157,7 @@ def _launch_and_record_dispatch(r, name, a, key, ref, card, first, handoff, v, r
         return [f"left {name}: the user left it"]
     if hold := _verifier_hold(r, name, card, first):
         return hold
-    assignment = record_dispatch(r, a["sig"], expected=ws_state.situation_token(card))
+    assignment = record_dispatch(r, a["sig"], None, v, expected=ws_state.situation_token(card))
     if assignment is False:
         if rate_limit_handoff:
             _emit_quota_handoff(r, name, r["next"].get("agent"), "duplicate_skipped")
