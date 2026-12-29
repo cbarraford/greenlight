@@ -453,7 +453,7 @@ def run_jobs(jobs, workers, gh, budget=None, left_out=None):
             finally:
                 live.pop(p, None)
             log.seek(0)
-            out = log.read().decode(errors="replace") + (f"\ntimed out after {JOB_TIMEOUT}s\n" if timed_out else "")
+            out = log.read().decode(errors="replace") + (f"\ntimed out after {left:.0f}s\n" if timed_out else "")
         if stop.is_set():  # stopped with the run: stderr (all a gate keeps) gets where it was, maybe the test that hung
             if not tell.is_set():
                 return None
@@ -461,7 +461,7 @@ def run_jobs(jobs, workers, gh, budget=None, left_out=None):
             return None
         if timed_out and left < JOB_TIMEOUT:
             left_out.append(label)
-            print("\n".join([f"--- {label}: out of time after", *out.rstrip().splitlines()[-6:]]), flush=True)
+            print("\n".join([f"--- {label} (cut short)", *out.rstrip().splitlines()[-6:]]), flush=True)
             return None
         return label, 124 if timed_out else p.returncode, out, time.monotonic() - t0
 
@@ -638,6 +638,8 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=default_jobs(), help="Suites run at once (default: $GREENLIGHT_TEST_JOBS or host-scaled)")
     args = ap.parse_args(argv)
 
+    if args.changed and args.include_ui:
+        ap.error("--changed never runs the UI suites: it doesn't queue for the host")
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     use_cov = bool(args.coverage)
     selected = None

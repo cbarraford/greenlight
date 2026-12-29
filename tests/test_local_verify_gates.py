@@ -1084,17 +1084,17 @@ def test_invalid_check_stops_the_whole_batch(branch, gl_home):
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _lint_check():
-    """The `lint` check this repo's own lifecycle declares: the one the push gate runs, whose pass the hook must find."""
+def _own_check(name):
+    """A check as this repo's own lifecycle declares it."""
     gates, _ = local_gates.parse((ROOT / ".greenlight/lifecycle.md").read_text())
-    return next(g for g in gates if g["name"] == "lint") | {"globs": []}
+    return next(g for g in gates if g["name"] == name) | {"globs": []}
 
 
 def test_pre_push_reuses_the_push_gates_lint(branch, monkeypatch):
     (branch / "Makefile").write_text("lint typecheck:\n\t@echo $@ >> .git/checks\n")
     _git(branch, "add", "Makefile")
     _git(branch, "commit", "-qm", "checks")
-    assert local_gates.run(str(branch), gates=[_lint_check()], target="main")["complete"]
+    assert local_gates.run(str(branch), gates=[_own_check("lint")], target="main")["complete"]
     if shutil.which("uv"):  # the hook runs under `uv run`, which puts its own python3 first on PATH
         fake = branch / ".git/uvbin"
         fake.mkdir()
@@ -1192,8 +1192,9 @@ def test_focus_requires_readable_diff(branch, monkeypatch, capsys):
     assert run_py_tests.main(["--changed", "--tests-dir", str(branch / "tests")]) == 0
     assert "left to CI: every test" in capsys.readouterr().out  # nothing ran: not a plain pass
     monkeypatch.setattr(local_gates, "touched", lambda *_: None)
-    with pytest.raises(SystemExit, match="2"):
-        run_py_tests.main(["--changed"])
+    for argv in (["--changed"], ["--changed", "--include-ui"]):
+        with pytest.raises(SystemExit, match="2"):
+            run_py_tests.main(argv)
 
 
 def test_changed_run_returns_direct_test_failure(branch, monkeypatch):
@@ -1231,6 +1232,17 @@ def test_a_focused_run_out_of_time_never_hides_a_failure(branch, monkeypatch):
     folder.mkdir()
     (folder / "test_tool.py").write_text("import time\ndef test_broken():\n    assert False\ndef test_hangs():\n    time.sleep(90)\n")
     assert run_py_tests.main(["--changed", "--tests-dir", str(folder)]) == 1
+
+
+@pytest.mark.parametrize(("runner", "result", "left"), [
+    ("import sys; sys.exit(2)  # knows no such flag\n", "pass", 1),
+    ("import sys; sys.exit(sys.argv[1:] != ['--changed', '--jobs', '2'])\n", "pass", None),
+    ("import sys; sys.exit('--changed' in sys.argv)\n", "fail", None)])
+def test_the_focused_check_on_a_branch_with_an_older_runner(branch, runner, result, left):
+    # The lifecycle is main's; the runner is the branch's: one from before --changed must not send every open PR back to its builder.
+    (branch / "scripts/run_py_tests.py").write_text(runner)
+    rec = local_gates.run(str(branch), phase="verify", gates=[_own_check("focused")], target="main")["ran"][0]
+    assert (rec["result"], rec.get("left")) == (result, left)
 
 
 def test_a_partial_pass_says_so(branch):

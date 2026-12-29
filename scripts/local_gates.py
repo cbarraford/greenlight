@@ -245,7 +245,7 @@ def _toolchain():
         with contextlib.suppress(OSError):
             st = os.stat(exe)
             tools.append((os.path.realpath(exe), st.st_size, st.st_mtime_ns))
-    env = {k: os.environ.get(k) for k in ("CI", "PY", "PYTHONPATH", "VIRTUAL_ENV", "MAKEFLAGS", "NODE_PATH", "UV_PYTHON")}
+    env = {k: os.environ.get(k) for k in ("CI", "SHELLCHECK_OPTS", "PY", "PYTHONPATH", "VIRTUAL_ENV", "MAKEFLAGS", "NODE_PATH", "UV_PYTHON")}
     return hashlib.sha256(json.dumps([tools, env]).encode()).hexdigest()
 
 
