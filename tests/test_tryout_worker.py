@@ -301,11 +301,11 @@ def test_the_command_line_never_opens_the_app_on_this_machine_when_it_has_no_des
     (home / "config.json").write_text(json.dumps({"tryout": {
         "host": host, "windowless_hosts": [listed], "allow_workers": False, "min_free_gb": 0.01}}))
     (repo / "Makefile").write_text("lint test-ui:\n\t@echo $@ >> ../ran\n")
-    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
-    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
-        subprocess.run([*git, *args], check=True)
     child = {k: v for k, v in os.environ.items() if not k.startswith(("GREENLIGHT_", "GIT_"))}
     child.update(HOME=str(home), GREENLIGHT_HOME=str(home))
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.com", "-c", "user.name=T"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+        subprocess.run([*git, *args], env=child, check=True)
 
     def run(gates):
         p = subprocess.run([sys.executable, str(SCRIPTS / "tryout.py"), "run", "--cwd", str(repo), "--gates", gates, "--require",
