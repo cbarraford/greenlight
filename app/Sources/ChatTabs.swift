@@ -14,6 +14,10 @@ struct ChatTabInfo: Codable, Equatable, Identifiable {
     static let maxTitle = 40
     static let autoTitleMax = 24
 
+    static func isValidID(_ id: String) -> Bool {
+        id == mainID || id.range(of: #"^tab-[1-9][0-9]{0,9}$"#, options: .regularExpression) != nil
+    }
+
     static func mainDefault() -> ChatTabInfo {
         let now = Date().timeIntervalSince1970
         return ChatTabInfo(id: mainID, title: "Main", created: now, updated: now)
@@ -88,7 +92,26 @@ extension Core {
     }
 
     func isActiveTab(_ tabID: String, on originHost: String) -> Bool {
-        tabID == activeTabID && sameHost(originHost, chatHost)
+        session > 0 ? tabID == activeTabID : (tabID == activeTabID && sameHost(originHost, chatHost))
+    }
+
+    func tabOrigin(_ q: Question) -> String { q.originHost ?? q.host ?? chatHost }
+
+    func tabExists(_ tabID: String, on h: String) -> Bool {
+        if session > 0 { return tabs.contains { $0.id == tabID } }
+        let list = sameHost(h, chatHost) ? tabs : (hostTabs[hostNorm(h)] ?? [ChatTabInfo.mainDefault()])
+        return list.contains { $0.id == tabID }
+    }
+
+    func appendTabNote(_ text: String, tab: String, origin: String) {
+        if isActiveTab(tab, on: origin) {
+            msgs.append(Msg(.note, text))
+        } else if !closed, tabExists(tab, on: origin), let bg = tabStates[tabStateKey(tab, on: origin)] {
+            bg.msgs.append(Msg(.note, text))
+            bg.unreadAnswer = true
+            saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: tab, on: origin))
+            tabsRev &+= 1
+        }
     }
 
     func isOwningRun(_ r: Run) -> Bool {
@@ -231,29 +254,38 @@ extension Core {
     }
 
     /// Switch to another Chief chat tab without dropping pending turns or hanging up live voice mode.
-    func switchTab(to id: String) {
+    func switchTab(to id: String, persist: Bool = true) {
         guard id != activeTabID, let target = tabs.first(where: { $0.id == id }) else { return }
         let oldHost = chatHost
         flushActiveTabBuffers(on: oldHost)
         snapshotActiveTab(on: oldHost)
         restoreActiveTab(id, on: oldHost)
         activeTabByHost[hostNorm(oldHost)] = id
+        if session > 0 && persist { onSecondaryTabsChanged() }
         if voice.on { voice.switchTab(to: target.title) }
     }
 
     func cleanupSecondaryTabDir(_ id: String, on h: String) {
+        guard ChatTabInfo.isValidID(id), id != ChatTabInfo.mainID else { return }
         let p = hostPaths(for: h)
         let dir = chatDirName(session: session, tab: id)
         executor.run("\(chief(on: h, tab: id)) stop; \(chief(on: h, tab: id)) new; cd \(shellPath(p.home)) && rm -rf \(shellQuote(dir))", on: h)
     }
 
-    /// Restore persisted secondary window tab list and counter on relaunch.
+    /// Restore persisted secondary window tab list and counter on relaunch, validating IDs and deduplicating.
     func restoreSecondaryTabs(_ savedTabs: [ChatTabInfo], nextTab: Int, active: String?) {
         guard session > 0, !savedTabs.isEmpty else { return }
-        tabs = savedTabs
-        localNextTab = max(localNextTab, nextTab)
-        if let a = active, a != activeTabID, savedTabs.contains(where: { $0.id == a }) {
-            switchTab(to: a)
+        var seen = Set<String>()
+        var clean: [ChatTabInfo] = []
+        for t in savedTabs where ChatTabInfo.isValidID(t.id) && seen.insert(t.id).inserted {
+            clean.append(t)
+        }
+        if !seen.contains(ChatTabInfo.mainID) { clean.insert(ChatTabInfo.mainDefault(), at: 0) }
+        tabs = Array(clean.prefix(ChatTabInfo.maxTabs))
+        let maxNum = tabs.compactMap { $0.id.hasPrefix("tab-") ? Int($0.id.dropFirst(4)) : nil }.max() ?? 0
+        localNextTab = max(nextTab, maxNum + 1, 1)
+        if let a = active, a != activeTabID, tabs.contains(where: { $0.id == a }) {
+            switchTab(to: a, persist: false)
         }
         tabsRev &+= 1
     }
@@ -292,12 +324,14 @@ extension Core {
 
     /// Close a Chief chat tab. For primary host tabs, waits for authoritative host close before tearing down local state.
     func closeTab(_ id: String) {
-        guard tabs.count > 1, !closingTabIDs.contains(id), let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         let targetHost = chatHost
+        let closeKey = tabStateKey(id, on: targetHost)
+        let closingHere = tabs.filter { closingTabIDs.contains(tabStateKey($0.id, on: targetHost)) }.count
+        guard tabs.count - closingHere > 1, !closingTabIDs.contains(closeKey), let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
         if session > 0 {
             if id == activeTabID {
                 let fallback = tabs[idx > 0 ? idx - 1 : 1].id
-                switchTab(to: fallback)
+                switchTab(to: fallback, persist: false)
             }
             teardownTabState(id, on: targetHost)
             tabs.removeAll { $0.id == id }
@@ -306,14 +340,15 @@ extension Core {
             onSecondaryTabsChanged()
             return
         }
-        closingTabIDs.insert(id)
+        closingTabIDs.insert(closeKey)
         tabsRev &+= 1
         executor.run("\(pyCmd(on: targetHost))/chat_tabs.py close \(shellQuote(id))", on: targetHost) { [weak self] r in
             guard let self else { return }
-            self.closingTabIDs.remove(id)
-            if r.succeeded, let reply = r.decode(ChatTabsReply.self), reply.ok == true || reply.gone == true {
-                if let list = reply.tabs, !list.isEmpty {
-                    self.meetTabs(list, rev: reply.rev ?? 0, from: targetHost)
+            self.closingTabIDs.remove(closeKey)
+            let reply = r.decode(ChatTabsReply.self)
+            if (r.succeeded && reply?.ok == true) || reply?.gone == true {
+                if let list = reply?.tabs, !list.isEmpty {
+                    self.meetTabs(list, rev: reply?.rev ?? 0, from: targetHost)
                 } else {
                     self.removeClosedTabLocally(id, on: targetHost)
                 }
@@ -355,7 +390,8 @@ extension Core {
                 }
             }
             state.queue = []
-            state.proc?.terminate(); state.proc = nil
+            if let p = state.proc, p.isRunning { p.terminate() }
+            state.proc = nil
             state.run = nil
         }
         removePendingTurn(tabID: id, originHost: h, lost: false)
@@ -365,22 +401,23 @@ extension Core {
         if sk != scrollKey { ud.removeObject(forKey: sk) }
         let url = tabTranscriptFile(for: id, on: h)
         if url != transcriptFile { try? FileManager.default.removeItem(at: url) }
-        let removed = questions.contains { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(askedOn($0), h) }
-        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(askedOn($0), h) }
+        let removed = questions.contains { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(tabOrigin($0), h) }
+        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(tabOrigin($0), h) }
         if removed { onQuestionsChanged() }
     }
 
-    /// Clean up all extra window-local tabs when a secondary Center window closes (`closeL1`), and restore Main as active so closeL1 stops Main.
+    /// Clean up every tab state (including Main) when a secondary Center window closes (`closeL1`),
+    /// leaving `run`/`proc`/`queue` nil and `activeTabID == "main"` so `closeL1` stops Main's `chat-<n>` cleanly.
     func closeAllSecondaryTabs() {
         guard session > 0 else { return }
-        if activeTabID != ChatTabInfo.mainID {
-            snapshotActiveTab(on: chatHost)
-            restoreActiveTab(ChatTabInfo.mainID, on: chatHost)
+        let allIDs = Set(tabs.map(\.id)).union([ChatTabInfo.mainID, activeTabID])
+        for id in allIDs {
+            teardownTabState(id, on: chatHost)
+            if id != ChatTabInfo.mainID { cleanupSecondaryTabDir(id, on: chatHost) }
         }
-        for t in tabs where t.id != ChatTabInfo.mainID {
-            teardownTabState(t.id, on: chatHost)
-            cleanupSecondaryTabDir(t.id, on: chatHost)
-        }
+        tabStates.removeAll()
+        queue = []; if let p = proc, p.isRunning { p.terminate() }; proc = nil; run = nil
+        activeTabID = ChatTabInfo.mainID
         tabs = [ChatTabInfo.mainDefault()]
     }
 
@@ -413,35 +450,39 @@ extension Core {
         if sel.id != activeTabID { switchTab(to: sel.id) }
     }
 
-    /// Apply a shared tab list received from host `h` (rejecting stale out-of-order snapshots by `rev`).
+    /// Apply a shared tab list received from host `h` (rejecting stale out-of-order snapshots, including rev 0 after a positive rev).
     func meetTabs(_ incoming: [ChatTabInfo], rev: Int = 0, from h: String) {
         guard session == 0, !incoming.isEmpty else { return }
         let hk = hostNorm(h)
-        if rev > 0, rev < (tabsRevByHost[hk] ?? 0) { return }
+        let prevRev = tabsRevByHost[hk] ?? 0
+        if prevRev > 0, rev < prevRev { return }
         if rev > 0 { tabsRevByHost[hk] = rev }
         syncedTabHosts.insert(hk)
-        let oldIDs = Set((hostTabs[hk] ?? [ChatTabInfo.mainDefault()]).map(\.id))
+        let oldTabs = hostTabs[hk] ?? [ChatTabInfo.mainDefault()]
+        let oldIDs = Set(oldTabs.map(\.id))
         let newIDs = Set(incoming.map(\.id))
         hostTabs[hk] = incoming
         for gone in oldIDs.subtracting(newIDs) where gone != activeTabID || !sameHost(h, chatHost) {
             teardownTabState(gone, on: h)
         }
         // Also prune open questions belonging to tabs that were closed while the app was off
-        let staleQ = questions.contains { !$0.ping && $0.answer == nil && sameHost(askedOn($0), h) && !newIDs.contains($0.tabID ?? ChatTabInfo.mainID) }
+        let staleQ = questions.contains { !$0.ping && $0.answer == nil && sameHost(tabOrigin($0), h) && !newIDs.contains($0.tabID ?? ChatTabInfo.mainID) }
         if staleQ {
-            questions.removeAll { !$0.ping && $0.answer == nil && sameHost(askedOn($0), h) && !newIDs.contains($0.tabID ?? ChatTabInfo.mainID) }
+            questions.removeAll { !$0.ping && $0.answer == nil && sameHost(tabOrigin($0), h) && !newIDs.contains($0.tabID ?? ChatTabInfo.mainID) }
             onQuestionsChanged()
         }
         guard sameHost(h, chatHost) else { return }
+        let oldIdx = oldTabs.firstIndex(where: { $0.id == activeTabID }) ?? 0
         tabs = incoming
-        if !newIDs.contains(activeTabID), let first = incoming.first {
+        if !newIDs.contains(activeTabID) {
+            let pick = incoming[min(max(0, oldIdx - 1), incoming.count - 1)]
             let gone = activeTabID
             flushActiveTabBuffers(on: h)
             snapshotActiveTab(on: h)
-            restoreActiveTab(first.id, on: h)
+            restoreActiveTab(pick.id, on: h)
             teardownTabState(gone, on: h)
-            activeTabByHost[hk] = first.id
-            if voice.on { voice.switchTab(to: first.title) }
+            activeTabByHost[hk] = pick.id
+            if voice.on { voice.switchTab(to: pick.title) }
         }
         tabsRev &+= 1
     }
@@ -514,7 +555,7 @@ extension Core {
 
     func tabHasOpenQuestion(_ id: String) -> Bool {
         let openQ = questions.contains {
-            !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(askedOn($0), chatHost)
+            !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == id && sameHost(tabOrigin($0), chatHost)
         }
         if openQ { return true }
         let now = Date()
@@ -588,7 +629,7 @@ struct ChatTabStrip: View, Looked {
         let working = c.tabIsRunning(tab.id)
         let fresh = c.tabHasNewAnswer(tab.id)
         let canClose = c.tabs.count > 1
-        let closing = c.closingTabIDs.contains(tab.id)
+        let closing = c.closingTabIDs.contains(c.tabStateKey(tab.id))
         let showClose = canClose && (selected || hovered)
         let fill: Color = selected
             ? (mono ? card : (lk.dark ? Color(DS.Palette.elementActive, dark: true) : bg))

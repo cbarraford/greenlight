@@ -74,18 +74,19 @@ func pyCmd(on targetHost: String = host, env: String = "") -> String {
 }
 
 func chatDirName(session: Int, tab: String = "main") -> String {
-    let t = tab.isEmpty ? "main" : tab
-    if session > 0 { return t == "main" ? "chat-\(session)" : "chat-\(session)-\(t)" }
-    return t == "main" ? "" : "chat-\(t)"
+    let t = ChatTabInfo.isValidID(tab) ? tab : ChatTabInfo.mainID
+    if session > 0 { return t == ChatTabInfo.mainID ? "chat-\(session)" : "chat-\(session)-\(t)" }
+    return t == ChatTabInfo.mainID ? "" : "chat-\(t)"
 }
 
 func chatCmdFor(session: Int, tab: String = "main", on targetHost: String = host) -> String {
     let p = hostPaths(for: targetHost), base = "\(pyCmd(on: targetHost))/chat.py"
-    let baseDir = chatDirName(session: session, tab: tab)
-    if session > 0 { return "CHAT_DIR=\(shellPath(p.home))/\(baseDir) \(base)" }
+    let t = ChatTabInfo.isValidID(tab) ? tab : ChatTabInfo.mainID
+    let baseDir = chatDirName(session: session, tab: t)
+    if session > 0 { return "CHAT_DIR=\(shellPath(p.home))/\(shellQuote(baseDir)) \(base)" }
     if !baseDir.isEmpty {
-        let dir = selftest ? "chat-test-\(tab)" : baseDir
-        return "CHAT_DIR=\(shellPath(p.home))/\(dir) \(base)"
+        let dir = selftest ? "chat-test-\(t)" : baseDir
+        return "CHAT_DIR=\(shellPath(p.home))/\(shellQuote(dir)) \(base)"
     }
     return (selftest ? "CHAT_DIR=\(shellPath(p.home))/chat-test " : "") + base
 }

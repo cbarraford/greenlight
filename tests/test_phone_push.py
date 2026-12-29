@@ -341,7 +341,7 @@ def test_one_phone_apple_refuses_does_not_quiet_the_others(host):
 
 def test_chief_waiting_for_your_ok_is_pushed_once_and_taken_down(host, monkeypatch):
     waits = {"on": None}
-    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: waits["on"])
+    monkeypatch.setattr(phone_push.phone_chief, "waiting_all", lambda: [waits["on"]] if waits["on"] else [])
     tick()
     waits["on"] = "m1"
     noon = time.time() // 86400 * 86400 + 12 * 3600
@@ -358,7 +358,7 @@ def test_chief_waiting_for_your_ok_is_pushed_once_and_taken_down(host, monkeypat
 
 
 def test_chief_waiting_and_a_question_due_together_are_two_pushes(host, monkeypatch):
-    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: "m1")
+    monkeypatch.setattr(phone_push.phone_chief, "waiting_all", lambda: ["m1"])
     ask(1)
     ask(2)
     tick()
@@ -369,7 +369,7 @@ def test_chief_waiting_and_a_question_due_together_are_two_pushes(host, monkeypa
 
 
 def test_a_question_that_went_out_is_not_sent_again_when_chiefs_push_fails(host, monkeypatch):
-    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: "m1")
+    monkeypatch.setattr(phone_push.phone_chief, "waiting_all", lambda: ["m1"])
     ask(1)
     real, now = phone_push._curl, time.time()
     monkeypatch.setattr(phone_push, "_curl", lambda url, headers, body: (real(url, headers, body), (500, "{}") if "chief" in json.loads(body) else (200, ""))[1])
@@ -380,7 +380,7 @@ def test_a_question_that_went_out_is_not_sent_again_when_chiefs_push_fails(host,
 
 
 def test_what_chief_waits_for_when_a_phone_registers_is_on_its_screen_already(host, monkeypatch):
-    monkeypatch.setattr(phone_push.phone_chief, "waiting", lambda: "m1")
+    monkeypatch.setattr(phone_push.phone_chief, "waiting_all", lambda: ["m1"])
     phone_push.register(phone_api._devices, "phone1", {"token": "ef" * 32, "topic": "a.b", "sandbox": False})
     tick()
     assert host.sent == []

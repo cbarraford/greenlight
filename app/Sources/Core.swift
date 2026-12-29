@@ -331,25 +331,41 @@ final class Core: ObservableObject {
     @Published var files: [ChatFile] = []  // attached in the composer, sent with the next message
     @Published var fileNote = ""  // why the last file didn't attach; clears itself
     @Published var dropping = false  // files dragged over the chat
-    @Published var reading = 0 { didSet { if reading == 0 { next() } } }  // files being read and checked off the main thread; Send (and a spoken turn) waits for them
+    @Published var readingByTab = [String: Int]()  // per-(host, tab) files being read off the main thread; Send and spoken turns wait for their own tab
+    var reading: Int {
+        get { readingCount(forTab: activeTabID, on: chatHost) }
+        set { setReadingCount(newValue, forTab: activeTabID, on: chatHost) }
+    }
+    func readingCount(forTab tabID: String, on originHost: String) -> Int {
+        readingByTab[tabStateKey(tabID, on: originHost)] ?? 0
+    }
+    private func setReadingCount(_ count: Int, forTab tabID: String, on originHost: String) {
+        let key = tabStateKey(tabID, on: originHost)
+        let clamped = max(0, count)
+        readingByTab[key] = clamped == 0 ? nil : clamped
+        if clamped == 0 { next(forTab: tabID, on: originHost) }
+    }
+    private func adjustReading(_ delta: Int, tab: String, origin: String) {
+        setReadingCount(readingCount(forTab: tab, on: origin) + delta, forTab: tab, on: origin)
+    }
     let reader = DispatchQueue(label: "greenlight.attach", qos: .userInitiated)  // one at a time: files land in the order they came
     func attach(_ urls: [URL]) { read { urls.map(chatFile(at:)) } }
     func attach(_ data: Data, name: String) { read { [chatFile(data, name: name)] } }
     private func read(_ work: @escaping () -> [(file: ChatFile?, error: String?)]) {
         let originHost = chatHost, originTab = activeTabID
-        reading += 1
+        adjustReading(1, tab: originTab, origin: originHost)
         reader.async { [weak self] in
             let rs = work()
             DispatchQueue.main.async {
                 rs.forEach { self?.add($0, toTab: originTab, on: originHost) }
-                self?.reading -= 1
+                self?.adjustReading(-1, tab: originTab, origin: originHost)
             }
         }  // added before the count drops: a turn waiting on it goes then
     }
     private func add(_ r: (file: ChatFile?, error: String?), toTab tabID: String? = nil, on originHost: String? = nil) {
         let targetTab = tabID ?? activeTabID, targetHost = originHost ?? chatHost
         if !isActiveTab(targetTab, on: targetHost) {
-            let bg = ensureTabState(targetTab, on: targetHost)
+            guard !closed, tabExists(targetTab, on: targetHost), let bg = tabStates[tabStateKey(targetTab, on: targetHost)] else { return }
             guard let f = r.file else {
                 let why = r.error ?? "That file couldn't be attached."
                 bg.refused.append(why); bg.fileNote = why
@@ -416,8 +432,8 @@ final class Core: ObservableObject {
         let left = Left(), q = OperationQueue()
         q.maxConcurrentOperationCount = 1
         left.n = ps.reduce(0) { $0 + max(1, $1.fileNames.count) }
-        left.held = left.n; reading += left.n  // Send waits for them, but not forever: a promise may never be kept
-        let release = { [weak self] (k: Int) in let k = min(k, left.held); left.held -= k; self?.reading -= k }
+        left.held = left.n; adjustReading(left.n, tab: originTab, origin: originHost)  // Send waits for them, but not forever: a promise may never be kept
+        let release = { [weak self] (k: Int) in let k = min(k, left.held); left.held -= k; self?.adjustReading(-k, tab: originTab, origin: originHost) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in  // what hasn't come by then is dropped, and said: a turn waiting on it goes without it
             if left.held > 0 { left.late = true; self?.add((nil, "\(left.held == 1 ? "A dropped file" : "\(left.held) dropped files") didn't arrive in 30 seconds: drop \(left.held == 1 ? "it" : "them") again."), toTab: originTab, on: originHost) }
             release(left.held)
@@ -1213,7 +1229,7 @@ final class Core: ObservableObject {
     var waiting: [Question] { questions.filter { $0.answer == nil && $0.inQueue } }
     /// This chat's open question for a typed reply: the newest reply with choices in the active tab on the chat's host.
     var openChatQuestion: Question? {
-        openQuestions.last { !$0.ping && ($0.tabID ?? ChatTabInfo.mainID) == activeTabID && sameHost($0.host ?? chatHost, chatHost) }
+        openQuestions.last { !$0.ping && ($0.tabID ?? ChatTabInfo.mainID) == activeTabID && sameHost(tabOrigin($0), chatHost) }
     }
     /// Open pings that name workspaces, for the dashboard's cards/hexes (mc.bell's third argument). Includes board-only pings.
     var asked: [[String: Any]] {
@@ -1472,7 +1488,7 @@ final class Core: ObservableObject {
             if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
             (chatTarget ?? self).send(msg, shown: text, on: on, answering: Answering(q: q, text: text, owner: chatTarget == nil ? nil : self),
                                       tab: q.ping ? nil : (q.tabID ?? ChatTabInfo.mainID),
-                                      origin: q.ping ? nil : (q.host ?? chatHost))
+                                      origin: q.ping ? nil : tabOrigin(q))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
     }
@@ -1832,7 +1848,8 @@ final class Core: ObservableObject {
         let replies = msgs.filter { $0.role == .greenlight && !$0.failed && sameHost($0.host ?? chatHost, chatHost) }
         let justAsked = replies.last.map { $0.asksPlainly || $0.questionExpired || q != nil && !$0.options.isEmpty } ?? false  // what comes next may answer it
         if !justAsked && option == nil && fs.isEmpty && attached.allSatisfy(\.sent) && dwimCandidate(t) {  // a board command: done now, or Chief's if dwim.py won't
-            return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t) }
+            let originTab = activeTabID, originHost = chatHost
+            return dwim(t, source: "chat") { [weak self] note in self?.send(note + t, shown: t, tab: originTab, origin: originHost) }
         }
         // Typing one of its options answers it now, when no question without a card (no options, or expired) came after it: only chat.py knows
         // if that one is over. Then, and for anything else, it goes as it is: decisions.py chat_pick or Chief's mark says what it answered.
@@ -1913,13 +1930,14 @@ final class Core: ObservableObject {
     func next(forTab tabID: String? = nil, on originHost: String? = nil) {
         let tid = tabID ?? activeTabID, origin = originHost ?? chatHost
         let active = isActiveTab(tid, on: origin)
+        let tabReading = readingCount(forTab: tid, on: origin)
         if active {
             guard run == nil else { return }
             var blockedHosts = Set<String>()
             guard let i = queue.firstIndex(where: { q in
                 let h = hostNorm(q.on ?? origin)
                 if clearingCount(on: h, tab: tid) > 0 || blockedHosts.contains(h) { return false }
-                if q.waits && reading > 0 { blockedHosts.insert(h); return false }
+                if q.waits && tabReading > 0 { blockedHosts.insert(h); return false }
                 return true
             }) else { return carryOn() }  // nothing to send: one held back by the turn that just ended
             let q = queue.remove(at: i)
@@ -1934,7 +1952,7 @@ final class Core: ObservableObject {
         guard let i = bg.queue.firstIndex(where: { q in
             let h = hostNorm(q.on ?? origin)
             if clearingCount(on: h, tab: tid) > 0 || blockedHosts.contains(h) { return false }
-            if q.waits && reading > 0 { blockedHosts.insert(h); return false }
+            if q.waits && tabReading > 0 { blockedHosts.insert(h); return false }
             return true
         }) else { return }
         let q = bg.queue.remove(at: i)
@@ -1976,8 +1994,7 @@ final class Core: ObservableObject {
             if !sameHost(h, destOrigin) {  // the asking host's Chief gets the bare reply decisions.heard matches: not this chat's hexes, focus, --done or --only
                 msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked."))
                 let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.meterStale = true; r.answering = answering
-                r.tabID = destTab; r.originHost = destOrigin
-                return start(r, chatSend(on: h, scoped: false, tab: destTab), tellDone: false, stdin: text)
+                return start(r, chatSend(on: h, scoped: false, tab: ChatTabInfo.mainID), tellDone: false, stdin: text, tab: destTab, origin: destOrigin)
             }
             var payload = voice.on ? voiceNote + text : text
             let new = attached.filter { !$0.sent }  // each docked hex goes over once; the chat session keeps it
@@ -1992,13 +2009,11 @@ final class Core: ObservableObject {
             }
             if fs.isEmpty {
                 let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering
-                r.tabID = destTab; r.originHost = destOrigin
-                return start(r, chatSend(on: h, tab: destTab), stdin: payload)
+                return start(r, chatSend(on: h, tab: destTab), stdin: payload, tab: destTab, origin: destOrigin)
             }
             let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
             let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call; r.answering = answering
-            r.tabID = destTab; r.originHost = destOrigin
-            start(r, chatSend(on: h, tab: destTab) + " --attach", stdin: body)
+            start(r, chatSend(on: h, tab: destTab) + " --attach", stdin: body, tab: destTab, origin: destOrigin)
             return
         }
         // Background tab (same host or another host): preserves full queue, attachments, and origin host
@@ -2009,19 +2024,23 @@ final class Core: ObservableObject {
         }
         expireApprovalsIn(bg, tabID: destTab, originHost: destOrigin, as: "expired_replaced", save: false, only: { sameHost($0.host ?? destOrigin, h) })
         let you = [shown ?? text, fs.map { "📎 \($0.name)" }.joined(separator: "  ")].filter { !$0.isEmpty }.joined(separator: "\n")
+        if answering == nil && !(shown?.isEmpty ?? false) {
+            autoTitleTabIfNeeded(destTab, message: shown ?? text, on: destOrigin)
+        }
         bg.msgs.append(Msg(.you, you))
-        saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: destTab, on: destOrigin))
         let onChat = sameHost(h, destOrigin)
+        let remoteTab = onChat ? destTab : ChatTabInfo.mainID
         if !onChat { bg.msgs.append(Msg(.note, "Answered on \(hostDisplayName(h)), where the question was asked.")) }
-        let payload = (spoken && voice.on) ? voiceNote + text : text
+        saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: destTab, on: destOrigin))
+        let payload = (onChat && spoken && voice.on) ? voiceNote + text : text
         if fs.isEmpty {
             let r = Run(shown ?? text, on: h); r.spoken = spoken; r.handOff = call; r.answering = answering; r.meterStale = !onChat
-            start(r, chatSend(on: h, scoped: onChat, tab: destTab), tellDone: onChat, stdin: onChat ? payload : text, tab: destTab, origin: destOrigin)
+            start(r, chatSend(on: h, scoped: onChat, tab: remoteTab), tellDone: onChat, stdin: payload, tab: destTab, origin: destOrigin)
             return
         }
         let body = (try? JSONSerialization.data(withJSONObject: ["text": payload, "files": fs.map(\.json)])).map { String(decoding: $0, as: UTF8.self) } ?? ""
         let r = Run(you, on: h); r.files = fs; r.text = shown ?? text; r.spoken = spoken; r.handOff = call; r.answering = answering; r.meterStale = !onChat
-        start(r, chatSend(on: h, scoped: onChat, tab: destTab) + " --attach", tellDone: onChat, stdin: body, tab: destTab, origin: destOrigin)
+        start(r, chatSend(on: h, scoped: onChat, tab: remoteTab) + " --attach", tellDone: onChat, stdin: body, tab: destTab, origin: destOrigin)
     }
 
     private func expireApprovalsIn(_ bg: ChatTabState, tabID: String, originHost: String, as reason: String = "expired",
@@ -2165,7 +2184,7 @@ final class Core: ObservableObject {
         focusSent = ""  // the new conversation hasn't heard where you are
         picks += 1; light([], false)  // nor lit anything
         if voice.on { voice.wait("Listening", note); if !keepQueue { voice.dropPending() }; voice.turnsGone() }
-        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == activeTabID && sameHost(askedOn($0), chatHost) }  // this tab's conversation is gone
+        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == activeTabID && sameHost(tabOrigin($0), chatHost) }  // this tab's conversation is gone
         retractChatBanners()
         heldBanners.removeAll { $0.freeform }  // its turns' held banners too: a reply would reach the new conversation
         let chats = Set(questions.filter { !$0.ping }.map(\.id))  // an answer to its question still queued: a failure leaves it closed, unheld
@@ -2182,8 +2201,9 @@ final class Core: ObservableObject {
             bg.doneSince = Core.boundDone(r.told + bg.doneSince)
             r.told = []
             r.stopping = true
-            executor.run("\(chief(on: r.runHost, tab: tid)) stop", on: r.runHost)
-            bg.proc?.terminate(); bg.proc = nil
+            executor.run("\(chief(on: r.runHost, tab: r.remoteTabID)) stop", on: r.runHost)
+            if let p = bg.proc, p.isRunning { p.terminate() }
+            bg.proc = nil
             bg.run = nil
         }
         removePendingTurn(tabID: tid, originHost: originHost, lost: false)
@@ -2196,8 +2216,8 @@ final class Core: ObservableObject {
         bg.savedScroll = nil; ud.removeObject(forKey: tabScrollKey(for: tid, on: originHost))
         bg.focusSent = ""
         bg.context = 0; bg.window = 0; bg.unreadAnswer = false
-        let removed = questions.contains { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == tid && sameHost(askedOn($0), originHost) }
-        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == tid && sameHost(askedOn($0), originHost) }
+        let removed = questions.contains { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == tid && sameHost(tabOrigin($0), originHost) }
+        questions.removeAll { !$0.ping && $0.answer == nil && ($0.tabID ?? ChatTabInfo.mainID) == tid && sameHost(tabOrigin($0), originHost) }
         if removed { onQuestionsChanged() }
         resetAutoTitleIfNeeded(tid, on: originHost)
         sendNew(on: originHost, tab: tid, origin: originHost)
@@ -2237,6 +2257,7 @@ final class Core: ObservableObject {
     func switchProject(to targetHost: String, label projectLabel: String) {
         let prevChatHost = chatHost
         let prevRunHost = run?.runHost ?? prevChatHost
+        let prevRunTab = run?.remoteTabID ?? activeTabID
         let prevTab = activeTabID
         let note = switchProjectNote(project: projectLabel, host: targetHost)
         resetLocalState(keepQueue: false, clearAttached: true, note: note)
@@ -2245,8 +2266,18 @@ final class Core: ObservableObject {
             resetLocalState(keepQueue: false, clearAttached: true, note: note)
         }
         syncConnected()
-        sendNew(on: prevRunHost, tab: prevTab, origin: prevChatHost)
-        if !sameHost(targetHost, prevRunHost) { sendNew(on: targetHost, tab: activeTabID, origin: chatHost) }
+        var clearedKeys = Set<String>()
+        let targets: [(runHost: String, tab: String, origin: String)] = [
+            (prevChatHost, prevTab, prevChatHost),
+            (prevRunHost, prevRunTab, prevChatHost),
+            (targetHost, activeTabID, chatHost),
+        ]
+        for t in targets {
+            let k = clearingKey(tab: t.tab, runHost: t.runHost)
+            if clearedKeys.insert(k).inserted {
+                sendNew(on: t.runHost, tab: t.tab, origin: t.origin)
+            }
+        }
     }
 
     func stop() {
@@ -2254,7 +2285,7 @@ final class Core: ObservableObject {
         guard let r = run, !r.stopping else { return }
         r.stopping = true
         r.status = "Stopping"; r.thinking = false
-        executor.run("\(chief(on: r.runHost, tab: r.tabID)) stop", on: r.runHost)
+        executor.run("\(chief(on: r.runHost, tab: r.remoteTabID)) stop", on: r.runHost)
     }
 
     /// tellDone: a chat turn (all but Compact) takes the buttons pressed since the last one (acted) as chat.py's --done, kept
@@ -2304,21 +2335,29 @@ final class Core: ObservableObject {
 
     /// Resumes every turn saved when the app last quit mid-reply (both active and background tabs), restoring each into its owning tab.
     func resumeTurn() {
-        var pending: [[String: Any]] = []
+        var pending: [(rec: [String: Any], fromLost: Bool, legacyKey: String?, mapKey: String?, entryKey: String?)] = []
         if run == nil, let key = [pendingKey, lostKey].first(where: { ud.dictionary(forKey: $0) != nil }),
            let p = ud.dictionary(forKey: key) {
-            ud.removeObject(forKey: key)
-            pending.append(p)
+            pending.append((p, key == lostKey, key, nil, nil))
         }
         for mapKey in [pendingTurnsKey, lostTurnsKey] {
             if let map = ud.dictionary(forKey: mapKey) as? [String: [String: Any]] {
-                ud.removeObject(forKey: mapKey)
-                pending.append(contentsOf: map.values)
+                for (ek, p) in map {
+                    pending.append((p, mapKey == lostTurnsKey, nil, mapKey, ek))
+                }
             }
         }
-        for p in pending {
-            guard let id = p["id"] as? String, id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else { continue }
-            let tabID = (p["tab"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ChatTabInfo.mainID
+        for item in pending {
+            let p = item.rec
+            guard let id = p["id"] as? String, id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil else {
+                if let lk = item.legacyKey { ud.removeObject(forKey: lk) }
+                else if let mk = item.mapKey, let ek = item.entryKey, var map = ud.dictionary(forKey: mk) as? [String: [String: Any]] {
+                    map.removeValue(forKey: ek)
+                    if map.isEmpty { ud.removeObject(forKey: mk) } else { ud.set(map, forKey: mk) }
+                }
+                continue
+            }
+            let tabID = (p["tab"] as? String).flatMap { ChatTabInfo.isValidID($0) ? $0 : nil } ?? ChatTabInfo.mainID
             let originHost = (p["origin"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? chatHost
             let runHost = (p["host"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? originHost
             let active = isActiveTab(tabID, on: originHost)
@@ -2330,6 +2369,7 @@ final class Core: ObservableObject {
             r.watch = p["watch"] as? Bool ?? false; r.checkIn = p["checkIn"] as? Bool ?? false
             r.turnId = id; r.model = model; r.resumed = true
             savePendingTurn(r, id)
+            if item.fromLost { removePendingTurn(tabID: tabID, originHost: originHost, lost: true) }
             if active { run = r } else { ensureTabState(tabID, on: originHost).run = r }
             tabsRev &+= 1
             log(.chief, name, .status, "picking up the reply that was running when Greenlight quit")
@@ -2341,7 +2381,7 @@ final class Core: ObservableObject {
     /// and `send` streamed the same lines), so a refollow neither logs nor speaks anything twice.
     private func followTurn(_ r: Run, _ id: String) {
         r.seen = 0
-        let p = executor.stream("\(chief(on: r.runHost, tab: r.tabID)) follow \(shellQuote(id))", on: r.runHost, mux: true, onReplace: { [weak self] p in
+        let p = executor.stream("\(chief(on: r.runHost, tab: r.remoteTabID)) follow \(shellQuote(id))", on: r.runHost, mux: true, onReplace: { [weak self] p in
             guard let self else { return }
             if self.isActiveTab(r.tabID, on: r.originHost) && self.run === r { self.proc = p }
             else if let bg = self.tabStates[self.tabStateKey(r.tabID, on: r.originHost)], bg.run === r { bg.proc = p }
@@ -2616,6 +2656,36 @@ final class Core: ObservableObject {
         }
     }
 
+    private func restoreFailedFiles(_ r: Run, active: Bool, bg: ChatTabState?) {
+        if r.spoken {
+            let note = "Not sent: \(r.files.map(\.name).joined(separator: ", ")). Drop them again to send them with what you say next."
+            if active { fileSays(note) } else { bg?.fileNote = note }
+            return
+        }
+        guard active || bg != nil else { return }
+        var back = active ? files : (bg?.files ?? [])
+        for f in r.files where back.count < ChatFile.maxFiles
+            && back.reduce(f.data.count, { $0 + $1.data.count }) <= ChatFile.maxTotal
+            && !back.contains(where: { $0.id == f.id }) { back.append(f) }
+        let out = r.files.filter { f in !back.contains { $0.id == f.id } }.map(\.name)
+        let note = out.isEmpty
+            ? "Your files are back above the field, to send again."
+            : "Not sent and no room beside the files you added: \(out.joined(separator: ", ")). Attach them again to send them."
+        if active {
+            files = back
+            if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { input = r.text }
+            fileSays(note)
+        } else if let bg {
+            bg.files = back
+            if bg.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                bg.input = r.text
+                let dk = tabDraftKey(for: r.tabID, on: r.originHost)
+                if !r.text.isEmpty { ud.set(r.text, forKey: dk) }
+            }
+            bg.fileNote = note
+        }
+    }
+
     func finish(_ r: Run, ok: Bool, text: String, questionStatus: String? = nil, questionID: String? = nil,
                 supersededQuestionIDs: [String] = []) {
         let active = isActiveTab(r.tabID, on: r.originHost) && (run === r || run == nil)
@@ -2641,25 +2711,7 @@ final class Core: ObservableObject {
             return
         }
         if !ok && !r.files.isEmpty {
-            if active {
-                if r.spoken {
-                    fileSays("Not sent: \(r.files.map(\.name).joined(separator: ", ")). Drop them again to send them with what you say next.")
-                } else {
-                    var back = files
-                    for f in r.files where back.count < ChatFile.maxFiles && back.reduce(f.data.count, { $0 + $1.data.count }) <= ChatFile.maxTotal && !back.contains(where: { $0.id == f.id }) { back.append(f) }
-                    files = back
-                    if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { input = r.text }
-                    let out = r.files.filter { f in !back.contains { $0.id == f.id } }.map(\.name)
-                    fileSays(out.isEmpty ? "Your files are back above the field, to send again."
-                             : "Not sent and no room beside the files you added: \(out.joined(separator: ", ")). Attach them again to send them.")
-                }
-            } else if let bg, !r.spoken {
-                var back = bg.files
-                for f in r.files where back.count < ChatFile.maxFiles && back.reduce(f.data.count, { $0 + $1.data.count }) <= ChatFile.maxTotal && !back.contains(where: { $0.id == f.id }) { back.append(f) }
-                bg.files = back
-                if bg.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { bg.input = r.text }
-                bg.fileNote = "Your files are back above the field, to send again."
-            }
+            restoreFailedFiles(r, active: active, bg: bg)
         }
         var st = staged(text)
         if ok && !r.stopping { st.applyQuestionStatus(questionStatus) }
@@ -2695,7 +2747,6 @@ final class Core: ObservableObject {
             msgs.append(m)
         } else if let bg {
             bg.msgs.append(m)
-            saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: r.tabID, on: r.originHost))
         }
         var chatQ: Question?
         var suppressedRepeat = st.questionAlreadyAnswered
@@ -2704,6 +2755,7 @@ final class Core: ObservableObject {
         if ok && !options.isEmpty {
             var q = Question(text: body, options: options, ping: false)
             q.host = r.runHost  // retain the asking host when this window later switches projects
+            q.originHost = r.originHost
             q.tabID = r.tabID
             q.rows = st.hexes.map { resolveHexes($0, pucks, scope: onChat ? scope() : nil) }
             q.decisionID = questionID
@@ -2729,6 +2781,9 @@ final class Core: ObservableObject {
                 questions.append(q); chatQ = q
                 onQuestionsChanged()
             }
+        }
+        if !active, let bg {
+            saveTabTranscript(bg.msgs, to: tabTranscriptFile(for: r.tabID, on: r.originHost))
         }
         if active && ok && !r.stopping && (!parts.shown.isEmpty || count != nil) {
             picks += 1

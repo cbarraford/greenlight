@@ -416,15 +416,24 @@ extension App {
 
     // MARK: Secondary Greenlight Center windows (id > 0)
 
+    static func serializeL1Window(id: Int, only: [String]?, core: Core) -> [String: Any] {
+        var entry: [String: Any] = ["id": id, "localNextTab": core.localNextTab, "activeTab": core.activeTabID]
+        if let only { entry["only"] = only }
+        if let data = try? JSONEncoder().encode(core.tabs), let raw = String(data: data, encoding: .utf8) {
+            entry["tabs"] = raw
+        }
+        return entry
+    }
+
+    static func applySavedL1Tabs(from d: [String: Any], to core: Core) {
+        guard let rawTabs = d["tabs"] as? String, let data = rawTabs.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([ChatTabInfo].self, from: data), !decoded.isEmpty else { return }
+        let nextN = d["localNextTab"] as? Int ?? 1
+        core.restoreSecondaryTabs(decoded, nextTab: nextN, active: d["activeTab"] as? String)
+    }
+
     func saveL1s() {
-        ud.set(secondaryCenters.map { l -> [String: Any] in
-            var entry: [String: Any] = ["id": l.id, "localNextTab": l.core.localNextTab, "activeTab": l.core.activeTabID]
-            if let only = l.only { entry["only"] = only }
-            if let data = try? JSONEncoder().encode(l.core.tabs), let raw = String(data: data, encoding: .utf8) {
-                entry["tabs"] = raw
-            }
-            return entry
-        }, forKey: "l1Windows")
+        ud.set(secondaryCenters.map { Self.serializeL1Window(id: $0.id, only: $0.only, core: $0.core) }, forKey: "l1Windows")
     }
 
     /// Its Chief's scope: its projects, the whole time it's open (it's a window: it closes rather than hides).
@@ -541,11 +550,7 @@ extension App {
         for d in saved {
             if let id = d["id"] as? Int, id > 0 {
                 let l = makeL1(id, only: livePick(d["only"] as? [String], known: nil))
-                if let rawTabs = d["tabs"] as? String, let data = rawTabs.data(using: .utf8),
-                   let decoded = try? JSONDecoder().decode([ChatTabInfo].self, from: data), !decoded.isEmpty {
-                    let nextN = d["localNextTab"] as? Int ?? max(1, decoded.compactMap { $0.id.hasPrefix("tab-") ? Int($0.id.dropFirst(4)) : nil }.max().map { $0 + 1 } ?? 1)
-                    l.core.restoreSecondaryTabs(decoded, nextTab: nextN, active: d["activeTab"] as? String)
-                }
+                Self.applySavedL1Tabs(from: d, to: l.core)
                 revealOnPaint(l.window, l.web)
                 l.window.orderFront(nil)
             }
@@ -557,7 +562,7 @@ extension App {
         guard !l.isPrimary else { return }
         l.core.closed = true
         l.core.abandonPendingAnswers(reason: "window closed before sending")
-        l.core.queue = []; l.core.proc?.terminate(); l.core.run = nil  // its turn's late result writes nothing (onExit checks run)
+        l.core.queue = []; if let p = l.core.proc, p.isRunning { p.terminate() }; l.core.proc = nil; l.core.run = nil  // its turn's late result writes nothing (onExit checks run)
         if !l.core.voice.idle { l.core.voice.stopAll() }
         l.core.recorder?.stop(); l.core.recorder.map { try? FileManager.default.removeItem(at: $0.url) }; l.core.recorder = nil; l.core.recording = nil
         l.core.cancelPlans()
