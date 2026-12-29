@@ -21,13 +21,13 @@ final class LocalHTTP: @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [Req] = []
     private let board: Bool
-    private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp
+    private let handler: @Sendable (Req) -> Resp, loft: @Sendable (Req) -> Resp, runway: @Sendable (Req) -> Resp
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var requests: [Req] { lock.withLock { _requests } }
 
-    /// loft: what it says of its goals. `board`: it has a Center, and `handler` answers for it too. Most of these hosts only have questions.
-    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, board: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
-        (self.board, self.handler, self.loft) = (board, handler, loft)
+    /// loft/runway: what it says of its goals and Runway. `board`: it has a Center, and `handler` answers for it too. Most of these hosts only have questions.
+    init(loft: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, runway: @escaping @Sendable (Req) -> Resp = { _ in .json(404, "{}") }, board: Bool = false, _ handler: @escaping @Sendable (Req) -> Resp) throws {
+        (self.board, self.handler, self.loft, self.runway) = (board, handler, loft, runway)
         let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         precondition(s >= 0)
         var one: Int32 = 1
@@ -94,7 +94,7 @@ final class LocalHTTP: @unchecked Sendable {
         }
         let req = Req(method: String(parts[0]), path: String(parts[1]), auth: auth, body: body)
         lock.withLock { _requests.append(req) }
-        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
+        let resp = req.path.hasPrefix("/v1/loft") ? loft(req) : req.path == "/v1/runway" ? runway(req) : req.path == "/v1/center" && !board ? .json(404, "{}") : handler(req)
         if resp.status == 0 { return }  // the connection ends with no answer
         var head = "HTTP/1.1 \(resp.status) OK\r\nContent-Length: \(resp.body.count)\r\nConnection: close\r\n"
         for (k, v) in resp.headers { head += "\(k): \(v)\r\n" }
@@ -1691,5 +1691,200 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
         try await first.value
         #expect(!gate.timedOut)
         #expect(!store.pairing && store.hosts.count == 1)
+    }
+}
+
+@Suite struct RunwayTests {
+    private func trackJSON(
+        id: String, pr: Int? = nil, ref: String = "", title: String = "Change",
+        kind: String = "track", say: String = "Being reviewed", waiting: Bool = false,
+        stage: String = "Review", pos: Double = 0.3, back: Bool = false,
+        at: Double = 1000, since: Double = 500, askedAt: Double = 0, moves: String = "[]"
+    ) -> String {
+        let prVal = pr.map(String.init) ?? "null"
+        return """
+        {"id":"\(id)","workspace":"ws-\(id)","pr":\(prVal),"ref":"\(ref)","title":"\(title)","kind":"\(kind)","say":"\(say)","waiting":\(waiting),"stage":"\(stage)","pos":\(pos),"back":\(back),"at":\(at),"since":\(since),"asked_at":\(askedAt),"moves":\(moves)}
+        """
+    }
+
+    private func mergedJSON(
+        id: String, pr: Int = 1, ref: String = "#1", title: String = "Merged",
+        at: Double = 1000, checked: Int = 7, part: Int = 0, of: Int = 7,
+        summary: String = "All checked", proof: String? = nil
+    ) -> String {
+        let proofField = proof.map { #","proof":\#($0)"# } ?? ""
+        return """
+        {"id":"\(id)","pr":\(pr),"ref":"\(ref)","title":"\(title)","at":\(at),"checked":\(checked),"part":\(part),"of":\(of),"summary":"\(summary)"\(proofField)}
+        """
+    }
+
+    private func runwayResp(_ tracks: [String], merged: [String] = []) -> LocalHTTP.Resp {
+        .json(200, #"{"stages":["Build","Review","Check","Try it out","Merge"],"tracks":[\#(tracks.joined(separator: ","))],"merged":[\#(merged.joined(separator: ","))]}"#)
+    }
+
+    @Test func runwayDecodesAndHandlesOlderHostsAndUnknownTokens() throws {
+        let json = """
+        {"stages":["Build","Review","Check","Try it out","Merge"],
+         "tracks":[{"id":"shop #1","workspace":"w1","pr":1,"ref":"#1","title":"One","kind":"future_kind","say":"S","waiting":false,"stage":"Build","pos":1.5,"back":false,"at":100,"since":50,"asked_at":0,"moves":[]}],
+         "merged":[
+           {"id":"shop #2","pr":2,"ref":"#2","title":"With proof","at":200,"checked":1,"part":1,"of":3,"summary":"1 not checked, 1 partly",
+            "proof":[{"name":"Does the job","state":"full"},{"name":"Security","state":"part"},{"name":"Speed","state":"unknown"}]},
+           {"id":"shop #3","pr":3,"ref":"#3","title":"Older host","at":100,"checked":2,"part":1,"of":4,"summary":"1 not checked, 1 partly"}
+         ]}
+        """
+        let page = try JSONDecoder().decode(RunwayPage.self, from: Data(json.utf8))
+        #expect(page.tracks[0].kind == .track)
+        #expect(page.tracks[0].clampedPos == 1.0)
+        #expect(page.merged[0].marks == [.full, .part, .none])
+        #expect(page.merged[1].proof == nil)
+        #expect(page.merged[1].marks == [.full, .full, .part, .none])
+    }
+
+    @Test func trackProgressAndVisitWindowMatchTheMacsRules() {
+        let moves = [
+            RunwayPage.Move(at: 100, from: 0.0, to: 0.3),
+            RunwayPage.Move(at: 200, from: 0.3, to: 0.7),
+            RunwayPage.Move(at: 300, from: 0.7, to: 0.5),
+        ]
+        let sentBackTrack = RunwayPage.Track(
+            id: "shop #9", workspace: "w", pr: 9, ref: "#9", title: "T",
+            kind: .track, say: "Being checked", waiting: false, stage: "Check",
+            pos: 0.5, back: true, at: 300, since: 50, asked_at: 0, moves: moves
+        )
+        // Looked at t=250 (when at 0.7): now at 0.5 -> sent back, not moved forward
+        let p250 = sentBackTrack.progress(since: 250)
+        #expect(p250.sentBack && !p250.moved && abs(p250.was - 0.5) < 0.001)
+        // Looked at t=150 (when at 0.3): now at 0.5 -> moved forward from 0.3, not sent back
+        let p150 = sentBackTrack.progress(since: 150)
+        #expect(!p150.sentBack && p150.moved && abs(p150.was - 0.3) < 0.001)
+        // Looked at t=350 (after last move): stationary
+        let p350 = sentBackTrack.progress(since: 350)
+        #expect(!p350.sentBack && !p350.moved && abs(p350.was - 0.5) < 0.001)
+
+        // Waiting dependency is never flagged sent back
+        let waitingTrack = RunwayPage.Track(
+            id: "shop #10", workspace: "w", pr: 10, ref: "#10", title: "W",
+            kind: .track, say: "Waiting on #12 to merge", waiting: true, stage: "Check",
+            pos: 0.5, back: false, at: 300, since: 50, asked_at: 0, moves: moves
+        )
+        #expect(!waitingTrack.progress(since: 250).sentBack)
+
+        // Visit window (RWY_GAP = 900s)
+        let first = Runway.looked(now: 100_000, seen: 0, since: 0)
+        #expect(first.since == 100_000 - 86_400 && first.seen == 100_000 && first.save)
+        let soon = Runway.looked(now: 100_030, seen: 100_000, since: first.since)
+        #expect(soon.since == first.since && !soon.save)
+        let sameVisit = Runway.looked(now: 100_500, seen: 100_000, since: first.since)
+        #expect(sameVisit.since == first.since && sameVisit.seen == 100_500 && sameVisit.save)
+        let newVisit = Runway.looked(now: 102_000, seen: 100_500, since: first.since)
+        #expect(newVisit.since == 100_500 && newVisit.seen == 102_000 && newVisit.save)
+    }
+
+    @Test @MainActor func runwayMergesTwoHostsOrdersTracksAndSetsHeading() async throws {
+        let a = try LocalHTTP(runway: { _ in
+            self.runwayResp(
+                [
+                    self.trackJSON(id: "shop #50", pr: 50, ref: "#50", title: "Later build", kind: "track", stage: "Build", pos: 0.1),
+                    self.trackJSON(id: "shop #10", pr: 10, ref: "#10", title: "Shared PR", kind: "track", stage: "Check", pos: 0.5),
+                    self.trackJSON(id: "shop local", title: "Host A local", kind: "track", stage: "Review", pos: 0.3),
+                ],
+                merged: [
+                    self.mergedJSON(id: "shop #100", pr: 100, ref: "#100", title: "First", at: 500, checked: 5, part: 0, of: 7, summary: "2 not checked"),
+                ]
+            )
+        }) { _ in .json(200, #"{"questions":[]}"#) }
+        let b = try LocalHTTP(runway: { _ in
+            self.runwayResp(
+                [
+                    self.trackJSON(id: "shop #10", pr: 10, ref: "#10", title: "Shared PR", kind: "needs", say: "Waiting on your answer", stage: "Check", pos: 0.5),
+                    self.trackJSON(id: "shop #20", pr: 20, ref: "#20", title: "Earlier build", kind: "track", stage: "Build", pos: 0.1),
+                    self.trackJSON(id: "shop local", title: "Host B local", kind: "track", stage: "Review", pos: 0.3),
+                ],
+                merged: [
+                    self.mergedJSON(id: "shop #100", pr: 100, ref: "#100", title: "First", at: 500, checked: 7, part: 0, of: 7, summary: "All checked"),
+                    self.mergedJSON(id: "shop #101", pr: 101, ref: "#101", title: "Newest", at: 900),
+                ]
+            )
+        }) { _ in .json(200, #"{"questions":[]}"#) }
+        defer { a.stop(); b.stop() }
+
+        let hosts = [Host(url: a.url, name: "a", token: "t", device: "da"), Host(url: b.url, name: "b", token: "t", device: "db")]
+        let store = testStore(StubVault(.success(hosts)))
+        await store.refresh()
+
+        // Earliest stage first, then highest PR number; shared PR #10 deduplicates to urgent copy; non-PR local workspaces both stay.
+        #expect(store.runwayTracks.map(\.track.title) == ["Later build", "Earlier build", "Host A local", "Host B local", "Shared PR"])
+        #expect(store.runwayTracks.last?.track.kind == .needs && store.runwayTracks.last?.host.name == "b")
+        // Merged newest first; ties prefer better proof.
+        #expect(store.runwayMerged.map(\.id) == ["shop #101", "shop #100"])
+        #expect(store.runwayMerged.last?.checked == 7)
+        // Heading reflects urgent track even with no open question.
+        #expect(Runway.title(store) == "One change needs you")
+        #expect(Runway.subtitle(tracks: store.runwayTracks, merged: store.runwayMerged, since: 600) == "Chief has the other 4 changes. 1 merged since you last looked.")
+    }
+
+    @Test @MainActor func runwaySearchAndElapsedCoverTracksMergedProofAndEdgeValues() {
+        let host = Host(url: URL(string: "https://studio.example.ts.net")!, name: "studio", token: "t", device: "d")
+        let track = RunwayPage.Track(
+            id: "shop #41", workspace: "w", pr: 41, ref: "#41", title: "Fix retry queue",
+            kind: .track, say: "Being reviewed", waiting: false, stage: "Review",
+            pos: 0.3, back: true, at: 300, since: 50, asked_at: 0,
+            moves: [RunwayPage.Move(at: 300, from: 0.7, to: 0.3)]
+        )
+        let item = Store.RunwayItem(host: host, track: track)
+        #expect(Runway.matchesTrack(item, since: 200, query: "sent back review"))
+        #expect(Runway.matchesTrack(item, since: 200, query: "#41 retry"))
+        #expect(!Runway.matchesTrack(item, since: 200, query: "webhooks"))
+
+        let merged = RunwayPage.Merged(
+            id: "shop #91", pr: 91, ref: "#91", title: "Ship payment webhooks",
+            at: 1000, checked: 5, part: 1, of: 7, summary: "Security not checked, 1 partly",
+            proof: [.init(name: "Does the job", state: .full), .init(name: "Security", state: .none), .init(name: "Speed", state: .part)]
+        )
+        let unverified = RunwayPage.Merged(
+            id: "shop #88", pr: 88, ref: "#88", title: "Update changelog wording",
+            at: 900, checked: 0, part: 0, of: 7, summary: "No proof recorded",
+            proof: [.init(name: "Does the job", state: .none), .init(name: "Security", state: .none)]
+        )
+        #expect(Runway.matchesMerged(merged, query: "security not checked"))
+        #expect(Runway.matchesMerged(merged, query: "#91 webhooks"))
+        #expect(Runway.matchesMerged(merged, query: "speed partly"))
+        #expect(!Runway.matchesMerged(merged, query: "refunds"))
+        #expect(!Runway.matchesMerged(unverified, query: "security"), "unchecked rows with No proof recorded don't false-match quality names")
+
+        #expect(Runway.elapsed(-5) == "" && Runway.elapsed(0) == "" && Runway.elapsed(.nan) == "" && Runway.elapsed(1e30) == "")
+        #expect(Runway.elapsed(30) == "<1m" && Runway.elapsed(720) == "12m" && Runway.elapsed(7300) == "2h" && Runway.elapsed(200_000) == "2d")
+    }
+
+    @Test @MainActor func runwayCacheSurvivesRestartAndDropsOnRevoke() async throws {
+        let srv = try LocalHTTP(runway: { _ in self.runwayResp([self.trackJSON(id: "shop #5", pr: 5, ref: "#5", title: "Cached change")]) }) { _ in
+            .json(200, #"{"questions":[]}"#)
+        }
+        let host = Host(url: srv.url, name: "studio", token: "t", device: "d")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let first = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
+        await first.refresh()
+        #expect(first.runwayTracks.map(\.track.title) == ["Cached change"])
+        srv.stop()
+
+        // Reloading Store against a stopped host restores Runway from cache.
+        let second = Store(vault: StubVault(.success([host])), known: known, every: .seconds(600))
+        #expect(second.runwayTracks.map(\.track.title) == ["Cached change"])
+        await second.refresh()
+        #expect(second.offline && Runway.title(second) == "Can't reach your host")
+        #expect(second.runwayTracks.map(\.track.title) == ["Cached change"])
+
+        // A 401 drops the cached Runway page too.
+        let revoked = try LocalHTTP(runway: { _ in .json(401, "{}") }) { _ in .json(401, "{}") }
+        defer { revoked.stop() }
+        let revHost = Host(url: revoked.url, name: "studio", token: "t", device: "d2")
+        known.keep(RunwayPage(stages: ["Build", "Review", "Check", "Try it out", "Merge"], tracks: first.runwayTracks.map(\.track), merged: []), "runway", revHost)
+        let third = Store(vault: StubVault(.success([revHost])), known: known, every: .seconds(600))
+        #expect(third.runwayTracks.count == 1)
+        await third.refresh()
+        #expect(third.hosts[0].trouble == .unpaired && third.runwayTracks.isEmpty)
+        #expect(known.last(RunwayPage.self, "runway", revHost) == nil)
     }
 }

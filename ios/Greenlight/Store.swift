@@ -26,13 +26,17 @@ struct Draft {
         var trouble: Trouble?
         var fresh = false       // its list is from now: until it has answered since the app was opened, this is what it said last time
         var loftPage = Paged<LoftPage>()
+        var runwayPage = Paged<RunwayPage>()
         var boardPage = Paged<BoardPage>()
         var loft: LoftPage? { loftPage.page }
+        var runway: RunwayPage? { runwayPage.page }
         var round = 0           // goes up on settle, revocation or an answer that waits, so a list asked for before it is dropped
         var fetchSeq = 0        // goes up on each refresh start, so an older GET finishing last is dropped
         var id: URL { host.id }
         /// When all that the Loft shows of it was last known to be right.
         var since: Date? { [updated, loftPage.updated].compactMap(\.self).min() }
+        /// When all that Runway shows of it was last known to be right.
+        var runwaySince: Date? { [updated, runwayPage.updated].compactMap(\.self).min() }
 
         /// As this phone last knew it.
         init(host: Host, known: Known) {
@@ -40,12 +44,19 @@ struct Draft {
             known.prune(host)
             if let was = known.last([Question].self, "questions", host) { (questions, updated) = was }
             if let was = known.last(LoftPage.self, "loft", host) { loftPage = Paged(page: was.page, updated: was.at) }
+            if let was = known.last(RunwayPage.self, "runway", host) { runwayPage = Paged(page: was.page, updated: was.at) }
             if let was = known.last(BoardPage.self, "board", host) { boardPage = Paged(page: was.page, updated: was.at) }
         }
     }
 
     /// A page as the host last sent it, and when it last said so. `failed`: the host answers, but not with this. `seq` goes up on each fetch, so an older one ending last is dropped.
     struct Paged<T> { var page: T?, etag: String?, failed = false, updated: Date?, seq = 0 }
+
+    /// A change Chief is driving, and the host it's on.
+    struct RunwayItem: Identifiable, Hashable {
+        let host: Host, track: RunwayPage.Track
+        var id: String { track.ref.isEmpty && track.pr == nil ? "\(host.id.absoluteString)#\(track.id)" : track.id }
+    }
 
     /// A workspace and the host it's on.
     struct Spot: Identifiable, Hashable {
@@ -159,6 +170,8 @@ struct Draft {
 
     /// How old the oldest part of the Loft is, when that isn't simply now.
     var asOf: Date? { oldest(hosts.map(\.since)) }
+    /// How old the oldest part of Runway is, when that isn't simply now.
+    var runwayAsOf: Date? { oldest(hosts.map(\.runwaySince)) }
     func oldest(_ dates: [Date?]) -> Date? {
         dates.compactMap(\.self).min().flatMap { offline || isOld($0) ? $0 : nil }
     }
@@ -278,6 +291,55 @@ struct Draft {
     /// "Holds up <goal>": the goal's name on the Loft, else what the question says it's about.
     func headline(_ a: Asked) -> String {
         joined.first { Self.waits($0.copies, on: a) }.flatMap { Self.goal($0.copies.map(\.goal)) }.map { "Holds up \($0.title)" } ?? a.q.headline
+    }
+
+    // ---- Runway, across hosts
+
+    var loadingRunway: Bool { runwayTracks.isEmpty && runwayMerged.isEmpty && awaitingRunway }
+    var knowsRunway: Bool { hosts.allSatisfy { $0.runway != nil && !$0.runwayPage.failed && $0.trouble == nil } }
+    var awaitingRunway: Bool { hosts.contains { $0.runway == nil && !$0.runwayPage.failed && $0.trouble == nil } }
+
+    var runwayStages: [String] {
+        hosts.compactMap(\.runway?.stages).first { $0.count == 5 } ?? ["Build", "Review", "Check", "Try it out", "Merge"]
+    }
+
+    /// Every change Chief is driving across hosts, earliest stage first then highest PR number (renderRunway in app/dashboard.html).
+    /// The same PR on two hosts shows once, from the copy that needs attention most (else furthest along).
+    var runwayTracks: [RunwayItem] {
+        var best: [String: RunwayItem] = [:]
+        for h in hosts {
+            for t in h.runway?.tracks ?? [] {
+                let item = RunwayItem(host: h.host, track: t)
+                if let prev = best[item.id] {
+                    let a = (t.kind.rank, -t.clampedPos, -t.at, h.host.name)
+                    let b = (prev.track.kind.rank, -prev.track.clampedPos, -prev.track.at, prev.host.name)
+                    if a < b { best[item.id] = item }
+                } else {
+                    best[item.id] = item
+                }
+            }
+        }
+        return best.values.sorted {
+            ($0.track.clampedPos, -($0.track.pr ?? 0), -$0.track.at, -$0.track.since, $0.track.id, $0.host.name)
+                < ($1.track.clampedPos, -($1.track.pr ?? 0), -$1.track.at, -$1.track.since, $1.track.id, $1.host.name)
+        }
+    }
+
+    /// Recent merges across hosts, newest first, each PR once (keeping the copy with the most recorded proof on ties).
+    var runwayMerged: [RunwayPage.Merged] {
+        var byID: [String: RunwayPage.Merged] = [:]
+        for h in hosts {
+            for m in h.runway?.merged ?? [] {
+                if let prev = byID[m.id] {
+                    if (m.at, m.checked, m.part, m.proof?.count ?? 0) > (prev.at, prev.checked, prev.part, prev.proof?.count ?? 0) {
+                        byID[m.id] = m
+                    }
+                } else {
+                    byID[m.id] = m
+                }
+            }
+        }
+        return byID.values.sorted { ($0.at, $1.id) > ($1.at, $0.id) }
     }
 
     // ---- the Center, across hosts
@@ -426,11 +488,13 @@ struct Draft {
         }
     }
 
-    /// Its goals and its workspaces: the two pages read from its board.
+    /// Its goals, its Runway tracks and its workspaces: the pages read from its board.
     private func refreshPages(_ host: Host) async {
         async let goals: Void = refresh(host, "loft", \.loftPage) { h, etag throws(Trouble) in try await API.loft(h, etag: etag) }
+        async let runway: Void = refresh(host, "runway", \.runwayPage) { h, etag throws(Trouble) in try await API.runway(h, etag: etag) }
         await refresh(host, "board", \.boardPage) { h, etag throws(Trouble) in try await API.board(h, etag: etag) }
         await goals
+        await runway
     }
 
     private func refresh<T: Codable & Sendable>(_ host: Host, _ name: String, _ at: WritableKeyPath<HostState, Paged<T>>, _ get: (Host, String?) async throws(Trouble) -> (T, etag: String?)?) async {
@@ -595,7 +659,7 @@ struct Draft {
             hosts[i].trouble = .unpaired
             hosts[i].questions = []
             hosts[i].etag = nil
-            (hosts[i].loftPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), nil)
+            (hosts[i].loftPage, hosts[i].runwayPage, hosts[i].boardPage, hosts[i].updated) = (Paged(), Paged(), Paged(), nil)
             hosts[i].round += 1
             forget(host)
         }

@@ -150,6 +150,10 @@ def test_merged_change_stays_listed_after_workspace_deleted():
         "part": 0,
         "of": 7,
         "summary": "All checked",
+        "proof": [
+            {"name": name, "state": "full"}
+            for k, name in phone_runway.PROOF_FIELDS if k != "ux"
+        ],
     }]
 
     # When both merged.json (with verify) and pucks (without verify) hold the same PR, verify is preserved
@@ -506,6 +510,7 @@ def _run_mac_runway_js(snap: dict[str, Any], questions: list[dict[str, Any]], si
             part: ps.filter(x => x.state === "part").length,
             of: ps.length,
             summary: rwySum(ps),
+            proof: ps.map(x => ({name: x.name, state: x.state})),
           };
         });
         console.log(JSON.stringify({tracks: jsTracks, merged: jsMerged}));
@@ -548,4 +553,4 @@ def test_runway_matches_the_macs_rules():
     assert py_tracks == mac["tracks"]
     # Stateless `back` matches send-back right before the last move
     assert [t["back"] for t in py["tracks"]] == [t["pr"] == 31 for t in py["tracks"]]
-    assert [{k: m[k] for k in ("id", "title", "at", "checked", "part", "of", "summary")} for m in py["merged"]] == mac["merged"]
+    assert [{k: m[k] for k in ("id", "title", "at", "checked", "part", "of", "summary", "proof")} for m in py["merged"]] == mac["merged"]

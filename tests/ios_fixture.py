@@ -56,6 +56,47 @@ def pucks(now):
                  activity=[{"ts": now - 60, "kind": "merge", "ok": True}])]
 
 
+def runway_board(now):
+    """A full Runway board: tracks across all five stages, step moves, a sent-back change, a parked change, and merged proof."""
+    steps = ["mr_open", "reviewed", "ci_green", "no_conflicts", "verified", "merge"]
+
+    def track(name, goal, step, idx, pr, state="working", **more):
+        return {
+            "name": name, "path": f"/work/{name}", "owner": "working", "project": "shop", "goal": goal,
+            "state": state, "step": step, "steps": list(steps), "step_index": idx,
+            "full_send": True, "full_send_since": now - 7200, "agent": {"state": "working"},
+            "mr": {"iid": pr, "ref": f"#{pr}", "web_url": f"https://example.com/{pr}", "state": "opened", "title": goal},
+            "activity": [], **more,
+        }
+
+    pucks_list = [
+        track("sign-in", "Remember who signed in", "mr_open", 0, 50, state="needs", agent={"state": "waiting"}, action="Answer its agent"),
+        track("sent-back", "Fix flaky retry queue", "reviewed", 1, 41, activity=[
+            {"kind": "stage", "ts": now - 120, "summary": "verified/agent → reviewed/agent"},
+            {"kind": "stage", "ts": now - 100000, "summary": "mr_open/agent → verified/agent"},
+        ]),
+        track("search", "Search finds words with typos", "ci_green", 2, 35, activity=[
+            {"kind": "stage", "ts": now - 180, "summary": "reviewed/agent → ci_green/ci"},
+            {"kind": "stage", "ts": now - 1800, "summary": "(new) → reviewed/agent"},
+        ]),
+        track("parked-ws", "Tidy billing emails", "ci_green", 2, 22, state="quiet", hidden=True),
+        track("ready-ws", "Import last year's orders", "merge", 5, 19, state="raised", action="Read the result and approve it"),
+    ]
+    all_full = {k: {"state": "full", "note": "checked"} for k in ("goal", "bugs", "reliability", "security", "speed", "design", "clean_code")}
+    part_proof = {**all_full, "security": {"state": "none", "note": ""}, "speed": {"state": "part", "note": "partial"}}
+    merged_list = [
+        {"name": "webhooks", "path": "/work/webhooks", "project": "shop", "state": "done",
+         "mr": {"iid": 91, "ref": "#91", "state": "merged", "title": "Ship payment webhooks", "merged_at": "2026-12-28T10:30:00Z",
+                "verify": {"phase": "pass", "quality": part_proof}}},
+        {"name": "refunds", "path": "/work/refunds", "project": "shop", "state": "done",
+         "mr": {"iid": 90, "ref": "#90", "state": "merged", "title": "Explain refunds in the help pages", "merged_at": "2026-12-28T09:00:00Z",
+                "verify": {"phase": "pass", "quality": all_full}}},
+        {"name": "notes-m", "path": "/work/notes-m", "project": "shop", "state": "done",
+         "mr": {"iid": 88, "ref": "#88", "state": "merged", "title": "Update changelog wording", "merged_at": "2026-12-27T18:00:00Z"}},
+    ]
+    return {"pucks": pucks_list, "merged": merged_list, "scanned": 1}
+
+
 RULE = "─" * 60
 
 
@@ -332,6 +373,8 @@ class Control:
     def snapshot(self):
         if self.pucks == "broken":
             raise OSError("the board can't be read")
+        if self.pucks == "runway":
+            return runway_board(self.set_at)
         shown = {"quiet": ("notes", "docs"), "asking": ("sign-in", "search")}
         ps = [p for p in pucks(self.set_at) if p["name"] in shown.get(self.pucks, [p["name"]])] if self.pucks else []
         if self.pucks == "opened":
