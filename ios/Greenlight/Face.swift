@@ -592,18 +592,27 @@ struct Face: View {
                 if glance.feedback?.tone == .note { mediumQuestion(pick, header: false, lines: 1, footer: false) }  // the answers are back once the note goes
             }
         } else {
-            VStack(alignment: .leading, spacing: DS.Space.s8) {
-                Icon(glance.icon).foregroundStyle(glance.icon == "check" ? Color.goInk : glance.icon == "alert" ? .muted : .needs)
-                if let fb = glance.feedback, fb.tone == .note {
-                    noteBanner(fb.words)
-                }
-                Text(glance.words).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
-                if let detail = glance.detail {
-                    Text(detail).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted).lineLimit(2).privacySensitive()
-                }
+            ViewThatFits(in: .vertical) {
+                mediumWords()
+                mediumWords(icon: false)
+                mediumWords(icon: false, detail: false)
             }
-            .accessibilityElement(children: .combine)
         }
+    }
+
+    /// The medium widget with no question to show.
+    private func mediumWords(icon: Bool = true, detail: Bool = true) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.s8) {
+            if icon { Icon(glance.icon).foregroundStyle(glance.icon == "check" ? Color.goInk : glance.icon == "alert" ? .muted : .needs) }
+            if let fb = glance.feedback, fb.tone == .note {
+                noteBanner(fb.words)
+            }
+            Text(glance.words).type(DS.TypeRole.titleSm).foregroundStyle(Color.ink)
+            if detail, let more = glance.detail {
+                Text(more).type(DS.TypeRole.bodyCopy).foregroundStyle(Color.muted).lineLimit(2).privacySensitive()
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     /// Up to two open answers for the medium widget, keeping Chief's pick visible when it sits further down the list.

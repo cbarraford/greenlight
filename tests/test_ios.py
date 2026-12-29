@@ -202,7 +202,7 @@ def test_only_the_push_tests_restart_springboard():
     assert [line for name, line in uses if name == home] == ['private let phone = XCUIApplication(bundleIdentifier: "com.apple.springboard")']
     assert not re.search(r"\bphone\s*\.\s*(terminate|launch|activate)\b", (ui / home).read_text()), "it may not restart SpringBoard"
     others = [line for name, line in uses if name not in ("Notifications.swift", home)]
-    assert len(uses) > len(others) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
+    assert any(name == "Notifications.swift" for name, _ in uses) and all('"com.apple.springboard").statusBars' in line for line in others), others  # measuring its status bar is fine
 
 
 def test_a_command_that_times_out_keeps_its_output():

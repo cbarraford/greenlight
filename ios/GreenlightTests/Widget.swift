@@ -929,6 +929,10 @@ import WidgetKit
             "away": Glance(count: 12, asOf: Date(timeIntervalSince1970: 1_800_000_000), oldest: pick(long, false)),
             "sent": Glance(count: 1, feedback: .init(tone: .sent, words: "Sent “\(opts[0].label)”", until: .distantFuture)),
             "settled": Glance(count: 0, feedback: note),
+            "settled-away": Glance(count: 0, asOf: Date(timeIntervalSince1970: 1_800_000_000), feedback: note),
+            "unpaired": Glance(paired: false, feedback: note),
+            "down": Glance(feedback: note),
+            "about": Glance(count: 2, about: "Last year's orders, imported from the old shop"),
         ]
         let room = CGSize(width: 329 - 32, height: 155 - 32)
         for (state, glance) in states {
