@@ -2105,6 +2105,7 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"}
     workflow = (SCRIPTS.parent / ".github/workflows/tests.yml").read_text()
     assert {f"iphone ({x})" for x in re.findall(r"- shard: ([\w-]+)", workflow)} == checks
+    assert tryout.GATE_CMDS["test-ios-push"][-2:] == ["--only", "GreenlightUITests/Notifications"]
     assert tryout.GATE_CMDS["test-ios-push"][-1] in workflow
     selected = [test for group in re.findall(r"flag: --only\s+tests: (\S+)", workflow) for test in group.split(",")]
     excluded = re.findall(r"flag: --skip\s+tests: (\S+)", workflow)

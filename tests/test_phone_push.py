@@ -542,8 +542,11 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     (host.home / mod.OWNED_MARKER).write_text("1")
+    import phone_live  # noqa: PLC0415
+    real_connect = phone_live.connect
     ctl = mod.Control(host.home, decisions, phone_api)
     try:
+        assert phone_live.connect is real_connect
         ctl.stop()  # stop background HTTP + _push threads before testing ask() synchronously
         asked = ctl.ask("job")
     finally:

@@ -304,7 +304,7 @@ sudo pmset repeat wakeorpoweron MTWRFSU 02:58:00
 
 Check with `pmset -g sched`, or clear repeating schedules later with `sudo pmset repeat cancel`.
 
-Each test Mac runs one job of each kind at a time (`tryout.max_slots` in `config.json`). To let one bigger Mac take more, give it its own number: `"tryout": {"host_slots": {"spare": 2}}`. Jobs that open the app always run one at a time. Remote Macs with 8 GB or less also share one slot across pools. To cap other hosts, set `"tryout": {"heavy_slots": {"mini": 1}}`. Queue jobs through `scripts/tryout.py run`, including on the test Mac. Clean revisions reuse successful CI checks by default and wait up to 120 seconds for mapped jobs in progress (`tryout.ci_wait_secs`, or `--no-reuse-ci` to run independently). After all five iPhone shards pass, the push-token test still runs on a Mac.
+Each test Mac runs one job of each kind at a time (`tryout.max_slots` in `config.json`). To let one bigger Mac take more, give it its own number: `"tryout": {"host_slots": {"spare": 2}}`. Jobs that open the app always run one at a time. Remote Macs with 8 GB or less also share one slot across pools. To cap other hosts, set `"tryout": {"heavy_slots": {"mini": 1}}`. Queue jobs through `scripts/tryout.py run`, including on the test Mac. Clean revisions reuse successful CI checks by default and wait up to 120 seconds for mapped jobs in progress (`tryout.ci_wait_secs`, or `--no-reuse-ci` to run independently). After all five iPhone shards pass, the Notifications suite still runs on a test Mac. Its tests require a push token.
 
 ## Agent harnesses
 

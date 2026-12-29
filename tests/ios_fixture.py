@@ -191,10 +191,8 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
-        import phone_live  # noqa: PLC0415
         import voice_standin  # noqa: PLC0415
         self.voice = voice_standin.Voice()
-        phone_live.connect = self.voice.connect
         self.began = int(time.time() - 720) * 1000
         self.somebody_here = True  # to click Allow
         self.start()
@@ -474,10 +472,12 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     import chief_standin  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import phone_center  # noqa: PLC0415
+    import phone_live  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     from dash_rpc import pane_ask  # noqa: PLC0415
     os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
+    phone_live.connect = ctrl.voice.connect  # only override the real connector in this disposable host process
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines

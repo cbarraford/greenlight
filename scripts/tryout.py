@@ -78,14 +78,14 @@ GATE_CMDS: dict[str, list[str]] = {
     "test-swift": ["make", "test-swift"],
     "test-ui": ["make", "test-ui"],
     "test-ios": ["make", "test-ios"],
-    "test-ios-push": ["python3", "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications/testATapOpensTheQuestionAndAMergeHasNoButton"],
+    "test-ios-push": ["python3", "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications"],
     "bughunt-fuzz": ["make", "bughunt"],
 }
 DEFAULT_GATE_SECS = 600
 GATE_SECS = {
     # Successful slow-host runs took 522, 580, 533 and 596 seconds respectively.
     "typecheck": 800, "test-swift": 900, "test-webkit": 810, "test-ui": 900,
-    "test-ios-push": 1800,
+    "test-ios-push": 3900,  # the full Notifications class registers for a push token and restarts SpringBoard
     "test-ios": 3900,  # past ios.py's own limit on xcodebuild, so a stuck run still leaves its log
     "bughunt-fuzz": 1500,  # full UI fuzz runs take ~500-900 s; 600 s cut off passing runs
 }

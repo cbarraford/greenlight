@@ -220,7 +220,7 @@ jobs:
             tests: GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale
           - shard: remaining
             flag: --skip
-            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications/testATapOpensTheQuestionAndAMergeHasNoButton
+            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications
     needs: changes
     if: needs.changes.outputs.iphone == 'true'
     runs-on: xcode-27
