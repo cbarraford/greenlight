@@ -381,6 +381,7 @@ for _raw_quote, _needle in (
     (f'db_password = "{_pw_quote_val}" — hardcoded credential', _pw_quote_val),
     (_api_key_lhs + _pw_quote_val, _pw_quote_val),
     ("x" * 492 + " " + _api_key_lhs + _pw_quote_val + '"', _pw_quote_val),
+    # Every value here is made up; ZmFrZTpmYWtl is base64 for fake:fake.
     # Shapes the gate's own patterns don't know, which is why the model still saw them: unquoted, JSON, or cut short
     (f"DB_PASSWORD={_pw_quote_val}", _pw_quote_val),
     (f"password: {_pw_quote_val} in the config", _pw_quote_val),
@@ -388,13 +389,13 @@ for _raw_quote, _needle in (
     ('"password": "' + _pw_quote_val + '"', _pw_quote_val),
     ('{\\"password\\": \\"' + _pw_quote_val + '\\"}', _pw_quote_val),
     ('password = "' + _pw_quote_val + '\\', _pw_quote_val),
-    ('{\\"passphrase\\": \\"correct horse staple\\"}', "horse"),
-    ("credentials => 'correct horse staple'", "horse"),
-    ("pwd := `correct horse staple`", "horse"),
+    ('{\\"passphrase\\": \\"made up words\\"}', "up words"),
+    ("credentials => 'made up words'", "up words"),
+    ("pwd := `made up words`", "up words"),
     *((f"{_key}=hunter", "hunter") for _key in ("passwd", "secret", "token", "access_key", "private-key", "auth_key", "signing_key", "encryption_key")),
-    ("Authorization: Basic " + "dXNlcjpwYXNz", "dXNl"),
+    ("Authorization: Basic " + "ZmFrZTpmYWtl", "ZmFr"),
     ('"authorization": "Bearer ' + "abcdefghijkl" + '"', "abcdefghijkl"),
-    ("sent Basic " + "dXNlcjpwYXNz", "dXNl"),
+    ("sent Basic " + "ZmFrZTpmYWtl", "ZmFr"),
     *((f"found {_pre}abcdwxyz here", "wxyz") for _pre in ("github_pat_", "glpat-", "xoxb-", "AIza", "AKIA", "ASIA", "eyJ", "sk-")),
     ('\tpassword = "' + _pw_quote_val + '\\password = "' + _pw_quote_val, _pw_quote_val),
     ("x" * 470 + " ghp_" + "Z" * 25, "ZZZZZ"),
@@ -460,11 +461,14 @@ flag = """diff --git a/tests/test_argv.py b/tests/test_argv.py
 """
 assert audit.test_signals(flag) == "Test files: 0 assertion lines removed, 1 added."  # the word is in a flag's name: no test is skipped
 assert "Skip/only added:" in audit.test_signals(flag.rstrip() + ' or pytest.skip("unavailable")\n')
-# Another flag with the word in its name skips no test either (a string is data), and hides no real skip on its line.
+# No other flag with the word in its name hides a real skip on its line. Alone, it's a string and skips no test: reporting it was the false alarm.
+_real_skip = ' or pytest.skip("unavailable")\n'
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--skip").rstrip() + _real_skip)
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--dangerously-skip-permissions-tests").rstrip() + _real_skip)
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "--custom--dangerously-skip-permissions").rstrip() + _real_skip)
+assert "Skip/only added:" in audit.test_signals(flag.replace("--dangerously-skip-permissions", "---dangerously-skip-permissions").rstrip() + _real_skip)
 for _flag in ("--skip", "--dangerously-skip-permissions-tests", "--custom--dangerously-skip-permissions", "---dangerously-skip-permissions"):
-    _flagged = flag.replace("--dangerously-skip-permissions", _flag)
-    assert audit.test_signals(_flagged) == "Test files: 0 assertion lines removed, 1 added.", _flag
-    assert "Skip/only added:" in audit.test_signals(_flagged.rstrip() + ' or pytest.skip("unavailable")\n'), _flag
+    assert audit.test_signals(flag.replace("--dangerously-skip-permissions", _flag)) == "Test files: 0 assertion lines removed, 1 added.", _flag
 # Mere occurrences of "skip" in strings, comments, identifiers, or options with skip=false are not skipped tests.
 for _benign_path, _benign_line in (
     ("tests/test_argv.py", '    assert "--skip" not in argv'),
