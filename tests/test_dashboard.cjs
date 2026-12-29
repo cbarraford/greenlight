@@ -4559,6 +4559,37 @@ test("Chief offers: one that crashed while your answer to Greenlight was on its 
   await upTo(page, 3, [{...idle, state: "crashed"}, threeWs[1]]); assert.ok(!(await posts(page, "offer")).pop()?.items.some(x => x.name === "ws-a"), "offered");
   await tell(page, "send everything"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-b"]);
 });
+test("landing strip: one whose agent crashes while your answer to Greenlight is on its way stays; one that had crashed before it was asked goes", async page => {
+  const q = ping("q1", ["ws-a"]), down = {...threeWs[0], state: "crashed", agent: {state: "none"}};
+  await upTo(page, 2, threeWs.slice(0, 2)); await bells(page, q); await tell(page, "send everything"); await redis(page, q); await bells(page); await pingSaid(page, q, "sending");
+  await upTo(page, 3, [down, threeWs[1]]); await pingSaid(page, q, "sent"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-b"]);
+  const r = ping("q2", ["ws-a"]); await bells(page, r); await page.evaluate(() => { runwaySend([puckOf("ws-a")]) }); await redis(page, r); await bells(page); await pingSaid(page, r, "sending", "sent");
+  await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-b", "on ws-a"]);
+});
+test("landing strip: a question asked again as it was, behind another's, isn't answered by the first answer: dismissed, its workspace stays", async page => {
+  const a = ping("q1", ["ws-a"]), c = ping("q2", ["ws-c"]);
+  await upTo(page, 2, threeWs); await bells(page, a, c); await tell(page, "send ws-a ws-c"); await redis(page, a); await bells(page, c); await pingSaid(page, a, "sending", "sent"); await bells(page, c);
+  await page.waitForFunction(() => ui.answering === "ws-c"); await bells(page, a, c); await bells(page, c);
+  await redis(page, c); await bells(page); await pingSaid(page, c, "sending", "sent"); await page.waitForTimeout(2000); assert.deepEqual(await fsOps(page), ["on ws-c"]);
+});
+test("Chief offers: one that has crashed isn't sent with everything, with its question open or your answer to it on its way", async page => {
+  const q = ping("q1", ["ws-a"]), down = {...threeWs[0], state: "crashed", agent: {state: "none"}};
+  await upTo(page, 2, threeWs.slice(0, 2)); await bells(page, q); await upTo(page, 3, [down, threeWs[1]]); assert.deepEqual(await page.evaluate(() => sendNamed("send everything").map(p => p.name)), ["ws-b"], "its question open");
+  await page.evaluate(q => ansPost(q, "Redis"), q); await bells(page); await pingSaid(page, q, "sending"); assert.ok(!(await posts(page, "offer")).pop()?.items.some(x => x.name === "ws-a"), "offered");
+  await tell(page, "send everything"); await pingSaid(page, q, "sent"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), ["on ws-b"]);
+});
+test("landing strip: a chat in an open sheet survives an answer to Greenlight's question from the inbox, and still holds its workspace", async page => {
+  const q = ping("q1", ["ws-a"]); await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await bells(page, q);
+  await page.evaluate(() => { openAnswer(puckOf("ws-a")); const p = puckOf("ws-a"); askOf(p).chat = {thread: [{who: "agent", text: "Which?"}], at: Date.now()}; sendAnswer(p, "Why?", [{who: "agent", text: "Which?"}]); mc.answered({name: "ws-a", ok: true, since: 9}) });
+  await upTo(page, 3, threeWs.slice(0, 2)); await bells(page); await pingSaid(page, q, "sending", "sent"); assert.ok(await page.evaluate(() => !!askOf(puckOf("ws-a")).chat), "the chat is gone");
+  assert.ok(!(await posts(page, "offer")).pop()?.items.some(x => x.name === "ws-a"), "offered"); await tell(page, "send ws-a"); await page.waitForTimeout(50); assert.deepEqual(await fsOps(page), []);
+});
+test("landing strip: an agent that crashed on its trust prompt, behind another's question, and came back at work stays", async page => {
+  const a = puck("ws-a", "A", "waiting"), b = puck("ws-b", "B", "waiting"), trust = {...b, agent: {...b.agent, asking: {kind: "trust", text: "Trust?"}}};
+  await upTo(page, 2, [a, threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox");
+  await upTo(page, 3, [a, trust]); await upTo(page, 4, [a, {...threeWs[1], state: "crashed", agent: {state: "none"}}]); await upTo(page, 5, [a, threeWs[1]]);
+  await agentSaid(page, "ws-a"); await page.waitForTimeout(2000); assert.deepEqual(await fsOps(page), ["on ws-a"]);
+});
 test("Chief offers: Not now holds however long the list is", async page => {
   await page.evaluate(() => { for (let i = 0; i < 6000; i++) OFFER.no.add("old" + i); offerKeep() }); await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.offerNo());
   assert.equal(await page.evaluate(() => OFFER.no.has("old0") && JSON.parse(localGet("offerNo")).length === 5000), true); assert.deepEqual((await posts(page, "offer")).pop().items, []);

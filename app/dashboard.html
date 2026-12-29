@@ -7162,7 +7162,7 @@ const trustSheet = p => { const st = askOf(p); return trustAsking(p) || !!(st &&
 function trustAsking(p){ return !!(p && p.agent && p.agent.state === "waiting" && p.agent.asking && p.agent.asking.kind === "trust") }
 function askState(p){
   const a = p.agent, k = wsKey(p), st = ui.ask[k], key = askKey(p);
-  if (st && st.chat && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
+  if (st && st.chat && !p.answering && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
   if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && !(Date.now() - st.sentAt < ANS_HOLD)) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
@@ -9024,7 +9024,7 @@ function syncToast(){
   if (!key) { if (old) old.remove(); return }
   const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = (el.offsetWidth + 1) / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
     const main = document.getElementById("main"); el.style.bottom = `${innerHeight - main.offsetTop - main.offsetHeight + 12}px`;  // not its rect: the board may be down for the landing strip
-    const err = el.querySelector("code"); if (err) { err.style.maxHeight = ""; const strip = document.body.classList.contains("stripon") ? document.getElementById("strip").offsetHeight : 0, over = el.offsetHeight + 24 + strip - main.offsetHeight; if (strip && over > 0) err.style.maxHeight = `${err.offsetHeight - over}px` }  // a long error scrolls sooner, clear of the strip
+    const err = el.querySelector("code"); if (err) { err.style.maxHeight = ""; const strip = document.body.classList.contains("stripon") ? document.getElementById("strip").offsetHeight : 0, over = el.offsetHeight + 24 + strip - main.offsetHeight; if (strip && over > 0) err.style.maxHeight = `${Math.max(0, err.offsetHeight - over)}px` }  // a long error scrolls sooner, clear of the strip
     el.style.left = `${x}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();
@@ -9956,7 +9956,7 @@ function stripSync(){  // as tall as its lanes need. While a drag can use it, a 
   if (!up) {
     if (!body.classList.contains("stripon")) return;
     body.classList.remove("stripon"); clearTimeout(LAND.t);
-    LAND.t = setTimeout(() => { box.hidden = true; laneClear() }, lessMotion() ? 0 : 320);  // under the board until it has closed
+    LAND.t = setTimeout(() => { box.hidden = true; laneClear(); syncToast() }, lessMotion() ? 0 : 320);  // under the board until it has closed
     return;
   }
   clearTimeout(LAND.t);
@@ -10043,7 +10043,7 @@ function twinsOn(p){  // every copy of its workspace on the board
 const copiesOf = p => { const w = fsWorker(p); return [w, ...twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && !isParked(q))] };  // its workspace, whole: the copy a send goes to, then the others not parked
 const parkedOf = p => { const w = fsWorker(p); return twinsOn(p).filter(q => wsKey(q) !== wsKey(w) && isParked(q)) };
 const asksOf = p => copiesOf(p).flatMap(opens).concat(parkedOf(p).flatMap(q => { const xs = pingsOf(q); return xs.length && trustSheet(q) ? opens(q) : xs }));  // a workspace goes, or is offered, only when none of its copies asks. A parked one's agent can wait; Greenlight's question about it can't
-const broken = p => copiesOf(p).some(q => (fsNeeds(q) || ui.rawPuckByKey?.get(wsKey(q))?.state === "crashed") && !opens(q).length);  // needs you, with nothing to answer. An answer on its way hides a crash
+const broken = p => copiesOf(p).some(q => isDown(wsKey(q)) || fsNeeds(q) && !opens(q).length);  // crashed, though an answer on its way hides that, or needs you with nothing to answer
 const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
 const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
 const nowOf = ps => ps.map(p => ui.puckByKey?.get(wsKey(p))).filter(Boolean);  // as the board has them now. One that left isn't sent: another repo's can have its name
@@ -10091,7 +10091,7 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   for (const p of ps) if (!of(p)) { const xs = asksIn(ps, fsTwin(p)); asks.set(fsTwin(p), xs); nextSaw(xs, seen) }
   const trust = [...asks.values()].flat().filter(x => x.trust).map(x => x.p);
   if (trust.length) o = {...o, trust: [...new Set([...arr(o.trust), ...trust.map(p => p.name)])]};  // only its terminal can answer that: every copy of it stays, and the rest go on
-  ps = ps.filter(p => !of(p).some(x => x.trust) && !nextLost(fsTwin(p), of(p), seen));
+  ps = ps.filter(p => !of(p).some(x => x.trust) && !nextLost(fsTwin(p), of(p), seen) && !nextDown(fsTwin(p), seen));
   const todo = ps.flatMap(of), x = todo.find(x => !x.out) || todo[0]; NEXT = {};
   if ((!x || x.out) && was.k && sheetOn(was.k)) closeAnswer();  // nothing more to ask: its sheet goes, and the landing shows
   if (!x) {
@@ -10108,11 +10108,13 @@ function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to se
   NEXT = next; relift();  // lift shows what its own agent asks
   openAnswer(ui.puckByKey?.get(next.k) || p);
 }
+const isDown = k => ui.rawPuckByKey?.get(k)?.state === "crashed";
+const nextDown = (tw, seen) => [...seen.values()].some(s => s.tw === tw && s.id && !s.down && isDown(s.copy));  // it crashed since it was asked: it stays, whatever the answer
 /* a question that's no longer open isn't one that was answered: it can have changed, been dismissed, or gone with its host. So a
    workspace goes only once each of Greenlight's it was seen with was answered, and each copy that asked is still there, and didn't crash, to say it doesn't,
    its last answer delivered (bad: it wasn't) */
 function nextSaw(xs, seen){
-  for (const {p, id, ts, trust} of xs) if (!trust) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); if (!seen.has(k)) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false}) }
+  for (const {p, id, ts} of xs) { const k = id ? `${fsTwin(p)}\n${id}\n${ts}` : wsKey(p); const s = seen.get(k); if (!s) seen.set(k, {tw: fsTwin(p), copy: wsKey(p), id, ts, ok: false, down: isDown(wsKey(p))}); else if (id) s.ok = false }  // open again: it was asked again, and the first answer isn't one to that
 }
 const nextLost = (tw, open, seen) => [...seen.values()].some(s => s.tw === tw && (s.id ? !s.ok && !open.some(x => x.id === s.id) : (ui.rawPuckByKey?.get(s.copy)?.state ?? "crashed") === "crashed" || s.bad && !open.some(x => !x.id && wsKey(x.p) === s.copy)));
 const nextLive = (n = NEXT) => n.ps.map(q => ui.puckByKey?.get(wsKey(q))).filter(p => p && !fsOn(p));  // what's still to go: Chief may have it by now
