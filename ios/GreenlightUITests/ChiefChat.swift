@@ -115,7 +115,7 @@ import XCTest
         write("Look at this, please wait")
         see(text("Looking at"))
         try until("the phone waits for more of it") { try !host.delaying }
-        RunLoop.current.run(until: .now + 2)  // sending starts that wait again, after one more look
+        RunLoop.current.run(until: .now + 5)  // sending starts that wait again, after one more look
         try host("blind")
         try host("go")
         see(app.buttons["Yes"])
@@ -230,6 +230,23 @@ import XCTest
         see(app.buttons["Allow once"])
         shot("chief-approval-again")
         XCTAssertEqual(try host.heard, 1)
+    }
+
+    /// The look right after sending was let in before the host took the phone off, and its answer comes after.
+    func testALateLookBringsNothingBackFromAHostThatLetGo() throws {
+        try chief()
+        see(text("Ask about your goals"))
+        try host("late", ["secs": "12"])
+        let armed = Date.now
+        write("Is it green?")
+        try until("Chief heard it") { try host.heard == 1 }
+        RunLoop.current.run(until: .now + 1)
+        try host("revoke")
+        see(app.buttons["Pair again…"])
+        XCTAssertLessThan(Date.now.timeIntervalSince(armed), 12, "too slow to prove anything")
+        RunLoop.current.run(until: armed + 15)
+        XCTAssertFalse(text("You: Is it green?").exists)
+        XCTAssertFalse(app.buttons["Start over"].exists)
     }
 
     func testPairingAgainPicksUpTheConversation() throws {

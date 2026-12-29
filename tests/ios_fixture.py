@@ -116,6 +116,7 @@ def _make_handler(phone_api):
         blind = False
         refuse = False
         slow_until = 0.0
+        late_until = 0.0
 
         def parse_request(self):
             """A host that is down answers nothing, on a connection it already had either."""
@@ -155,6 +156,8 @@ def _make_handler(phone_api):
         def _reply(self, code, obj, etag=""):
             if Handler.blind and self.command == "GET" and self.path == "/v1/chief":
                 raise ConnectionResetError
+            if self.command == "GET" and self.path == "/v1/chief":
+                time.sleep(max(0.0, Handler.late_until - time.time()))
             if Handler.cut_next and self.command == "GET" and self.path == "/v1/chief":
                 Handler.cut_next = False
                 raise ConnectionResetError
@@ -223,7 +226,7 @@ class Control:
         self.somebody_here = True
         self.handler_cls.delay_secs = 0.0
         self.handler_cls.blind = self.handler_cls.refuse = False
-        self.handler_cls.slow_until = 0.0
+        self.handler_cls.slow_until = self.handler_cls.late_until = 0.0
         self.handler_cls.delay_path = ""
         self.handler_cls.fail_path = ""
         for f in self.home.iterdir():
@@ -381,6 +384,10 @@ class Control:
     def blind(self, on="yes", **_):
         """Looking at Chief's conversation fails, while messages still get through; or no longer does."""
         self.handler_cls.blind = on == "yes"
+
+    def late(self, secs="8", **_):
+        """What the host says of Chief's conversation from now on, to a phone it knew when asked, arrives only after `secs`."""
+        self.handler_cls.late_until = time.time() + float(secs)
 
     def unreadable(self, on="yes", **_):
         """Chief's conversation can't be read on the host, or can again."""

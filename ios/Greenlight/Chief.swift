@@ -389,7 +389,7 @@ private struct Talk: View {
 
     /// What waited goes once Chief is free.
     private func next() {
-        guard call != nil, let text = queued, !busy, running == nil, host.trouble != .unpaired else { return }
+        guard call != nil, let text = queued, !busy, running == nil else { return }
         queued = nil
         tell(text)
     }
