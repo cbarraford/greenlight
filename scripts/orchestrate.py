@@ -384,6 +384,11 @@ def _spend_bridged_fork(card, source):
         card["forks"].pop(source["key"])
 
 
+def _carries_over(v):
+    """A verdict that is still about its question: unanswered, or a Full send re-judge of it that no launch has taken yet."""
+    return isinstance(v, dict) and (v.get("choice") == FORK[-1] or bool(v.get("rejudged") and not v.get("done")))
+
+
 def fork_entry(r, card, *, s=None):
     """Return `(fork_key, verdict)` for row `r`, bridging legacy/push forks at `verified@<pr>` while ahead,
     parked `verified@<pr>` forks while a clean local commit flips `sig()` to `verified-push@`, and
@@ -399,13 +404,14 @@ def fork_entry(r, card, *, s=None):
         return legacy, forks[legacy]
     if cur.startswith("verified-push@") and pr_sha:
         base = f"verified@{pr_sha}"
-        if isinstance(forks.get(base), dict) and forks[base].get("choice") == FORK[-1]:
+        if _carries_over(forks.get(base)):
             return base, forks[base]
     if cur.startswith("verified@") and pr_sha and may_push(r) and any(k.startswith("verified-push@") for k in forks):
         local = head(r)
         if local and local != pr_sha:
             push_key = f"verified-push@{local}:{pr_sha}"
-            if isinstance(forks.get(push_key), dict) and forks[push_key].get("choice") == FORK[-1]:
+            v = forks.get(push_key)  # the same commit: any verdict no launch has taken still holds
+            if isinstance(v, dict) and (v.get("choice") == FORK[-1] or not v.get("done")):
                 return push_key, forks[push_key]
     return None, None
 
@@ -436,14 +442,15 @@ def _dispatch_moved_on(d, r, dispatches, *, cleared=_UNSET):
 
 
 def _verified_push_drifted(r, a):
-    """True when a verified turn's local-push state changed between plan() and act_one()."""
+    """True when a verified turn's local-push state changed between plan() and act_one().
+    An interrupted launch (`pending_sig`) only asks, so the commit it left ahead of the PR holds nothing back."""
     if a.get("publish") or a.get("repair_push") or (r.get("next") or {}).get("step") != "verified":
         return False
     planned = str(a.get("sig") or "")
     live = sig(r)
     if (planned.startswith("verified-push@") or live.startswith("verified-push@")) and live != planned:
         return True
-    return bool(fullsend.is_member(r) and not open_question(r) and may_push(r) and local_ahead(r))
+    return bool(not a.get("pending_sig") and fullsend.is_member(r) and not open_question(r) and may_push(r) and local_ahead(r))
 
 
 def sig(r):
@@ -2180,13 +2187,15 @@ def _tag_push_fork(verdict, is_push_fork):
 
 def _load_cached_fork(r, card, s, records):
     """Load the cached fork verdict (and decision records if needed), normalizing interrupted retries.
-    A parked `verified@<pr>` verdict read for a push names its source in `bridged`: it's saved there (set_fork) until a launch spends it.
-    A push's verdict read for `verified@<pr>` (a dirty or diverged tree) keeps its cause wherever it is saved next."""
+    A verdict read from the other key (`verified@<pr>` for a push, or a push's for a dirty tree) names its source in `bridged`:
+    it's saved there (set_fork) until a launch spends it. A push's verdict read for `verified@<pr>` keeps its cause."""
     key, cached = fork_entry(r, card, s=s)
-    if cached and s.startswith("verified@"):
-        cached = _tag_push_fork(cached, key.startswith("verified-push@") or _is_push_only_fork(card, key))
-    elif cached and key != s and not _is_push_only_fork(card, key):
-        cached = cached | {"bridged": {"key": key, "ts": cached.get("ts")}}
+    if cached:
+        push_only = _is_push_only_fork(card, key)
+        if s.startswith("verified@"):
+            cached = _tag_push_fork(cached, key.startswith("verified-push@") or push_only)
+        if key != s and not push_only:
+            cached = cached | {"bridged": {"key": key, "ts": cached.get("ts")}}
     if cached and cached.get("ping_key"):
         if records is None:
             records = ws_state.decision_records()
@@ -2553,9 +2562,9 @@ def mark_interrupted(r, s, assignment=None):
 
 
 def set_fork(name, s, v, expected=None, decision=None):
-    """Save (or with None, drop) the verdict for `s`. One still asking you stays under the key it was read from (`bridged`),
+    """Save (or with None, drop) the verdict for `s`. One read from another key (`bridged`) stays there, re-judged or not,
     so its question has one home whatever is committed, undone or throttled before a launch."""
-    if v and v.get("bridged") and v.get("choice") == FORK[-1]:
+    if v and v.get("bridged"):
         s, v = v["bridged"]["key"], {k: x for k, x in v.items() if k != "bridged"}
     with ws_state.lock():
         c = ws_state.load(name)

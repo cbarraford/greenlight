@@ -1504,9 +1504,143 @@ def test_launching_a_push_spends_only_the_verdict_it_was_launched_on(branch, gl_
         assert "spends" not in card["dispatches"][0], card["dispatches"]
 
 
+@pytest.mark.parametrize("owner", ["agent", "me"])
+@pytest.mark.parametrize("dirty", [False, True])
+@pytest.mark.parametrize("kind", ["publish", "verified"])
+def test_an_interrupted_full_send_launch_that_committed_is_asked_about_once(signed_in_agents, branch, gl_home, monkeypatch, kind, dirty, owner):
+    """A cut-off launch only asks, so the commit it left ahead of the PR is no drift: tick 1 asks, tick 2 waits on the answer."""
+    import fullsend
+
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    monkeypatch.setattr(ws_state, "decision_records", lambda *_a, **_k: [])
+    r = _row(branch)
+    r["next"]["owner"] = owner
+    pr_sha, now = r["mr"]["sha"], int(time.time())
+    ws_state.observe(r)
+    fullsend.set_member(str(branch), "v", "v", True, wid=r["id"], branch="feat")
+    _commit_ahead(branch)
+    local = _git(branch, "rev-parse", "HEAD")
+    if dirty:
+        (branch / "scripts" / "tool.py").write_text("x = 99\n")
+    assert orchestrate.local_ahead(r) and not orchestrate.open_question(r)
+    pending_sig = f"publish@{local}:{pr_sha}:{pr_sha}" if kind == "publish" else f"verified@{pr_sha}"
+    card = ws_state.load("v")
+    card["dispatches"] = [{"ts": now - 600, "agent": "launch pending", "step": "verified", "sig": pending_sig, "sha": pr_sha, "mr_iid": 1,
+                           "role": "push" if kind == "publish" else "verify", "pending": True, "assignment": ws_state.situation_token(card)}]
+    ws_state.save(card)
+
+    act = orchestrate.plan([r], {}, judge=True)[0]
+    assert act.get("pending_sig") == pending_sig, act
+    out, launched = _act_verified(r, act=act)
+    assert not launched and out[0].startswith("asked about"), out
+    card = ws_state.load("v")
+    assert not card["dispatches"][0]["pending"] and card["dispatches"][0]["judged"], card["dispatches"]
+    asked = [k for k in greenlight.pinged() if k.startswith("@stuck:v")]
+    assert len(asked) == 1, asked
+
+    for again in orchestrate.plan([r], {}, judge=True):
+        assert not again.get("pending_sig"), again
+        _, launched = _act_verified(r, act=again)
+        assert not launched, again
+    assert [k for k in greenlight.pinged() if k.startswith("@stuck:v")] == asked
+
+
+@pytest.mark.parametrize("choice", [0, 1])
+def test_a_full_send_rejudge_of_a_carried_over_question_is_one_verdict_and_one_launch(signed_in_agents, branch, gl_home, monkeypatch, choice):
+    """The model's verdict on a pre-Full-send verified@P question stays at verified@P until a launch takes it: throttled, it is
+    neither judged again for the next commit nor left behind for the first one."""
+    import fullsend
+
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha, now, key = r["mr"]["sha"], int(time.time()), "@stuck:v:ver"
+    base = f"verified@{pr_sha}"
+    ws_state.observe(r)
+    _stuck_verify_card(now, pr_sha, key, base, [(base, "verify")], provider="haiku", why="unsure")
+    greenlight.ping("v: stuck\nOptions: dispatch again | leave it", key=key, ws=[r["id"]], kind="agent-stuck", dedupe="open")
+    rec = {"key": key, "ts": now - 60, "step": "verified", "sha": pr_sha}
+    monkeypatch.setattr(ws_state, "decision_records", lambda *_a, **_k: [rec])
+    fullsend.set_member(str(branch), "v", "v", True, wid=r["id"], branch="feat")
+    greenlight.remember_ask(r["id"], "Which schema should I keep?", now * 1000)
+    _commit_ahead(branch, "one.py")
+    first = _git(branch, "rev-parse", "HEAD")
+    judged = mock.Mock(return_value={"choice": orchestrate.FORK[choice], "confidence": 0.99, "provider": "haiku"})
+    monkeypatch.setattr(orchestrate, "decide_choice", judged)
+
+    act = orchestrate.plan([r], {}, judge=True)[0]
+    assert act["do"] == "fork" and act["sig"].startswith("verified-push@") and act["verdict"]["choice"] == orchestrate.FORK[choice], act
+    with mock.patch.object(orchestrate, "dispatch", return_value=(None, "rejected: quota throttle")), \
+            mock.patch.object(orchestrate, "_launch_rejected", return_value=True):
+        _, launched = _act_verified(r, act=act)
+    forks = ws_state.load("v")["forks"]
+    assert not launched and list(forks) == [base] and "bridged" not in forks[base], forks
+    assert forks[base]["choice"] == orchestrate.FORK[choice] and not forks[base].get("done"), forks
+    greenlight.close_moot_stuck(key, rec, r)
+    assert key in greenlight.pinged()  # nothing took the verdict yet, so your answer still counts
+
+    _commit_ahead(branch, "two.py")
+    act = orchestrate.plan([r], {}, judge=True)[0]
+    assert act["do"] == "fork" and act["verdict"]["choice"] == orchestrate.FORK[choice] and judged.call_count == 1, act
+    out, launched = _act_verified(r, act=act)
+    forks = ws_state.load("v")["forks"]
+    assert launched and list(forks) == [act["sig"]] and forks[act["sig"]]["done"], (out, forks)
+    assert "bridged" not in forks[act["sig"]], forks
+
+    _git(branch, "reset", "-q", "--hard", first)
+    again = orchestrate.plan([r], {}, judge=False)[0]
+    assert not again.get("verdict"), again  # no copy of the spent verdict to launch the first commit on
+
+
+@pytest.mark.parametrize("answer, rejudged", [(None, True), (None, False), (0, False), (1, True)])
+def test_a_stuck_push_verdict_has_one_home_on_an_edited_tree(signed_in_agents, branch, gl_home, monkeypatch, answer, rejudged):
+    """The other way round: a tracked edit flips sig() to verified@P, and the push's verdict stays under its own key. One no launch
+    took yet, first or re-judged, isn't judged again, "leave it" holds once the edit is undone, and no copy launches a second time."""
+    monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
+    r = _row(branch)
+    pr_sha, now, key = r["mr"]["sha"], int(time.time()), "@stuck:v:push"
+    ws_state.observe(r)
+    _commit_ahead(branch)
+    first, push_key = _git(branch, "rev-parse", "HEAD"), orchestrate.sig(r)
+    unspent = {} if answer == 0 else {"choice": orchestrate.FORK[0], "rejudged": rejudged, "done": False}
+    _stuck_verify_card(now, pr_sha, key, push_key, [(push_key, "push")], provider="haiku", **{"done": True, **unspent})
+    rec = {"key": key, "ts": now - 60, "step": "verified", "sha": pr_sha} | (
+        {} if answer is None else {"answered": now, "choice": answer, "answer_via": "app"})
+    monkeypatch.setattr(ws_state, "decision_records", lambda *_a, **_k: [rec])
+    judged = mock.Mock(return_value={"choice": orchestrate.FORK[-1], "confidence": 0.1, "provider": "haiku"})
+    monkeypatch.setattr(orchestrate, "decide_choice", judged)
+
+    (branch / "scripts" / "tool.py").write_text("x = 99\n")
+    assert orchestrate.sig(r) == f"verified@{pr_sha}"
+    act = orchestrate.plan([r], {}, judge=True)[0]
+    assert act["verdict"]["push_fork"] and not judged.called, act
+    _, launched = _act_verified(r, act=act)
+    forks = ws_state.load("v")["forks"]
+    assert not launched and list(forks) == [push_key] and "bridged" not in forks[push_key], forks
+    if answer == 1:
+        _git(branch, "checkout", "-q", "--", "scripts/tool.py")
+        assert orchestrate.sig(r) == push_key and orchestrate.parked(r, {}, [rec])
+        assert orchestrate._peer_left_keys(ws_state.load("v"), r, f"threads@{pr_sha}", True) == [push_key]
+        return
+    assert act["verdict"]["choice"] == orchestrate.FORK[0], act
+
+    _git(branch, "commit", "-qam", "second")  # another commit is a push of its own, not a launch on that verdict
+    act = orchestrate.plan([r], {}, judge=True)[0]
+    assert act["do"] == "dispatch" and not act.get("verdict"), act
+    _git(branch, "reset", "-q", "--hard", first)
+    act = orchestrate.plan([r], {}, judge=True)[0]
+    out, launched = _act_verified(r, act=act)
+    assert launched and act["verdict"]["choice"] == orchestrate.FORK[0], out
+    card = ws_state.load("v")
+    assert list(card["forks"]) == [push_key] and card["forks"][push_key]["done"], card["forks"]
+    card["dispatches"][0]["ts"] = now - 600
+    ws_state.save(card)
+    (branch / "scripts" / "tool.py").write_text("x = 99\n")
+    assert orchestrate.fork_entry(r, card) == (None, None)  # spent: it answers nothing more
+
+
 @pytest.mark.parametrize("legacy, verified_before", [(False, False), (True, False), (False, True)])
 def test_retrying_a_stuck_push_on_a_dirty_tree_leaves_no_verifier_fork_behind(signed_in_agents, branch, gl_home, monkeypatch, legacy, verified_before):
-    """The "dispatch again" for a stuck push is saved as a push fork at verified@P, so dropping the commit clears it."""
+    """The "dispatch again" for a stuck push is saved as a push fork where it was asked, so dropping the commit clears it."""
     monkeypatch.setitem(greenlight.CONFIG, "agents", ["claude", "codex"])
     r = _row(branch)
     pr_sha, now, key = r["mr"]["sha"], int(time.time()), "@stuck:v:push"
@@ -1525,8 +1659,10 @@ def test_retrying_a_stuck_push_on_a_dirty_tree_leaves_no_verifier_fork_behind(si
     assert act["do"] == "fork" and act["verdict"]["choice"] == orchestrate.FORK[0], act
     out, launched = _act_verified(r, act=act)
     assert not launched and "until the tree is clean" in out[0], out
-    saved = ws_state.load("v")["forks"][f"verified@{pr_sha}"]
-    assert saved.get("push_fork") is True and not saved.get("for_verify"), saved
+    forks = ws_state.load("v")["forks"]
+    assert list(forks) == [fork_key], forks  # one home: no second copy to launch on
+    saved = forks[fork_key]
+    assert saved.get("push_fork") is True and not saved.get("for_verify") and "bridged" not in saved, saved
 
     _git(branch, "reset", "-q", "--hard", pr_sha)
     records[:] = [{**rec, "undone": now}]  # even with the retry withdrawn, nothing about the push holds the verifier
