@@ -74,12 +74,14 @@ def redact_secrets(text: str, *, joined: bool = False) -> str:
 # any tail, a login in a URL, or any long run of letters and digits.
 _QUOTED_NAME_RE = re.compile(
     r"(?i)(?:password|passwd|passphrase|pwd|secret|token|credentials?|(?:api|access|private|auth|signing|encryption)[_-]?key)[\w-]*"
-    r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*|\b(?:bearer|basic)\s+(?=\S*\d)")
-_QUOTED_VALUE_RE = re.compile(r""""(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
+    r"[\"'`\]\\]*\s*(?::=|=>|[:=])\s*"
+    r"|\bauthorization[\"'`\\]*\s*[:=]\s*[\"'`\\]*(?:bearer|basic)\s+"
+    r"|\b(?:bearer|basic)\s+(?=\S*(?:[\d=]|(?-i:[a-z][A-Z])))")  # without the header's name, not the plain words "basic authentication"
+_QUOTED_VALUE_RE = re.compile(r"""\\(["'])(?:(?!\\\1).)*(?:\\\1|$)|"(?:\\.|[^"\\])*(?:"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|`[^`]*(?:`|$)|[^\s,;]+""")
 _QUOTED_TOKEN_RE = re.compile(
     r"(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AIza|AKIA|ASIA|eyJ|(?<![A-Za-z0-9])sk-)[\w.-]{4,}"
     r"|(?<![\w+=-])(?=[A-Za-z_+=-]*\d)(?=[\d_+=-]*[A-Za-z])[\w+=-]{32,}")
-_QUOTED_LOGIN_RE = re.compile(r"(://[^\s/@:]*:)(?!\d{1,5}(?:[/\s\"'`,;)]|$))[^\s/@]+")
+_QUOTED_LOGIN_RE = re.compile(r"(://[^\s/@:]*:)(?!\d{1,5}(?:[/?#\s\"'`,;)]|\.(?:\s|$)|$))[^\s/@]+")
 
 
 def redact_quoted_secrets(text: str) -> str:

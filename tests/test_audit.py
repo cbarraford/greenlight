@@ -388,6 +388,14 @@ for _raw_quote, _needle in (
     ('"password": "' + _pw_quote_val + '"', _pw_quote_val),
     ('{\\"password\\": \\"' + _pw_quote_val + '\\"}', _pw_quote_val),
     ('password = "' + _pw_quote_val + '\\', _pw_quote_val),
+    ('{\\"passphrase\\": \\"correct horse staple\\"}', "horse"),
+    ("credentials => 'correct horse staple'", "horse"),
+    ("pwd := `correct horse staple`", "horse"),
+    *((f"{_key}=hunter", "hunter") for _key in ("passwd", "secret", "token", "access_key", "private-key", "auth_key", "signing_key", "encryption_key")),
+    ("Authorization: Basic " + "dXNlcjpwYXNz", "dXNl"),
+    ('"authorization": "Bearer ' + "abcdefghijkl" + '"', "abcdefghijkl"),
+    ("sent Basic " + "dXNlcjpwYXNz", "dXNl"),
+    *((f"found {_pre}abcdwxyz here", "wxyz") for _pre in ("github_pat_", "glpat-", "xoxb-", "AIza", "AKIA", "ASIA", "eyJ", "sk-")),
     ('\tpassword = "' + _pw_quote_val + '\\password = "' + _pw_quote_val, _pw_quote_val),
     ("x" * 470 + " ghp_" + "Z" * 25, "ZZZZZ"),
     ("curl -H 'Bearer " + "q7" * 6 + "'", "q7q7"),
@@ -400,7 +408,9 @@ for _raw_quote, _needle in (
     assert not r_sec_q["ok"] and _needle not in json.dumps(r_sec_q), (_needle, r_sec_q)
     assert _needle not in "\n".join(audit.lines(r_sec_q)) and _needle not in audit.summary(r_sec_q), (_needle, audit.lines(r_sec_q))
 # Personal data and plain prose come through whole
-for _plain in ("'Jane Doe', 123 Elm St — a street address", "https://host.example:8080/a is a risk-assessment page", "jane@" + "private-mail.test"):
+for _plain in ("'Jane Doe', 123 Elm St — a street address", "https://host.example:8080/a is a risk-assessment page",
+               "https://host.example:8080?user=jane_doe", "See https://host.example:8080. A personal blog", "Basic authentication for Jane",
+               "a" * 40, "1" * 40, "jane@" + "private-mail.test"):
     assert audit._redact_safe_evidence(_plain) == _plain, audit._redact_safe_evidence(_plain)
 # Direct lines()/summary() calls also redact real secrets in a SafeToPublish model failure while keeping personal-data quotes
 _direct_sec = {"ok": False, "failed": [{"check": "no_secrets_or_pii", "contract": "SafeToPublish", "question": Q["no_secrets_or_pii"],
@@ -476,6 +486,22 @@ for _benign_path, _benign_line in (
     ("tests/lib_test.rs", '    let rest = items.iter().skip(1);'),
     ("tests/ViewTests.swift", '    Button("Skip") {}.disabled(true)'),
     ("tests/run_test.sh", '    skip=1'),
+    ("tests/run_test.sh", '    [ -n "$CI" ] && skip=1'),
+    ("tests/run_test.sh", '    skip-check --all'),
+    ("spec/a_spec.rb", '    it "opens", skip: false do'),
+    ("spec/a_spec.rb", '    page({ skip: false })'),
+    ("spec/a_spec.rb", '    row = {"skip": 3}'),
+    ("tests/lib_test.rs", '    let rest = items.iter().skip(offset);'),
+    ("tests/FooTest.java", '    rows.stream().skip(offset).toList();'),
+    ("tests/FooTests.swift", '    func skip(_ n: Int) {}'),
+    ("tests/test_ui.spec.js", '    function skip(n) {}'),
+    ("tests/test_ui.spec.js", '      skip: 10,'),
+    ("tests/test_ui.spec.js", '    assert.equal(rows["todo"].length, 2);'),
+    ("tests/test_ui.spec.js", '    const n = groups["only"];'),
+    ("tests/test_ui.spec.js", "    log({ a, 'skip', b });"),
+    ("tests/test_argv.py", '    from unittest import SkipTest'),
+    ("tests/FooTests.swift", '    @Test func a() {}; @MainActor func b() { view.disabled(true) }'),
+    ("tests/FooTests.cs", '    [Fact(Name = "a")] [Row(Skip = 1)]'),
 ):
     _bdiff = f"diff --git a/{_benign_path} b/{_benign_path}\n--- a/{_benign_path}\n+++ b/{_benign_path}\n@@ -0,0 +1 @@\n+{_benign_line}\n"
     assert "Skip/only added:" not in audit.test_signals(_bdiff), (_benign_path, _benign_line, audit.test_signals(_bdiff))
@@ -532,6 +558,32 @@ for _real_path, _real_line in (
     ("spec/a_spec.rb", '    it "opens", skip: true do'),
     ("test/a_test.exs", '    @tag :skip'),
     ("tests/a.bats", '  skip'),
+    ("tests/a.bats", '  [ -n "$CI" ] && skip "flaky"'),
+    ("tests/a.bats", '  command -v jq || skip "no jq"'),
+    ("tests/a.bats", '  if [ "$CI" = 1 ]; then skip; fi'),
+    ("tests/a.bats", '  Darwin) skip "linux only" ;;'),
+    ("tests/run_test.sh", '  skip "later"'),
+    ("spec/a_spec.rb", '    it("opens") { skip "flaky" }'),
+    ("spec/a_spec.rb", '    it "opens" do skip "flaky" end'),
+    ("tests/test_x.py", '    pytest.skip(404 == status and "missing" or "offline")'),
+    ("tests/test_x.py", '    case.skip("later")'),
+    ("tests/test_x.py", '    np = pytest.importorskip("numpy")'),
+    ("tests/test_x.py", '    np = importorskip("numpy")'),
+    ("tests/test_x.py", '    raise unittest.case.SkipTest("later")'),
+    ("tests/test_x.py", '    run = case.skipIf(old, "flaky")(run)'),
+    ("tests/test_x.py", '    run = case.skipUnless(new, "flaky")(run)'),
+    ("tests/test_x.py", '    run = unittest.expectedFailure(run)'),
+    ("tests/test_x.py", '    @unittest.case.expectedFailure'),
+    ("tests/test_ui.spec.js", '    test?.only("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    const step = ci ? test.step.skip : test.step;'),
+    ("tests/test_ui.spec.js", '    fcontext("suite", () => {});'),
+    ("tests/test_ui.spec.js", '    test[ "only" ]("opens", () => {});'),
+    ("tests/test_ui.spec.js", '    it["todo"]("opens");'),
+    ("tests/test_ui.spec.js", '    test.concurrent["skip"]("opens", () => {});'),
+    ("tests/test_ui.spec.js", '      todo: true,'),
+    ("tests/FooTests.swift", '    @Suite(.disabled("flaky")) struct A {}'),
+    ("tests/FooTests.swift", '    XCTExpectFailure { XCTFail() }'),
+    ("tests/FooTests.cs", '    [Theory(Skip = "flaky")]'),
 ):
     _rdiff = f"diff --git a/{_real_path} b/{_real_path}\n--- a/{_real_path}\n+++ b/{_real_path}\n@@ -0,0 +1 @@\n+{_real_line}\n"
     assert "Skip/only added:" in audit.test_signals(_rdiff), (_real_path, _real_line, audit.test_signals(_rdiff))
@@ -3320,6 +3372,12 @@ for _sq_second, _sq_ok in ((True, True), (False, False)):
     assert _qf_push["ok"] is _sq_ok and _qf_merge["ok"] is _sq_ok, (_qf_push, _qf_merge)
     if not _sq_ok:  # the first judge's quote stays with the block
         assert all("'x = 1' looks odd" in audit.summary(r) for r in (_qf_push, _qf_merge)), (_qf_push, _qf_merge)
+# A quote that names its file:line, wherever in the quote, settles the block; a URL's or an address's port is no citation
+for _cited, _settles in (("src/a.py:7: Jane Doe", True), ("Jane Doe in src/a.py:7", True), ("`src/a.py:7` has Jane Doe", True),
+                         ("Jane Doe at https://host.example:8080/a", False), ("10.0.0.5:22 is a private host", False), ("Jane Doe", False)):
+    _cited_res = {"ok": False, "failed": [{"check": "no_secrets_or_pii", "contract": "SafeToPublish", "p_broken": 0.9, "provider": "haiku"}],
+                  "checks": {"no_secrets_or_pii": {"p": 0.1, "ok": False, "evidence": _cited}}}
+    assert audit._has_objection_evidence("no_secrets_or_pii", _cited_res["failed"][0], _cited_res["checks"], True) is _settles, _cited
 # A merge audit blocked on two contracts keeps the second judge's quote too
 with mock.patch.object(fake, "batch", side_effect=_safe_rejudge_quote("123 Elm St — street address")):
     _mq_first = {**_sq_first, "failed": [*_sq_first["failed"], {"check": "tests_not_weakened", "contract": "GenuineFix", "question": "",

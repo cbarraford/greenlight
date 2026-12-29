@@ -34,7 +34,8 @@ no other harness answers for it), given the goal, the linked issue, repository c
 An identical objection can reuse both verdicts for the same assignment, commits, model and policy. A pass rides in the push
 receipt as scope_rejudged. A Full send push that GenuineFix or SafeToPublish alone blocks, on a model's word with no evidence
 (a SafeToPublish quote that names no file:line isn't any) and no deterministic hit, gets the merge audit's second judge, once
-per blocked contract (push_rejudge). Only the pinned model may answer it: a capped one leaves the block. No other contract, and nobody outside Full send, is re-judged.
+per blocked contract (push_rejudge). Only the pinned model may answer it: a capped one leaves the block. No other contract, and
+nobody outside Full send, is re-judged.
 
 The outbound scorer rates each drafted comment for severity, evidence and non-nitpickiness (a reply: whether it really
 answers its thread, and its evidence): weak nits are dropped, medium ones kept as local drafts, and only high-precision ones
@@ -459,18 +460,20 @@ _BARE_SKIP_EXT_RE = re.compile(r"\.(?:rb|exs?|bats|sh)$", re.I)  # there `skip` 
 _STRING = r"""\\.|(?P<str>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"""
 _STRIP_SLASH_NOISE_RE = re.compile(_STRING + r"|/\*.*?(?:\*/|$)|//.*$")
 _STRIP_HASH_NOISE_RE = re.compile(_STRING + r"|#.*$")  # not `//`: in Python that's a division, with code after it
-_SKIP_WORD_RE = re.compile(r"skip|xfail|only|todo|fixme|ignore|disabled|expect\w*failure|\b[xf](?:it|test|describe|context)\b", re.I)
 _SKIP_KEY_RE = re.compile(r"""["'`](skip|only|todo|fixme)["'`]""")
-_JS_SKIP_RE = re.compile(  # a focused `fit(`, `test["skip"]`, and the options `skip: true`, `{ skip }`, on the test's line or their own
-    r"^\s*fit\s*\(|\w\s*\[(?:skip|only|todo|fixme)\]"
-    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|0)\b))|(?:only|todo)\s*:\s*true\b)")
-_BARE_SKIP_RE = re.compile(r"^\s*skip\b(?!\s*[=.\[])|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
+_JS_SKIP_RE = re.compile(  # a focused `fit(`, `test["skip"]`, and the options `skip: true`, `{ skip }`, on the test's line or their own;
+    # a number is a page's offset
+    r"^\s*fit\s*\(|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)\s*\[\s*(?:skip|only|todo|fixme)\s*\]"
+    r"|(?:^|[{,])\s*(?:skip\s*(?:[,}]|:(?!\s*(?:false|null|undefined|\d+)\b))|(?:only|todo)\s*:\s*true\b)")
+_BARE_SKIP_RE = re.compile(r"(?:^|&&|\|\||[;{()]|\b(?:then|else|do|and|or)\b)\s*skip\b(?!\s*[=.\[:-])|:skip\b|\bskip:(?!\s*(?:false|nil)\b)")
+_DOT_SKIP_RE = re.compile(r"\.skip\s*\((?!\s*\d)")  # `testInfo.skip()`; not `.skip(3)`, nor any `.skip(n)` in Rust, Java, Swift…: an iterator's
 WEAK_RE = re.compile(
     r"@(?:\w+\.)*(?:skip|skip[iI]f|skipUnless|expectedFailure|xfail|Disabled|Ignore)\b"
     r"|\b(?:mark|unittest)\.(?:skip|skip[iI]f|skipUnless|xfail|expectedFailure)\b"
     r"|(?<!def )(?<!func )(?<!function )(?<![\w.])(?:skip|skip[iI]f|skipUnless|xfail|importorskip)\s*\("
-    r"|\.(?:skip(?!\s*\(\s*\d)|skip[iI]f|skipUnless|skipTest|xfail|importorskip)\s*\("  # .skip(3) moves an iterator on
-    r"|\bSkipTest\b"
+    r"|\bpytest\.skip\s*\("
+    r"|\.(?:skip[iI]f|skipUnless|skipTest|xfail|importorskip)\s*\("
+    r"|\braise\s+(?:\w+\.)*SkipTest\b"
     r"|\b(?:it|test|describe|context|suite|specify|bench|concurrent|serial|parallel|step)(?:\?\.|\.)(?:skip|skipIf|only|fixme|todo)\b"
     r"|\b(?:xit|xtest|xdescribe|xcontext)\b"
     r"|\b(?:fdescribe|fcontext)\s*\("
@@ -488,17 +491,16 @@ ASSERT_RE = re.compile(r"\b(assert\w*|expect|should|require\.\w+|t\.(Error|Fatal
 def _is_test_skip(path, line):
     """True when an added line in a test file contains a real test skip/xfail/only marker or call, not the word 'skip' in prose/data.
     It sees one line at a time, so a call quoted in a multi-line string or comment still counts: a miss would weaken the gate."""
-    if not _SKIP_WORD_RE.search(line):
-        return False
-    js = bool(_JS_EXT_RE.search(path))
+    js, slash = bool(_JS_EXT_RE.search(path)), bool(_SLASH_COMMENT_EXT_RE.search(path))
 
     def noise(m):
         if not m["str"]:
             return ""
         key = _SKIP_KEY_RE.fullmatch(m["str"]) if js else None
         return key[1] if key and re.match(r"\s*[\]:]", line[m.end():m.end() + 9]) else '""'
-    code = (_STRIP_SLASH_NOISE_RE if _SLASH_COMMENT_EXT_RE.search(path) else _STRIP_HASH_NOISE_RE).sub(noise, line)
-    return bool(WEAK_RE.search(code) or (js and _JS_SKIP_RE.search(code)) or (_BARE_SKIP_EXT_RE.search(path) and _BARE_SKIP_RE.search(code)))
+    code = (_STRIP_SLASH_NOISE_RE if slash else _STRIP_HASH_NOISE_RE).sub(noise, line)
+    return bool(WEAK_RE.search(code) or ((js or not slash) and _DOT_SKIP_RE.search(code)) or (js and _JS_SKIP_RE.search(code))
+                or (_BARE_SKIP_EXT_RE.search(path) and _BARE_SKIP_RE.search(code)))
 
 
 def test_signals(diff):
@@ -2301,7 +2303,7 @@ def _refresh_audit_target(path, sha, target, refs, project, iid, forge):
             raise RuntimeError("target changed while refreshing the local ref; retry the merge audit")
 
 
-_CITED_LINE_RE = re.compile(r"[\w./-]+\.\w+:\d+\b")
+_CITED_LINE_RE = re.compile(r"(?<![\w./:@-])[\w./-]+\.[A-Za-z]\w*:\d+\b")  # not a URL's or an IP address's port
 
 
 def _has_objection_evidence(base, f, checks, push):
@@ -2310,7 +2312,7 @@ def _has_objection_evidence(base, f, checks, push):
     clears code that only returns its tests' own answers."""
     if said := _evidence(checks.get(f.get("check")) or {}):
         # SafeToPublish is asked to quote what it flags: that explains its block. Only naming the place (file:line) settles it.
-        return base != "no_secrets_or_pii" or bool(_CITED_LINE_RE.match(said))
+        return base != "no_secrets_or_pii" or bool(_CITED_LINE_RE.search(said))
     ev = _evidence(f)
     if not ev:
         return False
