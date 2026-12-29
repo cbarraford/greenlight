@@ -9024,6 +9024,7 @@ function syncToast(){
   if (!key) { if (old) old.remove(); return }
   const place = el => { const m = document.getElementById("main").getBoundingClientRect(), half = (el.offsetWidth + 1) / 2, x = Math.min(Math.max(m.left + m.width / 2, 16 + half), innerWidth - 16 - half);
     const main = document.getElementById("main"); el.style.bottom = `${innerHeight - main.offsetTop - main.offsetHeight + 12}px`;  // not its rect: the board may be down for the landing strip
+    const err = el.querySelector("code"); if (err) { err.style.maxHeight = ""; const strip = document.body.classList.contains("stripon") ? document.getElementById("strip").offsetHeight : 0, over = el.offsetHeight + 24 + strip - main.offsetHeight; if (strip && over > 0) err.style.maxHeight = `${err.offsetHeight - over}px` }  // a long error scrolls sooner, clear of the strip
     el.style.left = `${x}px` };  // centred on the map, but 16px clear of both window edges: the parked rail moves the map's centre off the window's
   if (old && old._toastKey === key) { place(old); return }
   if (old) old.remove();

@@ -3726,6 +3726,17 @@ test("full send: the toast leaves the landing strip clear, so a drag right after
   await page.mouse.up();
   assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.name]), [["on", "ws-a"], ["on", "ws-b"]]);
 });
+test("full send: however long an error is, its toast leaves the landing strip clear in Center's smallest window, with every lane out or a drag on", async page => {
+  const ps = Array.from({length: 14}, (_, i) => ({...puck("ws-" + i, "G" + i, "working"), step: "s" + i})), rects = () => page.evaluate(() => [".toast", "#strip"].map(s => { const e = document.querySelector(s); e.getAnimations().forEach(a => a.finish()); const r = e.getBoundingClientRect(); return {l: r.left, r: r.right, t: r.top, b: r.bottom} }));
+  const clear = async how => { const [t, b] = await rects(); assert.ok(t.r > b.l && t.l < b.r, "the toast isn't over the strip's columns: this checks nothing"); assert.ok(t.t >= b.b, `${how}: the toast covers the landing strip: ${JSON.stringify([t, b])}`) };
+  await resizeTo(page, 480, 468);  // its 520 less the title and floor bars
+  await page.evaluate(ps => mc.update({ts: 2, scanned: 2, pucks: ps}), ps); await page.evaluate(() => note("The answer didn't send", "no route to the host, ".repeat(60), true));
+  await page.evaluate(() => mc.sendSay("send " + ui.snap.pucks.slice(0, 12).map(p => p.name).join(" and "), "m1", Date.now() + 5000));
+  assert.ok(await page.locator("#strip .slane").count() >= 2, "one lane isn't the tallest strip"); await clear("sent from the chat");
+  assert.equal(await page.evaluate(() => { const c = document.querySelector(".toast code"); c.scrollTop = 1e6; return c.scrollTop > 0 && c.clientHeight >= 16 }), true, "the rest of the error can't be read");
+  await page.waitForSelector("#strip", {state: "hidden"}); const left = await page.locator("#main [data-dock]").first().getAttribute("data-dock"); await fsDrag(page, `#main [data-dock='${left}']`); await clear("a drag"); await page.mouse.up();
+  assert.equal((await posts(page, "fullsend")).filter(m => m.name === left && m.op === "on").length, 1, "the drop under it didn't land");
+});
 const laneNames = page => page.$$eval("#strip .slane:not(.drop) .sname", es => es.map(e => e.textContent));
 const threeWs = ["ws-a", "ws-b", "ws-c"].map((n, i) => ({...puck(n, n, "working"), step: "s" + i}));  // a step each: no stack
 const fsOps = async page => (await posts(page, "fullsend")).map(m => `${m.op} ${m.name}`);
