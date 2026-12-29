@@ -653,6 +653,32 @@ def test_another_agent_taking_over_closes_the_stall_question(watch, monkeypatch,
     assert resolved == ["@watchdog:ws"] and r["next"]["owner"] == "working"
 
 
+@pytest.mark.parametrize("action", ["escalate", "kill"])
+@pytest.mark.parametrize("fail_at", ["list", "read"])
+def test_takeover_closes_stall_question_even_when_replacement_pane_is_unreadable(watch, monkeypatch, action, fail_at):
+    pane, pings, resolved, _ = watch
+    monkeypatch.setattr(ade_basement, "tmux", lambda *a: "")
+    opts, t0 = OPTS_W | {"watchdog_action": action}, time.time()
+    guardrails.watchdog([_working()], {}, opts, now=t0)
+    guardrails.watchdog([_working()], {}, opts, now=t0 + 31 * 60)
+    assert len(pings) == 1 and not resolved
+    r = _working()
+    r["agent"]["pane_key"] = "basement:%9"
+
+    def flaky_orca(*a, **k):
+        if a[1] == fail_at:
+            raise RuntimeError(f"orca {fail_at} unavailable")
+        if a[1] == "list":
+            return {"terminals": [{"handle": "%9", "tabId": "basement", "leafId": "%9"}]}
+        return pane.orca(*a, **k)
+
+    monkeypatch.setattr(greenlight, "orca", flaky_orca)
+    assert guardrails.watchdog([r], {}, opts, now=t0 + 32 * 60) == []
+    assert resolved == ["@watchdog:ws"]
+    assert r["next"]["owner"] == "working"
+    assert guardrails._load_watch() == {}
+
+
 def test_phase_me_skips_watchdog_rows(gl_home, monkeypatch):
     r = _working()
     r["next"] = {**r["next"], "owner": "me", "action": "agent stalled"}

@@ -330,8 +330,6 @@ def _observe(rec, r, card, fp, now):
     """The watch record after this observation (a new pane or new progress restarts the stall clock)."""
     pane = (r.get("agent") or {}).get("pane_key")
     if not rec or rec.get("pane") != pane:
-        if rec and rec.get("pinged"):  # its question was about the agent that was there before
-            greenlight.resolve(rec["pinged"], "another agent took over")
         return {"since": _started(card, now), "changed": now, "fp": fp, "pane": pane}
     if rec.get("fp") != fp:
         if rec.get("pinged"):
@@ -400,6 +398,20 @@ def _watched(r):
     return ag.get("state") == "working" and not ag.get("external") and ag.get("pane_key") and r.get("path")
 
 
+def _clear_takeovers(rows, state, observed):
+    """A new pane took over: close the old agent's stall question and drop its watch record before any pane read can skip."""
+    changed = False
+    for r in rows:
+        if r["id"] in observed and _watched(r):
+            rec = state.get(r["id"])
+            if rec and rec.get("pane") != (r.get("agent") or {}).get("pane_key"):
+                if rec.get("pinged"):  # its question was about the agent that was there before
+                    greenlight.resolve(rec["pinged"], "another agent took over")
+                del state[r["id"]]
+                changed = True
+    return changed
+
+
 def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
     """A partial scan can report an exit only for an agent it actually observed."""
     mins = _minutes(opts)
@@ -412,6 +424,7 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
     out: list[str] = []
     observed = {r["id"] for r in rows if not (r.get("_stale_forge") or r.get("_mr_inconclusive") or r.get("_card_error"))}
     complete = full and len(observed) == len(rows)
+    taken_over = _clear_takeovers(rows, state, observed)
     for r in rows:
         if r["id"] not in observed or not _watched(r):
             continue
@@ -420,6 +433,8 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
                 terms = greenlight.orca("terminal", "list", "--limit", "10000")["terminals"]
             except Exception:  # noqa: BLE001 - no terminals, no evidence: keep killed holds, drop no watch records
                 _hold_killed(rows, state, seen)
+                if taken_over:
+                    _save_watch(state)
                 return out
         seen.add(r["id"])
         term = _terminal_for(r, terms)

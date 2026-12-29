@@ -799,3 +799,16 @@ def test_a_stalled_agent_that_stops_everything_interrupts_through_real_scan_watc
     for theirs, sent in ([listed[0] | {"stalled": ""}], []), (listed, ["stopped"]):
         monkeypatch.setattr(peers, "read_cache", lambda theirs=theirs: {"peers": {"box": {"rows": theirs}}})
         assert attention.check(clock[0]) == sent
+
+
+@pytest.mark.parametrize("next_val", [None, "omit"])
+def test_stalled_row_with_missing_or_null_next_does_not_crash(host, next_val):
+    r = row(1, "working")
+    if next_val == "omit":
+        r.pop("next")
+    else:
+        r["next"] = None
+    host.full_send.add("w1")
+    host.scan(r)
+    host.ask(1, kind="agent-stalled", key="@watchdog:w1")
+    assert attention.check(NOW) == ["stopped"]

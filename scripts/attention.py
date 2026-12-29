@@ -201,7 +201,7 @@ def stalled(recs: list[Row]) -> set[str]:
 def _due(recs: list[Row], rows: list[Row], members: Any, elsewhere: dict[str, list[str]], now: float) -> list[Row]:
     """Mark the questions that interrupt now, and return them."""
     held = stalled(recs)
-    mine = [{**r, "next": {**r["next"], "owner": "me"}} if r["id"] in held else r
+    mine = [{**r, "next": {**(r.get("next") or {}), "owner": "me"}} if r["id"] in held else r
             for r in rows if r.get("id") and _open(r) and fullsend.entry(r, snapshot=members)]
     outage_classes = {
         f: str(r["outage_class"]) for r in recs
