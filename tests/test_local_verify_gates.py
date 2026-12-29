@@ -1150,7 +1150,8 @@ def test_changed_suites(branch):
     assert set(run_py_tests._collect_suites(folder, False, names)[1]) == {folder / name for name in names}
     for script, suite in (("local_gates.py", "test_local_verify_gates.py"), ("orch/planner.py", "test_orch_core.py"),
                           ("dash_rpc/trees.py", "test_dash_rpc.py"), ("run_py_tests.py", "test_coverage_harnesses.py"), ("run_py_tests.py", "test_local_verify_gates.py"),
-                          ("_gl/proc.py", "test_gl_foundation.py"), ("harnesses/claude.py", "test_harnesses_contract.py")):
+                          ("_gl/proc.py", "test_gl_foundation.py"), ("_gl/redaction.py", "test_gl_primitives.py"),
+                          ("_gl/telemetry_gen.py", "test_contracts_gen.py"), ("harnesses/claude.py", "test_harnesses_contract.py")):
         assert suite in run_py_tests._focused_tests([f"scripts/{script}"]) and (ROOT / "tests" / suite).exists()
 
 
@@ -1191,10 +1192,11 @@ def test_focus_requires_readable_diff(branch, monkeypatch, capsys):
     monkeypatch.setattr(run_py_tests, "ROOT", branch)
     assert run_py_tests.main(["--changed", "--tests-dir", str(branch / "tests")]) == 0
     assert "left to CI: every test" in capsys.readouterr().out  # nothing ran: not a plain pass
+    with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["--changed", "--include-ui", "--tests-dir", str(branch / "tests")])
     monkeypatch.setattr(local_gates, "touched", lambda *_: None)
-    for argv in (["--changed"], ["--changed", "--include-ui"]):
-        with pytest.raises(SystemExit, match="2"):
-            run_py_tests.main(argv)
+    with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["--changed"])
 
 
 def test_changed_run_returns_direct_test_failure(branch, monkeypatch):
@@ -1243,6 +1245,22 @@ def test_the_focused_check_on_a_branch_with_an_older_runner(branch, runner, resu
     (branch / "scripts/run_py_tests.py").write_text(runner)
     rec = local_gates.run(str(branch), phase="verify", gates=[_own_check("focused")], target="main")["ran"][0]
     assert (rec["result"], rec.get("left")) == (result, left)
+
+
+def test_the_focused_check_fails_without_a_runner(branch):
+    (branch / "scripts/run_py_tests.py").unlink(missing_ok=True)
+    assert local_gates.run(str(branch), phase="verify", gates=[_own_check("focused")], target="main")["ran"][0]["result"] == "fail"
+
+
+def test_a_script_with_no_suite_is_left_to_ci(branch, monkeypatch, capsys):
+    import run_py_tests
+    monkeypatch.setattr(run_py_tests, "ROOT", branch)
+    (branch / "tests").mkdir(exist_ok=True)
+    (branch / "tests/test_tool.py").write_text("def test_ok():\n    pass\n")
+    monkeypatch.setattr(local_gates, "touched", lambda *_: ["scripts/tool.py", "scripts/orphan.py", "docs/a.md"])
+    assert run_py_tests.main(["--changed", "--tests-dir", str(branch / "tests")]) == 0
+    assert [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("left to CI")] == [
+        "left to CI: scripts/orphan.py, no test file is named after it"]
 
 
 def test_a_partial_pass_says_so(branch):

@@ -45,4 +45,4 @@ enough on its own: in a trial of items marked that way, the tests we ran missed 
 
 - `scenarios` — `python3 scripts/lifestage.py scenarios --min 3` Glob: `app/Sources/*` `app/web/*` `app/*.html` `app/*.js` Timeout: `30` On: `push`
 - `lint` — `make lint` Glob: `scripts/*` `tests/*` `app/*.html` `app/*.js` `app/*.sh` `app/kokoro.py` `brand/*` `.githooks/*` `Makefile` `ruff.toml` `pyproject.toml` Timeout: `300`
-- `focused` — `sh -c 'grep -qe --changed scripts/run_py_tests.py || { echo "left to CI: every test, this branch is older than focused runs"; exit 0; }; exec python3 scripts/run_py_tests.py --changed --jobs 2'` Glob: `scripts/*.py` `tests/*.py` Timeout: `300` On: `verify`
+- `focused` — `sh -c 'grep -qe --changed scripts/run_py_tests.py; case $? in 0) exec python3 scripts/run_py_tests.py --changed --jobs 2;; 1) echo "left to CI: every test, this branch is older than focused runs";; *) exit 2;; esac'` Glob: `scripts/*.py` `tests/*.py` Timeout: `300` On: `verify`

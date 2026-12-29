@@ -539,7 +539,8 @@ def _child_env(env, n):
 
 # Scripts and packages whose tests go by another name
 TESTED_BY = {"local_gates": ("test_local_verify_gates.py",), "run_py_tests": ("test_coverage_harnesses.py", "test_local_verify_gates.py"),
-             "orch": ("test_orch_core.py",), "_gl": ("test_gl_core.py", "test_gl_foundation.py"), "harnesses": ("test_harnesses_contract.py",)}
+             "orch": ("test_orch_core.py",), "_gl": ("test_gl_foundation.py", "test_gl_primitives.py"), "harnesses": ("test_harnesses_contract.py",),
+             "capture_job": ("test_preview_runs.py",), "harnesses_gen": ("test_harnesses_contract.py",), "telemetry_gen": ("test_contracts_gen.py",)}
 
 
 def _focused_tests(files):
@@ -642,7 +643,7 @@ def main(argv=None):
         ap.error("--changed never runs the UI suites: it doesn't queue for the host")
     gh = os.environ.get("GITHUB_ACTIONS") == "true"
     use_cov = bool(args.coverage)
-    selected = None
+    files, selected = [], None
     if args.changed:
         import local_gates  # noqa: PLC0415
         files = local_gates.touched(ROOT, os.environ.get("GREENLIGHT_GATE_TARGET") or "main")
@@ -653,6 +654,10 @@ def main(argv=None):
     if args.changed and not (scripts or pytests or bad):
         print("left to CI: every test, none is named after this diff's files")
         return 0
+    for f in files:
+        names = _focused_tests([f])
+        if names and not any((Path(args.tests_dir) / n).exists() for n in names):
+            print(f"left to CI: {f}, no test file is named after it")
     failed: list[str] = []
     left_out: list[str] = []
     for path, why in bad:
