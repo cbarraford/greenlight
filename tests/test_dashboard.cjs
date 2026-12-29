@@ -4489,6 +4489,16 @@ test("Chief offers: one you unticked stays unticked when the other host's copy t
   await upTo(page, 3, [at(0, "two"), at(1, "one")]); assert.deepEqual(await keys(), was, "the same key, so the app keeps its tick"); assert.deepEqual(await page.evaluate(() => [...OFFER.on]), [was[1][1]]);
   await upTo(page, 4, [at(0, "one"), at(0, "two"), at(1, "one")]); await page.evaluate(k => mc.offerSend([k], "o1"), was[0][1]); assert.equal((await posts(page, "fullsend")).length, 1);
 });
+test("Tell Chief: what's lit follows the board while you type, so Return sends what it shows", async page => {
+  const lit = () => page.evaluate(() => [...document.querySelectorAll("#main .named")].map(e => e.dataset.dock).sort());
+  await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.sendMatch("send ws-a ws-b")); assert.deepEqual(await lit(), ["ws-a", "ws-b"]);
+  await upTo(page, 3, [threeWs[0]]); assert.deepEqual(await lit(), [], "one left, so Chief reads it now"); await upTo(page, 4, threeWs.slice(0, 2)); assert.deepEqual(await lit(), ["ws-a", "ws-b"]);
+  await page.evaluate(() => mc.sendMatch("")); await upTo(page, 5, threeWs.slice(0, 2)); assert.deepEqual(await lit(), [], "and nothing once you stop");
+});
+test("Chief offers: Not now holds however long the list is", async page => {
+  await page.evaluate(() => { for (let i = 0; i < 6000; i++) OFFER.no.add("old" + i); offerKeep() }); await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => mc.offerNo());
+  assert.equal(await page.evaluate(() => OFFER.no.has("old0") && JSON.parse(localGet("offerNo")).length === 5000), true); assert.deepEqual((await posts(page, "offer")).pop().items, []);
+});
 test("Chief offers: one that broke since the card was drawn stays", async page => {
   await upTo(page, 2, threeWs.slice(0, 2)); const ks = await page.evaluate(() => ["ws-a", "ws-b"].map(n => fsTwin(puckOf(n))));
   await upTo(page, 3, [threeWs[0], {...threeWs[1], state: "crashed"}]); await page.evaluate(ks => mc.offerSend(ks, "o1"), ks); assert.deepEqual(await fsOps(page), ["on ws-a"]);

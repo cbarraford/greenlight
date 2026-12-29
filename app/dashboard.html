@@ -10155,7 +10155,7 @@ function sendNextDrop(){  // after each draw
 /* ---------- Chief's offer, and "send …" in the chat: the page knows the workspaces, the app draws the chat ---------- */
 const OFFER = {no: new Set(), off: new Set(), on: new Set(), sent: null, lit: null};  // sent: the list the chat has (null: a new page doesn't know, and says so even when it has none)
 try { OFFER.no = new Set(arr(JSON.parse(localGet("offerNo") || "[]"))) } catch {}
-const offerKeep = () => { OFFER.no = new Set([...OFFER.no].slice(-5000)); localSet("offerNo", JSON.stringify([...OFFER.no])) };  // what you kept back, or took back: not offered again
+const offerKeep = () => localSet("offerNo", JSON.stringify([...OFFER.no].slice(-5000)));  // what you kept back, or took back: not offered again
 const sendable = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!pageGoal(p) && !HOLD_RE.test(pageGoal(p)) && !gone(p) && !finished(p) && !isParked(p);  // yours, with a goal, not held or parked
 const offerable = p => sendable(p) && !asksOf(p).length && !broken(p);  // and nothing on it needs you
 function offerSync(now){  // one card while something new is ready; quiet after "Not now" until there is. now: a button on it, which works from any view
@@ -10165,7 +10165,9 @@ function offerSync(now){  // one card while something new is ready; quiet after 
   if (sig === OFFER.sent) return;
   OFFER.sent = sig; OFFER.on = new Set(items.filter(x => x.on && !OFFER.off.has(x.key)).map(x => x.key)); post({cmd: "offer", items});
 }
+function offerLit(text){ const ps = sendNamed(text); OFFER.say = text; OFFER.saw = ui.snap; OFFER.lit = ps && new Set(ps.map(wsKey)); return ps }  // Return reads the board as it is then: what's lit keeps up with it
 function offerMarks(){  // the board's side of the chat: what Chief offers is outlined, what "send …" names stays lit
+  if (OFFER.say && OFFER.saw !== ui.snap) offerLit(OFFER.say);  // the board changed under what you're typing
   const main = document.getElementById("main"), lit = OFFER.lit, on = lit || !ui.chat.open ? new Set() : OFFER.on;  // its card is in the chat
   main.classList.toggle("naming", !!lit);
   for (const el of main.querySelectorAll("[data-dock]")) {
@@ -11421,8 +11423,8 @@ window.mc = {
     NEXT.busy = false; nextHeard();
     render();
   },
-  sendMatch(text){ const ps = sendNamed(text); OFFER.lit = ps && new Set(ps.map(wsKey)); offerMarks(); return ps ? ps.length : 0 },  // as it's typed in the chat
-  sendSay(text, id, by){ takeOwed(); const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
+  sendMatch(text){ const ps = offerLit(text); offerMarks(); return ps ? ps.length : 0 },  // as it's typed in the chat
+  sendSay(text, id, by){ takeOwed(); const ps = by && Date.now() > by ? null : sendNamed(text); OFFER.lit = null; OFFER.say = ""; offerMarks(); return ps ? sendReply(ps, {id}) : null },  // Return on it: null is Chief's to read
   offerPick(keys){ OFFER.on = new Set(arr(keys)); OFFER.off = new Set(JSON.parse(OFFER.sent || "[]").map(x => x.key).filter(k => !OFFER.on.has(k))); offerMarks() },
   offerNo(){ for (const x of JSON.parse(OFFER.sent || "[]")) OFFER.no.add(x.key); offerKeep(); offerSync(true); render() },
   offerSend(keys, id){  // the ones left unticked stay, and aren't offered again
