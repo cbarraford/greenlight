@@ -4353,9 +4353,13 @@ test("landing strip: a page opened over its sheet: Escape closes the page, not t
   await page.evaluate(() => mc.openPage("ws-b")); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); assert.equal(await page.evaluate(() => ui.page), null, "sent again"); assert.deepEqual(await fsOps(page), []);
 });
 test("landing strip: Undo of one sent before the second host's workspaces loaded goes to the host it was sent to", async page => {
-  const at = h => ({...threeWs[0], ...(h && {_runHost: h})}), local = {...at("local"), path: "/mac/ws-a", full_send: true};
-  await upTo(page, 2, [at("")]); await tell(page, "send ws-a"); await upTo(page, 3, [local, {...at("srv"), full_send: true}]); await page.click("#toast-act");
-  assert.deepEqual((await posts(page, "fullsend")).map(m => [m.op, m.host || ""]), [["on", ""], ["off", "srv"]]);
+  const at = h => ({...threeWs[0], ...(h && {_runHost: h})}), srv = {...at("srv"), full_send: true};
+  for (const now of [[{...at("local"), full_send: true}, srv], [{...at("local"), path: "/mac/ws-a", full_send: true}]]) {  // one path on both, or only the other's copy there
+    const n = (await posts(page, "fullsend")).length;
+    await upTo(page, 2, [at("")]); await tell(page, "send ws-a", `m${n}`); await page.evaluate(() => mc.fullsend({ok: true, op: "on", name: "ws-a", host: "srv", full_send: true}));
+    await upTo(page, 3, now); await page.click("#toast-act"); assert.deepEqual((await posts(page, "fullsend")).slice(n).map(m => [m.op, m.host || ""]), [["on", ""], ["off", "srv"]]);
+    await page.evaluate(() => { ui.fsing = {}; ui.fsTwinOf = {} });
+  }
 });
 test("landing strip: an agent that still waits five minutes after your answer can be answered again", async page => {
   const a = puck("ws-a", "A", "waiting"), n = async () => (await posts(page, "answer")).length;
@@ -4363,6 +4367,13 @@ test("landing strip: an agent that still waits five minutes after your answer ca
   await page.evaluate(() => { const now = Date.now; Date.now = () => now() + ANS_HOLD + 1000 }); await upTo(page, 3, [a]); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); const was = await n();
   await page.evaluate(() => mc.asked({name: "ws-a", key: askKey(puckOf("ws-a")), question: "Which one?", options: []})); await page.waitForSelector("#areply:enabled"); await page.fill("#areply", "Again"); await page.evaluate(() => { ui.answerAt = 0 }); await page.keyboard.press("Enter"); await page.waitForTimeout(50);
   assert.equal(await n(), was + 1);
+});
+test("landing strip: an agent that never took up a chat message can be answered once the chat is over", async page => {
+  const a = puck("ws-a", "A", "waiting"), asked = () => page.evaluate(() => mc.asked({name: "ws-a", key: askKey(puckOf("ws-a")), question: "Which one?", options: [], chat: true}));
+  await upTo(page, 2, [a]); await tell(page, "send ws-a"); await page.waitForSelector("#areply"); await asked(); await page.waitForSelector("#areply:enabled");
+  await page.evaluate(() => { const p = puckOf("ws-a"), st = askOf(p); st.chat = {thread: [], at: Date.now()}; sendAnswer(p, "Why?", [{who: "agent", text: "Which one?"}]); mc.answered({name: "ws-a", ok: true, since: 9}); endChat(askOf(p)) });
+  await page.keyboard.press("Escape"); await page.evaluate(() => { const now = Date.now; Date.now = () => now() + ANS_HOLD + 1000 }); await upTo(page, 3, [a]); await tell(page, "send ws-a", "m2"); await page.waitForSelector(".sheet .abox"); await asked();
+  await page.waitForSelector("#areply:enabled", {timeout: 5000});
 });
 test("landing strip: answering on a page over the send's sheet isn't an answer in that sheet: the send keeps waiting, and the click counts", async page => {
   const at = (h, path) => ({...puck("same", h, "working"), _runHost: h, path, project: `x/${h}`, repo: h}), qa = ping("qa", ["same"], {host: "ha"}), qb = ping("qb", ["same"], {host: "hb"});

@@ -2048,7 +2048,7 @@ function winKey(k){ return WIN_ID !== "main" && WIN_SCOPED_KEYS.has(k) ? `w:${WI
 const SEGS = ["overview", "list"], VIEWS = ["runway", "fullsend", ...SEGS];  // SEGS: the bar's segments. Full send has none: its box opens it, or a goal's Show in Center. Runway is the floor above, picked in the floor bar
 const savedView = k => { const v = localGet(k); return v === "loft" ? "runway" : VIEWS.includes(v) ? v : "overview" };  // loft: Runway's name until 2026-12
 const ui = {view: savedView("view"),  // a view no longer offered (the old CI or tasks view) opens on Overview
-  fsing: {}, fsTwinOf: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
+  fsing: {}, fsTwinOf: {}, fsWent: {}, fsSel: null, fsFilter: "all", fsWin: null, fsCardWin: null, fsRanges: {}, fsDrag: null, fsLogOpen: localGet("fsLog") !== "0", fsPb: null, fsFleetTop: null, fsFold: fsFoldGet(), fsH: (n => Number.isFinite(n) && n > 0 ? n : 0)(Number(localGet("fsLogH"))), fsConfPending: null, fsConfSeq: 0, fsConfGen: 0, fsConfPop: false, fsConfDrag: null,  // full send: handed to Chief, not yet in a snapshot (as parking); the Full send view's selected row, log filter and confidence dial
   goal: null, goalAway: null, rwyTop: null, floorTop: {}, rwyPicked: "", runwayAll: false, rwyAsk: null, rwyIn: null, rwySent: null, rwyUndo: null, rwyBack: null, rwyCard: "", rwyHold: 0, rwyOpen: null, rwyAll: false, rwyGoals: false, rwyMatchAll: {}, seg: savedView("seg"), floorSaid: null,  // Runway: the row opened (a workspace of it, "g:" before it in the goals' list), where you were in one that's away, your place while the board is empty, each floor's saved scroll, the part picked in a goal, all of Chief's calls shown, the question picked, the one you're answering in an open row, the answer just sent, the merges just cleared, the change just returned to Center, the question on the card, until when keys are held (runwaySwapped), the merge opened, all of them shown, the goals without Chief shown, expanded search sections; the Center view to come back down to; the floor last told to the app
   goaling: new Map(), goalKept: new Map(),  // by path: goal edits on their way (g), and the text of ones that failed after their dialog closed
   listBy: localGet("listBy") || "state", listOnly: null, paths: null, showDone: false, showParked: false, parking: {}, parkSet: {}, acting: {}, agentsFolded: localGet("agentsFolded") === "1", q: "", snap: null, page: null, at: 0, ask: {}, answering: null, answeringKey: null, fullAsk: {}, picked: new Set(), out: null, stage: null, copiedSid: null, copiedSidTimer: 0};
@@ -4806,9 +4806,9 @@ function fullSend(names, on, rows = [], exact){  // exact: an Undo: on, to rows'
     if (!k || !ws.has(k)) sent.push(n);  // the word is of workspaces, not twins
     if (k) ws.add(k);
     const hosts = on ? (w && w._runHost ? [w._runHost] : [])
-      : exact ? exact.filter(x => x.k === k).map(x => x.host || arr(ui.snap?.pucks).find(p => fsTwin(p) === k && p.path === x.path)?._runHost).filter(Boolean)  // an Undo: where it went. Holds are by name, and another repo's workspace can have this one's
+      : exact ? exact.filter(x => x.k === k).map(x => x.host || ui.fsWent[n]).filter(Boolean)  // an Undo: where it went. Holds are by name, and another repo's workspace can have this one's
       : k ? [...new Set(arr(ui.snap?.pucks).filter(p => fsTwin(p) === k && isFS(p) && p._runHost).map(p => p._runHost))] : [];
-    if (on) to.push({k, host: hosts[0], path: row?.path});
+    if (on) { to.push({k, host: hosts[0]}); delete ui.fsWent[n] }
     ui.fsing[n] = on;
     const kept = ui.fsTwinOf[n]?.k === k && ui.fsTwinOf[n].at || null;  // a Return again: a host whose off is still out keeps its hold
     if (k) ui.fsTwinOf[n] = {k, at: hosts.length || kept ? {...kept, ...Object.fromEntries(hosts.map(h => [h, on]))} : null}; else delete ui.fsTwinOf[n];
@@ -7074,7 +7074,7 @@ function askState(p){
   if (st && st.chat && !p.answering && !["waiting", "working", "done"].includes(a.state)) st.chat = null;  // it crashed or went away: the chat is over
   if (trustAsking(p)) return {key, loading: false, resp: {kind: "trust", question: String((a.asking && a.asking.text) || a.last || ""), options: []}};
   const reply = a.state === "done" && chatOn(p) && (st.sent ? st.typed == null || since(a.since) > since(st.typed) : !!st.failed);  // its reply ends its turn: a "done" newer than your message (or its turn after one failed over a picker); never a turn you didn't start
-  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && Date.now() - st.sentAt >= ANS_HOLD) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
+  if ((a.state === "waiting" || reply) && (!st || (st.host !== p._runHost && !st.sending) || (st.key !== key && !st.loading && !st.sending && !agentTold(p)) || (st.sent && !st.loading && !st.sending && !chatLive(st) && st.told === key && !(Date.now() - st.sentAt < ANS_HOLD)) || (st.errAt && !st.loading && !st.sending && Date.now() - st.errAt > ASK_RETRY))) {  // a failed ask tries again: the terminal may just have been busy  // an ask in flight finishes first: its reply, if stale, refetches  // never mid-send: the reply keeps its place in the chat
     const chat = !chatLive(st) ? null : reply ? {...st.chat, at: Date.now()} : st.chat;  // a reply in time carries the chat on, with its own CHAT_KEEP to read and answer it
     ui.ask[k] = {key, id: dqWsId("w", p), name: p.name, host: p._runHost, path: p.path || "", loading: true, resp: null, draft: st && st.host === p._runHost ? st.draft : "", chat};
     post({cmd: "ask", name: p.name, ...onHost(p)});  // a reply too: the stream cuts the agent's message to 400 characters
@@ -11156,6 +11156,7 @@ window.mc = {
       p.full_send = !!r.full_send; p.full_send_since = r.full_send_since ?? null;
       if (Array.isArray(r.activity)) p.activity = r.activity;
     }
+    if (r.full_send && r.host) ui.fsWent[r.name] = r.host;  // for an Undo of one sent before the page knew its host
     ui.fsing[r.name] = !!r.full_send;  // held until a snapshot agrees: one built before the change would put it back
     if (p && r.host) {  // each host's twin held at its own answer: another window's, an on's (held by name until now), or one that turns around
       if (!t) ui.fsTwinOf[r.name] = {k: fsTwin(p), at: {[r.host]: !!r.full_send}};
