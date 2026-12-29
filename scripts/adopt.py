@@ -136,14 +136,14 @@ def repo_map():
             host, proj = greenlight.ade_common.parse_remote_url(git(r["path"], "remote", "get-url", "origin", check=False))
         else:
             host, proj = None, None
-        if fo and (host or "").lower() == fo[0].lower() and (proj or "").lower() == fo[1].lower():
+        host = greenlight.ade_common.SSH_HOST_ALIASES.get((host or "").lower(), (host or "").lower())
+        if fo and host == fo[0].lower() and (proj or "").lower() == fo[1].lower():
             proj = fo[3]  # a fork clone: its PRs are on the repo it was forked from
         if host and proj and (forge := greenlight.forge_for_host(host)):
-            host = greenlight.ade_common.SSH_HOST_ALIASES.get(host.lower(), host.lower())
             own_host = "" if host in ("github.com", "gitlab.com") else host
             if forge == "gitlab":
                 gitlab.setdefault(proj, set()).add(own_host)
-            if proj not in out or (proj in forks and not fo and (out[proj]["forge"], out[proj].get("host") or "") == (forge, own_host)):
+            if proj not in out or (proj in forks and not fo and not out[proj].get("ambiguous") and (out[proj]["forge"], out[proj].get("host") or "") == (forge, own_host)):
                 (forks.add if fo else forks.discard)(proj)  # a clone of the repo itself wins over a fork's, in any order
                 entry = {"id": r["id"], "path": r["path"], "forge": forge}
                 if own_host:
@@ -203,7 +203,6 @@ GH_SEARCH = """query($q: String!) {
         author { login }
         repository { nameWithOwner }
         headRepository { nameWithOwner }
-        headRepositoryOwner { login }
         latestReviews(first: 50) { pageInfo { hasNextPage } nodes { author { login } state } }
         reviewRequests(first: 50) { pageInfo { hasNextPage } nodes { requestedReviewer { ... on User { login } } } }
       }
@@ -771,7 +770,11 @@ def ensure_branch(path, want, upstream=None):
         if cur and cur != want:
             git(path, "branch", "-D", "--", cur, check=False)  # same commit as HEAD
     if upstream:
-        git(path, "branch", f"--set-upstream-to=origin/{upstream}", "--", want)
+        try:
+            git(path, "branch", f"--set-upstream-to=origin/{upstream}", "--", want)
+        except RuntimeError:  # a single-branch clone: git won't track what origin's refspec doesn't fetch, so say it in config
+            git(path, "config", f"branch.{want}.remote", "origin")
+            git(path, "config", f"branch.{want}.merge", f"refs/heads/{upstream}")
     return want
 
 

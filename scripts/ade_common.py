@@ -228,14 +228,20 @@ def default_branch_refs(path):
 
 
 def learn_base_head(path):
-    """On a fork clone whose base remote has no HEAD ref (`gh repo fork --clone` makes none), ask that remote for its default
-    branch once and keep it. Offline, default_branch_refs() still has its guesses."""
+    """On a fork clone whose base remote has no HEAD ref (`gh repo fork --clone` makes none), or one naming a branch that's
+    gone, ask that remote for its default branch and keep it, fetching first when that branch was never fetched. Offline,
+    default_branch_refs() still has its guesses."""
     rem = base_remote_name(path)
-    if rem == "origin" or git(path, "symbolic-ref", "-q", f"refs/remotes/{rem}/HEAD"):
+    if rem == "origin" or git(path, "rev-parse", "--verify", "-q", f"refs/remotes/{rem}/HEAD^{{commit}}"):
         return
+
+    def ask(*args, timeout):
+        return subprocess.run(bins.argv(["git", "-C", str(path), *args]), capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=timeout, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).returncode == 0
+
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(bins.argv(["git", "-C", str(path), "remote", "set-head", rem, "--auto"]), capture_output=True,
-                       stdin=subprocess.DEVNULL, timeout=20, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if not ask("remote", "set-head", rem, "--auto", timeout=20) and ask("fetch", "-q", rem, timeout=180):
+            ask("remote", "set-head", rem, "--auto", timeout=20)
 
 
 def _primary_remote_url(path):

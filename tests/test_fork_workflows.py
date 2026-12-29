@@ -2,6 +2,7 @@
 start, what diffs are measured against, and what is done with your own fork's PR (#1155, #1156)."""
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import shutil
@@ -212,11 +213,27 @@ def test_learning_the_default_branch_offline_changes_nothing(fork, monkeypatch):
     assert worktrunk._fork_base(str(main)) == "upstream/main"
 
 
+def test_new_branches_when_upstream_was_never_fetched_or_renamed_its_default(fork, tmp_path):
+    main, up = fork["main"], fork["upstream_bare"]
+    tip = _git(up, "rev-parse", "main")
+    for ref in _git(main, "for-each-ref", "--format=%(refname)", "refs/remotes/upstream").splitlines():
+        _git(main, "update-ref", "--no-deref", "-d", ref)
+    assert worktrunk._fork_base(str(main)) == intake.default_base(str(main)) == "upstream/main"
+    assert _git(main, "rev-parse", "upstream/main") == tip != _git(main, "rev-parse", "origin/main")
+    # upstream renames main to a name nobody would guess; a pruning fetch leaves upstream/HEAD naming the gone branch
+    _git(main, "symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main")
+    _git(up, "branch", "-m", "main", "release-2")
+    _git(up, "symbolic-ref", "HEAD", "refs/heads/release-2")
+    _git(main, "update-ref", "-d", "refs/remotes/upstream/main")
+    assert worktrunk._fork_base(str(main)) == intake.default_base(str(main)) == "upstream/release-2"
+
+
 # ---- adopt and trust ----
 
 def test_repo_map_names_the_upstream_project(fork, monkeypatch):
     main = str(fork["main"])
-    for repo in ({"id": "r", "path": main}, {"id": "r", "path": main, "gitRemoteIdentity": {"canonicalKey": "github.com/you/app"}}):
+    for repo in ({"id": "r", "path": main}, *({"id": "r", "path": main, "gitRemoteIdentity": {"canonicalKey": f"{host}/you/app"}}
+                                              for host in ("github.com", "ssh.github.com"))):
         monkeypatch.setattr(greenlight, "orca", lambda *_a, repo=repo: {"repos": [repo]})
         assert list(adopt.repo_map()) == ["org/app"]
     _git(main, "config", "--unset", "remote.upstream.gh-resolved")
@@ -232,6 +249,13 @@ def test_a_direct_clone_of_the_repo_wins_over_a_fork_clone(fork, tmp_path, monke
         monkeypatch.setattr(greenlight, "orca", lambda *_a, order=order: {"repos": order})
         got = adopt.repo_map()
         assert list(got) == ["org/app"] and got["org/app"]["id"] == "direct" and "ambiguous" not in got["org/app"]
+    # the same path on GitLab too: ambiguous, whatever order the ADE lists the three in
+    lab = tmp_path / "lab"
+    _git(tmp_path, "init", "-q", str(lab))
+    _git(lab, "remote", "add", "origin", "gitlab.com:org/app.git")
+    for order in itertools.permutations([*repos, {"id": "lab", "path": str(lab)}]):
+        monkeypatch.setattr(greenlight, "orca", lambda *_a, order=order: {"repos": order})
+        assert adopt.repo_map()["org/app"].get("ambiguous") is True, [r["id"] for r in order]
 
 
 def test_gh_cands_carry_the_head_repo(monkeypatch):
@@ -280,6 +304,26 @@ def test_adopt_fetches_from_the_right_remote_and_checks_the_commit(fork, tmp_pat
         got = subprocess.run(["git", "-C", path, "config", f"branch.{Path(path).name[3:]}.remote"], capture_output=True, text=True).stdout.strip()
         assert got == tracks
         assert worktree_trust.is_untrusted_checkout(path) is untrusted
+
+
+def test_adopt_your_fork_pr_on_a_single_branch_clone(fork, tmp_path, monkeypatch):
+    main = fork["main"]
+    own = _commit(fork["fork_bare"], tmp_path / "scratch", _git(main, "rev-parse", "upstream/main"), "refs/heads/my-feat", "mine.txt")
+    _git(main, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")  # as `git clone --depth 1` sets it
+    dest = tmp_path / "wt-my-feat"
+
+    def fake_orca(*args):
+        _git(main, "worktree", "add", "-q", "--no-track", "-b", "my-feat", str(dest), args[args.index("--base-branch") + 1])
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    got = adopt.create({"project": "org/app", "role": "author", "iid": 24, "title": "T", "source_branch": "my-feat", "sha": own,
+                        "forge": "github", "fork": True, "head_repo": "you/app",
+                        "repo": {"id": str(main), "path": str(main), "forge": "github"}})
+    assert got == {"path": str(dest), "branch": "my-feat"} and _git(dest, "rev-parse", "HEAD") == own
+    assert _git(dest, "config", "branch.my-feat.remote") == "origin"
+    assert _git(dest, "config", "branch.my-feat.merge") == "refs/heads/my-feat"
+    assert worktree_trust.is_untrusted_checkout(str(dest)) is False
 
 
 def test_adopt_on_a_plain_clone_never_checks_the_listed_commit(plain):
