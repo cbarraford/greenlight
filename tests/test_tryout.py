@@ -466,7 +466,7 @@ def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeyp
     """`host_slots` raises one Mac's limit: the picker sees its free slot, the run gets the same limit, and the desktop stays one job."""
     _, _, tryout, *_ = isolated_env
     monkeypatch.setenv("HOME", str(tmp_path))
-    cfg = {"max_slots": 1, "heavy_slots": {"spare": 2}, "host_slots": {"spare": 2, "typo": "2"}, "remote_root": str(tmp_path)}
+    cfg = {"max_slots": 1, "host_slots": {"spare": 2, "typo": "2"}, "remote_root": str(tmp_path)}
     assert [tryout.host_max_slots(cfg, h) for h in ("mini", "spare", "typo")] == [1, 2, 1]
     assert tryout.host_max_slots({**cfg, "host_slots": None, "max_slots": 3}, "spare") == 3
     here = mock.patch.object(tryout, "_remote_inline_py",
@@ -479,11 +479,8 @@ def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeyp
         assert tryout._select_windowless_split_host("spare", ["mini", "spare"], cfg, ["test-ios"]) is None
         assert tryout.select_remote_host(["mini", "spare"], cfg, pool="gui") == "mini", "a second desktop job isn't free on either"
     sent: list[str] = []
-    cfg["gate_secs"] = {"test-ios": 11100}
 
     def ssh(_host, cmd, *_a, **_kw):
-        if "_exec-local" in cmd:
-            assert _kw["timeout"] == 1200 + 11100 + 300
         sent.append(cmd)
         return subprocess.CompletedProcess([], 1, b"", b"")
 
@@ -492,12 +489,31 @@ def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeyp
         for host in ("mini", "spare"):
             tryout._run_remote_tryout(host, tmp_path, tmp_path / "out", ["typecheck"], "swift", str(tmp_path), cfg, False, False)
     runs = [c for c in sent if "_exec-local" in c]
-    assert "GREENLIGHT_TRYOUT_HEAVY_SLOTS=2" in runs[1] and "GREENLIGHT_TRYOUT_HEAVY_SLOTS" not in runs[0]
+    assert ["--max-slots 1" in runs[0], "--max-slots 2" in runs[1], len(runs)] == [True, True, 2]
+
+
+def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_path, monkeypatch):
+    """`heavy_slots` goes only to the Mac it names, and the wait covers an iPhone suite the checkout gave more time."""
+    _, _, tryout, *_ = isolated_env
+    cfg = {"max_slots": 1, "heavy_slots": {"spare": 2}, "remote_root": str(tmp_path), "gate_secs": {"test-ios": 11100}}
+    sent: list[tuple[str, int]] = []
+
+    def ssh(_host, cmd, *_a, **kw):
+        if "_exec-local" in cmd:
+            sent.append((cmd, kw["timeout"]))
+        return subprocess.CompletedProcess([], 1, b"", b"")
+
+    with mock.patch.object(tryout, "sync_to_remote", return_value={"ok": True, "remote_path": "/r"}), \
+            mock.patch.object(tryout, "_ssh_run", side_effect=ssh), mock.patch.object(tryout, "_pull_dir_tar", return_value=False):
+        for host in ("mini", "spare"):
+            tryout._run_remote_tryout(host, tmp_path, tmp_path / "out", ["typecheck"], "swift", str(tmp_path), cfg, False, False)
+    assert ["GREENLIGHT_TRYOUT_HEAVY_SLOTS=2" in cmd for cmd, _ in sent] == [False, True]
+    assert "GREENLIGHT_TRYOUT_HEAVY_SLOTS" not in sent[0][0]
+    assert [secs for _, secs in sent] == [1200 + 11100 + 300] * 2
     monkeypatch.setenv("GREENLIGHT_TRYOUT_HEAVY_SLOTS", "2")
     with mock.patch.object(tryout, "exec_local", return_value={"ok": True}) as execute:
         tryout.main(["_exec-local", "--cwd", str(tmp_path), "--slot-dir", str(tmp_path), "--out", str(tmp_path)])
-        assert execute.call_args.kwargs["heavy_slots"] == 2
-    assert ["--max-slots 1" in runs[0], "--max-slots 2" in runs[1], len(runs)] == [True, True, 2]
+    assert execute.call_args.kwargs["heavy_slots"] == 2
 
 
 def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):

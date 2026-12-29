@@ -332,7 +332,6 @@ def test_cutoff_at_0830_stops_windowed_job_and_lets_windowless_finish(env, tmp_p
         gates = kw["gates"]
         cancel: threading.Event = kw["cancel_event"]
         if gates == ["test-ios"]:
-            assert kw["heavy_slots"] == 2
             # 08:30 arrives mid-run during windowless test-ios: must NOT cancel!
             state["in_gui_window"] = False
             assert not cancel.wait(0.25), "windowless job must finish past 08:30"
@@ -349,7 +348,7 @@ def test_cutoff_at_0830_stops_windowed_job_and_lets_windowless_finish(env, tmp_p
     # Case A: running windowless job finishes cleanly past 08:30.
     state["in_gui_window"] = True
     wl_res = tw.execute_worker_job(
-        tmp_path, tmp_path / "out-wl", {"gates": ["test-ios"], "tier": "ios", "heavy_slots": 2},
+        tmp_path, tmp_path / "out-wl", {"gates": ["test-ios"], "tier": "ios"},
         slot_dir=tmp_path / "locks", sensors_fn=lambda: dict(state), exec_fn=fake_exec, poll_secs=0.05,
     )
     assert wl_res["ok"] is True and "reroute_reason" not in wl_res
@@ -467,14 +466,10 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
 
     t = threading.Thread(target=simulated_mac, daemon=True)
     t.start()
-    start = time.monotonic()
-    with mock.patch.object(tryout, "_poll_worker_job", wraps=tryout._poll_worker_job) as poll:
-        res = tryout._run_worker_tryout(
-            "worker:macbook", repo, out_dir, ["test-ui"], "swift",
-            {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24, "gate_secs": {"test-ios": 11100}}, False, True,
-        )
-    duration = 1200 + 2 * (11100 + 300)
-    assert start + duration <= poll.call_args.args[-1] <= time.monotonic() + duration
+    res = tryout._run_worker_tryout(
+        "worker:macbook", repo, out_dir, ["test-ui"], "swift",
+        {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24}, False, True,
+    )
     t.join(timeout=5)
     assert res["ok"] is True and res["runner"] == "worker:macbook"
     assert res["telemetry"]["wait_secs"] == 15.0  # until it was claimed, then for its slot
@@ -1135,3 +1130,24 @@ def test_worker_phase2_slot_timeout_preserves_phase1_gates_end_to_end(env, tmp_p
     assert not any("worker execution error" in u for u in merged["unproven"])
 
 
+@pytest.mark.parametrize("asked,got", [({}, 0), ({"heavy_slots": 2}, 2)])
+def test_a_worker_job_keeps_its_heavy_slots(env, tmp_path, asked, got):
+    _, _, tw = env
+    ran = mock.Mock(return_value={"ok": True, "gates": [], "screenshots": [], "defects": [], "unproven": [], "telemetry": {}})
+    tw.execute_worker_job(tmp_path, tmp_path / "out", {"gates": ["test-ios"], "tier": "ios", **asked}, slot_dir=tmp_path / "locks", exec_fn=ran,
+                          sensors_fn=lambda: {"enabled": True, "ac_power": True, "screen_locked": False, "in_gui_window": True}, poll_secs=0.05)
+    assert ran.call_args.kwargs["heavy_slots"] == got
+
+
+@pytest.mark.parametrize("cfg,suite", [({}, 3900), ({"gate_secs": {"test-ios": 11100}}, 11100)])
+def test_a_worker_job_is_waited_for_past_the_suites_ahead_of_it(env, tmp_path, monkeypatch, cfg, suite):
+    """One iPhone suite may be ahead of each thing it runs: here the UI tests, then the screenshots."""
+    _, tryout, _ = env
+    poll = mock.Mock(side_effect=InterruptedError)
+    monkeypatch.setattr(tryout, "_poll_worker_job", poll)
+    monkeypatch.setattr(tryout, "_tar_bytes", lambda *_a: b"")
+    start, wait = time.monotonic(), 1200 + 2 * (suite + 300)
+    with pytest.raises(InterruptedError):
+        tryout._run_worker_tryout("worker:macbook", tmp_path, tmp_path / "out", ["test-ui"], "swift",
+                                  {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24, **cfg}, False, True)
+    assert start + wait <= poll.call_args.args[-1] <= time.monotonic() + wait

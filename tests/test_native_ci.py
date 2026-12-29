@@ -14,11 +14,12 @@ GATE = dedent(WORKFLOW.split("      - name: Verify all required checks passed", 
 def test_native_ci(tmp_path):
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path),
            "GITHUB_OUTPUT": str(tmp_path / "outputs"), "GITHUB_EVENT_NAME": "pull_request",
-           "GITHUB_REPOSITORY": "cbarraford/greenlight", "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
-    iphone = {"ios/Greenlight/App.swift", "scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", "tests/ios_fixture.py", ".github/workflows/tests.yml"}
-    perf = {"scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", ".github/workflows/tests.yml",
-            "scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
+           "GITHUB_RUN_ATTEMPT": "1", "CHANGES": "success", "PY": "success"}
+    perf = {"scripts/audit.py", "scripts/dash.py", "scripts/tryout.py", "scripts/run_py_tests.py", "app/dashboard.html",
             "app/terminal.html", "tests/perf_baseline.json", "tests/bench_panes.py"}  # what runs the benchmark gate
+    iphone = {"ios/Greenlight/App.swift", "scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", "tests/ios_fixture.py", ".github/workflows/tests.yml"}
+    perf |= {"scripts/ios.py", "scripts/phone_api.py", "scripts/away.py", ".github/workflows/tests.yml"}
+    env["GITHUB_REPOSITORY"] = "cbarraford/greenlight"
 
     def git(*args):
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
@@ -47,15 +48,19 @@ def test_native_ci(tmp_path):
         out = Path(env["GITHUB_OUTPUT"])
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env=env, cwd=tmp_path, check=True)
-        *rest, perf_line, iphone_line = out.read_text().splitlines(keepends=True)
-        assert iphone_line == f"iphone={name in iphone}\n".lower(), name
+        flag = f"iphone={name in iphone}\n".lower()
+        assert out.read_text().endswith(flag), name
+        out.write_text(out.read_text().removesuffix(flag))
+        *rest, perf_line = out.read_text().splitlines(keepends=True)
         assert perf_line == f"perf={name in perf}\n".lower(), name
         out.write_text("".join(rest))
         assert out.read_text() == f"app={app}\nnative={app}\npage={app}\n".lower(), name
-        # Main runs the desktop and performance jobs. The iPhone matrix is PR-only.
+        # On main every job runs, whatever the commit touched. Only the iPhone matrix is for PRs alone.
         out.write_text("")
         subprocess.run(["bash", "-ec", FILTER], env={**env, "GITHUB_EVENT_NAME": "push"}, cwd=tmp_path, check=True)
-        assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\niphone=false\n", name
+        assert out.read_text().endswith("iphone=false\n"), name
+        out.write_text(out.read_text().removesuffix("iphone=false\n"))
+        assert out.read_text() == "app=true\nnative=true\npage=true\nperf=true\n", name
         ran = "success" if app else "skipped"
         env.update(IPHONE=str(name in iphone).lower(), IPHONE_UI="success" if name in iphone else "skipped")
         env.update(APP=str(app).lower(), NATIVE=str(app).lower(), PAGE=str(app).lower(), PERF=str(name in perf).lower(), SWIFT=ran, NATIVE_UI=ran, JS=ran)

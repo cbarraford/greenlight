@@ -917,7 +917,7 @@ def sim_action(action: str, ws_path: str | Path = ".", device: str = "", mac_hos
         if remote := _maybe_delegate_mac("sim", ws_path, mac_host, extra):
             return remote
     if action == "list":
-        return {"ok": True, "workspaces": load_workspaces(), "simulators": _simctl_devices() if sys.platform == "darwin" else []}
+        return {"ok": True, "workspaces": load_workspaces(), "simulators": _simctl_devices(cold=cold) if sys.platform == "darwin" else []}
     if action == "prune":
         return prune_orphans()
     if action == "env":

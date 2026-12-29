@@ -133,15 +133,18 @@ def test_tryout_ci_reuse_clean_only_and_custom_map(isolated, tmp_path):
     _git(repo, "remote", "set-url", "origin", "git" + "@" + "github.com:acme/greenlight.git")
     assert tryout._github_repo_slug(repo) == "acme/greenlight"
 
-    checks = [
+    ci_payload = json.dumps({
+        "check_runs": [
             {"id": 10, "name": "python-and-lint", "status": "completed", "conclusion": "success"},
             {"id": 11, "name": "js-playwright (chromium)", "status": "completed", "conclusion": "success"},
             {"id": 12, "name": "js-playwright (webkit)", "status": "completed", "conclusion": "success"},
             {"id": 13, "name": "js-playwright (webkit)", "status": "completed", "conclusion": "failure"},
             {"id": 14, "name": "macos-swift", "status": "completed", "conclusion": "failure"},
             {"id": 15, "name": "pending-job", "status": "in_progress", "conclusion": None},
-    ]
-    ci_payload = json.dumps({"check_runs": [dict(c, app={"slug": "github-actions"}, head_sha=sha) for c in checks]})
+        ]
+    })
+    # Only GitHub Actions' own checks on this very commit count.
+    ci_payload = json.dumps({"check_runs": [{**c, "app": {"slug": "github-actions"}, "head_sha": sha} for c in json.loads(ci_payload)["check_runs"]]})
     with mock.patch.object(tryout.shutil, "which", return_value="/usr/bin/gh"), \
          mock.patch("subprocess.run", side_effect=[
              subprocess.CompletedProcess(["git"], 0, f"{sha}\n", ""),  # rev-parse HEAD

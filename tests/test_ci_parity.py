@@ -165,7 +165,8 @@ chmod 755 "{tmux}"
 def test_gate_requires_both_jobs():
     gate = job("ci-gate")
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
-    assert needs and {"python-and-lint", "macos-native-ui", "iphone"} <= set(needs.group(1).split(", "))
+    assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
+    assert "iphone" in needs.group(1).split(", ")
     assert "continue-on-error" not in WORKFLOW
 
 
@@ -340,7 +341,8 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_th
             subprocess.run(["bash", "-ec", flt], cwd=tmp_path, env=env, check=True)
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
-    every = {"iphone": "false", "app": "true", "native": "true", "page": "true", "perf": "true"}
+    every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
+    every["iphone"] = "false"  # for PRs only
     no_mac = {**every, "app": "false", "native": "false"}
     swift, (floors, settings, multi) = "macos-swift (swift)", NATIVE_SHARDS
     ok = {"changes": "success"}

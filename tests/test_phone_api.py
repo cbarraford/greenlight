@@ -1189,6 +1189,7 @@ def test_iphone_preboot_must_succeed_before_launch(tmp_path, ready):
                        cwd=co, env=env, capture_output=True, text=True)
     last = (tmp_path / "argv").read_text()
     assert (p.returncode == 0) is ready and "--device phone" in last
+    assert "--cold" in last.split()
     assert last.startswith("test ") if ready else last.startswith("sim boot ")
 
 

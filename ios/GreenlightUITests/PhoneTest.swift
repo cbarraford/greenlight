@@ -71,6 +71,7 @@ final class ShowSecsTests: XCTestCase {
         XCTAssertEqual(PhoneTest.showLimit([:]), 15)
         XCTAssertEqual(PhoneTest.showLimit(["GL_SHOW_SECS": "", "GITHUB_ACTIONS": "true"]), 15)
         XCTAssertEqual(PhoneTest.showLimit(["GL_SHOW_SECS": "30"]), 30)
+        for bad in ["0", "31", "inf", "nan", "long"] { XCTAssertEqual(PhoneTest.showLimit(["GL_SHOW_SECS": bad]), 15, bad) }
     }
 }
 
@@ -84,7 +85,9 @@ extension XCUIElement {
 @MainActor class PhoneTest: XCTestCase {
     /// How long anything may take to show, unless a test says otherwise: 15 s, or what ios_fixture.py's --show-secs asked for.
     static let showSecs = showLimit(ProcessInfo.processInfo.environment)
-    nonisolated static func showLimit(_ env: [String: String]) -> TimeInterval { env["GL_SHOW_SECS"].flatMap(TimeInterval.init) ?? 15 }
+    nonisolated static func showLimit(_ env: [String: String]) -> TimeInterval {
+        env["GL_SHOW_SECS"].flatMap(TimeInterval.init).flatMap { (15...30).contains($0) ? $0 : nil } ?? 15
+    }
     let host = HostControl(envKey: "GL_CONTROL")
     let host2 = HostControl(envKey: "GL_CONTROL2")
     let app = XCUIApplication()

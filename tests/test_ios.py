@@ -1042,9 +1042,10 @@ def test_only_a_caller_that_asks_gets_a_cold_simulators_time(gl_home, tmp_path, 
     parse = ios._build_parser().parse_args
     assert ios._dispatch(parse(["sim", "boot", "--cwd", str(ws), *flag]))["ok"]
     assert (asked["list"], asked["bootstatus"]) == ((120, 420) if cold else (20, 120))
-    asked.clear()
-    ios._dispatch(parse(["test", "--cwd", str(ws), *flag]))
-    assert asked["list"] == (120 if cold else 20)
+    for args in (["test", "--cwd", str(ws)], ["sim", "list"], ["sim", "ensure", "--cwd", str(ws)]):
+        asked.clear()
+        ios._dispatch(parse([*args, *flag]))
+        assert asked["list"] == (120 if cold else 20), args
     sent = []
     monkeypatch.setattr(ios, "_maybe_delegate_mac", lambda _op, _ws, _mac, extra, **_kw: sent.append(extra) or {"ok": True})
     ios.sim_action("boot", ws, mac_host="mini", cold=cold)
