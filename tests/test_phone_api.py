@@ -1172,3 +1172,10 @@ def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py", "--keep"], cwd=co, env=env, capture_output=True, check=False)
     assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
+
+
+@pytest.mark.parametrize("counts", [{"passed": 0}, {"passed": 1, "skipped": 1}])
+def test_a_filtered_iphone_run_needs_evidence(tmp_path, counts):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": counts}))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications"], cwd=co, env=env, capture_output=True, text=True)
+    assert p.returncode == 1 and "Selected iPhone tests did not all run" in p.stderr

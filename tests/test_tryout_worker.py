@@ -57,7 +57,7 @@ def env(tmp_path, monkeypatch):
 
 def test_windowless_gate_classification_excludes_windowed_and_swift_tests(env):
     _, tryout, tw = env
-    assert set(tw.WINDOWLESS_GATES) == {"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios"}
+    assert set(tw.WINDOWLESS_GATES) == {"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios", "test-ios-push"}
     assert tryout.needs_window(["typecheck"]) is False
     assert tryout.needs_window(["test-webkit"]) is False
     assert tryout.needs_window(["test-ios"]) is False
@@ -231,7 +231,8 @@ def test_windowless_hosts_take_no_jobs_that_open_the_app(env):
         assert tryout.select_remote_host(["local"], cfg, pool="gui", needs_window=True) == ""
 
 
-def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_path):
+@pytest.mark.parametrize("lost", [{"ssh_rc": 255}, {"sync_ok": False}])
+def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_path, lost):
     _, tryout, _ = env
     cfg = {"host": "mini", "hosts": ["spare"], "windowless_hosts": ["spare"], "allow_workers": False}
     ran = []
@@ -239,7 +240,7 @@ def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_pa
     def remote(target, _r, _o, gates, *_a, **_k):
         ran.append((target, gates))
         if target != "spare":
-            return {"ok": False, "gates": [], "telemetry": {"ssh_rc": 255}}
+            return {"ok": False, "gates": [], "telemetry": lost}
         return {"ok": True, "gates": [{"name": g, "ok": True} for g in gates]}
 
     def run(gates, shots=False, hosts=("mini", "spare")):
@@ -331,6 +332,7 @@ def test_cutoff_at_0830_stops_windowed_job_and_lets_windowless_finish(env, tmp_p
         gates = kw["gates"]
         cancel: threading.Event = kw["cancel_event"]
         if gates == ["test-ios"]:
+            assert kw["heavy_slots"] == 2
             # 08:30 arrives mid-run during windowless test-ios: must NOT cancel!
             state["in_gui_window"] = False
             assert not cancel.wait(0.25), "windowless job must finish past 08:30"
@@ -347,7 +349,7 @@ def test_cutoff_at_0830_stops_windowed_job_and_lets_windowless_finish(env, tmp_p
     # Case A: running windowless job finishes cleanly past 08:30.
     state["in_gui_window"] = True
     wl_res = tw.execute_worker_job(
-        tmp_path, tmp_path / "out-wl", {"gates": ["test-ios"], "tier": "ios"},
+        tmp_path, tmp_path / "out-wl", {"gates": ["test-ios"], "tier": "ios", "heavy_slots": 2},
         slot_dir=tmp_path / "locks", sensors_fn=lambda: dict(state), exec_fn=fake_exec, poll_secs=0.05,
     )
     assert wl_res["ok"] is True and "reroute_reason" not in wl_res
@@ -465,10 +467,14 @@ def test_worker_queue_roundtrip_with_artifacts_and_tar_traversal_guard(env, tmp_
 
     t = threading.Thread(target=simulated_mac, daemon=True)
     t.start()
-    res = tryout._run_worker_tryout(
-        "worker:macbook", repo, out_dir, ["test-ui"], "swift",
-        {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24}, False, True,
-    )
+    start = time.monotonic()
+    with mock.patch.object(tryout, "_poll_worker_job", wraps=tryout._poll_worker_job) as poll:
+        res = tryout._run_worker_tryout(
+            "worker:macbook", repo, out_dir, ["test-ui"], "swift",
+            {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24, "gate_secs": {"test-ios": 11100}}, False, True,
+        )
+    duration = 1200 + 2 * (11100 + 300)
+    assert start + duration <= poll.call_args.args[-1] <= time.monotonic() + duration
     t.join(timeout=5)
     assert res["ok"] is True and res["runner"] == "worker:macbook"
     assert res["telemetry"]["wait_secs"] == 15.0  # until it was claimed, then for its slot

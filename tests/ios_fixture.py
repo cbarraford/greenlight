@@ -596,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--shots", type=Path)
     ap.add_argument("--only", default="")
+    ap.add_argument("--skip", default="")
     ap.add_argument("--device", default="")
     # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
     ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
@@ -631,7 +632,11 @@ def _run(a: argparse.Namespace) -> int:
                 urls.append(url)
             real_env[env] = ",".join(urls)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS), "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS), "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []),
+                *(["--skip", a.skip] if a.skip else []), *(["--device", a.device] if a.device else []))
+        counts = r.get("tests") or {}
+        if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):
+            r.update(ok=False, error="Selected iPhone tests did not all run")
         if a.shots and r.get("result_bundle"):
             try:
                 export_shots(r["result_bundle"], a.shots)

@@ -545,6 +545,8 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     ios.test_app(ws, only="DemoTests/testA,OtherTests")
     assert [x for x in asked[-1] if x.startswith("-only")] == ["-only-testing:DemoTests/testA", "-only-testing:OtherTests"]
     assert not any(x.startswith("-parallel") for x in asked[-1])
+    ios.test_app(ws, skip="DemoTests/testB,MoreTests")
+    assert [x for x in asked[-1] if x.startswith("-skip")] == ["-skip-testing:DemoTests/testB", "-skip-testing:MoreTests"]
     ios.test_app(ws, workers=3)
     assert asked[-1][-5:] == ["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", "3", "test"]
     with pytest.raises(ValueError, match="workers"):

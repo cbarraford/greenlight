@@ -1362,6 +1362,7 @@ def test_app(
     each_test_secs: int = 0,
     workers: int = 1,
     suite_secs: int = SUITE_SECS,
+    skip: str = "",
 ) -> dict[str, Any]:
     """Run XCTest / Swift Testing on the worktree's cloned Simulator, or on `workers` clones of it at once, and parse .xcresult."""
     if workers < 1:
@@ -1375,6 +1376,7 @@ def test_app(
         *(["--only", only] if only else []),
         *(["--each-test-secs", str(each_test_secs)] if each_test_secs else []),
         *(["--suite-secs", str(suite_secs)] if suite_secs != SUITE_SECS else []),
+        *(["--skip", skip] if skip else []),
         *(["--workers", str(workers)] if workers > 1 else []),
     ]
     if remote := _maybe_delegate_mac("test", ws_path, mac_host, extra, secs=max(1200, suite_secs + 600)):
@@ -1398,6 +1400,8 @@ def test_app(
         if each_test_secs:  # a test stuck this long fails by name, and the run goes on with the next
             argv.extend(["-test-timeouts-enabled", "YES", "-default-test-execution-time-allowance", str(each_test_secs),
                          "-maximum-test-execution-time-allowance", str(each_test_secs)])
+        if skip:
+            argv.extend(f"-skip-testing:{t}" for t in skip.split(","))
         if workers > 1:  # xcodebuild clones the simulator, and hands each clone a test class at a time
             argv.extend(["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", str(workers)])
         argv.append("test")
@@ -2023,7 +2027,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     for name, extra in (
         ("build", (("--configuration", "Debug"),)),
-        ("test", (("--test-plan", ""), ("--only", ""))),
+        ("test", (("--test-plan", ""), ("--only", ""), ("--skip", ""))),
         ("run", ()),
     ):
         p = sub.add_parser(name)
@@ -2050,7 +2054,7 @@ def _dispatch(a: argparse.Namespace) -> dict[str, Any]:
         "bootstrap": lambda: bootstrap_worktree(a.path, force=a.force),
         "sim": lambda: sim_action(a.action, a.cwd, device=a.device, mac_host=a.mac),
         "build": lambda: build_app(a.cwd, scheme=a.scheme, device=a.device, configuration=a.configuration, mac_host=a.mac),
-        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers),
+        "test": lambda: test_app(a.cwd, scheme=a.scheme, device=a.device, test_plan=a.test_plan, only=a.only, skip=a.skip, mac_host=a.mac, each_test_secs=a.each_test_secs, suite_secs=a.suite_secs, workers=a.workers),
         "run": lambda: run_app(a.cwd, scheme=a.scheme, device=a.device, launch_args=a.launch_arg, mac_host=a.mac),
         "ui": lambda: ui_action(a.subcmd, a.cwd, {k: getattr(a, k) for k in ui_keys}, mac_host=a.mac),
         "snap": lambda: snap_matrix(a.cwd, variants=a.variants.split(","), name=a.name, out_dir=a.out, status_bar=not a.no_status_bar, mac_host=a.mac),

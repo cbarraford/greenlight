@@ -1,8 +1,5 @@
 name: iphone
-# The iPhone app's pairing and answering UI tests, in a simulator on GitHub's own Mac. The shared test Mac is often
-# too busy for them; `make test-ios` runs the whole suite there.
-# Notifications/testATapOpensTheQuestionAndAMergeHasNoButton isn't here: the simulator on GitHub's Mac can't get a push token,
-# which that test's setup needs. Run it on the test Mac.
+# The remaining shard includes new tests by default. Only the test Mac can get the push token.
 on:
   pull_request:
     paths: [ios/**, scripts/ios.py, scripts/phone_*.py, scripts/away.py, tests/ios_fixture.py, .github/workflows/iphone.yml]
@@ -16,7 +13,20 @@ concurrency:
 
 jobs:
   ui:
-    name: iphone (pair-and-answer)
+    name: iphone (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: pair-and-answer
+            flag: --only
+            tests: GreenlightUITests/PairAndAnswer
+          - shard: board
+            flag: --only
+            tests: GreenlightUITests/CenterBoard
+          - shard: remaining
+            flag: --skip
+            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/Notifications/testATapOpensTheQuestionAndAMergeHasNoButton
     if: github.repository == 'cbarraford/greenlight'
     runs-on: xcode-27
     timeout-minutes: 60
@@ -30,16 +40,19 @@ jobs:
           echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
           command -v xcodegen >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
       - name: Run the tests
+        env:
+          FLAG: ${{ matrix.flag }}
+          TESTS: ${{ matrix.tests }}
         run: |
           set -euo pipefail
           # Booted before the build, so it has settled by the first launch: on a cold one that took over two minutes, and Xcode gave up.
           python3 scripts/ios.py sim boot --cwd ios --device "iPhone 18 Pro" || echo "Still booting; the build gives it more time."
-          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" --only GreenlightUITests/PairAndAnswer
+          python3 -u tests/ios_fixture.py --device "iPhone 18 Pro" "$FLAG" "$TESTS"
       - name: Upload failure diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: iphone-pair-and-answer-${{ github.run_id }}-${{ github.run_attempt }}
+          name: iphone-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
           if-no-files-found: ignore
           path: |
