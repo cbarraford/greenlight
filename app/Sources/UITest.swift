@@ -884,7 +884,8 @@ final class UITestServer {
                     ui.forwards = { n }
                     ui.held = { _, away in away ? .inUse : nil }  // not this Mac's real idle time
                     ui.stub(Updater.Hold(rawValue: s).map { .waiting($0) } ?? ["ready": .ready, "applying": .applying, "failed": .failed(text("note"))][s] ?? .idle,
-                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"))
+                            text("version").isEmpty ? nil : r, busy: text("busy"), title: text("title"), note: text("note"),
+                            fixes: FixedBug.parse(req["fixes"]))
                     s == "idle" ? ui.close() : app.showUpdate(key: false)
                 }
                 var drawn = [String]()
