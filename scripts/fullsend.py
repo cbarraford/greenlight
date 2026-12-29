@@ -311,7 +311,11 @@ def remove_at(folder):
     real = ws_state._real_path(folder)
     entry = None
     for _ in range(5):  # an entry rewritten since it was read (a rebase's record) is read again
-        hit = next(((p, m) for p, m in members().items() if real and ws_state._real_path(p) == real), None)
+        try:
+            now = members(strict=entry is not None)  # after a failed removal, a file that can't be read isn't one it has left
+        except OSError as e:
+            raise ValueError(f"{folder}: can't read fullsend.json, so it may still be on. Try again") from e
+        hit = next(((p, m) for p, m in now.items() if real and ws_state._real_path(p) == real), None)
         if hit is None:
             return entry  # not None once seen: a prune took it out meanwhile, so it was this one that was meant
         entry = hit[1]

@@ -667,6 +667,21 @@ def test_cli_off_by_path_never_falls_through_to_a_pr_when_a_prune_wins(gl_home: 
     assert fullsend.main(["off", "octo/fix#12"]) == 0 and list(fullsend.members()) == [live["path"]]
 
 
+def test_cli_off_by_path_never_takes_an_unreadable_file_for_a_removal(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    fullsend.set_member(str(tmp_path / "gone"), "gone", "gone", True, wid="wt-gone", branch="b1")
+    f = gl_home / "fullsend.json"
+
+    def raced(path: str, expected: dict[str, Any]) -> bool:
+        f.rename(gl_home / "kept.json")
+        f.mkdir()  # reading it is an OSError
+        return False
+
+    monkeypatch.setattr(fullsend, "remove_if_same", raced)
+    assert fullsend.main(["off", str(tmp_path / "gone")]) == 1
+    assert "may still be on" in json.loads(capsys.readouterr().out)["error"]
+
+
 @pytest.mark.parametrize(("writes", "rc"), [(1, 0), (99, 1)])
 def test_cli_off_by_path_survives_an_entry_rewritten_meanwhile(writes: int, rc: int, gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                capsys: pytest.CaptureFixture[str]) -> None:
