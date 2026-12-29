@@ -2608,6 +2608,7 @@ def verify_fullsend_panel(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     a --uitest instance is never the active app (document.hasFocus() is false), so renderMain restores no #main focus here."""
     be_on(ui1, True, "up")
     home = Path(ui1.ping()["greenlightHome"])
+    ui1.wait_for("dashboard", "!Object.keys(ui.fsing).length", timeout=30)  # a scan has shown the last Undo: the page holds one until then, and the file written below would keep it held
     name, path, branch = ui1.eval("dashboard", "[ui.raw.pucks[0].name, ui.raw.pucks[0].path, ui.raw.pucks[0].branch || '']")["result"]
     fs = home / "fullsend.json"  # the fixture's workspace handed to Chief, as fullsend.py keeps it: every rescan reads it
     fs.write_text(json.dumps({"members": {path: {"name": name, "card": name, "since": time.time() - 7200, "branch": branch}}}))
