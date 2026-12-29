@@ -2951,7 +2951,8 @@ def verify_board_click_edges(ui: uitest.UITestSession, shot_dir: Path) -> None:
         toast_shots(ui, shot_dir, "board-fullsend-cmd-row-min", toast)
         fs_wait(home, one, True, "a native double ⌘-click on a List row")
         time.sleep(1)  # a second send would be a second dash.py fullsend, landing after the first
-        assert ui.eval("dashboard", "__det")["result"] == [[1, one], [2, below]], "click 2 never reached the slid-up row as detail 2"
+        det = ui.eval("dashboard", "__det")["result"]
+        assert det == [[1, one], [2, below]], f"click 2 never reached the slid-up row as detail 2: {det}, not {below}"
         assert fs_members(home) == [one], f"a double ⌘-click sent more than the row aimed at ({below} slid up): {fs_members(home)}"
         print("ok  native double ⌘-click on a List row (Center's narrowest) sends only that row, not the one that slides up")
         give([one])

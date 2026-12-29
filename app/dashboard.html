@@ -10155,7 +10155,7 @@ function sendNextDrop(){  // after each draw
 /* ---------- Chief's offer, and "send …" in the chat: the page knows the workspaces, the app draws the chat ---------- */
 const OFFER = {no: new Set(), off: new Set(), on: new Set(), sent: null, lit: null};  // sent: the list the chat has (null: a new page doesn't know, and says so even when it has none)
 try { OFFER.no = new Set(arr(JSON.parse(localGet("offerNo") || "[]"))) } catch {}
-const offerKeep = () => { OFFER.no = new Set([...OFFER.no].slice(-400)); localSet("offerNo", JSON.stringify([...OFFER.no])) };  // what you kept back, or took back: not offered again
+const offerKeep = () => { OFFER.no = new Set([...OFFER.no].slice(-5000)); localSet("offerNo", JSON.stringify([...OFFER.no])) };  // what you kept back, or took back: not offered again
 const sendable = p => p.mr?.role !== "review" && !["review", "automation"].includes(p.step) && !!pageGoal(p) && !HOLD_RE.test(pageGoal(p)) && !gone(p) && !finished(p) && !isParked(p);  // yours, with a goal, not held or parked
 const offerable = p => sendable(p) && !asksOf(p).length && !broken(p);  // and nothing on it needs you
 function offerSync(now){  // one card while something new is ready; quiet after "Not now" until there is. now: a button on it, which works from any view
