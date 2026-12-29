@@ -18,17 +18,13 @@ def test_read_tool_stdio(gl_home, tmp_path):
     gh.write_text('#!/bin/sh\nprintf "%s " "$@"\n')
     gh.chmod(0o700)
     denied = [f"cat {root}/outside/bin/gh", f"ls {root}/..", "gh pr merge 1", "gh pr view 1 ; echo hi",
-              f"cat {gl_home}/web-terminal.token", f"cat {gl_home}/secrets/key",
               "gh pr view --web", "glab mr view -R", "cat '", f"touch {root}/edit", "gh pr view --repo -x"]
-    (gl_home / "secrets").mkdir()
-    for name in ("web-terminal.token", "secrets/key"):
-        (gl_home / name).write_text("s3cret")
     commands = [f"cat {root}/file", f"ls {root}", "gh pr view 544 --repo a/b --json title", *denied]
     requests = [{"method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {"method": "tools/list"}]
     requests += [{"method": "tools/call", "params": {"name": "chief_read", "arguments": {"command": cmd}}} for cmd in commands]
     requests += [{"method": "unknown"}, {"method": "tools/call", "params": {"name": "chief_read"}}]
     data = ["{broken", "[]"] + [json.dumps({"id": i, **req}) for i, req in enumerate(requests)]
-    proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(root), str(gl_home)]), "[]"],
+    proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(root)]), "[]"],
                           env=dict(os.environ, PATH=str(bin_dir) + ":" + os.environ["PATH"], GREENLIGHT_HOME=str(gl_home)),
                           input='{"method":"notifications/initialized"}\n' + "\n".join(data), text=True, capture_output=True, check=True)
     results = [json.loads(line) for line in proc.stdout.splitlines()]
@@ -36,8 +32,21 @@ def test_read_tool_stdio(gl_home, tmp_path):
     assert "tools" in results[0]["result"]["capabilities"] and str(root) in results[1]["result"]["tools"][0]["description"]
     assert [r["result"]["content"][0]["text"] for r in results[2:5]] == ["hello", "file\noutside", commands[2][3:] + " "]
     assert all(r["result"]["isError"] for r in results[5:-2]) and not (root / "edit").exists()
-    assert "s3cret" not in proc.stdout
     assert [r["error"]["code"] for r in results[-2:]] == [-32601, -32602]
+
+
+def test_secrets_in_a_readable_folder_are_refused(gl_home):
+    (gl_home / "secrets").mkdir()
+    for name in ("web-terminal.token", "secrets/key", "note"):
+        (gl_home / name).write_text("s3cret")
+    names = ("web-terminal.token", "secrets/key", "note")
+    data = [json.dumps({"id": i, "method": "tools/call", "params": {"name": "chief_read", "arguments": {"command": f"cat {gl_home}/{name}"}}})
+            for i, name in enumerate(names)]
+    proc = subprocess.run([sys.executable, chief_read.__file__, json.dumps([str(gl_home)]), "[]"],
+                          env=dict(os.environ, GREENLIGHT_HOME=str(gl_home)), input="\n".join(data), text=True, capture_output=True, check=True)
+    token, key, note = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
+    assert token["isError"] and key["isError"] and not note.get("isError")
+    assert "s3cret" not in json.dumps([token, key]) and note["content"][0]["text"] == "s3cret"
 
 
 def test_scoped_read_results_and_paging(tmp_path, monkeypatch):

@@ -260,16 +260,20 @@ def test_pairing_again_asks_nobody_only_for_a_phone_already_in(srv):
     assert call(srv, "GET", "/v1/host", token=got.doc["token"]).code == 403
 
 
-def test_the_allow_command_lets_a_phone_in(srv, home, monkeypatch, capsys):
+def test_the_allow_command_lets_a_phone_in(srv, home, capsys):
     r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
     assert phone_api.main(["devices"]) == 0 and "not allowed yet" in capsys.readouterr().out
+    assert phone_api.main(["allow", "nope"]) == 1 and phone_api.main(["allow", r.doc["device"]]) == 0
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 200
+
+
+def test_a_turn_from_the_phone_lets_no_phone_in(srv, home, monkeypatch):
+    r = call(srv, "POST", "/v1/pair", {"code": phone_api.new_code(), "name": "A"})
     monkeypatch.setenv(phone_api.phone_origin.ENV, "phone")
     for argv in (["allow", r.doc["device"]], ["pair"]):
         with pytest.raises(SystemExit, match="your Mac"):
             phone_api.main(argv)
-    monkeypatch.delenv(phone_api.phone_origin.ENV)
-    assert phone_api.main(["allow", "nope"]) == 1 and phone_api.main(["allow", r.doc["device"]]) == 0
-    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 200
+    assert call(srv, "GET", "/v1/host", token=r.doc["token"]).code == 403
 
 
 def test_a_pairing_runs_out(srv):

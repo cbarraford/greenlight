@@ -3926,8 +3926,10 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
                 assert "--mode" not in cmd
                 settings = json.loads(cmd[cmd.index("--settings") + 1])
                 assert settings["toolPermission"] == "request-review" and not settings["allowNonWorkspaceAccess"]
-                # chief_perms._secret_rules() denies secrets/ and webhooks/ folders alongside excluded worktrees
-                assert set(policy["deny"]) == {"write_file(*)", "edit_file(*)", *(f"read_file({d})" for d in (outside, f"{home}/secrets", f"{home}/webhooks"))}
+                # chief_perms._secret_rules() adds exactly these two, each once; past them the list is what it was
+                for folder in ("secrets", "webhooks"):
+                    policy["deny"].remove(f"read_file({home}/{folder})")
+                assert set(policy["deny"]) == {"write_file(*)", "edit_file(*)", f"read_file({outside})"}
                 assert set(policy["allow"]) == {f"command({cli} {group} {verb})"
                                                 for cli, group, verbs in chat.chief_perms.FORGE_READS for verb in verbs}
                 assert {cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-dir"} == {
