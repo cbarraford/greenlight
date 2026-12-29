@@ -44,7 +44,7 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
           && Core.mergeBriefs(server: half("srv"), mac: nil) == half("srv")
           && Core.mergeBriefs(server: nil, mac: half("mac")) == nil)
 
-    // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat + 1 notification, zero budget spent
+    // 2. checkBrief fires morning brief even in empty state (n=0, settled=0), posts in chat with no notification, zero budget spent
     let c = Core(session: 0)
     defer { try? FileManager.default.removeItem(at: c.questionsURL); try? FileManager.default.removeItem(at: c.transcriptFile) }
     var cal = Calendar(identifier: .gregorian)
@@ -165,6 +165,22 @@ func runBriefUnitTests(check: (String, Bool) -> Void) {
     check("brief voice: speaks on voice stage only when voice is on, speakBriefs enabled, idle, and not quiet; resets chiefDrew",
           silentWhenSettingOff && spokeWhenSettingOn && chiefDrewReset && silentWhenHoldingFloor && silentWhenQuiet && silentWhenVoiceOff)
     check("brief voice: the brief's headline leads the voice stage", headlineLeads)
+    // The whole way from a due slot: the runner's own headline (nowhere else in its text) reaches the stage, for both briefs
+    func scheduledLead(_ kind: String, at now: Date, headline: String) -> Bool {
+        c.resetBriefRuntimeState(); c.awayClock = { now }; c.lastBanner = nil
+        c.voice.on = true; c.voice.hush(); c.speakBriefs = true
+        c.briefRunner = { k, _, _, done in
+            done(BriefPayload(kind: k, headline: headline, markdown: "**Scheduled brief** text", spoken: "Scheduled.", empty: false))
+        }
+        let fired = c.checkBrief(now: now, calendar: cal)
+        let lead = c.voice.stageQueued?.contains("\"lead\":\"\(headline)\"") == true
+        c.voice.hush(); c.voice.on = false; c.voice.lastSpoken = ""; c.speakBriefs = false
+        return fired == kind && lead && c.lastBanner == nil
+    }
+    let morningLead = scheduledLead("morning", at: tMorning, headline: "3 merged and 1 held")
+    let handoffLead = scheduledLead("handoff", at: tEod, headline: "5 running tonight")
+    c.awayClock = { tMorning }
+    check("brief voice: a scheduled brief's own headline leads the voice stage, morning and end of day, with no banner", morningLead && handoffLead)
 
     // 4b. Stale completion & mid-flight briefsEnabled=false guard; launch catch-up survives transient failure
     c.resetBriefRuntimeState()

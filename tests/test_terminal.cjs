@@ -2750,11 +2750,17 @@ test("alerts: greenlight's reading names how the turn ended; error or timeout no
   ask = await end(); await feed("✶ Skedaddling… (4s)\r\n"); await page.waitForTimeout(700);
   await page.evaluate(s => term.turn({session: s, state: "finished", prob: 0.8}), ask.session);
   assert.equal(await badge(), "", "an answer for a pane that went back to work is dropped");
-  // error from dash.py turn: marks Stopped and notifies (never silently Finished)
-  await page.evaluate(() => { document.hasFocus = () => false; pinged.clear() });
-  const beforeErr = (await posts(page, "notify")).length;
+  // error from dash.py turn, with the window focused: marks Stopped and says so in a toast (never silently Finished)
+  await page.evaluate(() => { $("toast").hidden = true });
   await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(1000);
   await page.evaluate(s => term.turn({session: s, error: "exit 255"}), (await posts(page, "turn")).pop().session);
+  assert.equal(await badge(), "Stopped", "an error answer in a focused window marks Stopped");
+  assert.equal(await page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent + "|" + t.querySelector("button").textContent), "Local stopped|Show");
+  assert.equal((await posts(page, "notify")).length, 0, "the window has focus: a toast, not a notification");
+  // the same error in the background notifies
+  await reset(); await page.evaluate(() => { document.hasFocus = () => false });
+  const beforeErr = (await posts(page, "notify")).length;
+  ask = await end(); await page.evaluate(s => term.turn({session: s, error: "exit 255"}), ask.session);
   assert.equal(await badge(), "Stopped", "an error answer marks Stopped");
   assert.equal((await posts(page, "notify")).length, beforeErr + 1, "an error answer notifies");
   assert.equal((await posts(page, "notify")).at(-1).kind, "agent-waiting");
