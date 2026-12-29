@@ -3350,6 +3350,7 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
         # #688: a round banner held before the update replays with roundMeta intact, and its click opens that round
+        pending = {**pending, "slot": pending["slot"].replace(" 04:00", " 03:45")}  # its own slot: the one just opened is spent
         ui1.action("awayClock", hour=4, minute=5, clearBanner=True)
         assert ui1.action("olderBanner", kind="round", slot=pending["slot"], settled=2, text="Round: 0 decisions, 2 settled without you")["info"] is None
         st = ui1.action("awayClock", hour=8, minute=5, clearBanner=True)
@@ -3360,8 +3361,8 @@ def verify_away_hours(ui1: uitest.UITestSession) -> None:
         assert ui1.action("bannerClick", info=rb)["ok"]
         ui1.wait_for("dashboard", round_open(pending["slot"]), timeout=10)
         ui1.eval("dashboard", "dqClose(true)")
-        # one already sitting in Notification Center opens its own round, not the latest
-        older = pending["slot"].replace(" 04:00", " 03:30")
+        # one already sitting in Notification Center opens its own round
+        older = pending["slot"].replace(" 03:45", " 03:30")
         time.sleep(0.4)
         assert ui1.action("bannerClick", info={"pingKind": "round", "round": {"slot": older, "settled": 2}})["ok"]
         ui1.wait_for("dashboard", round_open(older), timeout=10)
