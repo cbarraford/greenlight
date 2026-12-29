@@ -2464,8 +2464,8 @@ const askOf = p => { const x = typeof p === "string" ? puckOf(p) : p; return x ?
 function askTargets(r, pick){
   const all = Object.entries(ui.ask).filter(([, st]) => st && st.name === r.name && (!r.host || !st.host || st.host === r.host));
   const hit = all.filter(([, st]) => pick(st));
-  const own = r.host ? hit.filter(([, st]) => st.host === r.host) : [];  // one sent before its host was known waits for its own word
-  return own.length ? own : hit.length ? hit : all;
+  const got = hit.length ? hit : all, own = r.host ? got.filter(([, st]) => st.host === r.host) : [];  // one sent before its host was known waits for its own word
+  return own.length ? own : got;
 }
 const isActing = p => !!(p && wsKey(p) in ui.acting);
 function relift(){

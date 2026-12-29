@@ -402,6 +402,8 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         core.offerTick("k1", false); core.offerTick("k2", true)
         core.offered(items)  // the page posts the list again after a scan
         check("runway: one you kept back starts unticked, and a new list keeps your ticks", first == ["k1"] && core.offerPicked == ["k2"])
+        core.offered([items[1]]); core.offered(items)
+        check("runway: one you unticked stays so when it leaves the card a while and comes back", core.offerPicked == ["k2"])
         core.offered([]); core.offered(items)
         check("runway: a card that went and came back starts from the page's ticks", core.offerPicked == ["k1"])
         calls = []; core.offerOff = ["k1", "k2"]; core.offerSend()
@@ -1316,6 +1318,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         callJSObserver = { w, fn, json in if w === web, fn.contains("mc.merged") { replies.append(json) } }
         defer { defaultExecutor = saved; callJSObserver = savedJS }
         let expected: [String: Any] = ["ref": "!42", "sha": "aaa111", "target": String(repeating: "t", count: 255)]
+        let refusedObs = callJSObserver; var refused = [String]()
+        callJSObserver = { w, fn, json in if fn.contains("fullsend") { refused.append(json) } }
+        app.fullSendTo("on", "ws-refused", named: "local", undo: false, page: ObjectIdentifier(web), fallback: "srv")?.failed = true
+        app.dashMessage(["cmd": "fullsend", "op": "off", "name": "ws-refused", "host": "local", "undo": true], from: web)
+        callJSObserver = refusedObs
+        check("runway: an Undo with nothing to undo says so for the host it named (\(refused))", refused.count == 1 && refused[0].contains("\"host\":\"local\"") && refused[0].contains("nothing to undo"))
         app.dashMessage(["cmd": "merge", "path": "/w/a b", "host": "local", "expected": expected], from: web)
         let sent = mock.calls.first.flatMap { try? JSONSerialization.jsonObject(with: Data($0.stdin.utf8)) } as? [String: Any]
         check("bridge: a confirmed merge runs on its own host with the MR it was confirmed for on stdin, and answers the page",

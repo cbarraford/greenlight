@@ -446,7 +446,7 @@ extension App {
                     return
                 }
                 let notGone = { (h: String) in from.dashboardJS.fullsend(["ok": false, "op": op, "name": name, "host": h, "error": "it hadn't gone, so there was nothing to undo"]) }
-                guard let to = fullSendTo(op, name, named: resolvePageHost(rawHost), undo: undo, page: ObjectIdentifier(from), fallback: winHost) else { return notGone(winHost) }
+                guard let to = fullSendTo(op, name, named: resolvePageHost(rawHost), undo: undo, page: ObjectIdentifier(from), fallback: winHost) else { return notGone(resolvePageHost(rawHost) ?? winHost) }
                 let h = to.host
                 greenlight.log(.greenlight, name, .action, "full send \(op)")
                 inOrder("\(h)\n\(name)") { [weak self] next in

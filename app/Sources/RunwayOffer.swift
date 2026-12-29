@@ -19,8 +19,9 @@ func sendWords(_ t: String) -> Bool {
 extension Core {
     /// The page's list. Ticks you changed stay as you left them.
     func offered(_ items: [RunwayOffer]) {
-        let had = Set(offer.map(\.id))
-        offerOff = Set(items.filter { had.contains($0.id) ? offerOff.contains($0.id) : !$0.on }.map(\.id))
+        if items.isEmpty { offerSeen = []; offerOff = [] }
+        offerOff.formUnion(items.filter { !offerSeen.contains($0.id) && !$0.on }.map(\.id))  // one that leaves the card a while and comes back is as you left it too
+        offerSeen.formUnion(items.map(\.id))
         if offer != items { offer = items }
         if !items.isEmpty { board?()?.offerPick(offerPicked) }
     }
@@ -62,7 +63,7 @@ extension Core {
         guard sendAsking == nil else { return true }  // a second Return while the page reads the first
         let id = UUID().uuidString, by = Date().addingTimeInterval(2)
         newerMessage()  // whoever ends up reading it
-        sendAsking = id; sendOpen = openChatQuestion?.id
+        sendAsking = id; sendOpen = openChatQuestion?.id; sendRaw = raw
         b.sendSay(t, id: id, by: by) { [weak self] in self?.sendRead(raw, id, $0) }
         // a page that hangs doesn't hold the message, and won't start on it after `by`. One that started just before gets the half second
         // to answer, timed from here: after a stall of the app's own, both would be due and its answer has to come first, or it goes twice
@@ -73,6 +74,7 @@ extension Core {
     func sendRead(_ raw: String, _ id: String, _ said: String?) {
         guard sendAsking == id else { return }
         let same = openChatQuestion?.id == sendOpen; sendAsking = nil; sendOpen = nil
+        defer { if let next = sendAfter { sendAfter = nil; if input == next { submit() } else { submitNow(next, []) } } }
         guard let said else { return submitNow(raw, [], answers: same) }
         took(raw)
         msgs.append(Msg(.you, raw.trimmingCharacters(in: .whitespacesAndNewlines))); msgs.append(Msg(.greenlight, said))
