@@ -2465,7 +2465,7 @@ test("alerts: finished and says are silent, focused or not; an agent that can't 
   await page.click("#tree .ws:has-text('fix-login')"); await page.waitForFunction(() => cur?.ws === "/w/fix-login");
   const {id, session} = await page.evaluate(() => ({id: cur.focus.id, session: cur.focus.session}));
   await page.click("#tree .ws:has-text('sidebar')"); await page.waitForFunction(() => cur?.ws === "/w/sidebar");
-  const feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, s]), kinds = async () => (await posts(page, "notify")).map(n => n.kind);
+  const feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [id, s]), kinds = async () => (await posts(page, "notify")).map(n => n.kind);
   const waiting = () => page.evaluate(([t, s]) => { for (const state of ["working", "waiting"]) term.workspaces({trees: t, panes: {[s]: {state, agent: "claude", msg: "Which one?"}}}) }, [TREES.trees, session]);
   await feed("\x1b]777;notify;Build;all green\x07");
   assert.ok(await page.$eval("#toast", t => t.hidden), "focused: no toast"); assert.ok(await page.evaluate(id => panes.get(id).bell, id), "the tab is marked");
@@ -2478,7 +2478,7 @@ test("alerts: finished and says are silent, focused or not; an agent that can't 
   // a bare bell on an idle pane: this Mac's or the server's agent asks for a turn reading (silent on finished, notifies on rate_limited); another host notifies right away
   await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = p.wait = false; p.st = "idle"; pinged.clear() }, id);
   const turnsBefore = (await posts(page, "turn")).length;
-  await feed("\x1b]0;✳ Fix it\x07\x07".replace("✳", "\xe2\x9c\xb3"));
+  await feed("\x1b]0;✳ Fix it\x07\x07");
   assert.deepEqual(await kinds(), ["agent-waiting"], "a bare bell greenlight will read stays silent until classified");
   const turnsAfter = await posts(page, "turn");
   assert.equal(turnsAfter.length, turnsBefore + 1, "an idle pane's bare bell requests a turn classification");
@@ -2491,8 +2491,77 @@ test("alerts: finished and says are silent, focused or not; an agent that can't 
   assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting"], "throttled alert did not notify");
   await page.evaluate(([id, t, s]) => { pinged.set(id, Date.now() - 15e3); term.workspaces({trees: t, panes: {[s]: {state: "waiting", agent: "claude", msg: "Q2"}}}) }, [id, TREES.trees, session]);
   assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting"], "after throttle expires, syncPanes waiting still notifies");
-  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; pinged.clear(); p.tab.ws = "@elsewhere" }, id);
-  await feed("\x07"); assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting", "agent-waiting"], "a bell nobody reads: it may be a question");
+  // idle supported-host agent receiving OSC 9 asks for a turn reading (silent on finished, notifies on waiting_for_user)
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = p.wait = false; p.st = "idle"; pinged.clear() }, id);
+  const oscTurnsBefore = (await posts(page, "turn")).length;
+  await feed("\x1b]9;Approval requested: git push\x07");
+  assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting"], "supported-host OSC 9 stays silent until turn reading classifies it");
+  const oscTurnsAfter = await posts(page, "turn");
+  assert.equal(oscTurnsAfter.length, oscTurnsBefore + 1, "idle supported-host agent OSC 9 triggers turn classification");
+  await page.evaluate(s => term.turn({session: s, state: "waiting_for_user", prob: 0.9}), session);
+  assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting", "agent-waiting"], "waiting_for_user after OSC 9 notifies");
+  // unread host (@elsewhere): bare bell and OSC 9 notify right away (greenlight cannot read its screen)
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; p.st = "idle"; pinged.clear(); p.tab.ws = "@elsewhere" }, id);
+  await feed("\x07"); assert.deepEqual(await kinds(), ["agent-waiting", "agent-waiting", "agent-waiting", "agent-waiting", "agent-waiting"], "a bell nobody reads: it may be a question");
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; p.st = "idle"; pinged.clear() }, id);
+  await feed("\x1b]9;Approval requested: run tests\x07");
+  const oscNote = (await posts(page, "notify")).at(-1);
+  assert.deepEqual([oscNote.kind, oscNote.title, oscNote.body], ["agent-waiting", "elsewhere: needs you", "Approval requested: run tests"], "unread-host OSC 9 notifies immediately");
+  assert.equal(await page.evaluate(id => panes.get(id).why, id), "Asking");
+});
+
+test("alerts: an agent on another host (@mini, no greenlight scripts) notifies as Stopped when its turn ends, and preserves Asking on OSC 9", async page => {
+  await page.evaluate(() => { openWs("@mini"); TURN_QUIET = 200 });
+  await page.waitForFunction(() => cur?.ws === "@mini");
+  const id = await page.evaluate(() => cur.focus.id);
+  const feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [id, s]);
+  await page.click("#tree .ws:has-text('sidebar')"); await page.waitForFunction(() => cur?.ws === "/w/sidebar");
+  await page.evaluate(() => { document.hasFocus = () => false });
+  await feed("\x1b]0;✳ Fix it\x07\r\n");
+  // working -> idle (e.g. stopped at a permission menu) without bell or OSC 9: notifies as Stopped, never silent Finished
+  await feed("✶ Skedaddling… (3s)\r\n"); await page.waitForTimeout(700);
+  await feed("\x1b[1A\x1b[2KDo you want to proceed?\r\n❯ 1. Yes\r\n"); await page.waitForTimeout(900);
+  assert.equal((await posts(page, "turn")).length, 0, "unread host does not post dash.py turn");
+  const stopNote = (await posts(page, "notify")).at(-1);
+  assert.deepEqual([stopNote.kind, stopNote.title, stopNote.body], ["agent-waiting", "mini: stopped", "Fix it — couldn't read screen"], "unread-host turn end notifies as stopped");
+  assert.equal(await page.evaluate(id => [panes.get(id).bell, panes.get(id).why], id).then(JSON.stringify), JSON.stringify([true, "Stopped"]));
+  // starting a new working turn on an unvisited unread-host pane clears p.told so a subsequent stop notifies again
+  await page.evaluate(id => { pinged.set(id, Date.now() - 15e3) }, id);
+  await feed("✶ Skedaddling… (4s)\r\n"); await page.waitForTimeout(700);
+  assert.equal(await page.evaluate(id => panes.get(id).told, id), false, "new working turn clears p.told");
+  await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(900);
+  assert.equal((await posts(page, "notify")).length, 2, "second unread-host turn stop notifies again");
+  // when OSC 9 already notified during a working->idle stop on an unread host, turnEnded keeps Asking and does not double-notify
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; pinged.clear() }, id);
+  await feed("✶ Skedaddling… (5s)\r\n"); await page.waitForTimeout(700);
+  await feed("\x1b]9;Approval requested: deploy\x07\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(900);
+  const allNotes = await posts(page, "notify");
+  assert.equal(allNotes.length, 3, "OSC 9 + turnEnded notifies once");
+  assert.deepEqual([allNotes.at(-1).title, allNotes.at(-1).body], ["mini: needs you", "Approval requested: deploy"]);
+  assert.equal(await page.evaluate(id => panes.get(id).why, id), "Asking", "turnEnded preserves Asking from OSC 9");
+  // same-chunk bare bell + OSC 9 on an unread host keeps OSC 9's useful text instead of the bare bell's title
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; pinged.clear() }, id);
+  await feed("\x07\x1b]9;Approval requested: push\x07");
+  assert.equal((await posts(page, "notify")).at(-1).body, "Approval requested: push", "OSC 9 text wins over same-chunk bare bell");
+  // ConEmu OSC 9 subcommands (e.g. 9;9;cwd, BEL or ST terminated 9;5) on an unread agent pane are not notifications
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; pinged.clear() }, id);
+  const beforeConEmu = (await posts(page, "notify")).length;
+  await feed("\x1b]9;9;/tmp\x07\x1b]9;5\x07\x1b]9;5\x1b\\");
+  assert.equal((await posts(page, "notify")).length, beforeConEmu, "ConEmu OSC 9 subcommands on unread agent pane stay silent");
+  assert.equal(await page.evaluate(id => panes.get(id).bell, id), false, "ConEmu OSC 9 subcommands do not ring the bell");
+  // explicit OSC 7501 done followed by OSC 9 completion text on an unread host stays silent and keeps Finished
+  await page.evaluate(id => { const p = panes.get(id); p.bell = p.told = false; pinged.clear() }, id);
+  const beforeOsc7501 = (await posts(page, "notify")).length;
+  await feed("\x1b]7501;state=working:app=claude\x1b\\");
+  await feed("\x1b]7501;state=done:app=claude\x1b\\\x1b]9;Agent turn complete\x07");
+  assert.equal((await posts(page, "notify")).length, beforeOsc7501, "OSC 7501 done + OSC 9 on unread host stays silent");
+  assert.equal(await page.evaluate(id => panes.get(id).why, id), "Finished", "OSC 7501 done preserves Finished over OSC 9");
+  // a plain non-agent shell on an unread host stays silent on OSC 9/777 (news, not an agent)
+  await page.evaluate(id => { const p = panes.get(id); p.title = "zsh"; p.osc7501 = null; p.osc7501Key = ""; p.bell = p.told = false; pinged.clear() }, id);
+  const beforeShellOsc = (await posts(page, "notify")).length;
+  await feed("\x1b]777;notify;Build;all green\x07");
+  await feed("\x1b]9;9;/tmp\x07\x1b]9;5\x07");
+  assert.equal((await posts(page, "notify")).length, beforeShellOsc, "plain shell OSC 9/777 on unread host stays silent");
 });
 
 test("working: 80-col truncated Claude footers below ❯ stay idle while real spinners and subagent trays above stay work", async page => {
@@ -2619,7 +2688,7 @@ test("alerts: a spinner that blinks out between tool calls isn't a turn's end", 
   assert.ok(await page.$eval("#toast", t => t.hidden), "and nothing pinged");
 });
 
-test("alerts: greenlight's reading names how the turn ended; no answer falls back to Finished; back at work drops it", async page => {
+test("alerts: greenlight's reading names how the turn ended; error or timeout notifies as Stopped; back at work drops it", async page => {
   const id = (await posts(page, "open"))[0].id, feed = s => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [id, s]);
   await page.evaluate(() => { newTab(); TURN_QUIET = 200 }); await page.waitForTimeout(200);
   const end = async () => { await feed("✶ Skedaddling… (3s)\r\n"); await page.waitForTimeout(700); await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(1000);
@@ -2638,9 +2707,42 @@ test("alerts: greenlight's reading names how the turn ended; no answer falls bac
   ask = await end(); await feed("✶ Skedaddling… (4s)\r\n"); await page.waitForTimeout(700);
   await page.evaluate(s => term.turn({session: s, state: "finished", prob: 0.8}), ask.session);
   assert.equal(await badge(), "", "an answer for a pane that went back to work is dropped");
-  await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(1000);
+  // error from dash.py turn: marks Stopped and notifies (never silently Finished)
+  await page.evaluate(() => { document.hasFocus = () => false; pinged.clear() });
+  const beforeErr = (await posts(page, "notify")).length;
+  await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(900);
   await page.evaluate(s => term.turn({session: s, error: "exit 255"}), (await posts(page, "turn")).pop().session);
-  assert.equal(await badge(), "Finished", "an error answer: the plain reading");
+  assert.equal(await badge(), "Stopped", "an error answer marks Stopped");
+  assert.equal((await posts(page, "notify")).length, beforeErr + 1, "an error answer notifies");
+  assert.equal((await posts(page, "notify")).at(-1).kind, "agent-waiting");
+  // timeout waiting for dash.py turn: marks Stopped and notifies
+  await reset();
+  await page.evaluate(() => { TURN_WAIT = 300 });
+  const beforeTimeout = (await posts(page, "notify")).length;
+  await feed("✶ Skedaddling… (5s)\r\n"); await page.waitForTimeout(700);
+  await feed("\x1b[1A\x1b[2K❯ \r\n"); await page.waitForTimeout(1400);
+  assert.equal(await badge(), "Stopped", "a timed-out turn reading marks Stopped");
+  assert.equal((await posts(page, "notify")).length, beforeTimeout + 1, "a timed-out turn reading notifies");
+  assert.equal((await posts(page, "notify")).at(-1).kind, "agent-waiting");
+  // syncPanes waiting -> working -> done clears p.told so a subsequent turn error or timeout on an unvisited pane still notifies
+  await reset();
+  await page.evaluate(() => { TURN_WAIT = 20e3 });
+  const sess = await page.evaluate(id => panes.get(id).session, id);
+  const beforeSync = (await posts(page, "notify")).length;
+  await page.evaluate(([t, s]) => term.workspaces({trees: t, panes: {[s]: {state: "waiting", agent: "claude", msg: "First?"}}}), [TREES.trees, sess]);
+  assert.equal((await posts(page, "notify")).length, beforeSync + 1, "initial syncPanes waiting notifies");
+  await page.evaluate(([id, t, s]) => { pinged.set(id, Date.now() - 20e3); panes.get(id).idleAt = Date.now() - 20e3; term.workspaces({trees: t, panes: {[s]: {state: "working", agent: "claude"}}}) }, [id, TREES.trees, sess]);
+  assert.equal(await page.evaluate(id => panes.get(id).told, id), false, "syncPanes working clears p.told");
+  await page.evaluate(([t, s]) => term.workspaces({trees: t, panes: {[s]: {state: "done", agent: "claude"}}}), [TREES.trees, sess]);
+  await page.evaluate(s => term.turn({session: s, error: "exit 255"}), (await posts(page, "turn")).pop().session);
+  assert.equal(await badge(), "Stopped", "turn error after syncPanes working marks Stopped");
+  assert.equal((await posts(page, "notify")).length, beforeSync + 2, "turn error after syncPanes working notifies");
+  // timeout after syncPanes waiting -> working -> done also notifies
+  await page.evaluate(([id, t, s]) => { pinged.set(id, Date.now() - 20e3); panes.get(id).idleAt = Date.now() - 20e3; TURN_WAIT = 250; term.workspaces({trees: t, panes: {[s]: {state: "working", agent: "claude"}}}) }, [id, TREES.trees, sess]);
+  await page.evaluate(([t, s]) => term.workspaces({trees: t, panes: {[s]: {state: "done", agent: "claude"}}}), [TREES.trees, sess]);
+  await page.waitForTimeout(500);
+  assert.equal(await badge(), "Stopped", "turn timeout after syncPanes working marks Stopped");
+  assert.equal((await posts(page, "notify")).length, beforeSync + 3, "turn timeout after syncPanes working notifies");
 });
 
 test("alerts: restored background tabs fire finished and waiting alerts from backend pane states without duplicates", async page => {

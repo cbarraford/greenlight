@@ -2338,18 +2338,18 @@ function sniff(p, s, deferRender = false){
       }
     }
   }
+  // ponytail: OSC 9/777 only arrive when tmux passes them through (allow-passthrough); the bell and the title always do
+  if (hasOsc) for (const [, v] of s.matchAll(/\x1b\](?:9;(?!\d+(?:;|\x07|\x1b\\|$))|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) {
+    const msg = v.replace(/;/, ": ");
+    if (hasStatus(p)) agentSignal(p, msg);
+    else ping(p, "says", msg);
+  }
   if (hasBel && (hasOsc ? s.replace(OSC, "") : s).includes("\x07") && !(p === cur?.focus && document.hasFocus())) {
     p.told &&= p.bell; p.bell = true;
-    if (hasStatus(p)) {
-      const read = scriptsOn(p.tab.ws);
-      ping(p, read ? "says" : "needs you", paneTitle(p));
-      if (read && !p.tab.auto && !p.told && p.st !== "work" && !p.endT && !p.askT) { p.st = "idle"; turnEnded(p) }
-    }
+    if (hasStatus(p)) agentSignal(p, paneTitle(p));
   }  // codex rings at a turn's end too: where greenlight reads the screen, that reading says which
   if (isAgent(p) && !p.osc7501 && !p.scanT) p.scanT = setTimeout(() => { p.scanT = 0; working(p) }, 500);  // at most twice a second, and once after the last chunk
   else if (!hasStatus(p)) { p.st = ""; p.wait = false; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }
-  // ponytail: OSC 9/777 only arrive when tmux passes them through (allow-passthrough); the bell and the title always do
-  if (hasOsc) for (const [, v] of s.matchAll(/\x1b\](?:9;(?!4;)|777;notify;)([^\x07\x1b]*)(?:\x07|\x1b\\)/g)) ping(p, "says", v.replace(/;/, ": "));
   // Spinner-only OSC title frames ("⠋ Foo" → "⠙ Foo") keep the same visible title and agent; skip render() so hover/clicks stay steady.
   const nowOsc = p.osc7501 ? `${p.osc7501.state}|${p.osc7501.kind}|${p.osc7501.app}|${p.osc7501.msg}` : "";
   const statusChanged = agentOf(p) !== wasAgent || p.bell !== wasBell || p.why !== wasWhy || nowOsc !== wasOsc;
@@ -2506,7 +2506,7 @@ function working(p){
   const now = Date.now();
   p.scanAt = now;
   p.st = spin ? "work" : "idle";
-  if (was !== "work" && p.st === "work") { p.workAt = now; enterWork(p) }  // the Working section counts from here (shown after WORK_DWELL)
+  if (was !== "work" && p.st === "work") { p.workAt = now; p.told = false; enterWork(p) }  // the Working section counts from here (shown after WORK_DWELL)
   if (p.st === "work") { p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0 }  // back at work: that wasn't the end
   else if (was === "work") { leaveWork(p); p.idleAt = now; p.endT = setTimeout(() => turnEnded(p), TURN_QUIET) }
   if ((was === "work") !== (p.st === "work") && !editing) render();
@@ -2540,7 +2540,7 @@ function syncPanes(map){
     }
     if (st === "working") {
       p.st = "work"; p.wait = false; clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
-      if (was !== "work") { p.workAt = now; enterWork(p, !was && !p.out) }
+      if (was !== "work") { p.workAt = now; p.told = false; enterWork(p, !was && !p.out) }
     } else if (st === "waiting") {
       p.st = "idle"; leaveWork(p); clearTimeout(p.endT); clearTimeout(p.askT); p.endT = p.askT = 0;
       const why = info.kind ? (OSC7501_WHY[info.kind] || "Blocked") : undefined;
@@ -2553,23 +2553,36 @@ function syncPanes(map){
 }
 // a turn's end: the spinner must stay gone TURN_QUIET (it blinks out between tool calls), then greenlight reads the screen
 // (dash.py turn: ade_common.agent_state), so "Finished" isn't a question asked in prose, a loop, a usage limit or a logout
-var TURN_QUIET = 5000;
+var TURN_QUIET = 5000, TURN_WAIT = 20e3;
 const TURN = {finished: ["finished", "Finished"], waiting_for_user: ["is asking", "Asking"], unsent_draft: ["has an unsent draft", "Unsent draft"],
   stuck_looping: ["looks stuck", "Stuck"], rate_limited: ["hit a usage limit", "Rate limited"], logged_out: ["is logged out", "Logged out"]};
 const doneMsg = p => `${agentOf(p) ? agentLabel(agentOf(p)) : (p.osc7501?.app || paneTitle(p))} finished`;
+function agentSignal(p, text){
+  if ((p === cur?.focus && document.hasFocus()) || p.osc7501Key) return;  // real PTY OSC 7501 is authoritative
+  const read = scriptsOn(p.tab.ws);
+  ping(p, read ? "says" : "needs you", text || paneTitle(p));
+  if (read && !p.tab.auto && !p.told && p.st !== "work" && !p.endT && !p.askT) { p.st = "idle"; turnEnded(p) }
+}
+function turnUnread(p){
+  p.askT = 0;
+  if (!panes.has(p.id) || p.st !== "idle") return;
+  if (!p.bell || !p.told) ping(p, "stopped", `${paneTitle(p)} — couldn't read screen`, "Stopped");  // can't read the screen: may be waiting, rate-limited or logged out
+  if (!editing) render();
+}
 function turnEnded(p){
   p.endT = 0;
   if (!panes.has(p.id) || p.st !== "idle") return;
-  const asIs = () => { p.askT = 0; if (panes.has(p.id) && p.st === "idle") { ping(p, doneMsg(p), paneTitle(p)); if (!editing) render() } };
-  if (!scriptsOn(p.tab.ws)) return asIs();  // a host without greenlight's scripts: the app can't ask (the plain reading)
+  if (!scriptsOn(p.tab.ws)) return turnUnread(p);  // a host without greenlight's scripts: the app can't read its screen
   post({cmd: "turn", id: p.id, session: p.session, ws: p.tab.ws});
-  p.askT = setTimeout(asIs, 20e3);  // no answer (offline, an old app): the plain reading
+  p.askT = setTimeout(() => turnUnread(p), TURN_WAIT);  // no answer (offline, an old app): can't tell whether it finished or needs you
 }
 function turnRead(o){
   const p = [...panes.values()].find(p => p.session === o?.session);
   if (!p?.askT) return; clearTimeout(p.askT); p.askT = 0;
   if (p.st !== "idle" || o.state === "working" || o.state === "gone") return;  // back at work or session closed meanwhile
-  const [what, why] = TURN[o.state] || TURN.finished;
+  const hit = TURN[o.state];
+  if (!hit) return turnUnread(p);
+  const [what, why] = hit;
   ping(p, what === "finished" ? doneMsg(p) : what, paneTitle(p), why); if (!editing) render();
 }
 function rename(tab, side = false){
@@ -6114,7 +6127,7 @@ function portsFill(box, ws, o){
   }
 }
 // an agent that finished, wants you, or says so (OSC 9/777): each marks its tab, and only one that can't go on without you notifies,
-// once per change; none for the pane you're looking at or auto-run's tabs. p.told: the bell showing now came with a notification
+// once per change; none for the pane you're looking at or auto-run's tabs. p.told: this idle stop already notified (cleared on visit or a new working turn)
 var pinged = new Map();
 function ping(p, what, text, why){
   if (p.tab.auto || (p === cur?.focus && document.hasFocus())) return;
