@@ -753,7 +753,8 @@ func questionJSON(id: String = "q-1", seen: String = "v1", text: String = "Run i
 
         // Explicit reset deletes the corrupt item and allows pairing again
         let before = store.shown
-        #expect(store.resetVault())
+        store.toggleProject("acme/a")
+        #expect(store.resetVault() && !store.isProjectFiltered && store.known.selectedProjects.isEmpty)
         #expect(store.count == 0 && store.shown != before, "or the old pairings' notifications, reminders, badge and widget would stay")
         #expect(store.vaultError == nil && vault.load() == .success([]))
         try await store.pair(link, phone: "iPhone")

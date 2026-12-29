@@ -172,14 +172,27 @@ def held(rec: dict[str, Any], answer: str | None, *, for_chief: bool = False) ->
     return ON_MAC if told(answer) else _chief_held(rec)
 
 
+def _projects(rec: dict[str, Any]) -> list[str]:
+    """Distinct project names this question belongs to, in order (empty for host-wide or legacy records)."""
+    out: list[str] = []
+    for item in (rec, *(w for w in (rec.get("workspaces") or ()) if isinstance(w, dict))):
+        p = str(item.get("repo") or item.get("project") or "").strip()
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
 def view(rec: dict[str, Any]) -> dict[str, Any]:
     """One question as the phone shows it."""
     acts = rec.get("acts") or []
     labels = rec.get("shown") or rec.get("options") or []
     guess: dict[str, Any] = rec.get("proposal") or {}  # Chief's own, from autonomy.py; only its tier 2 is sure enough to suggest
+    projs = _projects(rec)
     return {
         "id": rec["id"], "seen": seen(rec), "kind": rec.get("kind"), "question": rec["question"], "asked": rec["ts"],
         "workspace": rec.get("workspace"), "worktree_id": rec.get("worktree_id"), "goal": rec.get("goal"), "step": rec.get("step"), "mr": rec.get("mr"),
+        "project": projs[0] if len(projs) == 1 else None,
+        **({"projects": projs} if len(projs) > 1 else {}),
         "options": [{"label": label, "does": acts[i].get("does") or "" if i < len(acts) else "", "held": held(rec, label)} for i, label in enumerate(labels)],
         "suggest": {k: guess.get(k) for k in ("choice", "agree", "count")} if guess.get("tier") == 2 and guess.get("choice") in labels else None,
         "typed_held": held(rec, None),  # why it can't be answered in your own words, or null

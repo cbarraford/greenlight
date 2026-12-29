@@ -63,10 +63,10 @@ struct Runway: View {
 
     @ViewBuilder private var content: some View {
         let now = Date.now
-        let allAsked = store.asked
-        let allTracks = store.runwayTracks
-        let allMerged = store.runwayMerged
-        let allGoals = store.goals
+        let allAsked = store.filteredAsked
+        let allTracks = store.filteredRunwayTracks
+        let allMerged = store.filteredRunwayMerged
+        let allGoals = store.filteredGoals
         let since = lookedSince > 0 ? lookedSince : now.timeIntervalSince1970 - 86400
         let asked = searching ? allAsked.filter { Self.matchesQuestion($0, headline: store.headline($0), query: trimmedQuery) } : allAsked
         let tracks = searching ? allTracks.filter { Self.matchesTrack($0, since: since, query: trimmedQuery) } : allTracks
@@ -81,6 +81,8 @@ struct Runway: View {
                 .buttonStyle(.plain).accessibilityLabel("Hosts").padding(.trailing, -DS.Space.s12).padding(.top, -DS.Space.s8)
         }
         .padding(.bottom, DS.Space.s4)
+
+        ProjectFilterBar()
 
         if hasAny || searching {
             SearchField(query: $query)
@@ -113,7 +115,11 @@ struct Runway: View {
         } else if searching && asked.isEmpty && tracks.isEmpty && merged.isEmpty {
             searchEmpty
         } else if !searching && allAsked.isEmpty && allTracks.isEmpty && allMerged.isEmpty && store.knowsRunway {
-            empty
+            if store.isProjectFiltered {
+                FilteredEmpty(icon: "ci", title: "Nothing on Runway for \(store.projectFilterLabel)", detail: "Try another project or show all projects.")
+            } else {
+                empty
+            }
         } else {
             if !tracks.isEmpty {
                 tracksSection(tracks, since: since, now: now)
@@ -264,12 +270,12 @@ struct Runway: View {
     /// What Runway comes to (DESIGN.md §10.19a). Never says less than a track, parked change, question, or urgent goal (driven or undriven) under it, and never changes while searching.
     static func title(_ store: Store, asked: [Store.Asked]? = nil, tracks: [Store.RunwayItem]? = nil, goals: [Goal]? = nil) -> String {
         if store.offline { return store.hosts.count == 1 ? "Can't reach your host" : "Can't reach your hosts" }
-        let openAsked = asked ?? store.asked
+        let openAsked = asked ?? store.filteredAsked
         if !openAsked.isEmpty { return Question.count(openAsked.count) }
         if store.unheard { return "Checking your hosts" }
         if !store.hosts.isEmpty, store.hosts.allSatisfy({ $0.trouble == .unpaired }) { return store.hosts.count == 1 ? "Pair your host again" : "Pair your hosts again" }
-        let items = (tracks ?? store.runwayTracks).map(\.track)
-        let allGoals = goals ?? store.goals
+        let items = (tracks ?? store.filteredRunwayTracks).map(\.track)
+        let allGoals = goals ?? store.filteredGoals
         let look = allGoals.count { $0.driven == 0 && $0.kind.urgent }
         if !items.isEmpty {
             let driven = allGoals.filter { $0.driven > 0 }
@@ -284,7 +290,7 @@ struct Runway: View {
             if tNeeds > 0 { return tNeeds == 1 ? "One change needs you" : "\(tNeeds) changes need you" }
             if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
             if look > 0 { return "Chief needs nothing from you" }
-            return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
+            return store.knowsRunway && store.knowsGoals ? store.nothingNeedsYou : "No questions that it knows of"
         }
         // Chief isn't driving any track: judge all goals, matching renderRunway in app/dashboard.html.
         let gMove = allGoals.count { $0.kind == .move }, gOff = allGoals.count { $0.kind == .off }, gNeeds = allGoals.count { $0.kind == .needs }
@@ -292,7 +298,7 @@ struct Runway: View {
         if gOff > 0 { return gOff == 1 ? "One goal off track" : "\(gOff) goals off track" }
         if gNeeds > 0 { return gNeeds == 1 ? "One goal needs you" : "\(gNeeds) goals need you" }
         if store.awaitingRunway || store.awaitingGoals { return "Checking your hosts" }
-        return store.knowsRunway && store.knowsGoals ? "Nothing needs you" : "No questions that it knows of"
+        return store.knowsRunway && store.knowsGoals ? store.nothingNeedsYou : "No questions that it knows of"
     }
 
     static func subtitle(tracks: [Store.RunwayItem], merged: [RunwayPage.Merged], goals: [Goal] = [], knowsRunway: Bool = true, since: Double) -> String? {
@@ -329,19 +335,19 @@ struct Runway: View {
 
     static func matchesQuestion(_ a: Store.Asked, headline: String, query: String) -> Bool {
         let opts = a.q.options.flatMap { [$0.label, $0.does] }
-        return matches([a.q.question, a.q.about ?? "", headline, a.host.name] + opts, query: query)
+        return matches([a.q.question, a.q.about ?? "", headline, a.host.name] + a.q.allProjects + opts, query: query)
     }
 
     static func matchesTrack(_ item: Store.RunwayItem, since: Double, query: String) -> Bool {
         let t = item.track, p = t.progress(since: since)
         let status = p.sentBack ? "Sent back to \(t.stage)" : t.say
-        return matches([t.title, t.ref, t.stage, status, t.kind.searchWords, item.host.name], query: query)
+        return matches([t.title, t.ref, t.stage, status, t.kind.searchWords, item.host.name, t.project ?? ""], query: query)
     }
 
     nonisolated static func matchesMerged(_ m: RunwayPage.Merged, query: String) -> Bool {
         // Match Mac's mergedFinds: unchecked qualities are matched through `summary`, never by matching every "No proof recorded" row.
         let proofWords = (m.proof ?? []).filter { $0.state != .none }.map { "\($0.name) \($0.state.label)" }
-        return matches([m.title, m.ref, "merged", m.summary] + proofWords, query: query)
+        return matches([m.title, m.ref, "merged", m.summary, m.project ?? ""] + proofWords, query: query)
     }
 
     /// "Today", "Yesterday", weekday within a week, else short month & day (plus year when different).
