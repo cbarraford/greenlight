@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Shared Chief chat tabs on this host: kept in chat-tabs.json so Mac and iPhone see the same tabs.
 
-  chat_tabs.py list                       {"tabs": [...], "selected": ..., "select_seq": ...}
-  chat_tabs.py add [--title T] [--select] add a tab and print {"ok": true, "tab": ..., "tabs": ...}
-  chat_tabs.py close <id>                 close a tab, stop/clear its chats, and print {"ok": true, "tabs": ...}
-  chat_tabs.py rename <id> <title>        rename a tab and print {"ok": true, "tabs": ...}
+  chat_tabs.py list                       {"tabs": [...], "rev": ..., "selected": ..., "select_seq": ...}
+  chat_tabs.py add [--title T] [--select] add a tab and print {"ok": true, "tab": ..., "tabs": ..., "rev": ...}
+  chat_tabs.py close <id>                 close a tab, stop/clear its chats, and print {"ok": true, "tabs": ..., "rev": ...}
+  chat_tabs.py rename <id> <title>        rename a tab and print {"ok": true, "tabs": ..., "rev": ...}
+  chat_tabs.py reset-auto-title <id>      restore an auto-titled tab back to its default label on Clear
   chat_tabs.py select <id>                change the selected tab on Mac and iPhone (and live chat)
   chat_tabs.py auto-title <id> <text>     set an initial title from a tab's first message if still default
 """
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import auto
 import diag
 import greenlight
 import _gl.paths as paths
@@ -31,6 +33,7 @@ import _gl.state_io as state_io
 MAIN_ID = "main"
 DEFAULT_TITLE = "Main"
 TAB_ID_RE = re.compile(r"^(?:main|tab-[1-9][0-9]{0,9})$")
+ORPHAN_DIR_RE = re.compile(r"^chat(?:-phone)?-(tab-[1-9][0-9]{0,9})$")
 MAX_TABS = 12
 MAX_TITLE = 40
 AUTO_TITLE_MAX = 24
@@ -67,8 +70,9 @@ def auto_title(text: str) -> str:
     if len(cleaned) <= AUTO_TITLE_MAX:
         return cleaned
     cut = cleaned[: AUTO_TITLE_MAX - 1].rstrip()
-    if " " in cut and len(cut) > 10:
-        cut = cut.rsplit(" ", 1)[0].rstrip() or cut
+    space = cut.rfind(" ")
+    if space > 10:
+        cut = cut[:space].rstrip() or cut
     return cut + "…"
 
 
@@ -78,6 +82,15 @@ def registry_path() -> Path:
 
 def lock_path() -> Path:
     return paths.state_path("chat-tabs.lock")
+
+
+def tab_lock_path(tab_id: str) -> Path:
+    """Stable per-tab lock outside the removable chat directory so close/send serialize cleanly."""
+    if not valid_id(tab_id):
+        raise ValueError(f"invalid tab id: {tab_id!r}")
+    lock_dir = paths.state_path("chat-tab-locks")
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return lock_dir / f"{tab_id}.lock"
 
 
 def mac_dir(tab_id: str) -> Path:
@@ -92,9 +105,30 @@ def phone_dir(tab_id: str) -> Path:
     return paths.state_path("chat-phone" if tab_id == MAIN_ID else f"chat-phone-{tab_id}")
 
 
+def _disk_tab_numbers() -> set[int]:
+    """Numbers of existing chat-tab-<n> / chat-phone-tab-<n> folders on disk so IDs are never reused onto orphans."""
+    nums: set[int] = set()
+    home = paths.state_path()
+    if not home.is_dir():
+        return nums
+    with contextlib.suppress(OSError):
+        for entry in home.iterdir():
+            if m := ORPHAN_DIR_RE.fullmatch(entry.name):
+                nums.add(int(m[1][4:]))
+    return nums
+
+
 def _default_doc(now: int | None = None) -> dict[str, Any]:
     ts = int(time.time()) if now is None else now
-    return {"next": 1, "tabs": [{"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts}], "selected": MAIN_ID, "select_seq": 0}
+    disk = _disk_tab_numbers()
+    nxt = (max(disk) + 1) if disk else 1
+    return {
+        "next": nxt,
+        "rev": 0,
+        "tabs": [{"id": MAIN_ID, "title": DEFAULT_TITLE, "created": ts, "updated": ts}],
+        "selected": MAIN_ID,
+        "select_seq": 0,
+    }
 
 
 def _whole(doc: Any) -> bool:
@@ -114,10 +148,12 @@ def _whole(doc: Any) -> bool:
         if "auto" in t and not isinstance(t["auto"], bool):
             return False
         seen.add(t["id"])
-    sel, seq = doc.get("selected"), doc.get("select_seq")
+    sel, seq, rev = doc.get("selected"), doc.get("select_seq"), doc.get("rev")
     if sel is not None and (not valid_id(sel) or sel not in seen):
         return False
-    return seq is None or (type(seq) is int and seq >= 0)
+    if seq is not None and (type(seq) is not int or seq < 0):
+        return False
+    return rev is None or (type(rev) is int and rev >= 0)
 
 
 def _read_unlocked(f: Path) -> dict[str, Any]:
@@ -133,6 +169,7 @@ def _read_unlocked(f: Path) -> dict[str, Any]:
     assert isinstance(doc, dict)
     doc.setdefault("selected", str(doc["tabs"][0]["id"]))
     doc.setdefault("select_seq", 0)
+    doc.setdefault("rev", 0)
     return doc
 
 
@@ -154,22 +191,31 @@ def _public_tabs(tabs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"id": t["id"], "title": t["title"], "created": t["created"], "updated": t["updated"]} for t in tabs]
 
 
-def load() -> list[dict[str, Any]]:
-    """Current host tabs in order (always at least one)."""
+def state() -> tuple[list[dict[str, Any]], str, int, int]:
+    """Atomic snapshot `(tabs, selected, select_seq, rev)` from one lock/read pass."""
     f = registry_path()
     if not f.exists():
-        return _public_tabs(_default_doc()["tabs"])
+        d = _default_doc()
+        return _public_tabs(d["tabs"]), MAIN_ID, 0, 0
     with _store(write=False) as doc:
-        return _public_tabs(doc["tabs"])
+        tabs = _public_tabs(doc["tabs"])
+        return tabs, str(doc.get("selected") or tabs[0]["id"]), int(doc.get("select_seq") or 0), int(doc.get("rev") or 0)
+
+
+def load() -> list[dict[str, Any]]:
+    """Current host tabs in order (always at least one)."""
+    return state()[0]
 
 
 def selection() -> tuple[str, int]:
     """`(selected_tab_id, select_seq)` reflecting Chief's latest tab selection on this host."""
-    f = registry_path()
-    if not f.exists():
-        return MAIN_ID, 0
-    with _store(write=False) as doc:
-        return str(doc.get("selected") or doc["tabs"][0]["id"]), int(doc.get("select_seq") or 0)
+    _, sel, seq, _ = state()
+    return sel, seq
+
+
+def rev() -> int:
+    """Monotonic registry revision incremented on every tab mutation."""
+    return state()[3]
 
 
 def has_tab(tab_id: str) -> bool:
@@ -186,24 +232,117 @@ def resolve(tab_id: str | None) -> tuple[str, list[dict[str, Any]]]:
     return str(tabs[0]["id"]), tabs
 
 
-def _notify(tabs: list[dict[str, Any]], *, selected: tuple[str, int] | None = None) -> None:
-    payload: dict[str, Any] = {"chat_tabs": tabs}
+def _notify(tabs: list[dict[str, Any]], *, rev: int = 0, selected: tuple[str, int] | None = None) -> None:
+    payload: dict[str, Any] = {"chat_tabs": tabs, "chat_tabs_rev": rev}
     if selected is not None:
         payload["chat_tab_select"] = {"id": selected[0], "seq": selected[1]}
     with contextlib.suppress(OSError):
         greenlight.outbox(payload)
 
 
+def _commit_and_notify(doc: dict[str, Any], *, selected: tuple[str, int] | None = None) -> tuple[list[dict[str, Any]], int]:
+    """Bump rev, persist chat-tabs.json, and emit outbox notification while still holding chat-tabs.lock."""
+    doc["rev"] = int(doc.get("rev") or 0) + 1
+    out_tabs = _public_tabs(doc["tabs"])
+    state_io.write_private_atomic(registry_path(), json.dumps(doc))
+    _notify(out_tabs, rev=int(doc["rev"]), selected=selected)
+    return out_tabs, int(doc["rev"])
+
+
+def _runner_alive_in(folder: Path) -> bool:
+    """True when `folder` has a live chat.py runner according to turn.active or turns/*.json pid+birth records."""
+    if not folder.is_dir():
+        return False
+    records: list[Path] = []
+    active = folder / "turn.active"
+    if active.is_file():
+        records.append(active)
+    turns = folder / "turns"
+    if turns.is_dir():
+        with contextlib.suppress(OSError):
+            records.extend(turns.glob("*.json"))
+    for p in records:
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            pid = int(rec.get("pid") or 0)
+            if pid <= 0:
+                continue
+            birth = rec.get("birth")
+            if birth:
+                cur = auto.process_start(pid)
+                if state_io.pid_alive(pid) if cur is None else cur == birth:
+                    return True
+            elif state_io.pid_alive(pid):
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
+def _run_chat_cmd(folder: Path, cmd: str) -> bool:
+    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_ONLY"} | {"CHAT_DIR": str(folder)}
+    try:
+        r = subprocess.run([sys.executable, str(CHAT), cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, env=env, timeout=CLEANUP_SECS, check=False)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def sweep_orphans() -> None:
+    """Clean up closed tab directories (including self-closed tabs) once their runner has exited."""
+    active_ids = {t["id"] for t in load()}
+    home = paths.state_path()
+    if not home.is_dir():
+        return
+    candidates: list[tuple[str, Path]] = []
+    with contextlib.suppress(OSError):
+        for entry in home.iterdir():
+            if not entry.is_dir():
+                continue
+            if m := ORPHAN_DIR_RE.fullmatch(entry.name):
+                tid = m[1]
+                if tid not in active_ids:
+                    candidates.append((tid, entry))
+    for tid, folder in candidates:
+        if not (folder / ".closed").exists() or _is_self_chat_dir(folder) or _runner_alive_in(folder):
+            continue
+        with state_io.file_lock(tab_lock_path(tid)):
+            if has_tab(tid) or _runner_alive_in(folder):
+                continue
+            _run_chat_cmd(folder, "new")
+            shutil.rmtree(folder, ignore_errors=True)
+    _sweep_pending_main_clear(active_ids)
+
+
+def _sweep_pending_main_clear(active_ids: set[str]) -> None:
+    """Finish deferred `chat.py new` for a self-closed main tab once its runner exits."""
+    if MAIN_ID in active_ids:
+        return
+    for folder in (mac_dir(MAIN_ID), phone_dir(MAIN_ID)):
+        marker = folder / ".pending-clear"
+        if not marker.exists() or _is_self_chat_dir(folder) or _runner_alive_in(folder):
+            continue
+        with state_io.file_lock(tab_lock_path(MAIN_ID)):
+            if has_tab(MAIN_ID) or _runner_alive_in(folder):
+                continue
+            _run_chat_cmd(folder, "new")
+            for name in ("thread.json", "thread.lock", ".pending-clear"):
+                with contextlib.suppress(OSError):
+                    (folder / name).unlink()
+
+
 def add(title: str | None = None, *, select: bool = False) -> dict[str, Any]:
     """Create a new shared tab on this host. With `select=True`, also switch Mac & iPhone to it."""
+    sweep_orphans()
     now = int(time.time())
-    sel_event: tuple[str, int] | None = None
     with _store(write=True) as doc:
         if len(doc["tabs"]) >= MAX_TABS:
             return {"ok": False, "error": f"You can have up to {MAX_TABS} chat tabs."}
         used = {t["id"] for t in doc["tabs"]}
-        nxt = doc["next"]
-        while f"tab-{nxt}" in used:
+        disk = _disk_tab_numbers()
+        nxt = max(int(doc["next"]), (max(disk) + 1) if disk else 1)
+        while f"tab-{nxt}" in used or nxt in disk:
             nxt += 1
         tid = f"tab-{nxt}"
         doc["next"] = nxt + 1
@@ -215,15 +354,15 @@ def add(title: str | None = None, *, select: bool = False) -> dict[str, Any]:
             "updated": now,
         }
         doc["tabs"].append(tab)
+        sel_event: tuple[str, int] | None = None
         if select:
             seq = int(doc.get("select_seq") or 0) + 1
             doc["selected"], doc["select_seq"] = tid, seq
             sel_event = (tid, seq)
-        out_tabs = _public_tabs(doc["tabs"])
+        out_tabs, cur_rev = _commit_and_notify(doc, selected=sel_event)
         out_tab = _public_tabs([tab])[0]
         cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
-    _notify(out_tabs, selected=sel_event)
-    return {"ok": True, "tab": out_tab, "tabs": out_tabs, "selected": cur_sel, "select_seq": cur_seq}
+    return {"ok": True, "tab": out_tab, "tabs": out_tabs, "rev": cur_rev, "selected": cur_sel, "select_seq": cur_seq}
 
 
 def select(tab_id: str) -> dict[str, Any]:
@@ -232,12 +371,11 @@ def select(tab_id: str) -> dict[str, Any]:
         return {"ok": False, "error": "Unknown tab id."}
     with _store(write=True) as doc:
         if not any(t["id"] == tab_id for t in doc["tabs"]):
-            return {"ok": False, "error": "That tab does not exist.", "gone": True, "tabs": _public_tabs(doc["tabs"])}
+            return {"ok": False, "error": "That tab does not exist.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
         seq = int(doc.get("select_seq") or 0) + 1
         doc["selected"], doc["select_seq"] = tab_id, seq
-        out_tabs = _public_tabs(doc["tabs"])
-    _notify(out_tabs, selected=(tab_id, seq))
-    return {"ok": True, "selected": tab_id, "select_seq": seq, "tabs": out_tabs}
+        out_tabs, cur_rev = _commit_and_notify(doc, selected=(tab_id, seq))
+    return {"ok": True, "selected": tab_id, "select_seq": seq, "tabs": out_tabs, "rev": cur_rev}
 
 
 def _is_self_chat_dir(folder: Path) -> bool:
@@ -250,46 +388,32 @@ def _is_self_chat_dir(folder: Path) -> bool:
         return False
 
 
-def _defer_self_cleanup(folder: Path, *, remove_dir: bool) -> None:
-    """When Chief closes its own active tab mid-turn, wait for its turn process to exit before removing its folder."""
-    for name in ("thread.json", "thread.lock"):
-        with contextlib.suppress(OSError):
-            (folder / name).unlink()
-    if not remove_dir:
-        return
-    ppid = os.getppid()
-    script = (
-        "import os, shutil, sys, time\n"
-        "ppid, folder = int(sys.argv[1]), sys.argv[2]\n"
-        "end = time.monotonic() + 15\n"
-        "while time.monotonic() < end:\n"
-        "    try:\n"
-        "        os.kill(ppid, 0)\n"
-        "    except OSError:\n"
-        "        break\n"
-        "    time.sleep(0.1)\n"
-        "shutil.rmtree(folder, ignore_errors=True)\n"
-    )
-    with contextlib.suppress(OSError):
-        subprocess.Popen([sys.executable, "-c", script, str(ppid), str(folder)],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+def _stop_phone_tab(tab_id: str) -> bool:
+    """Verified stop for a phone tab before unregistering it (caller holds tab_lock_path(tab_id))."""
+    pdir = phone_dir(tab_id)
+    if not pdir.exists() or _is_self_chat_dir(pdir):
+        return True
+    try:
+        import phone_chief
+        return phone_chief.stop_for_close(tab_id)
+    except Exception:
+        return _run_chat_cmd(pdir, "stop")
 
 
 def _cleanup_dir(folder: Path, *, remove_dir: bool) -> None:
     if not folder.exists():
         return
     if _is_self_chat_dir(folder):
-        _defer_self_cleanup(folder, remove_dir=remove_dir)
+        marker = ".closed" if remove_dir else ".pending-clear"
+        with contextlib.suppress(OSError):
+            (folder / marker).touch(mode=0o600)
         return
-    env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_ONLY"} | {"CHAT_DIR": str(folder)}
-    for cmd in ("stop", "new"):
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run([sys.executable, str(CHAT), cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, env=env, timeout=CLEANUP_SECS, check=False)
+    _run_chat_cmd(folder, "stop")
+    _run_chat_cmd(folder, "new")
     if remove_dir:
         shutil.rmtree(folder, ignore_errors=True)
     else:
-        for name in ("thread.json", "thread.lock"):
+        for name in ("thread.json", "thread.lock", ".pending-clear"):
             with contextlib.suppress(OSError):
                 (folder / name).unlink()
 
@@ -298,26 +422,34 @@ def close(tab_id: str) -> dict[str, Any]:
     """Close a tab and stop/remove its conversations on this host. Refuses to close the last tab."""
     if not valid_id(tab_id):
         return {"ok": False, "error": "Unknown tab id."}
-    sel_event: tuple[str, int] | None = None
-    with _store(write=True) as doc:
-        idx = next((i for i, t in enumerate(doc["tabs"]) if t["id"] == tab_id), None)
-        if idx is None:
-            return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"])}
-        if len(doc["tabs"]) <= 1:
-            return {"ok": False, "error": "You can't close the last tab.", "tabs": _public_tabs(doc["tabs"])}
-        doc["tabs"] = [t for t in doc["tabs"] if t["id"] != tab_id]
-        fallback = str(doc["tabs"][max(0, idx - 1)]["id"])
-        if doc.get("selected") == tab_id or _is_self_chat_dir(mac_dir(tab_id)) or _is_self_chat_dir(phone_dir(tab_id)):
-            seq = int(doc.get("select_seq") or 0) + 1
-            doc["selected"], doc["select_seq"] = fallback, seq
-            sel_event = (fallback, seq)
-        out_tabs = _public_tabs(doc["tabs"])
-        cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
-    remove_dir = tab_id != MAIN_ID
-    _cleanup_dir(mac_dir(tab_id), remove_dir=remove_dir)
-    _cleanup_dir(phone_dir(tab_id), remove_dir=remove_dir)
-    _notify(out_tabs, selected=sel_event)
-    return {"ok": True, "tabs": out_tabs, "selected": cur_sel, "select_seq": cur_seq}
+    with state_io.file_lock(tab_lock_path(tab_id)):
+        tabs, _, _, cur_rev = state()
+        if not any(t["id"] == tab_id for t in tabs):
+            return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": tabs, "rev": cur_rev}
+        if len(tabs) <= 1:
+            return {"ok": False, "error": "You can't close the last tab.", "tabs": tabs, "rev": cur_rev}
+        if not _stop_phone_tab(tab_id):
+            return {"ok": False, "error": "Chief couldn't be stopped on that tab.", "tabs": tabs, "rev": cur_rev}
+        with _store(write=True) as doc:
+            idx = next((i for i, t in enumerate(doc["tabs"]) if t["id"] == tab_id), None)
+            if idx is None:
+                return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+            if len(doc["tabs"]) <= 1:
+                return {"ok": False, "error": "You can't close the last tab.", "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+            doc["tabs"] = [t for t in doc["tabs"] if t["id"] != tab_id]
+            fallback = str(doc["tabs"][max(0, idx - 1)]["id"])
+            sel_event: tuple[str, int] | None = None
+            if doc.get("selected") == tab_id or _is_self_chat_dir(mac_dir(tab_id)) or _is_self_chat_dir(phone_dir(tab_id)):
+                seq = int(doc.get("select_seq") or 0) + 1
+                doc["selected"], doc["select_seq"] = fallback, seq
+                sel_event = (fallback, seq)
+            out_tabs, cur_rev = _commit_and_notify(doc, selected=sel_event)
+            cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
+        remove_dir = tab_id != MAIN_ID
+        _cleanup_dir(mac_dir(tab_id), remove_dir=remove_dir)
+        _cleanup_dir(phone_dir(tab_id), remove_dir=remove_dir)
+    sweep_orphans()
+    return {"ok": True, "tabs": out_tabs, "rev": cur_rev, "selected": cur_sel, "select_seq": cur_seq}
 
 
 def rename(tab_id: str, title: str, *, auto: bool = False) -> dict[str, Any]:
@@ -327,74 +459,83 @@ def rename(tab_id: str, title: str, *, auto: bool = False) -> dict[str, Any]:
     label = auto_title(title) if auto else clean_title(title, "")
     if not label:
         return {"ok": False, "error": "Tab title can't be empty."}
-    changed = False
     with _store(write=True) as doc:
         tab = next((t for t in doc["tabs"] if t["id"] == tab_id), None)
         if tab is None:
-            return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"])}
+            return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+        cur_rev = int(doc.get("rev") or 0)
         if auto:
             if tab_id == MAIN_ID or tab["title"] != default_title_for(tab_id):
-                return {"ok": True, "tabs": _public_tabs(doc["tabs"])}
+                return {"ok": True, "tabs": _public_tabs(doc["tabs"]), "rev": cur_rev}
             tab["title"] = label
             tab["auto"] = True
             tab["updated"] = int(time.time())
-            changed = True
+            out_tabs, cur_rev = _commit_and_notify(doc)
         elif tab["title"] != label or tab.get("auto"):
             tab["title"] = label
             tab.pop("auto", None)
             tab["updated"] = int(time.time())
-            changed = True
-        out_tabs = _public_tabs(doc["tabs"])
-    if changed:
-        _notify(out_tabs)
-    return {"ok": True, "tabs": out_tabs}
+            out_tabs, cur_rev = _commit_and_notify(doc)
+        else:
+            out_tabs = _public_tabs(doc["tabs"])
+    return {"ok": True, "tabs": out_tabs, "rev": cur_rev}
 
 
-def reset_auto_title(tab_id: str) -> None:
+def reset_auto_title(tab_id: str) -> dict[str, Any]:
     """On Clear / Start over, restore an auto-generated title back to the tab's default label."""
-    if not valid_id(tab_id) or tab_id == MAIN_ID:
-        return
-    changed = False
-    out_tabs: list[dict[str, Any]] = []
+    if not valid_id(tab_id):
+        return {"ok": False, "error": "Unknown tab id."}
+    if tab_id == MAIN_ID:
+        tabs, _, _, cur_rev = state()
+        return {"ok": True, "tabs": tabs, "rev": cur_rev}
     with _store(write=True) as doc:
         tab = next((t for t in doc["tabs"] if t["id"] == tab_id), None)
-        if tab and tab.get("auto"):
+        if tab is None:
+            return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+        if tab.get("auto"):
             tab["title"] = default_title_for(tab_id)
             tab.pop("auto", None)
             tab["updated"] = int(time.time())
-            changed = True
-            out_tabs = _public_tabs(doc["tabs"])
-    if changed:
-        _notify(out_tabs)
+            out_tabs, cur_rev = _commit_and_notify(doc)
+        else:
+            out_tabs, cur_rev = _public_tabs(doc["tabs"]), int(doc.get("rev") or 0)
+    return {"ok": True, "tabs": out_tabs, "rev": cur_rev}
+
+
+def _parse_add_args(args: list[str]) -> tuple[str | None, bool] | None:
+    title: str | None = None
+    do_select = False
+    i = 0
+    while i < len(args):
+        if args[i] == "--title":
+            if i + 1 >= len(args):
+                return None
+            title = args[i + 1]
+            i += 2
+        elif args[i] == "--select":
+            do_select = True
+            i += 1
+        else:
+            return None
+    return title, do_select
 
 
 def main(argv: list[str]) -> int:
     if argv == ["list"]:
-        sel, seq = selection()
-        print(json.dumps({"tabs": load(), "selected": sel, "select_seq": seq}))
+        tabs, sel, seq, cur_rev = state()
+        print(json.dumps({"tabs": tabs, "rev": cur_rev, "selected": sel, "select_seq": seq}))
         return 0
     if argv and argv[0] == "add":
-        title = None
-        do_select = False
-        i = 1
-        while i < len(argv):
-            if argv[i] == "--title" and i + 1 < len(argv):
-                title = argv[i + 1]
-                i += 2
-            elif argv[i] == "--select":
-                do_select = True
-                i += 1
-            else:
-                i += 1
-        res = add(title=title, select=do_select)
+        parsed = _parse_add_args(argv[1:])
+        if parsed is None:
+            print(__doc__, file=sys.stderr)
+            return 2
+        res = add(title=parsed[0], select=parsed[1])
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
-    if len(argv) == 2 and argv[0] == "close":
-        res = close(argv[1])
-        print(json.dumps(res))
-        return 0 if res.get("ok") else 1
-    if len(argv) == 2 and argv[0] == "select":
-        res = select(argv[1])
+    if len(argv) == 2 and argv[0] in ("close", "select", "reset-auto-title"):
+        fn = {"close": close, "select": select, "reset-auto-title": reset_auto_title}[argv[0]]
+        res = fn(argv[1])
         print(json.dumps(res))
         return 0 if res.get("ok") else 1
     if len(argv) >= 3 and argv[0] in ("rename", "auto-title"):

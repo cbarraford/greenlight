@@ -80,9 +80,9 @@ UNIT = "greenlight-phone"
 ANSWER_PATH = re.compile(r"/v1/questions/([0-9a-f]{1,32}-[0-9a-f]{1,16})/answer")
 CENTER_PATH = re.compile(r"/v1/center/([0-9a-f]{16})(/terminal|/tell)?")
 CHIEF_PATH = re.compile(r"/v1/chief/(send|decide|stop|clear)")
-CHIEF_TAB_PATH = re.compile(r"/v1/chief/tabs/([a-z0-9-]+)")
+CHIEF_TAB_PATH = re.compile(r"/v1/chief/tabs/([^/]+)")
 TURN_PATH = re.compile(r"/v1/chief/turns/([0-9a-f]{32})")
-STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200, "created": 200, "closed": 200,
+STATUS = {"tick": 200, "chief": 200, "sent": 200, "stopped": 200, "cleared": 200,
           "held": 403, "stale": 409, "changed": 409, "gone": 409, "busy": 409, "failed": 503}
 
 
@@ -524,9 +524,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         after = qs.get("after", ["0"])[0]
         tab = qs.get("tab", [None])[0]
+        raw_rev = qs.get("tabs_rev", [None])[0]
         if tab is not None and not chat_tabs.valid_id(tab):
             return self._refuse(400, "bad_request", "Unknown tab id.")
-        got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped, tab_id=tab)
+        tabs_rev = int(raw_rev) if raw_rev is not None and re.fullmatch(r"[0-9]{1,9}", raw_rev) else None
+        got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped, tab_id=tab, tabs_rev=tabs_rev)
         if not self._device():  # revoked while it waited
             return None
         return self._reply(200, got) if got else self._refuse(404, "not_found", "That reply is no longer there.")
@@ -565,7 +567,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             res = chat_tabs.add(title=title)
             sp["did"] = "created" if res.get("ok") else "failed"
         if res.get("ok"):
-            return self._reply(200, {"did": "created", "tab": res["tab"], "tabs": res["tabs"]})
+            return self._reply(200, {"did": "created", "tab": res["tab"], "tabs": res["tabs"], "rev": res.get("rev", 0)})
         return self._reply(409, {"did": "failed", "why": res.get("error") or "Couldn't add a tab."})
 
     def _chief(self, op: str, device: str) -> None:
@@ -644,7 +646,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 res = chat_tabs.close(m[1])
                 sp["did"] = "closed" if res.get("ok") else ("gone" if res.get("gone") else "failed")
             if res.get("ok"):
-                return self._reply(200, {"did": "closed", "tabs": res["tabs"]})
+                return self._reply(200, {"did": "closed", "tabs": res["tabs"], "rev": res.get("rev", 0)})
             return self._reply(409, {"did": "gone" if res.get("gone") else "failed", "why": res.get("error") or "Couldn't close that tab."})
         return self._refuse(404, "not_found", "No such page.")
 

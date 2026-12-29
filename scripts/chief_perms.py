@@ -48,8 +48,8 @@ GIT_READS = ("log", "status", "diff", "show", "branch", "rev-parse")
 SCRIPT_READS = ("dash.py board", "dash.py forge", "ws_state.py show", "ws_state.py brief", "ws_state.py top",
                 "diag.py summary", "diag.py errors", "diag.py tail", "diag.py doctor", "diag.py bench", "diag.py version",
                 "placement.py list", "greenlight.py scan", "greenlight.py ade --help", "peers.py boards", "peers.py locate",
-                "tasks.py list", "tasks.py show", "brief.py show",
-                "chat_tabs.py list", "chat_tabs.py add", "chat_tabs.py close", "chat_tabs.py rename", "chat_tabs.py select")
+                "tasks.py list", "tasks.py show", "brief.py show", "chat_tabs.py list")
+SCRIPT_TAB_OPS = ("chat_tabs.py add", "chat_tabs.py close", "chat_tabs.py rename", "chat_tabs.py select")
 # These read every workspace on the host, panes included: a window scoped to some of them has to ask
 HOST_READS = ("greenlight.py ade repo list", "greenlight.py ade worktree list", "greenlight.py ade worktree ps",
               "greenlight.py ade terminal list", "greenlight.py ade terminal read")
@@ -131,7 +131,7 @@ def _read_rules(wts):
         if os.path.realpath(skill_exp) == SCRIPTS:
             dirs += [d for d in (skill_tilde, skill_exp) if not PATH_UNSAFE.search(d)]
     allow += [f"Bash(python3 {d}/{s}:*)" for d in dict.fromkeys(dirs)
-              for s in (*SCRIPT_READS, *(HOST_READS if window_only() is None else ()))]
+              for s in (*SCRIPT_READS, *SCRIPT_TAB_OPS, *(HOST_READS if window_only() is None else ()))]
     return allow
 
 

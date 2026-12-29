@@ -200,7 +200,195 @@ def test_chief_manages_tabs_select_rename_close_and_permissions(srv, home, monke
         cmd = f"python3 {scripts_dir}/chat_tabs.py {verb}"
         assert phone_origin.held_command(cmd) is None, cmd
 
-    # Chat prompt tells Chief about tab management and its current tab
+    # Chat prompt tells Chief about tab management and its current tab (primary/phone only, NEVER secondary Center windows)
     monkeypatch.setattr(chat, "DIR", str(home / "chat-tab-3"))
     prompt = chat._turn_prompt("Chief")
     assert "chat_tabs.py" in prompt and "`tab-3`" in prompt
+
+    monkeypatch.setattr(chat, "DIR", str(home / "chat-2"))
+    sec_prompt = chat._turn_prompt("Chief")
+    assert "chat_tabs.py" not in sec_prompt
+    monkeypatch.setattr(chat, "DIR", str(home / "chat-2-tab-1"))
+    assert "chat_tabs.py" not in chat._turn_prompt("Chief")
+
+
+def test_review_round1_regressions_host_tabs(srv, chief, home, monkeypatch, capfd):  # noqa: F811
+    """Regression suite for all Round 1 confirmed host findings:
+    - monotonic rev & strict CLI validation
+    - auto_title space boundary & reset-auto-title never clobbering manual Chief renames
+    - corrupt-registry recovery never reusing IDs of existing on-disk orphan dirs
+    - send vs close TOCTOU race during _tidied (no zombie folder/turn)
+    - revoked-phone _let_go across multiple non-main tabs and self-closing tabs
+    - self-closing tab outlives its active runner and sweeps cleanly after exit
+    - relayed answer never double-delivered when main tab closes mid-relay
+    - waiting_all skips expired approvals and surfaces newer approvals in other tabs
+    - wait(..., tabs_rev=...) wakes immediately on mid-turn Chief tab switch
+    """
+    import decisions  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import phone_api  # noqa: PLC0415
+    import phone_push  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    # 1. Strict add arg validation + auto_title space boundary parity + reset-auto-title preserving manual renames
+    assert chat_tabs.main(["add", "--bogus"]) == 2
+    assert chat_tabs.main(["add", "positional-title"]) == 2
+    assert chat_tabs.main(["add", "--title"]) == 2
+    capfd.readouterr()
+    assert chat_tabs.auto_title("A reallyveryverylongwordhere") == "A reallyveryverylongwor…"
+    t1 = chat_tabs.add()["tab"]["id"]
+    rev1 = chat_tabs.rev()
+    assert rev1 >= 1
+    assert chat_tabs.rename(t1, "Auto title here", auto=True)["ok"] is True
+    assert chat_tabs.rename(t1, "Chief Custom")["ok"] is True
+    assert chat_tabs.reset_auto_title(t1)["ok"] is True
+    assert next(t for t in chat_tabs.load() if t["id"] == t1)["title"] == "Chief Custom"
+
+    # 2. Corrupt-registry recovery must NOT reuse tab-1 when chat-tab-1 exists on disk
+    orphan_dir = chat_tabs.mac_dir(t1)
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    (orphan_dir / "sentinel.txt").write_text("keep", encoding="utf-8")
+    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
+    t_after = chat_tabs.add()["tab"]["id"]
+    assert t_after != t1, f"corrupt recovery reused orphaned tab id {t1}"
+    assert chat_tabs.close(t_after)["ok"] is True
+
+    # 3. send vs close TOCTOU race: closing tab during _tidied causes send to return gone without recreating folder
+    t_race = chat_tabs.add(title="Race")["tab"]["id"]
+    orig_tidied = phone_chief._tidied
+
+    def close_during_tidied(tab_id=chat_tabs.MAIN_ID):
+        orig_tidied(tab_id)
+        if tab_id == t_race:
+            assert chat_tabs.close(t_race)["ok"] is True
+
+    with monkeypatch.context() as mc:
+        mc.setattr(phone_chief, "_tidied", close_during_tidied)
+        res = phone_chief.send("dev1:race-1", "hi", tab_id=t_race)
+    assert res["did"] == "gone"
+    assert not chat_tabs.phone_dir(t_race).exists()
+
+    # 4. Self-closing a tab leaves its folder alive while its runner is alive, keeps it visible to workers(), and sweeps after exit
+    t_self = chat_tabs.add(title="Self")["tab"]["id"]
+    pdir = chat_tabs.phone_dir(t_self)
+    (pdir / "turns").mkdir(parents=True, exist_ok=True)
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        tid_hex = "a" * 32
+        (pdir / "turns" / f"{tid_hex}.jsonl").write_text('{"e":"start"}\n', encoding="utf-8")
+        (pdir / "turns" / f"{tid_hex}.json").write_text(json.dumps({"pid": sleeper.pid}), encoding="utf-8")
+        (pdir / "thread.json").write_text(json.dumps({
+            "messages": [{"id": "dev-self:m1", "kind": "you", "text": "close me", "at": 1.0, "by": "dev-self", "turn": tid_hex}],
+            "ids": ["dev-self:m1"], "denied": [], "stopped_untaken": [],
+        }), encoding="utf-8")
+        with monkeypatch.context() as mc:
+            mc.setenv("GREENLIGHT_CHAT_DIR", str(pdir))
+            closed = chat_tabs.close(t_self)
+        assert closed["ok"] is True
+        assert pdir.exists(), "self-close must not rmtree while runner is alive"
+        assert any(tid == t_self and dev == "dev-self" for tid, dev in phone_chief.workers()), phone_chief.workers()
+        chat_tabs.sweep_orphans()
+        assert pdir.exists(), "sweep_orphans must not delete folder while runner is still alive"
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+    chat_tabs.sweep_orphans()
+    assert not pdir.exists(), "sweep_orphans should remove orphan folder once runner has exited"
+
+    # 5. Revoked-phone _let_go stops turns running in non-main tabs (including two phones in two tabs)
+    tok_a = paired(srv, name="PhoneA")
+    tok_b = paired(srv, name="PhoneB")
+    tab_a = call(srv, "POST", "/v1/chief/tabs", {"title": "Tab A"}, tok_a).doc["tab"]["id"]
+    tab_b = call(srv, "POST", "/v1/chief/tabs", {"title": "Tab B"}, tok_b).doc["tab"]["id"]
+    assert call(srv, "POST", "/v1/chief/send", {"id": "msg-rev-a", "text": "please wait A", "tab": tab_a}, tok_a).code == 200
+    assert call(srv, "POST", "/v1/chief/send", {"id": "msg-rev-b", "text": "please wait B", "tab": tab_b}, tok_b).code == 200
+    # Wait until both workers are registered
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(phone_chief.workers()) < 2:
+        time.sleep(0.05)
+    wmap = dict(phone_chief.workers())
+    assert tab_a in wmap and tab_b in wmap and wmap[tab_a] != wmap[tab_b]
+    dev_a, dev_b = wmap[tab_a], wmap[tab_b]
+    assert phone_api.revoke(dev_a) is True
+    assert phone_api._let_go() is True
+    assert dict(phone_chief.workers()).get(tab_a) is None
+    assert dict(phone_chief.workers()).get(tab_b) == dev_b
+    assert phone_api.revoke(dev_b) is True
+    assert phone_api._let_go() is True
+    assert phone_chief.workers() == []
+
+    # 6. wait(..., tabs_rev=...) wakes immediately when Chief selects another tab mid-turn
+    tok_c = paired(srv, name="PhoneC")
+    _settled(srv, tok_c, tab=tab_a, state="failed")
+    assert call(srv, "POST", "/v1/chief/send", {"id": "msg-wait-1", "text": "please wait wake", "tab": tab_a}, tok_c).code == 200
+    deadline = time.monotonic() + 10
+    turn_id = ""
+    while time.monotonic() < deadline:
+        msgs = _chief_get(srv, tok_c, tab=tab_a).doc["messages"]
+        if msgs and msgs[-1].get("reply"):
+            turn_id = msgs[-1]["reply"]["turn"]
+            break
+        time.sleep(0.05)
+    assert turn_id
+    cur_rev = chat_tabs.rev()
+    got_box: list[dict[str, object] | None] = []
+    ev = threading.Event()
+    t = threading.Thread(target=lambda: got_box.append(phone_chief.wait(turn_id, 999, ev, secs=10, tab_id=tab_a, tabs_rev=cur_rev)))
+    t.start()
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    assert chat_tabs.select(tab_b)["ok"] is True
+    t.join(timeout=5)
+    assert not t.is_alive() and (time.monotonic() - t0) < 3.0
+    assert got_box and got_box[0] is not None and got_box[0].get("selected") == tab_b
+    assert call(srv, "POST", "/v1/chief/stop", {"tab": tab_a}, tok_c).code == 200
+
+    # 7. waiting_all skips expired approvals and surfaces newer approvals in other tabs
+    with phone_chief._thread("main") as doc:
+        turn_old = "b" * 32
+        old_log = phone_chief._log(turn_old, "main")
+        old_log.parent.mkdir(parents=True, exist_ok=True)
+        old_log.write_text('{"e":"done","ok":true}\n', encoding="utf-8")
+        old_ts = time.time() - (phone_chief.APPROVAL_TTL + 600)
+        os.utime(old_log, (old_ts, old_ts))
+        doc["messages"] = [{
+            "id": "old-appr", "kind": "you", "text": "old", "at": old_ts, "turn": turn_old, "denied": [],
+            "reply": {"turn": turn_old, "rev": 2, "state": "done", "text": "blocked", "status": "", "steps": [], "options": [],
+                      "approvals": [{"id": "1" * 12, "tool": "Bash", "what": "echo old", "held": False}], "model": "claude", "accepted": False, "took": True},
+        }]
+    with phone_chief._thread(tab_b) as doc:
+        turn_new = "c" * 32
+        new_log = phone_chief._log(turn_new, tab_b)
+        new_log.parent.mkdir(parents=True, exist_ok=True)
+        new_log.write_text('{"e":"done","ok":true}\n', encoding="utf-8")
+        doc["messages"] = [{
+            "id": "new-appr", "kind": "you", "text": "new", "at": time.time(), "turn": turn_new, "denied": [],
+            "reply": {"turn": turn_new, "rev": 2, "state": "done", "text": "blocked", "status": "", "steps": [], "options": [],
+                      "approvals": [{"id": "2" * 12, "tool": "Bash", "what": "echo new", "held": False}], "model": "claude", "accepted": False, "took": True},
+        }]
+    assert phone_chief.waiting_all() == [f"{tab_b}:new-appr"]
+    assert phone_push._waiting_ids() == [f"{tab_b}:new-appr"]
+
+    # 8. Relayed answer is never double-delivered when main is closed mid-relay
+    with decisions.book() as recs:
+        recs.append({
+            "id": "rel-1", "via": "ping", "question": "Deploy?", "options": ["Yes"], "answer": "Yes",
+            "answered_ns": 123456, "device": "dev-rel", "chief": {"state": "waiting"},
+        })
+    sent_tabs: list[str] = []
+
+    def fake_send(mid, text, *, kind="you", about="", body=None, by="", paired=None, tab_id=None):
+        sent_tabs.append(str(tab_id))
+        return {"did": "sent"}
+
+    with monkeypatch.context() as mc:
+        mc.setattr(phone_chief, "send", fake_send)
+        phone_chief.relay(phone_api._paired_lock)
+        assert sent_tabs == ["main"]
+        assert chat_tabs.close("main")["ok"] is True
+        phone_chief.relay(phone_api._paired_lock)
+    assert sent_tabs == ["main"], f"relayed answer was sent twice: {sent_tabs}"
+    rec_after = next(r for r in decisions.load() if r["id"] == "rel-1")
+    assert rec_after["chief"]["state"] == "sent"

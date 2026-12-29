@@ -272,7 +272,19 @@ struct Turn: Codable, Hashable, Sendable {
     struct Approval: Codable, Hashable, Sendable { let id: String, tool: String, what: String, held: Bool }
     let turn: String, rev: Int, state: String, text: String, status: String
     let steps: [Step], options: [String], approvals: [Approval]
+    let tabs: [ChatTab]?
+    let tabs_rev: Int?
+    let selected: String?
+    let select_seq: Int?
     var over: Bool { state != "running" }
+
+    init(turn: String, rev: Int, state: String, text: String, status: String,
+         steps: [Step], options: [String], approvals: [Approval],
+         tabs: [ChatTab]? = nil, tabs_rev: Int? = nil, selected: String? = nil, select_seq: Int? = nil) {
+        self.turn = turn; self.rev = rev; self.state = state; self.text = text; self.status = status
+        self.steps = steps; self.options = options; self.approvals = approvals
+        self.tabs = tabs; self.tabs_rev = tabs_rev; self.selected = selected; self.select_seq = select_seq
+    }
 }
 
 /// The host takes an `id` once, so sending one again after a lost reply is safe.
@@ -513,6 +525,7 @@ enum API {
     struct Chat: Decodable, Sendable {
         let tab: String?
         let tabs: [ChatTab]?
+        let tabs_rev: Int?
         let selected: String?
         let select_seq: Int?
         let messages: [ChatLine]
@@ -526,10 +539,11 @@ enum API {
         return (try decode(Chat.self, data), tag)
     }
 
-    /// The reply once there's more of it than `after`, which can take the host 20 seconds. nil: it's no longer there.
-    static func turn(_ h: Host, _ id: String, tab: String? = nil, after: Int) async throws(Trouble) -> Turn? {
+    /// The reply once there's more of it than `after` (or `tabsRev` advances), which can take the host 20 seconds. nil: it's no longer there.
+    static func turn(_ h: Host, _ id: String, tab: String? = nil, after: Int, tabsRev: Int? = nil) async throws(Trouble) -> Turn? {
         var items = [URLQueryItem(name: "after", value: "\(after)")]
         if let tab { items.append(.init(name: "tab", value: tab)) }
+        if let tabsRev { items.append(.init(name: "tabs_rev", value: "\(tabsRev)")) }
         let (code, data, _) = try await call("GET", h.url.appending(path: "v1/chief/turns/\(id)").appending(queryItems: items), token: h.token, secs: 40)
         if code == 404 { return nil }
         guard code == 200 else { throw fault(code, data) }
@@ -537,10 +551,10 @@ enum API {
     }
 
     /// Add a new Chief chat tab on `h`.
-    static func addChatTab(_ h: Host, title: String? = nil) async throws(Trouble) -> (tab: ChatTab, tabs: [ChatTab]) {
+    static func addChatTab(_ h: Host, title: String? = nil) async throws(Trouble) -> (tab: ChatTab, tabs: [ChatTab], rev: Int) {
         struct Created: Decodable {
             struct RawTab: Decodable { let id: String, title: String }
-            let tab: RawTab, tabs: [RawTab]
+            let tab: RawTab, tabs: [RawTab], rev: Int?
         }
         let body: [String: String] = title.map { ["title": $0] } ?? [:]
         let (code, data, _) = try await call("POST", h.url.appending(path: "v1/chief/tabs"), token: h.token, body: body)
@@ -548,19 +562,19 @@ enum API {
         let c = try decode(Created.self, data)
         let tab = ChatTab(id: c.tab.id, title: c.tab.title, running: false, asking: false, reply_at: 0)
         let list = c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }
-        return (tab, list)
+        return (tab, list, c.rev ?? 0)
     }
 
     /// Close a Chief chat tab on `h`.
-    static func closeChatTab(_ h: Host, _ tabID: String) async throws(Trouble) -> [ChatTab] {
+    static func closeChatTab(_ h: Host, _ tabID: String) async throws(Trouble) -> (tabs: [ChatTab], rev: Int) {
         struct Closed: Decodable {
             struct RawTab: Decodable { let id: String, title: String }
-            let tabs: [RawTab]
+            let tabs: [RawTab], rev: Int?
         }
-        let (code, data, _) = try await call("DELETE", h.url.appending(path: "v1/chief/tabs/\(tabID)"), token: h.token)
+        let (code, data, _) = try await call("DELETE", h.url.appending(path: "v1/chief/tabs/\(tabID)"), token: h.token, secs: 30)
         guard code == 200 else { throw fault(code, data) }
         let c = try decode(Closed.self, data)
-        return c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }
+        return (c.tabs.map { ChatTab(id: $0.id, title: $0.title, running: false, asking: false, reply_at: 0) }, c.rev ?? 0)
     }
 
     /// "send", "decide", "stop" or "clear". nil once it's done, else why not. Starting Chief can take the host a while.
