@@ -84,6 +84,22 @@ def lock_path() -> Path:
     return paths.state_path("chat-tabs.lock")
 
 
+def close_lock_path() -> Path:
+    """Host-wide lock serializing close eligibility checks + stops across tabs (ordered before tab_lock_path)."""
+    d = paths.state_path("chat-tab-locks")
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d / "close.lock"
+
+
+def registry_stat() -> tuple[int, int, int] | None:
+    """Fast stat fingerprint of chat-tabs.json (None when absent) so wait() avoids polling under flock."""
+    try:
+        st = registry_path().stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_ino, st.st_size)
+
+
 def tab_lock_path(tab_id: str) -> Path:
     """Stable per-tab lock outside the removable chat directory so close/send serialize cleanly."""
     if not valid_id(tab_id):
@@ -165,7 +181,12 @@ def _read_unlocked(f: Path) -> dict[str, Any]:
         doc = None
     if not _whole(doc):
         state_io.set_aside(f, _whole)
-        return _default_doc()
+        recovered = _default_doc()
+        seed = max(1, time.time_ns() // 1_000_000)
+        recovered["rev"] = seed
+        recovered["select_seq"] = seed
+        state_io.write_private_atomic(f, json.dumps(recovered))
+        return recovered
     assert isinstance(doc, dict)
     doc.setdefault("selected", str(doc["tabs"][0]["id"]))
     doc.setdefault("select_seq", 0)
@@ -174,17 +195,11 @@ def _read_unlocked(f: Path) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def _store(*, write: bool = False) -> Iterator[dict[str, Any]]:
+def _store() -> Iterator[dict[str, Any]]:
     paths.ensure_home()
     f = registry_path()
     with state_io.file_lock(lock_path()):
-        doc = _read_unlocked(f)
-        before = json.dumps(doc, sort_keys=True)
-        yield doc
-        if write:
-            after = json.dumps(doc, sort_keys=True)
-            if after != before or not f.exists():
-                state_io.write_private_atomic(f, json.dumps(doc))
+        yield _read_unlocked(f)
 
 
 def _public_tabs(tabs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -197,7 +212,7 @@ def state() -> tuple[list[dict[str, Any]], str, int, int]:
     if not f.exists():
         d = _default_doc()
         return _public_tabs(d["tabs"]), MAIN_ID, 0, 0
-    with _store(write=False) as doc:
+    with _store() as doc:
         tabs = _public_tabs(doc["tabs"])
         return tabs, str(doc.get("selected") or tabs[0]["id"]), int(doc.get("select_seq") or 0), int(doc.get("rev") or 0)
 
@@ -336,7 +351,7 @@ def add(title: str | None = None, *, select: bool = False) -> dict[str, Any]:
     """Create a new shared tab on this host. With `select=True`, also switch Mac & iPhone to it."""
     sweep_orphans()
     now = int(time.time())
-    with _store(write=True) as doc:
+    with _store() as doc:
         if len(doc["tabs"]) >= MAX_TABS:
             return {"ok": False, "error": f"You can have up to {MAX_TABS} chat tabs."}
         used = {t["id"] for t in doc["tabs"]}
@@ -369,7 +384,7 @@ def select(tab_id: str) -> dict[str, Any]:
     """Select an existing tab as the active tab on Mac and iPhone (and live chat)."""
     if not valid_id(tab_id):
         return {"ok": False, "error": "Unknown tab id."}
-    with _store(write=True) as doc:
+    with _store() as doc:
         if not any(t["id"] == tab_id for t in doc["tabs"]):
             return {"ok": False, "error": "That tab does not exist.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
         seq = int(doc.get("select_seq") or 0) + 1
@@ -400,7 +415,7 @@ def _stop_phone_tab(tab_id: str) -> bool:
         return _run_chat_cmd(pdir, "stop")
 
 
-def _cleanup_dir(folder: Path, *, remove_dir: bool) -> None:
+def _cleanup_dir(folder: Path, *, remove_dir: bool, stop: bool = True) -> None:
     if not folder.exists():
         return
     if _is_self_chat_dir(folder):
@@ -408,7 +423,8 @@ def _cleanup_dir(folder: Path, *, remove_dir: bool) -> None:
         with contextlib.suppress(OSError):
             (folder / marker).touch(mode=0o600)
         return
-    _run_chat_cmd(folder, "stop")
+    if stop:
+        _run_chat_cmd(folder, "stop")
     _run_chat_cmd(folder, "new")
     if remove_dir:
         shutil.rmtree(folder, ignore_errors=True)
@@ -422,7 +438,7 @@ def close(tab_id: str) -> dict[str, Any]:
     """Close a tab and stop/remove its conversations on this host. Refuses to close the last tab."""
     if not valid_id(tab_id):
         return {"ok": False, "error": "Unknown tab id."}
-    with state_io.file_lock(tab_lock_path(tab_id)):
+    with state_io.file_lock(close_lock_path()), state_io.file_lock(tab_lock_path(tab_id)):
         tabs, _, _, cur_rev = state()
         if not any(t["id"] == tab_id for t in tabs):
             return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": tabs, "rev": cur_rev}
@@ -430,7 +446,7 @@ def close(tab_id: str) -> dict[str, Any]:
             return {"ok": False, "error": "You can't close the last tab.", "tabs": tabs, "rev": cur_rev}
         if not _stop_phone_tab(tab_id):
             return {"ok": False, "error": "Chief couldn't be stopped on that tab.", "tabs": tabs, "rev": cur_rev}
-        with _store(write=True) as doc:
+        with _store() as doc:
             idx = next((i for i, t in enumerate(doc["tabs"]) if t["id"] == tab_id), None)
             if idx is None:
                 return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
@@ -447,7 +463,7 @@ def close(tab_id: str) -> dict[str, Any]:
             cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
         remove_dir = tab_id != MAIN_ID
         _cleanup_dir(mac_dir(tab_id), remove_dir=remove_dir)
-        _cleanup_dir(phone_dir(tab_id), remove_dir=remove_dir)
+        _cleanup_dir(phone_dir(tab_id), remove_dir=remove_dir, stop=False)
     sweep_orphans()
     return {"ok": True, "tabs": out_tabs, "rev": cur_rev, "selected": cur_sel, "select_seq": cur_seq}
 
@@ -459,7 +475,7 @@ def rename(tab_id: str, title: str, *, auto: bool = False) -> dict[str, Any]:
     label = auto_title(title) if auto else clean_title(title, "")
     if not label:
         return {"ok": False, "error": "Tab title can't be empty."}
-    with _store(write=True) as doc:
+    with _store() as doc:
         tab = next((t for t in doc["tabs"] if t["id"] == tab_id), None)
         if tab is None:
             return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
@@ -488,7 +504,7 @@ def reset_auto_title(tab_id: str) -> dict[str, Any]:
     if tab_id == MAIN_ID:
         tabs, _, _, cur_rev = state()
         return {"ok": True, "tabs": tabs, "rev": cur_rev}
-    with _store(write=True) as doc:
+    with _store() as doc:
         tab = next((t for t in doc["tabs"] if t["id"] == tab_id), None)
         if tab is None:
             return {"ok": False, "error": "That tab was already closed.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}

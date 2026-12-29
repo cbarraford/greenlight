@@ -527,7 +527,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw_rev = qs.get("tabs_rev", [None])[0]
         if tab is not None and not chat_tabs.valid_id(tab):
             return self._refuse(400, "bad_request", "Unknown tab id.")
-        tabs_rev = int(raw_rev) if raw_rev is not None and re.fullmatch(r"[0-9]{1,9}", raw_rev) else None
+        tabs_rev = int(raw_rev) if raw_rev is not None and re.fullmatch(r"[0-9]{1,18}", raw_rev) else None
         got = phone_chief.wait(tid, int(after) if re.fullmatch(r"[0-9]{1,9}", after) else 0, self.server.stopped, tab_id=tab, tabs_rev=tabs_rev)
         if not self._device():  # revoked while it waited
             return None
@@ -715,6 +715,7 @@ def _relay(srv: Server) -> None:
     pause: float = RELAY_SECS
     while not srv.stopped.wait(pause):
         try:
+            chat_tabs.sweep_orphans()
             phone_chief.relay(_paired_lock)
             pause = RELAY_SECS
         except Exception as e:  # noqa: BLE001 - it must not end the thread

@@ -154,6 +154,7 @@ struct Question: Codable, Identifiable {
     var deadline: Deadline? = nil  // #647: default with a deadline — first option carries out at the next round unless answered first
     var auto: String? = nil  // autonomy.py's tier 1: greenlight answered it for you; the audit id Undo sends back
     var host: String? = nil  // the host whose outbox sent the ping: its reply goes to that host's Chief, wherever the chat is switched
+    var originHost: String? = nil  // the chat host owning `tabID` (may differ from `host` for cross-host ping follow-ups); nil => `host`
     var tabID: String? = nil  // the chat tab where a chat question was asked (nil => "main"); optional so old questions.json decodes
     var rows: [String]? = nil  // a chat question's: the workspaces Chief tagged ([hexes: …]), whose dashboard rows show its answer going out
     var delivery: String? = nil  // "banner" (default), "desk" (Decision Queue + glance, no banner), "board" (workspace card/hex only)
@@ -761,6 +762,7 @@ final class Run: ObservableObject {
     let runHost: String
     var tabID: String = "main"
     var originHost: String = host
+    var remoteTabID: String { sameHost(runHost, originHost) ? tabID : ChatTabInfo.mainID }
     var start = Date()  // var: the UI tests' runDemo backdates it
     @Published var picked: Int?  // the step shown under its line map
     @Published var status: String

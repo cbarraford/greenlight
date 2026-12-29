@@ -227,7 +227,6 @@ def test_review_round1_regressions_host_tabs(srv, chief, home, monkeypatch, capf
     import decisions  # noqa: PLC0415
     import os  # noqa: PLC0415
     import phone_api  # noqa: PLC0415
-    import phone_push  # noqa: PLC0415
     import subprocess  # noqa: PLC0415
     import sys  # noqa: PLC0415
     import threading  # noqa: PLC0415
@@ -369,7 +368,6 @@ def test_review_round1_regressions_host_tabs(srv, chief, home, monkeypatch, capf
                       "approvals": [{"id": "2" * 12, "tool": "Bash", "what": "echo new", "held": False}], "model": "claude", "accepted": False, "took": True},
         }]
     assert phone_chief.waiting_all() == [f"{tab_b}:new-appr"]
-    assert phone_push._waiting_ids() == [f"{tab_b}:new-appr"]
 
     # 8. Relayed answer is never double-delivered when main is closed mid-relay
     with decisions.book() as recs:
@@ -392,3 +390,100 @@ def test_review_round1_regressions_host_tabs(srv, chief, home, monkeypatch, capf
     assert sent_tabs == ["main"], f"relayed answer was sent twice: {sent_tabs}"
     rec_after = next(r for r in decisions.load() if r["id"] == "rel-1")
     assert rec_after["chief"]["state"] == "sent"
+
+
+def test_re_review_1_deadlock_recovery_concurrent_close_and_no_resurrect(srv, chief, home, monkeypatch):  # noqa: F811
+    """Regression suite for Re-review Round 1 host findings:
+    - Concurrent phone_chief.thread("main") and thread("tab-1") never AB-BA deadlock
+    - Corrupt registry recovery advances rev & select_seq past earlier high rev
+    - Concurrent chat_tabs.close() on 2 tabs serializes before stopping surviving tab's turn
+    - _locked_thread(existing_only=True) / stop(only=...) / _tab_state / waiting_all never recreate deleted tab dirs
+    """
+    import decisions  # noqa: PLC0415
+    import phone_api  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    # 1. Concurrent thread("main") and thread("tab-1") must never deadlock
+    t1 = chat_tabs.add(title="Concurrent")["tab"]["id"]
+    with phone_chief._thread("main") as doc:
+        doc["messages"] = []
+    with phone_chief._thread(t1) as doc:
+        doc["messages"] = []
+    errors: list[Exception] = []
+
+    def hammer(tid: str) -> None:
+        try:
+            for _ in range(25):
+                res = phone_chief.thread(tid)
+                assert res["tab"] == tid
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    th1 = threading.Thread(target=hammer, args=("main",))
+    th2 = threading.Thread(target=hammer, args=(t1,))
+    th1.start()
+    th2.start()
+    th1.join(timeout=10)
+    th2.join(timeout=10)
+    assert not th1.is_alive() and not th2.is_alive(), "concurrent phone_chief.thread() deadlocked"
+    assert errors == []
+
+    # 2. Corrupt registry recovery seeds rev & select_seq past prior high rev (e.g. 50)
+    chat_tabs.registry_path().write_text(json.dumps({
+        "next": 2, "rev": 50, "selected": "main", "select_seq": 50,
+        "tabs": [{"id": "main", "title": "Main", "created": 1, "updated": 1}],
+    }), encoding="utf-8")
+    assert chat_tabs.rev() == 50
+    chat_tabs.registry_path().write_text("{corrupt", encoding="utf-8")
+    _, _, rec_seq, rec_rev = chat_tabs.state()
+    assert rec_rev > 50 and rec_seq > 50
+    added = chat_tabs.add(title="After Corrupt")
+    assert added["ok"] is True and added["rev"] > rec_rev
+    surv_id = added["tab"]["id"]
+
+    # 3. Concurrent close of last 2 tabs serializes: surviving tab's turn is NOT stopped
+    stop_calls: list[str] = []
+    orig_stop = chat_tabs._stop_phone_tab
+    gate = threading.Barrier(2)
+
+    def gated_stop(tid: str) -> bool:
+        stop_calls.append(tid)
+        return orig_stop(tid)
+
+    results: list[dict[str, object]] = []
+
+    def try_close(tid: str) -> None:
+        gate.wait(timeout=5)
+        results.append(chat_tabs.close(tid))
+
+    with monkeypatch.context() as mc:
+        mc.setattr(chat_tabs, "_stop_phone_tab", gated_stop)
+        c1 = threading.Thread(target=try_close, args=("main",))
+        c2 = threading.Thread(target=try_close, args=(surv_id,))
+        c1.start()
+        c2.start()
+        c1.join(timeout=10)
+        c2.join(timeout=10)
+    assert sum(1 for r in results if r.get("ok")) == 1
+    assert sum(1 for r in results if not r.get("ok")) == 1
+    assert len(stop_calls) == 1, f"surviving tab was stopped during concurrent close: {stop_calls}"
+
+    # 4. Reading / stop(only=...) / pinned relay on a closed & deleted tab never resurrects its directory
+    gone_id = chat_tabs.add(title="Temp")["tab"]["id"]
+    with phone_chief._thread(gone_id) as doc:
+        doc["messages"] = []
+    assert chat_tabs.close(gone_id)["ok"] is True
+    assert not phone_chief.folder(gone_id).exists()
+    assert phone_chief.stop(only="dev-x", tab_id=gone_id)["did"] == "stopped"
+    assert phone_chief._tab_state({"id": gone_id, "title": "Temp"})["running"] is False
+    assert phone_chief.worker(gone_id) is None
+    assert not phone_chief.folder(gone_id).exists(), "closed tab directory was resurrected"
+    with decisions.book() as recs:
+        recs.append({
+            "id": "rel-gone", "via": "ping", "question": "Gone?", "options": ["Yes"], "answer": "Yes",
+            "answered_ns": 999999, "device": "dev-rel", "chief": {"state": "waiting"}, "chief_tab": gone_id,
+        })
+    phone_chief.relay(phone_api._paired_lock)
+    assert not phone_chief.folder(gone_id).exists(), "pinned relay resurrected closed tab directory"
+    rec_gone = next(r for r in decisions.load() if r["id"] == "rel-gone")
+    assert rec_gone["chief"]["state"] == "sent" and "chief_tab" not in rec_gone

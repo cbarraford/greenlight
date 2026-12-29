@@ -383,11 +383,14 @@ private struct Talk: View {
 
     // ---- Tabs
 
-    private func selectTab(_ id: String, force: Bool = false) {
-        guard (force || id != selectedTab), let target = tabs.first(where: { $0.id == id }) else { return }
+    private func selectTab(_ id: String, saveOldDraft: Bool = true) {
+        guard id != selectedTab, let target = tabs.first(where: { $0.id == id }) else { return }
         let oldTab = selectedTab
         if let call {
-            if let q = queued { keep(q, inTab: oldTab); queued = nil }
+            if let q = queued {
+                if saveOldDraft { keep(q, inTab: oldTab) }
+                queued = nil
+            }
             (mine, mineTab) = (nil, nil)
             call.switchTab(to: target.title)
         }
@@ -403,16 +406,17 @@ private struct Talk: View {
     private func applyTabMeta(_ hostTabs: [ChatTab], rev: Int?, selected: String?, selectSeq: Int?, activeTab: String) {
         guard !hostTabs.isEmpty else { return }
         let incomingRev = rev ?? 0
-        if incomingRev > 0, incomingRev < lastTabsRev { return }
+        if lastTabsRev > 0, incomingRev < lastTabsRev { return }
         if incomingRev > 0 { lastTabsRev = incomingRev }
         let wasBooted = tabsBooted
-        if !wasBooted {
+        if !wasBooted, let seq = selectSeq {
             tabsBooted = true
-            for t in hostTabs { seenReplyAt[t.id] = t.reply_at }
-            lastSelectSeq = selectSeq ?? 0
+            for t in hostTabs { seenReplyAt[t.id] = max(seenReplyAt[t.id] ?? 0, t.reply_at) }
+            lastSelectSeq = seq
         }
         let validIDs = Set(hostTabs.map(\.id))
-        for gone in Set(states.keys).subtracting(validIDs) {
+        let allKeys = Set(states.keys).union(seenReplyAt.keys).union(tabWords.keys).union(tabUnsure.keys).union(tabUndecided.keys)
+        for gone in allKeys.subtracting(validIDs) {
             states.removeValue(forKey: gone)
             seenReplyAt.removeValue(forKey: gone)
             tabWords.removeValue(forKey: gone)
@@ -465,17 +469,15 @@ private struct Talk: View {
             do throws(Trouble) {
                 let res = try await API.closeChatTab(host.host, id)
                 guard store.paired(host.host) else { return }
-                applyTabMeta(mergeMutatedTabs(res.tabs), rev: res.rev, selected: nil, selectSeq: nil, activeTab: selectedTab)
-                if id == selectedTab {
-                    let pick = tabs.contains(where: { $0.id == nextTab }) ? nextTab : (tabs.first?.id ?? "main")
-                    selectTab(pick, force: true)
+                let merged = mergeMutatedTabs(res.tabs)
+                let wasSelected = id == selectedTab
+                if wasSelected, lastTabsRev == 0 || res.rev >= lastTabsRev {
+                    let pick = merged.contains(where: { $0.id == nextTab }) ? nextTab : (merged.first?.id ?? "main")
+                    tabs = merged
+                    selectTab(pick, saveOldDraft: false)
                 }
-                states.removeValue(forKey: id)
-                tabWords.removeValue(forKey: id)
-                tabUnsure.removeValue(forKey: id)
-                tabUndecided.removeValue(forKey: id)
-                seenReplyAt.removeValue(forKey: id)
-                beat += 1
+                applyTabMeta(merged, rev: res.rev, selected: nil, selectSeq: nil, activeTab: selectedTab)
+                if !wasSelected { beat += 1 }
             } catch {
                 states[selectedTab, default: TabState()].note = said(error, "couldn't close that tab.")
             }
@@ -586,7 +588,7 @@ private struct Talk: View {
                     applyTabMeta(hostTabs, rev: new.0.tabs_rev, selected: new.0.selected, selectSeq: new.0.select_seq, activeTab: actualTab)
                 }
                 if actualTab != tab, tab == selectedTab {
-                    selectTab(actualTab, force: true)
+                    selectTab(actualTab)
                 }
                 states[actualTab, default: TabState()].lines = new.0.messages
                 states[actualTab, default: TabState()].etag = new.etag

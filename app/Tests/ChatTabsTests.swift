@@ -19,9 +19,10 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let win2Tab = chatCmdFor(session: 2, tab: "tab-1", on: "local")
     check("chatCmdFor routes each tab and secondary window to its own CHAT_DIR",
           !mainCmd.contains(expectedTabDir)
-          && tabCmd.contains(expectedTabDir)
-          && win2Main.contains("chat-2 ")
-          && win2Tab.contains("chat-2-tab-1"))
+          && tabCmd.contains("'\(expectedTabDir)'")
+          && win2Main.contains("'chat-2'")
+          && win2Tab.contains("'chat-2-tab-1'")
+          && chatDirName(session: 2, tab: "../evil;rm") == "chat-2")
 
     // 2. Primary Core: add tab via host, pending answer stays in asked tab, badges update, authoritative close
     final class ChatTabsExec: RemoteExecutor {
@@ -204,7 +205,7 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     check("Clear + switch away never wedges tab-1 and reset-auto-title preserves manual Chief rename",
           c.clearing == 0 && c.tabs.first(where: { $0.id == "tab-1" })?.title == "Chief Manual Title")
 
-    // Authoritative close: failed close RPC preserves tab-1 locally; stale rev meetTabs never deletes newer tab
+    // Authoritative close: failed close RPC preserves tab-1 locally; stale rev (including rev 0) never deletes newer tab
     mockExec.failClose = true
     c.closeTab("tab-1")
     check("failed closeTab preserves tab-1 locally instead of destroying state",
@@ -212,7 +213,8 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     mockExec.failClose = false
     let curRev = mockExec.rev
     c.meetTabs([ChatTabInfo.mainDefault()], rev: max(1, curRev - 1), from: "local")
-    check("stale lower-rev meetTabs snapshot does not tear down live tab-1",
+    c.meetTabs([ChatTabInfo.mainDefault()], rev: 0, from: "local")
+    check("stale lower-rev and rev-0 meetTabs snapshots do not tear down live tab-1",
           c.tabs.map(\.id) == ["main", "tab-1"])
 
     // Close tab-1 cleanly -> host accepts, switches back to main and removes tab-1
@@ -229,21 +231,191 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     check("switching back to local restores local's tabs",
           c.chatHost == "local" && c.tabs.map(\.id) == ["main"])
 
-    // 4. Secondary Center window keeps window-local tabs, restores on relaunch, and closeAllSecondaryTabs restores Main
+    // 4. Secondary Center window keeps window-local tabs, persists manual switches, validates restored IDs, and tears down cleanly on close
     let win2 = Core(session: 3, executor: mockExec)
+    var secSaves = 0
+    win2.onSecondaryTabsChanged = { secSaves += 1 }
     win2.addTab(title: "Window 3 side tab")
-    check("secondary Center window keeps window-local tabs without touching primary host tabs",
-          win2.tabs.map(\.id) == ["main", "tab-1"] && win2.activeTabID == "tab-1"
-          && c.tabs.map(\.id) == ["main"])
-    let savedTabs = win2.tabs, savedNext = win2.localNextTab
+    let savesAfterAdd = secSaves
+    win2.switchTab(to: "main")
+    check("secondary Center window keeps window-local tabs and persists manual switchTab",
+          win2.tabs.map(\.id) == ["main", "tab-1"] && win2.activeTabID == "main"
+          && secSaves == savesAfterAdd + 1 && c.tabs.map(\.id) == ["main"])
+    let serializedL1 = App.serializeL1Window(id: 3, only: ["repo-a"], core: win2)
     let win2Reopened = Core(session: 3, executor: mockExec)
-    win2Reopened.restoreSecondaryTabs(savedTabs, nextTab: savedNext, active: "tab-1")
-    win2Reopened.addTab(title: "Third tab")
-    check("reopened secondary window preserves localNextTab and never reuses tab-1",
-          win2Reopened.tabs.map(\.id) == ["main", "tab-1", "tab-2"] && win2Reopened.activeTabID == "tab-2")
-    win2Reopened.closeAllSecondaryTabs()
-    check("closeAllSecondaryTabs restores Main active before closeL1 stops Main",
-          win2Reopened.activeTabID == "main" && win2Reopened.tabs.map(\.id) == ["main"])
+    var reopenSaves = 0
+    win2Reopened.onSecondaryTabsChanged = { reopenSaves += 1 }
+    App.applySavedL1Tabs(from: serializedL1, to: win2Reopened)
+    check("L1 save/reopen round-trip restores tabs and activeTab without triggering save during reopen",
+          win2Reopened.tabs.map(\.id) == ["main", "tab-1"] && win2Reopened.activeTabID == "main" && reopenSaves == 0)
+    // Restoring malformed/duplicate IDs rejects invalid entries and derives safe localNextTab
+    let badTabs = [
+        ChatTabInfo.mainDefault(),
+        ChatTabInfo(id: "tab-5", title: "Valid", created: 1, updated: 1),
+        ChatTabInfo(id: "tab-5", title: "Duplicate", created: 2, updated: 2),
+        ChatTabInfo(id: "../evil;rm", title: "Injected", created: 3, updated: 3),
+    ]
+    let win3 = Core(session: 4, executor: mockExec)
+    win3.restoreSecondaryTabs(badTabs, nextTab: 2, active: "tab-5")
+    win3.addTab(title: "Next safe tab")
+    check("restoreSecondaryTabs validates/deduplicates IDs and advances localNextTab past max existing",
+          win3.tabs.map(\.id) == ["main", "tab-5", "tab-6"] && win3.activeTabID == "tab-6")
+    // Secondary window isActiveTab survives cross-host project switch (B3)
+    win3.chatHost = "local"
+    win3.switchTab(to: "main")
+    win3.send("Main turn before switch")
+    let mainRunBeforeSwitch = win3.run
+    win3.switchTab(to: "tab-5")
+    win3.switchProject(to: "devbox", label: "remote")
+    win3.switchTab(to: "main")
+    let win3Stream = mockExec.runStreams.last!
+    win3Stream.onLine(#"{"e":"done","ok":true,"text":"Finished after host switch"}"#)
+    check("secondary window background turn finishes cleanly after cross-host switchProject",
+          mainRunBeforeSwitch != nil && win3.run == nil && win3.msgs.last?.text == "Finished after host switch")
+    // closeAllSecondaryTabs tears down Main's live run instead of resurrecting it (Agy #2)
+    win3.send("Main still running")
+    win3.switchTab(to: "tab-5")
+    win3.closeAllSecondaryTabs()
+    check("closeAllSecondaryTabs tears down Main's run/queue and resets activeTabID to main",
+          win3.activeTabID == "main" && win3.run == nil && win3.tabStates.isEmpty && win3.tabs.map(\.id) == ["main"])
+
+    // 4b. Re-review Round 1 Mac regressions:
+    // - Cross-host follow-up Options question keeps originHost separate from runHost (Claude B2)
+    // - Multi-tab cross-host switchProject clears all distinct (host, tab) pairs (Claude B5)
+    // - Background [chat: reset] invokes clearBackgroundTab cleanly (Claude B7)
+    // - resumeTurn resumes multiple pendingTurns/lostTurns records without wiping unprocessed entries (Codex #6, B7)
+    // - Background async file attach wakes waits:true spoken turn and never resurrects closed tabs (Codex #5, Agy #4, B7)
+    // - Background failed send with full tray reports omitted files accurately and persists draft (Codex #7)
+    // - migrateLegacyMain preserves existing main transcript on first syncChatHost (B7)
+    // - Late DWIM note lands in originating tab via appendTabNote instead of active tab (Claude B6)
+    let r1Exec = ChatTabsExec()
+    r1Exec.hostTabList = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-3", title: "Local tab", created: 1, updated: 1)]
+    let r1 = Core(session: 0, executor: r1Exec)
+    r1.chatHost = "local"
+    r1.tabs = r1Exec.hostTabList
+    r1.hostTabs["local"] = r1.tabs
+    r1.syncedTabHosts.insert("devbox")
+    r1.hostTabs["devbox"] = [ChatTabInfo.mainDefault()]
+    r1.switchTab(to: "tab-3")
+    var xhPing = Question(text: "devbox deploy?", options: ["go", "no"], ping: true, key: "db-1")
+    xhPing.host = "devbox"
+    r1.questions.append(xhPing)
+    let streamsBeforeXH = r1Exec.runStreams.count
+    r1.send("(Replying to your question: \"devbox deploy?\")\ngo", shown: "go", on: "devbox", answering: Answering(q: xhPing, text: "go"))
+    r1Exec.runStreams[streamsBeforeXH].onLine(#"{"e":"done","ok":true,"text":"Also tag?\nOptions: Tag | Skip","question_status":"saved","question_id":"q-xh-follow"}"#)
+    let xhFollowQ = r1.questions.first(where: { $0.decisionID == "q-xh-follow" })
+    // devbox tab update without tab-3 must NOT prune the local:tab-3 follow-up question
+    r1.meetTabs([ChatTabInfo.mainDefault()], rev: 5, from: "devbox")
+    let keptAfterDevboxSync = r1.questions.contains(where: { $0.decisionID == "q-xh-follow" && $0.answer == nil })
+    if let fq = xhFollowQ { r1.answer(fq, "Tag") }
+    let xhFollowStream = r1Exec.runStreams.last!
+    xhFollowStream.onLine(#"{"e":"done","ok":true,"text":"Tagged on devbox."}"#)
+    check("cross-host follow-up Options keeps originHost, survives remote meetTabs, and renders reply in local tab-3",
+          xhFollowQ?.host == "devbox" && xhFollowQ?.originHost == "local" && xhFollowQ?.tabID == "tab-3"
+          && keptAfterDevboxSync && r1.activeTabID == "tab-3" && r1.msgs.last?.text == "Tagged on devbox.")
+
+    // Multi-tab cross-host switchProject clears all distinct (host, tab) pairs (B5)
+    let r5 = Core(session: 0, executor: mockExec)
+    r5.chatHost = "devbox"
+    r5.tabs = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-2", title: "Work", created: 1, updated: 1)]
+    r5.hostTabs["devbox"] = r5.tabs
+    r5.hostTabs["local"] = [ChatTabInfo.mainDefault()]
+    r5.switchTab(to: "tab-2")
+    r5.send("Cross-host ping running on local", on: "local")
+    let callsBeforeSP = mockExec.runCalls.count
+    r5.switchProject(to: "local", label: "mac")
+    let newCalls = mockExec.runCalls[callsBeforeSP...].filter { $0.cmd.contains("chat.py new") }
+    check("cross-host switchProject clears prevChatHost:prevTab, prevRunHost, and targetHost:activeTab",
+          newCalls.contains(where: { $0.host == "devbox" && $0.cmd.contains("tab-2") })
+          && newCalls.contains(where: { $0.host == "local" }))
+
+    // Background [chat: reset] invokes clearBackgroundTab cleanly (B7)
+    r1.switchTab(to: "tab-3")
+    r1.send("Trigger background reset")
+    let resetStream = r1Exec.runStreams.last!
+    r1.switchTab(to: "main")
+    resetStream.onLine(#"{"e":"done","ok":true,"text":"Resetting now.\n[chat: reset]"}"#)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    check("background [chat: reset] clears tab-3 without disturbing active main tab",
+          r1.activeTabID == "main"
+          && r1.tabStates[r1.tabStateKey("tab-3", on: "local")]?.msgs.last?.text.contains("Context cleared") == true)
+
+    // resumeTurn restores both pendingTurnsKey and lostTurnsKey across tabs (B7, Codex #6)
+    let rRes = Core(session: 0, executor: mockExec)
+    rRes.chatHost = "local"
+    rRes.tabs = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-1", title: "T1", created: 1, updated: 1), ChatTabInfo(id: "tab-2", title: "T2", created: 2, updated: 2)]
+    rRes.hostTabs["local"] = rRes.tabs
+    let pendRun = Run("Pending bg", on: "local"); pendRun.tabID = "tab-1"; pendRun.originHost = "local"
+    let lostRun = Run("Lost bg", on: "local"); lostRun.tabID = "tab-2"; lostRun.originHost = "local"
+    let id1 = String(repeating: "1", count: 32), id2 = String(repeating: "2", count: 32)
+    rRes.savePendingTurn(pendRun, id1, lost: false)
+    rRes.savePendingTurn(lostRun, id2, lost: true)
+    let streamsBeforeRes = mockExec.runStreams.count
+    rRes.resumeTurn()
+    let resStreams = mockExec.runStreams[streamsBeforeRes...]
+    check("resumeTurn follows both pendingTurns and lostTurns into their respective background tabs",
+          rRes.tabIsRunning("tab-1") && rRes.tabIsRunning("tab-2")
+          && resStreams.contains(where: { $0.cmd.contains(id1) })
+          && resStreams.contains(where: { $0.cmd.contains(id2) }))
+    rRes.removePendingTurn(tabID: "tab-1", originHost: "local", lost: false)
+    rRes.removePendingTurn(tabID: "tab-2", originHost: "local", lost: false)
+    rRes.removePendingTurn(tabID: "tab-2", originHost: "local", lost: true)
+
+    // Background async file attach wakes waits:true spoken turn in owning tab and never resurrects closed tab (Codex #5, Agy #4)
+    let rAtt = Core(session: 0, executor: mockExec)
+    rAtt.chatHost = "local"
+    rAtt.tabs = [ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-1", title: "AttachTab", created: 1, updated: 1)]
+    rAtt.hostTabs["local"] = rAtt.tabs
+    rAtt.switchTab(to: "tab-1")
+    let streamsBeforeAtt = mockExec.runStreams.count
+    rAtt.attach(Data("hello attachment".utf8), name: "note.txt")
+    rAtt.spoken("Describe the file")
+    rAtt.switchTab(to: "main")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    check("background async file read drains waits:true spoken turn in tab-1 after switching to main",
+          mockExec.runStreams.count == streamsBeforeAtt + 1
+          && mockExec.runStreams.last?.cmd.contains("--attach") == true
+          && rAtt.tabIsRunning("tab-1"))
+    // Async file attach completing after tab-2 is closed must NOT resurrect tab-2 in tabStates (Agy #4)
+    rAtt.tabs.append(ChatTabInfo(id: "tab-2", title: "ClosingSoon", created: 2, updated: 2))
+    rAtt.hostTabs["local"] = rAtt.tabs
+    rAtt.switchTab(to: "tab-2")
+    rAtt.attach(Data("late file".utf8), name: "late.txt")
+    rAtt.meetTabs(rAtt.tabs.filter { $0.id != "tab-2" }, rev: 99, from: "local")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    check("late async file attach never resurrects a closed tab in tabStates",
+          rAtt.tabStates[rAtt.tabStateKey("tab-2", on: "local")] == nil && rAtt.activeTabID == "tab-1")
+    rAtt.switchTab(to: "main")
+    // Background failed send with full tray reports omitted files accurately and persists restored draft (Codex #7)
+    let bgAttState = rAtt.tabStates[rAtt.tabStateKey("tab-1", on: "local")]!
+    bgAttState.files = (0..<ChatFile.maxFiles).map { i in ChatFile(name: "full-\(i).txt", kind: "text", data: Data("x".utf8), thumb: nil) }
+    bgAttState.input = ""
+    let failRun = Run("Fail attach", on: "local")
+    failRun.tabID = "tab-1"; failRun.originHost = "local"; failRun.text = "Restored draft text"
+    failRun.files = [ChatFile(name: "dropped.txt", kind: "text", data: Data("y".utf8), thumb: nil)]
+    rAtt.finish(failRun, ok: false, text: "network error")
+    check("background failed attachment recovery reports omitted files and persists restored draft",
+          bgAttState.fileNote.contains("dropped.txt") && bgAttState.input == "Restored draft text"
+          && ud.string(forKey: rAtt.tabDraftKey(for: "tab-1", on: "local")) == "Restored draft text")
+    ud.removeObject(forKey: rAtt.tabDraftKey(for: "tab-1", on: "local"))
+
+    // Late DWIM note targets originating tab via appendTabNote (Claude B6)
+    rAtt.appendTabNote("Parked ws-1", tab: "tab-1", origin: "local")
+    check("appendTabNote delivers late DWIM result to originating background tab, not active main tab",
+          rAtt.msgs.last?.text != "Parked ws-1"
+          && rAtt.tabStates[rAtt.tabStateKey("tab-1", on: "local")]?.msgs.last?.text == "Parked ws-1")
+
+    // migrateLegacyMain preserves existing main conversation on first syncChatHost (B7)
+    let rMig = Core(session: 0, executor: mockExec)
+    rMig.chatHost = host
+    let migTarget = "mig-host-\(UUID().uuidString.prefix(8))"
+    let migURL = rMig.tabTranscriptFile(for: "main", on: migTarget)
+    try? FileManager.default.removeItem(at: migURL)
+    rMig.msgs = [Msg(.you, "Legacy question"), Msg(.greenlight, "Legacy answer")]
+    rMig.syncChatHost(migTarget)
+    check("migrateLegacyMain preserves existing Main transcript on first syncChatHost to another host",
+          rMig.msgs.contains(where: { $0.text == "Legacy answer" }))
+    try? FileManager.default.removeItem(at: migURL)
 
     // 5. Live voice tab switch protocol payloads + tabSwitchGen guard against delayed hand-offs
     let openAISwitch = LiveAPI.openAI.switchTab("deleg_123", "Deploy check")
