@@ -2769,13 +2769,19 @@ def _run_remote_with_failover(
         rem_gates, lost = _drop_windowed(rem_gates, rem_shots)
         rem_shots = rem_fuzz = False
         fallback = select_remote_host(candidates, cfg, pool=_pool_for_gates(rem_gates, False, False)) if rem_gates else ""
+    if lost:
+        res = {**res, "ok": False, "unproven": [*(res.get("unproven") or ()), *lost]}
     if not fallback or fallback in tried:
         return res
-    res = {**res, "unproven": [*(res.get("unproven") or ()), *lost]}
     safe_reason = reason if reason in ALLOWED_REROUTE_REASONS else "unknown"
     diag.event("tryout", op="reroute", reason=safe_reason)
     try:
-        nxt = _dispatch(fallback, rem_gates, rem_fuzz, rem_shots, rem_b)
+        # A lone desktop host is picked unprobed: if it's down too, go on, so a windowless one still gets its jobs.
+        nxt = _run_remote_with_failover(
+            fallback, candidates, root, local_out, rem_gates, tier, remote_root, cfg, rem_fuzz, rem_shots,
+            fail_fast=fail_fast, split_pools=split_pools, ssh_timeout=ssh_timeout, slot_wait_secs=slot_wait_secs,
+            budget_secs=rem_b, allow_failover=bool(_windowless_hosts(cfg)),
+        )
     except SlotTimeout as e:
         total_wait = _wait_secs(res) + e.wait_secs
         merged = (

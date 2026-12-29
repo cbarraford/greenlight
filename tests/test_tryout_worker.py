@@ -237,25 +237,29 @@ def test_windowless_host_is_no_failover_for_a_job_that_opens_the_app(env, tmp_pa
 
     def remote(target, _r, _o, gates, *_a, **_k):
         ran.append((target, gates))
-        if target == "mini":
+        if target != "spare":
             return {"ok": False, "gates": [], "telemetry": {"ssh_rc": 255}}
         return {"ok": True, "gates": [{"name": g, "ok": True} for g in gates]}
 
-    def run(gates, shots=False):
+    def run(gates, shots=False, hosts=("mini", "spare")):
         ran.clear()
-        return tryout._run_remote_with_failover("mini", ["mini", "spare"], tmp_path, tmp_path / "out", gates, "macos", "~/x", cfg, False, shots)
+        return tryout._run_remote_with_failover("mini", list(hosts), tmp_path, tmp_path / "out", gates, "macos", "~/x", cfg, False, shots)
 
     with mock.patch.object(tryout, "_run_remote_tryout", side_effect=remote), \
          mock.patch.object(tryout, "exec_local", side_effect=AssertionError("ran the app here")), \
          mock.patch.object(tryout, "_is_this_machine", return_value=False):
-        run(["test-ui"])
-        assert ran == [("mini", ["test-ui"])]
+        b = run(["test-ui"])
+        assert ran == [("mini", ["test-ui"])] and b["ok"] is False and "gate `test-ui` not run" in b["unproven"][0]
         assert run(["test-ios"])["ok"] and ran == [("mini", ["test-ios"]), ("spare", ["test-ios"])]
         # A mixed batch: the jobs that open no windows still move, and what can't is said, not passed.
         b = run(["typecheck", "test-ui"], shots=True)
         assert ran == [("mini", ["typecheck", "test-ui"]), ("spare", ["typecheck"])]
         assert b["ok"] is False and [g["name"] for g in b["gates"]] == ["typecheck"]
         assert [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`", "screenshots"]
+        # The same with a second desktop that is down too.
+        b = run(["typecheck", "test-ui"], hosts=("mini", "desk2", "spare"))
+        assert ran == [("mini", ["typecheck", "test-ui"]), ("desk2", ["typecheck", "test-ui"]), ("spare", ["typecheck"])]
+        assert b["ok"] is False and [u.split(" not run")[0] for u in b["unproven"]] == ["gate `test-ui`"]
 
 
 @pytest.mark.parametrize("here, day_worker", [(False, False), (True, False), (False, True)])
