@@ -2476,6 +2476,27 @@ test("alerts: Claude's spinner line going away in a tab you're not on marks it F
   assert.equal(await page.evaluate(() => cur.focus.id), id, "Show opens the tab that asks");
 });
 
+test("alerts: a finish is one toast per turn, however often its idle pane rings, and never covers another agent's question", async page => {
+  const pane = async ws => { await page.click(`#tree .ws:has-text('${ws}')`); await page.waitForFunction(w => cur?.ws === "/w/" + w, ws); return page.evaluate(() => ({id: cur.focus.id, session: cur.focus.session})) };
+  const a = await pane("fix-login"), b = await pane("review"); await pane("sidebar");
+  await page.evaluate(() => { TURN_QUIET = 100 });
+  const feed = (p, s) => page.evaluate(([id, s]) => term.feed(id, btoa(String.fromCharCode(...new TextEncoder().encode(s)))), [p.id, s]);
+  const toastNow = () => page.$eval("#toast", t => t.hidden ? "" : t.querySelector("b").textContent), hide = () => page.evaluate(() => { $("toast").hidden = true });
+  const state = (p, state) => page.evaluate(([t, s, state]) => term.workspaces({trees: t, panes: {[s]: {state, agent: "claude", title: "✳ Fix it", msg: state === "waiting" ? "Which one?" : ""}}}), [TREES.trees, p.session, state]);
+  const read = async p => { const n = (await posts(page, "turn")).filter(t => t.session === p.session).length; await page.evaluate(s => term.turn({session: s, state: "finished", prob: 0.9}), p.session); return n };
+  const finish = async p => { await page.evaluate(id => { panes.get(id).idleAt = 0 }, p.id); await state(p, "working");  // as if idle for over 15 s: a poll sooner is ignored
+    await page.waitForTimeout(5); await state(p, "done"); return read(p) };
+  assert.equal(await finish(a), 1, "the turn's end is read"); assert.equal(await toastNow(), "fix-login finished");
+  await hide(); await feed(a, "\x07");
+  assert.equal(await read(a), 2, "a bell in the idle pane is read again"); assert.equal(await toastNow(), "", "the same finish has no second toast");
+  assert.equal(await finish(a), 3); assert.equal(await toastNow(), "fix-login finished", "the next turn's finish has its own, unvisited or not");
+  await state(b, "working"); await state(b, "waiting"); assert.equal(await toastNow(), "review is asking a question", "a question replaces a finish");
+  assert.equal(await finish(a), 4); assert.equal(await toastNow(), "review is asking a question", "another agent's finish leaves the question up");
+  assert.equal(await page.evaluate(id => panes.get(id).why, a.id), "Finished", "its tab still says so");
+  await page.click("#toast button:has-text('Show')"); assert.equal(await page.evaluate(() => cur.focus.id), b.id, "Show opens the one that asks");
+  assert.equal(await finish(a), 5); assert.equal(await toastNow(), "fix-login finished", "once the question's toast is gone, finishes show again");
+});
+
 test("alerts: says is silent, a finish is only a toast and only while focused; an agent that can't go on right after still notifies, once", async page => {
   await page.click("#tree .ws:has-text('fix-login')"); await page.waitForFunction(() => cur?.ws === "/w/fix-login");
   const {id, session} = await page.evaluate(() => ({id: cur.focus.id, session: cur.focus.session}));
