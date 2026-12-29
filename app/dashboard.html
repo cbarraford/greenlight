@@ -9954,15 +9954,17 @@ const asksOf = p => copiesOf(p).flatMap(opens).concat(parkedOf(p).flatMap(q => {
 const broken = p => copiesOf(p).some(q => fsNeeds(q) && !opens(q).length);  // needs you, with nothing to answer
 const trustSay = ns => `${ns.join(", ")}: answer ${ns.length > 1 ? "their trust prompts in the terminal, then send them" : "its trust prompt in the terminal, then send it"} again.`;
 const nWs = n => `${n} workspace${n === 1 ? "" : "s"}`;
+const nowOf = ps => ps.map(p => ui.puckByKey?.get(wsKey(p))).filter(Boolean);  // as the board has them now. One that left isn't sent: another repo's can have its name
 function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a stack's name, id: the chat's message, offer, answered}. Returns {sent, asks}
-  takeOwed(); ps = ps.map(p => ui.puckByKey?.get(wsKey(p)) || p);  // a question that came in during the click is asked first
+  takeOwed(); const was = ps; ps = nowOf(ps);  // a question that came in during the click is asked first
+  if (!ps.length && was.length) { note("Nothing sent", `${o.title || was[0].name} left the board.`); return {sent: 0, asks: []} }
   const free = ps.filter(p => !fsOn(p));
   if (!free.length) { note("Already on the Runway", `${o.title || ps[0]?.name || "It"}: Chief drives its working copy.`); return {sent: 0, asks: []} }
   const asks = o.answered ? [] : free.flatMap(asksOf);
   if (asks.length) {
     const held = new Set(asks.map(x => fsTwin(x.p)));
-    const tws = new Set(free.map(fsTwin)), was = NEXT.k ? nextLive().filter(p => !tws.has(fsTwin(p))) : [];  // one send at a time: what an earlier one still holds goes along
-    askNext([...was, ...free], {...(was.length && NEXT.o), ...o}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
+    const tws = new Set(free.map(fsTwin)), waiting = NEXT.k ? nextLive().filter(p => !tws.has(fsTwin(p))) : [];  // one send at a time: what an earlier one still holds goes along
+    askNext([...waiting, ...free], {...(waiting.length && NEXT.o), ...o}, new Map([...(NEXT.seen || [])].filter(([, x]) => !tws.has(x.tw))));
     return {sent: new Set(free.map(fsTwin).filter(k => !held.has(k))).size, asks, waits: !!NEXT.k};
   }
   const twins = new Set(), one = free.filter(p => !twins.has(fsTwin(p)) && twins.add(fsTwin(p)));  // a lane and an Undo per workspace, not per copy
@@ -9979,8 +9981,8 @@ function runwaySend(ps, o = {}){  // o: {at: {x, y} it lifts off from, title: a 
 }
 function runwayFor(name){  // R: the hex, row or page the keys are on. The ring moves on to its neighbour
   const p = puckOf(name); if (!p) return;
-  const el = ui.page ? null : document.activeElement?.closest?.("[data-dock]"), q = ui.page ? pagePuck() || p : el && dkAt(el) || p;  // never a stack: the keys go to its members
-  if (finished(q)) return;  // nothing left to drive: as its page's button, off then
+  const el = ui.page ? null : document.activeElement?.closest?.("[data-dock]"), q = ui.page ? pagePuck() : el && dkAt(el) || p;  // never a stack: the keys go to its members
+  if (!q || finished(q)) return;  // it left the board, or nothing is left to drive: as its page's button, off then
   if (ui.page) return runwaySend([q]);
   hideCard();
   if (!asksOf(q).length) { if (navMove(1) && el && document.activeElement === el) navMove(-1) }
@@ -9991,7 +9993,7 @@ function runwayFor(name){  // R: the hex, row or page the keys are on. The ring 
    with it goes when the questions are done with; closing one unanswered leaves it on the board */
 function askNext(ps, o, seen = NEXT.seen || new Map()){  // ps: the copies to send. Read afresh after each answer: any of them can have come to ask since
   const was = NEXT; takeOwed(); if (NEXT !== was) return;  // a question held by a press is asked too. If taking them moved this on, that's done
-  ps = ps.map(p => ui.puckByKey?.get(wsKey(p)) || p).filter(p => !fsOn(p));
+  ps = nowOf(ps).filter(p => !fsOn(p));
   const asks = new Map(), of = p => asks.get(fsTwin(p)); hideCard();
   for (const p of ps) if (!of(p)) { const xs = asksIn(ps, fsTwin(p)); asks.set(fsTwin(p), xs); nextSaw(xs, seen) }
   const trust = [...asks.values()].flat().filter(x => x.trust).map(x => x.p);

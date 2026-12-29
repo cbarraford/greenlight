@@ -4295,6 +4295,16 @@ test("landing strip: word of an answer and another question, both held by a pres
   const b = await page.locator("#ahead").boundingBox(); await page.mouse.move(b.x + 5, b.y + 5); await page.mouse.down(); await page.evaluate(() => mc.answered({name: "ws-a", ok: true})); await bells(page, q); await page.mouse.up(); await page.waitForTimeout(50);
   assert.deepEqual(await fsOps(page), []); await redis(page, q); await pingSaid(page, q, "sent"); assert.deepEqual((await fsOps(page)).sort(), ["on ws-a", "on ws-b"]);
 });
+const otherRepo = (n, st) => ({...puck(n, "Z", st), path: `/w/other/${n}`, repo: "other", project: "x/other"});  // same name, another repo's
+test("landing strip: one that left the board isn't sent as another repo's workspace of the same name: R on its page, a sheet closed, a click", async page => {
+  const other = otherRepo("ws-b", "working");
+  await upTo(page, 2, threeWs.slice(0, 2)); await page.evaluate(() => openPage("ws-b")); await upTo(page, 3, [threeWs[0], other]); await page.evaluate(() => runwayFor("ws-b")); assert.deepEqual(await fsOps(page), [], "R on its page");
+  await page.evaluate(() => closePage()); await upTo(page, 4, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox");
+  let b = await page.locator(".sheet .shd button[aria-label='Close']").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down(); await upTo(page, 5, [puck("ws-a", "A", "waiting"), otherRepo("ws-b", "waiting")]); await page.mouse.up(); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), [], "a sheet closed");
+  await upTo(page, 6, threeWs.slice(0, 2)); await page.waitForTimeout(500); b = await page.locator("#main .cell[data-name='ws-b']").boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.keyboard.down("Meta"); await page.mouse.down(); await upTo(page, 7, [threeWs[0], other]); await page.mouse.up(); await page.keyboard.up("Meta"); await page.waitForTimeout(50);
+  assert.deepEqual(await fsOps(page), [], "a click"); assert.match(await page.locator(".toast").innerText(), /left the board/);
+});
 for (const [what, asks] of [["Greenlight's question", null], ["a trust prompt", trustOn(puck("ws-b", "B", "waiting"))], ["its agent's question", puck("ws-b", "B", "waiting")]])
   test(`landing strip: closing one's sheet by a click doesn't send another past what came during it: ${what}`, async page => {
     await upTo(page, 2, [puck("ws-a", "A", "waiting"), threeWs[1]]); await tell(page, "send ws-a ws-b"); await page.waitForSelector(".sheet .abox");
