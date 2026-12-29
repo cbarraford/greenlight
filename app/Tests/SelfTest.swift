@@ -8,18 +8,32 @@ import UserNotifications
 // MARK: test runners (--unittest, --selftest)
 
 extension Core {
-    /// A ping its host then says can't wait (scripts/attention.py): the only kind that notifies. `ping` alone waits in silence.
-    func asks(_ line: String, from h: String = host, why: String = "blocking", stuck: Int = 2) {
-        guard var j = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], let text = j["text"] as? String else { return ping(line, from: h) }
-        let rec = j["record"] as? String ?? "rec:\(text)"
-        j["record"] = rec
-        for o in [j, ["interrupt": rec, "why": why, "stuck": stuck]] {
-            if let d = try? JSONSerialization.data(withJSONObject: o) { ping(String(decoding: d, as: UTF8.self), from: h) }
+    /// Pings sent through `asks` and `budgeted` that notified by themselves: unitTest() fails if there is one.
+    static var notifiedUnmarked: [String] = []
+    /// `ping`, which must not notify: its host hasn't said it can't wait. A newer wording of a question that already interrupted you may
+    /// take that one's place in Notification Center, without a pop-up or sound (`passive`).
+    private func pingInSilence(_ line: String, from h: String = host) {
+        let before = lastBanner
+        lastBanner = nil
+        ping(line, from: h)
+        if let b = lastBanner {
+            let marked = questions.contains { $0.id.uuidString == b["questionID"] as? String && $0.interrupt != nil }
+            if !marked || b["passive"] as? Bool != true { Core.notifiedUnmarked.append(line) }
         }
+        if lastBanner == nil { lastBanner = before }
+    }
+    /// A ping its host then says can't wait (scripts/attention.py): the only kind that notifies. `ping` alone waits in silence, checked here for each.
+    func asks(_ line: String, from h: String = host, why: String = "blocking", stuck: Int = 2) {
+        guard var j = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any], let words = j["text"] as? String else { return ping(line, from: h) }
+        let rec = j["record"] as? String ?? "rec:\(words)"
+        j["record"] = rec
+        func text(_ o: [String: Any]) -> String { (try? JSONSerialization.data(withJSONObject: o)).map { String(decoding: $0, as: UTF8.self) } ?? "" }
+        pingInSilence(text(j), from: h)
+        ping(text(["interrupt": rec, "why": why, "stuck": stuck]), from: h)
     }
     /// A ping, then `notify` spending the daily budget on it. No ping spends it any more; `notify` keeps the budget until its settings go.
     func budgeted(_ line: String) {
-        ping(line)
+        pingInSilence(line)
         guard let q = waiting.last else { return }
         notify(title: name, body: q.text, subtitle: nil, id: q.key ?? "question:\(q.text)", questionID: q.id, delivery: q.deliveryPolicy,
                pingKind: q.kind ?? "other", ts: q.ts, budget: q.budgetExempt != true, workspaces: q.targetWorkspaces, pingHost: askedOn(q))
@@ -160,6 +174,8 @@ func unitTest() {
     for suite in plan.selected {
         suite.run()
     }
+    check("interrupt: none of the questions asked through `asks` or `budgeted` notified before its host said it can't wait (\(Core.notifiedUnmarked.first ?? "-"))",
+          Core.notifiedUnmarked.isEmpty)
     if let c = sharedCoreInstance {
         try? FileManager.default.removeItem(at: c.transcriptFile)
         try? FileManager.default.removeItem(at: c.questionsURL)

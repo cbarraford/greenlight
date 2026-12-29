@@ -2667,7 +2667,8 @@ final class Core: ObservableObject {
                 questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
                 heldBanners.removeAll { $0.questionID == questions[i].id }
             }
-            logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery, away: false, workspaces: questions[i].targetWorkspaces, pingHost: askedOn(questions[i])) ?? "silent", reply: session == 0)  // a desk/board/quiet/project/away repeat never had a banner to replace
+            let told = questions[i].interrupt != nil  // its host interrupted you for it: the repeat's banner is already up, or held
+            logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery, away: told, workspaces: questions[i].targetWorkspaces, pingHost: askedOn(questions[i])) ?? (told ? "replaced" : "silent"), reply: session == 0)  // a desk/board/quiet/project/away repeat never had a banner to replace
             return
         }
         let sameOpen: (Question) -> Bool = { q in

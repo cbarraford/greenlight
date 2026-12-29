@@ -38,28 +38,36 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     // Quiet banner logs shown: false, why: quiet, with no text or workspace name
     let base = readDiagEvents().count
     ud.set(true, forKey: "quiet")
-    mainC.asks(#"{"ts": 1796000000, "text": "secret-ws: approve merge?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000000, "text": "secret-ws: approve merge?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
     let quietEvs = Array(readDiagEvents().dropFirst(base)).filter { $0["kind"] as? String == "notify" }
     let quietJSON = (try? JSONSerialization.data(withJSONObject: quietEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     check("notify diag: Quiet banner logs shown=false, why=quiet, ping_kind=agent-stuck, reply=true with no text/ws leak",
-          quietEvs.count == 2 && quietEvs.allSatisfy { $0["why"] as? String == "quiet" && $0["shown"] as? Bool == false }  // the ping's, then its interrupt's
+          quietEvs.count == 1
           && quietEvs[0]["ping_kind"] as? String == "agent-stuck"
           && quietEvs[0]["shown"] as? Bool == false
           && quietEvs[0]["why"] as? String == "quiet"
           && quietEvs[0]["reply"] as? Bool == true
           && !quietJSON.contains("secret-ws") && !quietJSON.contains("approve merge"))
+    let afterQuietPing = readDiagEvents().count
+    mainC.asks(#"{"ts": 1796000005, "text": "quiet-ws: can't wait?\nOptions: yes | no", "key": "quiet-ws", "ping_kind": "agent-stuck"}"#)
+    let quietAsk = Array(readDiagEvents().dropFirst(afterQuietPing)).filter { $0["kind"] as? String == "notify" }
+    check("notify diag: under Quiet a question its host says can't wait shows nothing either: the ping, then its interrupt, log why=quiet",
+          quietAsk.map { $0["why"] as? String ?? "" } == ["quiet", "quiet"] && quietAsk.allSatisfy { $0["shown"] as? Bool == false })
 
-    // Quiet off: first shown banner logs why=shown (Quiet one never posted), duplicate logs shown=false/why=replaced,
+    // Quiet off: a question is silent until its host says it can't wait. From there on as before: first shown banner logs why=shown (Quiet one never posted), duplicate logs shown=false/why=replaced,
     // updated ping on active banner logs shown=true/why=replaced
     ud.set(false, forKey: "quiet")
     let afterQuiet = readDiagEvents().count
-    mainC.asks(#"{"ts": 1796000010, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-flow", "ping_kind": "agent-stuck"}"#)
-    mainC.ping(#"{"ts": 1796000015, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-flow", "ping_kind": "agent-stuck"}"#)
-    mainC.ping(#"{"ts": 1796000020, "text": "secret-ws: updated prompt?\nOptions: go | stop", "key": "secret-flow", "ping_kind": "agent-stuck"}"#)
+    mainC.asks(#"{"ts": 1796000010, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000015, "text": "secret-ws: approve merge now?\nOptions: yes | no", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
+    mainC.ping(#"{"ts": 1796000020, "text": "secret-ws: updated prompt?\nOptions: go | stop", "key": "secret-ws", "ping_kind": "agent-stuck"}"#)
     let flow = Array(readDiagEvents().dropFirst(afterQuiet)).filter { $0["kind"] as? String == "notify" }
-    check("notify diag: silent until its interrupt shows it -> duplicate silent -> a newer ask takes the shown banner's place",
-          flow.map { $0["why"] as? String ?? "" } == ["silent", "shown", "silent", "replaced"]
-          && flow.map { $0["shown"] as? Bool ?? false } == [false, true, false, true])
+    check("notify diag: silent -> shown once, by its interrupt -> duplicate suppressed (replaced) -> active banner replaced",
+          flow.count == 4
+          && flow[0]["shown"] as? Bool == false && flow[0]["why"] as? String == "silent"
+          && flow[1]["shown"] as? Bool == true && flow[1]["why"] as? String == "shown"
+          && flow[2]["shown"] as? Bool == false && flow[2]["why"] as? String == "replaced"
+          && flow[3]["shown"] as? Bool == true && flow[3]["why"] as? String == "replaced")
 
     // Explicit suppression reasons (policy_desk, policy_board, away, budget)
     let afterFlow = readDiagEvents().count
@@ -77,13 +85,13 @@ func runNotifyDiagUnitTests(check: (String, Bool) -> Void) {
     mainC.ping(#"{"ts": 1796000030, "text": "desk-ws: verdict?\nOptions: ok | hold", "key": "desk-ws", "kind": "deploy_secret_corp", "ping_kind": "custom", "delivery": "desk"}"#)
     mainC.ping(#"{"ts": 1796000031, "text": "board-ws: note?\nOptions: ok | hold", "key": "board-ws", "kind": "review-verdict", "ping_kind": "review-verdict", "delivery": "board"}"#)
     mainC.ping(#"{"ts": 1796000031, "text": "board-ws: note?\nOptions: ok | hold", "key": "board-ws", "kind": "review-verdict", "ping_kind": "review-verdict", "delivery": "board"}"#)  // a repeat: still policy_board, not replaced
-    mainC.ping(#"{"ts": 1796000032, "text": "raw-ws: legacy?\nOptions: ok | hold", "key": "raw-ws", "kind": "deploy_secret_corp"}"#)
+    mainC.asks(#"{"ts": 1796000032, "text": "raw-ws: legacy?\nOptions: ok | hold", "key": "raw-ws", "kind": "deploy_secret_corp"}"#)
     let polEvs = Array(readDiagEvents().dropFirst(afterSup)).filter { $0["kind"] as? String == "notify" }
     let polJSON = (try? JSONSerialization.data(withJSONObject: polEvs)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     check("notify diag: desk/board delivery log policy_desk/policy_board; ping_kind from the outbox's sanitized field only",
-          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "policy_board", "silent"]
-          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, false, false]
-          && polEvs.map { $0["ping_kind"] as? String ?? "" } == ["custom", "review-verdict", "review-verdict", "other"]
+          polEvs.map { $0["why"] as? String ?? "" } == ["policy_desk", "policy_board", "policy_board", "silent", "shown"]  // the last ping, then its interrupt
+          && polEvs.map { $0["shown"] as? Bool ?? true } == [false, false, false, false, true]
+          && polEvs.map { $0["ping_kind"] as? String ?? "" } == ["custom", "review-verdict", "review-verdict", "other", "other"]
           && !polJSON.contains("deploy_secret_corp"))
 
     // ping_open: banner, glance, queue, first-open deduplication, and non-Question terminal banner

@@ -140,7 +140,8 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
           c.lastBanner == nil && diagNotify(since: mark) == ["silent", "away"] && c.waiting.count == 1 && c.waiting[0].awayHeldAt == at(4) && c.unread == 1)
     mark = diagCount()
     c.ping(#"{"text": "ws-a: merge held?\nOptions: merge | hold", "key": "ws-a", "ws": ["ws-a"], "ping_kind": "merge-held"}"#)
-    check("away: its repeat is silent and stays one question, still held", c.lastBanner == nil && diagNotify(since: mark) == ["silent"] && c.waiting[0].awayHeldAt == at(4) && c.waiting.count == 1)
+    check("away: its repeat logs away (not replaced) and stays one question", c.lastBanner == nil && diagNotify(since: mark) == ["away"] && c.waiting.count == 1)
+    check("away: and it's still held", c.waiting.first?.awayHeldAt == at(4))
     c.asks(#"{"text": "nightly crashed?\nOptions: retry | wait", "key": "@automation-failed", "ping_kind": "automation-failed"}"#)
     check("away: an always-interrupt kind (crashed automation) still banners at 04:00",
           c.lastBanner?["text"] as? String == "nightly crashed?" && c.lastBanner?["pingKind"] as? String == "automation-failed")
