@@ -56,6 +56,10 @@ def _turn_full_path(chat_dir: str, tid: str) -> str:
     return os.path.join(chat_dir, TURNS, tid + ".full")
 
 
+def _turn_stopped_path(chat_dir: str, tid: str) -> str:
+    return os.path.join(chat_dir, TURNS, tid + ".stopped")  # phone_chief.stop's mark
+
+
 def _read_turn_err(chat_dir: str, tid: str) -> str:
     path = _turn_err_path(chat_dir, tid)
     try:
@@ -114,7 +118,7 @@ def _prune_old_turns(chat_dir: str) -> None:
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
             if TURN_ID.fullmatch(tid) and now - os.path.getmtime(log) > TURN_KEEP and not _runner_alive(chat_dir, tid):
-                for f in (*_turn_paths(chat_dir, tid), _turn_err_path(chat_dir, tid), _turn_full_path(chat_dir, tid)):
+                for f in (*_turn_paths(chat_dir, tid), _turn_err_path(chat_dir, tid), _turn_full_path(chat_dir, tid), _turn_stopped_path(chat_dir, tid)):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
 

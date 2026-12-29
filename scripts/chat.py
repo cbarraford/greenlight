@@ -3332,7 +3332,7 @@ def prune_turns(everything=False, now=None, keep=""):
         tid = os.path.basename(log)[:-6]
         with contextlib.suppress(OSError):
             if tid != keep and TURN_ID.fullmatch(tid) and (everything or now - os.path.getmtime(log) > TURN_KEEP) and not runner_alive(tid):
-                for f in (*turn_paths(tid), turn_err_path(tid), turn_full_path(tid)):
+                for f in (*turn_paths(tid), turn_err_path(tid), turn_full_path(tid), _cc_fast._turn_stopped_path(DIR, tid)):
                     with contextlib.suppress(FileNotFoundError):
                         os.remove(f)
                 gone.append(tid)
