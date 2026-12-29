@@ -442,7 +442,7 @@ def test_a_long_iphone_suite_leaves_the_cpu_slot_free(isolated_env, tmp_path, mo
     with mock.patch.object(tryout, "_run_gate_batch", batch):
         b = tryout.exec_local(tmp_path, tmp_path / "out", ["typecheck", "test-ios"], "ios", locks, min_free_gb=0, split_pools=True)
     assert b["ok"] and pools == {"typecheck": ["cpu"], "test-ios": ["ios"]}
-    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool: pool):
+    with mock.patch.object(tryout, "select_remote_host", side_effect=lambda _h, _c, pool, **_k: pool):
         def pick(gates):
             return tryout._pick_run_host("", {"host": "a"}, {"hosts": ["a", "b"]}, None, gates, False, False)
         assert [pick(["test-ios"]), pick(["typecheck", "test-ios"]), pick(["test-ios", "test-ui"])] == ["ios", "ios", "gui"]
