@@ -188,18 +188,7 @@ private struct Talk: View {
                 HStack(spacing: DS.Space.s8) { name; Spacer(minLength: 0); actions }
                 VStack(alignment: .leading, spacing: DS.Space.s8) { name; actions }
             }
-            if store.hosts.count > 1 {
-                Menu {
-                    Picker("Host", selection: $chosen) { ForEach(store.hosts) { Text($0.host.name).tag($0.id.absoluteString) } }
-                } label: {
-                    HStack(spacing: DS.Space.s4) {
-                        Text("On \(host.host.name)").type(DS.TypeRole.titleSm, 400)
-                        Icon("chevron-down", 12)
-                    }
-                    .foregroundStyle(Color.muted).frame(minHeight: 44).contentShape(.rect)
-                }
-                .accessibilityLabel("Host: \(host.host.name)")
-            }
+            if store.hosts.count > 1 { HostMenu(hosts: store.hosts.map(\.host), at: host.host, picked: chosen, chosen: $chosen).equatable() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, DS.Space.s16).padding(.vertical, DS.Space.s8)
@@ -636,5 +625,28 @@ struct Composer: View {
         }
         .padding(DS.Space.s16)
         .background(Color.canvas)
+    }
+}
+
+/// Whose Chief this is. Its own view, drawn again only when the hosts or the choice change: a refresh that redraws an open menu can take the tap that chose a host.
+private struct HostMenu: View, Equatable {
+    let hosts: [Host]
+    let at: Host
+    let picked: String  // what `chosen` says: a binding can't be compared
+    @Binding var chosen: String
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.hosts == b.hosts && a.at == b.at && a.picked == b.picked }
+
+    var body: some View {
+        Menu {
+            Picker("Host", selection: $chosen) { ForEach(hosts) { Text($0.name).tag($0.id.absoluteString) } }
+        } label: {
+            HStack(spacing: DS.Space.s4) {
+                Text("On \(at.name)").type(DS.TypeRole.titleSm, 400)
+                Icon("chevron-down", 12)
+            }
+            .foregroundStyle(Color.muted).frame(minHeight: 44).contentShape(.rect)
+        }
+        .accessibilityLabel("Host: \(at.name)")
     }
 }

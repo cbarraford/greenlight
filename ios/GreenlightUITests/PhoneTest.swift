@@ -103,12 +103,12 @@ extension XCUIElement {
     }
 
     /// The lock asks in every test, and hears yes unless the test says otherwise.
-    private func arguments(poll: Int, _ more: [String]) -> [String] {
+    private func arguments(poll: Double, _ more: [String]) -> [String] {
         (vault.isEmpty ? [] : ["-vault", vault]) + ["-poll", "\(poll)", "-still", "yes"] + more + (more.contains("-lock") ? [] : ["-lock", "yes"])
     }
 
     /// poll: seconds between refreshes. A long one keeps what's on screen while the host moves on.
-    func launch(poll: Int = 1, _ more: String...) {
+    func launch(poll: Double = 1, _ more: String...) {
         app.launchArguments = arguments(poll: poll, more)
         app.launch()
     }
