@@ -38,7 +38,7 @@ OVER = frozenset({"done", "failed"})
 BUSY = {"did": "busy", "why": "Chief is still on your last message."}
 LOST = "This reply stopped before it finished."
 NOT_STARTED = {"did": "failed", "why": "Chief couldn't be started on the host."}
-LISTS = ("messages", "ids", "denied")  # what thread.json holds
+LISTS = ("messages", "ids", "denied", "stopped_untaken")  # what thread.json holds
 OWN = frozenset({"model", "accepted", "took"})  # of a turn, for this module only
 CHAT = Path(__file__).resolve().with_name("chat.py")
 # What Chief writes for the Mac's screen: its marks (StageProtocol.swift reads them there), and a drawing
@@ -70,7 +70,8 @@ def _whole(doc: Any) -> bool:
     def message(m: Any) -> bool:
         return has(m, id=str, kind=str, text=str) and type(m.get("at")) in (int, float) and strings(m, "denied") and (
             "reply" not in m or has(m, turn=str) and reply(m["reply"]))
-    return isinstance(doc, dict) and isinstance(doc.get("messages", []), list) and all(map(message, doc.get("messages", []))) and strings(doc, "ids") and strings(doc, "denied")
+    return (isinstance(doc, dict) and isinstance(doc.get("messages", []), list) and all(map(message, doc.get("messages", [])))
+            and strings(doc, "ids") and strings(doc, "denied") and strings(doc, "stopped_untaken"))
 
 
 def _load(f: Path) -> dict[str, Any]:
@@ -91,6 +92,7 @@ def _forget(doc: dict[str, Any], mid: str) -> None:
     doc["denied"] = [d for m in doc["messages"] if m["id"] == mid for d in m.get("denied", [])] + doc["denied"]
     doc["messages"] = [m for m in doc["messages"] if m["id"] != mid]
     doc["ids"] = [i for i in doc["ids"] if i != mid]
+    doc["stopped_untaken"] = [i for i in doc["stopped_untaken"] if i != mid]
 
 
 def _unspent(doc: dict[str, Any]) -> None:
@@ -342,21 +344,31 @@ def _asking(doc: dict[str, Any]) -> bool:
         return False
 
 
-PairedLock = Callable[[], contextlib.AbstractContextManager[Container[str]]]
+PairedView = Container[str] | tuple[Container[str], Container[str]]
+PairedLock = Callable[[], contextlib.AbstractContextManager[PairedView]]
 
 
 @contextlib.contextmanager
-def _authorized_thread(by: str, paired: PairedLock | None) -> Iterator[tuple[dict[str, Any], bool]]:
-    """Take phone.lock (SH) -> thread.lock (EX), verify `by` is paired, then release phone.lock while holding thread.lock."""
+def _locked_thread(paired: PairedLock | None) -> Iterator[tuple[dict[str, Any], Container[str] | None, Container[str] | None]]:
+    """Take phone.lock (SH) -> thread.lock (EX), snapshot paired sets, release phone.lock while holding thread.lock.
+    Yields (doc, active_ids, known_ids) where active_ids checks callers and known_ids includes historical `was` ids."""
     if paired is None:
         with _thread() as doc:
-            yield doc, True
+            yield doc, None, None
         return
     with contextlib.ExitStack() as thread_stack:
-        with paired() as active:
+        with paired() as val:
             doc = thread_stack.enter_context(_thread())
-            ok = by in active
-        yield doc, ok
+            active, known = val if isinstance(val, tuple) else (val, val)
+        yield doc, active, known
+
+
+def _caller_ok(by: str, active: Container[str] | None) -> bool:
+    return active is None or not by or by in active
+
+
+def _author_revoked(by: str, known: Container[str] | None) -> bool:
+    return known is not None and bool(by) and by not in known
 
 
 def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str | None = None, by: str = "",
@@ -364,10 +376,10 @@ def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str |
     """{"did": "sent"}, also when this very message was sent before; "busy": Chief is still on the last one; "failed": nothing was sent;
     "revoked": `by` was unpaired before Chief could take it. `by`: the phone it's from, when `mid` doesn't start with it."""
     _tidied()
-    with _authorized_thread(by, paired) as (doc, ok):
+    with _locked_thread(paired) as (doc, active, _known):
         if mid in doc["ids"]:
             return {"did": "sent"}
-        if not ok:
+        if active is not None and by not in active:
             return {"did": "revoked"}
         if _running(doc) or kind == "answer" and _asking(doc):
             return dict(BUSY)
@@ -378,10 +390,10 @@ def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", pai
     """Allow or deny what Chief was refused in its reply to `asked`: exactly the calls the phone showed, once, for one more turn."""
     if yes:
         _tidied()
-    with _authorized_thread(by, paired) as (doc, ok):
+    with _locked_thread(paired) as (doc, active, _known):
         if mid in doc["ids"]:
             return {"did": "sent"}
-        if not ok:
+        if not _caller_ok(by, active):
             return {"did": "revoked"}
         m = doc["messages"][-1] if doc["messages"] else {}
         items = [i for i in (m.get("reply") or {}).get("approvals") or [] if not i["held"]]
@@ -481,38 +493,24 @@ def _stop_turn(tid: str) -> bool:
     return _quick("stop")  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
 
 
-@contextlib.contextmanager
-def _stop_thread(by: str, paired: PairedLock | None) -> Iterator[tuple[dict[str, Any], bool, bool]]:
-    """Acquire phone.lock (SH) -> thread.lock (EX) when `paired` is given; yield (doc, caller_ok, worker_paired)."""
-    if paired is None:
-        with _thread() as doc:
-            yield doc, True, True
-        return
-    with contextlib.ExitStack() as thread_stack:
-        with paired() as active:
-            doc = thread_stack.enter_context(_thread())
-            caller_ok = not by or by in active
-            w = _worker(doc)
-            worker_paired = w is None or w in active
-        yield doc, caller_ok, worker_paired
-
-
 def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
     """Stop the last message's reply. `of`: only if that message goes by one of these ids. `only`: just what this phone started."""
-    with _stop_thread(by, paired) as (doc, caller_ok, worker_paired):  # held throughout, or this could stop a turn that started meanwhile
-        if not caller_ok:
+    with _locked_thread(paired) as (doc, active, known):  # held throughout, or this could stop a turn that started meanwhile
+        if not _caller_ok(by, active):
             return {"did": "revoked"}
         if of and (not doc["messages"] or doc["messages"][-1]["id"] not in of):
             return {"did": "stopped"}
-        if only is not None and _worker(doc) != only:
+        w = _worker(doc)
+        if only is not None and w != only:
             return {"did": "stopped"}  # it ended by itself
         if not _quick("stop"):
             return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
+        worker_revoked = _author_revoked(w or "", known)
         for m in doc["messages"][-1:]:
             running = bool(m.get("turn") and not m.get("reply"))
             if running and not _stop_turn(m["turn"]):
                 return {"did": "failed", "why": "Chief couldn't be stopped on the host."}
-            if only is not None or (running and not worker_paired):
+            if only is not None or (running and worker_revoked):
                 m["stopped"] = "revoked"  # untaken answers from a revoked phone reopen instead of closing
             elif running and m.get("stopped") != "revoked":
                 m["stopped"] = True  # relay doesn't try this one again
@@ -522,16 +520,19 @@ def stop(of: tuple[str, ...] = (), *, only: str | None = None, by: str = "", pai
 def clear(*, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
     """Start over. What was sent stays known by its id, but for an answer no model took: relay still has that to hand over."""
     _tidied()
-    with _authorized_thread(by, paired) as (doc, ok):
-        if not ok:
+    with _locked_thread(paired) as (doc, active, known):
+        if not _caller_ok(by, active):
             return {"did": "revoked"}
         if _running(doc):  # its log goes, and with it whether a model has the answer it carries
             return dict(BUSY)
         if not _quick("new"):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:
-            if m["kind"] == "answer" and m.get("stopped") is not True and m.get("reply") and not m["reply"]["took"]:
-                _forget(doc, m["id"])
+            if m["kind"] == "answer" and m.get("reply") and not m["reply"]["took"]:
+                if m.get("stopped") is not True or _author_revoked(str(m.get("by") or ""), known):
+                    _forget(doc, m["id"])
+                elif m["id"] not in doc["stopped_untaken"]:
+                    doc["stopped_untaken"] = [*doc["stopped_untaken"], m["id"]][-KEEP_IDS:]
         doc["messages"], doc["denied"] = [], []
     return {"did": "cleared"}
 
@@ -540,10 +541,13 @@ def clear(*, by: str = "", paired: PairedLock | None = None) -> dict[str, Any]:
 
 def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None) -> bool | None:
     """Whether an answer sent before got to a model. None: not known yet. One that didn't is forgotten, to be sent again."""
-    check_stopped_revoked = False
-    with _thread() as doc:
+    with _locked_thread(paired) as (doc, _active, known):
         m: dict[str, Any] = next((m for m in doc["messages"] if m["id"] == mid), {})
         if not m.get("turn"):
+            if mid in doc["stopped_untaken"] and _author_revoked(by, known):
+                _tries.pop(mid, None)
+                _forget(doc, mid)
+                return False
             return mid in doc["ids"]  # cleared, or cut off as it started: it may have been heard, and is never said twice
         r = m.get("reply") or read_turn(m["turn"])
         if r["state"] == "running":
@@ -551,36 +555,18 @@ def _heard(mid: str, *, by: str = "", paired: PairedLock | None = None) -> bool 
         if r["took"]:
             _tries.pop(mid, None)
             return True
+        if m.get("stopped") == "revoked" or (m.get("stopped") is True and _author_revoked(by, known)):
+            _tries.pop(mid, None)
+            _forget(doc, mid)
+            return False
         if m.get("stopped") is True:
-            if paired is None or not by:
-                _tries.pop(mid, None)
-                return True
-            check_stopped_revoked = True
-        elif m.get("stopped") == "revoked":
             _tries.pop(mid, None)
-            _forget(doc, mid)
-            return False
-        elif time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
+            return True
+        if time.time() - m["at"] < min(ANSWER_RETRY * 2 ** _tries.get(mid, 0), RETRY_MAX):
             return None
-        else:
-            _tries[mid] = _tries.get(mid, 0) + 1
-            _forget(doc, mid)
-            return False
-    if check_stopped_revoked and paired is not None:
-        with _authorized_thread(by, paired) as (doc, ok):
-            m = next((m for m in doc["messages"] if m["id"] == mid), {})
-            if not m.get("turn"):
-                return mid in doc["ids"]
-            r = m.get("reply") or read_turn(m["turn"])
-            if r["state"] == "running":
-                return None
-            if r["took"] or ok:
-                _tries.pop(mid, None)
-                return True
-            _tries.pop(mid, None)
-            _forget(doc, mid)
-            return False
-    return True
+        _tries[mid] = _tries.get(mid, 0) + 1
+        _forget(doc, mid)
+        return False
 
 
 def relay(paired: PairedLock) -> None:
@@ -606,15 +592,12 @@ def relay(paired: PairedLock) -> None:
             if did != "revoked":
                 return
             reopen = True
-    reopened: dict[str, Any] | None = None
     with decisions.book() as recs:
         for x in recs:
             if x["id"] == r["id"] and x.get("answered_ns") == r.get("answered_ns") and x.get("chief"):
                 if reopen:
-                    was_retired = decisions.undo_answer(x)
-                    if was_retired or x.get("via") == "ping":
-                        reopened = dict(x)
+                    if x.get("via") == "ping" and not decisions.emit_revoked_reopen(x):
+                        raise OSError("Couldn't publish revoked reopen")
+                    decisions.undo_answer(x)
                 else:
                     x["chief"] = {"state": "sent"}
-    if reopened is not None:
-        decisions.emit_revoked_reopen(reopened)

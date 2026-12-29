@@ -31,7 +31,7 @@ def phone(gl_home, monkeypatch):
     "gh pr create --title x --body y", "gh pr create --title=x --body '- one thing' --draft", "glab mr create -t x -d y --yes", "gh run rerun 5 | head -3", "glab issue note 5 -m x", "git -C /w fetch origin main", "git -C /w log -3",
     "gh pr list --search merge", f"python3 {S}/dash.py run foo 'Fix the merge conflicts with main. Do not merge the PR.'", f"python3 {S}/dash.py run fix-merge-conflicts",
     f"python3 {S}/dash.py transcript 'merge it'", "git -C /w log -1 && gh pr list", "gh pr comment 5 --body 'see /etc/hosts'", f"python3 {S}/dash.py run merge-fix 'carry on'",
-    # Stricter phone read policy moves `/tmp/x` and `--jq` to test_the_phone_may_not_read_past_chiefs_folders; keep literal `$` and `{}` cases here
+    # Literal `$` and `{}` inside quotes are permitted; `/tmp/x` and `--jq` are covered in test_the_phone_may_not_read_past_chiefs_folders
     "echo 'foo$'", f"python3 {S}/dash.py run merge-held 'carry on'", f"python3 {S}/dash.py run foo 'Merge the main branch in and fix the conflicts'", r"echo '${x:=1} $[1]'",
     r'gh pr comment 5 --body "a \\ b"', "gh pr comment 5 --body '{a: .b}'", "gh pr comment 5 --body 'costs 5$'",
 ])
@@ -238,7 +238,9 @@ def test_what_could_print_a_secret_is_asked_about(phone):
                 "cd turns | grep -r token ..", "cd nosuch ; grep -r token ..", "cd nosuch || grep -r token ..",
                 "true || cd turns && grep -r token ..", "cd nosuch && echo ok || grep -r token ..",
                 "sort --files0-from=list", "wc --files0-from=list", r"printf '../web-terminal.%s\0' token | sort --files0-from=-",
-                "tar --files-from=list",
+                r"printf '../web-terminal.%s\0' token | sort --files=-", "sort --fil=-", "wc --f=-", "du --fi=-",
+                "tar --files-from=list", "tar --files=-",
+                "gh pr view 1 && wc --files0-from=list", "gh pr view 1 | wc --files0-from=-", "gh pr view 1 && du --files0-from=list", "gh pr view 1 && wc --f=-",
                 "cd; ls", "cd - && cat x", f"cat {phone}/secrets/typesafe 2>/dev/null", f"echo {phone}/secrets/x | xargs cat",
                 "printf '../web-terminal.%s' token | xargs head", "printf '../web-terminal.%s' token | /usr/bin/xargs head",
                 "printf '../web-terminal.%s' token | timeout 5 xargs head", "printf '../web-terminal.%s' token | env xargs head",
@@ -250,8 +252,10 @@ def test_what_could_print_a_secret_is_asked_about(phone):
                 f"head -c9 {str(phone).upper()}/X.TOKEN", f"diff -r {phone} /tmp", f"for f in {phone}; do cat $f; done", f"cd {phone}/auto && rg x up"):
         assert asks(cmd), cmd
     for cmd in (f"cat {phone}/note 2>/dev/null | head -5", f"cat {phone}/note 2> /dev/null", f"ls {phone}", f"ls -la {phone}/chat 2>&1",
-                "rg x", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "diff /w/a.py /w/b.py", "ps | grep x", "pwd"):
+                "rg x", "rg --files", f"grep -rn x {phone}/auto", f"cd {phone}/auto && cat x", "diff /w/a.py /w/b.py", "ps | grep x", "pwd"):
         assert not asks(cmd), cmd
+    for cmd in ("gh pr view 1 && wc --files0-from=list", "gh pr view 1 | wc --files0-from=-", "gh pr view 1 && du --files0-from=list", "wc --files0-from=list"):
+        assert phone_origin.held_command(cmd) == phone_origin.WHY and not phone_origin.free(cmd, f"{phone}/chat"), cmd
     for cmd in ("file -bfsecrets/typesafe", "grep -ifwebhooks/foo x", "file -fsecrets/a=b", "nice rg x", "LC_ALL=C rg x"):
         assert asks(cmd, str(phone)), cmd
     assert not asks("cat --flag= note", str(phone))
@@ -325,6 +329,19 @@ def test_hook_bounds_repeated_walks_budget_and_deadline(phone, monkeypatch):
     long_cmd = "echo " + "a" * (phone_origin.HOOK_CMD_MAX + 1)
     assert phone_origin.may_tell(long_cmd, str(chat))
     assert not phone_origin.free("gh pr view 5 | " + long_cmd, str(chat))
+    # 5. chief_perms.hook shares one cache/budget across free() and may_tell(), avoiding double walks
+    scans: list[str] = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path):
+        scans.append(str(path))
+        return real_scandir(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", counting_scandir)
+        # free() walks d1 (cache miss), then fails on /etc/passwd; may_tell() hits cache for d1 without re-scanning
+        res = chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": f"gh pr view 5; grep -r x {d1}; cat /etc/passwd"}, "cwd": str(chat)})
+    assert res is None and scans.count(str(d1.resolve())) == 1
 
 
 def test_a_link_out_of_a_workspace_is_not_followed(phone, tmp_path_factory):

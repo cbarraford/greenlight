@@ -177,7 +177,8 @@ def hook(event):
     tool_input = event.get("tool_input")
     cmd = tool_input.get("command") if isinstance(tool_input, dict) else None
     cwd = str(event.get("cwd") or home())
-    says = "allow" if phone_origin.free(cmd, cwd) else "ask" if phone_origin.may_tell(cmd, cwd) else None
+    limits = phone_origin.walk_limits()
+    says = "allow" if phone_origin.free(cmd, cwd, limits=limits) else "ask" if phone_origin.may_tell(cmd, cwd, limits=limits) else None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": says}} if says else None
 
 

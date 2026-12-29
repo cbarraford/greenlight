@@ -865,17 +865,14 @@ def settle(r, text, via, now=False, *, at=None, enqueue=True):
                 microtick.enqueue(row["path"], "auto_answer" if via in ("auto", "deadline") else "answer", blocking=now, immediate=now)
 
 
-def undo_answer(r: dict[str, Any]) -> bool:
-    """Undo a recorded answer that was never acted on, returning the record to open.
-    Returns True when the answer had already been retired to the outbox."""
-    was_retired = bool(r.get("retired"))
+def undo_answer(r: dict[str, Any]) -> None:
+    """Undo a recorded answer that was never acted on, returning the record to open."""
     r.update(answer=None, answered=None, answer_via=None, choice=None)
     for k in ("answered_ns", "answered_head", "chief", "device", "picked", "retired"):
         r.pop(k, None)
     if r.get("via") == "ping":
         r["attention"] = None
         r["attention_gen"] = _next_attention_gen(r)
-    return was_retired
 
 
 def emit_revoked_reopen(rec: dict[str, Any]) -> bool:
@@ -888,9 +885,18 @@ def emit_revoked_reopen(rec: dict[str, Any]) -> bool:
         "options": list(rec.get("shown") or rec.get("options") or []),
         "ts": int(time.time()),
     }
-    for src, dst in (("key", "key"), ("ws", "ws"), ("delivery", "delivery"), ("kind", "ping_kind"), ("deadline", "deadline")):
-        if rec.get(src):
-            ev[dst] = rec[src]
+    if rec.get("key"):
+        ev["key"] = rec["key"]
+    ws = [str(w["workspace"]) for w in (rec.get("workspaces") or []) if isinstance(w, dict) and w.get("workspace")]
+    if not ws and rec.get("workspace"):
+        ws = [str(rec["workspace"])]
+    if ws:
+        ev["ws"] = ws
+    if raw_kind := rec.get("kind"):
+        kind_slug = slug(str(raw_kind))
+        ev["ping_kind"] = kind_slug if kind_slug in diag.KNOWN_KINDS else "custom"
+    if rec.get("deadline"):
+        ev["deadline"] = rec["deadline"]
     return _emit_outbox(ev)
 
 

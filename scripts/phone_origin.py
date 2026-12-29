@@ -7,6 +7,7 @@ A phone's Chief turn runs with GREENLIGHT_FROM=phone, which its agent and every 
 tmux_server.py drops the variable from the panes it starts, so an agent put to work from the phone is an ordinary agent."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import time
@@ -75,6 +76,12 @@ GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-di
 _GREP_LINKS = re.compile(r"--de|--di|-[^-]*[RSd]")
 _GREP_RECURSIVE = re.compile(r"--rec|-[^-]*r")
 _FILE_LIST_FLAG = re.compile(r"--files(?:0|-from)")
+_FILE_LIST_PREFIXES = {
+    "sort": ("--fil", "--files0-from"),  # --fi is ambiguous with --field-separator
+    "wc": ("--f", "--files0-from"),
+    "du": ("--f", "--files0-from"),
+    "tar": ("--files", "--files-from"),
+}
 SHORT_FLAG_MAX = 64  # cap single-dash prefix scan before failing closed (guards against O(N^2) long-arg DoS)
 HOOK_CMD_MAX = 16_384  # cap hook command length before failing closed
 HOOK_WORDS_MAX = 256  # cap total argv words inspected per hook invocation
@@ -111,37 +118,63 @@ def secret(path: str) -> bool:
     return rel[0] != ".." and (rel[0] in chief_perms.SECRET_DIRS or _secret_name(rel[-1]))
 
 
-def _raise_oserror(err: OSError) -> None:
-    raise err
+@dataclasses.dataclass
+class _WalkLimits:
+    """Shared path cache, entry budget, and monotonic deadline for one hook invocation."""
+    cache: dict[str, bool] = dataclasses.field(default_factory=dict)
+    remaining: int = WALK_BUDGET
+    deadline: float = 0.0
+
+    def expired(self) -> bool:
+        return self.deadline > 0.0 and time.monotonic() >= self.deadline
 
 
-def _entry_is_secret(root: str, name: str) -> bool:
-    p = os.path.join(root, name)
-    return secret(p) if os.path.islink(p) else _secret_name(name)
+def walk_limits() -> _WalkLimits:
+    return _WalkLimits(remaining=WALK_BUDGET, deadline=time.monotonic() + HOOK_DEADLINE_SECS)
 
 
-def _walk_has_secret(real: str, rem: list[int], deadline: float | None) -> bool | None:
+def _is_file_list_flag(cmd_name: str, arg: str) -> bool:
+    """Whether `arg` is a file-list flag (or unambiguous GNU prefix abbreviation) that reads target paths from a file or stdin."""
+    flag = arg.split("=", 1)[0]
+    if _FILE_LIST_FLAG.match(flag):
+        return True
+    if spec := _FILE_LIST_PREFIXES.get(cmd_name):
+        min_prefix, full_flag = spec
+        return flag.startswith(min_prefix) and full_flag.startswith(flag)
+    return False
+
+
+def _walk_has_secret(real: str, limits: _WalkLimits) -> bool | None:
     """Return True/False when the subtree walk completes cleanly, or None when budget/deadline forced fail-closed."""
+    stack = [real]
     try:
-        for root, dirs, files in os.walk(real, followlinks=False, onerror=_raise_oserror):
-            if deadline is not None and time.monotonic() >= deadline:
+        while stack:
+            if limits.expired():
                 return None
-            rem[0] -= len(dirs) + len(files)
-            if rem[0] < 0:
-                return None
-            if any(_entry_is_secret(root, name) for name in (*files, *dirs)):
-                return True
+            with os.scandir(stack.pop()) as it:
+                for entry in it:
+                    if limits.expired():
+                        return None
+                    limits.remaining -= 1
+                    if limits.remaining < 0:
+                        return None
+                    if entry.is_symlink():
+                        if secret(entry.path):
+                            return True
+                    elif _secret_name(entry.name):
+                        return True
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
     except OSError:
         return True  # fail closed on unreadable subtrees inside the state folder
     return False
 
 
-def _has_secret(real: str, *, cache: dict[str, bool] | None = None, budget: list[int] | None = None,
-                deadline: float | None = None) -> bool:
+def _has_secret(real: str, *, limits: _WalkLimits | None = None) -> bool:
     """Whether `real` is an ancestor of the state folder, `diag`, or a folder inside the state folder containing any secret."""
-    if cache is not None and real in cache:
-        return cache[real]
-    if deadline is not None and time.monotonic() >= deadline:
+    if limits is not None and real in limits.cache:
+        return limits.cache[real]
+    if limits is not None and limits.expired():
         return True
     import chief_perms  # noqa: PLC0415
     home_real = os.path.realpath(chief_perms.home())
@@ -156,12 +189,12 @@ def _has_secret(real: str, *, cache: dict[str, bool] | None = None, budget: list
     elif not os.path.isdir(real):
         res = False
     else:
-        walked = _walk_has_secret(real, budget if budget is not None else [WALK_BUDGET], deadline)
+        walked = _walk_has_secret(real, limits if limits is not None else _WalkLimits(remaining=WALK_BUDGET))
         if walked is None:
             return True  # budget or deadline exhausted: fail closed without caching partial walk
         res = walked
-    if cache is not None:
-        cache[real] = res
+    if limits is not None:
+        limits.cache[real] = res
     return res
 
 
@@ -174,8 +207,7 @@ def in_reach(path: str, roots: list[str] | None = None) -> bool:
 
 
 def readable(path: str, deep: bool = False, *, perms: dict[str, list[str]] | None = None,
-             cache: dict[str, bool] | None = None, budget: list[int] | None = None,
-             deadline: float | None = None) -> bool:
+             limits: _WalkLimits | None = None) -> bool:
     """Whether Chief may read this file or folder without asking: one of its own folders, and no secret or other window's workspace.
     Links are followed first. `deep`: everything below it too."""
     import chief_perms  # noqa: PLC0415 - it imports this module
@@ -183,7 +215,7 @@ def readable(path: str, deep: bool = False, *, perms: dict[str, list[str]] | Non
     within = lambda p, r: os.path.commonpath([p, r]) == r
     perms = chief_perms.profile()["permissions"] if perms is None else perms
     kept_out = [os.path.realpath(r) for r in chief_perms.excluded_dirs(perms)]
-    if deep and (any(within(r, real) for r in kept_out) or _has_secret(real, cache=cache, budget=budget, deadline=deadline)):
+    if deep and (any(within(r, real) for r in kept_out) or _has_secret(real, limits=limits)):
         return False
     return in_reach(real, perms["additionalDirectories"]) and not any(within(real, r) for r in kept_out) and not secret(real)
 
@@ -196,8 +228,7 @@ def _plain_segments(text: str) -> tuple[list[tuple[list[str], bool]], list[str]]
 
 
 def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None = None,
-              cache: dict[str, bool] | None = None, budget: list[int] | None = None,
-              deadline: float | None = None) -> bool:
+              limits: _WalkLimits | None = None) -> bool:
     """A command that only prints. The files it names must be ones Chief may read."""
     head, rest = argv[0], argv[1:]
     if head in NO_FILES:
@@ -206,6 +237,8 @@ def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None =
         rest = [a + after if re.fullmatch("-[ABCm]", a) and after.isdecimal() else a for before, a, after in zip(["", *rest], rest, [*rest[1:], ""], strict=False)
                 if not (a.isdecimal() and re.fullmatch("-[ABCm]", before))]
     flags = [a for a in rest if a.startswith("-") and a != "-"]
+    if any(_is_file_list_flag(head, a) for a in flags):
+        return False
     if head not in ("cut", "column") and any("/" in a or ".." in a for a in flags):  # grep -f/a/file, wc --files0-from=/a/file
         return False
     files = [a for a in rest if a not in flags and a != "-"]
@@ -219,7 +252,7 @@ def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None =
         if recursive and (not files or not bare):
             files.append(cwd)
     return all(
-        ".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS, perms=perms, cache=cache, budget=budget, deadline=deadline)
+        ".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS, perms=perms, limits=limits)
         for a in files
     )
 
@@ -248,7 +281,7 @@ def forge_read(argv: list[str]) -> bool:
     return True
 
 
-def free(cmd: object, cwd: str) -> bool:
+def free(cmd: object, cwd: str, *, limits: _WalkLimits | None = None) -> bool:
     """Whether the phone's Chief may run this without a tap (chief_perms.hook): forge reads, and what only prints them."""
     import chief_perms  # noqa: PLC0415
     if not isinstance(cmd, str) or len(cmd) > HOOK_CMD_MAX:
@@ -259,12 +292,12 @@ def free(cmd: object, cwd: str) -> bool:
     parts, _ = parsed
     if sum(len(argv) for argv, _ in parts) > HOOK_WORDS_MAX or not any(argv[0] in FORGE for argv, _ in parts):
         return False
+    if any(_is_file_list_flag(os.path.basename(argv[0]), a) for argv, _ in parts for a in argv[1:]):
+        return False
     perms = chief_perms.profile()["permissions"]
-    cache: dict[str, bool] = {}
-    budget = [WALK_BUDGET]
-    deadline = time.monotonic() + HOOK_DEADLINE_SECS
+    lim = walk_limits() if limits is None else limits
     return all(
-        forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd, perms=perms, cache=cache, budget=budget, deadline=deadline)
+        forge_read(argv) or argv[0] in PLAIN and _plain_ok(argv, cwd, perms=perms, limits=lim)
         for argv, _ in parts
     )
 
@@ -302,6 +335,8 @@ def _follows_links(cmd_name: str, args: list[str], cwd: str) -> bool:
 
 
 def _cd_unsafe(parts: list[tuple[list[str], bool]], ops: list[str]) -> bool:
+    """True when `cd` could fail or run in a pipeline subshell without updating cwd for later commands.
+    Only a single leading `cd <dir> && ...` with no `;` or `||` guarantees later segments run in `<dir>`."""
     moves = [argv for argv, _ in parts if argv[0] == "cd"]
     if not moves:
         return False
@@ -310,7 +345,7 @@ def _cd_unsafe(parts: list[tuple[list[str], bool]], ops: list[str]) -> bool:
     return len(parts) > 1 and (parts[0][0][0] != "cd" or ops[0] != "&&" or any(op in (";", "||") for op in ops))
 
 
-def may_tell(cmd: object, cwd: str) -> bool:
+def may_tell(cmd: object, cwd: str, *, limits: _WalkLimits | None = None) -> bool:
     """Whether a command could print a secret from the state folder. Claude runs what only reads without asking, and its rules see a file's
     name but not a search of the folder it's in. One we can't read plainly might."""
     import chief_perms  # noqa: PLC0415
@@ -325,24 +360,22 @@ def may_tell(cmd: object, cwd: str) -> bool:
     parts, ops = parsed
     if sum(len(argv) for argv, _ in parts) > HOOK_WORDS_MAX or _cd_unsafe(parts, ops):
         return True
-    cache: dict[str, bool] = {}
-    budget = [WALK_BUDGET]
-    deadline = time.monotonic() + HOOK_DEADLINE_SECS
+    lim = walk_limits() if limits is None else limits
     for argv, _ in parts:
         cmd_name = os.path.basename(argv[0])
         if ("=" in argv[0] or cmd_name in PREFIX_WRAPPERS
-                or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:])
-                or any(_FILE_LIST_FLAG.match(a) for a in argv[1:])
-                or _follows_links(cmd_name, argv[1:], cwd)):
-            return True
+                or cmd_name in chief_perms.WRAPPERS and any(os.path.basename(a) == "xargs" for a in argv[1:])):
+            return True  # env assignments, shell keywords, wrappers and stdin-built commands can hide what is read
+        if any(_is_file_list_flag(cmd_name, a) for a in argv[1:]) or _follows_links(cmd_name, argv[1:], cwd):
+            return True  # file-list indirection and link-following can reach secrets from any workspace
         here_too = cmd_name == "rg" or cmd_name in GREPS and any(_GREP_RECURSIVE.match(a) for a in argv[1:])
         for word in (*argv[1:], *(["."] if here_too else [])):
             paths = _word_paths(word)
-            if paths is None or time.monotonic() >= deadline:
+            if paths is None or lim.expired():
                 return True
             for name in paths:
                 real = os.path.realpath(os.path.join(cwd, name))
-                if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real, cache=cache, budget=budget, deadline=deadline):
+                if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real, limits=lim):
                     return True
         if argv[0] == "cd":
             cwd = os.path.realpath(os.path.join(cwd, argv[1]))

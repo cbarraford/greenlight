@@ -188,10 +188,19 @@ def _active_paired_lock() -> Iterator[set[str]]:
 
 
 @contextlib.contextmanager
+def _paired_sets_lock() -> Iterator[tuple[set[str], set[str]]]:
+    """(active_ids, known_ids) under one phone.lock (SH): active checks callers, known includes historical `was` ids."""
+    with _devices() as doc:
+        active = {str(d["id"]) for d in doc["devices"] if not d.get("pending")}
+        known = {str(i) for d in doc["devices"] if not d.get("pending") for i in (d["id"], *d.get("was", []))}
+        yield active, known
+
+
+@contextlib.contextmanager
 def _paired_lock() -> Iterator[set[str]]:
     """Paired phone ids while holding phone.lock (SH), so relay can take thread.lock before releasing it."""
-    with _devices() as doc:
-        yield {str(i) for d in doc["devices"] if not d.get("pending") for i in (d["id"], *d.get("was", []))}
+    with _paired_sets_lock() as (_, known):
+        yield known
 
 
 def _paired() -> set[str]:
@@ -551,9 +560,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif op == "decide":
                 res = phone_chief.decide(mid, str(doc.get("asked") or ""), ids or [], yes is True, by=device, paired=_active_paired_lock)
             elif op == "stop":
-                res = phone_chief.stop((of, f"{device}:{of}") if of else (), by=device, paired=_paired_lock)
+                res = phone_chief.stop((of, f"{device}:{of}") if of else (), by=device, paired=_paired_sets_lock)
             else:
-                res = phone_chief.clear(by=device, paired=_active_paired_lock)
+                res = phone_chief.clear(by=device, paired=_paired_sets_lock)
             sp["did"] = res["did"]
         if res["did"] == "revoked":
             return self._refuse(401, "unpaired", "This phone isn't paired with this host.")

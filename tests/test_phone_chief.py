@@ -797,7 +797,7 @@ def test_relay_reads_pairing_after_loading_decisions(srv, chief):  # noqa: F811
         phone_chief.relay(tracked_paired)
     finally:
         decisions.load = real_load
-    assert order == ["decisions", "paired"]
+    assert order[0] == "decisions" and order[1:] == ["paired", "paired"]
     assert rec_of(q["id"])["answer"] == "Only the lint job"
 
 
@@ -1138,3 +1138,85 @@ def test_direct_send_and_decide_paused_in_tidied_are_refused_after_revoke(srv, c
         m.setattr(phone_chief, "_tidied", revoke2_during_tidied)
         r2 = decide(srv, token2, "approve-paused-1", m_asked["id"], [aid], True)
     assert r2.code == 401 and len(heard(chief)) == before_heard and messages(srv, kept)[-1].get("decided") is None
+
+    # 3. Direct clear paused in _tidied() while revoke runs -> 401 and existing thread preserved
+    token3 = paired(srv, "Lost3")
+    dev3 = device_of(token3)
+    before_msgs = messages(srv, kept)
+
+    def revoke3_during_tidied():
+        real_tidied()
+        assert phone_api.main(["revoke", dev3]) == 0
+
+    with monkeypatch.context() as m:
+        m.setattr(phone_chief, "_tidied", revoke3_during_tidied)
+        r3 = call(srv, "POST", "/v1/chief/clear", {}, token=token3)
+    assert r3.code == 401 and messages(srv, kept) == before_msgs
+
+
+def test_revoked_reopen_sanitizes_custom_kind_populates_ws_and_retries_outbox_failure(srv, chief, home, monkeypatch):  # noqa: F811
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    with decisions.book() as recs:
+        recs[0]["workspaces"] = [{"workspace": "ws-alpha"}]
+    assert send(srv, lost, listed(srv, lost)[0], "Only the lint job").code == 200
+    # Simulate a custom lifecycle step kind on the waiting record to verify emit_revoked_reopen never leaks it
+    with decisions.book() as recs:
+        orig_kind = recs[0]["kind"]
+        recs[0]["kind"] = "acme-canary-signoff"
+    phone_api.revoke(device_of(lost))
+    # 1. Outbox append failure keeps chief.state == "waiting" so relay retries cleanly
+    with monkeypatch.context() as m:
+        m.setattr(decisions, "_emit_outbox", lambda _ev: False)
+        with pytest.raises(OSError, match="revoked reopen"):
+            phone_chief.relay(phone_api._paired_lock)
+    assert rec_of(q["id"])["chief"] == {"state": "waiting"} and rec_of(q["id"])["answer"] == "Only the lint job"
+    # 2. Recovery emits reopen inside decisions.book() with sanitized ping_kind="custom", ws=["ws-alpha"], no delivery
+    lock_held_at_emit: list[bool] = []
+    real_emit = decisions._emit_outbox
+
+    def checked_emit(ev):
+        import fcntl
+        with open(home / "decisions.lock", "a+") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lf, fcntl.LOCK_UN)
+                lock_held_at_emit.append(False)
+            except BlockingIOError:
+                lock_held_at_emit.append(True)
+        return real_emit(ev)
+
+    with monkeypatch.context() as m:
+        m.setattr(decisions, "_emit_outbox", checked_emit)
+        phone_chief.relay(phone_api._paired_lock)
+    assert lock_held_at_emit == [True]
+    box = [json.loads(line) for line in (home / "outbox.jsonl").read_text().splitlines()]
+    reopens = [e for e in box if e.get("record") == q["id"] and "reopen" in e]
+    assert len(reopens) == 1
+    assert reopens[0]["ping_kind"] == "custom" and reopens[0]["ws"] == ["ws-alpha"] and "delivery" not in reopens[0]
+    # Restore original phone-allowed kind so the replacement phone answer lands after the reopen event in outbox.jsonl
+    with decisions.book() as recs:
+        recs[0]["kind"] = orig_kind
+    assert send(srv, kept, listed(srv, kept)[0], "Retry cleanly").code == 200
+    box_after = [json.loads(line) for line in (home / "outbox.jsonl").read_text().splitlines()]
+    kinds = [("reopen" if "reopen" in e else "resolve", e.get("answered")) for e in box_after if q["id"] in (e.get("record"), e.get("resolve_record"))]
+    assert kinds == [("resolve", "Only the lint job"), ("reopen", None), ("resolve", "Retry cleanly")]
+
+
+@pytest.mark.parametrize("order", ["stop_revoke_clear", "stop_clear_revoke"])
+def test_stop_revoke_and_clear_in_either_order_still_reopens_untaken_answer(srv, chief, order):  # noqa: F811
+    _stall_before_text(chief)
+    q, lost, kept = ask(), paired(srv, "Lost"), paired(srv, "Kept")
+    send(srv, lost, listed(srv, lost)[0], "please wait")
+    phone_chief.relay(phone_api._paired_lock)
+    settled(srv, kept, "running")
+    assert call(srv, "POST", "/v1/chief/stop", {}, token=kept).code == 200
+    settled(srv, kept, "failed")
+    if order == "stop_revoke_clear":
+        phone_api.revoke(device_of(lost))
+        assert call(srv, "POST", "/v1/chief/clear", {}, token=kept).code == 200
+    else:
+        assert call(srv, "POST", "/v1/chief/clear", {}, token=kept).code == 200
+        phone_api.revoke(device_of(lost))
+    phone_chief.relay(phone_api._paired_lock)
+    rec = rec_of(q["id"])
+    assert rec["answer"] is None and "chief" not in rec
