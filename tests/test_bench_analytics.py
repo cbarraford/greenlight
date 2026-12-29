@@ -1021,3 +1021,41 @@ def test_withdrawals_via_park_prune_and_remove_at(home, monkeypatch):
     events = [json.loads(line) for line in (home / "diag" / "events.jsonl").read_text().splitlines() if line]
     off_results = [e.get("result") for e in events if e.get("kind") == "full_send" and e.get("did") == "off"]
     assert off_results == ["withdrawn", "withdrawn", "removed", "withdrawn"]
+
+
+def test_throughput_uses_trail_coverage_when_shorter_than_window(home, monkeypatch):
+    """60 merges spread over a 6-day retained trail report 10/day for both --since 30d and --since 6d."""
+    app_log = home / "app.jsonl"
+    monkeypatch.setattr(diag, "app_path", lambda: app_log)
+    # An older Mac app log must not stretch backend trail coverage.
+    write(app_log, [ev(25 * DAY, "app_start")])
+    merges = [
+        {"ts": NOW - 6 * DAY + (i * 6 * DAY) / 60, "v": "abc1234", "comp": "fullsend", "pid": 1,
+         "kind": "full_send", "did": "off", "generation_h": diag.h(f"gen-{i}"),
+         "enrolled": NOW - 6 * DAY + (i * 6 * DAY) / 60 - 600,
+         "merged": NOW - 6 * DAY + (i * 6 * DAY) / 60}
+        for i in range(60)
+    ]
+    write(diag.path().with_name("events.jsonl.1"), merges[:20])
+    write(diag.path(), merges[20:] + [{"ts": NOW + DAY, "kind": "orch"}])
+    with diag.path().open("a") as fh:
+        fh.write("not json\n")
+
+    wide = bench.compute(NOW - 30 * DAY, now=NOW)["full_send"]["assignments"]
+    exact = bench.compute(NOW - 6 * DAY, now=NOW)["full_send"]["assignments"]
+    assert wide["merged"] == exact["merged"] == 60
+    assert wide["covered_days"] == exact["covered_days"] == 6.0
+    assert wide["merges_per_day"] == exact["merges_per_day"] == 10.0
+    assert wide["merges_per_hour"] == exact["merges_per_hour"] == round(60 / (6 * 24), 4)
+
+    # When the backend trail extends before --since (even via a non-flow event), use the full requested window.
+    write(diag.path().with_name("events.jsonl.2"), [ev(10 * DAY, "orch", did="tick")])
+    bounded = bench.compute(NOW - 8 * DAY, now=NOW)["full_send"]["assignments"]
+    assert bounded["covered_days"] == 8.0
+    assert bounded["merges_per_day"] == round(60 / 8.0, 3)
+
+    # An empty backend trail reports None even when app.jsonl has events.
+    for suffix in ("", ".1", ".2"):
+        diag.path().with_name(f"events.jsonl{suffix}").unlink(missing_ok=True)
+    empty = bench.compute(NOW - 30 * DAY, now=NOW)["full_send"]["assignments"]
+    assert empty["covered_days"] is None and empty["merges_per_day"] is None and empty["merges_per_hour"] is None

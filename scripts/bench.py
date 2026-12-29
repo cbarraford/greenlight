@@ -537,7 +537,31 @@ def _handoffs(events, now):
     return members, observed, ready, verifies
 
 
-def _assignments(events, after, now):
+_UNSET: Any = object()
+
+
+def _trail_start(now: float | None = None, base: Path | None = None) -> float | None:
+    """Oldest finite event timestamp retained in the backend trail (events.jsonl and its rotated copies)."""
+    base = diag.path() if base is None else base
+    oldest: float | None = None
+    for f in [Path(f"{base}.{i}") for i in range(diag.KEEP, 0, -1)] + [base]:
+        with contextlib.suppress(OSError), open(f, errors="replace") as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError):
+                    r = json.loads(line)
+                    if isinstance(r, dict) and (ts := _num(r.get("ts"))) is not None and (now is None or ts <= now):
+                        oldest = ts if oldest is None or ts < oldest else oldest
+    return oldest
+
+
+def _covered_days(events, after, now, trail_start):
+    if trail_start is _UNSET:
+        trail_start = min((ts for e in events if (ts := _num(e.get("ts"))) is not None and ts <= now), default=None)
+    covered_from = max(after or 0, trail_start) if trail_start is not None else None
+    return (now - covered_from) / 86400 if covered_from is not None and now > covered_from else None
+
+
+def _assignments(events, after, now, trail_start=_UNSET):
     members, observed, ready, verifies = _handoffs(events, now)
     durations, first, waits, ages, retries = [], [], [], [], []
     missing = withdrawn = merged = closed = 0
@@ -563,8 +587,9 @@ def _assignments(events, after, now):
                 waits.append(end - ready[gen])
             if verifies[gen]:
                 retries.append(verifies[gen] - 1)
-    days = (now - after) / 86400 if after and now > after else None
-    return {"merged": merged, "merges_per_day": round(merged / days, 3) if days else None,
+    days = _covered_days(events, after, now, trail_start)
+    return {"merged": merged, "covered_days": round(days, 3) if days else None,
+            "merges_per_day": round(merged / days, 3) if days else None,
             "merges_per_hour": round(merged / (24 * days), 4) if days else None,
             "enrollment_to_merge_secs": _latency(durations), "observed_to_merge_secs": _latency(first),
             "ready_to_merge_secs": _latency(waits), "open_age_secs": _latency(ages),
@@ -605,7 +630,7 @@ def _infrastructure(events, after, now):
             "audit_gate_secs": _spread(audits), "repeated_local_gates": sum(n - 1 for n in gates.values())}
 
 
-def full_send(events, after, now):
+def full_send(events, after, now, *, trail_start=_UNSET):
     """Split the first observed interval at the window boundary. A job can remain unpublished while it waits."""
     seconds: dict[str, float] = {}
     rounds: dict[str, int] = {}
@@ -629,7 +654,7 @@ def full_send(events, after, now):
             rounds[reason] = rounds.get(reason, 0) + 1
         if ws := _tok(e.get("ws_h")):
             ages[ws] = _num(e.get("publication_age"))
-    return {"assignments": _assignments(events, after, now), "fleet": _infrastructure(events, after, now),
+    return {"assignments": _assignments(events, after, now, trail_start=trail_start), "fleet": _infrastructure(events, after, now),
             "workspaces": len(ages), "elapsed_secs": sum(seconds.values()), "seconds": seconds, "unpublished_secs": unpublished,
             "decision_secs": seconds.get("human", 0) + seconds.get("approval", 0),
             "attempts": sum((+attempts).values()), "repeats": sum((+repeats).values()),
@@ -650,7 +675,7 @@ def compute(after, now=None):
             "spend": sp, "scorecard": cards, "steps": steps, "dwell": dwell(events, decisions), "hotspots": hotspots(ds),
             "repeats": repeats(decisions),
             "outcomes": outcomes(after, ds),
-            "full_send": full_send(trail, after, now),
+            "full_send": full_send(trail, after, now, trail_start=_trail_start(now=now)),
             "notes": {"cost": "cost_cents is the harness's own figure, reported by Claude only; other harnesses show tokens, never a price",
                       "n": "every rate and average sits beside its sample count; read a small n as a hint, not a result"}}
 
