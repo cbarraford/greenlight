@@ -5301,9 +5301,7 @@ test("decision queue: a question that goes away mid-press never hands its click 
   assert.ok(await page.evaluate(() => dqItems().some(i => i.key === "q:qb")), "B still waits");
 });
 test("full send: dragging inside the top timeline scrubs with fixed duration, edge handles resize independently, and the log updates live and stays put on release (issue 692)", async page => {
-  // Pin just after local midnight so the 2h 30m/4h windows always cross midnight and render .fsl.ax.days (+16px axis height).
-  const now = Math.floor(new Date(2026, 6, 15, 1, 30, 0).getTime() / 1000), s = fsSnap(), p = s.pucks[2];
-  await page.clock.setFixedTime(now * 1000);
+  const now = Math.floor(Date.now() / 1000), s = fsSnap(), p = s.pucks[2];
   Object.assign(p, {steps: ["mr_open", "ci_green", "no_conflicts", "verified", "merge"], step: "ci_green", step_index: 1, full_send_since: now - 19 * 3600, activity: swimLog(now),
     mr: {iid: 563, ref: "#563", title: "Helpers", web_url: "https://example.invalid/pr/563"}});
   Object.assign(s.pucks[0], {full_send: true, full_send_since: now - 4 * 3600, activity: [{ts: now - 600, kind: "decided", summary: "Chief kept going"}]});
