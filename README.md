@@ -648,6 +648,7 @@ make lint      # ruff, static safety checks, tokens, icons, JS lint, shellcheck
 make test-py   # all Python script and pytest suites
 make test-js   # Playwright Chromium UI & security tests
 make typecheck # Python mypy ratchet + Swift typecheck
+python3 scripts/run_py_tests.py --changed  # only the test files your diff changes or is named after, 4 minutes at most
 ```
 
 ### Prioritize native Mac checks
