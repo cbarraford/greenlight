@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -247,7 +248,10 @@ def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, j
         _save(data)
         if previous:
             _restore_steward(previous, automatic=False)
-    diag.event("full_send", did="on" if on else "off", ws_h=diag.h(name))
+    if previous:
+        _membership_event(previous, "replaced" if on else "withdrawn")
+    if on:
+        _membership_event(cur, "on")
     return cur, True
 
 
@@ -289,7 +293,26 @@ def _restore_steward(entry, *, automatic=True):
             ws_state.save(card)
 
 
-def remove_if_same(path, expected):
+def merge_time(value):
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError, OverflowError, OSError):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo:
+                return stamp.timestamp() * 1000
+    return None
+
+
+def _valid_ms(value):
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _membership_event(entry, outcome, merged_ms=None):
+    diag.event("full_send", did="on" if outcome == "on" else "off", ws_h=diag.h(entry.get("name")),
+               generation_h=diag.h(entry.get("generation") or str(entry.get("since") or "legacy")), enrolled=entry.get("since"), result=outcome,
+               merged=merged_ms / 1000 if _valid_ms(merged_ms) else None)
+
+
+def remove_if_same(path, expected, *, merged_ms=None, closed=False, withdrawn=False, merged=False):
     """Remove only the member captured before a worktree deletion; preserve a replacement at the same path."""
     if not expected:
         return False
@@ -301,7 +324,8 @@ def remove_if_same(path, expected):
         del data["members"][key]
         _save(data)
         _restore_steward(expected)
-    diag.event("full_send", did="off", ws_h=diag.h(expected.get("name")))
+    outcome = "merged" if (merged or _valid_ms(merged_ms)) else "closed" if closed else "withdrawn" if withdrawn else "removed"
+    _membership_event(expected, outcome, merged_ms)
     return True
 
 
@@ -319,7 +343,7 @@ def remove_at(folder):
         if hit is None:
             return entry  # not None once seen: a prune took it out meanwhile, so it was this one that was meant
         entry = hit[1]
-        if remove_if_same(*hit):  # puts Steward back too, only on that workspace's own card
+        if remove_if_same(*hit, withdrawn=True):  # puts Steward back too, only on that workspace's own card
             return entry
     raise ValueError(f"{folder}: its full send entry keeps changing, so it's still on. Try again")
 
@@ -381,8 +405,19 @@ def prune(rows, *, targeted=None):
         if gone:
             for entry in removed:
                 _restore_steward(entry)
+    import greenlight  # noqa: PLC0415
     for k, entry in zip(gone, removed):
-        diag.event("full_send", did="off", ws_h=diag.h(entry.get("name") or k))
+        row = by_path.get(k) or {}
+        same = bool(row) and _same(entry, row.get("id"), _branch(row))
+        mr = (row.get("mr") or {}) if same else {}
+        merged_ms = merge_time(mr.get("merged_at")) if mr.get("state") == "merged" else None
+        if mr.get("state") in ("merged", "closed"):
+            outcome = mr["state"]
+        elif same and greenlight.PARKED_RE.search(row.get("goal") or row.get("comment") or ""):
+            outcome = "withdrawn"
+        else:
+            outcome = "removed"
+        _membership_event(entry, outcome, merged_ms)
     return gone
 
 
@@ -894,7 +929,7 @@ def _integration_method(row):
     return "merge"
 
 
-def integrate(expected, head):
+def integrate(expected, head, *, recovered_base=None):
     """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
@@ -906,11 +941,14 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+            or mr.get("sha") != head or not (mr.get("conflicts") or recovered_base) or not orchestrate.may_push(row)):
         raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)
+    if recovered_base and (oid != recovered_base or method != "merge" or mr.get("conflicts") or peer_hold(row, refresh=True)
+                           or not local_gates._git(path, "merge-tree", "--write-tree", head, oid)):
+        raise ValueError("Recovered target changed or a safe merge is unavailable")
     refs = audit.forge_refs(row["project"], mr["iid"], row["forge"])
     if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
             or not refs or getattr(refs, "closed", False) or refs != (head, target, oid)

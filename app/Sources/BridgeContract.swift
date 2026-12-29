@@ -508,7 +508,6 @@ enum TerminalCommand {
     case copy(text: String)
     case save(state: Any)
     case name(tab: Int, auto: Bool, text: String)
-    case badge(count: Int)
     case file(tid: Int, ws: String, name: String, data: String)
     case port(port: Int, ws: String)
     case untunnel(port: Int, ws: String)
@@ -522,7 +521,7 @@ enum TerminalCommand {
     static let maxProjectFilterCount = 100
 
     static let silentCommands: Set<String> = [
-        "in", "size", "badge", "band", "title", "notify", "ready", "painted",
+        "in", "size", "band", "title", "notify", "ready", "painted",
         "error", "canvasReset", "localName", "trees", "turn", "focusWs",
     ]
 
@@ -648,8 +647,6 @@ enum TerminalCommand {
             return .save(state: state)
         case "name":
             return .name(tab: d.int("tab", default: 0), auto: d.bool("auto"), text: d.string("text") ?? "")
-        case "badge":
-            return .badge(count: max(0, d.int("n", default: 0)))
         case "file":
             guard let data = d.strictString("data", maxLength: maxFileBase64Chars) else { return nil }
             return .file(tid: tid, ws: d.string("ws") ?? "", name: d.string("name") ?? "", data: data)
