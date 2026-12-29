@@ -353,6 +353,8 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
     let plainAskEnd = ended(Run("gate"), "Want me to look at the gate?", questionStatus: "saved")
     let plainAskFreeform = c.lastBanner?["freeform"] as? Bool == true
     let failEnd = ended(Run("ship it"), ok: false, "The host went away.")
+    let failSavedEnd = ended(Run("ship that"), ok: false, "The host went away.", questionStatus: "saved")
+    let failSavedPlain = c.msgs.last?.asksPlainly
     let stuck = Run("list hosts"); stuck.approvals = [Approval(id: "0123456789ad", tool: "Bash", what: "orca host list")]
     let approveEnd = ended(stuck, "I need to run a command.")
     let idleApprove = Run("What to work on next"); idleApprove.checkIn = true
@@ -362,6 +364,7 @@ func runAllClearUntilUnitTests(check: (String, Bool) -> Void) {
           askEnd.banner?.hasPrefix("Which one?") == true && askEnd.title == "\(c.name) asks: pick"
           && plainAskEnd.banner == "Want me to look at the gate?" && plainAskEnd.title == "\(c.name) asks: gate" && plainAskFreeform
           && failEnd.banner != nil && failEnd.title == "Didn't finish: ship it"
+          && failSavedEnd.banner != nil && failSavedEnd.title == "Didn't finish: ship that" && failSavedPlain == false  // a failed turn isn't a question
           && approveEnd.banner != nil && approveEnd.title == "Needs your approval: list hosts"
           && idleApproveEnd.banner != nil && idleApproveEnd.title == "Needs your approval: What to work on next")
     let watchFresh = Run("watch"); watchFresh.watch = true
