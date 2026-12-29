@@ -1059,3 +1059,33 @@ def test_throughput_uses_trail_coverage_when_shorter_than_window(home, monkeypat
         diag.path().with_name(f"events.jsonl{suffix}").unlink(missing_ok=True)
     empty = bench.compute(NOW - 30 * DAY, now=NOW)["full_send"]["assignments"]
     assert empty["covered_days"] is None and empty["merges_per_day"] is None and empty["merges_per_hour"] is None
+
+
+def test_rotated_handoffs_keep_open_ages_without_inventing_first_passes(home, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10)
+    old, _ = fullsend.set_member(str(home), "private-workspace", "old", True)
+    generation = diag.h(old["generation"])
+    diag.event("flow", generation_h=generation, reason="initial")
+    monkeypatch.setattr(time, "time", lambda: 80)
+    with monkeypatch.context() as patch:
+        patch.setattr(diag, "MAX", 1)
+        for _ in range(diag.KEEP + 1):
+            diag.event("sample")
+    assert not any(e.get("generation_h") == generation for e in diag.read())
+    other = str(home / "new")
+    new, _ = fullsend.set_member(other, "new", "new", True)
+    fullsend.set_member(str(home / "pending"), "pending", "pending", True, joining=True)
+    stats = bench.compute(75, now=90)["full_send"]["assignments"]
+    assert stats["open_age_secs"]["n"] == 2
+    assert stats["open_age_secs"]["p90"] == 80
+    for identifier in ("private-workspace", str(home), old["generation"]):
+        assert identifier not in json.dumps(stats)
+    diag.event("flow", generation_h=generation, reason="after_fix")
+    diag.event("flow", generation_h=diag.h(new["generation"]), reason="initial")
+    monkeypatch.setattr(time, "time", lambda: 100)
+    assert fullsend.remove_if_same(str(home), old, merged_ms=95000)
+    assert fullsend.remove_if_same(other, new, merged_ms=95000)
+    stats = bench.compute(75, now=110)["full_send"]["assignments"]
+    assert stats["open_age_secs"]["n"] == 0
+    assert stats["merged"] == 2 and stats["partial_histories"] == 1
+    assert stats["verify_retries"]["n"] == stats["single_verify_merges"] == 1
