@@ -885,7 +885,7 @@ def _integration_method(row):
     return "merge"
 
 
-def integrate(expected, head):
+def integrate(expected, head, *, recovered_base=None):
     """Bring the target into a conflicting branch, keeping both parents where policy allows. Only updates the local PR checkout."""
     import subprocess  # noqa: PLC0415
     import audit  # noqa: PLC0415
@@ -897,11 +897,14 @@ def integrate(expected, head):
     row = audit.row_for(path) or {}
     mr = row.get("mr") or {}
     if (not expected or generation(row) != expected or audit.unread_row(row) or row.get("_mr_inconclusive")
-            or mr.get("sha") != head or not mr.get("conflicts") or not orchestrate.may_push(row)):
+            or mr.get("sha") != head or not (mr.get("conflicts") or recovered_base) or not orchestrate.may_push(row)):
         raise ValueError("Need a current, unheld Full send assignment with a conflict")
     target = mr["target_branch"]
     oid = conflict_target(row)
     method = _integration_method(row)
+    if recovered_base and (oid != recovered_base or method != "merge" or mr.get("conflicts") or peer_hold(row, refresh=True)
+                           or not local_gates._git(path, "merge-tree", "--write-tree", head, oid)):
+        raise ValueError("Recovered target changed or a safe merge is unavailable")
     refs = audit.forge_refs(row["project"], mr["iid"], row["forge"])
     if (not oid or not audit.source_is_origin(row["project"], mr["iid"], row["forge"])
             or not refs or getattr(refs, "closed", False) or refs != (head, target, oid)

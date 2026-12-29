@@ -890,3 +890,140 @@ def test_merge_audit_mr_reason_survives_and_removed_webhook_reasons_drain(gl_hom
     assert by_key[microtick.key(ws)]["reason"] == "mr" and by_key[microtick.key(ws)]["rc"] == 0
     assert by_key[k]["reason"] in ("review", "comment") and by_key[k]["rc"] == 0
     assert not any(e["pending"] for e in microtick.entries())
+
+
+def test_drift_chains_only_when_confirmed(gl_home, tmp_path):
+    row = {"path": _ws(tmp_path)}
+    orchestrate.chain_after(row, "drift", ["left row: waiting"])
+    assert not microtick.entries()
+    orchestrate.chain_after(row, "drift", ["confirmed drift on row (full send)"])
+    assert microtick.entries()[0]["due"] <= time.time()
+
+
+def test_full_send_done_wakes_without_counting_pauses(gl_home, tmp_path, monkeypatch):
+    ws = _ws(tmp_path)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    assert not pane_log.trigger_microtick(ws, "pane_done")
+    fullsend.set_member(ws, "ws", "ws", True)
+    assert not pane_log.trigger_microtick(ws, "pane_waiting")
+    assert pane_log.trigger_microtick(ws, "pane_done")
+    rec = microtick.entries()[0]
+    assert rec["due"] <= time.time() and rec["generation"] == fullsend.generation({"path": ws})
+
+
+def test_push_wakes_only_after_success(gl_home, tmp_path, monkeypatch):
+    import audit
+
+    ws = _ws(tmp_path)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(audit, "origin_push_url", lambda *a: "origin")
+    monkeypatch.setattr(audit, "save", lambda *a, **kw: None)
+    monkeypatch.setattr(audit, "advance_source_tracking", lambda *a: True)
+    args = (ws, {"project": "a/b", "forge": "github"}, {}, False, [], "origin", "", "main", "old", "sha", "branch", False)
+    for code in (1, 0):
+        monkeypatch.setattr(audit, "push_audited", lambda *a, rc=code, **kw: rc)
+        assert audit._execute_push_gate(*args) == code
+        assert len(microtick.entries()) == int(code == 0)
+    rec = microtick.entries()[0]
+    assert rec["due"] <= time.time() and rec["reasons"] == {"mr": 1}
+
+
+def test_prebake_rechecks_inputs_and_consumes_once(gl_home, tmp_path, monkeypatch):
+    ws = _ws(tmp_path)
+    job = {"path": ws, "mr": {"sha": "abc"}, "_fs_generation": ""}
+    path = orchestrate._prebake_path(ws)
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: True)
+    monkeypatch.setattr(orchestrate, "prebake_tryout", lambda job: {"bundle": {"ok": True}})
+    with mock.patch.object(orchestrate, "_start_worker", wraps=orchestrate._start_worker) as spawn, mock.patch.object(orchestrate.subprocess, "Popen"):
+        assert orchestrate._queue_prebake(job)["pending"]
+        assert spawn.call_count == 1
+        with path.open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert json.load(lock) == job
+            assert orchestrate._queue_prebake(job)["pending"] and spawn.call_count == 1
+            orchestrate._run_prebake(job)
+        assert microtick.entries()[0]["due"] <= time.time()
+        assert orchestrate._queue_prebake(job)["bundle"]["ok"]
+        assert orchestrate._queue_prebake(job)["pending"] and spawn.call_count == 2
+        orchestrate._run_prebake(job)
+        assert orchestrate._queue_prebake({**job, "base_sha": "changed"})["pending"] and spawn.call_count == 3
+        orchestrate._run_prebake({**job, "_fs_generation": "withdrawn"})
+        assert not path.with_suffix(".json").exists()
+
+
+def test_ready_only_fuses_current_audited_merge(gl_home, tmp_path, monkeypatch):
+    mr = {"iid": 42, "sha": "abc", "target_branch": "main", "source_branch": "feature", "draft": True}
+    row = {"path": _ws(tmp_path), "project": "a/b", "mr": mr, "name": "ws"}
+    live = {**mr, "draft": False}
+    cmd = [sys.executable, str(greenlight.HERE / "audit.py"), "checked-merge"]
+    nxt = {"step": "merge", "owner": "greenlight", "action": "merge (semantic audit passed)", "cmd": cmd}
+    monkeypatch.setattr(fullsend, "generation", lambda r: "gen")
+    monkeypatch.setattr(greenlight, "mr_details", lambda *a: live)
+    monkeypatch.setattr(greenlight, "evaluate", lambda *a: nxt)
+    monkeypatch.setattr(orchestrate, "plan", lambda *a, **kw: [{"do": "cmd", "cmd": cmd, "generation": "gen"}])
+    with mock.patch.object(orchestrate, "act_one", return_value=["ran merge"]) as act:
+        assert not orchestrate._merge_after_ready(row, "old", [])
+        for field, value in (("sha", "other"), ("target_branch", "new"), ("draft", True)):
+            with mock.patch.dict(live, {field: value}):
+                assert not orchestrate._merge_after_ready(row, "gen", [])
+        with mock.patch.dict(nxt, {"owner": "ci"}):
+            assert not orchestrate._merge_after_ready(row, "gen", [])
+        act.assert_not_called()
+        assert orchestrate._merge_after_ready(row, "gen", []) == ["ran merge"]
+        assert act.call_count == 1 and row["_merged_now"]
+
+
+def test_prebake_worker_rejects_missing_or_moved_evidence(gl_home, git_repo, monkeypatch):
+    import tryout
+
+    repo = git_repo()
+    (repo / ".greenlight-tryout.json").write_text("{}")
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "opt in"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", sha], check=True)
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
+    job = orchestrate._prebake_job(row, tryout.make_plan(repo))
+    bundle = {"ok": True, "sha": sha, "revision_verified": True}
+    monkeypatch.setattr(tryout, "run_tryout", lambda **kw: bundle)
+    with mock.patch.object(orchestrate, "TICK_LOCK_FD", 99), mock.patch.object(orchestrate, "_start_worker") as start:
+        assert orchestrate.prebake_tryout(row) == {"pending": True}
+        assert json.loads(json.dumps(start.call_args.args[1])) == job
+    assert orchestrate.prebake_tryout(job)["bundle"] == bundle
+    for field, value in (("sha", "other"), ("revision_verified", False)):
+        with mock.patch.dict(bundle, {field: value}):
+            assert orchestrate.prebake_tryout(job) is None
+    assert orchestrate.prebake_tryout({**job, "base_sha": "stale"}) is None
+    (repo / "untracked").touch()
+    assert orchestrate.prebake_tryout(job) is None
+
+
+def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypatch):
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    barrier = gl_home / "continue"
+    (repo / "Makefile").write_text(f'lint:\n\t@i=0; while [ "$$i" -lt 200 ]; do test -f "{barrier}" && exit 0; sleep 0.1; i=$$((i+1)); done; exit 1\n')
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "targets"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    (repo / "example.md").write_text("docs\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "docs"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "mr": {"sha": sha, "target_branch": "main"}}
+    (gl_home / "automations.json").write_text(json.dumps({"tick": {"kind": "orchestrator", "enabled": True}}))
+    with (gl_home / "orchestrate.lock").open("w") as tick_lock:
+        fcntl.flock(tick_lock, fcntl.LOCK_EX)
+        monkeypatch.setattr(orchestrate, "TICK_LOCK_FD", tick_lock.fileno())
+        assert orchestrate.prebake_tryout(row) == {"pending": True}
+    with (gl_home / "orchestrate.lock").open("w") as tick_lock:
+        fcntl.flock(tick_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert orchestrate.prebake_tryout(row) == {"pending": True}
+        barrier.touch()
+        deadline = time.monotonic() + 20
+        while not microtick.entries() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert microtick.entries()[0]["reasons"] == {"verify": 1}
+        result = orchestrate.prebake_tryout(row)
+        assert result["pure_docs"] and result["bundle"]["revision_verified"] and result["bundle"]["sha"] == sha

@@ -6718,3 +6718,65 @@ def test_a_verdict_stands_when_its_log_line_cannot_be_written(gl_home: Path, mon
     v = greenlight.verify_status("octo/greenlight", 7, "abc1234567")
     assert v is not None and v["verdict"] == "uncertain"
     assert [(e["comp"], e["err"]) for e in seen if e["kind"] == "dash_error"] == [("verify", "OSError")]
+
+
+def test_recovered_main_updates_clean_branch_through_push_gate(first_conflict, gl_home, monkeypatch):
+    import audit
+    from unittest.mock import patch
+
+    row, git, _ = first_conflict
+    git("checkout", "-q", "main")
+    git("rm", "-q", "shared")
+    git("commit", "-qm", "fix target")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    git("checkout", "-q", "b7")
+    mr = row["mr"]
+    mr.update(conflicts=False, target_oid=git("rev-parse", "main"), pipeline="failed")
+    row["next"].update(step="ci_green", action="Fix CI")
+    (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+    ws_state.observe(row)
+    _conflict_policy(row, monkeypatch)
+    monkeypatch.setattr(audit, "fetch_mr_refs", lambda *a: True)
+    monkeypatch.setattr(orchestrate, "_ci_retry_block", lambda r: "")
+    gen = fullsend.generation(row)
+    action = {"sha": mr["sha"], "recovered_base": mr["target_oid"], "generation": gen}
+    with patch.object(orchestrate.subprocess, "Popen") as spawn:
+        assert orchestrate._update_branch(row, mr["target_oid"], gen)
+        spawn.assert_called_once()
+    assert not orchestrate._update_branch(row, mr["target_oid"], gen)
+    job = json.loads(orchestrate._prebake_path(row["path"]).with_suffix(".update").read_text())
+    with patch.object(audit, "main") as push:
+        with orchestrate._prebake_path(row["path"]).with_suffix(".update").open("r+") as lock, patch.object(audit, "fetch_mr_refs", return_value=False):
+            orchestrate._run_base_update(job, lock)
+        with patch.object(orchestrate.subprocess, "Popen") as retry:
+            assert orchestrate._update_branch(row, mr["target_oid"], gen)
+            retry.assert_not_called()
+            with patch.object(time, "time", return_value=time.time() + 61):
+                assert orchestrate._update_branch(row, mr["target_oid"], gen)
+                retry.assert_called_once()
+            assert not orchestrate._update_branch(row, mr["target_oid"], gen)
+        orchestrate._run_base_update({**job, "generation": "withdrawn"})
+        (gl_home / "last.json").write_text("{")
+        orchestrate._run_base_update(job)
+        (gl_home / "last.json").write_text(json.dumps({"rows": [row]}))
+        with patch.object(orchestrate, "open_question", return_value="hold?"):
+            orchestrate._run_base_update(job)
+        with patch.object(orchestrate, "_deferrals", return_value=({row["id"]: "waiting"}, None)):
+            orchestrate._run_base_update(job)
+        assert git("rev-parse", "HEAD") == mr["sha"]
+        push.assert_not_called()
+        orchestrate._run_base_update(job)
+        push.assert_called_once_with(["gate", "push", "--execute", "--full-send-generation", gen])
+    assert git("rev-parse", "HEAD^1", "HEAD^2").splitlines() == [mr["sha"], mr["target_oid"]]
+    assert orchestrate._resume_base(row, "ws", {**action, "sha": git("rev-parse", "HEAD")}) is None
+    orchestrate._prebake_path(row["path"]).with_suffix(".update").write_text("{")
+    assert not orchestrate._update_branch(row, mr["target_oid"], gen)
+
+
+def test_infrastructure_wait_never_triages_into_a_builder(gl_home, tmp_path, monkeypatch):
+    row = _row(str(tmp_path), step="verified")
+    fullsend.set_member(row["path"], row["name"], row["card"], True, wid=row["id"], branch="b7")
+    row["next"]["owner"] = "me"
+    row["mr"]["verify"] = {"phase": "escalated", "verdict": "uncertain", "unproven": ["infrastructure: no slot"]}
+    monkeypatch.setattr(decide, "batch", lambda *a, **kw: pytest.fail("must not turn missing gate evidence into a builder task"))
+    assert not orchestrate.fullsend_triage([row])

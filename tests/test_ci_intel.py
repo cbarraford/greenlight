@@ -1353,4 +1353,71 @@ ev = (HOME / "diag" / "events.jsonl").read_text() if (HOME / "diag" / "events.js
 assert "octo/app" not in ev and "test_net" not in ev and "alpha" not in ev
 assert '"kind":"ci_fetch"' in ev and '"kind":"ci_intel"' in ev
 assert all("dropped" not in json.loads(line) for line in ev.splitlines() if '"ci_' in line), ev[-500:]
+
+
+# A matching job name with unrelated failure evidence is not a base outage.
+reset()
+different = gh_row("different", gate=False)
+unrelated = gh_forge({"31": TEST_FAIL, "701": FLAKY}, runs=MAIN_RED,
+                     main_jobs=[{"databaseId": 701, "name": "macos-swift", "conclusion": "failure"}])
+ci_intel.phase([different], run=unrelated, now=t_now)
+assert not different["_ci"]["jobs"][0].get("outage")
+assert ci_intel.gate(different, {}, now=t_now) is None
+
+# A push run on main proves an inherited test failure even on the first affected PR.
+reset()
+inherited = gh_row("inherited", gate=False)
+broken = gh_forge({"31": TEST_FAIL, "701": TEST_FAIL}, runs=MAIN_RED,
+                  main_jobs=[{"databaseId": 701, "name": "macos-swift", "conclusion": "failure"}])
+ci_intel.phase([inherited], run=broken, now=t_now)
+held = ci_intel.gate(inherited, {}, now=t_now)
+assert held and held["do"] == "ci_hold" and held["class"] == "base_broken", held
+sibling = gh_row("sibling", sha="a9b8c7d6", gate=False)
+sibling["mr"]["failed_jobs"][0]["url"] = "https://github.com/octo/app/actions/runs/12/job/702"
+broken = gh_forge({"702": TEST_FAIL, "701": TEST_FAIL}, runs=MAIN_RED,
+                  main_jobs=[{"databaseId": 701, "name": "macos-swift", "conclusion": "failure"}])
+ci_intel.phase([inherited, sibling], run=broken, now=t_now + 2)
+auto_answer = [{"key": held["group"], "answered": t_now, "choice": 1, "answer_via": "auto"}]
+with mock.patch.object(ci_intel, "_load_decisions_cached", return_value=auto_answer), \
+        mock.patch.object(orchestrate.fullsend, "is_member", return_value=True), mock.patch.object(greenlight, "ping") as ping:
+    for impacted in [inherited, sibling]:
+        assert ci_intel.gate(impacted, {}, now=t_now + 2)["do"] == "ci_hold"
+        orchestrate._act_ci_hold(impacted, impacted["name"], held, [inherited, sibling])
+    ping.assert_not_called()
+with mock.patch.dict(inherited["_ci"], jobs=[*inherited["_ci"]["jobs"], {"name": "own", "sig": "other", "kind": "test"}]):
+    assert ci_intel.gate(inherited, {}, now=t_now + 2) is None
+# Seeing the same cached red run after a fix neither refetches its log nor advances the last failure time.
+n = len(broken.calls)
+ci_intel.phase([inherited, sibling], run=broken, now=t_now + 120)
+assert len(broken.calls) == n
+passed_at = _dt.datetime.fromtimestamp(t_now + 60, _dt.UTC).isoformat()
+fixed = gh_forge({}, runs=[{"databaseId": 89, "headSha": "fixed", "conclusion": "success"}],
+                 main_jobs=[{"name": "macos-swift", "conclusion": "success", "completedAt": passed_at}])
+ci_intel.phase([inherited, sibling], run=fixed, now=t_now + ci_intel.TARGET_TTL + 5)
+for impacted in [inherited, sibling]:
+    retry = ci_intel.gate({**impacted, "_fs_generation": "one"}, {}, now=t_now + ci_intel.TARGET_TTL + 5)
+    assert retry and retry["do"] == "ci_retry" and retry["recovered_base"] == "fixed", retry
 print("test_ci_intel ok")
+
+# GitLab detects matching log evidence and ignores optional failures in both target reads.
+reset()
+def gl_target(cmd, **kw):
+    url = cmd[2]
+    if url.endswith("/trace"):
+        return TEST_FAIL if "/jobs/101/" in url or "/jobs/201/" in url else FLAKY
+    if "scope[]=failed" in url:
+        return json.dumps([{"name": "unit", "id": 201}, {"name": "flaky", "id": 202, "allow_failure": True}])
+    if "/jobs?" in url:
+        return json.dumps([{"name": "unit", "status": "success", "finished_at": passed_at}])
+    return json.dumps([{"status": gl_status, "id": 7, "sha": "fixed"}])
+
+
+gl_status = "failed"
+gl_row = row("affected")
+ci_intel.phase([gl_row], run=gl_target, now=t_now)
+assert ci_intel.gate(gl_row, {}, now=t_now)["do"] == "ci_hold"
+ci_intel.phase([gl_row], run=gl_target, now=t_now + 2)
+assert all(x["failed"] == {"unit": 201} for x in ci_intel.load()["targets"].values())
+gl_status = "success"
+ci_intel.phase([gl_row], run=gl_target, now=t_now + ci_intel.TARGET_TTL + 5)
+assert ci_intel.gate({**gl_row, "_fs_generation": "handed-off"}, {})["recovered_base"] == "fixed"

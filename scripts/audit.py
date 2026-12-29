@@ -3019,6 +3019,10 @@ def _execute_push_gate(path, row, mr, scoped, refs, destination, tracking_before
               "goal_digest": hashlib.sha256(goal_of(row).encode()).hexdigest(),
               **({"scope_rejudged": rejudged} if rejudged else {}),
               **({"push_rejudged": push_rejudged} if push_rejudged else {})}, action="push")
+        with contextlib.suppress(Exception):
+            import microtick  # noqa: PLC0415
+            if microtick.orchestrator_enabled():
+                microtick.enqueue(str(path), "mr", immediate=True)
     return code
 
 
