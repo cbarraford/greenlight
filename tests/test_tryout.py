@@ -1252,6 +1252,30 @@ def test_run_require_rejects_empty_gates_and_preserves_existing_errors(isolated_
     assert saved_fail["ok"] is False and saved_fail["error"] == fail_out["error"]
 
 
+def test_run_stops_once_its_held_stdin_closes(monkeypatch):
+    import signal
+
+    import tryout
+    held, client = os.pipe()
+    saved = os.dup(0)
+    os.dup2(held, 0)
+    os.close(held)
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_HELD_STDIN", "1")
+    try:
+        with pytest.raises(SystemExit) as e, tryout._unwind_on_kill():
+            tryout._stop_when_client_goes()
+            assert "GREENLIGHT_TRYOUT_HELD_STDIN" not in os.environ, "a gate's own try-out would watch the wrong stdin"
+            assert os.read(0, 1) == b"", "a gate that reads stdin must not wait on the client"
+            time.sleep(0.3)  # still going while the client holds on
+            os.close(client)
+            time.sleep(20)
+            pytest.fail("the run outlived its client")
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+    assert e.value.code == 128 + signal.SIGTERM
+
+
 def test_unwind_on_kill_raises_once_then_restores():
     """Screenshot capture turns SIGTERM into SystemExit (its `finally` stops the app and tmux server `start` left);
     a second signal mid-unwind is ignored, and the old handler is back afterwards."""
