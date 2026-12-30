@@ -12,7 +12,7 @@ DIM_RE = re.compile(r"\x1b\[2m.*?(?=\x1b\[(?:0|22)?m|$)")  # dim text: Claude's 
 BOX_RE = re.compile(r"^[│┃|]\s?|\s?[│┃|]$")  # an input box's side borders (Gemini, opencode)
 CLOSE_RE = re.compile(r"[─━═╰╯]{3,}")  # an input box's bottom rule
 PLACEHOLDER_RE = re.compile(
-    r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"]+"'
+    r'^(?:Type your message(?: or @path/to/file)?|Ask Codex to do anything|Ask anything|Send a message|Try "[^"\n]+"'
     r'|[\w-]+ mode: [^()\n]+ \(shift\+tab to cycle\))$',
     re.I,
 )  # exact known placeholders only; agy's mode hint is grey, not dim
@@ -78,15 +78,93 @@ def wrapped_rest(prev: str, row: str, width: int) -> str:
     return row if cells(prev) >= width else " " + row
 
 
+_WRAPPED_GEMINI_PLACEHOLDER_RE = re.compile(
+    r"^Type(?: |\n)your(?: |\n)message(?:(?: |\n)or(?: |\n)@path/to/file)?$",
+    re.I,
+)
+
+
+def is_placeholder(text: str, *, wrapped_gemini: bool = False) -> bool:
+    """True when `text` is an exact known placeholder (allowing line wraps only for Gemini's `>` composer)."""
+    if PLACEHOLDER_RE.match(text):
+        return True
+    return wrapped_gemini and bool(_WRAPPED_GEMINI_PLACEHOLDER_RE.match(text))
+
+
+_BOX_HLINE_RE = re.compile(r"[─━═╭╮╰╯]{3,}")
+
+
+def _prompt_head(row: str) -> str | None:
+    """Text after the prompt glyph (`❯`, `›`, `>`, or boxed `>`) for a non-menu composer row, else None."""
+    t = row.strip()
+    if not t:
+        return None
+    if t[0] in "❯›>":
+        return None if MENU_ITEM_RE.match(t) or re.match(r"^>\s*\d\.", t) else t[1:].strip()
+    if BOX_RE.search(t):
+        inner = BOX_RE.sub("", t).strip()
+        if inner.startswith(">") and not re.match(r"^>\s*\d\.", inner):
+            return inner[1:].strip()
+    return None
+
+
 def is_empty_prompt(x: str) -> bool:
     """True when `x` is an empty composer prompt row (or holds only a known placeholder)."""
-    t = x.strip()
-    if t in ("┃", "│", "|"):
+    if x.strip() in ("┃", "│", "|"):
         return True
-    if t and t[0] in "❯›>" and (not t[1:].strip() or PLACEHOLDER_RE.match(t[1:].strip())):
-        return True
-    inner = BOX_RE.sub("", t).strip() if BOX_RE.search(t) else ""
-    return bool(inner.startswith(">") and (not inner[1:].strip() or PLACEHOLDER_RE.match(inner[1:].strip())))
+    head = _prompt_head(x)
+    return head is not None and (not head or bool(PLACEHOLDER_RE.match(head)))
+
+
+def empty_prompt_spans(rows: Sequence[str]) -> list[tuple[int, int]]:
+    """Return `(start, end)` inclusive index spans of empty composer prompts (including wrapped placeholders) in `rows`."""
+    spans: list[tuple[int, int]] = []
+    i, n = 0, len(rows)
+    while i < n:
+        if rows[i].strip() in ("┃", "│", "|"):
+            spans.append((i, i))
+            i += 1
+            continue
+        head = _prompt_head(rows[i])
+        if head is None:
+            i += 1
+            continue
+        boxed_start = bool(BOX_RE.search(rows[i].strip()))
+        gemini_start = boxed_start or rows[i].lstrip().startswith(">")
+        parts = [head] if head else []
+        end, j = i, i + 1
+        while j < n:
+            row, rt = rows[j], rows[j].strip()
+            compact = rt.replace(" ", "")
+            if (
+                CLOSE_RE.fullmatch(compact)
+                or _BOX_HLINE_RE.fullmatch(compact)
+                or rt.lower() == "? for shortcuts"
+                or STATUS_BAR_RE.match(row)
+                or TIP_RE.match(row)
+            ):
+                break
+            if not rt or re.fullmatch(r"[│┃|\s]+", rt):
+                j += 1
+                continue
+            rinner = BOX_RE.sub("", rt).strip() if BOX_RE.search(rt) else ""
+            if not boxed_start and rinner.startswith(">"):
+                break
+            if (row[:1].isspace() or rt[:1] in "│┃|") and (rinner or rt):
+                parts.append(rinner or rt)
+                end = j
+                j += 1
+            else:
+                break
+        if not parts:
+            spans.append((i, i))
+            i = j
+        elif is_placeholder("\n".join(parts), wrapped_gemini=gemini_start):
+            spans.append((i, end))
+            i = end + 1
+        else:
+            i = j
+    return spans
 
 
 def prompt_rows(lines: Sequence[object]) -> list[str]:
