@@ -265,6 +265,25 @@ struct ChartStats: Equatable, Sendable {
     }
 }
 
+/// Derived layout parameters for a native bar chart (shared by rendering and tests).
+struct ChartBarLayout: Equatable, Sendable {
+    let multi: Bool
+    let hasNegative: Bool
+    let isStacked: Bool
+    let maxAbs: Double
+}
+
+/// Derived row summary for a native bar chart row (shared by rendering, VoiceOver, and tests).
+struct ChartBarRowSummary: Equatable, Sendable {
+    let label: String
+    let values: [Double?]
+    let knownCount: Int
+    let hasMissing: Bool
+    let stackSum: Double
+    let valueText: String
+    let accessibilityLabel: String
+}
+
 /// An inline interactive chart (`bar`, `line`, or `pie`) parsed from a `stage` chart block.
 struct ChartBlock: Codable, Equatable, Sendable {
     var kind: String // "bar" | "line" | "pie"
@@ -280,6 +299,64 @@ struct ChartBlock: Codable, Equatable, Sendable {
     var evidence: [String?] = []       // per-label observed evidence
     var inferredCauses: [String?] = [] // per-label inferred cause (shown separately from observations)
     var meta: ReplyVisualMeta = ReplyVisualMeta()
+
+    func barLayout() -> ChartBarLayout {
+        let multi = series.count > 1
+        let hasNegative = series.contains { $0.values.contains { ($0 ?? 0) < 0 } }
+        let isStacked = multi && stacked && !hasNegative  // below zero there's nothing to stack on: fall back to grouped bars
+        let maxAbs: Double = {
+            if isStacked {
+                let rowSums = labels.indices.map { j in
+                    series.compactMap { j < $0.values.count ? $0.values[j] : nil }.reduce(0, +)
+                }
+                return max(1e-9, rowSums.max() ?? 1)
+            }
+            return max(1e-9, series.flatMap(\.values).compactMap { $0 }.map(abs).max() ?? 1)
+        }()
+        return ChartBarLayout(multi: multi, hasNegative: hasNegative, isStacked: isStacked, maxAbs: maxAbs)
+    }
+
+    func barRowSummary(at idx: Int, layout: ChartBarLayout? = nil) -> ChartBarRowSummary {
+        let l = layout ?? barLayout()
+        let lbl = idx >= 0 && idx < labels.count ? labels[idx] : ""
+        let rowVals = series.map { idx >= 0 && idx < $0.values.count ? $0.values[idx] : nil }
+        let known = rowVals.compactMap { $0 }
+        let hasMissing = known.count < rowVals.count
+        let sum = known.reduce(0, +)
+        let valueText: String
+        let a11y: String
+        if !l.multi {
+            let v = rowVals.first ?? nil
+            valueText = v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown"
+            a11y = "\(lbl): \(valueText)"
+        } else if l.isStacked {
+            if known.isEmpty {
+                valueText = "Unknown"
+                a11y = "\(lbl): Unknown"
+            } else {
+                let sumStr = formatChartNumber(sum, unit: meta.unit)
+                valueText = hasMissing ? "\(sumStr) + ?" : sumStr
+                a11y = hasMissing ? "\(lbl): \(sumStr) plus Unknown" : "\(lbl): \(sumStr)"
+            }
+        } else {
+            let parts = series.enumerated().map { si, s in
+                let v = si < rowVals.count ? rowVals[si] : nil
+                let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
+                return "\(name) \(v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown")"
+            }
+            valueText = parts.joined(separator: ", ")
+            a11y = "\(lbl): \(valueText)"
+        }
+        return ChartBarRowSummary(
+            label: lbl,
+            values: rowVals,
+            knownCount: known.count,
+            hasMissing: hasMissing,
+            stackSum: sum,
+            valueText: valueText,
+            accessibilityLabel: a11y
+        )
+    }
 
     func stats(seriesIndex: Int = 0) -> ChartStats {
         let vals = series.indices.contains(seriesIndex) ? series[seriesIndex].values : []
@@ -923,7 +1000,7 @@ private func isPipeRow(_ line: String) -> Bool {
 }
 
 private let badStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\b0\s)(?<!\bzero\s)(?<!\bnot\s)(?<![A-Za-z0-9_-])(crashed|ci\s+failed|failed|conflict(?:s|ed|ing)?)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
-private let needsStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\bnot\s)(?<![A-Za-z0-9_-])(needs\s+you|needs\s+me|your\s+move|waiting\s+on\s+you|decisions?|blocked)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
+private let needsStatusRe = try! NSRegularExpression(pattern: #"(?<!\bno\s)(?<!\b0\s)(?<!\bzero\s)(?<!\bnot\s)(?<![A-Za-z0-9_-])(needs\s+you|needs\s+me|your\s+move|waiting\s+on\s+you|decisions?|blocked)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
 private let nowStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)(?<![A-Za-z0-9_-])(working|running|in\s+progress)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
 private let okStatusRe = try! NSRegularExpression(pattern: #"(?<!\bnot\s)(?<![A-Za-z0-9_-])(merged|passed|approved|done|ready)(?![A-Za-z0-9_-])"#, options: [.caseInsensitive])
 

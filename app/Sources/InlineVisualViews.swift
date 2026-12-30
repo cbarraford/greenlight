@@ -576,10 +576,15 @@ struct InlineTableView: View, Looked {
                     .textSelection(.enabled)
             }
             let cells = block.rows[rowIdx]
+            let detailTrimmed = unmark(detail).trimmingCharacters(in: .whitespacesAndNewlines)
             let cellPairs: [(String, String)] = cells.enumerated().compactMap { idx, raw in
                 let val = unmark(raw).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !val.isEmpty else { return nil }
                 let col = idx < block.columns.count ? unmark(block.columns[idx]) : "Column \(idx + 1)"
+                let low = col.lowercased()
+                if let ws, val == ws && (low.contains("workspace") || low == "ws" || low == "name") { return nil }
+                if let rowHost, val == rowHost && low == "host" { return nil }
+                if !detailTrimmed.isEmpty && val == detailTrimmed { return nil }
                 return (col, val)
             }
             if !cellPairs.isEmpty {
@@ -705,49 +710,21 @@ struct InlineChartView: View, Looked {
     }
 
     private func barChartBody(stats: ChartStats) -> some View {
-        let multi = block.series.count > 1
-        let hasNegative = block.series.contains { $0.values.contains { ($0 ?? 0) < 0 } }
-        let isStacked = multi && block.stacked && !hasNegative  // below zero there's nothing to stack on: fall back to grouped bars
-        let maxAbs: Double = {
-            if isStacked {
-                let rowSums = block.labels.indices.map { j in
-                    block.series.compactMap { j < $0.values.count ? $0.values[j] : nil }.reduce(0, +)
-                }
-                return max(1e-9, rowSums.max() ?? 1)
-            }
-            return max(1e-9, block.series.flatMap(\.values).compactMap { $0 }.map(abs).max() ?? 1)
-        }()
+        let layout = block.barLayout()
+        let multi = layout.multi
+        let isStacked = layout.isStacked
+        let maxAbs = layout.maxAbs
         return VStack(alignment: .leading, spacing: DS.Space.s8) {
             seriesLegend
             VStack(alignment: .leading, spacing: DS.Space.s4) {
                 ForEach(Array(block.labels.enumerated()), id: \.offset) { idx, lbl in
                     let selected = uiState.selectedIndex == idx
-                    let rowA11y: String = {
-                        if !multi {
-                            let vals = block.series.first?.values ?? []
-                            let v = idx < vals.count ? vals[idx] : nil
-                            return "\(lbl): \(v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")"
-                        }
-                        if isStacked {
-                            let rowVals = block.series.map { idx < $0.values.count ? $0.values[idx] : nil }
-                            let known = rowVals.compactMap { $0 }
-                            if known.isEmpty { return "\(lbl): Unknown" }
-                            let sumStr = formatChartNumber(known.reduce(0, +), unit: block.meta.unit)
-                            return known.count < rowVals.count ? "\(lbl): \(sumStr) plus Unknown" : "\(lbl): \(sumStr)"
-                        }
-                        let parts = block.series.enumerated().map { si, s in
-                            let v = idx < s.values.count ? s.values[idx] : nil
-                            let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
-                            return "\(name) \(v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")"
-                        }
-                        return "\(lbl): \(parts.joined(separator: ", "))"
-                    }()
+                    let rowSummary = block.barRowSummary(at: idx, layout: layout)
                     Button {
                         uiState.selectedIndex = selected ? nil : idx
                     } label: {
                         if !multi {
-                            let vals = block.series.first?.values ?? []
-                            let primaryVal = idx < vals.count ? vals[idx] : nil
+                            let primaryVal = rowSummary.values.first ?? nil
                             let isPeak = stats.peakIndex == idx && primaryVal != nil
                             HStack(spacing: DS.Space.s8) {
                                 Text(lbl)
@@ -771,7 +748,7 @@ struct InlineChartView: View, Looked {
                                     }
                                 }
                                 .frame(height: DS.Space.s8)
-                                Text(primaryVal.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")
+                                Text(rowSummary.valueText)
                                     .font(ui(primaryVal == nil ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
                                     .foregroundColor(primaryVal == nil ? dim : fg)
                                     .frame(minWidth: 56, alignment: .trailing)
@@ -781,10 +758,8 @@ struct InlineChartView: View, Looked {
                             .background(RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs).fill(selected ? visualSelected : .clear))
                             .contentShape(Rectangle())
                         } else if isStacked {
-                            let rowVals = block.series.map { idx < $0.values.count ? $0.values[idx] : nil }
-                            let known = rowVals.compactMap { $0 }
-                            let hasMissing = known.count < rowVals.count
-                            let rowSum = known.reduce(0, +)
+                            let rowVals = rowSummary.values
+                            let hasMissing = rowSummary.hasMissing
                             HStack(spacing: DS.Space.s8) {
                                 Text(lbl)
                                     .font(ui(DS.TypeRole.body))
@@ -793,7 +768,7 @@ struct InlineChartView: View, Looked {
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 GeometryReader { geo in
-                                    if known.isEmpty {
+                                    if rowSummary.knownCount == 0 {
                                         RoundedRectangle(cornerRadius: mono ? 0 : DS.Radius.xs)
                                             .stroke(line, style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
                                     } else {
@@ -818,9 +793,9 @@ struct InlineChartView: View, Looked {
                                     }
                                 }
                                 .frame(height: DS.Space.s8)
-                                Text(known.isEmpty ? "Unknown" : (hasMissing ? "\(formatChartNumber(rowSum, unit: block.meta.unit)) + ?" : formatChartNumber(rowSum, unit: block.meta.unit)))
-                                    .font(ui(known.isEmpty ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
-                                    .foregroundColor(known.isEmpty ? dim : fg)
+                                Text(rowSummary.valueText)
+                                    .font(ui(rowSummary.knownCount == 0 ? DS.TypeRole.caption : DS.TypeRole.strong).monospacedDigit())
+                                    .foregroundColor(rowSummary.knownCount == 0 ? dim : fg)
                                     .frame(minWidth: 56, alignment: .trailing)
                             }
                             .padding(.horizontal, DS.Space.s8)
@@ -832,7 +807,7 @@ struct InlineChartView: View, Looked {
                             VStack(alignment: .leading, spacing: DS.Space.s2) {
                                 Text(lbl).font(ui(DS.TypeRole.labelSm)).foregroundColor(selected ? fg : sub).lineLimit(1)
                                 ForEach(Array(block.series.enumerated()), id: \.offset) { si, s in
-                                    let v = idx < s.values.count ? s.values[idx] : nil
+                                    let v = si < rowSummary.values.count ? rowSummary.values[si] : nil
                                     HStack(spacing: DS.Space.s8) {
                                         Text(s.name.isEmpty ? "Series \(si + 1)" : s.name)
                                             .font(ui(DS.TypeRole.caption)).foregroundColor(dim)
@@ -866,7 +841,7 @@ struct InlineChartView: View, Looked {
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(rowA11y)
+                    .accessibilityLabel(rowSummary.accessibilityLabel)
                     .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }

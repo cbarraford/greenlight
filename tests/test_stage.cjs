@@ -1266,8 +1266,15 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     { label: "Almost1h", duration_min: 59.7 },
     { label: "Almost1m", duration_min: 0.995 },
     { label: "Exact2h", duration_min: 120 },
-  ] }));
+  ], observed_at: "2025-01-15T17:30:00Z" }));
   assert.deepEqual(await p.locator("#s ol.timeline li time").allTextContents(), ["2h", "1h", "1m", "2h"], "fmtDur rounds before splitting h/m/s");
+  assert.match(await p.textContent("#s .foot"), /Observed Jan 1[456], \d\d:\d\d/, "timeline preserves date for historical observed_at");
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Historical table",
+    columns: ["WS", "State"], rows: [["api", "ok"]], observed_at: "2025-01-15T17:30:00Z" }));
+  assert.match(await p.textContent("#s .foot"), /Observed Jan 1[456], \d\d:\d\d/, "table preserves date for historical observed_at");
+  await p.evaluate(() => stage.spec({ kind: "table", title: "Today table",
+    columns: ["WS", "State"], rows: [["api", "ok"]], observed_at: new Date().toISOString() }));
+  assert.match(await p.textContent("#s .foot"), /^Observed \d\d:\d\d$/, "table uses HH:mm for same-day observed_at");
 
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

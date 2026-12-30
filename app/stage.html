@@ -449,6 +449,14 @@ function wsActs(i, name){
 }
 const head = o => (o.eyebrow ? [$("div", "eyebrow", String(o.eyebrow))] : []).concat([$("h1", null, String(o.title ?? ""))]);
 const str = v => v == null ? "" : String(v), int = v => Math.max(0, Math.round(+v) || 0), arr = v => Array.isArray(v) ? v : [];
+const fmtObs = v => {
+  const s = str(v), d = new Date(s);
+  if (isNaN(d.getTime()) || !/T\d\d:\d\d/.test(s)) return s;
+  const time = d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false});
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay ? time : `${d.toLocaleDateString("en-US", {month: "short", day: "numeric"})}, ${time}`;
+};
 // The native templates: a spec with one of these kinds draws from facts (dwim.py stage fills them from the snapshot, ~150 ms),
 // not prose. Text only: every value goes in as textContent.
 const TEMPLATES = {
@@ -465,7 +473,6 @@ const TEMPLATES = {
       cells.forEach((c, j) => { const td = $("td", null, j === k ? null : c); if (j === k) td.append(wsLink(wsIdx(c), [c], "Open " + c.trim())); tr.append(td) });
       if (tr.className && tr.firstChild) tr.firstChild.prepend(toneGlyph(tr.className)); tb.append(tr) });
     t.append(tb);
-    const fmtObs = v => { const s = str(v); const d = new Date(s); return !isNaN(d.getTime()) && /T\d\d:\d\d/.test(s) ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false}) : s; };
     const notes = [rawRows.length > rows.length && `Showing ${rows.length} of ${rawRows.length} rows`,
       rawCols.length > cols.length && `showing ${cols.length} of ${rawCols.length} columns`,
       o.source && str(o.source), o.observed_at && `Observed ${fmtObs(o.observed_at)}`, o.partial_note && str(o.partial_note)].filter(Boolean);
@@ -482,7 +489,6 @@ const TEMPLATES = {
       const h = Math.floor(tot / 60), rem = tot % 60;
       return rem === 0 ? `${h}h` : `${h}h ${rem}m`;
     };
-    const fmtObs = v => { const s = str(v); const d = new Date(s); return !isNaN(d.getTime()) && /T\d\d:\d\d/.test(s) ? d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false}) : s; };
     const durs = items.map(it => { const d = it.duration_min ?? it.minutes ?? it.duration; return typeof d === "number" && isFinite(d) && d > 0 ? d : null; });
     const knownDurs = durs.filter(d => d !== null), totDur = knownDurs.reduce((a, b) => a + b, 0);
     const peakDur = knownDurs.length ? Math.max(...knownDurs) : -1;

@@ -386,10 +386,67 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         let ctxTiny2 = precChart.followUpContext(labelIndex: 0, sourceId: "m2-c1")
         check("reply-blocks: small values never round to 0 or -0, CSV & follow-up keep raw precision, and sourceId disambiguates replies",
               formatChartNumber(0.04) == "0.04"
-              && formatChartNumber(0.0004) != "0" && !formatChartNumber(-0.0004).hasPrefix("-0\"") && formatChartNumber(-0.0004) != "-0" && formatChartNumber(-0.0004) != "0"
+              && formatChartNumber(0.0004) != "0" && Double(formatChartNumber(-0.0004)) == -0.0004 && formatChartNumber(-0.0004) != "-0" && formatChartNumber(-0.0004) != "0"
               && csv.contains("0.04") && csv.contains("15432") && !csv.contains("15.4k")
               && ctxTiny?.summary.contains("0.04 ms") == true
               && ctxTiny?.id != ctxTiny2?.id)
+
+        // Zero-count decision/blocked phrases stay neutral; positive decision counts still trigger "Needs me"
+        let zeroDecisionMd = """
+        | Workspace | Status |
+        |---|---|
+        | api | 0 decisions pending |
+        | web | zero decisions remaining |
+        | worker | 0 blocked |
+        | core | needs 2 decisions |
+        """
+        if case .table(_, let zdTbl) = parseReplyBlocks(zeroDecisionMd, streaming: false).first {
+            check("reply-blocks: zero decisions and zero blocked do not trigger Needs me while positive counts do",
+                  zdTbl.tone(at: 0) == "" && !zdTbl.rowNeedsUser(0)
+                  && zdTbl.tone(at: 1) == "" && !zdTbl.rowNeedsUser(1)
+                  && zdTbl.tone(at: 2) == "" && !zdTbl.rowNeedsUser(2)
+                  && zdTbl.tone(at: 3) == "needs" && zdTbl.rowNeedsUser(3))
+        } else {
+            check("reply-blocks: zero-decision markdown table parsed", false)
+        }
+
+        // Native bar chart layout & row summary: negative stacked fallback, partial-stack +?, all-unknown, measured zero
+        let negStackedChart = ChartBlock(
+            kind: "bar",
+            labels: ["A", "B"],
+            series: [
+                ChartSeries(name: "In", values: [10, 5], color: nil),
+                ChartSeries(name: "Delta", values: [-3, nil], color: nil),
+            ],
+            stacked: true,
+            meta: ReplyVisualMeta(unit: "ms")
+        )
+        let negLayout = negStackedChart.barLayout()
+        let negRow0 = negStackedChart.barRowSummary(at: 0, layout: negLayout)
+        let negRow1 = negStackedChart.barRowSummary(at: 1, layout: negLayout)
+        check("reply-blocks: negative value in stacked bar chart falls back to grouped layout with per-series accessibility",
+              negLayout.hasNegative && !negLayout.isStacked
+              && negRow0.accessibilityLabel == "A: In 10 ms, Delta -3 ms"
+              && negRow1.accessibilityLabel == "B: In 5 ms, Delta Unknown")
+
+        let partialStackedChart = ChartBlock(
+            kind: "bar",
+            labels: ["Partial", "AllMissing", "Zero"],
+            series: [
+                ChartSeries(name: "A", values: [10, nil, 0], color: nil),
+                ChartSeries(name: "B", values: [nil, nil, 0], color: nil),
+            ],
+            stacked: true
+        )
+        let psLayout = partialStackedChart.barLayout()
+        let psRow0 = partialStackedChart.barRowSummary(at: 0, layout: psLayout)
+        let psRow1 = partialStackedChart.barRowSummary(at: 1, layout: psLayout)
+        let psRow2 = partialStackedChart.barRowSummary(at: 2, layout: psLayout)
+        check("reply-blocks: stacked bar chart distinguishes partial (+ ?), all-unknown (Unknown), and measured zero (0)",
+              psLayout.isStacked && !psLayout.hasNegative
+              && psRow0.hasMissing && psRow0.valueText == "10 + ?" && psRow0.accessibilityLabel == "Partial: 10 plus Unknown"
+              && psRow1.knownCount == 0 && psRow1.valueText == "Unknown" && psRow1.accessibilityLabel == "AllMissing: Unknown"
+              && !psRow2.hasMissing && psRow2.valueText == "0" && psRow2.accessibilityLabel == "Zero: 0")
         check("reply-blocks: csvEscape preserves newlines/CR/CRLF with quoting and neutralizes formulas while keeping negative numbers",
               csvEscape("a\nb") == "\"a\nb\""
               && csvEscape("a\rb") == "\"a\rb\""
@@ -448,7 +505,7 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               core.visualContexts.contains(where: { $0.id == ex1.id }) && core.visualContexts.contains(where: { $0.id == ex2.id })
               && sentPayloads.contains(where: { $0.contains("first") && $0.contains("[End attached visual context]") }))
 
-        // Voice spoken() captures and clears attached visual context chips
+        // Voice spoken() captures and clears attached visual context chips (both immediate and queued while reading > 0)
         core.run = nil; core.queue = []; core.visualContexts = [ex2]
         let beforeSpokenCount = sentPayloads.count
         core.spoken("why is this blocked?")
@@ -458,17 +515,32 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
               && sentPayloads.last?.contains("why is this blocked?") == true
               && sentPayloads.last?.contains("[End attached visual context]") == true)
 
-        // stageAct(.open, host:) forwards matched puck's host and path to openPageTarget
+        core.run = nil; core.queue = []; core.visualContexts = [ex1]; core.reading = 1
+        let beforeDelayedSpoken = sentPayloads.count
+        core.spoken("queued while reading")
+        core.attachVisualContext(ex2)  // later selection must stay in composer, not bleed into the waiting spoken turn
+        let queuedCapturedOnlyEx1 = core.queue.count == 1 && core.queue[0].visualContexts == [ex1] && core.visualContexts == [ex2]
+        core.reading = 0
+        core.next()
+        check("reply-blocks: spoken() waiting on file read snapshots visualContexts at queue time and preserves later chips",
+              queuedCapturedOnlyEx1
+              && core.visualContexts == [ex2]
+              && sentPayloads.count > beforeDelayedSpoken
+              && sentPayloads.last?.contains("queued while reading") == true
+              && sentPayloads.last?.contains(String(repeating: "a", count: 50) + "1") == true
+              && sentPayloads.last?.contains(String(repeating: "a", count: 50) + "2") == false)
+
+        // stageAct(.open, host:) matches production _runHost even when workspace name and path are identical across hosts
         core.pucks = [
-            ["name": "api", "host": "mini", "path": "/w/mini/api"],
-            ["name": "api", "host": "mgmt", "path": "/w/mgmt/api"],
+            ["name": "api", "_runHost": "mini", "host": "local", "path": "/work/api"],
+            ["name": "api", "_runHost": "mgmt", "host": "local", "path": "/work/api"],
         ]
         var openedName: String? = nil
         var openedTarget: [String: Any]? = nil
         core.openPageTarget = { name, target in openedName = name; openedTarget = target }
         core.stageAct(.open, "api", host: "mgmt")
-        check("reply-blocks: stageAct(.open, host:) forwards matched host and path to openPageTarget",
-              openedName == "api" && (openedTarget?["host"] as? String) == "mgmt" && (openedTarget?["path"] as? String) == "/w/mgmt/api")
+        check("reply-blocks: stageAct(.open, host:) forwards _runHost and path to openPageTarget for identical workspaces across hosts",
+              openedName == "api" && (openedTarget?["host"] as? String) == "mgmt" && (openedTarget?["path"] as? String) == "/work/api")
 
         // Msg.originHost round-trips through Saved and resolvedBlocks does not fabricate observedAt from start
         let savedMsg = Msg(.greenlight, "| A | B |\n|---|---|\n| 1 | 2 |")

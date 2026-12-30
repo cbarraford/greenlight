@@ -7376,3 +7376,13 @@ def test_visual_context_preamble_stripped_for_decisions_and_turn_source():
     assert decisions.reply_of(escaped_excerpt) == "Why did it say that?"
     assert chat.turn_source(escaped_excerpt) == "chat"
     assert decisions.chat_pick(escaped_excerpt, recs=open_q, chat="c1") is None
+
+    # Direct strip_visual_context_preamble branches: non-matching, legacy \n\n fallback, and unterminated block.
+    assert decisions.strip_visual_context_preamble("Plain message") == ("Plain message", False)
+    legacy_vc = decisions.VISUAL_CONTEXT_HEAD + "[Selected row]\nws=api\n\nMerge"
+    assert decisions.strip_visual_context_preamble(legacy_vc) == ("Merge", True)
+    assert decisions.reply_of(legacy_vc) == "Merge"
+    unterminated_vc = decisions.VISUAL_CONTEXT_HEAD + "[Selected row]\nws=api"
+    assert decisions.strip_visual_context_preamble(unterminated_vc) == (unterminated_vc, False)
+    assert decisions.reply_of(unterminated_vc) == unterminated_vc
+    assert chat.turn_source(unterminated_vc) == "chat"

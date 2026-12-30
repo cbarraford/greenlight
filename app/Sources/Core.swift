@@ -829,7 +829,10 @@ final class Core: ObservableObject {
         switch a {
         case .open:
             var target = [String: Any]()
-            if let h = p["host"] as? String, !h.isEmpty { target["host"] = h }
+            let runHost = (p["_runHost"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? host.flatMap { $0.isEmpty ? nil : $0 }
+                ?? (p["host"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if let h = runHost { target["host"] = h }
             if let path = p["path"] as? String, isValidPosixPath(path) { target["path"] = path }
             if !target.isEmpty, let openPageTarget { openPageTarget(name, target) }
             else { openPage(name) }
@@ -1836,8 +1839,9 @@ final class Core: ObservableObject {
     /// (a promised file gives up after 30 s); then it takes the tray as it goes. Clear cancels it like any queued message, and so do
     /// "stop" and "bye" while it waits on a file (during an answer, "stop" stops the answer and what was said after still goes).
     func spoken(_ text: String, note: String = "", call: String? = nil) {
-        if reading > 0 { queue.append(Queued(text: text, spoken: true, waits: true, note: note, call: call)) }
-        else { queue.append(Queued(text: text, files: files, visualContexts: visualContexts, spoken: true, refused: refused, note: note, call: call)); files = []; refused = []; visualContexts = [] }  // a later drop is for a later turn
+        let vcs = visualContexts; visualContexts = []  // visual chips are already attached; don't let a later click bleed into this waiting turn
+        if reading > 0 { queue.append(Queued(text: text, visualContexts: vcs, spoken: true, waits: true, note: note, call: call)) }
+        else { queue.append(Queued(text: text, files: files, visualContexts: vcs, spoken: true, refused: refused, note: note, call: call)); files = []; refused = [] }  // a later drop is for a later turn
         if reading > 0 && run == nil && clearing == 0 { voice.wait("Reading your file", "It goes with what you said, once it's read.") }
         next()
     }
@@ -1853,10 +1857,9 @@ final class Core: ObservableObject {
         }) else { return carryOn() }  // nothing to send: one held back by the turn that just ended
         let q = queue.remove(at: i)
         let fs = q.waits ? files : q.files, no = q.waits ? refused : q.refused
-        let vcs = q.waits ? visualContexts : q.visualContexts
-        if q.waits { files = []; refused = []; visualContexts = [] }
+        if q.waits { files = []; refused = [] }
         let told = no.isEmpty ? "" : "(Greenlight, not said by the user: files they tried to attach weren't: \(no.joined(separator: " ")) Tell them briefly.)\n"
-        send(told + q.note + q.text, shown: q.display, files: fs, visualContexts: vcs, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
+        send(told + q.note + q.text, shown: q.display, files: fs, visualContexts: q.visualContexts, spoken: q.spoken, on: q.on, call: q.call, answering: q.answering)  // send() adds voiceNote
     }
 
     /// on: the host whose Chief takes this turn (an inbox ping's, which may not be the one the chat is switched to); nil: chatHost.
