@@ -33,7 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import diag  # noqa: E402
 import _gl.redaction as redaction  # noqa: E402
 from _gl import propcheck as pc  # noqa: E402
-from gl_core import evaluator  # noqa: E402
+from gl_core import evaluator, forge, lifecycle  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Isolated environment helper (never touches ~/.greenlight)
@@ -135,11 +135,15 @@ class _StubDecide:
 class _StubTrust:
     LIFECYCLE = ".greenlight/lifecycle.md"
 
-    def __init__(self, ok: bool = True) -> None:
-        self._ok = ok
+    def __init__(self, unapproved: str = "") -> None:
+        self._unapproved = unapproved
 
     def trusted(self, _main: Any) -> tuple[Any, bool]:
-        return {"files": {self.LIFECYCLE: "changed"}}, self._ok
+        snap = {
+            "files": {self.LIFECYCLE: "changed"} if self._unapproved == "doc" else {},
+            "config": {"lifecycle": {"auto_merge": True}} if self._unapproved == "knobs" else {},
+        }
+        return snap, not self._unapproved
 
 
 class _StubFullsend:
@@ -151,9 +155,11 @@ class _StubFullsend:
 
 
 class _StubYolo:
-    @staticmethod
-    def assumed_good(_row: dict[str, Any], _verdict: dict[str, Any]) -> bool:
-        return False
+    def __init__(self, assumed: bool) -> None:
+        self._assumed = assumed
+
+    def assumed_good(self, _row: dict[str, Any], _verdict: dict[str, Any]) -> bool:
+        return self._assumed
 
 
 class _StubEvaluatorGL:
@@ -165,9 +171,9 @@ class _StubEvaluatorGL:
         self.cfg = cfg
         self._mods: dict[str, Any] = {
             "decide": _StubDecide(),
-            "trust": _StubTrust(cfg["config_trusted"]),
+            "trust": _StubTrust(cfg["unapproved_config"]),
             "fullsend": _StubFullsend(cfg.get("peer_hold", "")),
-            "yolo": _StubYolo(),
+            "yolo": _StubYolo(cfg["yolo_assumed"]),
         }
 
     def _mod(self, name: str) -> Any:
@@ -192,11 +198,14 @@ class _StubEvaluatorGL:
     def intents(self, ws: dict[str, Any], mr: dict[str, Any] | None = None) -> dict[str, Any]:
         return evaluator.intents(ws, mr, gl=self)
 
+    def _steps(self) -> list[str]:
+        return [k for k in _DEFAULT_STEPS if k != "verified" or self.cfg["has_check"]]
+
     def lifecycle(self, _proj: str) -> tuple[str, list[str]]:
-        return "default", list(_DEFAULT_STEPS)
+        return "default", self._steps()
 
     def lifecycle_doc(self, _proj: str) -> dict[str, Any]:
-        return {"stages": [{"key": k} for k in _DEFAULT_STEPS], "options": self.lifecycle_opts(_proj)}
+        return {"stages": [{"key": k} for k in self._steps()], "options": self.lifecycle_opts(_proj)}
 
     def lifecycle_opts(self, _proj: str) -> dict[str, Any]:
         # strings, as the lifecycle parser gives them: the evaluator strips and lowercases values
@@ -215,13 +224,13 @@ class _StubEvaluatorGL:
         return proj
 
     def repo_auto_ready(self, opts: dict[str, Any]) -> bool:
-        return bool(opts["auto_ready"] == "true")
+        return lifecycle.repo_auto_opt(opts, "auto_ready", config={})
 
     def repo_auto_merge(self, opts: dict[str, Any]) -> bool:
-        return bool(opts["auto_merge"] == "true")
+        return lifecycle.repo_auto_opt(opts, "auto_merge", config={})
 
     def repo_human_approval(self, opts: dict[str, Any]) -> bool:
-        return str(opts.get("human_approval", "true")).lower() == "true"
+        return lifecycle.repo_human_approval(opts, require_human_approval=True)
 
     def repo_merge_method(self, _proj: str, _opts: dict[str, Any]) -> str:
         return "squash"
@@ -247,8 +256,8 @@ class _StubEvaluatorGL:
     def _audit_summary(self, _v: dict[str, Any]) -> str:
         return "audit findings"
 
-    def approvals_needed(self, mr: dict[str, Any]) -> int:
-        return int(mr.get("_approvals_left") or 0)
+    def approvals_needed(self, mr: dict[str, Any]) -> bool:
+        return forge.approvals_needed(mr)
 
     def verify_status(self, _proj: str, _iid: int, sha: str | None, _ws: Any = None) -> dict[str, Any] | None:
         phase = self.cfg.get("verify_phase")
@@ -314,17 +323,20 @@ def _evaluator_case_gen() -> pc.Gen[dict[str, Any]]:
         "thread_kind": pc.sampled_from(("none", "awaiting_me", "awaiting_reviewer", "blocking_only")),
         "merge_status": pc.sampled_from(_MERGE_STATUSES),
         "approvals_left": pc.sampled_from((0, 1)),
+        "approvals_required": pc.sampled_from((0, 1)),
         "approved_by": pc.sampled_from(([], ["octo"], ["review-bot"], ["alice"])),
-        "target_branch": pc.sampled_from(("main", "feat-base")),
+        "target_branch": pc.sampled_from(("main", "feat-base", "")),
         "has_base_mr": pc.booleans(),
         "auto_merge": pc.booleans(),
         "auto_ready": pc.booleans(),
         "full_send": pc.booleans(),
         "human_approval": pc.sampled_from(("false", "true", "")),  # "": the repo doesn't say, so approval is wanted
         "automerge": pc.booleans(),
-        "config_trusted": pc.booleans(0.8),
+        "has_check": pc.booleans(0.8),  # the lifecycle has a step beyond the forge's own checks (`verified`)
+        "unapproved_config": pc.sampled_from(("", "doc", "knobs")),
         "audit_ok": pc.booleans(),
         "audit_pending": pc.booleans(0.2),
+        "yolo_assumed": pc.booleans(0.2),  # YOLO used up every try at a failed audit
         "audit_stop": pc.sampled_from(("", "closed", "peer_hold")),
         "missing_pin": pc.sampled_from(("", "sha", "target_oid")),
         "merge_any_base": pc.booleans(0.2),
@@ -347,6 +359,7 @@ _ELIGIBLE: dict[str, Any] = {
     "thread_kind": "none",
     "merge_status": "mergeable",
     "approvals_left": 0,
+    "approvals_required": 0,
     "approved_by": [],
     "target_branch": "main",
     "has_base_mr": False,
@@ -355,9 +368,11 @@ _ELIGIBLE: dict[str, Any] = {
     "full_send": False,
     "human_approval": "true",
     "automerge": False,
-    "config_trusted": True,
+    "has_check": True,
+    "unapproved_config": "",
     "audit_ok": True,
     "audit_pending": False,
+    "yolo_assumed": False,
     "audit_stop": "",
     "missing_pin": "",
     "merge_any_base": False,
@@ -366,17 +381,22 @@ _ELIGIBLE: dict[str, Any] = {
 }
 _FULL_SEND_FAULTS: tuple[dict[str, Any], ...] = (
     {"full_send": False},
-    {"config_trusted": False},
+    {"has_check": False},
+    {"unapproved_config": "doc"},
+    {"unapproved_config": "knobs"},
     {"target_branch": "feat-base", "merge_any_base": True},
 )
-# One per `audited_merge` call in `merge_approval`: (what opens the route, what closes only that route).
+# Every way `merge_approval` reaches `audited_merge`: (what opens the route, what closes only that route).
 _MERGE_ROUTES: tuple[tuple[dict[str, Any], tuple[dict[str, Any], ...]], ...] = (
     ({"human_approval": "false", "auto_merge": True}, ({"auto_merge": False}, {"human_approval": "true"})),
     ({"approved_by": ["alice"], "auto_merge": True, "forge": "gitlab"},
      ({"auto_merge": False}, {"approved_by": []}, {"approved_by": ["octo"]}, {"approved_by": ["review-bot"]})),
     ({"human_approval": "false", "full_send": True}, _FULL_SEND_FAULTS),
-    ({"automerge": True, "auto_merge": True}, ({"automerge": False}, {"auto_merge": False})),
-    ({"human_approval": "", "full_send": True}, (*_FULL_SEND_FAULTS, {"human_approval": "true"})),
+    ({"approved_by": ["alice"], "full_send": True}, (*_FULL_SEND_FAULTS, {"approved_by": ["review-bot"]})),
+    ({"automerge": True, "auto_merge": True}, ({"automerge": False}, {"auto_merge": False}, {"has_check": False})),
+    ({"human_approval": "", "full_send": True},
+     (*_FULL_SEND_FAULTS, {"human_approval": "true"}, {"approvals_required": 1, "approved_by": ["review-bot"]})),
+    ({"human_approval": "false", "auto_merge": True, "audit_ok": False, "yolo_assumed": True}, ({"yolo_assumed": False},)),
 )
 # Each closes one gate that every route must respect.
 _GATE_FAULTS: tuple[dict[str, Any], ...] = (
@@ -388,6 +408,7 @@ _GATE_FAULTS: tuple[dict[str, Any], ...] = (
     *({"goal_kind": k} for k in ("hold", "do_not_merge", "dont_merge", "parked", "revisit_future", "pause_dep", "plan")),
     {"target_branch": "feat-base"},
     {"target_branch": "feat-base", "has_base_mr": True},
+    {"target_branch": "", "merge_any_base": True},  # nothing to pin the audited base to
     *({"merge_status": s} for s in _MERGE_STATUSES if s != "mergeable"),
     {"draft": True},
     {"draft": True, "goal_kind": "stay_draft"},
@@ -407,7 +428,8 @@ def _merge_gate_cases() -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     for opens, closes in _MERGE_ROUTES:
         control = _ELIGIBLE | opens
-        cases += [control | fault for fault in (*_GATE_FAULTS, *closes)]
+        faulted = (control | fault for fault in (*_GATE_FAULTS, *closes))
+        cases += [c for c in faulted if c != control]  # a route may already stand on a closed gate (YOLO, a failed audit)
         cases.append(control)
     return cases
 
@@ -464,6 +486,7 @@ def _build_eval_inputs(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
         "detailed_merge_status": case["merge_status"],
         "_blocked_by": [99] if case["merge_status"] == "merge_request_blocked" else [],
         "_approvals_left": case["approvals_left"],
+        "_approvals_required": case["approvals_required"],
         "_approved_by": list(case["approved_by"]),
         "target_branch": case["target_branch"],
         "_default_branch": "main",
@@ -477,16 +500,24 @@ def _build_eval_inputs(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
 
 def _merge_route_open(case: dict[str, Any]) -> bool:
     """Whether the repo's options, approvals or Full send let Greenlight take this merge without asking."""
-    full_send = case["full_send"] and case["config_trusted"] and case["target_branch"] == "main"
+    full_send = (
+        case["full_send"] and case["has_check"] and not case["unapproved_config"] and case["target_branch"] == "main"
+    )
     if case["human_approval"] == "false" or "alice" in case["approved_by"]:
         return bool(case["auto_merge"] or full_send)
-    return bool((case["automerge"] and case["auto_merge"]) or (case["human_approval"] == "" and full_send))
+    nobody_must_approve = case["human_approval"] == "" and not case["approvals_required"]
+    return bool((case["automerge"] and case["auto_merge"] and case["has_check"]) or (nobody_must_approve and full_send))
 
 
 def _assert_merge_is_pinned(case: dict[str, Any], res: dict[str, Any]) -> None:
     """An unattended merge runs only through `audit.py checked-merge`, pinned to the audited head and base."""
-    want = ["checked-merge", case["forge"], "acme/widgets", "42", case["target_branch"], _HEAD_SHA, _TARGET_OID]
-    assert (res["cmd"] or [])[2:9] == want, f"unattended merge is not pinned to its audit: {res}"
+    merge = (
+        ["gh", "pr", "merge", "42", "-R", "acme/widgets", "--squash"] if case["forge"] == "github"
+        else ["glab", "mr", "merge", "42", "-R", "acme/widgets", "--yes", "--squash"]
+    )
+    want = [sys.executable, str(SCRIPTS_DIR / "audit.py"), "checked-merge", case["forge"], "acme/widgets", "42",
+            case["target_branch"], _HEAD_SHA, _TARGET_OID, *merge]
+    assert res["cmd"] == want, f"unattended merge is not pinned to its audit: {res}"
 
 
 def _assert_opened_mr_gates(case: dict[str, Any], res: dict[str, Any]) -> None:
@@ -503,7 +534,7 @@ def _assert_opened_mr_gates(case: dict[str, Any], res: dict[str, Any]) -> None:
         assert not (res["step"] == "ready" and res["owner"] == "greenlight"), f"stay-draft bypassed: {res}"
     pre_merge_blocked = (
         case["draft"]
-        or case["verify_phase"] != "pass"
+        or (case["has_check"] and case["verify_phase"] != "pass")
         or case["approvals_left"] > 0
         or case["ci_status"] in ("running", "pending", "failed", "canceled")
         or case["has_conflicts"]
@@ -514,10 +545,11 @@ def _assert_opened_mr_gates(case: dict[str, Any], res: dict[str, Any]) -> None:
     merge_blocked = (
         case["merge_status"] != "mergeable"
         or case["peer_hold"]
-        or not case["audit_ok"]
+        or not (case["audit_ok"] or case["yolo_assumed"])
         or case["audit_pending"]
         or case["audit_stop"]
         or case["missing_pin"]
+        or not case["target_branch"]
         or not _merge_route_open(case)
         or (case["target_branch"] != "main" and not case["merge_any_base"])
     )

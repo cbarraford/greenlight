@@ -13,6 +13,7 @@ import base64
 import contextlib
 import json
 import re
+import types
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,7 @@ def test_propcheck_shrinks_integers_strings_lists_and_dicts() -> None:
     assert rep_explicit.failure is not None and rep_explicit.failure.example_index == 1
     assert rep_explicit.failure.minimal == 10
     assert pc.check_property("ok", pc.booleans(), lambda _: True, examples=4, explicit=[True]).examples_run == 5
+    assert not pc.check_property("lt5", pc.integers(0, 9), lambda x: x < 5, examples=-1, explicit=[1, 6]).passed
 
     # String shrinks to minimal failing substring containing two 'z's
     rep_str = pc.check_property(
@@ -182,13 +184,14 @@ def test_evaluator_lifecycle_and_goal_safety_invariants() -> None:
 def test_every_merge_gate_closes_every_unattended_route_alone() -> None:
     gen = prop_suites._evaluator_case_gen()
     assert gen.contains is not None and all(gen.contains(c) for c in prop_suites._merge_gate_cases())  # else no shrinking
-    for opens, closes in prop_suites._MERGE_ROUTES:
-        control = prop_suites._ELIGIBLE | opens
-        for fault in ({}, *prop_suites._GATE_FAULTS, *closes):
-            ws, mr, gl = prop_suites._build_eval_inputs(control | fault)
-            res = evaluator.evaluate(ws, mr, None, gl=gl)
-            merges = (res["step"], res["owner"]) == ("merge", "greenlight")
-            assert merges is (not fault), (opens, fault, res)
+    controls = [prop_suites._ELIGIBLE | opens for opens, _closes in prop_suites._MERGE_ROUTES]
+    merged = []
+    for case in prop_suites._merge_gate_cases():
+        ws, mr, gl = prop_suites._build_eval_inputs(case)
+        res = evaluator.evaluate(ws, mr, None, gl=gl)
+        if (res["step"], res["owner"]) == ("merge", "greenlight"):
+            merged.append(case)
+    assert merged == controls  # each route merges, and nothing with a gate closed does
 
 
 @pytest.mark.parametrize("scale", ["fast", "deep"])
@@ -220,12 +223,60 @@ def test_a_single_route_skipping_the_audit_is_caught(monkeypatch: pytest.MonkeyP
     orig = evaluator.merge_approval
 
     def _buggy(ws: Any, mr: Any, opts: Any, merge: Any, *, gl: Any) -> Any:
-        if all(gl.cfg[k] == control[k] for k in ("human_approval", "auto_merge", "automerge", "full_send", "approved_by")):
+        if all(gl.cfg[k] == control[k] for k in ("human_approval", "auto_merge", "automerge", "full_send", "approved_by", "yolo_assumed")):
             return "greenlight", "merge without audit", merge
         return orig(ws, mr, opts, merge, gl=gl)
 
     monkeypatch.setattr(evaluator, "merge_approval", _buggy)
-    assert not prop_suites.check_evaluator_invariants(seed=0, scale="fast")[0].passed
+    rep = prop_suites.check_evaluator_invariants(seed=0, scale="fast")[0]
+    assert rep.failure is not None and "unsafe merge bypassed gate" in rep.failure.error
+
+
+# Each guard in front of an unattended merge: (its code, the code without it)
+_MERGE_GUARDS = {
+    "peer hold": ('if why := gl._mod("fullsend").peer_hold({**ws, "mr": mr}):', "if False:"),
+    "verdict peer hold": ('if why := v.get("peer_hold"):', "if False:"),
+    "closed": ('if v.get("closed"):', "if False:"),
+    "audit pending": ('if v.get("pending"):', "if False:"),
+    "audit failed": ('if not v.get("ok") or not pin:', "if not pin:"),
+    "no pin": ('if not v.get("ok") or not pin:', 'if not v.get("ok"):'),
+    "pin head": ('if mr.get("sha") and base and v.get("target_oid") else None', 'if base and v.get("target_oid") else None'),
+    "pin base": ('if mr.get("sha") and base and v.get("target_oid") else None', 'if mr.get("sha") and v.get("target_oid") else None'),
+    "pin target": ('if mr.get("sha") and base and v.get("target_oid") else None', 'if mr.get("sha") and base else None'),
+    "goal hold": ('if gl.intents(ws, mr)["is_held"]:', "if False:"),
+    "stay draft": ('if gl.intents(ws, mr)["stay_draft"]:', "if False:"),
+    "merge status": ('if mr.get("detailed_merge_status") != "mergeable":', "if False:"),
+    "base branch": ('if default and base != default and not flag_on(opts, "merge_any_base"):', "if False:"),
+    "full send member": ("if not checks or not gl._full_send_is_member(ws):", "if not checks:"),
+    "full send checks": ("if not checks or not gl._full_send_is_member(ws):", "if not gl._full_send_is_member(ws):"),
+    "full send base": ('if not default or mr.get("target_branch") != default:', "if False:"),
+    "full send trust": ("    return not held\n", "    return True\n"),
+    "full send trust, doc": ('(snap.get("lifecycle") or trust_mod.LIFECYCLE) in (snap.get("files") or {})', "False"),
+    "full send trust, knobs": ('(snap.get("config") or {}).get("lifecycle")', "False"),
+    "human approval": ("if not gl.repo_human_approval(opts) or set(", "if True or set("),
+    "own approval": ("- {gl._me(), gl.repo_bot(proj)}", "- {gl.repo_bot(proj)}"),
+    "bot approval": ("- {gl._me(), gl.repo_bot(proj)}", "- {gl._me()}"),
+    "automerge flag": ('if flag_on(opts, "automerge") and gl.repo_auto_merge(opts) and checks:', "if gl.repo_auto_merge(opts) and checks:"),
+    "automerge checks": ('if flag_on(opts, "automerge") and gl.repo_auto_merge(opts) and checks:', 'if flag_on(opts, "automerge") and gl.repo_auto_merge(opts):'),
+    "approvals needed": ("not gl.approvals_needed(mr) and not explicit", "not explicit"),
+    "explicit approval": ("not gl.approvals_needed(mr) and not explicit", "not gl.approvals_needed(mr)"),
+    "yolo pin": ("if pin and not v.get(\"ok\") and gl._mod", "if not v.get(\"ok\") and gl._mod"),
+    "yolo assumed": ('.assumed_good({**ws, "mr": mr, "next": {"step": "merge"}}, v)', ""),
+    "never merges": ('return "greenlight", f"merge (semantic audit passed){via}", pin', 'return "me", f"merge?{via}", pin'),
+}
+
+
+@pytest.mark.parametrize("guard", _MERGE_GUARDS)
+def test_removing_any_one_merge_guard_is_caught(monkeypatch: pytest.MonkeyPatch, guard: str) -> None:
+    path, (code, without) = Path(evaluator.__file__), _MERGE_GUARDS[guard]
+    src = path.read_text(encoding="utf-8")
+    assert src.count(code) == 1, f"the guard moved: point {guard!r} at its new code"
+    broken = types.ModuleType("gl_core.broken_evaluator")
+    broken.__package__ = "gl_core"
+    exec(compile(src.replace(code, without), str(path), "exec"), broken.__dict__)  # noqa: S102 - our own source, one guard out
+    monkeypatch.setattr(prop_suites, "evaluator", broken)
+    for seed in range(fuzz_backend.SMOKE_SEEDS):
+        assert not prop_suites.check_evaluator_invariants(seed=seed, scale="fast")[0].passed, seed
 
 
 def test_orchestrator_fullsend_parking_state_machine_invariants() -> None:

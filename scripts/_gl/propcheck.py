@@ -433,7 +433,7 @@ def check_property[T](
     `explicit` is for states random sampling is unlikely to reach. They must lie in `gen`'s domain to shrink.
     """
     rng = random.Random(seed)
-    total = len(explicit) + examples
+    total = len(explicit) + max(0, examples)
     for idx in range(total):
         sample = explicit[idx] if idx < len(explicit) else gen.sample(rng)
         err = _eval_prop(prop, sample)
