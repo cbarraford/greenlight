@@ -25,9 +25,24 @@ def _octal_byte(chars: str) -> int | None:
     return None
 
 
+def _scan_quoted(text: str, start: int) -> int | None:
+    """Return index just past the closing quote of a Git C-quoted token at `start`, or None."""
+    if start >= len(text) or text[start] != '"':
+        return None
+    i, n = start + 1, len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    return None
+
+
 def unquote_git_path(token: str) -> str:
     """Decode a Git C-quoted path token (`"..."`) back to UTF-8; leave unquoted tokens unchanged."""
-    if len(token) < 2 or token[0] != '"' or token[-1] != '"':
+    if not token.startswith('"') or _scan_quoted(token, 0) != len(token):
         return token
     body = token[1:-1]
     out = bytearray()
@@ -61,7 +76,7 @@ def parse_diff_path(line: str, expected_prefix: str | None = None) -> str | None
     if not line.startswith(("--- ", "+++ ")):
         return None
     raw = line[4:].split("\t", 1)[0]
-    if raw == "/dev/null":
+    if raw.startswith('"') and _scan_quoted(raw, 0) != len(raw):
         return None
     path = unquote_git_path(raw)
     if path == "/dev/null":
@@ -69,21 +84,6 @@ def parse_diff_path(line: str, expected_prefix: str | None = None) -> str | None
     if expected_prefix is not None:
         return path[len(expected_prefix):] if path.startswith(expected_prefix) else None
     return path[2:] if path[:2] in ("a/", "b/") else path
-
-
-def _scan_quoted(text: str, start: int) -> int | None:
-    """Return index just past the closing quote of a Git C-quoted token at `start`, or None."""
-    if start >= len(text) or text[start] != '"':
-        return None
-    i, n = start + 1, len(text)
-    while i < n:
-        if text[i] == "\\":
-            i += 2
-            continue
-        if text[i] == '"':
-            return i + 1
-        i += 1
-    return None
 
 
 def _strip_prefix(token: str, prefix: str) -> str | None:
@@ -98,9 +98,12 @@ def parse_diff_git_paths(line: str) -> tuple[str | None, str | None]:
     raw = line[len("diff --git "):]
     if raw.startswith('"'):
         end = _scan_quoted(raw, 0)
-        if end is None or end >= len(raw) or raw[end] != " ":
+        if end is None or end + 1 >= len(raw) or raw[end] != " ":
             return None, None
-        return _strip_prefix(raw[:end], "a/"), _strip_prefix(raw[end + 1:], "b/")
+        right = raw[end + 1:]
+        if right.startswith('"') and _scan_quoted(right, 0) != len(right):
+            return None, None
+        return _strip_prefix(raw[:end], "a/"), _strip_prefix(right, "b/")
     if raw.endswith('"'):
         idx = raw.rfind(' "b/')
         while idx != -1:
@@ -108,10 +111,10 @@ def parse_diff_git_paths(line: str) -> tuple[str | None, str | None]:
                 return _strip_prefix(raw[:idx], "a/"), _strip_prefix(raw[idx + 1:], "b/")
             idx = raw.rfind(' "b/', 0, idx)
         return None, None
-    if raw.startswith("a/"):
-        matches = [raw[2:i] for i in range(2, len(raw)) if raw[i:] == " b/" + raw[2:i]]
-        if len(matches) == 1:
-            return matches[0], matches[0]
+    if raw.startswith("a/") and len(raw) >= 7 and len(raw) % 2 == 1:
+        mid = (len(raw) - 1) // 2
+        if raw[mid:mid + 3] == " b/" and raw[2:mid] == raw[mid + 3:]:
+            return raw[2:mid], raw[2:mid]
     if " b/" in raw:
         left, right = raw.rsplit(" b/", 1)
         return (left[2:] if left.startswith("a/") else None), right

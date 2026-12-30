@@ -88,22 +88,18 @@ def work_key(row):
     return (repo_key(row), f"mr:{mr['iid']}" if mr.get("iid") else f"branch:{row.get('branch') or row.get('id')}")
 
 
-_unquote = unquote_git_path
-_file_path = parse_diff_path
-
-
 def _binary_path(line):
     """`Binary files a/x and b/x differ` (or /dev/null on either side) → x."""
     body = line[len("Binary files "):-len(" differ")]
     if body.startswith("/dev/null and "):
-        p = _unquote(body[len("/dev/null and "):])
+        p = unquote_git_path(body[len("/dev/null and "):])
         return p[2:] if p.startswith("b/") else p
     if body.endswith(" and /dev/null"):
-        p = _unquote(body[:-len(" and /dev/null")])
+        p = unquote_git_path(body[:-len(" and /dev/null")])
         return p[2:] if p.startswith("a/") else p
     mid = body.find(" and ")
     while mid != -1:
-        left, right = _unquote(body[:mid]), _unquote(body[mid + 5:])
+        left, right = unquote_git_path(body[:mid]), unquote_git_path(body[mid + 5:])
         lp = left[2:] if left.startswith("a/") else left
         rp = right[2:] if right.startswith("b/") else right
         if lp == rp and lp:
@@ -138,9 +134,9 @@ def parse_hunks(diff_text):
         if line.startswith("diff --git "):
             old = new = None
         elif line.startswith("--- "):
-            old = _file_path(line)
+            old = parse_diff_path(line)
         elif line.startswith("+++ "):
-            new = _file_path(line)
+            new = parse_diff_path(line)
         elif line.startswith("Binary files ") and line.endswith(" differ"):
             if bname := _binary_path(line):
                 out.setdefault(bname, []).append((0, 0, "binary"))

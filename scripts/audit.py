@@ -244,11 +244,11 @@ def _block_matches_path(header_lines, path, side):
     want_hdr, want_pfx = ("--- ", "a/") if side == "LEFT" else ("+++ ", "b/")
     rename_pfxs = ("rename from ", "copy from ") if side == "LEFT" else ("rename to ", "copy to ")
     for row in header_lines:
-        if row.startswith(want_hdr) and _parse_diff_path(row, want_pfx) == path:
-            return True
+        if row.startswith(want_hdr) and (parsed := _parse_diff_path(row, want_pfx)) is not None:
+            return parsed == path
         for rp in rename_pfxs:
-            if row.startswith(rp) and _unquote_git_path(row[len(rp):]) == path:
-                return True
+            if row.startswith(rp):
+                return _unquote_git_path(row[len(rp):]) == path
     old_name, new_name = _parse_diff_git_paths(header_lines[0])
     return (old_name if side == "LEFT" else new_name) == path
 
@@ -425,7 +425,7 @@ def published_lines(diff):
             if new_path is None:
                 raise ValueError("ambiguous diff destination path: cannot safely audit")
             dest = "b/" + new_path
-        elif line.startswith("deleted file mode ") or line.split("\t", 1)[0] == "+++ /dev/null":
+        elif not in_hunk and (line.startswith("deleted file mode ") or line.split("\t", 1)[0] in ("+++ /dev/null", '+++ "/dev/null"')):
             dest = None
         elif line.startswith("@@"):
             in_hunk = True
@@ -643,7 +643,7 @@ def _diff_parts(diff):
 
 def _has_test_file(piece, continues=""):
     """Whether any of a part's diff is a test file's, by its old or new name: the names test_signals counts."""
-    headers = re.findall(r"(?m)^diff --git [^\n]+", f"{continues}\n{piece}")
+    headers = re.findall(r"(?m)^diff --git [^\r\n]+", f"{continues}\n{piece}")
     return any(TEST_FILE_RE.search(name) for h in headers for name in _parse_diff_git_paths(h) if name)
 
 
@@ -1509,7 +1509,7 @@ def branch_diff(path, target=None, sha="HEAD"):
     """The branch's own changes: base...sha (merge-base diff), as plain text whatever the worktree's config says: no external diff
     driver or textconv, and a file marked binary (`-diff`) shown anyway. None when there's no base or git fails."""
     base = base_ref(path, target)
-    return base and git(path, "-c", "diff.external=", "-c", "core.quotePath=false", "diff", *PLAIN_PREFIX,
+    return base and git(path, "-c", "diff.external=", "-c", "core.quotepath=false", "diff", *PLAIN_PREFIX,
                         "--no-ext-diff", "--no-textconv", "--text", "--no-color", f"{base}...{sha}")
 
 
@@ -1554,7 +1554,7 @@ def branch_history(path, target=None, sha="HEAD"):
         parent = history_parent(path, commit, base)
         if not parent:
             return None
-        diff = git(path, "-c", "diff.external=", "-c", "core.quotePath=false", "diff", *PLAIN_PREFIX,
+        diff = git(path, "-c", "diff.external=", "-c", "core.quotepath=false", "diff", *PLAIN_PREFIX,
                    "--no-ext-diff", "--no-textconv", "--text", "--no-color", parent.strip(), commit)
         if diff is None:
             return None

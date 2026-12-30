@@ -181,13 +181,63 @@ def test_published_lines_handles_spaced_non_ascii_and_mixed_renames(tmp_path: Pa
 
 def test_branch_diff_consistent_across_local_quotepath_settings(tmp_path: Path):
     repo = _init_repo(tmp_path)
-    _git(repo, "config", "core.quotePath", "true")
+    _git(repo, "config", "core.quotepath", "true")
     d_true = audit.branch_diff(str(repo), "main")
-    _git(repo, "config", "core.quotePath", "false")
+    h_true = audit.branch_history(str(repo), "main")
+    _git(repo, "config", "core.quotepath", "false")
     d_false = audit.branch_diff(str(repo), "main")
+    h_false = audit.branch_history(str(repo), "main")
     assert d_true == d_false
+    assert h_true == h_false
+    assert "b/src/new café name.py" in h_true
     assert audit.review_position(d_true, "src/café.py", 2, "RIGHT")["new_path"] == "src/café.py"
     assert audit.review_position(d_true, "src/my feature_test.py", 3, "RIGHT")["new_path"] == "src/my feature_test.py"
+
+
+def test_published_lines_keeps_added_hunk_line_starting_with_plus_dev_null_tab(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "note.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+
+    fake_tok = "ghp_" + "A" * 36
+    (repo / "note.txt").write_text(f"base\n++ /dev/null\t{fake_tok}\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add line")
+
+    diff = _git(repo, "diff", "HEAD~1", "HEAD")
+    lines = audit.published_lines(diff)
+    assert f"+++ /dev/null\t{fake_tok}" in lines, lines
+    assert "b/note.txt" in lines, lines
+    assert audit.secrets(diff, diff=True), "secret after +++ /dev/null\\t inside hunk must not be dropped"
+
+
+def test_comment_diff_prefers_explicit_rename_header_over_ambiguous_b_slash_path(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "aaa").write_text("RENAMED_CONTENT = 1\n", encoding="utf-8")
+    (repo / "z").write_text("OLD_Z = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+
+    (repo / "dir b").mkdir()
+    (repo / "aaa").rename(repo / "dir b" / "z")
+    (repo / "z").write_text("NEW_Z = 2\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "rename and edit")
+
+    diff = _git(repo, "-c", "core.quotepath=true", "diff", "-M", "HEAD~1", "HEAD")
+    snippet_z = audit.comment_diff(diff, "z", 1, limit=350, side="RIGHT")
+    assert "NEW_Z = 2" in snippet_z and "rename to" not in snippet_z, snippet_z
+    snippet_renamed = audit.comment_diff(diff, "dir b/z", 1, limit=350, side="RIGHT")
+    assert "rename to dir b/z" in snippet_renamed and "NEW_Z = 2" not in snippet_renamed, snippet_renamed
 
 
 def test_special_characters_and_other_diff_parsers(tmp_path: Path):
@@ -249,6 +299,23 @@ def test_diff_paths_unit_edge_cases():
     assert diff_paths.parse_diff_git_paths('diff --git a/bad "b/no_close') == (None, None)
     assert diff_paths.parse_diff_git_paths('diff --git a/x "b/y" extra"') == (None, None)
     assert diff_paths.parse_diff_git_paths("diff --git a/only_left") == (None, None)
+    # Malformed quoted headers fail closed across parse_diff_path, unquote_git_path, and parse_diff_git_paths.
+    assert diff_paths.parse_diff_path('+++ "b/foo\\"', "b/") is None
+    assert diff_paths.parse_diff_path('+++ "b/foo" extra"', "b/") is None
+    assert diff_paths.parse_diff_path('+++ "b/foo\\"') is None
+    assert diff_paths.parse_diff_git_paths('diff --git "a/x" "b/y" extra"') == (None, None)
+    assert diff_paths.parse_diff_git_paths('diff --git "a/x" "b/escaped\\"') == (None, None)
+    assert diff_paths.parse_diff_git_paths('diff --git "a/x" "b/y" "b/z"') == (None, None)
+    assert diff_paths.parse_diff_git_paths('diff --git "a/x" "b/unterminated') == (None, None)
+    assert diff_paths.parse_diff_git_paths('diff --git "a/x" ') == (None, None)
+    assert diff_paths.parse_diff_git_paths("diff --git a/dir b/file.py b/dir b/file.py") == ("dir b/file.py", "dir b/file.py")
+    with pytest.raises(ValueError, match="ambiguous diff destination path"):
+        audit.published_lines('diff --git "a/x" "b/y" extra"\n')
+    with pytest.raises(ValueError, match="ambiguous diff destination path"):
+        audit.published_lines('diff --git "a/x" "b/escaped\\"\n')
+
+    # _has_test_file handles C-quoted paths even with CRLF line endings.
+    assert audit._has_test_file('diff --git a/src/a.py "b/tests/test_caf\\303\\251.py"\r\n')
     assert diff_paths.parse_diff_git_paths("diff --git a/old name.py b/new name.py") == ("old name.py", "new name.py")
     assert diff_paths.parse_diff_git_paths("diff --git a/x b/y b/z") == ("x b/y", "z")
 
