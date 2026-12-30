@@ -1242,6 +1242,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
 
         var setDirtyOK = false, chatRenamedOK = false, setSyncedOK = false, setCloseNoClobber = false
         var chatDirtyOK = false, setRenamedBackOK = false, chatSyncedOK = false, chatSubmitOK = false
+        var chatMultiWordOK = false, chatBlankSubmitOK = false
         if spin(until: { hSet.layoutSubtreeIfNeeded(); return editableField(in: hSet)?.stringValue == "Jarvis" }, secs: 2),
            spin(until: { hChat.layoutSubtreeIfNeeded(); return editableField(in: hChat)?.stringValue == "Jarvis" }, secs: 2),
            let tfSet = editableField(in: hSet), let tfChat = editableField(in: hChat) {
@@ -1258,27 +1259,54 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
                 hSet.layoutSubtreeIfNeeded()
                 return (tfSet.currentEditor()?.string ?? tfSet.stringValue) == "Friday"
             }, secs: 2)
-            // Focus Chat with a dirty draft, then rename from Settings and verify Chat syncs & Return commits cleanly
-            let typedChatDirty = replaceWithRealEditor(tfChat, in: wChat, "Draft ")
-            chatDirtyOK = typedChatDirty && spin(until: { s.name == "Draft" }, secs: 2)
-            let typedSetBack = replaceWithRealEditor(tfSet, in: wSet, "Nova")
-            setRenamedBackOK = typedSetBack && spin(until: { s.name == "Nova" && ud.string(forKey: "name") == "Nova" }, secs: 2)
-            chatSyncedOK = spin(until: {
-                hChat.layoutSubtreeIfNeeded()
-                return (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Nova"
-            }, secs: 2)
-            if let edChat = focusEditor(tfChat, in: wChat) {
-                let beforeDone = chatDone
-                edChat.insertNewline(nil)
-                chatSubmitOK = spin(until: { chatDone > beforeDone }, secs: 2) && s.name == "Nova"
-            }
-            // Blur and unmount Settings; "Nova" must stay intact
+            // Blur and unmount Settings immediately after Chat's rename; drain runloop so onDisappear runs
             wSet.makeFirstResponder(nil)
             wSet.contentView = nil
-            setCloseNoClobber = spin(until: { s.name == "Nova" && ud.string(forKey: "name") == "Nova" }, secs: 1)
+            _ = spin(until: { false }, secs: 0.1)
+            setCloseNoClobber = s.name == "Friday" && ud.string(forKey: "name") == "Friday"
+
+            // Reverse direction: focus Chat with a dirty draft, rename from a fresh Settings window, and verify Chat syncs & submits cleanly
+            let hSet2 = NSHostingView(rootView: AssistantFieldHost(s: s))
+            let wSet2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+            wSet2.isReleasedWhenClosed = false; wSet2.contentView = hSet2; wSet2.orderBack(nil)
+            defer { wSet2.orderOut(nil); wSet2.contentView = nil }
+            let typedChatDirty = replaceWithRealEditor(tfChat, in: wChat, "Draft ")
+            chatDirtyOK = typedChatDirty && tfChat.currentEditor() != nil
+                && spin(until: { s.name == "Draft" }, secs: 2)
+                && (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Draft "
+            if spin(until: { hSet2.layoutSubtreeIfNeeded(); return editableField(in: hSet2) != nil }, secs: 2),
+               let tfSet2 = editableField(in: hSet2) {
+                let typedSetBack = replaceWithRealEditor(tfSet2, in: wSet2, "Nova")
+                setRenamedBackOK = typedSetBack && spin(until: { s.name == "Nova" && ud.string(forKey: "name") == "Nova" }, secs: 2)
+                chatSyncedOK = spin(until: {
+                    hChat.layoutSubtreeIfNeeded()
+                    return (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Nova"
+                }, secs: 2)
+                if let edChat = focusEditor(tfChat, in: wChat) {
+                    let beforeDone = chatDone
+                    edChat.insertNewline(nil)
+                    chatSubmitOK = spin(until: { chatDone > beforeDone }, secs: 2) && s.name == "Nova" && ud.string(forKey: "name") == "Nova"
+                }
+            }
+            // ChatNameField multi-word trimming and whitespace-only submission fallback
+            chatMultiWordOK = replaceWithRealEditor(tfChat, in: wChat, "  My Bot  ")
+                && spin(until: { s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" }, secs: 2)
+            let chatWsTyped = replaceWithRealEditor(tfChat, in: wChat, "   ")
+                && spin(until: { (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "   " }, secs: 2)
+            if chatWsTyped, let edChat = focusEditor(tfChat, in: wChat) {
+                let beforeDone = chatDone
+                edChat.insertNewline(nil)
+                chatBlankSubmitOK = spin(until: {
+                    hChat.layoutSubtreeIfNeeded()
+                    return chatDone > beforeDone && s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+                        && (tfChat.currentEditor()?.string ?? tfChat.stringValue) == "Greenlight"
+                }, secs: 2)
+            }
         }
         check("assistant name UI: two mounted fields sharing AppSettings sync focused dirty edits across windows without clobbering on blur/close",
-              setDirtyOK && chatRenamedOK && setSyncedOK && chatDirtyOK && setRenamedBackOK && chatSyncedOK && chatSubmitOK && setCloseNoClobber)
+              setDirtyOK && chatRenamedOK && setSyncedOK && setCloseNoClobber && chatDirtyOK && setRenamedBackOK && chatSyncedOK && chatSubmitOK)
+        check("assistant name UI: ChatNameField trims multi-word input and falls back to Greenlight on whitespace submit",
+              chatMultiWordOK && chatBlankSubmitOK)
 
         // 2) AssistantNameField: spaces preserved while typing, blank falls back via Return (isolated) and via blur (isolated), and live light/dark re-inking
         s.name = "Jarvis"
@@ -1308,9 +1336,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
             }
             // Isolate blur/disappear without pressing Return
             if replaceWithRealEditor(tf2, in: w2, "   ") {
-                _ = spin(until: { (tf2.currentEditor()?.string ?? tf2.stringValue) == "   " }, secs: 2)
+                let wsEntered = spin(until: { (tf2.currentEditor()?.string ?? tf2.stringValue) == "   " }, secs: 2)
                 w2.makeFirstResponder(nil)
-                snapOnBlurOnly = spin(until: { h2.layoutSubtreeIfNeeded(); return tf2.stringValue == "Greenlight" }, secs: 2)
+                snapOnBlurOnly = wsEntered
+                    && spin(until: { h2.layoutSubtreeIfNeeded(); return tf2.stringValue == "Greenlight" }, secs: 2)
                     && s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
             }
         }
