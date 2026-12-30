@@ -9538,11 +9538,11 @@ function currentMoves(p){
 function ciActions(p, page){
   const url = liveCIFor(p)?.pipeline_url || p.mr.pipeline_url;
   // The workspace toolbar already offers configured moves and Basement.
-  const s0 = sugOf(p), dupUnavail = dupRepoName(p.name) && !(s0?.sig === skey(p) && !s0.stale && s0.prompt);
-  const prepare = page && !dupUnavail && !supersededCI(p) && !isActing(p) && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
-  if (page && !prepare && !safeHttpUrl(url)) return null;
+  const prepare = page && !supersededCI(p) && !isActing(p) && !asking(p) && !agentBusy(p) && !p.attempts?.stuck && !arr(p.moves).length;
+  const prepBtn = prepare ? nextBtn(p, true) : null;
+  if (page && !prepBtn && !safeHttpUrl(url)) return null;
   return h("div", {class: page ? "wgrp" : "hacts"},
-    prepare ? nextBtn(p, true) : null,
+    prepBtn,
     !page && p.path ? h("button", {id:"ci-terminal", class:"btn sm", onclick: () => toBasement(p)}, "Open terminal") : null,
     !page && !badTreePath(p.path) ? h("button", {class:"btn sm", onclick: () => {
       openPage(p.name, {tab: "diff", host: reviewHost(p), path: p.path});
@@ -11126,6 +11126,13 @@ window.mc = {
     }
     const valid = !r.stale && !r.error && typeof r.prompt === "string" && r.prompt.trim();
     setSug(p, valid ? {...r, name, sig:skey(p)} : {name, error:r.error || "No prompt received", sig:skey(p)});
+    if (!r.path && !r.host) {
+      for (const other of matches) {
+        if (other === p) continue;
+        const osg = sugOf(other);
+        if (osg?.loading) setSug(other, {name, error:r.error || "No current prompt received", sig:skey(other)});
+      }
+    }
     if (requested && ownPend.target === nextTarget(p) && valid && !isActing(p))
       act(p, "The agent didn't start", moveRequest(p, {kind: "suggest", prompt: r.prompt}));
     relabelCard(name);

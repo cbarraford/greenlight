@@ -13639,6 +13639,29 @@ test("same-named workspaces isolate Next Step, live terminal resume, reset attem
   const goodPathA = {...sameA, suggestion: {label: "Run Repo A", prompt: "Prompt for Repo A", path: "/w/repoA/fix-ci"}};
   await page.evaluate(s => mc.update(s), {ts: now + 3.2, scanned: now + 3.2, pucks: [goodPathA, sameB]});
   assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo A", "matching snapshot suggestion.path arms Repo A");
+  // Pathed mc.suggest on equal-key Repo B populates and executes Repo B's exact prompt and path.
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(() => { window.__posts = [] });
+  await cells.nth(idxB).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "same-key", label: "Run Repo B", prompt: "Prompt for Repo B"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo B", "pathed suggest reply populates equal-key Repo B");
+  await page.click("#hcard .btn.nx");
+  const runEqB = (await posts(page, "run")).pop();
+  assert.equal(runEqB?.path, "/w/repoB/fix-ci", "equal-key Repo B click targets Repo B's path");
+  assert.equal(runEqB?.prompt, "Prompt for Repo B", "equal-key Repo B click sends Repo B's prompt");
+  // Duplicate failed-CI workspace page with no pipeline URL omits #wp-next and any empty .wgrp until a pathed prompt arrives.
+  const noUrlA = {...repoA, mr: {...repoA.mr, pipeline_url: ""}};
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; window.__posts = []; mc.update(s) }, {ts: now + 3.25, scanned: now + 3.25, pucks: [noUrlA, repoB]});
+  await cells.nth(idxA).click();
+  await page.waitForSelector("#bar .back");
+  assert.equal(await page.$("#wp-next"), null, "duplicate failed-CI workspace page omits #wp-next when unavailable");
+  assert.equal(await page.$$eval(".wgrp", gs => gs.filter(g => !g.children.length).length), 0, "workspace page omits empty .wgrp when no pipeline URL and Next step unavailable");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoA/fix-ci", key: "key-org/repoA", label: "Fix CI Repo A", prompt: "Fix A prompt"}, ""));
+  await page.evaluate(s => mc.update(s), {ts: now + 3.26, scanned: now + 3.26, pucks: [{...noUrlA, sig: "org/repoA-101-b"}, repoB]});
+  assert.equal(await page.textContent("#wp-next"), "Fix CI Repo A", "pathed suggestion restores #wp-next on duplicate workspace page");
+  await page.click("#bar .back");
   // While #hcard is open on Repo B (unavailable), removing Repo A immediately rebuilds the card and fires suggestCon; re-adding Repo A restores unavailable.
   await page.mouse.click(1, 1);
   await page.waitForSelector("#hcard", {state: "detached"});
@@ -13733,6 +13756,25 @@ test("same-named workspace callbacks handle host twins with distinct paths, cros
   await page.waitForSelector("#hcard");
   assert.equal(await page.$("#hcard .he.nx"), null, "same-project twin with different path does not show duplicate-repo unavailable notice");
   assert.equal(await page.textContent("#hcard .btn.nx"), "Review twin", "same-project twin accepts ordinary snapshot suggestion");
+
+  // Uncached hover on same-project twin 1 whose name-only reply answers twin 2's key settles twin 1's loading state instead of wedging it.
+  const twin1 = {...repoB, _runHost: "local", path: "/mac/w/fix-ci", suggest_key: "key-twin-1"};
+  const twin2 = {...repoB, _runHost: "devbox", path: "/box/w/fix-ci", state: "working", mr: null, suggest_key: "key-twin-2"};
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) },
+    {ts: now + 0.5, scanned: now + 0.5, halves: [{host: "local", label: "Mac", ts: now + 0.5, scanned: now + 0.5}, {host: "devbox", label: "box", ts: now + 0.5, scanned: now + 0.5}], pucks: [twin1, twin2]});
+  await page.locator(".cell[data-name='fix-ci'][data-host='local']").hover();
+  await page.waitForSelector("#hcard .btn.nx");
+  assert.equal(await page.$eval("#hcard .btn.nx", b => b.disabled), true, "uncached twin 1 starts loading");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", key: "key-twin-2", label: "Twin 2 step", prompt: "Twin 2 prompt"}, ""));
+  const twin1Settled = await page.evaluate(() => {
+    const p1 = ui.snap.pucks.find(x => x._runHost === "local");
+    const p2 = ui.snap.pucks.find(x => x._runHost === "devbox");
+    return {p1Loading: !!sugOf(p1)?.loading, p1Err: !!sugOf(p1)?.error, p2Prompt: sugOf(p2)?.prompt || null};
+  });
+  assert.deepEqual(twin1Settled, {p1Loading: false, p1Err: true, p2Prompt: "Twin 2 prompt"}, "twin 2 reply settles twin 1's loading state instead of wedging it");
+  assert.equal(await page.$eval("#hcard .btn.nx", b => b.disabled), false, "twin 1 button recovers to enabled retry state");
 
   // 2. Pending retry ticket on Repo B with ambiguous un-pathed reply, mismatched key, or cross-repo shared-path hostless reply settles cleanly without running.
   const sameA = {...repoA, sig: "same-sig", suggest_key: "same-key"};
