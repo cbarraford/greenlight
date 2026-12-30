@@ -766,6 +766,139 @@ def snapshot(
     return _board_snapshot(snap, live, pucks, hosts.machines, source=source)
 
 
+def _clone_row(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **raw,
+        **({"agent": dict(raw["agent"])} if isinstance(raw.get("agent"), dict) else {}),
+        **({"next": dict(raw["next"])} if isinstance(raw.get("next"), dict) else {}),
+        **({"mr": dict(raw["mr"])} if isinstance(raw.get("mr"), dict) else {}),
+    }
+
+
+def _quick_row_worktree(
+    r: dict[str, Any],
+    ws_path: str,
+    live_goals: dict[str, Any],
+    board_sample: dict[str, tuple[dict[str, Any], dict[str, Any]]] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    fallback_repo = r.get("repo") or (r.get("project") or "").rsplit("/", 1)[-1]
+    if board_sample and r["id"] in board_sample:
+        sw, sag = board_sample[r["id"]]
+        w = dict(sw)
+        if not isinstance(w.get("repo"), str) or not w["repo"]:
+            w["repo"] = fallback_repo
+        raw_goal = live_goals.get(ws_path)
+        if isinstance(raw_goal, str):
+            w["comment"] = raw_goal
+        return w, sag
+    raw_mr = r.get("mr")
+    mr: dict[str, Any] = raw_mr if isinstance(raw_mr, dict) else {}
+    raw_rebase = r.get("rebase")
+    rebase: dict[str, Any] = raw_rebase if isinstance(raw_rebase, dict) else {}
+    branch = r.get("branch") or mr.get("source_branch") or rebase.get("branch") or ""
+    if isinstance(branch, str) and branch and not branch.startswith("refs/"):
+        branch = f"refs/heads/{branch}"
+    raw_goal = live_goals.get(ws_path)
+    comment = raw_goal if isinstance(raw_goal, str) else (r.get("goal") or "")
+    raw_ag = r.get("agent")
+    ag_row: dict[str, Any] = raw_ag if isinstance(raw_ag, dict) else {}
+    w = {
+        "id": r["id"],
+        "worktreeId": r["id"],
+        "displayName": r["name"],
+        "path": ws_path,
+        "repo": fallback_repo if isinstance(fallback_repo, str) else "",
+        "branch": branch if isinstance(branch, str) else "",
+        "comment": comment,
+        "lastOutputAt": ag_row.get("read_at") or ag_row.get("out_at"),
+    }
+    return w, None
+
+
+def _find_quick_match(
+    frame: DisplayFrame,
+    name: str,
+    path: str | None,
+) -> tuple[list[dict[str, Any]], int, str] | None:
+    try:
+        raw_snap = frame.scan
+    except (OSError, ValueError):
+        return None
+    raw_rows = raw_snap.get("rows") if isinstance(raw_snap, dict) else None
+    if not isinstance(raw_rows, list):
+        return None
+    matches = [r for r in raw_rows if isinstance(r, dict) and r.get("name") == name and isinstance(r.get("id"), str) and r["id"]]
+    if not matches:
+        return None
+    idx = next((i for i, r in enumerate(matches) if r.get("path") == path), None) if path else (0 if len(matches) == 1 else None)
+    if idx is None:
+        return None
+    ws_path = matches[idx].get("path")
+    if not isinstance(ws_path, str) or not ws_path or not os.path.exists(ws_path):
+        return None
+    return matches, idx, ws_path
+
+
+def quick_puck_snapshot(
+    name: str,
+    *,
+    path: str | None = None,
+    source: DashDataSource | None = None,
+) -> dict[str, Any] | None:
+    """Build a single-workspace puck directly from ``last.json`` + local files without a fleet ``live_agents()`` scan.
+
+    Returns ``None`` when hooks are overridden or the workspace is missing, ambiguous, or deleted on disk so the
+    caller falls back to the full ``snapshot(full=True, only_name=name)``.
+    """
+    import fullsend  # noqa: PLC0415
+    import greenlight  # noqa: PLC0415
+
+    custom_live = resolve("live_agents", None, source=source)
+    if custom_live is not None and custom_live is not live_agents:
+        return None
+    frame = DisplayFrame(source=source)
+    found = _find_quick_match(frame, name, path)
+    if found is None:
+        return None
+    matches, idx, ws_path = found
+
+    cloned = [_clone_row(m) for m in matches]
+    r = frame.cards.keyed(cloned)[idx]
+    _normalize_row(r)
+    r.setdefault("goal", "")
+    said = r["agent"].get("said")
+    if isinstance(said, str) and len(said) > len(r["agent"]["last"]):
+        r["agent"]["last"] = said[-20000:]
+
+    live_goals = _read_cached_json_file(greenlight.STATE / "goals.json") or {}
+    scan_mtime = 0.0
+    with contextlib.suppress(OSError):
+        scan_mtime = (greenlight.STATE / "last.json").stat().st_mtime
+    board_sample, _ = _recent_board_agents(scan_mtime)
+    w, sag = _quick_row_worktree(r, ws_path, live_goals, board_sample)
+    r["repo"] = w["repo"]
+    if sag is not None:
+        update_agent(r, w, sag, time.time() * 1000, full=True)
+    elif w.get("lastOutputAt") is not None:
+        r["agent"]["last_output_at"] = w["lastOutputAt"]
+
+    if len(matches) > 1:
+        frame.shared = {name}
+    project = r.get("project")
+    if isinstance(project, str) and project and r.get("forge") and project not in greenlight.REPO_MAIN:
+        greenlight.seed_row_main(r)
+    hosts = WorkspaceHosts({r["id"]: (w, sag or {})})
+    if isinstance(project, str) and project and (main_path := greenlight.repo_main(project)):
+        hosts.main_paths[project] = main_path
+        if w["repo"]:
+            hosts.main_paths[w["repo"]] = main_path
+    members = fullsend.members()
+    card = frame.card(r, r["name"])
+    failed = card.get("failed_approaches") if len(matches) == 1 else None
+    puck = _dashboard_puck(r, w, frame, hosts, members, card, include_thumbs=True, source=source)
+    return {"pucks": [puck], "failed_approaches": failed}
+
+
 def _puck_mr(r: dict[str, Any], frame: DisplayFrame, *, include_thumbs: bool = True) -> Any:
     mr = r.get("mr") or {}
     mr_out = mr and {
