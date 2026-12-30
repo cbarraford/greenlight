@@ -10,13 +10,15 @@ fs.copyFileSync(path.join(__dirname, "../app/", "terminal.html"), path.join(term
 fs.copyFileSync(path.join(__dirname, "../app/", "vendor", "ghostty-web.js"), path.join(termDir, "ghostty-web.js"));
 const TERM_PAGE = "file://" + path.join(termDir, "terminal.html");
 
+const TAB_KEY = ENGINE === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
+
 const PATCH = [
   "diff --git a/src/a.py b/src/a.py", "index 1..2 100644", "--- a/src/a.py", "+++ b/src/a.py",
   "@@ -1,3 +1,4 @@", " keep", "-old", "+new", "+more", " tail",
 ].join("\n") + "\n";
 
 const DIFF = {
-  comparison: "branch:fixture", op: "diff", path: "/w/auth-login", mode: "branch", base: "main", head: "a".repeat(40), cut: false,
+  comparison: "branch:fixture", op: "diff", path: "/w/billing", mode: "branch", base: "main", head: "a".repeat(40), cut: false,
   files: [["src/a.py", "2", "1"]], status: ["M"], patch: PATCH,
 };
 
@@ -50,8 +52,10 @@ function makeSnap() {
 }
 
 const DECISIONS = {
-  pings: [{ id: "p-1", ws: "auth-login", title: "Choose callback URL", text: "Which callback URL should we register?", options: ["Use /cb", "Use /oauth/cb"], reply: true }],
+  pings: [{ id: "p-1", ws: ["auth-login"], title: "Choose callback URL", text: "Which callback URL should we register?", options: ["Use /cb", "Use /oauth/cb"], reply: true, delivery: "desk" }],
   approvals: [],
+  desk: { nextRound: "12:30", budgetLeft: 0, budgetTotal: 3, awayUntil: null, quiet: false },
+  round: { slot: "2026-12-30 12:30", limit: 3, settled: 0 },
 };
 
 async function bootDash(browser) {
@@ -81,40 +85,54 @@ async function bootTerm(browser) {
   await page.evaluate(s => term.restore(s), null);
   await page.evaluate(t => term.workspaces(t), {
     ts: now, scanned: now,
-    trees: [{ ade: "orca", project: "acme/widgets", name: "auth-login", path: "/w/auth-login", branch: "auth-login", main: false, agent: "none" }],
+    trees: [{ ade: "orca", project: "acme/widgets", name: "billing", path: "/w/billing", branch: "billing", main: false, agent: "none" }],
   });
   if (await page.evaluate(() => document.body.classList.contains("noside"))) await page.evaluate(() => toggleSide());
   await page.waitForFunction(() => !document.body.classList.contains("sliding"));
   return page;
 }
 
-async function assertFocusStaysInside(page, selector, steps, label) {
-  for (let i = 0; i < steps; i++) {
-    await page.keyboard.press("Tab");
-    const info = await page.evaluate(sel => {
-      const box = document.querySelector(sel), ae = document.activeElement;
-      return { inside: !!(box && ae && box.contains(ae)), tag: ae?.tagName, id: ae?.id || "", cls: ae?.className || "" };
-    }, selector);
-    assert.ok(info.inside, `${label} Tab step ${i + 1} escaped ${selector}: landed on ${info.tag}#${info.id}.${info.cls}`);
-  }
-  for (let i = 0; i < steps; i++) {
-    await page.keyboard.press("Shift+Tab");
-    const info = await page.evaluate(sel => {
-      const box = document.querySelector(sel), ae = document.activeElement;
-      return { inside: !!(box && ae && box.contains(ae)), tag: ae?.tagName, id: ae?.id || "", cls: ae?.className || "" };
-    }, selector);
-    assert.ok(info.inside, `${label} Shift+Tab step ${i + 1} escaped ${selector}: landed on ${info.tag}#${info.id}.${info.cls}`);
+async function assertFocusStaysInside(page, selector, steps, label, keys = ["Tab", "Shift+Tab", "Alt+Tab", "Shift+Alt+Tab"]) {
+  for (const key of keys) {
+    for (let i = 0; i < steps; i++) {
+      await page.keyboard.press(key);
+      const info = await page.evaluate(sel => {
+        const box = document.querySelector(sel), ae = document.activeElement;
+        return { inside: !!(box && ae && box.contains(ae)), tag: ae?.tagName, id: ae?.id || "", cls: ae?.className || "" };
+      }, selector);
+      assert.ok(info.inside, `${label} ${key} step ${i + 1} escaped ${selector}: landed on ${info.tag}#${info.id}.${info.cls}`);
+    }
   }
 }
 
-async function checkFocusRing(page, selector, label) {
-  // Trigger keyboard modality first so :focus-visible engages on subsequent keyboard focus
-  await page.keyboard.press("Tab");
-  await page.evaluate(sel => {
+async function assertImeTabIgnored(page, inputSel, label) {
+  await page.click(inputSel);
+  const res = await page.evaluate(sel => {
     const el = document.querySelector(sel);
-    if (!el) throw new Error(`Missing element ${sel}`);
-    el.focus();
-  }, selector);
+    if (!el) throw new Error(`Missing IME input ${sel}`);
+    const ev1 = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true, isComposing: true });
+    const ok1 = el.dispatchEvent(ev1);
+    const stays1 = document.activeElement === el;
+    const ev2 = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    Object.defineProperty(ev2, "keyCode", { value: 229 });
+    const ok2 = el.dispatchEvent(ev2);
+    const stays2 = document.activeElement === el;
+    return { ok1, stays1, ok2, stays2, after: document.activeElement?.id || document.activeElement?.tagName };
+  }, inputSel);
+  assert.ok(res.ok1 && res.stays1, `${label}: IME isComposing Tab was hijacked: ${JSON.stringify(res)}`);
+  assert.ok(res.ok2 && res.stays2, `${label}: IME keyCode 229 Tab was hijacked: ${JSON.stringify(res)}`);
+}
+
+async function tabToAndCheckFocusRing(page, selector, label, maxSteps = 120) {
+  let reached = false;
+  for (let i = 0; i < maxSteps; i++) {
+    await page.keyboard.press(TAB_KEY);
+    if (await page.evaluate(sel => !!document.activeElement && document.activeElement.matches(sel), selector)) {
+      reached = true;
+      break;
+    }
+  }
+  assert.ok(reached, `${label}: real keyboard ${TAB_KEY} never reached ${selector} (ended on ${await page.evaluate(() => document.activeElement?.outerHTML?.slice(0, 140))})`);
   const st = await page.evaluate(sel => {
     const el = document.querySelector(sel);
     const cs = getComputedStyle(el);
@@ -127,18 +145,18 @@ async function checkFocusRing(page, selector, label) {
     };
   }, selector);
   assert.ok(st.active, `${label}: failed to focus ${selector}`);
-  if (ENGINE === "chromium" || st.fv) {
-    const hasOutline = st.outlineStyle !== "none" && st.outlineWidth >= 2;
-    const hasRingShadow = st.boxShadow !== "none" && !/^(?:rgb\([^)]+\)\s+0px\s+-2px\s+0px\s+0px\s+inset|0px\s+-2px\s+0px\s+0px\s+rgb\([^)]+\)\s+inset)$/.test(st.boxShadow.trim())
-      && /0px\s+0px\s+0px\s+[2-5]px/.test(st.boxShadow);
-    assert.ok(hasOutline || hasRingShadow, `${label}: missing visible focus ring on ${selector}: ${JSON.stringify(st)}`);
-  }
+  assert.ok(st.fv, `${label}: :focus-visible did not engage on ${ENGINE} for ${selector}: ${JSON.stringify(st)}`);
+  const hasOutline = st.outlineStyle !== "none" && st.outlineWidth >= 2;
+  const hasRingShadow = st.boxShadow !== "none"
+    && !/^(?:rgb\([^)]+\)\s+0px\s+-2px\s+0px\s+0px\s+inset|0px\s+-2px\s+0px\s+0px\s+rgb\([^)]+\)\s+inset)$/.test(st.boxShadow.trim())
+    && /0px\s+0px\s+0px\s+[2-5]px/.test(st.boxShadow);
+  assert.ok(hasOutline || hasRingShadow, `${label}: missing visible focus ring on ${selector} (${ENGINE}): ${JSON.stringify(st)}`);
 }
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
-test("polish-9: Answer sheet Escape restores trigger focus (without trapping Tab)", async browser => {
+test("polish-9: Answer sheet traps Tab/Alt+Tab, preserves IME Tab, and restores trigger focus from Overview and List", async browser => {
   const page = await bootDash(browser);
   try {
     const triggerSel = ".acard .ans";
@@ -147,85 +165,145 @@ test("polish-9: Answer sheet Escape restores trigger focus (without trapping Tab
     assert.ok(triggerId, "agent card Answer button should have a stable id");
     await page.click(triggerSel);
     await page.waitForSelector(".sheetbg .sheet[role=dialog]");
+    assert.equal(await page.getAttribute(".sheetbg .sheet", "aria-modal"), "true");
     await page.evaluate(() => window.mc.asked({
       name: "auth-login", question: "Which provider?",
       options: [{ label: "Google" }, { label: "GitHub" }],
     }));
+    await assertFocusStaysInside(page, ".sheetbg .sheet", 8, "Answer sheet");
+    await assertImeTabIgnored(page, "#areply", "Answer sheet #areply");
+    // Focus slipped to body/scrim must be recaptured by document keydown Tab fallback
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press("Tab");
+    assert.ok(await page.evaluate(() => document.querySelector(".sheetbg .sheet").contains(document.activeElement)), "Tab from body should re-enter Answer sheet");
     // Background snapshot update while open must not break Escape focus restoration
     await page.evaluate(s => window.mc.update({ ...s, ts: s.ts + 1 }), makeSnap());
     await page.keyboard.press("Escape");
     assert.equal(await page.$(".sheetbg .sheet"), null, "Escape should close Answer sheet");
     const afterId = await page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
     assert.equal(afterId, triggerId, `Escape on Answer sheet should restore focus to #${triggerId}, got ${afterId}`);
+
+    // List view listRowAnswerClick -> Escape restores #lb-...
+    await page.click("#bar .seg button[data-view=list]");
+    const listBtnSel = '.lrow[data-name="auth-login"] .lbtn';
+    await page.waitForSelector(listBtnSel);
+    const listBtnId = await page.getAttribute(listBtnSel, "id");
+    assert.ok(listBtnId && listBtnId.startsWith("lb-"), `expected #lb-... id, got ${listBtnId}`);
+    await page.click(listBtnSel);
+    await page.waitForSelector(".sheetbg .sheet[role=dialog]");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$(".sheetbg .sheet"), null);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), listBtnId, "Escape from List Answer sheet should restore focus to List row button");
     assert.deepEqual(page._errs, []);
   } finally { await page.close(); }
 });
 
-test("polish-9: Decision Queue (#dq) traps Tab/Shift+Tab (including reply input) and Escape restores #bar-dq after renderBar", async browser => {
+test("polish-9: Decision Queue (#dq) traps Tab/Alt+Tab, preserves IME Tab, and restores #bar-dq and #bar-desk after renderBar", async browser => {
   const page = await bootDash(browser);
   try {
     await page.evaluate(d => window.mc.decisions(d), DECISIONS);
     await page.click("#bar-dq");
     await page.waitForSelector("#dq[role=dialog]");
-    await assertFocusStaysInside(page, "#dq", 14, "Decision Queue");
-    // Also verify Tab stays trapped when focused in #dq-reply, then Escape exits reply and Escape closes #dq
+    await assertFocusStaysInside(page, "#dq", 10, "Decision Queue");
+    await assertImeTabIgnored(page, "#dq-reply", "Decision Queue #dq-reply");
+    await assertFocusStaysInside(page, "#dq", 4, "Decision Queue from #dq-reply");
     await page.focus("#dq-reply");
-    await assertFocusStaysInside(page, "#dq", 6, "Decision Queue from #dq-reply");
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "dq-active", "first Escape from #dq-reply should return focus to #dq-active");
     await page.keyboard.press("Escape");
     assert.equal(await page.$("#dq"), null, "Escape should close Decision Queue");
-    const after = await page.evaluate(() => ({ tag: document.activeElement?.tagName, id: document.activeElement?.id || "" }));
-    assert.equal(after.id, "bar-dq", `Escape on #dq should restore focus to #bar-dq even after renderBar, got ${JSON.stringify(after)}`);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-dq", "Escape on #dq should restore focus to #bar-dq even after renderBar");
+
+    // #bar-desk round trigger -> dqOpenRound -> Escape restores #bar-desk even after renderBar
+    await page.waitForSelector("#bar-desk");
+    await page.click("#bar-desk");
+    await page.waitForSelector("#dq[role=dialog]");
+    await page.evaluate(s => window.mc.update({ ...s, ts: s.ts + 2 }), makeSnap());
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$("#dq"), null, "Escape should close Decision Queue round");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-desk", "Escape on #dq round should restore focus to #bar-desk");
     assert.deepEqual(page._errs, []);
   } finally { await page.close(); }
 });
 
-test("polish-9: Open Projects (#pp) traps Tab/Shift+Tab and Escape restores trigger focus", async browser => {
+test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recovers from body/detached opener, and stacks over #dq", async browser => {
   const page = await bootDash(browser);
+  const projects = [
+    { id: "p1", name: "Acme", repos: ["widgets"] },
+    { id: "p2", name: "Beta", repos: ["api"] },
+  ];
   try {
-    await page.focus("#stats-btn");
-    await page.evaluate(() => window.mc.pickProjects([
-      { id: "p1", name: "Acme", repos: ["widgets"] },
-      { id: "p2", name: "Beta", repos: ["api"] },
-    ], null, true));
+    // Re-render bar tail while #pp is open so original #bar-dq node is detached; Escape must still restore #bar-dq
+    await page.focus("#bar-dq");
+    await page.evaluate(ps => window.mc.pickProjects(ps, null, true), projects);
     await page.waitForSelector("#pp:not([hidden]) form[role=dialog]");
     assert.equal(await page.getAttribute("#pp form", "aria-modal"), "true");
-    await assertFocusStaysInside(page, "#pp form", 12, "Open Projects (#pp)");
+    await assertFocusStaysInside(page, "#pp form", 8, "Open Projects (#pp)");
+    await assertImeTabIgnored(page, "#pp input[type=text]", "Open Projects filter input");
+
+    // Document-level ppForm Tab fallback when focus slips to body/scrim
+    for (const key of ["Tab", "Alt+Tab"]) {
+      await page.evaluate(() => document.activeElement?.blur());
+      await page.keyboard.press(key);
+      assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), `${key} from body should re-enter #pp form`);
+    }
+
+    const origOpenerDetached = await page.evaluate(d => {
+      const orig = document.getElementById("bar-dq");
+      window.mc.decisions(d);
+      return !orig.isConnected && !!document.getElementById("bar-dq");
+    }, DECISIONS);
+    assert.ok(origOpenerDetached, "mc.decisions() should rebuild #bar-dq to exercise detached-opener fallback");
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close #pp");
-    const afterId = await page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName);
-    assert.equal(afterId, "stats-btn", `Escape on #pp should restore focus to #stats-btn, got ${afterId}`);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-dq", "Escape on #pp should restore focus to replaced #bar-dq");
+
+    // Stacked #pp over open #dq: #pp owns focus and Tab/Shift+Tab/Alt+Tab; Escape returns focus to #dq
+    await page.evaluate(d => window.mc.decisions(d), DECISIONS);
+    await page.click("#bar-dq");
+    await page.waitForSelector("#dq[role=dialog]");
+    await page.evaluate(ps => window.mc.pickProjects(ps, null, false), projects);
+    await page.waitForSelector("#pp:not([hidden]) form[role=dialog]");
+    assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), "#pp stacked over #dq must keep initial focus inside #pp");
+    await assertFocusStaysInside(page, "#pp form", 6, "Stacked #pp over #dq");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close top #pp first");
+    assert.ok(await page.evaluate(() => !!document.getElementById("dq") && document.getElementById("dq").contains(document.activeElement)), "Closing #pp over #dq should keep #dq open and return focus to #dq");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$("#dq"), null);
     assert.deepEqual(page._errs, []);
   } finally { await page.close(); }
 });
 
-test("polish-8: visible focus rings on active .wtabs, .wgoal textarea, and .gldiff controls in dashboard.html and terminal.html", async browser => {
+test("polish-8: real keyboard Tab reveals visible :focus-visible rings on .wtabs, .wgoal textarea, and .gldiff controls in Chromium and WebKit", async browser => {
   const dash = await bootDash(browser);
   try {
-    await dash.evaluate(() => openPage("auth-login"));
+    // Open billing workspace page via real click on its Open button
+    await dash.click('.acard .open:not(.ans)');
     await dash.waitForSelector(".wtabs button[aria-selected=true]");
-    await checkFocusRing(dash, ".wtabs button[aria-selected=true]", "dashboard active .wtabs");
-    // Open Goal editor textarea
+    await tabToAndCheckFocusRing(dash, ".wtabs button[aria-selected=true]", "dashboard active .wtabs");
+
+    // Open Goal editor textarea and walk into it via real keyboard Tab
     await dash.click("#wp-goal");
     await dash.waitForSelector(".wgoal textarea");
-    await checkFocusRing(dash, ".wgoal textarea", "dashboard .wgoal textarea");
-    // Switch to Diff tab and load diff
+    await tabToAndCheckFocusRing(dash, ".wgoal textarea", "dashboard .wgoal textarea");
+
+    // Switch to Diff tab, load diff, and walk via real keyboard Tab to active seg button and Viewed checkbox
     await dash.click("#wp-tab-diff");
     const req = await dash.evaluate(() => window.__posts.filter(m => m.cmd === "tree").pop().req);
     await dash.evaluate(([d, r]) => window.mc.tree({ ...d, req: r }), [DIFF, req]);
     await dash.waitForSelector("#main .gldiff .seg button[aria-checked=true]");
-    await checkFocusRing(dash, "#main .gldiff .seg button[aria-checked=true]", "dashboard .gldiff active seg");
-    await checkFocusRing(dash, "#main .gldiff input[type=checkbox]", "dashboard .gldiff checkbox");
+    await tabToAndCheckFocusRing(dash, "#main .gldiff .seg button[aria-checked=true]", "dashboard .gldiff active seg");
+    await tabToAndCheckFocusRing(dash, "#main .gldiff input[type=checkbox]", "dashboard .gldiff checkbox");
     assert.deepEqual(dash._errs, []);
   } finally { await dash.close(); }
 
   const term = await bootTerm(browser);
   try {
-    await term.evaluate(d => { diffs.add("/w/auth-login"); diffShow(d); }, DIFF);
+    await term.evaluate(d => { diffs.add("/w/billing"); diffShow(d); }, DIFF);
     await term.waitForSelector("#dlg:not([hidden]) .gldiff .seg button[aria-checked=true]");
-    await checkFocusRing(term, "#dlg .gldiff .seg button[aria-checked=true]", "terminal .gldiff active seg");
-    await checkFocusRing(term, "#dlg .gldiff input[type=checkbox]", "terminal .gldiff checkbox");
+    await tabToAndCheckFocusRing(term, "#dlg .gldiff .seg button[aria-checked=true]", "terminal .gldiff active seg");
+    await tabToAndCheckFocusRing(term, "#dlg .gldiff input[type=checkbox]", "terminal .gldiff checkbox");
     assert.deepEqual(term._errs, []);
   } finally { await term.close(); }
 });

@@ -6569,12 +6569,6 @@ test("answer sheet: on the board, a ping that names the workspace never hides wh
   assert.match(await shown("plan-c", ["plan-c"]), /Set the milestone/);
   assert.deepEqual(page._errs || [], []);
 });
-const tabToFullSend = async page => {  // the sheet's scrim covers the bar and the native palette has no Full send: ⇧Tab (⇧⌥Tab on WebKit, as on a Mac) back out of the sheet, which traps no focus, to the Full send box
-  const on = () => page.evaluate(() => document.activeElement.id === "fsbox");
-  for (let i = 0; i < 80 && !await on(); i++) await page.keyboard.press(ENGINE === "webkit" ? "Shift+Alt+Tab" : "Shift+Tab");
-  assert.ok(await on(), "⇧Tab never reached the Full send box");
-  await page.keyboard.press("Enter");
-};
 test("full send: its agent's question shows in the row with no last words, and its log answers it beside the row", async page => {
   const s = fsSnap(), q = "Which colour theme should the demo page use?";
   Object.assign(s.pucks[2], {state: "needs", agent: {...s.pucks[2].agent, state: "waiting", last: "", asking: {agent: "claude", kind: "question", text: q, cmd: ""}}});
@@ -6587,13 +6581,8 @@ test("full send: its agent's question shows in the row with no last words, and i
   assert.deepEqual(await page.$$eval(".fslog .fsans .aopts button", es => es.map(e => /Light|Dark/.exec(e.textContent)?.[0])), ["Light", "Dark"]);
   assert.match(await page.textContent(".fslog .fsans .aq"), /Which colour theme/);
   assert.equal(await page.locator(".fslog .fsask").count(), 0, "the question shows twice");
-  // A Full send row's Answer goes to the Basement (#438) and the list and hexes leave Chief's workspaces out: plan-c's sheet
-  // comes from a board workspace's (plan-a's), moved on with its Next
-  await page.click("#bar .seg button[data-view=list]");
-  await page.click('.lrow[data-name="plan-a"] .lbtn');
-  await page.click("#anext");
-  await tabToFullSend(page);
-  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't move on to plan-c over its log");
+  await page.click(".fsrow[data-fs='plan-c'] button[id^='fsans-']");
+  assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-c,plan-c,true", "the sheet didn't open on plan-c over its log");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "the log kept a second answer box under the sheet");
 });
 test("full send: a click is a pick, typed words aren't; a failed send keeps its error, and the sheet on another workspace is the one box", async page => {
@@ -6613,9 +6602,8 @@ test("full send: a click is a pick, typed words aren't; a failed send keeps its 
   await page.evaluate(() => mc.asked({name: "plan-c", kind: "prompt", question: "How many retries should I configure?", options: []}));  // it asks in words now
   await page.fill(".fslog .fsans #areply", "3"); await page.keyboard.press("Enter");
   assert.deepEqual((await posts(page, "answer")).pop(), {cmd: "answer", name: "plan-c", text: "3"}, "typed words are no pick");
-  await page.click("#bar .seg button[data-view=list]");  // plan-a, a board workspace, asks too: its sheet opens from the list while plan-c stays selected
-  await page.click('.lrow[data-name="plan-a"] .lbtn');
-  await tabToFullSend(page);  // plan-c's log still open under the sheet
+  await page.click(".fsrow[data-fs='plan-c'] button[id^='fsans-']");  // open the sheet over plan-c's open log, then move on to plan-a
+  await page.click("#anext");
   assert.equal(await page.evaluate(() => [ui.view, ui.answering, ui.fsSel, ui.fsLogOpen].join()), "fullsend,plan-a,plan-c,true");
   assert.equal(await page.locator(".fslog .fsans").count(), 0, "plan-c's box stayed under plan-a's sheet");
   assert.equal(await page.locator("#areply").count(), 1, "two composers with one id: typing reaches the wrong agent");
