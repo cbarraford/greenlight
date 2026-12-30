@@ -342,6 +342,28 @@ def drift_counts(root=ROOT):
     return out
 
 
+def check_css_ring_outline(root: Path = ROOT) -> list[str]:
+    """Fail when CSS passes --ds-ring / --ring (a box-shadow value) to outline/border."""
+    errs: list[str] = []
+    root = Path(root)
+    bad = re.compile(r"\boutline(?:-[a-z]+)?\s*:[^;{}]*var\(\s*--(?:ds-)?ring\s*\)")
+    targets = [
+        *sorted((root / "app").glob("*.html")),
+        root / "app" / "diff.js",
+        *sorted((root / "app" / "web" / "shared").glob("*.css")),
+    ]
+    for path in targets:
+        if not path.is_file():
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if bad.search(line):
+                errs.append(
+                    f"{path.relative_to(root)}:{lineno}: --ds-ring is a box-shadow value, not an outline colour "
+                    "(use box-shadow:var(--ds-ring) or outline:2px solid var(--ds-accent-ring))"
+                )
+    return errs
+
+
 def check_drift(root=ROOT):
     """Fail when any file uses literal design values that bypass the design tokens."""
     errs = []
@@ -501,6 +523,7 @@ def run_all(root=ROOT):
     errs.extend(check_html_csp_and_handlers(root))
     errs.extend(check_js_syntax(root))
     errs.extend(check_js_unsafe_patterns(root))
+    errs.extend(check_css_ring_outline(root))
     errs.extend(check_drift(root))
     return errs
 

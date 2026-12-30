@@ -550,7 +550,7 @@ button.aline:hover .aexp,button.aline:focus-visible .aexp{opacity:1}
   font:var(--ds-type-label-sm);line-height:16px;font-variant-numeric:tabular-nums;text-align:center}  /* a count badge in the hex's own ink (§10.5) */
 @media (prefers-reduced-motion: reduce){.fan .fp,.fan .backdrop,.fan .hub,.fieldwrap>.cell,.fan,.btn,.acard,.acard .open,.asid,.aconn,button.aline,button.aline .aexp,.hx .halo{transition:none}
   .hx .step{animation:none;opacity:.5}
-  .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on,#hcard .mg .go i{animation:none}}
+  .hx .pulse,.stagepop,.spin,#hcard,#hcard .gl.working,.rescan.on svg,#hcard .mg .go i{animation:none}}
 
 /* docks: the chat's context (right) and the park (left) */
 #dock,#park{position:fixed;top:var(--bar-h);bottom:var(--foot-h);width:var(--dock-w);z-index:20;background:var(--bar);
@@ -1063,7 +1063,8 @@ body.hasdock:not(.nohex) .empty{right:var(--dock-w)}
 svg[data-icon="working"]{animation:spin .9s linear infinite}
 body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,body.paused *::before,body.paused *::after{animation-play-state:paused !important}
 .rescan{display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:calc(-1 * var(--sp-2));border:0;background:none;color:inherit;font:inherit;min-height:16px;padding:0 var(--sp-1);border-radius:var(--r-0)}
-.rescan:hover{background:var(--fill)}.rescan.on{animation:spin .9s linear infinite;cursor:default}
+#rescan-btn{margin-left:0}.foot .rescan + .scan{margin-left:calc(-1 * var(--sp-2))}
+.rescan:hover{background:var(--fill)}.rescan.on{cursor:default}.rescan.on svg{animation:spin .9s linear infinite}
 
 /* shelf: waiting on others and done, neutral chips under the board */
 .shelf{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:6px var(--sp-3);padding:var(--sp-1) 16px var(--sp-3) var(--sp-4)}
@@ -1201,7 +1202,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wbar .btn.tog.on,.wbar .btn.on{background:var(--ds-element-active)} .wbar .btn.tog.on .ic{color:var(--accent-fg)}
 .btn.danger{background:var(--ds-status-crashed-solid);color:var(--ds-status-crashed-on-solid);font-weight:600} .btn.danger:hover:not(:disabled){background:var(--ds-red-10)}
 .wgoal textarea{box-sizing:border-box;width:100%;resize:vertical;padding:var(--sp-2);border:1px solid var(--ds-border-default);border-radius:var(--r-1);background:var(--ds-bg-surface);color:var(--text);font:var(--ds-type-body-copy)}
-.wgoal textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
+.wgoal textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)} .wgoal .sect{font:var(--ds-type-label);color:var(--text3)}
 .wgoal small,.wdel .why,.wrow small.why{flex:1;min-width:0;font:var(--ds-type-caption);color:var(--text3)}
 .wdel{box-shadow:inset 2px 0 0 var(--ds-status-crashed-solid)} .wdel h2{font:var(--ds-type-title-sm)} .wdel p{margin:0}
 .wdel .lost{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:var(--sp-2)} .wdel .lost li{display:flex;gap:var(--sp-2);align-items:flex-start;color:var(--ds-status-crashed-fg)}
@@ -1210,7 +1211,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .wtabs{display:flex;gap:var(--sp-1);box-shadow:inset 0 -1px 0 var(--hair)}
 .wtabs button{display:inline-flex;align-items:center;gap:var(--sp-1);height:32px;padding:0 var(--sp-3);border:0;background:none;color:var(--text2);font:var(--ds-type-label);cursor:pointer}
 .wtabs button:hover{color:var(--text)} .wtabs button[aria-selected=true]{color:var(--text);box-shadow:inset 0 -2px 0 var(--accent-solid)}
-.wtabs button:focus-visible{outline:2px solid var(--ds-ring);outline-offset:-2px} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
+.wtabs button:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} .wtabs button[aria-selected=true]:focus-visible{box-shadow:inset 0 -2px 0 var(--accent-solid)} @media (prefers-contrast: more){.wtabs button:focus-visible{outline-width:3px;outline-offset:-3px}} .wtabs small{font:var(--ds-type-label-sm);color:var(--text3);font-variant-numeric:tabular-nums}
 #wp-dhint{flex-basis:14em}
 .wdiff{display:flex;flex-direction:column;gap:var(--sp-2);min-width:0}
 .wdload .spin,.wdel .spin{width:12px;height:12px;display:inline-block;vertical-align:-1px}
@@ -1384,7 +1385,7 @@ body:has(>main.ov){background:var(--canvas)}
 /* toast: the one inverted surface, so it reads as passing (DESIGN.md §10.14) */
 .toast{position:fixed;left:50%;transform:translateX(-50%);z-index:90;display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);width:max-content;max-width:min(560px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);border-radius:var(--r-2);background:var(--text);color:var(--bg);box-shadow:var(--elev);font-size:var(--fs-3);animation:tin var(--t-base) var(--ease)}
 @keyframes tin{from{opacity:0;translate:0 8px}}
-@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on{animation:none}}
+@media (prefers-reduced-motion: reduce){.toast,.sheet,svg[data-icon="working"],#hcard .hf .gl.working,.spin,.rescan.on svg{animation:none}}
 .toast .tbadge{width:20px;height:20px;flex-shrink:0;display:flex;align-items:center;justify-content:center;color:inherit}
 .toast .tmsg{display:flex;flex-direction:column;gap:1px;flex:1 1 160px;min-width:0;line-height:var(--lh-2)} .toast .tmsg b{font-weight:600} .toast .tmsg>span{opacity:.75;font-size:var(--fs-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .toast .btn{flex-shrink:0;background:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bg) 35%,transparent);color:inherit;font-size:var(--fs-2)} .toast .btn:hover:not(:disabled){background:color-mix(in srgb,var(--bg) 14%,transparent)}
@@ -1936,7 +1937,9 @@ const GLDiff = (() => {
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
 .gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
 .gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
-.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px}
+.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:1px;box-shadow:none}
+.gldiff .seg button[aria-checked=true]:focus-visible{box-shadow:var(--ds-elevation-1)}
+@media (prefers-contrast: more){.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline-width:3px}}
 .gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
 .gldiff .dvw.all{color:var(--ds-diff-add-fg);background:var(--ds-diff-add-bg)}
 .gldiff .lite{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);cursor:pointer;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs)}
@@ -3183,7 +3186,7 @@ function agentCard(p){  // one size everywhere: title + action, status + step ba
         h("span", {title: sub}, sub)),
       h("div", {class:"aright"},
         h("span", {class:"el", "data-since": t0}, clock(t0)),
-        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: () => wait && !trust ? openAnswer(card._p) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
+        h("button", {class:"open" + (wait ? " ans" : ""), id: "ac-open-" + cssId(hexKey(p)), onclick: e => wait && !trust ? openAnswer(card._p, e.currentTarget) : openPuck(card._p)}, wait ? (trust ? "Open" : "Answer") : crash ? askLabel(p) : "Open"))),
     h("div", {class:"astatus"},
       statusPill(wait ? "wait" : crash ? "red" : "blue", wait ? "Needs you" : crash ? "Crashed" : forgeSay(p, DOING[p.step] || (steps.length && STEP_NAMES[p.step]) || "Working")),
       steps.length ? h("span", {class:"astep"}, curName ? [h("b", {}, curName), ` · ${Math.min(i + 1, n)}/${n}`] : `All ${n} steps done`) : null),
@@ -3466,10 +3469,10 @@ function deskStatusNode(st){
   if (st.state === "clear") {
     return h("span", {class: "deskline clear", "data-state": "clear", title: st.detail || st.line, "aria-label": label}, icon(glyph, 12), text);
   }
-  const onClick = () => {
+  const onClick = e => {
     if (st.state === "banner" && st.topKey) { mc.queue(true, st.topKey); return }
-    if (st.round) { dqOpenRound(st.round); return }
-    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen();
+    if (st.round) { dqOpenRound(st.round, e.currentTarget); return }
+    ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqOpen(e.currentTarget);
   };
   return h("button", {type: "button", id: "bar-desk", class: `deskline ${st.state}`, "data-state": st.state, title: st.detail || st.line, "aria-label": label, onclick: onClick},
     icon(glyph, 12), text);
@@ -3482,7 +3485,7 @@ function setPathFilter(r, repos, dirs){
 }
 function barTail(){  // bell and chat toggle; new tasks start from Chief in the chat, the palette is ⌘J, Settings ⌘, and the app menu
   return [
-    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: () => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle() },  // the bell is the Decision Queue: every gate waiting on you
+    (n => h("button", {id:"bar-dq", class:"btn ico dqbtn" + (ui.dq.open ? " on" : ""), "aria-pressed": String(ui.dq.open), "aria-keyshortcuts": "Meta+Shift+U", onclick: e => { ui.dq.t = 0; if (!ui.dq.open) post({cmd: "queue"}); dqToggle(false, e.currentTarget) },  // the bell is the Decision Queue: every gate waiting on you
         title: (n ? `${n} decision${n > 1 ? "s" : ""} waiting on you` : "Nothing waiting on you") + "  ⌘⇧U", "aria-label": n ? `Decision queue: ${n} waiting` : "Decision queue: none waiting"},
       bellSvg(16, !!n),
       n ? h("i", {class:"badge needs"}, String(n)) : null))(dqCount()),
@@ -4021,10 +4024,11 @@ function footer(){
   if (todo || nb) kids.push(h("span", {title: buildsTitle},
     nb ? icon("spark", 13) : null, (nb ? ` ${nb} building · ` : "") + `${todo} page${todo === 1 ? "" : "s"} to build` + (!buildsPar ? " (background builds off)" : "")));
   if (ui.snap) {
-    kids.push(h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
-      title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText),
+    kids.push(
       h("button", {class: "rescan" + (ui.rescan ? " on" : ""), id: "rescan-btn", title: stale ? "Retry scan (~40s)" : "Refresh now (~40s)", "aria-label": stale ? "Retry scan" : "Refresh now", disabled: !!ui.rescan,
-        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null));  // owed first: a snapshot that came before the click isn't its result
+        onclick: () => { takeOwed(); ui.rescanFail = 0; ui.rescanErr = null; rescanFor(); footer() }}, icon("refresh", 13), stale ? "Retry" : null),  // owed first: a snapshot that came before the click isn't its result; before .scan so text changes never shift it under the pointer
+      h("span", {class: "scan", style: scanTone === 2 ? `color:${ink("--red")}` : scanTone === 1 ? `color:${ink("--orange")}` : null,
+        title: "When greenlight last checked GitLab, GitHub and Orca for every workspace. It rescans when Greenlight opens and on the scan interval in Settings." + each}, scanText));
     if (se) {
       const lead = se.why ? se.why : ui.snap.scanned ? `The last scan stopped ${seWhen}, so these facts are from the one before.` : `The scan stopped ${seWhen}, so no workspaces have been scanned yet.`;
       kids.push(h("span", {class: "scanerr", title: lead + (se.fix ? `\nFix: ${se.fix}.` : "")},
@@ -4357,7 +4361,7 @@ function listSignals(p){
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
 const listPlainSay = p => p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
 const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openPuck(r._p) };
-const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p) };
+const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p, e.currentTarget) };
 const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
 function listAgent(p){
   const a = p.agent, t0 = agentSince(p), bid = "lb-" + cssId(hexKey(p)), avType = a.type;
@@ -7386,6 +7390,16 @@ function batchReview(st, qs, busy){
 }
 /* the sheet's keys, on the sheet itself (never the window): digits pick (a one-question picker or a reply sends at once, as a
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
+const MODAL_FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]):not([type='hidden']), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+function trapTab(e, box, fallback){
+  if (e.key !== "Tab" || !box) return false;
+  const fs = [...box.querySelectorAll(MODAL_FOCUSABLE)].filter(x => x.tabIndex >= 0 && x.getClientRects().length);
+  e.preventDefault(); e.stopPropagation();
+  if (!fs.length) { (fallback || box).focus(); return true }
+  const at = fs.indexOf(document.activeElement);
+  fs[e.shiftKey ? (at <= 0 ? fs.length - 1 : at - 1) : (at < 0 || at === fs.length - 1 ? 0 : at + 1)].focus();
+  return true;
+}
 function answerKeys(e){
   const p = answeringPuck(); if (!p || e.altKey) return;
   const st = askOf(p) || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
@@ -7517,7 +7531,17 @@ function pingBox(q, name){
       Object.assign(h("button", {type:"submit", id:"ap-send-" + pk, class:"btn", disabled: st.sending}, "Send"), {_focusKey: pSig + "\0send"})),
     st.sending ? h("div", {class:"ast"}, `Sending “${short(st.sentText, 60)}”…`) : null);
 }
-function openAnswer(target){ const p = typeof target === "string" ? null : target, name = p ? p.name : target; fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render(); const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust"); if (i) i.focus() }  // options: read the question first, nothing sends by accident
+function openAnswer(target, trigger = null){
+  const p = typeof target === "string" ? null : target, name = p ? p.name : target;
+  if (!ui.answering) {
+    const ae = (trigger instanceof HTMLElement && trigger) || (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null);
+    ui.answerBackEl = ae;
+    ui.answerBackId = ae && ae.id || "";
+  }
+  fsForget(name); ui.answering = name; ui.answeringKey = p ? wsKey(p) : null; ui.answerNote = null; render();
+  const i = document.querySelector(".abox .aopts button") ? document.getElementById("ahead") : document.getElementById("areply") || document.getElementById("atrust");
+  if (i) i.focus();  // options: read the question first, nothing sends by accident
+}
 /* a Full send workspace that needs you with no question open (answered, dismissed, or held back as a repeat): dash.py ask has
    Greenlight write one (asks.write_for); it comes like any other, and the sheet shows it in place of this */
 const fsWrites = p => { const a = askOf(p); return fsOn(p) && fsNeeds(p) && !asking(p) && !(a && (a.sending || chatLive(a))) };  // never over a reply being sent or a chat
@@ -7571,8 +7595,13 @@ function answerSheet(){
 }
 function closeAnswer(){
   const n = ui.answering; if (n) fsForget(n);  // Answer again asks again (the same state after a dismiss, or an error)
-  const back = ui.answerBack; ui.answering = ui.answeringKey = ui.answerBack = ui.answerNote = null; render();
-  ringBack(back);  // a (from j/k): back where it was
+  const back = ui.answerBack, backEl = ui.answerBackEl, backId = ui.answerBackId;
+  ui.answering = ui.answeringKey = ui.answerBack = ui.answerBackEl = ui.answerBackId = ui.answerNote = null; render();
+  if (back) ringBack(back);  // a (from j/k): back where it was
+  else {
+    const el = (backEl && backEl.isConnected && backEl) || (backId && document.getElementById(backId)) || null;
+    if (el) { ui.cardBack = true; el.focus({preventScroll: true}); ui.cardBack = false }
+  }
 }
 
 /* ---------- Stats: an opt-in sheet over diag.py bench (dash.py stats), opened from the footer, never on the board ----------
@@ -10338,10 +10367,10 @@ function dqLogRound(r){
   const again = r.answeredKeys.size - new Set([...r.answeredKeys].map(k => k.split("\n")[0])).size;  // a drift answered, changed and answered again: two decisions
   post({cmd: "roundDone", slot: r.slot, n: Math.max(r.initialN, r.shown.size + again, r.answeredKeys.size), settled, answered: r.answeredKeys.size, secs});
 }
-function dqOpen(){ if (ui.dq.open) return; hideCard(); ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element)
+function dqOpen(trigger = null){ if (ui.dq.open) return; hideCard(); const ae = (trigger instanceof HTMLElement && trigger) || document.activeElement; ui.dq = {...ui.dq, open: true, round: null, armed: null, reply: false, back: ae, backId: ae && ae.id || "", backName: (ae.matches(NAV) || ae === document.body) && ringNow()}; ui.dq.sel = null; ui.dq.idx = 0; render(); dqFocus() }  // backName: the ring, by name (a control inside a row goes back by element or id)
 ui.dqLoggedSlots = new Set();  // slots whose round this page already logged: reopened, their settled count isn't counted again
 ui.dqSlotSettled = {};  // slot -> the settled count its first log carries (0 once logged)
-function dqOpenRound(opts){
+function dqOpenRound(opts, trigger = null){
   const o = opts && typeof opts === "object" ? opts : {};
   const pending = ui.decisions && ui.decisions.round;
   const slot = String((o.slot != null ? o.slot : pending && pending.slot) || "");
@@ -10354,9 +10383,10 @@ function dqOpenRound(opts){
   const batch = ranked.length && ui.snap && ui.decisions ? dqBatch(ranked, limit) : null;  // null: filled once something waits and the page has both lists
   const wasOpen = ui.dq.open;
   if (!wasOpen) hideCard();
+  const ae = (trigger instanceof HTMLElement && trigger) || document.activeElement;
   ui.dq = {
     ...ui.dq, open: true, sel: null, idx: 0, armed: null, reply: false,
-    ...(wasOpen ? {} : {back: document.activeElement, backName: (document.activeElement.matches(NAV) || document.activeElement === document.body) && ringNow()}),
+    ...(wasOpen ? {} : {back: ae, backId: ae && ae.id || "", backName: (ae.matches(NAV) || ae === document.body) && ringNow()}),
     round: {settled, slot, startedAt: Date.now(), limit, batch, initialN: batch ? batch.length : 0, answeredKeys: new Set(), shown: new Set(), sent: {}, logged: false},
   };
   render(); dqFocus();
@@ -10369,15 +10399,16 @@ function dqExitRound(){
 function dqClose(fromToggle){
   if (!ui.dq.open) return;
   dqFinishRound();
-  clearTimeout(ui.dq.armT); const back = ui.dq.back, backName = ui.dq.backName;
-  ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, ...(fromToggle === true ? {} : {t: 0})}; render();
+  clearTimeout(ui.dq.armT); const back = ui.dq.back, backId = ui.dq.backId, backName = ui.dq.backName;
+  ui.dq = {...ui.dq, open: false, round: null, armed: null, reply: false, back: null, backId: "", ...(fromToggle === true ? {} : {t: 0})}; render();
   if (backName) ringBack(backName, false);  // the ring, by name: a render may have rebuilt its hex (never scrolled, as before)
   else if (back && back.isConnected && back !== document.body) back.focus({preventScroll: true});
+  else if (backId && document.getElementById(backId)) document.getElementById(backId).focus({preventScroll: true});
   else if (back && !back.isConnected && ui.view === "runway" && !ui.page) runwayKeys(back.id)?.focus({preventScroll: true});  // a Runway card's button, drawn again under the queue
 }
-function dqToggle(force){
+function dqToggle(force, trigger = null){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
-  if (force || !ui.dq.open) dqOpen(); else dqClose(true);
+  if (force || !ui.dq.open) dqOpen(trigger); else dqClose(true);
 }
 function dqFocus(){ const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
 function dqMove(d){
@@ -10552,6 +10583,7 @@ function dqKeys(e){
   if (ui.out) return;  // All output covers everything: its keys are its own
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "u") { e.preventDefault(); e.stopImmediatePropagation(); post({cmd: "queue"}); dqToggle(); return }
   if (!ui.dq.open) return;
+  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) { e.stopImmediatePropagation(); trapTab(e, document.getElementById("dq")); return }
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
     if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
@@ -10584,15 +10616,22 @@ function popBtn(v){ return ui.only ? document.createTextNode("") : h("button", {
 // Open projects on L1: the terminal page's dialog (terminal.html pickProjects), the same tiles and buttons; list comes from the app (a terminal page's projects, "" No Man's Land last)
 function pickProjects(list, only, here = true){
   const d = document.getElementById("pp") || document.body.appendChild(h("div", {id: "pp", hidden: true}));
-  const end = (restore = false) => { OverlayStack.pop("pp", restore); d.hidden = true; d.replaceChildren() };
+  const end = (restore = false) => {
+    d.hidden = true; d.replaceChildren();
+    const entry = OverlayStack.pop("pp", restore);
+    if (restore && entry?.opener && !entry.opener.isConnected && entry.opener.id) document.getElementById(entry.opener.id)?.focus({preventScroll: true});
+  };
   const pk = buildProjectPicker({list, only, here, onEdit: () => { end(); post({cmd: "editProjects"}) }});
   const yes = h("button", {class: "pri", type: "submit"});
   const no = h("button", {type: "button", onclick: () => end(true)}, "Cancel");
   const dh = h("div", {class: "dh"}, h("h3", null, "Open projects"), h("span", {class: "gap"}), pk.seg);
   const btns = h("div", {class: "btns"}, pk.ed, h("span", {class: "gap"}), pk.tot, no, yes);
-  const f = h("form", {class: "big nw", role: "dialog", "aria-label": "Open projects"}, dh, pk.body, btns);
+  const f = h("form", {class: "big nw", role: "dialog", "aria-modal": "true", "aria-label": "Open projects"}, dh, pk.body, btns);
   f.onsubmit = e => { e.preventDefault(); post({cmd: pk.isInPlace() ? "project" : "window", only: pk.selected()}); end() };
-  f.onkeydown = e => { if (e.key !== "Escape") e.stopPropagation() };
+  f.onkeydown = e => {
+    if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) { trapTab(e, f); return }
+    if (e.key !== "Escape") e.stopPropagation();
+  };
   d.replaceChildren(f); d.hidden = false; pk.syncMode(yes);
   OverlayStack.push({id: "pp", outside: false, close: () => end(true)});
   pk.find.focus();
@@ -11270,7 +11309,11 @@ document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
   if (centerKeys(e)) return;  // j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
-  if (e.key === "Tab" && ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom,#pp:not([hidden])")) { statsTrap(e); return }
+  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const ppForm = document.querySelector("#pp:not([hidden]) form[role=dialog]");
+    if (ppForm) { trapTab(e, ppForm); return }
+    if (ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom")) { statsTrap(e); return }
+  }
   if (e.key === "Escape" && ui.stats) statsOpen(false);
   else if (e.key === "Escape" && document.getElementById("hcard")) hideCard();  // the card first: Esc again backs out
   else if (e.key === "Escape" && document.getElementById("fstip")) fsTipHide(true);

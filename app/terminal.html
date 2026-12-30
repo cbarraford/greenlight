@@ -269,7 +269,7 @@ body.gl-hidden *,body.paused *,.ws[data-offscreen] svg[data-icon="working"]{anim
 /* usage-meters:end */
 #bfoot .live{display:inline-flex;align-items:center;gap:6px} #bfoot .live::before{content:"";width:6px;height:6px;border-radius:var(--r-full);background:var(--ds-accent-solid)}
 #bfoot .live.off::before{background:var(--ds-status-queued-solid)} #bfoot .live.connecting::before{background:var(--ds-status-working-solid)}
-#bfoot .rescan{display:flex;margin-left:calc(-1 * var(--ds-space-8));padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
+#bfoot .rescan{display:flex;padding:2px;border:0;border-radius:var(--r-xs);background:none;color:inherit;cursor:pointer} #bfoot .rescan + .scan{margin-left:calc(-1 * var(--ds-space-8))} #bfoot .rescan:hover:not(:disabled){background:var(--ds-element-hover);color:var(--fg)}
 #bfoot .rescan:disabled{cursor:default} #bfoot .rescan.on svg{animation:spin .9s linear infinite} #bfoot .scan.warn{color:var(--o)} #bfoot .scan.bad,#bfoot .scanerr{color:var(--r)}
 #bfoot .bugb{display:inline-flex;align-items:center;justify-content:center;gap:var(--ds-space-4);min-width:24px;height:24px;padding:0 var(--ds-space-4);border:0;border-radius:var(--ds-radius-xs);background:none;color:var(--ds-fg-muted);font:var(--ds-type-caption);white-space:nowrap;cursor:default;flex-shrink:0}
 #bfoot .bugb:hover{background:var(--ds-element-hover);color:var(--ds-fg-default)} #bfoot .bugb:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:-2px;box-shadow:none} #bfoot .bugb .bs,#bfoot.tight .bugb .bl,#bfoot.tightest .bugb .bs,#bfoot.tightest:has(.scanerr) .bugb{display:none} #bfoot.tight:not(.tightest) .bugb .bs{display:inline}
@@ -997,7 +997,9 @@ const GLDiff = (() => {
 .gldiff .seg{display:inline-flex;padding:var(--ds-space-2);gap:var(--ds-space-2);border-radius:var(--ds-radius-sm);background:var(--ds-element-rest)}
 .gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
 .gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
-.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-ring);outline-offset:1px}
+.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:1px;box-shadow:none}
+.gldiff .seg button[aria-checked=true]:focus-visible{box-shadow:var(--ds-elevation-1)}
+@media (prefers-contrast: more){.gldiff button:focus-visible,.gldiff input:focus-visible,.gldiff textarea:focus-visible{outline-width:3px}}
 .gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
 .gldiff .dvw.all{color:var(--ds-diff-add-fg);background:var(--ds-diff-add-bg)}
 .gldiff .lite{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);cursor:pointer;padding:var(--ds-space-4) var(--ds-space-8);border-radius:var(--ds-radius-xs)}
@@ -6238,7 +6240,7 @@ function foot(list = UM.list){
   sc.title = "When greenlight last checked GitLab, GitHub and your workspaces. It rescans when Greenlight opens and on the scan interval in Settings.";
   const rb = iconBtn("rescan" + (S.rescanning ? " on" : ""), I.refresh(13), "Refresh now (~40s)", requestScan, "Refresh now");
   rb.disabled = S.rescanning;
-  const out = [st, sc, rb], se = scanFailure();
+  const out = [st, rb, sc], se = scanFailure();
   const empty = $("emptyWorkspaces");
   if (empty) showEmptyWorkspaces(empty, se);  // a compact refresh can change the failure without changing rows
   if (se && !S.rescanning) {
