@@ -27,15 +27,18 @@ def _mr(iid, state="merged", branch="b", sha=None, author=None):
     }
 
 
+_WORLD_ME_DEFAULT = object()
+
+
 class World:
     """A fake GitLab project plus fake git worktrees. Every git/glab call cleanup.py makes goes through run()."""
 
-    def __init__(self, mrs=(), approvals=None, versions=None, cant=(), me=None):
+    def __init__(self, mrs=(), approvals=None, versions=None, cant=(), me=_WORLD_ME_DEFAULT):
         self.mrs = {m["iid"]: m for m in mrs}
         self.approvals = approvals or {}  # iid -> [username]
         self.versions = versions or {}  # iid -> [head sha], newest first
         self.cant = set(cant)  # iids GitLab won't let me approve
-        self.me = cleanup.ME if me is None else me
+        self.me = cleanup.ME if me is _WORLD_ME_DEFAULT else me
         self.trees = {}  # path -> {merge, tip, dirty, unpushed, ancestors}
         self.calls = []
 
@@ -2436,10 +2439,13 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
     assert skipped[str(wt1)]["code"] == "local_commits"
     assert "@cleanup" in cleanup.greenlight.pinged()
 
-    # Pass 2a: ws2 hits transient MR lookup failure (including ", but " text) while ws1 remains actionable -> both preserved
+    # Pass 2a: ws2 (previously skipped) and ws3 (new) hit transient MR lookup failures containing ", but "
+    # while ws1 remains actionable -> ws2 preserved & carried in @cleanup ws; ws3 excluded; no error text pinged
     rows_partial = [
         {"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": skip_reason},
         {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip",
+         "reason": "MR lookup failed: request succeeded, but response was invalid"},
+        {"name": "ws3", "path": str(tmp_path / "ws3"), "tip": "ghi789", "verdict": "skip",
          "reason": "MR lookup failed: request succeeded, but response was invalid"},
     ]
     with mock.patch.object(cleanup, "git", return_value=""):
@@ -2448,7 +2454,8 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
     assert set(skipped) == {str(wt1), str(wt2)}
     assert skipped[str(wt2)]["code"] == "dirty"
     latest_ping = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
-    assert latest_ping["ws"] == ["ws1"]
+    assert latest_ping["ws"] == ["ws1", "ws2"]
+    assert "ws3" not in latest_ping["text"]
     assert "MR lookup failed:" not in latest_ping["text"]
 
     # Pass 2b: every skipped workspace fails lookup (MR lookup / repo / error / unknown repo) -> preserved & NOT resolved
@@ -2531,6 +2538,26 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
     assert "@cleanup" not in cleanup.greenlight.pinged()
     assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
 
+    # Pass 5: workspace cleared in an earlier pass must NOT block @cleanup resolution on a later unrelated lookup error
+    cleanup.ask_chief([
+        {"name": "ws-cleared", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws-still", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
+    # Pass 5b: ws-cleared clears while ws-still stays actionable -> ws-cleared retired from @cleanup
+    cleanup.ask_chief([
+        {"name": "ws-cleared", "verdict": "keep", "reason": "MR !99 is open"},
+        {"name": "ws-still", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ])
+    # Pass 5c: ws-still clears while ws-cleared hits an unrelated lookup error -> @cleanup MUST resolve
+    cleanup.ask_chief([
+        {"name": "ws-cleared", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {"name": "ws-still", "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
+
 
 def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home, monkeypatch):
     """Post-merge lifecycle steps apply only to your own MRs, never to someone else's merged MR or
@@ -2546,12 +2573,16 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
     gh_prs = [
         _gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}},
         _gh_pr(126, "MERGED", "my-deploy", head_oid="h126") | {"author": {"login": "gh-me"}},
+        _gh_pr(127, "MERGED", "my-older-deploy", head_oid="h127") | {"author": {"login": "gh-me"}},
+        _gh_pr(128, "MERGED", "teammate/newer", head_oid="h128") | {"author": {"login": "teammate"}},
+        _gh_pr(129, "MERGED", "my-newer-deploy", head_oid="h129") | {"author": {"login": "gh-me"}},
     ]
     gh_world = _gh_world(gh_prs)
     gh_world.tree("/w/review-123", tip="h123")
     gh_world.tree("/w/mr-123", tip="h123")
     gh_world.tree("/w/my-deploy", tip="h126", merge="my-deploy")
     gh_world.tree("/w/review-own-126", tip="h126")
+    gh_world.tree("/w/linked-127", tip="h127")
     gh_rp = _gh_repo("acme/gizmos")
 
     assert _evaluate(
@@ -2565,12 +2596,30 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
         {"path": "/w/review-own-126", "branch": "", "comment": "Review #126: self review"},
         gh_rp,
     ) == ("candidate", "MR #126 merged")
+    # Matching explicit link + Review comment clears post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review #126: self review", "linkedPR": {"number": 126}},
+        gh_rp,
+    ) == ("candidate", "MR #126 merged")
     # Stale "Review #123" comment on a detached checkout linked to own newer PR #126 MUST NOT bypass #126's post-merge
     assert _evaluate(
         gh_world,
         {"path": "/w/review-own-126", "branch": "", "comment": "Review #123: old review", "linkedPR": 126},
         gh_rp,
     ) == ("keep", "MR #126 merged, still to do: deploy")
+    # Reverse numbering order: linkedPR=127 (own older PR, HEAD=h127) + stale "Review #129" (own) or "Review #128" (teammate)
+    for linked_val in (127, {"number": 127}):
+        assert _evaluate(
+            gh_world,
+            {"path": "/w/linked-127", "branch": "", "comment": "Review #129: stale", "linkedPR": linked_val},
+            gh_rp,
+        ) == ("keep", "MR #127 merged, still to do: deploy")
+        assert _evaluate(
+            gh_world,
+            {"path": "/w/linked-127", "branch": "", "comment": "Review #128: stale teammate", "linkedPR": linked_val},
+            gh_rp,
+        ) == ("keep", "MR #127 merged, still to do: deploy")
     # Wrong forge prefix ("!" on GitHub) MUST NOT bypass post-merge
     assert _evaluate(
         gh_world,
@@ -2594,23 +2643,63 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
     gh_err_world.tree("/w/mr-123", tip="h123")
     gh_err_world.tree("/w/review-123", tip="h123")
     orig_run = gh_err_world.run
+    gh_user_calls = 0
 
     def fail_user(cmd, **kw):
+        nonlocal gh_user_calls
         if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+            gh_user_calls += 1
             raise RuntimeError("rate limit")
         return orig_run(cmd, **kw)
 
     gh_err_world.run = fail_user
+    gh_err_rp = _gh_repo("acme/gizmos")
+    gh_err_world.tree("/w/mr-123-b", tip="h123")
     assert _evaluate(
         gh_err_world,
         {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
-        _gh_repo("acme/gizmos"),
+        gh_err_rp,
     ) == ("keep", "MR #123 merged, still to do: deploy")
+    # Second workspace on same Repo caches the failed lookup instead of retrying `gh api user` serially
+    assert _evaluate(
+        gh_err_world,
+        {"path": "/w/mr-123-b", "branch": "refs/heads/mr-123"},
+        gh_err_rp,
+    ) == ("keep", "MR #123 merged, still to do: deploy")
+    assert gh_user_calls == 1
     assert _evaluate(
         gh_err_world,
         {"path": "/w/review-123", "branch": "", "comment": "Review #123: teammate fix"},
-        _gh_repo("acme/gizmos"),
+        gh_err_rp,
     ) == ("candidate", "MR #123 merged")
+
+    # Malformed/empty successful GitHub `gh api user` responses fail closed on merged PRs and skip open PRs
+    for bad_login in ("", 123):
+        gh_bad_prs = [
+            _gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}},
+            _gh_pr(130, "OPEN", "open-pr", head_oid="h130") | {"author": {"login": "teammate"}, "latestReviews": []},
+        ]
+        gh_bad_world = _gh_world(gh_bad_prs)
+        gh_bad_world.tree("/w/mr-123", tip="h123")
+        gh_bad_world.tree("/w/open-130", tip="h130", merge="open-pr")
+        orig_bad_run = gh_bad_world.run
+
+        def bad_gh_user(cmd, _orig=orig_bad_run, _bad=bad_login, **kw):
+            if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": _bad}), "")
+            return _orig(cmd, **kw)
+
+        gh_bad_world.run = bad_gh_user
+        assert _evaluate(
+            gh_bad_world,
+            {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
+            _gh_repo("acme/gizmos"),
+        ) == ("keep", "MR #123 merged, still to do: deploy")
+        assert _evaluate(
+            gh_bad_world,
+            {"path": "/w/open-130", "branch": "refs/heads/open-pr"},
+            _gh_repo("acme/gizmos"),
+        ) == ("skip", "MR lookup failed: missing GitHub login")
 
     # GitLab: per-host `glab api user` identity (even when ME/greenlight._me() differs, e.g. GitHub fallback)
     monkeypatch.setattr(cleanup, "ME", "gh-only-user")
@@ -2658,19 +2747,56 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home,
     ) == ("keep", "MR !125 merged, still to do: deploy")
     assert ["glab", "api", "--hostname", "gitlab.internal", "user"] in gl_world.calls
 
-    # Fail closed on GitLab when `glab api user` fails for a non-detached MR
+    # Fail closed on GitLab when `glab api user` fails (bounded to one attempt per Repo/scan, retried on next Repo)
     gl_err_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me="gl-self")
     gl_err_world.tree("/w/mr-124", tip="h124")
+    gl_err_world.tree("/w/mr-124-b", tip="h124")
+    gl_err_world.tree("/w/mr-124-c", tip="h124")
     orig_gl_run = gl_err_world.run
+    gl_user_calls = 0
 
     def fail_gl_user(cmd, **kw):
+        nonlocal gl_user_calls
         if cmd[0] == "glab" and cmd[-1] == "user":
+            gl_user_calls += 1
             raise RuntimeError("glab offline")
         return orig_gl_run(cmd, **kw)
 
     gl_err_world.run = fail_gl_user
+    gl_err_rp = _repo("acme/gizmos")
+    for p in ("/w/mr-124", "/w/mr-124-b", "/w/mr-124-c"):
+        assert _evaluate(gl_err_world, {"path": p, "branch": "refs/heads/mr-124"}, gl_err_rp) == (
+            "keep",
+            "MR !124 merged, still to do: deploy",
+        )
+    assert gl_user_calls == 1
+    # Next scan creates a fresh Repo and succeeds once GitLab recovers
+    gl_err_world.run = orig_gl_run
+    assert _evaluate(gl_err_world, {"path": "/w/mr-124", "branch": "refs/heads/mr-124"}, _repo("acme/gizmos")) == (
+        "candidate",
+        "MR !124 merged",
+    )
+
+    # Malformed/empty successful GitLab `glab api user` responses fail closed
+    for bad_user in ("", None):
+        gl_bad_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me=bad_user)
+        gl_bad_world.tree("/w/mr-124", tip="h124")
+        assert _evaluate(gl_bad_world, {"path": "/w/mr-124", "branch": "refs/heads/mr-124"}, _repo("acme/gizmos")) == (
+            "keep",
+            "MR !124 merged, still to do: deploy",
+        )
+
+    # GitLab reverse numbering order: linkedGitLabMR=125 (own) + stale "Review !129" MUST NOT bypass !125's post-merge
+    gl_conflict_world = World(
+        [
+            _mr(125, "merged", "my-gl-deploy", sha="h125", author="gl-self"),
+            _mr(129, "merged", "teammate/newer", sha="h129", author="teammate"),
+        ],
+        me="gl-self",
+    )
+    gl_conflict_world.tree("/w/linked-gl-125", tip="h125")
     assert _evaluate(
-        gl_err_world,
-        {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
+        gl_conflict_world,
+        {"path": "/w/linked-gl-125", "branch": "", "comment": "Review !129: stale", "linkedGitLabMR": 125},
         _repo("acme/gizmos"),
-    ) == ("keep", "MR !124 merged, still to do: deploy")
+    ) == ("keep", "MR !125 merged, still to do: deploy")

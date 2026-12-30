@@ -120,7 +120,6 @@ GL_CLEANUP_MR_FIELDS = (
 
 _CACHE_LOCK = threading.Lock()
 _GH_ME_LOCK = threading.Lock()
-_GL_ME_LOCK = threading.Lock()
 _TURN_MS_CACHE: dict[tuple[str, int, int, int, int], float] = {}
 _LAST_ROWS_CACHE: tuple[tuple[str, int, int, int, int] | None, list] = (None, [])
 _LAST_DATA_CACHE: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
@@ -297,21 +296,43 @@ class Repo:
         self._gh_found = found
         self._gh_truncated = truncated
 
+    def _repo_me_lock(self):
+        lock = getattr(self, "_me_lock", None)
+        if lock is None:
+            with _GH_ME_LOCK:
+                lock = getattr(self, "_me_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._me_lock = lock
+        return lock
+
     def github_me(self):
-        with _GH_ME_LOCK:
+        with self._repo_me_lock():
+            if (err := getattr(self, "_gh_me_err", None)) is not None:
+                raise RuntimeError(err)
             if getattr(self, "_gh_me", None) is None:
-                login = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
-                if not isinstance(login, str) or not login:
-                    raise RuntimeError("missing GitHub login")
+                try:
+                    login = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
+                    if not isinstance(login, str) or not login:
+                        raise RuntimeError("missing GitHub login")
+                except Exception as e:
+                    self._gh_me_err: str | None = str(e) or type(e).__name__
+                    raise
                 self._gh_me = login
             return self._gh_me
 
     def gitlab_me(self):
-        with _GL_ME_LOCK:
+        with self._repo_me_lock():
+            if (err := getattr(self, "_gl_me_err", None)) is not None:
+                raise RuntimeError(err)
             if getattr(self, "_gl_me", None) is None:
-                username = self._glab("user")["username"]
-                if not isinstance(username, str) or not username:
-                    raise RuntimeError("missing GitLab username")
+                try:
+                    username = self._glab("user")["username"]
+                    if not isinstance(username, str) or not username:
+                        raise RuntimeError("missing GitLab username")
+                except Exception as e:
+                    self._gl_me_err: str | None = str(e) or type(e).__name__
+                    raise
                 self._gl_me = username
             return self._gl_me
 
@@ -1246,19 +1267,44 @@ def _tip_in_finished_mrs(repo, path, tip, finished, *, strict_mr=False, allow_sq
     return _pushed_head_safe(repo, tip, finished, contains)
 
 
-def _is_detached_review(wt, branch, repo, mr):
-    """True for a detached-HEAD review checkout whose comment names `mr` (never scanned into last.json by greenlight.py)."""
+def _linked_mr_number(wt, repo):
+    if not isinstance(wt, dict):
+        return None
+    link = wt.get("linkedGitLabMR" if repo.forge == "gitlab" else "linkedPR")
+    num = link.get("number") if isinstance(link, dict) else link
+    return num if isinstance(num, int) and not isinstance(num, bool) and num > 0 else None
+
+
+def _is_detached_review(wt, branch, repo, mr, *, linked=None):
+    """True for a detached-HEAD review checkout whose comment names `mr` without a conflicting explicit link."""
     if branch or not isinstance(mr, dict):
+        return False
+    iid = mr.get("iid")
+    if not _is_int(iid) or (linked is not None and linked != iid):
         return False
     comment = (wt.get("comment") or "").strip() if isinstance(wt, dict) else ""
     m = REVIEW_REF.match(comment)
     if not m:
         return False
     expected_prefix = "!" if repo.forge == "gitlab" else "#" if repo.forge == "github" else None
-    if m.group(1) != expected_prefix:
-        return False
-    iid = mr.get("iid")
-    return _is_int(iid) and int(m.group(2)) == iid
+    return m.group(1) == expected_prefix and int(m.group(2)) == iid
+
+
+def _post_merge_block(mrs, repo, path, branch, wt):
+    """Return `(mr, left)` when a merged MR still has unfinished post-merge steps for this workspace."""
+    newest = mrs[0]
+    if newest["state"] != "merged":
+        return None
+    linked = _linked_mr_number(wt, repo)
+    targets = [m for m in mrs if linked is not None and m["iid"] == linked and m["state"] == "merged"]
+    if newest not in targets:
+        targets.append(newest)
+    for mr in targets:
+        if _is_detached_review(wt, branch, repo, mr, linked=linked):
+            continue
+        if (left := post_merge_left(path, repo.project, repo.forge, mr)) and not repo.is_others_mr(mr):
+            return mr, left
+    return None
 
 
 def _evaluate_with_mrs(mrs, repo, path, tip, *, branch="", wt=None):
@@ -1267,10 +1313,9 @@ def _evaluate_with_mrs(mrs, repo, path, tip, *, branch="", wt=None):
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
         active = newest if newest["state"] == "open" else open_mrs[0]
         return ("keep", f"MR {active['label']} is open"), None
-    if (newest["state"] == "merged" and not _is_detached_review(wt, branch, repo, newest)
-            and (left := post_merge_left(path, repo.project, repo.forge, newest))
-            and not repo.is_others_mr(newest)):
-        return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
+    if blocked := _post_merge_block(mrs, repo, path, branch, wt):
+        mr, left = blocked
+        return ("keep", f"MR {mr['label']} merged, still to do: {left}"), None
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
         reason += f" (older {', '.join(m['label'] for m in open_mrs)} open, stale)"
@@ -1648,14 +1693,14 @@ def _read_skipped_file():
 
 def _merge_skipped(rows, prev):
     data = {os.path.normpath(r["path"]): _skip_entry(r) for r in _actionable_skips(rows) if r.get("path")}
-    preserved = {}
+    has_preserved = False
     for r in rows:
         if _lookup_failed(r) and r.get("path"):
             key = os.path.normpath(r["path"])
             if key in prev and key not in data:
-                preserved[key] = prev[key]
                 data[key] = prev[key]
-    return data, preserved
+                has_preserved = True
+    return data, has_preserved
 
 
 def save_skipped(rows):
@@ -1700,21 +1745,19 @@ def _skip_detail(r):
 
 
 def _open_chief_workspaces():
-    """Workspace names named in currently open @cleanup outbox question(s), or empty set."""
-    names: set[str] = set()
+    """Workspace names named in the latest open @cleanup outbox question, or empty set."""
     for ev in reversed(greenlight.outbox_events()):
         if ev.get("resolve") == CHIEF_KEY:
-            break
+            return set()
         if ev.get("key") == CHIEF_KEY and ("text" in ev or "reopen" in ev):
             ws = ev.get("ws")
-            if isinstance(ws, list):
-                names.update(w for w in ws if isinstance(w, str) and w)
-    return names
+            return {w for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
+    return set()
 
 
-def _has_unresolved_lookup_failure(rows, preserved, *, prev_unreadable=False):
+def _has_unresolved_lookup_failure(rows, has_preserved, *, prev_unreadable=False):
     """True when a previously skipped workspace couldn't be re-checked on this pass due to a lookup error."""
-    if preserved:
+    if has_preserved:
         return True
     failed = [r for r in rows if _lookup_failed(r)]
     if not failed:
@@ -1735,18 +1778,21 @@ def ask_chief(rows):
     except OSError:
         prev, prev_unreadable = {}, True
     if prev_unreadable:
-        preserved = {}
+        has_preserved = False
     else:
-        data, preserved = _merge_skipped(rows, prev)
+        data, has_preserved = _merge_skipped(rows, prev)
         with contextlib.suppress(OSError):
             _write_skipped_file(data)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
+            open_ws = _open_chief_workspaces() if CHIEF_KEY in greenlight.pinged() else set()
+            carried = [r["name"] for r in rows if _lookup_failed(r) and r.get("name") in open_ws]
+            ping_ws = list(dict.fromkeys([r["name"] for r in left] + carried))
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
                             + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
-                            key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
-        elif CHIEF_KEY in greenlight.pinged() and not _has_unresolved_lookup_failure(rows, preserved, prev_unreadable=prev_unreadable):
+                            key=CHIEF_KEY, ws=ping_ws, kind="cleanup")
+        elif CHIEF_KEY in greenlight.pinged() and not _has_unresolved_lookup_failure(rows, has_preserved, prev_unreadable=prev_unreadable):
             greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 
