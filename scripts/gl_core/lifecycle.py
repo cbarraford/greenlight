@@ -592,9 +592,45 @@ def repo_merge_method(opts: Any, *, default_method: str) -> str:
 
 def mr_merge_method(how: str, mr: dict[str, Any]) -> str:
     """`how`, or GitHub's default for you there when the repository doesn't allow `how`. A typo stays, so its merge fails
-    instead of using a method nobody chose."""
+    instead of using a method nobody chose. Empty string when repo and branch rules leave no allowed method."""
+    if mr.get("_merge_methods_blocked"):
+        return ""
     allowed = mr.get("_merge_methods") or [how]
     return how if how in allowed or how not in MERGE_METHODS else str(allowed[0])
+
+
+def _parse_pr_rule(params: Any) -> tuple[int, set[str] | None, bool]:
+    """Parse a GitHub `pull_request` ruleset's parameters -> `(approvals, allowed_methods_or_None, valid)`."""
+    if not isinstance(params, dict):
+        return 0, None, False
+    approvals = params.get("required_approving_review_count", 0)
+    if type(approvals) is not int or approvals < 0:
+        return 0, None, False
+    if "allowed_merge_methods" not in params:
+        return approvals, None, True
+    raw = params["allowed_merge_methods"]
+    if not isinstance(raw, list) or not all(isinstance(m, str) for m in raw):
+        return approvals, None, False
+    return approvals, {m.strip().lower() for m in raw if m.strip().lower() in MERGE_METHODS}, True
+
+
+def gh_rules_policy(rules: list[Any]) -> dict[str, Any]:
+    """Summarize GitHub branch rulesets into approvals, linear-history, merge-method restriction, and validity."""
+    approvals, linear, valid = 0, False, True
+    restricted: set[str] | None = None
+    for r in rules:
+        rtype = r.get("type") if isinstance(r, dict) else None
+        if not isinstance(rtype, str) or not rtype.strip():
+            valid = False
+        elif rtype == "required_linear_history":
+            linear = True
+        elif rtype == "pull_request":
+            n, got, ok = _parse_pr_rule(r.get("parameters"))
+            approvals, valid = max(approvals, n), valid and ok
+            if got is not None:
+                restricted = got if restricted is None else (restricted & got)
+    methods = None if restricted is None else [m for m in MERGE_METHODS if m in restricted]
+    return {"approvals": approvals, "linear": linear, "methods": methods, "valid": valid}
 
 
 def repo_auto_stack(opts: Any, *, config: dict[str, Any]) -> bool:
