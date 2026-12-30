@@ -157,3 +157,64 @@ def test_a_broken_hook_file_is_named_without_a_traceback_and_a_linked_one_stays_
     dotfile.write_text("{}")
     assert run("install").returncode == 0
     assert link.is_symlink() and "Stop" in json.loads(dotfile.read_text())["hooks"]
+
+
+def test_installed_hooks_work_with_minimal_system_path_and_missing_saved_python(tmp_path, monkeypatch):
+    """Installed guard and relay hooks enforce exit-2 denials and relay wakeups under minimal PATH,
+    even when the saved Python path is gone or replaced by a directory and the wrapper falls back to `python3`."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    sys_py_ok = (
+        os.path.isfile("/usr/bin/python3") and os.access("/usr/bin/python3", os.X_OK)
+        and subprocess.run(["/usr/bin/python3", "-c", "pass"], capture_output=True, check=False).returncode == 0
+    )
+    if sys_py_ok:
+        minimal_path = "/usr/bin:/bin"
+    else:
+        fallback_bin = tmp_path / "sysbin"
+        fallback_bin.mkdir()
+        (fallback_bin / "python3").symlink_to(sys.executable)
+        minimal_path = f"{fallback_bin}{os.pathsep}/usr/bin:/bin"
+
+    with tempfile.TemporaryDirectory(prefix="gl-hook39-", dir="/tmp") as home:
+        monkeypatch.setenv("GREENLIGHT_HOME", home)
+        Path(home, "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}))
+        for saved_py in (None, "/nonexistent/greenlight-python3", str(tmp_path)):
+            with monkeypatch.context() as mp:
+                if saved_py is not None:
+                    mp.setattr(hook_setup.bins, "python", lambda p=saved_py: p)
+                hook_setup.main(["install"])
+            codex = json.loads(hook_setup.codex_path().read_text())
+            agy = json.loads(hook_setup.agy_path().read_text())
+            bash_guard = next(g for g in codex["hooks"]["PreToolUse"] if g.get("matcher") == "^Bash$")["hooks"][0]["command"]
+            agy_guard = next(g for g in agy[hook_setup.AGY_NAME]["PreToolUse"] if g.get("matcher") == "^run_command$")["hooks"][0]["command"]
+            relay_cmd = codex["hooks"]["PermissionRequest"][-1]["hooks"][0]["command"]
+            bare_env = {
+                "PATH": minimal_path,
+                "HOME": str(tmp_path),
+                "GREENLIGHT_HOME": home,
+                "GREENLIGHT_WORKSPACE": str(tmp_path),
+                "GREENLIGHT_SESSION": "mc-1234abcd",
+            }
+            denied = subprocess.run(
+                ["/bin/sh", "-c", bash_guard],
+                input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf $FOO/bar"}}),
+                capture_output=True, text=True, env=bare_env, check=False,
+            )
+            assert denied.returncode == 2 and "Blocked:" in denied.stderr, (saved_py, denied.returncode, denied.stderr)
+
+            agy_res = subprocess.run(
+                ["/bin/sh", "-c", agy_guard],
+                input=json.dumps({"toolCall": {"args": {"CommandLine": "rm -rf $FOO/bar"}}}),
+                capture_output=True, text=True, env=bare_env, check=False,
+            )
+            assert agy_res.returncode == 0 and json.loads(agy_res.stdout)["decision"] == "deny", (saved_py, agy_res.stdout, agy_res.stderr)
+
+            sock = hook_relay.listen()
+            assert sock is not None
+            try:
+                relay_res = subprocess.run(["/bin/sh", "-c", relay_cmd], input="", capture_output=True, text=True, env=bare_env, check=False)
+                assert relay_res.returncode == 0 and relay_res.stdout == "{}\n", (saved_py, relay_res.returncode, relay_res.stderr)
+                assert [ev["event"] for ev in hook_relay.receive(sock)] == ["permission"]
+            finally:
+                hook_relay.close(sock)
