@@ -735,3 +735,34 @@ def test_decisions_append_only_fast_path_and_atomic_update(decisions_env, monkey
     decisions.dismiss("Initial ping?\nOptions: Yes | No", key="k-init", ping=True)
     assert len(replaces) == 1
     assert next(r for r in decisions.load() if r["id"] == rid1)["closed"] == "dismissed"
+
+
+def test_decisions_malformed_utf8_resilience(decisions_env):
+    """Truncated or invalid UTF-8 bytes in decisions.jsonl must not crash load, calibrate, ping, or dismiss."""
+    f = decisions.file()
+    rid = decisions.asked("fix-001: mergeable. Merge !101?\nOptions: merge | hold", via="ping", key="fix-001")
+    valid_bytes = f.read_bytes()
+
+    # Append a truncated multi-byte UTF-8 sequence (e.g. interrupted append mid-emoji) and invalid bytes
+    f.write_bytes(valid_bytes + b'{"id":"d2","question":"mid-emoji\xf0\x9f\xff\xfe')
+    decisions.clear_cache()
+
+    loaded = decisions.load()
+    assert [r["id"] for r in loaded] == [rid]
+
+    # calibrate() and greenlight.ping() succeed despite the malformed trailing bytes
+    cal = decisions.calibrate()
+    assert isinstance(cal, dict)
+    greenlight.ping("fix-002: mergeable. Merge !102?" + OPTS, "fix-002", kind="Merge held")
+    assert len(decisions.load()) == 2
+
+    # dismiss() updates the valid record and rewrites decisions.jsonl as clean UTF-8
+    decisions.dismiss("fix-001: mergeable. Merge !101?", key="fix-001", ping=True)
+    after = decisions.load()
+    assert next(r for r in after if r["id"] == rid)["closed"] == "dismissed"
+    f.read_text(encoding="utf-8")  # rewritten cleanly without invalid UTF-8 bytes
+
+    # A file containing only invalid UTF-8 bytes loads as empty rather than crashing
+    f.write_bytes(b"\xff\xfe\x80\x81")
+    decisions.clear_cache()
+    assert decisions.load() == []
