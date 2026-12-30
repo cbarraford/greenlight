@@ -1271,6 +1271,11 @@ final class UITestServer {
             case "l1State":
                 app.tick()  // titles follow the chips on the tick
                 done(["ok": true, "l1": UITestServer.l1State(app)])
+            case "watchAsShipped":  // the Basement's hang check with its real guards from here on, not --uitest's stand-ins; replies what they read now
+                app.watchAsShipped = true
+                guard let web = webView(for: "terminal", app: app) else { return done(["ok": false, "error": "no terminal page"]) }
+                let g = app.termWatchGuards(web)
+                done(["ok": true, "active": g.active, "screenOn": g.screenOn, "visible": g.visible])
             case "hang":  // the main thread stuck for good, as a wedged app's is: only the watchdog's fallback can end it now
                 done(["ok": true])
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { while true { sleep(60) } }

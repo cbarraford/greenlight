@@ -7386,3 +7386,31 @@ def test_visual_context_preamble_stripped_for_decisions_and_turn_source():
     assert decisions.strip_visual_context_preamble(unterminated_vc) == (unterminated_vc, False)
     assert decisions.reply_of(unterminated_vc) == unterminated_vc
     assert chat.turn_source(unterminated_vc) == "chat"
+
+
+def test_corrupt_utf8_session_files_fall_back_to_fresh_session(gl_home, monkeypatch):
+    """Corrupted non-UTF-8 or NUL-containing Chief session files must return None rather than crashing turns."""
+    chat_dir = gl_home / "chat-corrupt"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(chat, "DIR", str(chat_dir))
+    monkeypatch.setattr(chat, "PIDFILE", str(chat_dir / "pid"))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+
+    sess_path = pathlib.Path(chat.session_path("claude"))
+    owner_path = chat_dir / f"session_owner_claude{chat.scope_suffix()}"
+
+    sess_path.write_bytes(b"\xff\xfe\x00corrupt")
+    owner_path.write_bytes(b"\xff\xfe\x00corrupt")
+    assert chat.session("claude") is None
+    assert chat.session_owner("claude") is None
+    assert chat._session_stamp("claude") is None
+
+    # Valid UTF-8 containing embedded NUL or empty content also falls back cleanly
+    for bad in (b"sid\x00bad", b""):
+        sess_path.write_bytes(bad)
+        assert chat.session("claude") is None
+        assert chat._session_stamp("claude") is None
+
+    # Writing a fresh session recovers cleanly
+    assert chat.session("claude", "fresh-sid") == "fresh-sid"
+    assert chat._session_stamp("claude") is not None

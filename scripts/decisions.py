@@ -142,7 +142,7 @@ def _load_uncached_with_raw(f):
     if not f.exists():
         return [], []
     records, raw_lines = [], []
-    for line in f.read_text().splitlines():
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
                 rec = json.loads(line)
@@ -782,7 +782,12 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
             if via == "ping" and _same_ping(r, rec, held=held):
                 if rec.get("loop_snapshot"):
                     return _reuse_loop(recs, r, key, rec)  # keep the actions and labels the user actually saw
-                r["kind"] = rec["kind"]
+                if (r.get("attention") or "attention" not in r) and (
+                        r.get("kind") != rec["kind"] or r.get("deadline") or (extra or {}).get("deadline")):
+                    # the app drops its interrupt too: weigh it afresh. An unset one may be inherited (attention.sent): None ends that
+                    r["attention"], r["attention_gen"] = None, _next_attention_gen(r)
+                if r.get("kind") != rec["kind"]:
+                    r["kind"], r["situation"] = rec["kind"], rec["situation"]  # match_ping finds it by its kind now, not the old one
                 # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
                 # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
                 r.update({f: v for f, v in (extra or {}).items() if f != "raw"})
@@ -2335,6 +2340,9 @@ def reopen_record(record_id=None, *, key=None, text=None):
 
 
 def main():
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     if cmd == "hook":
         try:  # a hook must never get in the session's way: silent, exit 0, whatever arrives
@@ -2392,5 +2400,6 @@ def main():
 
 
 if __name__ == "__main__":
-    diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
+    if not any(a in ("-h", "--help") for a in sys.argv[1:]):
+        diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
     main()

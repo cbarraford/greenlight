@@ -398,17 +398,101 @@ func runVoiceOfflineUnitTests(check: (String, Bool) -> Void) {
     }
     check("voice: you cutting in, not its own echo", isBargeIn("wait hold on a second", "Three MRs are ready") && !isBargeIn("three MRs are", "Three MRs are ready") && !isBargeIn("hold on", ""))
     if !AVSpeechSynthesisVoice.speechVoices().isEmpty {
-        let syn = AVSpeechSynthesizer(), pf = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1)!
-        var bufs = 0, ended = false, sc: AVAudioConverter?
-        syn.write(AVSpeechUtterance(string: "One minute.")) { b in
-            guard let b = b as? AVAudioPCMBuffer else { return }
-            if b.frameLength == 0 { ended = true; return }
-            if sc?.inputFormat != b.format { sc = AVAudioConverter(from: b.format, to: pf) }
-            if sc.flatMap({ convert(b, $0, pf) }) != nil { bufs += 1 }
+        do {  // single line via Voice.apple: audio converts for the player and ends once on didFinish (not a 0-frame buffer)
+            let v = Voice(), g = v.gen
+            var bufs = 0, frames = 0, ends = 0, gensOk = true
+            v.appleSpeech.onOut = { b, end, eg in
+                if eg != g { gensOk = false }
+                if let b { bufs += 1; frames += Int(b.frameLength) }
+                if end { ends += 1 }
+            }
+            v.apple("One minute.", g)
+            let until = Date() + 15
+            while ends == 0 && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.1)
+            check("voice: speech converts for the player and ends on didFinish (\(bufs) buffers, \(frames) frames, \(ends) end)",
+                  bufs > 0 && frames > 2000 && ends == 1 && gensOk && v.appleSpeech.isIdle)
         }
-        let until = Date() + 15
-        while !ended && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
-        check("voice: speech converts for the player and ends with an empty buffer (\(bufs) buffers)", bufs > 0 && ended)
+        do {  // three lines at once: serialized one at a time, full audio for every line, in order, one end each
+            let v = Voice(), g = v.gen, batch = ["First line.", "Second line.", "Third line."]
+            var order = [String](), curFrames = 0, framesPerLine = [Int](), ends = 0, gensOk = true
+            v.appleSpeech.onOut = { [unowned v] b, end, eg in
+                if eg != g { gensOk = false }
+                if let b {
+                    if let cur = v.appleSpeech.active?.utterance.speechString, order.last != cur { order.append(cur) }
+                    curFrames += Int(b.frameLength)
+                }
+                if end { ends += 1; framesPerLine.append(curFrames); curFrames = 0 }
+            }
+            for line in batch { v.apple(line, g) }
+            let until = Date() + 20
+            while ends < batch.count && Date() < until { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.1)
+            check("voice: three Apple lines at once arrive whole, in order, with one end each (\(framesPerLine) frames, order \(order))",
+                  ends == batch.count && order == batch && framesPerLine.count == batch.count
+                  && framesPerLine.allSatisfy { $0 > 2000 } && curFrames == 0 && gensOk && v.appleSpeech.isIdle)
+        }
+        do {  // barge-in: silence() drops waiting lines; late callbacks from cut-off line never touch the next reply
+            let v = Voice(), g1 = v.gen
+            var midLine = false, cut = false, leakedOld = false, newFrames = 0, newEnds = 0, seenLines = [String]()
+            v.appleSpeech.onOut = { [unowned v] b, end, eg in
+                if cut && eg == g1 { leakedOld = true; return }
+                if !cut && eg == g1 && b != nil {  // cut in on the first audio, so the line is always still being said
+                    midLine = v.appleSpeech.active?.utterance.speechString.hasPrefix("One two three") == true
+                    cut = true
+                    return v.silence()
+                }
+                if cut && eg == v.gen {
+                    if let b {
+                        if let cur = v.appleSpeech.active?.utterance.speechString, seenLines.last != cur { seenLines.append(cur) }
+                        newFrames += Int(b.frameLength)
+                    }
+                    if end { newEnds += 1 }
+                }
+            }
+            v.apple("One two three four five six seven eight nine ten.", g1)
+            v.apple("Waiting line one.", g1)
+            v.apple("Waiting line two.", g1)
+            let waitStart = Date() + 10
+            while !cut && Date() < waitStart { RunLoop.main.run(until: Date() + 0.02) }
+            v.apple("Stale line.", g1)  // stale gen must be ignored
+            v.apple("Fresh reply.", v.gen)
+            v.appleSpeech.speechSynthesizer(AVSpeechSynthesizer(), didFinish: AVSpeechUtterance(string: "late cut-off"))
+            let waitNew = Date() + 15
+            while newEnds == 0 && Date() < waitNew { RunLoop.main.run(until: Date() + 0.05) }
+            RunLoop.main.run(until: Date() + 0.3)
+            check("voice: barge-in drops waiting Apple lines and lets the next reply finish cleanly (\(newFrames) frames, \(newEnds) end, seen \(seenLines))",
+                  midLine && !leakedOld && newFrames > 2000 && newEnds == 1 && seenLines == ["Fresh reply."] && v.appleSpeech.isIdle)
+        }
+        do {  // cut in the moment a line starts, before any audio: a synthesizer reused after that loses about one next line in five
+            let v = Voice()
+            var frames = [Int: Int](), ends = [Int: Int]()
+            v.appleSpeech.onOut = { b, end, eg in
+                if let b { frames[eg, default: 0] += Int(b.frameLength) }
+                if end { ends[eg, default: 0] += 1 }
+            }
+            var whole = 0
+            let rounds = 20
+            for _ in 0..<rounds {
+                v.apple("One two three four five six seven eight nine ten.", v.gen)
+                v.silence()
+                let g = v.gen
+                v.apple("Fresh reply.", g)
+                let until = Date() + 5
+                while ends[g] == nil && Date() < until { RunLoop.main.run(until: Date() + 0.02) }
+                if frames[g, default: 0] > 2000 && ends[g] == 1 { whole += 1 }
+            }
+            check("voice: a line said right after an instant cut-in is whole (\(whole) of \(rounds))", whole == rounds && ends.count == rounds)
+        }
+        do {  // a line the system cancels still ends, once, so the queue can't stick
+            let v = Voice(), g = v.gen
+            var ends = 0
+            v.appleSpeech.onOut = { _, end, _ in if end { ends += 1 } }
+            v.apple("One two three four five six seven eight nine ten.", g)
+            if let u = v.appleSpeech.active?.utterance { v.appleSpeech.speechSynthesizer(AVSpeechSynthesizer(), didCancel: u) }
+            RunLoop.main.run(until: Date() + 1)
+            check("voice: a cancelled Apple line ends once (\(ends))", ends == 1 && v.appleSpeech.isIdle)
+        }
     } else {
         print("skip voice: no AVSpeechSynthesisVoice installed in this headless environment")
     }

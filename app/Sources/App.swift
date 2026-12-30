@@ -212,6 +212,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        watchTermPages()
         applyTheme()  // Settings › Appearance › Theme into DS.Palette before any view draws
         seedCenterPick(ud)
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] in
@@ -1816,6 +1817,65 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
             try? held.write(to: url, options: .atomic)
         }
     }
+    /// Wires the terminal pages' flow control, and restarts one that hangs while you're using the app. In the background,
+    /// with the screen off, or while a window is hidden macOS may slow a page to a crawl, so silence there proves nothing.
+    /// WebKit reloads a page whose process ended, and the sessions live in tmux, so the tabs come back as they were.
+    func watchTermPages() {
+        termFeedBatcher.onPause = { [weak self] web, tid, on in
+            self?.pauseTermPane(web: web, tid: tid, on: on)
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.termFeedBatcher.resetSilent()
+        }
+        let ws = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.didWakeNotification] {
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.termFeedBatcher.resetSilent()
+            }
+        }
+        let every: TimeInterval = 5, ticks = 4
+        let t = Timer(timeInterval: every, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.checkTermPageHangs(ticks: ticks, every: every)
+            }
+        }
+        t.tolerance = 1
+        RunLoop.main.add(t, forMode: .common)
+    }
+    func pauseTermPane(web: WKWebView, tid: Int, on: Bool) {
+        guard let wid = termId(web) else { return }
+        let id = "\(wid):\(tid)"
+        if !termBridge.pause(id: id, on) { ptys[id]?.pause(on) }
+    }
+    /// --uitest stands in for "in front, on a lit screen, visible"; a test turns this on to run the checks as the app ships them.
+    var watchAsShipped = false
+    /// What must all hold before a page's silence counts as a hang.
+    func termWatchGuards(_ web: WKWebView) -> (active: Bool, screenOn: Bool, visible: Bool) {
+        let test = uitest && !watchAsShipped
+        return (test || NSApp?.isActive == true, test || dashStream.isScreenOn, test || dashStream.isWebVisible(web, testMode: false))
+    }
+    func checkTermPageHangs(
+        ticks: Int = 4,
+        every: TimeInterval = 5,
+        active: Bool? = nil,
+        screenOn: Bool? = nil,
+        isVisible: ((WKWebView) -> Bool)? = nil,
+        webPid: ((WKWebView) -> pid_t?)? = nil,
+        killPid: ((pid_t) -> Int32)? = nil,
+        reload: ((WKWebView) -> Void)? = nil
+    ) {
+        let watching = termWebs.filter { web in
+            let now = termWatchGuards(web)
+            return (active ?? now.active) && (screenOn ?? now.screenOn) && (isVisible?(web) ?? now.visible)
+        }
+        for web in termFeedBatcher.silent(ticks: ticks, watching: watching) {
+            Diag.event("page_hang", ["page": Diag.page(web.url), "secs": every * Double(ticks)])
+            let pid = webPid.map { $0(web) } ?? Diag.spiPid(web, "_webProcessIdentifier")
+            let killFn = killPid ?? { kill($0, SIGKILL) }
+            if let pid, pid > 0, pid != getpid(), killFn(pid) == 0 { continue }
+            if let reload { reload(web) } else { web.reload() }
+        }
+    }
     func stopPty(_ id: String, killSession: Bool = false, keepPendingIn: Bool = false) {
         let parts = id.split(separator: ":", maxSplits: 1)
         if parts.count == 2, let wid = Int(parts[0]), let tid = Int(parts[1]), let web = termWins[wid]?.contentView as? WKWebView {
@@ -2600,7 +2660,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                     self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
                     return
                 }
-                if let web { self.termFeedBatcher.flush(web: web) }
+                if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
                 self.ptys[id] = nil; self.ptyCleanup[id] = nil; self.ptySize[id] = nil; self.ptyPendingIn[id] = nil
                 web?.terminalJS.exited(tid: tid, code: Int(code))
             }
@@ -2644,7 +2704,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 onExit: { [weak self, weak web] code in
                     cancelWd()
                     guard let self, !fellBack else { return }
-                    if let web { self.termFeedBatcher.flush(web: web) }
+                    if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
                     let sz = self.ptySize[id] ?? (cols: cols, rows: rows)
                     self.ptyCleanup[id] = nil; self.ptySize[id] = nil
                     if !gotPrompt && code != 0 {
@@ -2749,7 +2809,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 self.openPane(wid: wid, tid: tid, session: session, ws: ws, cols: sz.cols, rows: sz.rows, run: run, from: from, web: web, allowMux: allowMux, allowBridge: false, allowDirectTmux: false, checkFresh: checkFresh, keepPendingIn: true, why: "direct_tmux_fallback")
                 return
             }
-            if let web { self.termFeedBatcher.flush(web: web) }
+            if let web { self.termFeedBatcher.flush(web: web, tid: tid) }
             if let muxSlot, !gotOutput, code != 0 {
                 self.sshMux.fail(muxSlot)
                 let sz = self.ptySize[id] ?? (cols: cols, rows: rows)

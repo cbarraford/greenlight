@@ -277,6 +277,31 @@ def test_config_store_validate_config() -> None:
     assert len(warns) == 2 and "'dev@buildbox' isn't an ssh host alias" in warns[0]
 
 
+def test_config_store_hook_relay_schema(gl_home: Path) -> None:
+    assert config_store.validate_config({"hook_relay": {"enabled": True}}) == []
+    assert config_store.validate_config({"hook_relay": {"enabled": False}}) == []
+    assert config_store.validate_config({"hook_relay": {}}) == []
+    assert config_store.usable({"hook_relay": {"enabled": True}}) == {"hook_relay": {"enabled": True}}
+
+    for bad in (True, "yes", 1, None, ["enabled"]):
+        warns = config_store.validate_config({"hook_relay": bad})
+        assert len(warns) == 1
+        assert "'hook_relay'" in warns[0] and "expected dict" in warns[0]
+        assert "hook_relay" not in config_store.usable({"hook_relay": bad})
+
+    (gl_home / "config.json").write_text(json.dumps({"hook_relay": {"enabled": True}}), encoding="utf-8")
+    p = subprocess.run(
+        [sys.executable, str(Path(config_store.__file__).parents[1] / "diag.py"), "doctor", "--quick"],
+        env={**os.environ, "GREENLIGHT_HOME": str(gl_home)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "unknown key 'hook_relay'" not in p.stderr
+    checks = {c["check"]: c for c in json.loads(p.stdout)["checks"]}
+    assert checks["config_schema"] == {"check": "config_schema", "ok": True, "n": 0}
+
+
 def test_doctor_names_the_misspelled_setting_on_stderr_only(gl_home: Path) -> None:
     (gl_home / "config.json").write_text(json.dumps({"auto_merg": True}), encoding="utf-8")
     p = subprocess.run([sys.executable, str(Path(config_store.__file__).parents[1] / "diag.py"), "doctor", "--quick"],
@@ -397,6 +422,9 @@ def test_proc_forge_slot_and_busy(gl_home: Path) -> None:
 def test_proc_run_success_retries_and_errors(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     proc._backoff["spent"] = 0.0
     proc._slots["starved"] = False
+    monkeypatch.setenv("GLAB_CONFIG_DIR", str(gl_home / "no-glab-cfg"))
+    for var in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
 
     # Success
     ok = subprocess.CompletedProcess(["echo", "hi"], 0, "hi\n", "")

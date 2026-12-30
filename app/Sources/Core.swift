@@ -2707,11 +2707,31 @@ final class Core: ObservableObject {
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
         if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && normalizeDelivery($0.delivery) == delivery }) {
+            let nextWs = ws?.isEmpty == false ? ws : nil
+            let kindChanged = questions[i].kind != pk
+            let exemptChanged = (questions[i].budgetExempt == true) != exempt
+            let wsChanged = questions[i].ws != nextWs
             if let r = recId, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
+            if wsChanged { questions[i].ws = nextWs }
             if questions[i].deadline != deadline { questions[i].deadline = deadline }
-            if questions[i].kind != pk || (questions[i].budgetExempt == true) != exempt {  // re-classified: a held one is released by its new kind, its banner rebuilt with it (flushAwayHeld)
+            if kindChanged || exemptChanged {
                 questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
+            }
+            if kindChanged || exemptChanged || wsChanged {  // re-classified or moved projects: drop cached banner so flushAwayHeld rebuilds from the question
                 heldBanners.removeAll { $0.questionID == questions[i].id }
+            }
+            if kindChanged || deadline != nil {  // another kind of question, or has a deadline: its host weighs it afresh
+                let hadMark = questions[i].interrupt != nil
+                if hadMark {
+                    let stale = bannerIDs(for: questions[i])
+                    questions[i].interrupt = nil
+                    questions[i].awayHeldAt = nil
+                    questions[i].bannerReason = nil
+                    retractBanners(stale)
+                }
+                if kindChanged || hadMark {
+                    questions[i].bannerShortReason = delivery == "banner" ? pingKindPhrase(pk) : nil
+                }
             }
             let told = questions[i].interrupt != nil  // its host interrupted you for it: the repeat's banner is already up, or held
             logNotify(pingKind: pk, shown: false, why: bannerSuppression(pk, delivery: delivery, away: told, workspaces: questions[i].targetWorkspaces, pingHost: askedOn(questions[i])) ?? (told ? "replaced" : "silent"), reply: session == 0)  // a desk/board/quiet/project/away repeat never had a banner to replace
