@@ -1198,5 +1198,104 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
       await sb.close();
     }
   }
+  // polish regressions: Phosphor past-card WCAG AA contrast, narrow h1 + 5-col table containment, web link --ds-ring focus
+  {
+    const qp = await b.newPage({ viewport: { width: 440, height: 420 } });
+    await qp.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+    const contrast = (fg, bg) => {
+      const rgb = s => s.match(/\d+/g).slice(0, 3).map(Number);
+      const lum = c => {
+        const [r, g, bl] = rgb(c).map(v => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+      };
+      const l1 = Math.max(lum(fg), lum(bg)), l2 = Math.min(lum(fg), lum(bg));
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+    for (const scheme of ["light", "dark"]) {
+      for (const theme of [null, "phosphor"]) {
+        await qp.emulateMedia({ colorScheme: scheme });
+        await qp.evaluate(th => {
+          document.documentElement.dataset.look = "phosphor";
+          if (th) document.documentElement.dataset.theme = th;
+          else delete document.documentElement.dataset.theme;
+          stage.text({ lead: "Earlier turn.", md: "Waiting on CI.\n\n> secondary note" });
+          stage.text({ lead: "Current turn.", md: "Done." });
+          stage.back();
+        }, theme);
+        const colors = await qp.evaluate(() => ({
+          bg: getComputedStyle(document.body).backgroundColor,
+          lead: getComputedStyle(document.querySelector("#s .lead")).color,
+          body: getComputedStyle(document.querySelector("#s p:not(.lead)")).color,
+          dim: getComputedStyle(document.querySelector("#s p.quote")).color,
+          earlier: getComputedStyle(document.querySelector("#s"), "::before").color,
+        }));
+        for (const role of ["lead", "body", "dim", "earlier"]) {
+          const ratio = contrast(colors[role], colors.bg);
+          assert.ok(ratio >= 4.5, `phosphor body.past ${role} (${scheme}/${theme || "forest"}): ${ratio.toFixed(2)}:1 < 4.5:1`);
+        }
+      }
+    }
+    await qp.evaluate(() => { delete document.documentElement.dataset.look; delete document.documentElement.dataset.theme; });
+    for (const width of [320, 440]) {
+      await qp.setViewportSize({ width, height: 420 });
+      await qp.evaluate(() => stage.spec({
+        kind: "diff",
+        title: "src/authentication/middleware/session_validator.py",
+        files: [{ path: "src/authentication/middleware/session_validator.py", add: 12, del: 4 }],
+      }));
+      const h1m = await qp.evaluate(() => ({
+        h1Scroll: document.querySelector("h1").scrollWidth,
+        h1Client: document.querySelector("h1").clientWidth,
+        docScroll: document.documentElement.scrollWidth,
+        vw: window.innerWidth,
+      }));
+      assert.ok(h1m.h1Scroll <= h1m.h1Client + 1 && h1m.docScroll <= h1m.vw + 1, `diff h1 fits at ${width}px: ${JSON.stringify(h1m)}`);
+    }
+    await qp.setViewportSize({ width: 320, height: 420 });
+    for (const run of [
+      () => qp.evaluate(() => stage.spec({
+        kind: "table",
+        title: "Board status",
+        columns: ["Workspace", "MR", "CI", "Review", "Action"],
+        rows: [
+          ["auth_session_validator", "!4834", "passed", "approved", "merge"],
+          ["billing_webhook_retry", "!5013", "failed", "pending", "rerun"],
+        ],
+        tones: ["ok", "bad"],
+      })),
+      () => qp.evaluate(() => stage.text({
+        lead: "Table",
+        md: "| Workspace | MR | CI | Review | Action |\n|---|---|---|---|---|\n| auth_session_validator | !4834 | passed | approved | merge |",
+      })),
+    ]) {
+      await run();
+      const tm = await qp.evaluate(() => ({
+        docScroll: document.documentElement.scrollWidth,
+        bodyScroll: document.body.scrollWidth,
+        vw: window.innerWidth,
+      }));
+      assert.ok(tm.docScroll <= tm.vw + 1 && tm.bodyScroll <= tm.vw + 1, `5-col table.grid does not overflow 320px page: ${JSON.stringify(tm)}`);
+    }
+    await qp.setViewportSize({ width: 440, height: 240 });
+    await qp.evaluate(() => {
+      stage.text({ lead: "Read the docs", md: "Check [GitLab CI docs](https://docs.gitlab.com)." });
+      document.activeElement?.blur();
+    });
+    const tab = ENGINE === "webkit" ? "Alt+Tab" : "Tab";
+    await qp.keyboard.press(tab);
+    const linkFocus = await qp.evaluate(() => {
+      const a = document.activeElement, cs = getComputedStyle(a);
+      const probe = document.createElement("span");
+      probe.style.boxShadow = "var(--ds-ring)";
+      document.body.append(probe);
+      const ring = getComputedStyle(probe).boxShadow;
+      probe.remove();
+      return { href: a?.getAttribute("href"), outlineStyle: cs.outlineStyle, boxShadow: cs.boxShadow, ring };
+    });
+    assert.equal(linkFocus.href, "https://docs.gitlab.com/");
+    assert.equal(linkFocus.outlineStyle, "none", "web link suppresses browser default focus outline");
+    assert.equal(linkFocus.boxShadow, linkFocus.ring, "web link applies --ds-ring on :focus-visible");
+    await qp.close();
+  }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

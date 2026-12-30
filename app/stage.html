@@ -65,12 +65,12 @@ body{display:flex;flex-direction:column;min-height:100%;background:var(--bg);col
 #s{flex:1 0 auto;min-height:0;padding:var(--ds-space-24);display:flex;flex-direction:column;justify-content:flex-start;gap:var(--ds-space-8);  /* top-aligned (issue 208): text grows down, never jumps */
   animation:in var(--ds-duration-base) var(--ds-easing-out)}
 @keyframes in{from{opacity:0;transform:translateY(4px)}}
-.eyebrow{font:var(--ds-type-label);font-family:var(--font);color:var(--dim)}
-h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--font);letter-spacing:var(--ds-type-title-lg-track);text-wrap:balance}
+.eyebrow{font:var(--ds-type-label);font-family:var(--font);color:var(--dim);overflow-wrap:anywhere}
+h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--font);letter-spacing:var(--ds-type-title-lg-track);text-wrap:balance;overflow-wrap:anywhere}
 .cursor{display:inline-block;width:2px;height:1em;margin-left:var(--ds-space-4);vertical-align:-3px;background:var(--accent)}
 .listening .cursor{animation:blink 1s steps(1) infinite}
 @keyframes blink{50%{opacity:0}}
-.sub{font:var(--ds-type-body-copy);font-family:var(--font);color:var(--dim);max-width:var(--ds-layout-measure)}
+.sub{font:var(--ds-type-body-copy);font-family:var(--font);color:var(--dim);max-width:var(--ds-layout-measure);overflow-wrap:anywhere}
 .stat{font:var(--ds-type-display);font-family:var(--font);letter-spacing:var(--ds-type-display-track);font-variant-numeric:tabular-nums;margin-bottom:var(--ds-space-8)}
 .items{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;counter-reset:n}
 .items li{overflow-wrap:anywhere;padding:var(--ds-space-8) 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:var(--ds-space-2);counter-increment:n}
@@ -100,7 +100,7 @@ h1{margin:0 0 var(--ds-space-8);font:var(--ds-type-title-lg);font-family:var(--f
 .track i{display:block;height:100%;background:var(--bar);border-radius:var(--ds-radius-xs)}
 .track i.peak{background:var(--c1)}
 .bar b{font:var(--ds-type-strong);font-family:var(--font);text-align:right;font-variant-numeric:tabular-nums}
-.foot{margin-top:var(--ds-space-16);padding-top:var(--ds-space-8);border-top:1px solid var(--line);font:var(--ds-type-caption);font-family:var(--font);color:var(--dim);font-variant-numeric:tabular-nums}
+.foot{margin-top:var(--ds-space-16);padding-top:var(--ds-space-8);border-top:1px solid var(--line);font:var(--ds-type-caption);font-family:var(--font);color:var(--dim);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 iframe{border:0;width:100%;height:0;flex:1 1 0px;min-height:0;display:block;background:var(--bg)}
 #s.frame{padding:0}
 svg.chart{width:100%;height:auto;max-height:62vh;overflow:visible;font:var(--ds-type-caption);font-family:var(--font);font-variant-numeric:tabular-nums}
@@ -111,10 +111,13 @@ svg.chart rect,svg.chart path{stroke:var(--bg);stroke-width:2px}
 .legend{display:flex;flex-wrap:wrap;gap:var(--ds-space-4) var(--ds-space-16);color:var(--dim);font:var(--ds-type-caption);font-family:var(--font);font-variant-numeric:tabular-nums}
 .legend i{display:inline-block;width:var(--ds-space-8);height:var(--ds-space-8);margin-right:var(--ds-space-8);border-radius:var(--ds-space-2)}
 /* The native templates (dwim.py stage and Chief's specs): table, timeline, diff, lifecycle. Text only, like the rest. */
+.table-wrap{max-width:calc(100% + var(--ds-space-8));overflow-x:auto;padding:var(--ds-space-4);margin:calc(-1 * var(--ds-space-4))}
 table.grid{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-table.grid th{font:var(--ds-type-label);font-family:var(--font);color:var(--dim);text-align:left;padding:0 var(--ds-space-12) var(--ds-space-8) 0}
-table.grid td{padding:var(--ds-space-8) var(--ds-space-12) var(--ds-space-8) 0;border-top:1px solid var(--line);color:var(--dim);vertical-align:top}
-table.grid td:first-child{color:var(--text);font-weight:600}
+table.grid th{font:var(--ds-type-label);font-family:var(--font);color:var(--dim);text-align:left;padding:0 var(--ds-space-12) var(--ds-space-8) 0;overflow-wrap:break-word}
+table.grid td{padding:var(--ds-space-8) var(--ds-space-12) var(--ds-space-8) 0;border-top:1px solid var(--line);color:var(--dim);vertical-align:top;overflow-wrap:break-word}
+table.grid :is(th,td):last-child{padding-right:0}
+table.grid td:first-child{color:var(--text);font-weight:600;overflow-wrap:anywhere}
+@media (max-width:400px){table.grid :is(th,td){padding-right:var(--ds-space-8)}table.grid :is(th,td):last-child{padding-right:0}}
 svg.tone{width:var(--ds-space-12);height:var(--ds-space-12);margin-right:var(--ds-space-8);vertical-align:-2px;fill:none;stroke:currentColor;stroke-width:1.5px;stroke-linecap:round;stroke-linejoin:round}
 .bad svg.tone{color:var(--bad)} .now svg.tone{color:var(--now)} .ok svg.tone{color:var(--ok)} .needs svg.tone{color:var(--needs)}
 .items b svg.tone,ol.timeline b svg.tone,ol.life b svg.tone{margin-right:var(--ds-space-4)}
@@ -175,7 +178,7 @@ table.grid td .chip svg.tone{flex:none;margin-top:1px}
 .chip.bad{color:var(--bad)} .chip.now{color:var(--now)} .chip.ok{color:var(--ok)} .chip.needs{color:var(--needs)}
 /* Links and the reply's options (issue 208). A link opens in the browser; an option is a secondary button whose click
    carries only its index to the app, which knows the text. No pointer cursor on a button (§10.2); links keep theirs. */
-#s a:not(.option,.ws,.chip,.wsa){color:var(--accent-fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px}
+#s a:not(.option,.ws,.chip,.wsa){color:var(--accent-fg);text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px;border-radius:var(--ds-radius-xs)}
 #s a:not(.option,.ws,.chip,.wsa):hover{text-decoration-color:currentColor}
 /* Workspace links (#14): a board row, a table row, a diff's files or an MR chip the snapshot knows opens that workspace. The
    link carries only an index into the app's own list (greenlight-ws:N), never a name or a path; the app checks it again.
@@ -184,7 +187,7 @@ table.grid td .chip svg.tone{flex:none;margin-top:1px}
 #s a.ws:hover,#s :is(ul.board li,table.grid tr):hover a.ws{text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:2px}
 #s a.chip{text-decoration:none;position:relative;z-index:1;border-radius:var(--ds-radius-xs)}
 #s a.chip:hover span{text-decoration:underline;text-underline-offset:2px}
-#s :is(a.ws,a.chip,a.wsa):focus-visible{outline:none;box-shadow:var(--ds-ring)}
+#s a:focus-visible{outline:none;box-shadow:var(--ds-ring)}
 :is(ul.board li,table.grid tr):has(a.ws){position:relative}
 :is(ul.board,table.grid) a.ws::after{content:"";position:absolute;inset:0}
 table.grid tr:has(a.ws) a:not(.ws){position:relative;z-index:1}
@@ -238,7 +241,7 @@ body.status.hist #s:not(.frame){padding-bottom:calc(var(--ds-space-32) + var(--d
 body.past .options{display:none}
 body.past #s{--text:var(--dim);--accent:var(--dim);color:var(--text)}  /* an earlier card steps down, as a held one does */
 body.past #s::before{content:"Earlier";font:var(--ds-type-label);font-family:var(--font);color:var(--faint)}
-[data-look=phosphor] body.past #s{--text:var(--faint);--dim:var(--faint)}
+[data-look=phosphor] body.past #s::before{color:var(--dim)}
 body.past #s iframe{filter:grayscale(1);opacity:.6}
 body.past #s.frame::before{padding:var(--ds-space-8) var(--ds-space-24) 0}
 /* Phosphor's hand: shell marks in place of the dots and numbers, dashed rules, everything in mono. */
@@ -436,6 +439,7 @@ function wsActs(i, name){
 }
 const head = o => (o.eyebrow ? [$("div", "eyebrow", String(o.eyebrow))] : []).concat([$("h1", null, String(o.title ?? ""))]);
 const str = v => v == null ? "" : String(v), int = v => Math.max(0, Math.round(+v) || 0), arr = v => Array.isArray(v) ? v : [];
+const wrapTable = t => { const w = $("div", "table-wrap"); w.append(t); return w; };
 // The native templates: a spec with one of these kinds draws from facts (dwim.py stage fills them from the snapshot, ~150 ms),
 // not prose. Text only: every value goes in as textContent.
 const TEMPLATES = {
@@ -450,7 +454,7 @@ const TEMPLATES = {
       const cells = r.slice(0, cols.length || 5).map(str), k = cells.findIndex(c => wsIdx(c) != null);  // the row's workspace, by a cell that names it
       cells.forEach((c, j) => { const td = $("td", null, j === k ? null : c); if (j === k) td.append(wsLink(wsIdx(c), [c], "Open " + c.trim())); tr.append(td) });
       if (tr.className && tr.firstChild) tr.firstChild.prepend(toneGlyph(tr.className)); tb.append(tr) });
-    t.append(tb); return t;
+    t.append(tb); return wrapTable(t);
   },
   // {items: [{at, label, detail}]}: newest first
   timeline(o){
@@ -538,7 +542,7 @@ function pipeTable(rows){
   const bare = c => c.trim().replace(/^[`*_]+|[`*_]+$/g, ""), k = r => r.findIndex(c => !/\]\(/.test(c) && wsIdx(bare(c)) != null);  // the row's workspace (#14), not a cell with a link in it
   cells.slice(1).forEach(r => { const tr = $("tr"), w = k(r);
     r.forEach((c, j) => { const td = $("td"); td.append(...(j === w ? [wsLink(wsIdx(bare(c)), inline(c), "Open " + bare(c))] : inline(c))); tr.append(td); }); tb.append(tr); });
-  t.append(tb); return t;
+  t.append(tb); return wrapTable(t);
 }
 // Markdown's blocks: headings, bullet and numbered lists, pipe tables, fenced code, and paragraphs (lines run together).
 function blocks(md){
@@ -643,6 +647,7 @@ function caret(s, on){
   let t = s.lastElementChild;
   if (!t) return;
   if (t.tagName === "HR") { s.append($("span", "caret")); return; }  // void element: keep the caret outside it
+  if (t.classList.contains("table-wrap") && t.firstElementChild?.tagName === "TABLE") t = t.firstElementChild;
   if (t.tagName === "TABLE" && !t.tBodies[0]?.rows.length) t = t.tHead?.lastElementChild?.lastElementChild || t;
   while (t.lastElementChild && !["A", "CODE", "B", "EM", "BR", "SPAN", "svg"].includes(t.lastElementChild.tagName)) t = t.lastElementChild;
   t.append($("span", "caret"));
