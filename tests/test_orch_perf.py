@@ -537,8 +537,6 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
         assert drop_key not in starts and drop_key not in runs
 
     # 5. Symlink alias and pathlib.Path targets resolve identically without fleet scan
-    git_info_calls.clear()
-    sub_calls.clear()
     for alt_target in (str(alias), Path(target)):
         git_info_calls.clear()
         alt_wts, alt_terms = ab.scan_worktrees(alt_target)
@@ -681,15 +679,27 @@ def test_scan_worktrees_clock_pruning_git_markers_ceilings_and_env_overrides(gl_
     target = (tmp_path / "wt-1").resolve()
     _git(repo, "worktree", "add", "-qb", "feat-1", str(target))
 
-    # Invalid .git markers: empty .git dir, dangling gitdir: file, and a FIFO at .git (must never hang!)
+    # Invalid .git markers: empty .git dir, dangling gitdir: file, overlong gitdir: (>255B component), and FIFO at .git
     empty_git = (tmp_path / "empty-git").resolve()
     (empty_git / ".git").mkdir(parents=True)
     dangling_git = (tmp_path / "dangling-git").resolve()
     dangling_git.mkdir()
     (dangling_git / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n")
+    overlong_git = (tmp_path / "overlong-git").resolve()
+    overlong_git.mkdir()
+    (overlong_git / ".git").write_text("gitdir: " + ("a" * 300) + "\n")
     fifo_git = (tmp_path / "fifo-git").resolve()
     fifo_git.mkdir()
     os.mkfifo(fifo_git / ".git")
+
+    # Valid alternative .git layouts: symlinked .git metadata dir and relative gitdir: pointer
+    sym_meta = _init_repo(tmp_path / "sym-meta").resolve()
+    sym_wt = (tmp_path / "sym-wt").resolve()
+    sym_wt.mkdir()
+    (sym_wt / ".git").symlink_to(sym_meta / ".git", target_is_directory=True)
+    rel_wt = (tmp_path / "rel-wt").resolve()
+    rel_wt.mkdir()
+    (rel_wt / ".git").write_text(f"gitdir: ../{sym_meta.name}/.git\n")
 
     # Ceiling boundary placed BETWEEN an enclosing repo and a nested subdir (both existing & deleted)
     outer_repo = _init_repo(tmp_path / "outer-repo").resolve()
@@ -712,6 +722,12 @@ def test_scan_worktrees_clock_pruning_git_markers_ceilings_and_env_overrides(gl_
          "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "605"},
         {"handle": "%6", "session": "mc-40000006", "cwd": f"{under_ceiling / 'gone'} (deleted)", "at": now,
          "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "606"},
+        {"handle": "%8", "session": "mc-40000008", "cwd": str(overlong_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "608"},
+        {"handle": "%9", "session": "mc-40000009", "cwd": str(sym_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "609"},
+        {"handle": "%10", "session": "mc-40000010", "cwd": str(rel_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "610"},
     ]
     monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
     monkeypatch.setattr(ab, "revive", lambda: None)
@@ -720,33 +736,34 @@ def test_scan_worktrees_clock_pruning_git_markers_ceilings_and_env_overrides(gl_
     monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
 
     run = {"start": (now - 30) * 1000, "active": now * 1000, "state": "working"}
-    bad_keys = [f"mc-4000000{i}:%{i}" for i in range(2, 7)]
-    ab._save_starts(dict.fromkeys(bad_keys, run["start"]))
-    ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys(bad_keys, run))
+    bad_keys = [f"mc-4000000{i}:%{i}" for i in (2, 3, 4, 5, 6, 8)]
+    good_keys = ["mc-40000009:%9", "mc-40000010:%10"]
+    all_keys = [*bad_keys, *good_keys]
+    ab._save_starts(dict.fromkeys(all_keys, run["start"]))
+    ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys(all_keys, run))
 
     ab.scan_worktrees(str(target))
     starts, runs = ab._load_starts(), ab._load_run_starts()
     for k in bad_keys:
         assert k not in starts and k not in runs, f"expected stale clock {k} to be pruned"
+    for k in good_keys:
+        assert starts[k] == run["start"] and runs[k] == run, f"expected valid checkout clock {k} to survive"
 
-    # Explicit GIT_DIR / GIT_WORK_TREE override preserves clock for a pane inside that worktree
+    # Explicit GIT_DIR / GIT_WORK_TREE override bypasses GIT_CEILING_DIRECTORIES even when ascending from a deleted child
     ext_git = (tmp_path / "ext-meta.git").resolve()
     ext_wt = (tmp_path / "ext-wt").resolve()
     ext_wt.mkdir()
     _git(ext_wt, "init", "--separate-git-dir", str(ext_git))
     (ext_wt / ".git").unlink()  # only discoverable via GIT_DIR + GIT_WORK_TREE
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(ext_wt))
     monkeypatch.setenv("GIT_DIR", str(ext_git))
     monkeypatch.setenv("GIT_WORK_TREE", str(ext_wt))
     override_key = "mc-40000007:%7"
     panes_override = [
         panes_bad[0],
-        {"handle": "%7", "session": "mc-40000007", "cwd": str(ext_wt), "at": now,
+        {"handle": "%7", "session": "mc-40000007", "cwd": f"{ext_wt / 'gone'} (deleted)", "at": now,
          "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "607"},
     ]
-    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in panes_override])
-    ab._save_starts({override_key: run["start"]})
-    ab._save_json_0600(ab.RUN_STARTS, {override_key: run})
-    # Call _partition_panes directly so GIT_DIR doesn't hijack target's own git_info
     pm = ab._path_map([str(repo), str(target)])
     _, _, skipped = ab._partition_panes(panes_override, pm, {str(repo), str(target)}, {override_key}, scoped=True)
     assert override_key in skipped

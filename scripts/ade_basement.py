@@ -1015,16 +1015,19 @@ def _git_ceilings() -> set[str]:
 
 
 def _is_git_dir(gitdir: Path) -> bool:
-    return (gitdir / "HEAD").is_file() and ((gitdir / "objects").is_dir() or (gitdir / "commondir").is_file())
+    try:
+        return (gitdir / "HEAD").is_file() and ((gitdir / "objects").is_dir() or (gitdir / "commondir").is_file())
+    except (OSError, ValueError):
+        return False
 
 
 def _is_git_worktree_root(path: str) -> bool:
     dotgit = Path(path) / ".git"
     try:
-        if dotgit.is_dir() and not dotgit.is_symlink():
+        if dotgit.is_dir():
             return _is_git_dir(dotgit)
         line = _git_pointer(dotgit)
-    except OSError:
+    except (OSError, ValueError):
         return False
     if not line.startswith("gitdir:"):
         return False
