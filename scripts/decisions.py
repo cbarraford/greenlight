@@ -142,7 +142,7 @@ def _load_uncached_with_raw(f):
     if not f.exists():
         return [], []
     records, raw_lines = [], []
-    for line in f.read_text().splitlines():
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
                 rec = json.loads(line)
