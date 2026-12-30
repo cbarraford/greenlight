@@ -552,6 +552,18 @@ enum PaletteBuilder {
         value.flatMap { $0.isEmpty ? nil : $0 }
     }
 
+    private static func recordHost(_ row: [String: Any]?) -> String? {
+        nonEmpty(row?["_runHost"] as? String) ?? nonEmpty(row?["host"] as? String)
+    }
+
+    private static func workspaceHost(puck: [String: Any]?, tree: [String: Any]?, primaryHost: String) -> String {
+        nonEmpty(puck?["_runHost"] as? String)
+            ?? nonEmpty(tree?["_runHost"] as? String)
+            ?? nonEmpty(puck?["host"] as? String)
+            ?? nonEmpty(tree?["host"] as? String)
+            ?? primaryHost
+    }
+
     private static func indexTrees(_ trees: [[String: Any]]) -> (
         byPath: [String: [String: Any]],
         byName: [String: [String: Any]],
@@ -927,6 +939,8 @@ enum PaletteBuilder {
             localHostLabel: localHostLabel,
             rawTrees: visibleTrees,
             rawTabs: visibleTabs,
+            puckByPath: puckByPath,
+            treeByPath: treeByPath,
             hostMetrics: mergedMetrics,
             projectScope: projectScope
         ))
@@ -999,7 +1013,7 @@ enum PaletteBuilder {
         let branch = (puck?["branch"] as? String) ?? (tree?["branch"] as? String) ?? ""
         let goal = (puck?["goal"] as? String) ?? (tree?["goal"] as? String) ?? ""
         let why = (puck?["why"] as? String) ?? (tree?["why"] as? String) ?? ""
-        let wsHost = (puck?["host"] as? String) ?? (tree?["host"] as? String) ?? primaryHost
+        let wsHost = workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost)
         let hostShown = isLocalHost(wsHost) ? localHostLabel : wsHost
 
         let mrRef = mr?["ref"] as? String
@@ -1165,7 +1179,7 @@ enum PaletteBuilder {
         var facts: [PaletteFact] = [PaletteFact("Workspace", wsLabel)]
         if !repo.isEmpty { facts.append(PaletteFact("Project", repo)) }
         if !branch.isEmpty { facts.append(PaletteFact("Branch", branch)) }
-        let wsHost = ws.hasPrefix("@") ? String(ws.dropFirst()) : ((puck?["host"] as? String) ?? primaryHost)
+        let wsHost = ws.hasPrefix("@") ? String(ws.dropFirst()) : workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost)
         facts.append(PaletteFact("Host", isLocalHost(wsHost) ? localHostLabel : wsHost))
         if let setIdx = tab["setIndex"] as? Int, let tabIdx = tab["tabIndex"] as? Int, let setCnt = tab["setCount"] as? Int {
             facts.append(PaletteFact("Tabs", "set \(setIdx) · tab \(tabIdx) of \(setCnt)"))
@@ -1260,6 +1274,8 @@ enum PaletteBuilder {
         localHostLabel: String,
         rawTrees: [[String: Any]],
         rawTabs: [[String: Any]],
+        puckByPath: [String: [String: Any]],
+        treeByPath: [String: [String: Any]],
         hostMetrics: [String: HostMetricsSnapshot],
         projectScope: PaletteProjectScope?
     ) -> [PaletteItem] {
@@ -1282,12 +1298,15 @@ enum PaletteBuilder {
             }
             let title = local ? localHostLabel : h
             let wsCount = rawTrees.filter {
-                let th = ($0["host"] as? String) ?? primaryHost
-                return local ? isLocalHost(th) : th == h
+                let th = recordHost($0) ?? primaryHost
+                return local ? isLocalHost(th) : sameHost(th, h)
             }.count
             let tabCount = rawTabs.filter {
                 let tw = ($0["ws"] as? String) ?? ""
-                return tw == hostKey || tw == canonicalTag || (!tw.hasPrefix("@") && isPrimary)
+                if tw == hostKey || tw == canonicalTag { return true }
+                if tw.hasPrefix("@") { return false }
+                let th = tw.isEmpty ? primaryHost : workspaceHost(puck: puckByPath[tw], tree: treeByPath[tw], primaryHost: primaryHost)
+                return local ? isLocalHost(th) : sameHost(th, h)
             }.count
 
             let m = hostMetricsEntry(in: hostMetrics, for: local ? "local" : h)

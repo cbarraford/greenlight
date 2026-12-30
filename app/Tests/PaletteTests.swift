@@ -653,4 +653,78 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && localMacItem?.target == .openWorkspace(path: "/w/mac/local-ws", newSet: false, split: false)
           && singleHostItems.first?.centerName == "mac-solo"
           && singleHostItems.first?.target == .openWorkspace(path: "/w/mac/solo", newSet: false, split: false))
+
+    // 12. Dual-host _runHost attribution across Hosts counts, tree-only workspaces, and tabs:
+    // mergeTreesPayload tags trees with `_runHost` (dash_rpc/trees.py never emits `host`); merged pucks carry
+    // `_runHost` alongside a machine display name in `host`. Command Palette must read `_runHost` -> `host` -> primaryHost.
+    let dualMergedTrees = mergeTreesPayload(
+        ["trees": [
+            ["name": "srv-only", "path": "/w/srv/only", "project": "acme/srv", "branch": "main"],
+            ["name": "srv-puck-tree", "path": "/w/srv/puck", "project": "acme/srv", "branch": "feat"],
+        ]],
+        ["trees": [
+            ["name": "mac-only-a", "path": "/w/mac/only-a", "project": "acme/mac", "branch": "local-a"],
+            ["name": "mac-only-b", "path": "/w/mac/only-b", "project": "acme/mac", "branch": "local-b"],
+            ["name": "mac-puck-tree", "path": "/w/mac/puck", "project": "acme/mac", "branch": "mac-feat"],
+        ]],
+        primaryHost: "devbox",
+        secondaryHost: "local"
+    )
+    let dualPucks: [[String: Any]] = [
+        ["name": "mac-puck", "path": "/w/mac/puck", "repo": "acme/mac", "branch": "mac-feat", "state": "working",
+         "host": "MacBook-Pro.local", "_runHost": "local"],
+        ["name": "srv-puck", "path": "/w/srv/puck", "repo": "acme/srv", "branch": "feat", "state": "working",
+         "host": "devbox-01", "_runHost": "devbox"],
+        ["name": "legacy-explicit", "path": "/w/gpu/legacy", "repo": "acme/gpu", "branch": "exp", "state": "working",
+         "host": "gpu-box"],
+    ]
+    let dualTermSnap: [String: Any] = [
+        "curWs": "/w/mac/only-a",
+        "tabs": [
+            ["key": "dt-mac-tree", "name": "mac tree shell", "ws": "/w/mac/only-a", "wsName": "mac-only-a", "used": 400],
+            ["key": "dt-mac-puck", "name": "mac puck shell", "ws": "/w/mac/puck", "wsName": "mac-puck", "used": 350],
+            ["key": "dt-mac-home", "name": "mac home", "ws": "@local", "wsName": "Studio Mac", "used": 300],
+            ["key": "dt-srv-tree", "name": "srv tree shell", "ws": "/w/srv/only", "wsName": "srv-only", "used": 250],
+            ["key": "dt-srv-home", "name": "srv home", "ws": "", "wsName": "devbox", "used": 200],
+        ],
+    ]
+    let dualItems = PaletteBuilder.buildItems(
+        pucks: dualPucks,
+        treesObj: dualMergedTrees,
+        termSnap: dualTermSnap,
+        sshHosts: ["devbox", "gpu-box"],
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        savedProjects: [],
+        forwardedPorts: [],
+        currentFloor: "center",
+        settingsMac: [],
+        settingsGl: []
+    )
+    func factVal(_ id: String, _ label: String) -> String? {
+        dualItems.first { $0.id == id }?.facts.first { $0.label == label }?.value
+    }
+    func fieldVal(_ id: String, _ label: String) -> String? {
+        dualItems.first { $0.id == id }?.searchFields.first { $0.label == label }?.value
+    }
+    check("palette dual-host: Hosts counts local vs primary workspaces and open tabs via _runHost",
+          factVal("host:@local", "Workspaces") == "3"
+          && factVal("host:@devbox", "Workspaces") == "2"
+          && factVal("host:@gpu-box", "Workspaces") == "0"
+          && factVal("host:@local", "Tabs") == "3 open"
+          && factVal("host:@devbox", "Tabs") == "2 open"
+          && factVal("host:@gpu-box", "Tabs") == "0 open")
+    check("palette dual-host: tree-only and puck workspaces attribute Host via _runHost with explicit host fallback",
+          factVal("ws:/w/mac/only-a", "Host") == "Studio Mac"
+          && fieldVal("ws:/w/mac/only-a", "Host") == "Studio Mac"
+          && factVal("ws:/w/mac/puck", "Host") == "Studio Mac"
+          && factVal("ws:/w/srv/only", "Host") == "devbox"
+          && factVal("ws:/w/srv/puck", "Host") == "devbox"
+          && factVal("ws:/w/gpu/legacy", "Host") == "gpu-box")
+    check("palette dual-host: tabs in local tree-only and puck workspaces attribute Host via _runHost",
+          factVal("tab:dt-mac-tree", "Host") == "Studio Mac"
+          && factVal("tab:dt-mac-puck", "Host") == "Studio Mac"
+          && factVal("tab:dt-mac-home", "Host") == "Studio Mac"
+          && factVal("tab:dt-srv-tree", "Host") == "devbox"
+          && factVal("tab:dt-srv-home", "Host") == "devbox")
 }
