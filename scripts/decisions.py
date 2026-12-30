@@ -142,7 +142,7 @@ def _load_uncached_with_raw(f):
     if not f.exists():
         return [], []
     records, raw_lines = [], []
-    for line in f.read_text().splitlines():
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
         if line.strip():
             with contextlib.suppress(ValueError):  # an interrupted append must not hide earlier valid answers
                 rec = json.loads(line)
@@ -754,10 +754,51 @@ def _ask_chat_record(rec, chat):
     return rec["id"]
 
 
-def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None):
-    """Greenlight asked something. Returns the record's id. A newer ping on the same key supersedes the open one;
-    distinct chat questions remain independently answerable while a repeated chat question supersedes its earlier open copy.
-    The same open ping asked again isn't recorded twice.
+def _refresh_same_ping(r, rec, extra, proposal):
+    """Update an already-open matching ping record in place under `book()`."""
+    if (r.get("attention") or "attention" not in r) and (
+            r.get("kind") != rec["kind"] or r.get("deadline") or (extra or {}).get("deadline")):
+        # the app drops its interrupt too: weigh it afresh. An unset one may be inherited (attention.sent): None ends that
+        r["attention"], r["attention_gen"] = None, _next_attention_gen(r)
+    if r.get("kind") != rec["kind"]:
+        r["kind"], r["situation"] = rec["kind"], rec["situation"]  # match_ping finds it by its kind now, not the old one
+    # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
+    # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
+    r.update({f: v for f, v in (extra or {}).items() if f != "raw"})
+    if proposal:
+        r["proposal"] = proposal
+    else:
+        r.pop("proposal", None)
+    if not (extra and extra.get("deadline")):
+        r.pop("deadline", None)
+    return r["id"]
+
+
+def _asked_ping_locked(recs, rec, via, key, extra, proposal, held, guard):
+    """Apply `asked()` for a ping/loop record under `book()`; returns record id or None when `guard` rejects."""
+    if guard is not None and not guard(recs):
+        return None
+    for r in recs:
+        if via == "ping" and rec.get("loop_snapshot") and r["via"] == via and _pending_loop(r, rec, held=held):
+            return _reuse_loop(recs, r, key, rec)
+        if not is_open(r) or r["via"] != via:
+            continue
+        if via == "ping" and _same_ping(r, rec, held=held):
+            return _reuse_loop(recs, r, key, rec) if rec.get("loop_snapshot") else _refresh_same_ping(r, rec, extra, proposal)
+        if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
+            r["closed"] = "superseded"
+            r["closed_ts"] = int(time.time())
+    # Inbox replies quote the question alone. Leave the original quote bound to its record.
+    if rec.get("loop_breaker") and any(r["question"] == rec["question"] for r in recs):
+        rec["question"] += f'\n\nDiagnostic {rec["id"]}'
+    recs.append(rec)
+    return rec["id"]
+
+
+def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None, infer_ws=True, extra=None, guard=None):
+    """Greenlight asked something. Returns the record's id (or None if `guard` rejected under lock). A newer ping on the
+    same key supersedes the open one; distinct chat questions remain independently answerable while a repeated chat question
+    supersedes its earlier open copy. The same open ping asked again isn't recorded twice.
     chat: which chat asked (chat.py's CHAT_DIR name, a second L1 window's); None: the main one."""
     rec = record(text, via, key, ws, kind, infer_ws=infer_ws) | ({"chat": chat} if chat else {}) | ({"proposal": proposal} if proposal else {}) | (extra or {})
     if via == "ping":
@@ -774,38 +815,7 @@ def asked(text, via="ping", key=None, ws=(), kind=None, chat=None, proposal=None
     held = (next((_dict(r.get("next")).get("asked") for r in rows() if r.get("id") == wid), None)
             if via == "ping" and rec.get("loop_snapshot") and wid else None)
     with book() as recs:
-        for r in recs:
-            if via == "ping" and rec.get("loop_snapshot") and r["via"] == via and _pending_loop(r, rec, held=held):
-                return _reuse_loop(recs, r, key, rec)
-            if not is_open(r) or r["via"] != via:
-                continue
-            if via == "ping" and _same_ping(r, rec, held=held):
-                if rec.get("loop_snapshot"):
-                    return _reuse_loop(recs, r, key, rec)  # keep the actions and labels the user actually saw
-                if (r.get("attention") or "attention" not in r) and (
-                        r.get("kind") != rec["kind"] or r.get("deadline") or (extra or {}).get("deadline")):
-                    # the app drops its interrupt too: weigh it afresh. An unset one may be inherited (attention.sent): None ends that
-                    r["attention"], r["attention_gen"] = None, _next_attention_gen(r)
-                if r.get("kind") != rec["kind"]:
-                    r["kind"], r["situation"] = rec["kind"], rec["situation"]  # match_ping finds it by its kind now, not the old one
-                # this asking's answers and writer's confidence, which run_answers and the audit read; raw stays the first caller's,
-                # which orchestrate._open_question_matches compares (asks.write_for asks again with the written text)
-                r.update({f: v for f, v in (extra or {}).items() if f != "raw"})
-                if proposal:
-                    r["proposal"] = proposal
-                else:
-                    r.pop("proposal", None)
-                if not (extra and extra.get("deadline")):
-                    r.pop("deadline", None)
-                return r["id"]
-            if via == "ping" and (_new_attempt(r, rec) or (key and _owns_key(r, key)) or (key is None and r["key"] is None and r["question"] == rec["question"])):
-                r["closed"] = "superseded"
-                r["closed_ts"] = int(time.time())
-        # Inbox replies quote the question alone. Leave the original quote bound to its record.
-        if rec.get("loop_breaker") and any(r["question"] == rec["question"] for r in recs):
-            rec["question"] += f'\n\nDiagnostic {rec["id"]}'
-        recs.append(rec)
-    return rec["id"]
+        return _asked_ping_locked(recs, rec, via, key, extra, proposal, held, guard)
 
 
 def backfilled_goal(worktree_id, mr_ref, goal, repo=None, forge=None):
@@ -2318,6 +2328,9 @@ def reopen_record(record_id=None, *, key=None, text=None):
 
 
 def main():
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     if cmd == "hook":
         try:  # a hook must never get in the session's way: silent, exit 0, whatever arrives
@@ -2375,5 +2388,6 @@ def main():
 
 
 if __name__ == "__main__":
-    diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
+    if not any(a in ("-h", "--help") for a in sys.argv[1:]):
+        diag.check_state(0 if sys.argv[1:2] == ["hook"] else diag.MISFIT)  # a hook stays silent
     main()
