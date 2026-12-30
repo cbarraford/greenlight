@@ -559,6 +559,82 @@ def test_a_typed_semicolon_reaches_the_pane():
             subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
 
 
+def test_empty_text_enter_send_skips_paste_buffer_and_presses_enter(monkeypatch):
+    """Empty-text send with enter=True skips load-buffer/paste-buffer (which fails with no buffer) and sends Enter."""
+    tmux_calls: list[tuple[str, ...]] = []
+
+    def fake_tmux(*args: str) -> str:
+        tmux_calls.append(args)
+        if args[:1] == ("display-message",):
+            return "%1\n"
+        return ""
+
+    run_mock = mock.Mock()
+    sleep_mock = mock.Mock()
+    monkeypatch.setattr(ade_basement, "tmux", fake_tmux)
+    monkeypatch.setattr(ade_basement.subprocess, "run", run_mock)
+    monkeypatch.setattr(ade_basement.time, "sleep", sleep_mock)
+
+    ade_basement.send("%1", "", True)
+    assert run_mock.call_count == 0
+    assert sleep_mock.call_count == 0
+    assert not any(c[0] == "paste-buffer" for c in tmux_calls)
+    assert ("send-keys", "-t", "%1", "Enter") in tmux_calls
+
+    tmux_calls.clear()
+    ade_basement.send("%1", "", False)
+    assert run_mock.call_count == 0
+    assert tmux_calls == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "override", "expected"),
+    [
+        (FileNotFoundError("tmux"), None, "tmux isn't installed"),
+        (FileNotFoundError("tmux"), "/custom/tmux", "bins.tmux in config.json"),
+        (PermissionError(13, "Permission denied"), "/custom/tmux", "can't run (PermissionError): Permission denied"),
+    ],
+    ids=["missing-default", "missing-override", "oserror"],
+)
+def test_send_enter_reports_missing_or_unrunnable_tmux_binary(monkeypatch, exc, override, expected):
+    """Non-empty enter sends translate load-buffer FileNotFoundError/OSError into actionable RuntimeErrors."""
+    monkeypatch.setattr(ade_basement, "_leave_copy_mode", lambda _h: None)
+    monkeypatch.setattr(ade_basement, "tmux_bin", lambda: override or "tmux")
+    monkeypatch.setattr(ade_basement.bins, "configured", lambda _name: override)
+    monkeypatch.setattr(ade_basement.subprocess, "run", mock.Mock(side_effect=exc))
+    with pytest.raises(RuntimeError) as ei:
+        ade_basement.send("%1", "hello", True)
+    assert expected in str(ei.value)
+
+
+def test_empty_text_enter_send_submits_draft_in_real_tmux():
+    """Real isolated tmux socket: sending empty text with enter=True submits an existing draft without buffer errors."""
+    if not shutil.which("tmux"):
+        return
+    sock = f"gl-empty-{os.getpid()}"
+    with mock.patch.object(ade_basement, "TMUX_SOCKET", sock):
+        try:
+            subprocess.run(
+                ["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-empty", "-x", "80", "-y", "10", "/bin/cat"],
+                check=True,
+            )
+            pane.send_pane("mc-empty", "pending-draft", enter=False)
+            pane.send_pane("mc-empty", "", enter=True)
+            deadline = time.monotonic() + 10
+            while (seen := pane.capture_pane("mc-empty")["text"].split("\n")).count("pending-draft") < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert seen.count("pending-draft") >= 2, seen
+
+            handle = pane.send_pane("mc-empty", "via-ade", enter=False)["pane_id"]
+            ade_basement.call("terminal", "send", "--terminal", handle, "--enter")
+            deadline = time.monotonic() + 10
+            while (seen2 := pane.capture_pane("mc-empty")["text"].split("\n")).count("via-ade") < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert seen2.count("via-ade") >= 2, seen2
+        finally:
+            subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
 def test_vanished_pane_mid_read():
     """A pane that closes between panes() and capture-pane is skipped in list_panes() and reported missing in wait_pane()."""
     with tempfile.TemporaryDirectory(prefix="gl-pane-gone-") as td:
