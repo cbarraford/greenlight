@@ -137,19 +137,26 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     # Gemini CLI 0.74.1 runs under `node` and communicates state via its title glyph or static prefix
     for title in (
         "◇  Ready (repo)",
+        "◇  Ready (repo (copy))",
         "◇ Ready (repo)",
         "◇  Ready",
         "◇  Ready (very-long-workspace-name…",
         "✦  Working… (repo)",
+        "✦  Working… (repo (copy))",
         "✦  Working... (repo)",
         "✦  Working… (repo)   ",
         "✦  Analyzing tests (repo)",
+        "✦  Analyzing tests (repo (copy))",
+        "✦  Analyzing tests (repo(1))",
         "✦  Analyzing (foo) tests (repo)",
+        "✦  Analyzing (foo) tests (repo (copy))",
         "✋  Action Required (repo)",
         "✋  Action Required",
         "⏲  Working… (repo)",
         "⏲  Thinking deeply (repo)",
+        "⏲  Thinking deeply (repo (copy))",
         "Gemini CLI (repo)",
+        "Gemini CLI (repo (copy))",
         "Gemini CLI (very-long-workspace…",
     ):
         assert harnesses.identify_agent(title, "node") == "gemini", title
@@ -185,6 +192,10 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
         "✦  Build",
         "✦ Build (dev)",
         "✦  (repo)",
+        "✦  Analyzing tests ()",
+        "✦  Analyzing tests (repo))",
+        "✦  Analyzing tests(repo)",
+        "✦  Analyzing tests ((repo)",
         "✋ Stop",
         "⏲ 05:00",
     ):

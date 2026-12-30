@@ -51,6 +51,30 @@ _GEMINI_STATUS_PREFIXES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _has_folder_prefix(text: str, prefix: str) -> bool:
+    return text.startswith(prefix) and len(text) > len(prefix) and text[len(prefix)] not in (")", " ")
+
+
+def _has_trailing_folder(body: str) -> bool:
+    if not body.endswith(")"):
+        return False
+    depth = 0
+    for i in range(len(body) - 1, -1, -1):
+        ch = body[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return (
+                    i > 0
+                    and body[i - 1] == " "
+                    and bool(body[:i].strip())
+                    and bool(body[i + 1 : -1].strip())
+                )
+    return False
+
+
 class GeminiAdapter(BaseAdapter):
     """Behavioral adapter for Gemini CLI."""
 
@@ -66,24 +90,18 @@ class GeminiAdapter(BaseAdapter):
         t = (title or "").rstrip()
         if not t:
             return False
-        if t.startswith(_GEMINI_STATIC_PREFIX):
-            return len(t) > len(_GEMINI_STATIC_PREFIX) and t[len(_GEMINI_STATIC_PREFIX)] not in (")", " ")
+        if _has_folder_prefix(t, _GEMINI_STATIC_PREFIX):
+            return True
         g = t[:1]
         statuses = _GEMINI_STATUS_PREFIXES.get(g)
         if not statuses or len(t) < 3 or t[1] != " ":
             return False
         body = t[1:].lstrip(" ")
         for status in statuses:
-            if body == status:
-                return True
-            prefix = f"{status} ("
-            if body.startswith(prefix) and len(body) > len(prefix) and body[len(prefix)] not in (")", " "):
+            if body == status or _has_folder_prefix(body, f"{status} ("):
                 return True
         # Dynamic thought summaries use two spaces after ✦/⏲ and a trailing ` (<folder>)`.
-        if g in ("✦", "⏲") and t.startswith(f"{g}  ") and t.endswith(")"):
-            head, sep, folder = body[:-1].rpartition(" (")
-            return bool(sep and head.strip() and folder.strip() and ")" not in folder)
-        return False
+        return g in ("✦", "⏲") and t.startswith(f"{g}  ") and _has_trailing_folder(body)
 
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str
