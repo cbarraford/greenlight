@@ -8,7 +8,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from _gl import state_io
 from dash_rpc.page_design import _clear_suggest_cache
 from dash_rpc.source import DashDataSource, _scanned_row_for, resolve, same_path
 from orch.briefs import with_test_rig_safety
@@ -107,7 +106,7 @@ def _saved_prompt(
         return "", f"--saved needs --kind {'|'.join(KINDS)}"
     if mr.get("state") != "opened" or not row.get("project"):
         return "", f"no saved {kind} prompt to fill: {name} has no open MR in the last scan"
-    if kind == "verify" and (mr.get("verify") or {}).get("phase") == "fix":
+    if kind == "verify" and isinstance(v := mr.get("verify"), dict) and v.get("phase") == "fix":
         return "", "the verifier's defects go back to the builder: dispatch the fix, not another verifier"
     if kind == "conflicts" and (row.get("next") or {}).get("cascade"):
         return "", f"{name} is a stack cascade: dispatch next.action's own rebase brief, not the conflicts prompt"
@@ -150,9 +149,35 @@ def verify_sig(row: dict[str, Any], kind: str, step: str) -> str:
     return ws_state.attempt_sig(row)
 
 
+def _saved_fix_peers() -> list[dict[str, Any]] | None:
+    """Validated peer rows from ``last.json``, [] when no scan exists, or None when ``last.json`` is damaged."""
+    import greenlight  # noqa: PLC0415
+
+    p = greenlight.STATE / "last.json"
+    try:
+        snap = json.loads(p.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    rows = snap.get("rows") if isinstance(snap, dict) else None
+    if not isinstance(rows, list):
+        return None
+    for r in rows:
+        nxt = r.get("next") if isinstance(r, dict) else None
+        if (
+            not isinstance(r, dict)
+            or not (isinstance(r.get("id"), str) and r["id"])
+            or not isinstance(r.get("mr"), dict | None)
+            or not isinstance(r.get("card"), str | None)
+            or (nxt is not None and not (isinstance(nxt, dict) and isinstance(nxt.get("step"), str)))
+        ):
+            return None
+    return rows
+
+
 def _check_saved_fix(row: dict[str, Any], w: dict[str, Any]) -> str:
     import fullsend  # noqa: PLC0415
-    import greenlight  # noqa: PLC0415
     import orchestrate  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
@@ -171,7 +196,14 @@ def _check_saved_fix(row: dict[str, Any], w: dict[str, Any]) -> str:
         return "Answer the pending decision before starting a Full send fix."
     if orchestrate.target_unconfirmed(row):
         return "Confirm the request's new target branch before starting a Full send fix."
-    if orchestrate.peer_left_push(row, state_io.read_json(greenlight.STATE / "last.json", {}).get("rows") or []):
+    peers = _saved_fix_peers()
+    if peers is None:
+        return "Could not confirm peer workspaces. Refresh before starting a fix."
+    try:
+        peer_left = orchestrate.peer_left_push(row, peers)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "Could not confirm peer workspaces. Refresh before starting a fix."
+    if peer_left:
         return "Another workspace has your decision about this request. Answer it there first."
     try:
         if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):

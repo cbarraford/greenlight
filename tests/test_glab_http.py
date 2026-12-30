@@ -1051,12 +1051,18 @@ def test_happy_eyeballs_dead_first_addr_and_connect_timeout_fallback(tmp_path, m
 
     try:
         # 2. Dead IPv6 first + live IPv4 second through REAL _PooledHTTPSConnection (even on tight 0.4s budget!)
+        # Match a socket with TCP_NODELAY explicitly enabled (4 on macOS, 1 on Linux).
+        with real_socket(socket.AF_INET, socket.SOCK_STREAM) as reference:
+            reference.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            enabled = reference.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
         wrapped_info: list[tuple[str, int]] = []
 
         class _PassthroughSSLContext:
             def wrap_socket(self, sock, server_hostname=""):
                 nodelay = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+                assert nodelay != 0
                 wrapped_info.append((server_hostname, nodelay))
+                assert sock.getpeername() == ("127.0.0.1", port)
                 return sock
 
         monkeypatch.setattr(socket, "socket", _socket_factory)
@@ -1080,7 +1086,7 @@ def test_happy_eyeballs_dead_first_addr_and_connect_timeout_fallback(tmp_path, m
             elapsed = time.monotonic() - t0
             assert res is not None and res.returncode == 0 and json.loads(res.stdout) == {"dual_stack": "ok"}
             assert elapsed < 0.9
-            assert wrapped_info == [("gl.local", 1)]
+            assert wrapped_info == [("gl.local", enabled)]
             assert stalled_socks and all(s.closed_pipe for s in stalled_socks)
         finally:
             pool.close_all()

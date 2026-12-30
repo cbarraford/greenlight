@@ -205,16 +205,29 @@ def _attach_recorder_args(session: str, cwd: str) -> list[str]:
         return []
 
 
-def _wrap_rc_cmd(joined: str, tmp_rc: Path, target: Path) -> str:
+_POSIX_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "ksh93", "mksh", "ash", "yash")
+_POSIX_SHELL_CASE = "|".join(
+    "".join(f"[{c.upper()}{c.lower()}]" if c.isalpha() else c for c in name)
+    for name in _POSIX_SHELLS
+)
+
+
+def _wrap_cmd_sh(joined: str, rc_paths: tuple[Path, Path] | None = None) -> str:
+    """Build `/bin/sh -c` body dispatching on runtime `$SHELL` (POSIX allowlist, else `/bin/sh -lc`)."""
     # set -m: a plain zsh or bash execs its last command, so nobody gives the terminal back and the shell after it dies
     # DISABLE_AUTO_UPDATE: as ade_basement._spawn
-    inner_sh = (
-        f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; '
-        f'DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; rc=$?; '
-        f"printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
-        f'exec "$sh_bin" -l'
+    # Bind _gl_cmd once so tmux's 16 KiB MAX_IMSGSIZE cap isn't halved by duplicating joined across case arms.
+    rc_part = ""
+    if rc_paths is not None:
+        tmp_rc, target = rc_paths
+        rc_part = f"rc=$?; printf '%s\\n' \"$rc\" >| {shlex.quote(str(tmp_rc))} && mv {shlex.quote(str(tmp_rc))} {shlex.quote(str(target))}; "
+    return (
+        f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; _gl_cmd={shlex.quote(joined)}; '
+        'case "${SHELL##*/}" in '
+        f'{_POSIX_SHELL_CASE}) DISABLE_AUTO_UPDATE=true "$sh_bin" -lic "$_gl_cmd" ;; '
+        '*) DISABLE_AUTO_UPDATE=true /bin/sh -lc "$_gl_cmd" ;; '
+        f'esac; {rc_part}exec "$sh_bin" -l'
     )
-    return "/bin/sh -c " + shlex.quote(inner_sh)
 
 
 def _spawn_session(
@@ -240,20 +253,20 @@ def _spawn_session(
             wait_dir = Path(tempfile.mkdtemp(prefix=f"gl-wait-{session}-"))
             os.chmod(wait_dir, 0o700)
             done_file = wait_dir / "rc"
-            shell_cmd = _wrap_rc_cmd(joined, wait_dir / "rc.tmp", done_file)
+            inner_sh = _wrap_cmd_sh(joined, (wait_dir / "rc.tmp", done_file))
         elif rc_file is not None:
             rc_target = Path(rc_file)
             rc_target.parent.mkdir(parents=True, exist_ok=True)
-            shell_cmd = _wrap_rc_cmd(joined, rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target)
+            inner_sh = _wrap_cmd_sh(joined, (rc_target.with_name(f".{rc_target.name}.{session}.tmp"), rc_target))
         else:
-            shell_cmd = '/bin/sh -c ' + shlex.quote(f'set -m; sh_bin="${{SHELL:-/bin/sh}}"; DISABLE_AUTO_UPDATE=true "$sh_bin" -lic {shlex.quote(joined)}; exec "$sh_bin" -l')
+            inner_sh = _wrap_cmd_sh(joined)
     else:
-        shell_cmd = '/bin/sh -c ' + shlex.quote('exec "${SHELL:-/bin/sh}" -l')
-    shell_cmd = f"cd {shlex.quote(work_str)} || cd; {shell_cmd}"  # -c alone: term_bridge._in_dir
+        inner_sh = 'exec "${SHELL:-/bin/sh}" -l'
+    shell_cmd = f"cd {shlex.quote(work_str)} || cd; {inner_sh}"  # -c alone: term_bridge._in_dir
     tmux_args = [
         "new-session", "-d", "-s", session, "-c", work_str.replace("#", "##"),  # a format: ade_basement._spawn
         "-e", f"GREENLIGHT_SESSION={session}", "-e", f"GREENLIGHT_TMUX_SOCKET={ade_basement.TMUX_SOCKET}",
-        shell_cmd,
+        "/bin/sh", "-c", shell_cmd,  # separate words: tmux execs /bin/sh instead of $SHELL -c (term_bridge._pane_argv)
     ]
     tmux_args.extend(_attach_recorder_args(session, work_str))
     try:
