@@ -166,11 +166,6 @@ extension Core {
 
     func saveTabTranscript(_ msgs: [Msg], to url: URL) {
         let snapshot = msgs.suffix(300).map(\.saved)
-        if unittest {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
-            return
-        }
         persistQ.async {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
@@ -418,7 +413,7 @@ extension Core {
 
     /// Fetch the host's shared tab list (called on outbox `#start` and host switches, primary window only).
     func syncTabs(with h: String) {
-        guard session == 0, !unittest else { return }
+        guard session == 0 else { return }
         executor.run("\(pyCmd(on: h))/chat_tabs.py list", on: h) { [weak self] r in
             guard let self, r.succeeded, let reply = r.decode(ChatTabsReply.self), let list = reply.tabs, !list.isEmpty else { return }
             let hk = hostNorm(h)
