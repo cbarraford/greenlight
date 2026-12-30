@@ -964,7 +964,7 @@ private extension Glance.Box {
             "away": Glance(count: 12, asOf: Date(timeIntervalSince1970: 1_800_000_000), oldest: pick(long, false)),
             "sent": Glance(count: 1, feedback: .init(tone: .sent, words: "Sent “\(opts[0].label)”", until: .distantFuture)),
             "settled": Glance(count: 0, feedback: note),
-            "settled-away": Glance(count: 0, asOf: Date(timeIntervalSince1970: 1_800_000_000), feedback: note),
+            "settled-away": Glance(count: 0, asOf: Date(timeIntervalSince1970: 1_800_000_000), silent: ["studio"], feedback: note),
             "unpaired": Glance(paired: false, feedback: note),
             "down": Glance(feedback: note),
             "about": Glance(count: 2, about: "Last year's orders, imported from the old shop"),
@@ -1021,5 +1021,56 @@ private extension Glance.Box {
         #expect((locked.words, locked.about, locked.asOf) == ("1 answer needed", "Export", t0))
         #expect(locked.detail?.hasPrefix("As of ") == true && locked.detail?.contains("waiting") == false)
         #expect(locked.oldest?.reachable == false)
+    }
+
+    /// The < 2s post-answer timeline fast path keeps the same checked/silent details as `Glance.look`.
+    @Test func timelineFastPathPreservesQuietAndSilentDetails() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "widget-fastpath-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let box = Glance.Box.files(known: dir.appending(path: "known.json"), reply: dir.appending(path: "reply.json"))
+        let (a, b) = (try host("a"), try host("b"))
+        let opts = [Question.Option(label: "Retry it", does: "Runs again", held: nil)]
+        let q2 = try question("Export", asked: 20, id: "q2", seen: "s2", text: "Ship it?", options: opts)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Quiet after answering: preserves "Checked at ..."
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { t0 }, passcodeRefusal: { nil },
+            loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ in .recorded },
+            fetch: { _, _ in [(a, []), (b, [])] }
+        )
+        let quiet = await Glance.timeline(loadHosts: { [a, b] }, box: box, clock: { t0 + 0.5 }, fetch: { _ in Issue.record("expected fast path"); return [] })
+        #expect(quiet.count == 2)
+        #expect(quiet[1].glance.words == "Nothing needs you" && quiet[1].glance.icon == "check")
+        #expect(quiet[1].glance.detail?.hasPrefix("Checked at ") == true)
+
+        // 2. Silent host with count == 0: preserves "Can't promise quiet" and "No answer from b"
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { t0 + 10 }, passcodeRefusal: { nil },
+            loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ in .recorded },
+            fetch: { _, _ in [(a, []), (b, nil)] }
+        )
+        let unsure = await Glance.timeline(loadHosts: { [a, b] }, box: box, clock: { t0 + 10.5 }, fetch: { _ in Issue.record("expected fast path"); return [] })
+        #expect(unsure.count == 2)
+        #expect(unsure[0].glance.unsure == true)
+        #expect((unsure[1].glance.words, unsure[1].glance.detail, unsure[1].glance.icon) == ("Can't promise quiet", "No answer from b", "alert"))
+
+        // 3. Silent host with an open question remaining: preserves "As of .... Export is waiting"
+        _ = await Glance.answer(
+            device: "a", questionID: "q1", seen: "s1", choice: "Retry it",
+            box: box, clock: { t0 + 20 }, passcodeRefusal: { nil },
+            loadHosts: { .success([a, b]) },
+            send: { _, _, _, _ in .recorded },
+            fetch: { _, _ in [(a, [q2]), (b, nil)] }
+        )
+        let mixed = await Glance.timeline(loadHosts: { [a, b] }, box: box, clock: { t0 + 20.5 }, fetch: { _ in Issue.record("expected fast path"); return [] })
+        #expect(mixed.count == 2)
+        #expect(mixed[1].glance.words == "1 answer needed" && mixed[1].glance.icon == "needs-fill")
+        #expect(mixed[1].glance.detail?.hasPrefix("As of ") == true && mixed[1].glance.detail?.hasSuffix(". Export is waiting") == true)
     }
 }

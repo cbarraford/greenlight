@@ -196,9 +196,12 @@ struct Glance: Hashable {
     }
 
     /// What `look` showed, from what was kept of it.
-    private static func again(_ known: [String: Known], asked: Set<String>, reached: Set<String>, at: Date) -> Glance {
+    private static func again(_ known: [String: Known], hosts: [Host], asked: Set<String>, reached: Set<String>, at: Date) -> Glance {
         var glance = Glance(paired: !asked.isEmpty)
-        glance.asOf = asked.subtracting(reached).map { known[$0]?.at ?? at }.min()
+        let missing = asked.subtracting(reached)
+        glance.silent = hosts.filter { missing.contains($0.device) }.map(\.name)
+        glance.asOf = missing.map { known[$0]?.at ?? at }.min()
+        if glance.paired, missing.isEmpty { glance.checked = at }
         glance.add(known, reached: reached)
         return glance
     }
@@ -232,12 +235,13 @@ struct Glance: Hashable {
         var activeReply = initialReply
 
         if let reply = initialReply,
+           let initialHosts = hosts,
            let startDevices,
            reply.hostDevices == startDevices,
            reply.feedback.active(at: startNow),
            startNow.timeIntervalSince(reply.at) < 2,
            let kept = reply.heard {
-            base = again(kept.known, asked: kept.asked, reached: kept.reached, at: reply.at)
+            base = again(kept.known, hosts: initialHosts, asked: kept.asked, reached: kept.reached, at: reply.at)
         } else {
             let loadedWas = box.loadKnown()
             if let initialHosts = hosts {
@@ -251,7 +255,7 @@ struct Glance: Hashable {
                         // An interactive answer completed while our fetch was in flight; never roll back its newer state.
                         activeReply = latest
                         if latest.hostDevices == latestDevices {
-                            base = again(kept.known, asked: kept.asked, reached: kept.reached, at: latest.at)
+                            base = again(kept.known, hosts: latestHosts, asked: kept.asked, reached: kept.reached, at: latest.at)
                         } else {
                             let latestLoaded = box.loadKnown()
                             var merged = (latestLoaded ?? loadedWas ?? [:]).filter { latestDevices.contains($0.key) }
@@ -259,7 +263,7 @@ struct Glance: Hashable {
                                 merged[dev] = entry
                             }
                             if latestLoaded != nil { box.saveKnown(merged) }
-                            base = again(merged, asked: latestDevices, reached: kept.reached.intersection(latestDevices), at: clock())
+                            base = again(merged, hosts: latestHosts, asked: latestDevices, reached: kept.reached.intersection(latestDevices), at: latest.at)
                         }
                     } else {
                         if latestReply?.id != initialReply?.id { activeReply = latestReply }
