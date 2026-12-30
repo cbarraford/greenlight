@@ -616,6 +616,10 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           remoteArgv("echo 1", on: "local").0.hasPrefix("/") && remoteArgv("echo 1", on: "devbox").0 == "/usr/bin/ssh"
           && devArgs.contains("devbox") && devArgs.contains("ControlMaster=no")
           && devArgs.contains("ControlPath=none") && devArgs.contains("ControlPersist=no"))
+    let rpcArgs = SshMux.rpcArgs(host: "devbox", sockPath: "/tmp/gl-mux.sock", devArgs: [], remoteCmd: "echo 1")
+    check("config: remoteArgv and SshMux.rpcArgs set tight ServerAlive keepalives (10s x 2) for prompt dead-socket detection",
+          devArgs.contains("ServerAliveInterval=10") && devArgs.contains("ServerAliveCountMax=2")
+          && rpcArgs.contains("ServerAliveInterval=10") && rpcArgs.contains("ServerAliveCountMax=2"))
     check("config: Theme blends, dark detection, state colors, fonts, models and effortName",
           themes[0].dark && !themes.first(where: { $0.name == "GitHub Light" })!.dark
           && named("missingKey", "Nord").name == "Nord" && harnessOf("claude-opus-5-5") == "claude"

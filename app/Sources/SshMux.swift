@@ -76,7 +76,8 @@ final class SshMux {
     /// Non-TTY slave args for short-lived `ssh()` RPCs over a warm ControlMaster.
     static func rpcArgs(host: String, sockPath: String, devArgs: [String] = [], remoteCmd: String) -> [String] {
         ["-T", "-S", sockPath, "-o", "ControlMaster=no", "-o", "ControlPersist=no",
-         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30"] + devArgs + ["--", host, remoteCmd]
+         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+         "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"] + devArgs + ["--", host, remoteCmd]
     }
 
     /// ConnectTimeout bounds a connect on a dead route (wake, roam) at 10 s instead of macOS's 75 s TCP keepinit,

@@ -757,7 +757,7 @@ final class Core: ObservableObject {
         outboxStarted[k] = nil
         if wasUp || outboxDown[k] == nil { outboxDown[k] = now }
     }
-    private func outboxCaughtUp(_ h: String) -> Bool {
+    func outboxCaughtUp(_ h: String) -> Bool {
         let k = hostNorm(h), now = Self.outboxNow()
         if let r = outboxStarted[k] { return now.timeIntervalSince(max(r, outboxWokeAt ?? r)) >= Self.outboxGrace }
         return now.timeIntervalSince(outboxDown[k] ?? outboxSince) >= Self.outboxGiveUp
@@ -2496,12 +2496,24 @@ final class Core: ObservableObject {
 
     var outboxProc: Process?, localOutboxProc: Process?
     private var outboxGen = 0, localOutboxGen = 0
+    private var remoteOutbox: (host: String, home: String?, launchedAt: Date)?
     /// Terminates active outbox tail processes (and their process groups) and invalidates pending reconnect timers.
     func stopOutbox() {
         outboxGen &+= 1
         localOutboxGen &+= 1
+        remoteOutbox = nil
         terminateProcessGroup(outboxProc); outboxProc = nil
         terminateProcessGroup(localOutboxProc); localOutboxProc = nil
+    }
+    /// Restarts a remote outbox tail immediately on wake or network roam, bypassing the 15 s error backoff
+    /// and terminating any wedged pre-sleep/pre-roam SSH socket. `minAge` coalesces back-to-back wake notifications.
+    @discardableResult
+    func restartRemoteOutbox(minAge: TimeInterval = 0) -> Bool {
+        guard !Core.quitting, let target = remoteOutbox, !isLocalHost(target.host) else { return false }
+        let now = Self.outboxNow()
+        if minAge > 0, now.timeIntervalSince(target.launchedAt) < minAge { return false }
+        tailOutbox(on: target.host, home: target.home)
+        return true
     }
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
     /// `exec`: bash would keep tail as a child, and ending the shell (a quit) left it running until the next line.
@@ -2520,6 +2532,11 @@ final class Core: ObservableObject {
             localOutboxGen &+= 1
             terminateProcessGroup(localOutboxProc); localOutboxProc = nil
         }
+        if !isLocalHost(h) { remoteOutbox = (host: h, home: home, launchedAt: Self.outboxNow()) }
+        // Replacing an active tail suppresses its old onFinish (gen bumped), so clear pre-restart caught-up/replayed state now.
+        let k = hostNorm(h)
+        if outboxStarted[k] != nil { outboxExited(h) }
+        outboxEnd[k] = nil
         let gen = main ? outboxGen : localOutboxGen
         let dir = home ?? hostPaths(for: h).home
         var prev: String?  // the line before, from #start on

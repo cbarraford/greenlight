@@ -357,6 +357,47 @@ func sshTest() -> Never {
           && stoppedMsg == "Lost the connection to \(host) (exit 255).",
           "refused='\(refusedMsg)' stopped='\(stoppedMsg)'")
 
+    // 7d. Remote outbox tail: wake/roam restart terminates the old SSH tail immediately, bypasses the 15s reconnect backoff,
+    // and replays overnight resolves/pings from the loopback host
+    do {
+        let ob = Core(session: -9103)
+        let boxPath = "\(there)/.greenlight/outbox.jsonl"
+        defer { ob.stopOutbox() }
+        ob.tailOutbox(on: host, home: "\(there)/.greenlight")
+        let initialUp = spin(10, until: { ob.outboxReplayed(host) && ob.outboxProc?.isRunning == true })
+        let firstProc = ob.outboxProc
+        let firstPid = firstProc?.processIdentifier ?? 0
+        // Drop the live connection -> enters 15s backoff; append a ping while offline; restartRemoteOutbox recovers immediately
+        machine("drop")
+        let sawDrop = spin(8, until: { firstProc?.isRunning == false && !ob.serverConnected })
+        if let fh = FileHandle(forWritingAtPath: boxPath) {
+            fh.seekToEndOfFile()
+            fh.write(Data((#"{"text":"ws-roam: arrived after drop?","key":"ws-roam"}"# + "\n").utf8))
+            fh.closeFile()
+        }
+        let tDropRestart = Date()
+        let restartedAfterDrop = ob.restartRemoteOutbox()
+        let gotRoamPing = spin(8, until: { ob.waiting.contains { $0.key == "ws-roam" } && ob.outboxProc?.isRunning == true })
+        let dropElapsed = Date().timeIntervalSince(tDropRestart)
+        // Live tail on wake: restartRemoteOutbox kills the pre-wake SSH proc, spawns a new PID, and delivers new resolves promptly
+        let liveProc = ob.outboxProc
+        let livePid = liveProc?.processIdentifier ?? 0
+        ob.outboxWoke()
+        let restartedLive = ob.restartRemoteOutbox()
+        let oldKilled = spin(5, until: { liveProc?.isRunning == false })
+        let reconnectedNew = spin(8, until: { ob.outboxReplayed(host) && ob.outboxProc?.isRunning == true && ob.outboxProc?.processIdentifier != livePid })
+        if let fh = FileHandle(forWritingAtPath: boxPath) {
+            fh.seekToEndOfFile()
+            fh.write(Data((#"{"resolve":"ws-roam","why":"merged"}"# + "\n").utf8))
+            fh.closeFile()
+        }
+        let resolvedAfterWake = spin(8, until: { ob.questions.first { $0.key == "ws-roam" }?.answer == "(resolved: merged)" })
+        check("ssh outbox: wake/roam restart terminates old SSH tail, bypasses 15s backoff, and replays pings/resolves promptly",
+              initialUp && firstPid > 0 && sawDrop && restartedAfterDrop && gotRoamPing && dropElapsed < 10
+              && restartedLive && oldKilled && reconnectedNew && resolvedAfterWake,
+              "up \(initialUp) drop \(sawDrop) afterDrop \(restartedAfterDrop) roam \(gotRoamPing) (\(String(format: "%.2fs", dropElapsed))) live \(restartedLive) killed \(oldKilled) new \(reconnectedNew) resolved \(resolvedAfterWake)")
+    }
+
     // 8. Setup: this checkout's backend, packed as a release packs it, onto the machine without one
     let link = "\(there)/.claude/skills/greenlight", fm = FileManager.default
     let checkout = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""
