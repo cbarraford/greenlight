@@ -749,7 +749,11 @@ def review_and_grade_patch(
     wt = Path(wt_dir)
     safe_base = _validate_git_ref(base_ref)
     reviewers, author = _reviewer_order(author_engine, agents)
-    diff_text = _git_stdout(wt, "diff", f"{safe_base}..HEAD", "--", timeout=30)
+    diff_text = _git_stdout(
+        wt, "-c", "diff.external=", "-c", "core.quotepath=false",
+        "diff", *audit.PLAIN_PREFIX, "--no-ext-diff", "--no-color",
+        f"{safe_base}..HEAD", "--", timeout=30,
+    )
     touched = [line for line in _git_stdout(wt, "diff", "--name-only", "-z", f"{safe_base}..HEAD", "--", timeout=15).split("\0") if line]
     tier_info = verify_grade.classify_diff(touched)
     touches_app = any(_is_app_ui_file(f) for f in touched) or bool(tier_info.get("ux_required"))

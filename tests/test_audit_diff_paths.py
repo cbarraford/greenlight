@@ -487,3 +487,145 @@ def test_published_lines_prefers_explicit_rename_and_copy_destination_over_ambig
     assert "b/dir b/patched" in patched_lines, patched_lines
     assert "b/patched" not in patched_lines, patched_lines
 
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+_PASSING_REVIEW = json.dumps({
+    "verdict": "pass",
+    "scores": {"root_cause": 4.5, "test_rigor": 4.5, "minimalism": 4.5, "safety": 4.5},
+})
+
+
+def _init_src_repo(repo: Path) -> Path:
+    _init_basic_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "base.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    return repo
+
+
+def _run_check_diff_quality(repo: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(_SCRIPTS_DIR / "check_diff_quality.py"), "--path", str(repo), *extra_args, "--skip-mypy"],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+
+
+def _should_not_run(*_a, **_kw):
+    raise AssertionError("reviewer must not run when deterministic skip contract fails")
+
+
+@pytest.mark.parametrize("prefix_key", ["diff.mnemonicPrefix", "diff.noprefix"])
+def test_check_diff_quality_cli_handles_alternate_git_diff_prefixes(tmp_path: Path, prefix_key: str):
+    rel = "src/staged café.py"
+    repo = _init_src_repo(tmp_path / f"prefix-{prefix_key}")
+    _git(repo, "config", prefix_key, "true")
+    _git(repo, "config", "core.quotepath", "true")
+
+    (repo / rel).write_text("breakpoint()\n", encoding="utf-8")
+    _git(repo, "add", rel)
+    for extra_args in (("--staged",), ("--base", "main")):
+        res = _run_check_diff_quality(repo, *extra_args)
+        assert res.returncode == 1 and "T100" in res.stderr and rel in res.stderr, (prefix_key, extra_args, res.stderr)
+
+    _git(repo, "commit", "-qm", "commit staged file")
+    committed = _run_check_diff_quality(repo, "--base", "HEAD~1")
+    assert committed.returncode == 1 and "T100" in committed.stderr and rel in committed.stderr, (prefix_key, committed.stderr)
+
+
+@pytest.mark.parametrize("prefix_key", ["diff.mnemonicPrefix", "diff.noprefix"])
+def test_bughunt_review_and_grade_patch_handles_alternate_git_diff_prefixes(tmp_path: Path, monkeypatch, gl_home, prefix_key: str):
+    import harness
+
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
+
+    repo = _init_src_repo(tmp_path / f"bq-{prefix_key}")
+    _git(repo, "config", prefix_key, "true")
+    _git(repo, "config", "core.quotepath", "true")
+
+    skip_rel = "src/new café_test.py"
+    (repo / skip_rel).write_text("@pytest.mark.skip(reason='later')\ndef test_x():\n    assert True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add skipped test")
+
+    res_skip = bughunt_quality.review_and_grade_patch(
+        repo, "HEAD~1",
+        {"title": "Skip test", "oracle": "test", "summary": "Add skip", "where": skip_rel},
+        author_engine="claude", runner=_should_not_run, agents=["claude", "codex"],
+    )
+    assert res_skip["ok"] is False and res_skip["verdict"] == "demote", (prefix_key, res_skip)
+    assert "Skip/only directive added" in res_skip["feedback"] and skip_rel in res_skip["feedback"], (prefix_key, res_skip)
+    assert "ambiguous" not in res_skip["feedback"].lower(), (prefix_key, res_skip)
+
+    # A clean commit under the same prefix config must pass review instead of failing with ambiguous destination.
+    _git(repo, "reset", "--hard", "HEAD~1")
+    clean_rel = "src/new café.py"
+    (repo / clean_rel).write_text("VAL = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add clean file")
+
+    res_ok = bughunt_quality.review_and_grade_patch(
+        repo, "HEAD~1",
+        {"title": "Clean fix", "oracle": "fix", "summary": "Add helper", "where": clean_rel},
+        author_engine="claude", runner=lambda _p: (_PASSING_REVIEW, 0, "codex"), agents=["claude", "codex"],
+    )
+    assert res_ok["ok"] is True and res_ok["verdict"] == "pass", (prefix_key, res_ok)
+
+
+def test_diff_producers_ignore_external_diff_and_color_without_expanding_binaries(tmp_path: Path, monkeypatch, gl_home):
+    import harness
+
+    monkeypatch.setattr(harness, "unavailable", lambda eng: None if eng in ("claude", "codex") else "missing")
+    monkeypatch.setattr(audit, "contracts", lambda *a, **kw: {"ok": True, "failed": [], "checks": {}})
+
+    repo = _init_src_repo(tmp_path / "hostile-diff-cfg")
+    _git(repo, "config", "diff.external", "true")
+    _git(repo, "config", "diff.hide.command", "true")
+    _git(repo, "config", "color.diff", "always")
+    (repo / ".git" / "info" / "attributes").write_text("*.py diff=hide\n", encoding="utf-8")
+
+    # Prove plain `git diff` is silenced by external diff drivers and colorized without --no-color.
+    rel = "src/staged café.py"
+    (repo / rel).write_text("breakpoint()\n", encoding="utf-8")
+    _git(repo, "add", rel)
+    assert _git(repo, "diff", "--cached") == ""
+    assert "\x1b[" in _git(repo, "diff", "--cached", "--no-ext-diff")
+
+    for extra_args in (("--staged",), ("--base", "main")):
+        res = _run_check_diff_quality(repo, *extra_args)
+        assert res.returncode == 1 and "T100" in res.stderr and rel in res.stderr, (extra_args, res.returncode, res.stderr)
+
+    skip_rel = "src/new café_test.py"
+    (repo / skip_rel).write_text("@pytest.mark.skip(reason='later')\ndef test_x():\n    assert True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add skipped test")
+
+    res_skip = bughunt_quality.review_and_grade_patch(
+        repo, "HEAD~1",
+        {"title": "Skip test", "oracle": "test", "summary": "Add skip", "where": skip_rel},
+        author_engine="claude", runner=_should_not_run, agents=["claude", "codex"],
+    )
+    assert res_skip["ok"] is False and res_skip["verdict"] == "demote", res_skip
+    assert "Skip/only directive added" in res_skip["feedback"] and skip_rel in res_skip["feedback"], res_skip
+
+    # A real >18 KB binary sorting before a .py file must not flood the reviewer prompt or hide the .py hunk.
+    _git(repo, "reset", "--hard", "HEAD~1")
+    (repo / "assets").mkdir()
+    (repo / "assets" / "00_blob.bin").write_bytes(b"\x00\x01\x02BIN" * 4000)
+    clean_rel = "src/clean café.py"
+    (repo / clean_rel).write_text("VAL = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "add binary and clean file")
+
+    seen_prompts: list[str] = []
+    res_ok = bughunt_quality.review_and_grade_patch(
+        repo, "HEAD~1",
+        {"title": "Clean fix", "oracle": "fix", "summary": "Add helper", "where": clean_rel},
+        author_engine="claude",
+        runner=lambda p: (seen_prompts.append(p) or _PASSING_REVIEW, 0, "codex"),
+        agents=["claude", "codex"],
+    )
+    assert res_ok["ok"] is True and res_ok["verdict"] == "pass", res_ok
+    assert seen_prompts and "\x1b[" not in seen_prompts[0] and "\x00" not in seen_prompts[0], seen_prompts
+    assert "+VAL = 1" in seen_prompts[0], seen_prompts

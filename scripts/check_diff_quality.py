@@ -44,8 +44,9 @@ def _resolve_base_ref(root, base=None):
 
 
 def git_diff(root, base=None, staged=False):
-    cmd = ["git", "-C", str(root), "-c", "diff.noprefix=false", "-c", "core.quotepath=false",
-           "diff", "--unified=0", "--no-color"]
+    cmd = ["git", "-C", str(root), "-c", "diff.external=", "-c", "core.quotepath=false",
+           "diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff",
+           "--unified=0", "--no-color"]
     resolved_base = "HEAD"
     if staged:
         # Committing a merge: what the target brings in is its own, so only the branch and the resolution are judged.
