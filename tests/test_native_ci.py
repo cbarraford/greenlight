@@ -118,6 +118,7 @@ def test_native_ci(tmp_path):
 def test_main_and_nightly(tmp_path):
     output = tmp_path / "result"
     for event, cron, attempt, desktop, ios in [
+        ("push", "", "", "false", "false"),
         ("push", "", "1", "false", "false"),
         ("push", "", "2", "true", "false"),
         ("schedule", "17 5 * * *", "1", "true", "true"),

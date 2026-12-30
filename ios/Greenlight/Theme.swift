@@ -92,12 +92,7 @@ struct WordsField: View {
 }
 
 /// Whether a page is old enough to say so.
-func isOld(_ then: Date, now: Date = .now) -> Bool {
-    #if DEBUG
-    if CommandLine.arguments.contains("-shortAge") { return now.timeIntervalSince(then) >= 5 }
-    #endif
-    return now.timeIntervalSince(then) >= 60
-}
+func isOld(_ then: Date, now: Date = .now) -> Bool { now.timeIntervalSince(then) >= 60 }
 
 /// "12m ago", as the Mac app writes it. Safe on extreme or non-finite timestamps.
 func ago(_ then: Date, now: Date = .now) -> String {

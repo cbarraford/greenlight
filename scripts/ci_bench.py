@@ -56,6 +56,7 @@ def optional_api(path: str) -> Any:
     try:
         return api(path)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        print("Optional PR metadata unavailable. Replay may be incomplete.", file=sys.stderr)
         return None
 
 
@@ -76,7 +77,7 @@ def load(run: Row) -> Row:
     if run["event"] == "pull_request" and any(map(mac, run["jobs"])):
         run["shadow"] = next((s["name"][7:] for j in jobs.values() if j["name"] == "changes"
                               for s in j["steps"] if s["name"].startswith("Shadow ") and s["conclusion"] == "success"
-                              and s["name"].count("/") == 1 and all(s["name"][7:].split("/"))), "")
+                              and s["name"].count("/") == 1 and all(part.strip() for part in s["name"][7:].split("/"))), "")
         if not pr:
             candidates = optional_api(f"commits/{run['head_sha']}/pulls?per_page=100") or []
             matches = [p for p in candidates if p["head"]["ref"] == run["head_branch"]]

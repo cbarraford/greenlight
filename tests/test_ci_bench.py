@@ -27,6 +27,8 @@ def test_score():
     run["conclusion"] = "cancelled"
     report = b.score([run, again], b.stamp(at(0)), b.stamp(at(30)))
     assert report["superseded_candidates"] == 1
+    before = b.score([run, again], b.stamp(at(0)) - 60, b.stamp(at(0)))
+    assert before["superseded_candidates"] == before["replay"]["runs_with_diff"] == 0
     assert report["failures"]["macos-swift (native-ui-multi) / native tests"] == 1
     assert report["distinct_green"] == 1 and report["green_per_hour"] == 2
     assert report["first_gate"] == {"failure": 1, "success": 1}
@@ -82,14 +84,20 @@ def test_history(monkeypatch, capsys):
         b.load(run)
 
 
-def test_missing_commit_and_malformed_shadow(monkeypatch):
+@pytest.mark.parametrize("shadow", ["Shadow obsolete", "Shadow  / ", "Shadow x/y/z"])
+def test_missing_commit_and_malformed_shadow(monkeypatch, capsys, shadow):
     def api(path):
         if path.endswith("/jobs?per_page=100"):
-            changes = job("changes", 2) | {"steps": [{"name": "Shadow obsolete", "conclusion": "success"}]}
+            changes = job("changes", 2) | {"steps": [{"name": shadow, "conclusion": "success"}]}
             return {"total_count": 2, "jobs": [job(b.SWIFT, 1), changes]}
+        if path.startswith("compare/"):
+            raise subprocess.TimeoutExpired("gh", 45)
         raise subprocess.CalledProcessError(1, "gh")
 
     monkeypatch.setattr(b, "api", api)
     run = b.load(dict(id=1, pull_requests=[], event="pull_request", head_sha="a", run_attempt=1))
     assert not run["shadow"] and not run["number"] and "paths" not in run
     assert not b.replay(run, {}, 0, 1)["omitted"]
+    run["pull_requests"] = [dict(number=3, head=dict(sha="a"), base=dict(sha="b"))]
+    assert "paths" not in b.load(run)
+    assert capsys.readouterr().err.count("Replay may be incomplete") == 2

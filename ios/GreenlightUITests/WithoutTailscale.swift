@@ -95,7 +95,7 @@ import XCTest
     func testAWorkspaceAndChiefAreKeptToo() throws {
         try host("board", ["name": "busy"])
         try host("agent", ["asks": "picker"])
-        launch(poll: 1, "-shortAge", "yes")
+        launch()
         try pair()
         let hex = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "sign-in")).firstMatch
         app.tabBars.buttons["Center"].tap()
@@ -112,16 +112,16 @@ import XCTest
         RunLoop.current.run(until: .now + 3)  // the finished reply is read once more
 
         XCUIDevice.shared.press(.home)
-        RunLoop.current.run(until: .now + 6)
+        RunLoop.current.run(until: .now + 61)
         try host("delay", ["secs": "8", "path": "/v1/chief"])
         app.activate()  // the screen it left is an old one by now
         see(text("Checking now"), 8)
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 20))
 
         app.terminate()
-        RunLoop.current.run(until: .now + 6)  // long enough to say how old they are
+        RunLoop.current.run(until: .now + 61)  // long enough to say how old they are
         try host("delay", ["secs": "8", "path": "/v1/center/"])
-        relaunch(["-shortAge", "yes"])
+        relaunch([])
         app.tabBars.buttons["Center"].tap()
         see(hex)
         hex.tap()
@@ -134,7 +134,7 @@ import XCTest
         XCTAssertTrue(text("Checking now").waitForNonExistence(timeout: 5), "it waits for the voice service")
 
         try host("delay", ["secs": "8", "path": "/v1/questions"])  // it's there, and hasn't answered yet
-        relaunch(["-shortAge", "yes"])
+        relaunch([])
         app.tabBars.buttons["Center"].tap()
         see(hex)
         XCTAssertFalse(text("Connected over Tailscale").exists)
