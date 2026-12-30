@@ -1103,17 +1103,20 @@ def test_gh_branch_policy_cache_migration_and_partial_entries(tmp_path: Path) ->
     state = tmp_path / "state"
     state.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
-    # Both legacy entries (no linear/methods) and partial entries (missing methods key) must refresh instead of dropping restrictions
+    # Legacy (no linear/methods), partial (missing methods), and non-dict corrupt entries must refresh and replace on disk
     (state / "approval_rules.json").write_text(json.dumps({
         "acme/legacy@main": {"n": 1, "at": now},
         "acme/partial@main": {"n": 0, "linear": False, "at": now},
+        "acme/corrupt@main": ["corrupt"],
     }))
-    for proj in ("acme/legacy", "acme/partial"):
+    for proj in ("acme/legacy", "acme/partial", "acme/corrupt"):
         gl_fake, calls = _gh_pr_fixture(
             tmp_path, proj, [{"type": "pull_request", "parameters": {"required_approving_review_count": 1, "allowed_merge_methods": ["squash"]}}],
         )
         pr = forge.gh_pr(proj, 42, gl=gl_fake)
         assert calls[0] == 1 and pr["_merge_methods"] == ["squash"] and pr["_approvals_required"] == 1
+    saved = json.loads((state / "approval_rules.json").read_text())
+    assert isinstance(saved["acme/corrupt@main"], dict) and saved["acme/corrupt@main"]["methods"] == ["squash"]
 
     # gh_required_approvals delegates through gl.gh_branch_policy when present
     gl_deleg = SimpleNamespace(gh_branch_policy=lambda _p, _b: {"n": 3, "linear": False, "methods": None})
