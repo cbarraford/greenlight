@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=390">
+<title>Aperture lock screen: prototype</title>
+<style>
+body{margin:0}
+a{color:#8bd19a}a:hover{color:#e6f2e9}
+.stage{--k:1}.slow{--k:5}
+.foot{opacity:0;transform:translateY(16px);pointer-events:none}.miss .foot{opacity:1;transform:none;pointer-events:auto}
+.foot{transition:opacity calc(150ms*var(--k)) ease-out calc(0ms*var(--k)),transform calc(240ms*var(--k)) cubic-bezier(.2,0,0,1) calc(0ms*var(--k))}.miss .foot{transition:opacity calc(150ms*var(--k)) ease-out calc(120ms*var(--k)),transform calc(240ms*var(--k)) cubic-bezier(.2,0,0,1) calc(120ms*var(--k))}
+.press{transition:transform 80ms ease-out}.down .press{transform:scale(.97)}
+.blade{transition:transform calc(260ms*var(--k)) cubic-bezier(.2,0,0,1) calc(0ms*var(--k))}.yes .blade{transition:transform calc(400ms*var(--k)) cubic-bezier(.4,0,.2,1) calc(0ms*var(--k))}.lit{transition:transform calc(260ms*var(--k)) cubic-bezier(.2,0,0,1) calc(0ms*var(--k)),opacity calc(200ms*var(--k)) ease-out calc(0ms*var(--k))}.yes .lit{transition:transform calc(400ms*var(--k)) cubic-bezier(.4,0,.2,1) calc(0ms*var(--k)),opacity calc(240ms*var(--k)) linear calc(40ms*var(--k))}.yes .ground{transition:opacity calc(140ms*var(--k)) linear calc(60ms*var(--k))}
+.lit{transform:scale(0)}.look .lit{transform:none}.yes .lit{transform:scale(10.45);opacity:0}.yes .ground{opacity:0}
+.look .b0{transform:translate(0.0px,-66.0px)}.yes .b0{transform:translate(0px,-690px)}.look .b1{transform:translate(57.2px,-33.0px)}.yes .b1{transform:translate(598px,-345px)}.look .b2{transform:translate(57.2px,33.0px)}.yes .b2{transform:translate(598px,345px)}.look .b3{transform:translate(0.0px,66.0px)}.yes .b3{transform:translate(0px,690px)}.look .b4{transform:translate(-57.2px,33.0px)}.yes .b4{transform:translate(-598px,345px)}.look .b5{transform:translate(-57.2px,-33.0px)}.yes .b5{transform:translate(-598px,-345px)}
+.cold *{transition:none!important}.yes .lock{pointer-events:none}
+@media (prefers-reduced-motion: reduce){.stage .lock,.stage .lock *{transition:opacity 150ms!important}.stage .blade,.stage .lit,.stage .num,.stage .foot,.stage .hex,.stage .press{transform:none!important}.yes .lock{opacity:0}.shut .lit,.miss .lit{opacity:0}.stage.look .b0{transform:translate(0.0px,-66.0px)!important}.stage.look .b1{transform:translate(57.2px,-33.0px)!important}.stage.look .b2{transform:translate(57.2px,33.0px)!important}.stage.look .b3{transform:translate(0.0px,66.0px)!important}.stage.look .b4{transform:translate(-57.2px,33.0px)!important}.stage.look .b5{transform:translate(-57.2px,-33.0px)!important}}
+</style>
+</head>
+<body>
+
+<div class="stage {{ cls }}" style="width: 390px; height: 912px; background: #121b14; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif">
+<div style="position: relative; width: 390px; height: 844px; overflow: hidden; background: #121b14">
+<div class="under" style="position: absolute; inset: 0"><div style="position: absolute; inset: 0; background: #121b14; overflow: hidden"><div style="position: absolute; left: 16px; right: 16px; top: 72px; display: flex; flex-direction: column; gap: 12px"><div style="display: flex; flex-direction: column; gap: 2px; padding-bottom: 4px"><h1 style="margin: 0; font-size: 22px; line-height: 26px; font-weight: 700; color: #e6f2e9; ">3 answers needed</h1><p style="margin: 0; font-size: 15px; line-height: 20px; font-weight: 400; color: #b6c1b8; ">Chief is driving 2 of 3 goals</p></div><div style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; border: 1px solid #3c453e; background: #1c251e"><div style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" width="12" height="12" style="display: block; flex: none; color: #f5ac6a; " viewBox="0 0 16 16" fill="currentColor" stroke="none"><path d="M8 0.75 15.25 8 8 15.25 0.75 8zM7.2 4.5h1.6v4.5H7.2zM7.2 10.2h1.6v1.6H7.2z" fill-rule="evenodd"/></svg><span style="margin: 0; font-size: 13px; line-height: 16px; font-weight: 500; color: #b6c1b8; ">Faster sign-in</span></div><h2 style="margin: 0; font-size: 17px; line-height: 22px; font-weight: 600; color: #e6f2e9; ">Keep the old sign-in page for one more release?</h2><div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px"><button type="button" style="min-height: 44px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Keep it</button><button type="button" style="min-height: 44px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Remove it</button></div></div><div style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; border: 1px solid #3c453e; background: #1c251e"><div style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" width="12" height="12" style="display: block; flex: none; color: #f5ac6a; " viewBox="0 0 16 16" fill="currentColor" stroke="none"><path d="M8 0.75 15.25 8 8 15.25 0.75 8zM7.2 4.5h1.6v4.5H7.2zM7.2 10.2h1.6v1.6H7.2z" fill-rule="evenodd"/></svg><span style="margin: 0; font-size: 13px; line-height: 16px; font-weight: 500; color: #b6c1b8; ">Search on the phone</span></div><h2 style="margin: 0; font-size: 17px; line-height: 22px; font-weight: 600; color: #e6f2e9; ">Which results should come first?</h2><div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px"><button type="button" style="min-height: 44px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Newest</button><button type="button" style="min-height: 44px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Best match</button></div></div><div style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; border: 1px solid #3c453e; background: #1c251e"><div style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" width="12" height="12" style="display: block; flex: none; color: #f5ac6a; " viewBox="0 0 16 16" fill="currentColor" stroke="none"><path d="M8 0.75 15.25 8 8 15.25 0.75 8zM7.2 4.5h1.6v4.5H7.2zM7.2 10.2h1.6v1.6H7.2z" fill-rule="evenodd"/></svg><span style="margin: 0; font-size: 13px; line-height: 16px; font-weight: 500; color: #b6c1b8; ">Billing emails</span></div><h2 style="margin: 0; font-size: 17px; line-height: 22px; font-weight: 600; color: #e6f2e9; ">Send receipts from the new address?</h2><div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px"><button type="button" style="min-height: 44px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Send</button><button type="button" style="min-height: 44px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Wait</button></div></div></div><div style="position: absolute; left: 0; right: 0; bottom: 0; height: 84px; box-sizing: border-box; padding: 8px 8px 0; display: flex; background: #121b14; border-top: 1px solid #3c453e"><div style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px"><svg aria-hidden="true" width="24" height="24" style="display: block; flex: none; color: #8bd19a; " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z"/></svg><span style="margin: 0; font-size: 11px; line-height: 14px; font-weight: 500; color: #8bd19a; ">Loft</span></div><div style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px"><svg aria-hidden="true" width="24" height="24" style="display: block; flex: none; color: #b6c1b8; " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="3.5" cy="8" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="12.5" cy="8" r="1.5"/><path d="M5 8h1.5M9.5 8H11"/></svg><span style="margin: 0; font-size: 11px; line-height: 14px; font-weight: 500; color: #b6c1b8; ">Runway</span></div><div style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px"><svg aria-hidden="true" width="24" height="24" style="display: block; flex: none; color: #b6c1b8; " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.75l5.4 3.13v6.24L8 14.25l-5.4-3.13V4.88z"/></svg><span style="margin: 0; font-size: 11px; line-height: 14px; font-weight: 500; color: #b6c1b8; ">Center</span></div><div style="flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px"><svg aria-hidden="true" width="24" height="24" style="display: block; flex: none; color: #b6c1b8; " viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.25A1.75 1.75 0 0 1 4.25 2.5h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5a1.75 1.75 0 0 1-1.75 1.75H7.25L4.5 13.75v-2.25h-.25A1.75 1.75 0 0 1 2.5 9.75z"/></svg><span style="margin: 0; font-size: 11px; line-height: 14px; font-weight: 500; color: #b6c1b8; ">Chief</span></div></div></div></div>
+<div class="lock" style="position: absolute; inset: 0">
+<svg aria-hidden="true" viewBox="0 0 390 844" width="390" height="844" style="position: absolute; inset: 0; display: block"><rect class="ground" width="390" height="844" fill="#0c170f"/><path class="lit" d="M195.0 306.0L252.2 339.0L252.2 405.0L195.0 438.0L137.8 405.0L137.8 339.0Z" fill="#5def88" style="transform-origin: 195px 372px"/><path class="blade b0" d="M202.8 376.5L1155.4 -173.5L2108.1 376.5L1155.4 926.5Z" fill="#1f3724"/><path class="blade b1" d="M195.0 381.0L1147.6 931.0L1147.6 2031.0L195.0 1481.0Z" fill="#1f3724"/><path class="blade b2" d="M187.2 376.5L187.2 1476.5L-765.4 2026.5L-765.4 926.5Z" fill="#1f3724"/><path class="blade b3" d="M187.2 367.5L-765.4 917.5L-1718.1 367.5L-765.4 -182.5Z" fill="#1f3724"/><path class="blade b4" d="M195.0 363.0L-757.6 -187.0L-757.6 -1287.0L195.0 -737.0Z" fill="#1f3724"/><path class="blade b5" d="M202.8 367.5L202.8 -732.5L1155.4 -1282.5L1155.4 -182.5Z" fill="#1f3724"/></svg><div class="foot" style="position: absolute; left: 16px; right: 16px; bottom: 40px; box-sizing: border-box; padding: 16px; border-radius: 12px; background: #242d26; border: 1px solid #3c453e; display: flex; flex-direction: column; gap: 16px; text-align: center"><p style="margin: 0; font-size: 17px; line-height: 22px; font-weight: 600; color: #e6f2e9; ">Greenlight is locked</p><button type="button" class="press" onClick="{{ tap }}" style="width: 100%; min-height: 44px; padding: 8px 12px; border: 0; border-radius: 8px; background: #05893e; color: #ffffff; font: 600 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Open with Face ID</button></div>
+</div>
+</div>
+<div style="box-sizing: border-box; height: 68px; padding: 12px 16px; display: flex; align-items: center; gap: 8px; border-top: 1px solid #47514a">
+<p aria-live="off" style="flex: 1; margin: 0; font-size: 15px; line-height: 20px; font-weight: 500; color: #e6f2e9">{{ says }}</p>
+<button type="button" onClick="{{ replay }}" style="min-height: 44px; padding: 0 12px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">Replay</button>
+<button type="button" onClick="{{ pace }}" style="min-height: 44px; padding: 0 12px; border-radius: 8px; border: 1px solid #47514a; background: #242d26; color: #e6f2e9; font: 500 15px/20px -apple-system, BlinkMacSystemFont, system-ui, sans-serif">{{ speed }}</button>
+</div>
+</div>
+
+<script>
+// A few lines that fill in the double-brace holes above and redraw them when the state changes.
+class DCLogic{setState(p,cb){Object.assign(this.state,p);this.draw();cb&&cb()}draw(){const v=this.renderVals();for(const[n,k,tpl]of this.b){const s=tpl.replace(/{{ (\w+) }}/g,(_,x)=>v[x]);k?n.setAttribute(k,s):n.textContent=s}for(const[n,x]of this.h)n.onclick=v[x]}
+boot(){this.b=[];this.h=[];const w=document.createTreeWalker(document.body,5);let n;while(n=w.nextNode()){if(n.nodeType==3){if(/{{/.test(n.data)&&n.parentNode.tagName!='SCRIPT')this.b.push([n,null,n.data])}else for(const a of[...n.attributes]){if(a.name=='onclick'){this.h.push([n,a.value.replace(/[{} ]/g,'')]);n.removeAttribute('onclick')}else if(/{{/.test(a.value))this.b.push([n,a.name,a.value])}}this.draw();this.componentDidMount()}}
+class Component extends DCLogic {
+state = { step: 'look', cold: false, down: false, slow: false };
+steps() {
+const s = this.state.slow ? 5 : 1, up = (step, more) => () => this.setState({ step, cold: false, down: false, ...more });
+return [
+[0, up('shut', { cold: true })], [120, up('look')],
+[1500, up('yes')], [400 * s + 1500, up('shut', { cold: true })], [120, up('look')],
+[1500, up('miss')], [360 * s + 1100, up('miss', { down: true })], [160, up('miss')],
+[500, up('yes')], [400 * s + 1500, () => this.run()]];
+}
+run() {
+clearTimeout(this.timer);
+const list = this.steps(); let i = 0;
+const next = () => {
+if (i >= list.length || (i && this.still.matches && i === list.length - 1)) return;
+this.timer = setTimeout(() => { const act = list[i++][1]; act(); if (i < list.length) next(); }, list[i][0]);
+};
+next();
+}
+componentDidMount() {
+this.still = matchMedia('(prefers-reduced-motion: reduce)');
+this.onStill = () => { clearTimeout(this.timer); if (this.still.matches) this.setState({ step: 'look', cold: false }); else this.run(); };
+this.still.addEventListener('change', this.onStill);
+if (!this.still.matches) this.run();
+}
+componentWillUnmount() { clearTimeout(this.timer); this.still.removeEventListener('change', this.onStill); }
+renderVals() {
+const { step, cold, down, slow } = this.state;
+return {
+cls: step + (cold ? ' cold' : '') + (down ? ' down' : '') + (slow ? ' slow' : ''),
+says: { shut: 'Opening the app', look: 'Waiting for Face ID', miss: 'Not recognised', yes: 'Recognised' }[step],
+speed: slow ? 'Full speed' : 'Slow motion',
+tap: () => { clearTimeout(this.timer); this.setState({ step: 'yes', cold: false, down: false }); this.timer = setTimeout(() => this.run(), 3500); },
+replay: () => this.run(),
+pace: () => this.setState({ slow: !slow }, () => this.run()),
+};
+}
+}
+
+new Component().boot();
+</script>
+</body>
+</html>
