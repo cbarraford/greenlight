@@ -92,8 +92,8 @@ import XCTest
         XCTAssertNil(installed, "the widget is still on the Home Screen")
     }
 
-    /// Stays in the app until iOS has drawn the widgets it was asked for. Of several requests in a few seconds it draws the first and holds
-    /// the rest back: they went out some 6 s later with the app still on screen, and not at all in the minute after it had left.
+    /// Stays in the app for longer than iOS was seen to hold back a widget request that follows another closely. Such requests ran 5.5 and 6.4 s
+    /// after the one before them with the app on screen. Seven others didn't run in the minute after the app had left.
     func stayForRedraws() {
         RunLoop.current.run(until: .now + 10)
     }
@@ -208,11 +208,13 @@ import XCTest
         snap("center-home-small")
         hexes.tap()
         title("Center")
+        stayForRedraws()
 
         // Each time the app hears first: that changes what it knows of its hosts, which is when it asks iOS for new widgets
         let away = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Can't reach studio")).firstMatch
         try host("stop")
         see(away, 30)
+        stayForRedraws()
         XCUIDevice.shared.press(.home)
         see(widget("As of "), 60)
         XCTAssertTrue(widget("Showing 8 of 19").exists, "it keeps the last board it had")
@@ -224,6 +226,7 @@ import XCTest
         XCTAssertTrue(away.goes(30), "never back")
         try host("revoke")
         see(app.buttons["Pair again…"], 30)
+        stayForRedraws()
         XCUIDevice.shared.press(.home)
         see(widget("Pair a host"), 60)
         XCTAssertFalse(widget("Showing").exists, "a host that took this phone off still shows its workspaces")

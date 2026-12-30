@@ -11,7 +11,7 @@ import XCTest
         see(counts, 60)
         counts.tap()
         title("Center")
-        RunLoop.current.run(until: .now + 5)  // opening the app asks for new widgets too: that one is to draw the old board
+        stayForRedraws()  // opening the app asks for new widgets too: that one is to draw the old board
 
         try host("board", ["name": "crowded"])
         see(app.buttons.matching(NSPredicate(format: "label CONTAINS 'extra-12'")).firstMatch)
