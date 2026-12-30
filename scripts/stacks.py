@@ -273,9 +273,10 @@ def human_hold(mr, me, bot):
 
 def needs_rebase(mr, merge_method):
     """After a retarget: the parent's commits are already in the target only by a plain merge; squash or rebase rewrote
-    them, so the child carries duplicates until it's rebased. A conflict or a forge-asked rebase needs one either way."""
+    them, so the child carries duplicates until it's rebased (empty string means no allowed method was confirmed, so keep
+    the rebase). A conflict or a forge-asked rebase needs one either way."""
     return bool(mr.get("has_conflicts") or mr.get("detailed_merge_status") in ("need_rebase", "conflict")
-                or merge_method in ("squash", "rebase"))
+                or merge_method in ("squash", "rebase", ""))
 
 
 def phase(mr, edge, cycle, lookup):
