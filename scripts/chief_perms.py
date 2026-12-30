@@ -12,10 +12,12 @@ matches. So:
 """
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shlex
+import stat
 import sys
 import time
 import urllib.parse
@@ -63,6 +65,8 @@ SECRET_EXTS = (".token", ".key", ".p8")
 AGY_WRITE_TOOLS = ("write_file", "edit_file", "write_to_file", "replace_file_content",
                    "multi_replace_file_content", "sed_file", "notebook_edit")
 AGY_READ_TOOLS = ("read_file", "view_file", "grep_search", "list_dir", "find_by_name")
+_AGY_SETTINGS_INLINE_MAX = 65_536  # stay well under Linux's 131,072-byte MAX_ARG_STRLEN per argv entry
+_AGY_SETTINGS_KEEP = 16
 
 
 def home():
@@ -402,6 +406,48 @@ def remove_always(rule):
     return False
 
 
+def _agy_settings_arg(policy):
+    """Inline JSON when small; a private 0o600 file in `home()/chief-settings` when large, avoiding Linux E2BIG."""
+    payload = json.dumps(policy)
+    raw = payload.encode("utf-8")
+    if len(raw) <= _AGY_SETTINGS_INLINE_MAX:
+        return payload
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    settings_dir = os.path.join(home(), "chief-settings")
+    os.makedirs(settings_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(settings_dir, f"agy-{digest}.json")
+    try:
+        rfd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        rfd = -1
+    if rfd >= 0:
+        try:
+            with os.fdopen(rfd, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                if stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size == len(raw) and fh.read() == raw:
+                    return path
+        except OSError:
+            pass
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o600), "wb") as fh:
+            fh.write(raw)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+    try:
+        entries = [(e.stat(follow_symlinks=False).st_mtime, e.path) for e in os.scandir(settings_dir)
+                   if e.name.startswith("agy-") and e.name.endswith(".json") and e.path != path]
+        for _, old in sorted(entries, reverse=True)[_AGY_SETTINGS_KEEP - 1:]:
+            with contextlib.suppress(OSError):
+                os.remove(old)
+    except OSError:
+        pass
+    return path
+
+
 def chief_args(engine, settings):
     """Translate the read profile at each attempt, including resume and fallback. Only Claude understands stored Bash rules."""
     roots = settings["permissions"]["additionalDirectories"]
@@ -415,7 +461,7 @@ def chief_args(engine, settings):
                   *(f"{tool}({pat})" for pat in agy_read_pats for tool in AGY_READ_TOOLS)]
         policy = {"toolPermission": "request-review", "allowNonWorkspaceAccess": False,
                   "permissions": {"allow": reads, "deny": denied}}
-        return ["--settings", json.dumps(policy), *[a for root in roots for a in ("--add-dir", root)]]
+        return ["--settings", _agy_settings_arg(policy), *[a for root in roots for a in ("--add-dir", root)]]
     # Scoped read-only filesystem, no general shell. The MCP child alone can contact the forge.
     fs = ", ".join(f'{json.dumps(root)}="read"' for root in [":minimal", *roots])
     nested_dirs = sorted({wt for wt in excluded if any(wt.startswith(root.rstrip("/") + "/") for root in roots)})

@@ -339,7 +339,7 @@ def test_hook_bounds_repeated_walks_budget_and_deadline(phone, monkeypatch):
 
     with monkeypatch.context() as m:
         m.setattr(os, "scandir", counting_scandir)
-        # free() walks d1 (cache miss), then fails on /etc/passwd; may_tell() hits cache for d1 without re-scanning
+        # may_tell() walks d1 (cache miss) and returns False; free() hits cache for d1 without re-scanning, then fails on /etc/passwd
         res = chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": f"gh pr view 5; grep -r x {d1}; cat /etc/passwd"}, "cwd": str(chat)})
     assert res is None and scans.count(str(d1.resolve())) == 1
 
@@ -572,11 +572,15 @@ def test_the_hook_is_only_in_a_phone_turn(phone, monkeypatch):
     assert "hooks" not in chief_perms.profile(["/w"])
 
 
-def test_grep_file_flags_and_double_dash_secrets_never_auto_allowed(phone):
+def test_grep_file_flags_and_double_dash_secrets_never_auto_allowed(phone, monkeypatch):
     (phone / "diag").mkdir()
     (phone / "diag" / "salt").write_text("salt-secret")
+    (phone / "chat-phone").mkdir()
     for name in ("live.key", "apns.p8", "api.token", "-hidden.key"):
         (phone / name).write_text("top-secret")
+    ws = phone / "ws"
+    ws.mkdir()
+    (ws / "readme.txt").write_text("hello")
     ask = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
     allow = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
     cwd = str(phone)
@@ -593,19 +597,55 @@ def test_grep_file_flags_and_double_dash_secrets_never_auto_allowed(phone):
         "gh pr list | grep --exclude-from=live.key x",
         "gh pr list && du -Xlive.key .",
         "gh pr list && cat -- -hidden.key",
+        "gh pr list | grep -- - live.key",
+        "gh pr list | grep - live.key",
+        "gh pr list | grep -e -- -flive.key",
+        "gh pr list && du --exclude -- -Xlive.key .",
     ):
         assert phone_origin.may_tell(cmd, cwd), cmd
         assert not phone_origin.free(cmd, cwd), cmd
         assert phone_origin.held_command(cmd) == phone_origin.WHY, cmd
         assert chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) == ask, cmd
 
-    # File-reading grep flags remain blocked even outside GREENLIGHT_HOME
-    for cmd in ("gh pr list | grep -fpasswd", "gh pr list | grep --file=passwd", "gh pr list | grep -f passwd"):
+    # File-reading grep/du flags, `--` smuggling, literal `-` pattern, and overlong flag clusters stay blocked outside GREENLIGHT_HOME
+    for cmd in (
+        "gh pr list | grep -fpasswd",
+        "gh pr list | grep --file=passwd",
+        "gh pr list | grep -f passwd",
+        "gh pr list && du -Xpasswd .",
+        "gh pr list && du --exclude-from=passwd .",
+        "gh pr list && du --exclude-=passwd .",
+        "gh pr list && du --exclude- passwd .",
+        "gh pr list && du --exclude -- -X/etc/passwd .",
+        "gh pr list | grep -e -- -f/etc/hosts",
+        "gh pr list | grep -- - /etc/hosts",
+        "gh pr list | grep - /etc/hosts",
+        "gh pr list | grep -v -- - /etc/passwd",
+        "gh pr list | grep -" + "i" * (phone_origin.SHORT_FLAG_MAX + 5) + " foo",
+    ):
         assert not phone_origin.free(cmd, "/etc"), cmd
         assert phone_origin.held_command(cmd) == phone_origin.WHY, cmd
 
-    # Plain non-file grep flags remain auto-allowed
-    for cmd in ("gh pr list | grep -F foo", "gh pr list | grep --fixed-strings foo"):
-        assert phone_origin.free(cmd, cwd), cmd
-        assert phone_origin.held_command(cmd) is None, cmd
-        assert chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) == allow, cmd
+    # Defense-in-depth: hook() checks may_tell() before free(), so a secret read asks even if free() returns True
+    with monkeypatch.context() as m:
+        m.setattr(phone_origin, "free", lambda *a, **kw: True)
+        assert chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": "gh pr list && cat diag/salt"}, "cwd": cwd}) == ask
+
+    # Plain non-file grep/cut/column/tr/forge pipelines remain auto-allowed even from phone state dirs
+    for cmd in (
+        "gh pr list | grep -F foo",
+        "gh pr list | grep --fixed-strings foo",
+        "gh pr view 5 | cut -d/ -f1",
+        "gh pr view 5 | column -s/ -t",
+        "gh pr view 5 | tr / -",
+        "gh pr view 5 | grep /",
+        "gh pr list --search /",
+        "gh pr list --search ..",
+        f"gh pr list && grep --files-with-matches hello {ws}/readme.txt",
+        f"gh pr list && grep --files-without-match nope {ws}/readme.txt",
+    ):
+        for test_cwd in (cwd, str(phone / "chat-phone")):
+            assert not phone_origin.may_tell(cmd, test_cwd), (cmd, test_cwd)
+            assert phone_origin.free(cmd, test_cwd), (cmd, test_cwd)
+            assert phone_origin.held_command(cmd) is None, cmd
+            assert chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": test_cwd}) == allow, (cmd, test_cwd)

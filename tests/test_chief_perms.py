@@ -169,10 +169,46 @@ def test_codex_and_agy_chief_args_deny_all_secret_rules(home, tmp_path, monkeypa
     write_tools = ("write_file", "edit_file", "write_to_file", "replace_file_content",
                    "multi_replace_file_content", "sed_file", "notebook_edit")
     read_tools = ("read_file", "view_file", "grep_search", "list_dir", "find_by_name")
-    assert set(write_tools) <= set(harnesses_gen.AGY_TOOLS)
-    assert set(read_tools) <= set(harnesses_gen.AGY_TOOLS)
+    assert set(cp.AGY_WRITE_TOOLS) <= set(harnesses_gen.AGY_TOOLS)
+    assert set(cp.AGY_READ_TOOLS) <= set(harnesses_gen.AGY_TOOLS)
+    assert set(write_tools) <= set(cp.AGY_WRITE_TOOLS)
+    assert set(read_tools) <= set(cp.AGY_READ_TOOLS)
     for tool in write_tools:
         assert f"{tool}(*)" in agy_deny, f"agy missing write deny {tool}(*)"
     for tool in read_tools:
         for pat in (*secret_paths, f"{home}/secrets/**", f"{home}/webhooks/**", str(outside), f"{outside}/**"):
             assert f"{tool}({pat})" in agy_deny, f"agy missing read deny {tool}({pat})"
+
+
+def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monkeypatch):
+    import stat
+    import subprocess
+    import sys
+
+    inside = tmp_path / "inside"
+    inside.mkdir()
+    rows = [{"path": str(inside)}]
+    excluded = []
+    for i in range(250):
+        wt = tmp_path / f"excluded-workspace-long-path-segment-{i:04d}-alpha-beta"
+        wt.mkdir()
+        excluded.append(str(wt))
+        rows.append({"path": str(wt)})
+    (home / "last.json").write_text(json.dumps({"rows": rows}))
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps([str(inside)]))
+
+    agy_flags = cp.chief_args("agy", cp.profile())
+    settings_arg = agy_flags[agy_flags.index("--settings") + 1]
+    assert os.path.isabs(settings_arg) and os.path.isfile(settings_arg)
+    assert stat.S_IMODE(os.lstat(settings_arg).st_mode) == 0o600
+    # Every argv entry stays well under Linux's 131,072-byte MAX_ARG_STRLEN and execve succeeds.
+    assert all(len(a.encode("utf-8")) < 131_072 for a in agy_flags)
+    subprocess.run([sys.executable, "-c", "pass", *agy_flags], check=True)
+
+    with open(settings_arg) as fh:
+        policy = json.load(fh)
+    deny = set(policy["permissions"]["deny"])
+    assert f"read_file({home}/diag/salt)" in deny
+    assert f"read_file({excluded[0]})" in deny and f"grep_search({excluded[-1]}/**)" in deny
+    # Same policy reuses the exact cached file without creating duplicates.
+    assert cp.chief_args("agy", cp.profile())[agy_flags.index("--settings") + 1] == settings_arg
