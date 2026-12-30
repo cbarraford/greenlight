@@ -1609,7 +1609,7 @@ def test_colliding_origin_tag_does_not_block_adopt(gl_home, tmp_path, monkeypatc
 
     sh("git", "clone", "-q", "--single-branch", "--branch", "main", f"file://{g / 'origin.git'}", str(g / "repo"))
     repo = g / "repo"
-    sh("git", "tag", "origin/shadow", "main", cwd=repo)
+    sh("git", "update-ref", "refs/tags/origin/shadow", c_main, cwd=repo)  # signing defaults can open an editor
     # Preserved local ancestor branch also tests `_prepare_branch` against the colliding tag
     sh("git", "branch", "shadow", "main", cwd=repo)
 

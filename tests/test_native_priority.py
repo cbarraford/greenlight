@@ -1,6 +1,7 @@
 """Verify macos-native-ui runs on hosted xcode-27 and nightly coverage reserves the self-hosted desktop."""
 from pathlib import Path
 
+import ci_matrix
 import tryout
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +14,8 @@ def test_native_ui_runs_on_hosted_xcode27():
     assert "needs.changes.outputs.native == 'true'" in job
     assert "runs-on: xcode-27" in job
     assert "*mac-xcode" in job
+    assert "matrix: ${{ fromJSON(needs.changes.outputs.desktop) }}" in job
+    job += " ".join(ci_matrix.NATIVE.values())
     assert "tests/test_uitest.py" in job
     assert "tests/test_uitest_l1.py" in job
     assert "tests/test_uitest_palette.py" in job

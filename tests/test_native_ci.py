@@ -78,6 +78,10 @@ def test_native_ci(tmp_path):
     flags = {"JS": "PAGE", "SWIFT": "APP", "NATIVE_UI": "NATIVE"}
     for name, flag in (("js-playwright", "page"), ("macos-swift", "app"), ("macos-native-ui", "native"), ("perf-gate", "perf"), ("iphone", "iphone")):
         section = WORKFLOW.split(f"\n  {name}:\n", 1)[1].split("    steps:\n", 1)[0]
+        matrix = {"macos-native-ui": "desktop", "iphone": "ios"}.get(name)
+        if matrix:
+            assert section.count(f"fromJSON(needs.changes.outputs.{matrix})") == 1
+            section = section.replace(f"fromJSON(needs.changes.outputs.{matrix})", "")
         assert f"needs.changes.outputs.{flag} == 'true'" in section and section.count("needs.changes.outputs.") == 1, name
         assert f"{flag.upper()}: ${{{{ needs.changes.outputs.{flag} }}}}" in WORKFLOW
     for job, flag in flags.items():
@@ -94,3 +98,27 @@ def test_native_ci(tmp_path):
         subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path, check=True)
         env["GITHUB_RUN_ATTEMPT"] = "2"
         assert subprocess.run(["bash", "-ec", GATE], env=env, cwd=tmp_path).returncode != 0
+
+
+def test_main_and_nightly(tmp_path):
+    output = tmp_path / "result"
+    for event, cron, attempt, desktop, ios in [
+        ("push", "", "1", "false", "false"),
+        ("push", "", "2", "true", "false"),
+        ("schedule", "17 5 * * *", "1", "true", "true"),
+        ("schedule", "17 2,8,11,14,17,20,23 * * *", "1", "true", "false"),
+    ]:
+        output.write_text("")
+        env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt, CRON=cron,
+                   GITHUB_OUTPUT=str(output), GITHUB_REPOSITORY="cbarraford/greenlight", SCHEDULE_MAC="true")
+        subprocess.run(["bash", "-euc", FILTER], env=env, cwd=tmp_path, check=True)
+        linux = "false" if event == "schedule" else "true"
+        assert dict(line.split("=") for line in output.read_text().splitlines()) == dict(
+            app=desktop, native=desktop, page=linux, perf=linux, iphone=ios)
+        env.update(CHANGES="success", APP=desktop, NATIVE=desktop, PAGE=linux, PERF=linux, IPHONE=ios,
+                   PY="success" if linux == "true" else "skipped", IPHONE_UI="success" if ios == "true" else "skipped",
+                   SWIFT="success" if desktop == "true" else "skipped")
+        env.update(NATIVE_UI=env["SWIFT"], JS=env["PY"], PERF_GATE=env["PY"])
+        subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path, check=True)
+        env["PY"] = "failure"
+        assert subprocess.run(["bash", "-euc", GATE], env=env, cwd=tmp_path).returncode != 0

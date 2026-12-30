@@ -142,7 +142,21 @@ def test_js_coverage_aggregation_lcov_and_cli(tmp_path, monkeypatch):
         assert js_coverage.main([]) == 1
 
 
+def test_swift_sample_on_stall(capsys):
+    with mock.patch.object(swift_coverage.subprocess, "Popen") as popen, mock.patch.object(swift_coverage.subprocess, "run") as run:
+        proc = popen.return_value.__enter__.return_value
+        proc.wait.side_effect = [subprocess.TimeoutExpired("swift", 240), 1]
+        run.return_value.stdout = "private path\nSort by top of stack\nCoreAudio\nBinary Images: hidden"
+        assert not swift_coverage._run_step("Swift --unittest", ["swift"], {"RUNNER_ENVIRONMENT": "github-hosted"})
+        out = capsys.readouterr().out
+        assert "CoreAudio" in out and "private" not in out and "hidden" not in out
+        proc.wait.side_effect = [0]
+        assert swift_coverage._run_step("Swift --unittest", ["swift"], {"RUNNER_ENVIRONMENT": "github-hosted"})
+        assert run.call_count == 1
+
+
 def test_swift_coverage_parser_stub_and_cli(tmp_path, monkeypatch):
+    monkeypatch.delenv("RUNNER_ENVIRONMENT", raising=False)
     sample = {
         "data": [{
             "files": [

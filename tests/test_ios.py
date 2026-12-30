@@ -431,6 +431,9 @@ Test Suite 'All tests' passed at 2026-12-24 20:42:40.533.
 \u2718 Test "Named one" failed after 0.001 seconds with 1 issue.
 \u2718 Test run with 5 tests in 1 suite failed after 0.100 seconds with 2 issues.
 """
+    assert ios.xctest_seconds("Test Case '-[Phone.Chat testTalk]' passed (2.3 seconds)\n"
+                              "Test Case '-[Phone.Chat testStop]' failed (8 seconds)") == {
+        "Phone.Chat testTalk": 2.3, "Phone.Chat testStop": 8.0}
     got = ios.parse_xctest_output(out)
     assert {k: got[k] for k in ("executed", "passed", "failed", "skipped", "duration_secs")} == {
         "executed": 9, "passed": 5, "failed": 3, "skipped": 1, "duration_secs": 0.3}

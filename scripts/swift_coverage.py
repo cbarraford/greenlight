@@ -162,9 +162,24 @@ def parse_llvm_cov_export(data: dict[str, Any]) -> dict[str, Any]:
 
 def _run_step(label: str, cmd: list[str], env: dict[str, str]) -> bool:
     print(f"=== {label} ===", flush=True)
-    p = subprocess.run(cmd, cwd=ROOT, env=env)
-    if p.returncode != 0:
-        print(f"FAIL {label} (exit {p.returncode})", file=sys.stderr)
+    if label == "Swift --unittest" and env.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        with subprocess.Popen(cmd, cwd=ROOT, env=env) as proc:
+            try:
+                code = proc.wait(timeout=240)
+            except subprocess.TimeoutExpired:
+                # Leave the tests running. Only print aggregate frame counts, never paths or the full sample.
+                try:
+                    sample = subprocess.run(["/usr/bin/sample", str(proc.pid), "2", "-file", "/dev/stdout"],
+                                            capture_output=True, text=True, timeout=10, errors="replace")
+                    frames = sample.stdout.partition("Sort by top of stack")[2].split("Binary Images:")[0]
+                    print(frames[:2000] or "No sample available", flush=True)
+                except (OSError, subprocess.TimeoutExpired):
+                    print("Sampling failed", flush=True)
+                code = proc.wait()
+    else:
+        code = subprocess.run(cmd, cwd=ROOT, env=env).returncode
+    if code != 0:
+        print(f"FAIL {label} (exit {code})", file=sys.stderr)
         return False
     return True
 

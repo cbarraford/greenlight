@@ -1090,6 +1090,12 @@ def parse_xcodebuild_output(text: str) -> dict[str, Any]:
     }
 
 
+def xctest_seconds(text: str) -> dict[str, float]:
+    """Keep only XCTest identifiers and durations, never assertion messages."""
+    pattern = r"Test Case '-\[([\w.]+ [\w]+)\]' (?:passed|failed) \(([0-9]+(?:\.[0-9]+)?) seconds\)"
+    return {name: float(seconds) for name, seconds in re.findall(pattern, text)}
+
+
 def parse_xctest_output(text: str) -> dict[str, Any]:
     """Parse XCTest and Swift Testing stdout/stderr into structured pass/fail counts and failures."""
     executed = 0
@@ -1417,6 +1423,7 @@ def test_app(
         build_info = parse_xcodebuild_output(combined)
         xc = parse_xcresult(result_bundle)
         tests = xc or parse_xctest_output(combined)
+        tests["case_seconds"] = xctest_seconds(combined)
         log_path = _save_log("test", root, combined)
         suite_setup_failures = tests.get("suite_setup_failures") or []
         ok = (

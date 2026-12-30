@@ -1672,6 +1672,13 @@ func runAudioDeviceUnitTests(check: (String, Bool) -> Void) {
     w.pendingRestart?.perform(); w.pendingRestart?.cancel(); w.on = false; v.on = false; AudioPick.input.set(nil)
     check("audio devices: two reasons to restart within the debounce come as one restart that asks both", asked == ["first", "second"])
     check("audio devices: System default clears the pick", AudioPick.input.uid.isEmpty && AudioPick.input.connected == nil)
+    // Hosted VMs can hang opening Core Audio. Nightly and local test Macs exercise the hardware.
+    if ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] != "github-hosted" {
+        runAudioHardwareTests(check: check)
+    }
+}
+
+func runAudioHardwareTests(check: (String, Bool) -> Void) {
     // A real engine's output unit (output only: the mic would need a permission prompt). A pick that's gone, or one the unit refuses
     // (the fake IDs aren't real devices), ends on the system default; no unit at all is a miss.
     let e = AVAudioEngine(), def = systemAudioDevice(.output)

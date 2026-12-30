@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 5 * * *'
+    - cron: '17 2,8,11,14,17,20,23 * * *'
 
 permissions:
   contents: read
@@ -10,21 +13,24 @@ permissions:
 # A new push to a PR (or `gh pr update-branch`) cancels that PR's older run so it frees runner capacity.
 # Pushes to main group by SHA. Only pending hosted Mac jobs coalesce across pushes: at most five run at once.
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.sha }}
+  group: tests-${{ github.event.pull_request.number || github.event.schedule || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Linux and native UI checks use self-hosted runners for pushes to main and same-repo PRs. Fork PRs and
-# the Swift-only job use GitHub-hosted runners. This is routing, not a security boundary: a fork PR runs its own
+# Linux checks use self-hosted runners for main and same-repo PRs. Fork PRs and
+# all Mac jobs use GitHub-hosted runners. This is routing, not a security boundary: a fork PR runs its own
 # copy of this file and could ask for self-hosted. The gate is the repo setting "Require approval for all outside collaborators":
 # read a fork PR's .github/ diff before approving its run.
 jobs:
   changes:
+    if: github.event_name != 'schedule' || github.event.schedule == '17 5 * * *' || vars.CI_SCHEDULE_MAC != 'false'
     permissions:
       contents: read
       actions: read
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
+      desktop: ${{ steps.matrix.outputs.desktop }}
+      ios: ${{ steps.matrix.outputs.ios }}
       app: ${{ steps.filter.outputs.app }}
       native: ${{ steps.filter.outputs.native }}
       page: ${{ steps.filter.outputs.page }}
@@ -34,8 +40,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+      - id: matrix
+        env:
+          CI_AFFECTED: ${{ vars.CI_AFFECTED }}
+          GREENLIGHT_HOME: ${{ runner.temp }}/ci-matrix
+          GREENLIGHT_ME: ci
+        run: python3 scripts/ci_matrix.py
+      - name: Shadow ${{ steps.matrix.outputs.shadow }}
+        if: github.event_name == 'pull_request'
+        env:
+          SHADOW: ${{ steps.matrix.outputs.shadow }}
+        run: echo "Proposed desktop/iPhone shards $SHADOW" >> "$GITHUB_STEP_SUMMARY"
       - id: filter
         env:
+          SKIP_SWIFT: ${{ steps.matrix.outputs.skip_swift }}
+          CRON: ${{ github.event.schedule }}
+          SCHEDULE_MAC: ${{ vars.CI_SCHEDULE_MAC != 'false' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # A failed diff runs the checks too. Include both paths of a rename.
@@ -44,8 +64,8 @@ jobs:
           }
           set -f  # Pass wildcards to Git so they match deleted files too.
           # The Mac jobs and the page tests run on a PR only when it changes the app, those tests or what runs them.
-          # A script the app calls can still break it: main runs every job and shows that right after the merge.
-          app_paths=(.github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
+          # Scheduled main runs cover integrations missed by the PR path filter.
+          app_paths=(scripts/ci_matrix.py .github/workflows/tests.yml .github/actions/setup-playwright/ app/ tests/*.cjs tests/*.js
             tests/ssh_loopback.py tests/test_uitest*.py
             scripts/{uitest,run_py_tests,run_js_tests,js_coverage,swift_coverage}.py)
           # A board refresh runs code from about 40 modules, so any script counts as a hot path.
@@ -55,14 +75,15 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             app=$(changed "${app_paths[@]}")
             native=$app page=$app
+            if [ "${SKIP_SWIFT:-}" = true ]; then app=false; fi
             perf=$(changed "${perf_paths[@]}")
             if [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then
-              iphone=$(changed ios/ scripts/ios.py scripts/phone_*.py scripts/away.py tests/ios_fixture.py .github/workflows/tests.yml)
+              iphone=$(changed scripts/ci_matrix.py ios/ scripts/ios.py scripts/phone_*.py scripts/away.py tests/ios_fixture.py .github/workflows/tests.yml)
             fi
           fi
           # An older main push whose `changes` job ran late must not replace a newer push's waiting Mac jobs. It skips its
           # Swift job, or both its native UI jobs, only once it sees that newer push runs have scheduled the same ones.
-          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "${GITHUB_RUN_ATTEMPT:-1}" = "1" ] && [ "${SCHEDULE_MAC:-}" != true ]; then
             superseded=$(python3 - <<'PY' || true
           import json, os, urllib.error, urllib.parse, urllib.request
           api = os.environ["GITHUB_API_URL"].rstrip("/")
@@ -95,6 +116,13 @@ jobs:
             read -r app native <<< "${superseded:-true true}"
             echo "::notice::Mac jobs this push still needs to run: swift=$app native-ui=$native"
           fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            page=false perf=false
+            # The 05:17 UTC sweep includes every simulator shard.
+            if [ "$CRON" = "17 5 * * *" ] && [ "$GITHUB_REPOSITORY" = cbarraford/greenlight ]; then iphone=true; fi
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "${SCHEDULE_MAC:-}" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            app=false native=false
+          fi
           echo "app=$app" >> "$GITHUB_OUTPUT"
           echo "native=$native" >> "$GITHUB_OUTPUT"
           echo "page=$page" >> "$GITHUB_OUTPUT"
@@ -102,6 +130,7 @@ jobs:
           echo "iphone=$iphone" >> "$GITHUB_OUTPUT"
 
   python-and-lint:
+    if: github.event_name != 'schedule'
     runs-on: ${{ (github.repository == 'cbarraford/greenlight' || vars.USE_SELF_HOSTED == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "Linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 25  # 9-14 min on a busy runner; 15 cancelled a run whose tests had all passed
     env:
@@ -205,27 +234,10 @@ jobs:
     name: iphone (${{ matrix.shard }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - shard: pair-and-answer
-            flag: --only
-            tests: GreenlightUITests/PairAndAnswer
-          - shard: board
-            flag: --only
-            tests: GreenlightUITests/CenterBoard
-          - shard: chief
-            flag: --only
-            tests: GreenlightUITests/ChiefChat
-            show_secs: 30
-          - shard: live
-            flag: --only
-            tests: GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale
-            show_secs: 30
-          - shard: remaining
-            flag: --skip
-            tests: GreenlightUITests/PairAndAnswer,GreenlightUITests/CenterBoard,GreenlightUITests/ChiefChat,GreenlightUITests/LiveChat,GreenlightUITests/WithoutTailscale,GreenlightUITests/Notifications
-    needs: changes
-    if: needs.changes.outputs.iphone == 'true'
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.changes.outputs.ios) }}
+    needs: [changes, python-and-lint]
+    if: needs.changes.outputs.iphone == 'true' && !cancelled() && needs.changes.result == 'success' && (github.event_name == 'schedule' || needs.python-and-lint.result == 'success')
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
@@ -330,14 +342,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: floors
-            suites: tests/test_uitest.py:floors
-          - name: settings
-            suites: tests/test_uitest.py:settings
-          - name: multi
-            suites: tests/test_uitest_l1.py tests/test_uitest_palette.py tests/test_uitest_relaunch.py
+      matrix: ${{ fromJSON(needs.changes.outputs.desktop) }}
     # Replace only the pending first-attempt main job per shard. Reruns of older commits use their own groups.
     concurrency:
       group: ${{ github.event_name == 'push' && github.run_attempt == 1 && format('tests-main-native-ui-{0}', matrix.name) || format('tests-native-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.name) }}
@@ -386,7 +391,7 @@ jobs:
 
   ci-gate:
     needs: [changes, python-and-lint, js-playwright, perf-gate, macos-swift, macos-native-ui, iphone]
-    if: always() && !cancelled()
+    if: always() && !cancelled() && (github.event_name != 'schedule' || needs.changes.result != 'skipped')
     permissions:
       contents: read
       actions: read
@@ -416,7 +421,11 @@ jobs:
           echo "macos-swift:     $SWIFT"
           echo "macos-native-ui: $NATIVE_UI"
           [ "$CHANGES" = "success" ] || exit 1
-          [ "$PY" = "success" ] || exit 1
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            [ "$PY" = skipped ] || exit 1
+          else
+            [ "$PY" = success ] || exit 1
+          fi
           case "$PAGE:$JS" in true:success | false:skipped) ;; *) exit 1 ;; esac
           case "$PERF:$PERF_GATE" in true:success | false:skipped) ;; *) exit 1 ;; esac
           echo "iphone:          $IPHONE_UI (required=$IPHONE)"

@@ -2178,12 +2178,12 @@ def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkey
     _, _, tryout, *_ = isolated_env
     assert tryout.load_config(tmp_path)["reuse_ci"] is True
     checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"}
-    workflow = (SCRIPTS.parent / ".github/workflows/tests.yml").read_text()
-    assert {f"iphone ({x})" for x in re.findall(r"- shard: ([\w-]+)", workflow)} == checks
+    import ci_matrix
+    rows = ci_matrix.matrices([], set())["ios"]
+    assert {f"iphone ({row['shard']})" for row in rows} == checks
     assert tryout.GATE_CMDS["test-ios-push"][-3:] == ["--preboot", "--only", "GreenlightUITests/Notifications"]
-    assert tryout.GATE_CMDS["test-ios-push"][-1] in workflow
-    selected = [test for group in re.findall(r"flag: --only\s+tests: (\S+)", workflow) for test in group.split(",")]
-    excluded = re.findall(r"flag: --skip\s+tests: (\S+)", workflow)
+    selected = [test for row in rows if row["flag"] == "--only" for test in row["tests"].split(",")]
+    excluded = [row["tests"] for row in rows if row["flag"] == "--skip"]
     assert len(selected) == len(set(selected)) and len(excluded) == 1
     assert sorted(excluded[0].split(",")) == sorted([*selected, tryout.GATE_CMDS["test-ios-push"][-1]])
     answers = iter([set(), checks])
