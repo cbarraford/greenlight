@@ -590,6 +590,28 @@ def _run_gate_cancellable(cwd: Path, name: str, argv: list[str], env: dict[str, 
     return _gate_result(name, rc, secs, out_txt, err_txt, timed_out, timeout)
 
 
+def _ios_json_failed_tests(out: str) -> list[str]:
+    """Extract failing test names from `tests/ios_fixture.py`'s JSON summary on stdout, if present."""
+    if not out or "{" not in out:
+        return []
+    start = out.find("{")
+    try:
+        parsed, _ = json.JSONDecoder().raw_decode(out, start)
+    except ValueError:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    raw_tests = parsed.get("tests")
+    failures = raw_tests.get("failures") if isinstance(raw_tests, dict) else None
+    if not isinstance(failures, list):
+        return []
+    names: list[str] = []
+    for item in failures:
+        if isinstance(item, dict) and (t := str(item.get("test") or "").strip()) and t not in names:
+            names.append(t)
+    return names[:10]
+
+
 def _gate_result(name, rc, secs, out, err, timed_out, timeout):
     tail = "\n".join((err or out or "").strip().splitlines()[-8:])
     result = {"name": name, "ok": rc == 0 and not timed_out, "rc": rc, "secs": secs,
@@ -600,6 +622,10 @@ def _gate_result(name, rc, secs, out, err, timed_out, timeout):
         failure = verify_grade.TEST_FAILURE.search(out) or verify_grade.TEST_FAILURE.search(err)
         if failure:
             result.update(test_failed=True, detail=failure.string[failure.start():][:240].strip())
+        elif name in IOS_REMOTE_GATES and (failed_tests := _ios_json_failed_tests(out)):
+            joined = ", ".join(failed_tests[:6])
+            detail = f"{joined}: {result['detail']}" if joined not in result["detail"] else result["detail"]
+            result.update(test_failed=True, failed_tests=failed_tests, detail=detail[:240])
     return result
 
 
@@ -1851,6 +1877,23 @@ def ci_reusable_gates(green_checks: set[str], cfg: dict[str, Any] | None = None)
     return reusable
 
 
+def _local_ram_gb() -> float | None:
+    if sys.platform != "darwin":
+        return None
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        p = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
+        if p.returncode == 0 and p.stdout.strip().isdigit():
+            ram = round(int(p.stdout.strip()) / (1 << 30), 2)
+            return ram if ram > 0 else None
+    return None
+
+
+def _host_ram(info: dict[str, Any]) -> float:
+    """Numeric RAM in GiB for `ios` pool sorting; unknown ranks last."""
+    val = tryout_worker.safe_float(info.get("ram_gb"), None)
+    return val if val is not None and val > 0 else -1.0
+
+
 def _probe_host_slot(
     host: str, remote_root: str, pool: str = "", max_slots: int = DEFAULT_MAX_SLOTS,
     needs_window_flag: bool = False,
@@ -1865,7 +1908,8 @@ def _probe_host_slot(
         elig = tryout_worker.evaluate_worker_eligibility(
             st, pool=pool, needs_window_flag=needs_window_flag, max_slots=cap, pending_jobs=pending,
         )
-        return {"host": h, **elig}
+        ram = tryout_worker.safe_float(st.get("ram_gb"), None) if isinstance(st, dict) else None
+        return {"host": h, **elig, "ram_gb": ram if ram is not None and ram > 0 else None}
     if h == "local":
         roots = [tryout_root()]
         rem_p = Path(remote_root).expanduser()
@@ -1874,11 +1918,14 @@ def _probe_host_slot(
         gui = Path(REMOTE_GUI_DIR).expanduser()  # one desktop for every root: counted once
         live = {d: p for rt in roots for p, d in _scan_lock_dirs(rt / "locks", gui) if not _reclaim_if_dead(d)}
         active_n = sum(pool not in ("cpu", "ios", "gui") or p in ("", pool) for p in live.values())
-        return {"host": "local", "reachable": True, "eligible": True, "busy": active_n >= cap, "any_busy": bool(live)}
+        return {
+            "host": "local", "reachable": True, "eligible": True, "busy": active_n >= cap,
+            "any_busy": bool(live), "ram_gb": _local_ram_gb(),
+        }
     dirs_expr = {"cpu": "(locks, locks/'cpu')", "ios": "(locks, locks/'ios')", "gui": "(locks, gui)"}.get(
         pool, "(locks, locks/'cpu', locks/'ios', gui)")
     body = (
-        "import json,os,shutil,time; from pathlib import Path;"
+        "import json,os,shutil,subprocess,sys,time; from pathlib import Path;"
         f"root=Path({remote_root!r}).expanduser(); locks=root/'locks'; live=0; total=0; now=time.time()\n"
         f"gui=Path({REMOTE_GUI_DIR!r}).expanduser()\n"
         f"want=set({dirs_expr})\n"
@@ -1902,12 +1949,23 @@ def _probe_host_slot(
         "  if inc:\n"
         "   total+=1\n"
         "   if base in want: live+=1\n"
-        f"print(json.dumps({{'ok':True,'busy':live>={cap},'any_busy':total>0,'active':live}}))"
+        "ram=None\n"
+        "if sys.platform=='darwin':\n"
+        " try:\n"
+        "  p=subprocess.run(['sysctl','-n','hw.memsize'],capture_output=True,text=True,timeout=3)\n"
+        "  if p.returncode==0 and p.stdout.strip().isdigit(): ram=round(int(p.stdout.strip())/(1<<30),2)\n"
+        " except Exception: pass\n"
+        f"print(json.dumps({{'ok':True,'busy':live>={cap},'any_busy':total>0,'active':live,'ram_gb':ram}}))"
     )
     res = _remote_inline_py(h, body, timeout=8)
     ok = bool(res.get("ok"))
     busy = bool(res.get("busy", True))
-    return {"host": h, "reachable": ok, "eligible": True, "busy": busy, "any_busy": bool(res.get("any_busy", busy))}
+    ram = tryout_worker.safe_float(res.get("ram_gb"), None)
+    return {
+        "host": h, "reachable": ok, "eligible": True, "busy": busy,
+        "any_busy": bool(res.get("any_busy", busy)),
+        "ram_gb": ram if ram is not None and ram > 0 else None,
+    }
 
 
 def _normalize_candidates(hosts: list[str], exclude: set[str] | frozenset[str] = frozenset()) -> list[str]:
@@ -1931,6 +1989,7 @@ def _windowless_hosts(cfg: dict[str, Any]) -> list[str]:
 def select_remote_host(
     hosts: list[str], cfg: dict[str, Any], pool: str = "",
     *, needs_window: bool = False, exclude: set[str] | frozenset[str] = frozenset(),
+    avoid: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     """Pick the best reachable, eligible host (idle first, then pool-free, then busy-eligible, else fallback)."""
     candidates = _normalize_candidates(hosts, exclude=exclude) or ["local"]  # held to the rule below like any other
@@ -1950,14 +2009,27 @@ def select_remote_host(
     def _eligible(info: dict[str, Any]) -> bool:
         return bool(info.get("reachable")) and info.get("eligible", True) is not False
 
-    for pred in (
-        lambda i: _eligible(i) and not i.get("busy") and not i.get("any_busy", i.get("busy")),
-        lambda i: _eligible(i) and not i.get("busy"),
-        _eligible,
-    ):
-        for h in candidates:
-            if pred(probes.get(h) or {}):
-                return h
+    avoid_set = set(_normalize_candidates(list(avoid))) if avoid else set()
+    tiers = (
+        (
+            lambda h, i: h not in avoid_set and _eligible(i) and not i.get("busy") and not i.get("any_busy", i.get("busy")),
+            lambda h, i: h not in avoid_set and _eligible(i) and not i.get("busy"),
+            lambda _h, i: _eligible(i) and not i.get("busy") and not i.get("any_busy", i.get("busy")),
+            lambda _h, i: _eligible(i) and not i.get("busy"),
+            lambda h, i: h not in avoid_set and _eligible(i),
+            lambda _h, i: _eligible(i),
+        )
+        if avoid_set
+        else (
+            lambda _h, i: _eligible(i) and not i.get("busy") and not i.get("any_busy", i.get("busy")),
+            lambda _h, i: _eligible(i) and not i.get("busy"),
+            lambda _h, i: _eligible(i),
+        )
+    )
+    for pred in tiers:
+        matches = [h for h in candidates if pred(h, probes.get(h) or {})]
+        if matches:
+            return max(matches, key=lambda h: _host_ram(probes.get(h) or {})) if pool == "ios" else matches[0]
     for h in candidates:
         if not tryout_worker.is_worker_host(h):
             return h
@@ -2109,7 +2181,8 @@ def _pool_for_gates(gates: list[str], want_screenshots: bool, want_fuzz: bool) -
 
 def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
                    gates_override: list[str] | None, gates: list[str],
-                   want_screenshots: bool, want_fuzz: bool) -> str:
+                   want_screenshots: bool, want_fuzz: bool,
+                   avoid_host: str = "") -> str:
     gates_need_mac = _needs_mac_runner(gates, want_screenshots, want_fuzz)
     if host:
         return "local" if validate_host(host) == "local" else validate_host(plan["host"])
@@ -2119,7 +2192,11 @@ def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],
     if gates_need_mac and (len(hosts) > 1 or has_workers or no_desktop):
         pool = _pool_for_gates(gates, want_screenshots, want_fuzz)
         win_needed = tryout_worker.needs_window(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
-        picked = select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
+        picked = (
+            select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed, avoid={avoid_host})
+            if avoid_host
+            else select_remote_host(hosts, cfg, pool=pool, needs_window=win_needed)
+        )
         return picked or ("" if win_needed and no_desktop else "local")
     if gates_override is not None:
         return _resolve_host("", cfg, gates_need_mac)
@@ -2146,11 +2223,14 @@ def _select_windowless_split_host(
         return None
     pool = _pool_for_gates(wl_gates, False, False)
     remote_root = str(cfg.get("remote_root") or DEFAULT_REMOTE_ROOT)
+    free: list[tuple[str, dict[str, Any]]] = []
     for h in others:
         info = _probe_host_slot(h, remote_root, pool, host_max_slots(cfg, h, pool), False)
         if info.get("reachable") and info.get("eligible", True) and not info.get("busy"):
-            return h
-    return None
+            if pool != "ios":
+                return h
+            free.append((h, info))
+    return max(free, key=lambda pair: _host_ram(pair[1]))[0] if free else None
 
 
 def _merge_partial_bundles(bundles: list[dict[str, Any]], wait_secs: float) -> dict[str, Any]:
@@ -2414,6 +2494,7 @@ def run_tryout(
     fail_fast: bool | None = None,
     budget_secs: float | None = None,
     require: bool = False,
+    avoid_host: str = "",
 ) -> dict[str, Any]:
     """Orchestrate a full local or remote try-out run, pull artifacts, optionally grade and record."""
     root = Path(os.path.realpath(str(cwd)))
@@ -2440,11 +2521,11 @@ def run_tryout(
                                                eff_reuse_ci and bool(committed and tree_hash == committed), cfg)
     shots = want_screenshots
     no_desktop: list[str] = []
-    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
+    chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False, avoid_host=avoid_host)
     if not chosen_host:
         pending, no_desktop = _drop_windowed(pending, shots)
         shots = False
-        chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False)
+        chosen_host = _pick_run_host(host, plan, cfg, gates_override, pending, shots, False, avoid_host=avoid_host)
     had_mac_gates = any(g in MAC_ONLY_GATES for g in gates)
 
     with diag.span("tryout", op="run", tier=tier, runner="local" if chosen_host == "local" else "remote") as sp:

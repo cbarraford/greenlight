@@ -870,10 +870,138 @@ def _prebake_path(path):
     return greenlight.STATE / "prebake" / hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
 
 
+def _prebake_retry_path(path):
+    return _prebake_path(path).with_suffix(".retry.json")
+
+
+def _load_prebake_retry(path, sha, base_sha):
+    if not (sha and base_sha):
+        return {}
+    p = _prebake_retry_path(path)
+    try:
+        rec = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return rec if isinstance(rec, dict) and rec.get("sha") == sha and rec.get("base_sha") == base_sha else {}
+
+
+def _save_prebake_retry(path, rec):
+    from _gl.state_io import write_private_atomic  # noqa: PLC0415
+    p = _prebake_retry_path(path)
+    if rec is None:
+        p.unlink(missing_ok=True)
+    else:
+        write_private_atomic(p, json.dumps(rec))
+
+
+def _prebake_mismatch_reason(old, new):
+    if not isinstance(old, dict):
+        return "inputs_changed"
+    old_mr, new_mr = old.get("mr") or {}, new.get("mr") or {}
+    if old_mr.get("sha") != new_mr.get("sha"):
+        return "sha_changed"
+    if old.get("base_sha") != new.get("base_sha"):
+        return "base_changed"
+    if old.get("_fs_generation") != new.get("_fs_generation"):
+        return "generation"
+    if old_mr.get("target_branch") != new_mr.get("target_branch"):
+        return "target_changed"
+    return "inputs_changed"
+
+
+def _ios_runner_host(bundle):
+    runner = str((bundle or {}).get("runner") or "").strip()
+    if "->" in runner:
+        runner = runner.rsplit("->", 1)[-1].strip()
+    if "+" in runner:
+        parts = [p.strip() for p in runner.split("+") if p.strip() and p.strip() != "local"]
+        runner = parts[-1] if parts else ""
+    return "" if runner in ("", "local", "cache") else runner
+
+
+def _ios_failure_summary(gate):
+    tests = gate.get("failed_tests")
+    if isinstance(tests, list) and tests:
+        return ", ".join(str(t) for t in tests[:10])
+    return str(gate.get("detail") or "failed").strip()
+
+
+def _failed_ios_gates(evidence):
+    import tryout  # noqa: PLC0415
+    bundle = evidence.get("bundle") if isinstance(evidence, dict) else None
+    gates = bundle.get("gates") if isinstance(bundle, dict) else None
+    if not isinstance(gates, list):
+        return []
+    failed = _orch_planner.failed_tryout_gates(gates)
+    return failed if failed and all(g.get("name") in tryout.IOS_REMOTE_GATES for g in failed) else []
+
+
+def _merge_ios_retry_evidence(evidence, retry):
+    import tryout  # noqa: PLC0415
+    first_gates = retry.get("first_gates") if isinstance(retry.get("first_gates"), list) else []
+    if not first_gates:
+        return evidence
+    first_map = {str(g.get("name") or "test-ios"): str(g.get("detail") or "failed") for g in first_gates if isinstance(g, dict)}
+    first_all = "; ".join(f"{n}: {d}" if len(first_map) > 1 else d for n, d in first_map.items())
+    bundle = dict(evidence.get("bundle") or {})
+    gates = [dict(g) if isinstance(g, dict) else g for g in (bundle.get("gates") or ())]
+    failed_names = {g.get("name") for g in _orch_planner.failed_tryout_gates(gates)}
+    merged_any = False
+    for g in gates:
+        if isinstance(g, dict) and g.get("name") in failed_names and g.get("name") in tryout.IOS_REMOTE_GATES:
+            d1 = first_map.get(str(g["name"])) or first_all
+            d2 = _ios_failure_summary(g)
+            g["detail"] = f"run 1: {d1}; run 2: {d2}" if d1 and d1 != d2 else f"{d2} (failed twice)"
+            merged_any = True
+    if not merged_any:
+        run2_note = next((str(g.get("detail") or "failed") for g in gates if isinstance(g, dict) and not g.get("ok")), "") or str(bundle.get("error") or "failed")
+        for fg in first_gates:
+            if isinstance(fg, dict):
+                d1 = str(fg.get("detail") or "failed")
+                gates.append({**fg, "ok": False, "test_failed": True, "detail": f"run 1: {d1}; run 2: {run2_note}"})
+    bundle["gates"] = gates
+    return {**evidence, "bundle": bundle}
+
+
+def _consume_prebake_evidence(lock, job, evidence, retry):
+    if evidence is None:
+        return None
+    sha = str((job.get("mr") or {}).get("sha") or "")
+    base_sha = str(job.get("base_sha") or "")
+    ios_failed = _failed_ios_gates(evidence)
+    tries = int(retry.get("tries") or 0)
+    if ios_failed and sha and base_sha:
+        if tries < 1:
+            first_gates = [{"name": str(g.get("name") or "test-ios"), "detail": _ios_failure_summary(g)} for g in ios_failed]
+            _save_prebake_retry(job["path"], {
+                "sha": sha, "base_sha": base_sha, "tries": 1,
+                "avoid_host": _ios_runner_host(evidence.get("bundle")),
+                "first_gates": first_gates,
+            })
+            diag.event("prebake", did="retry", reason="ios_failed")
+            _start_worker(lock, job, "prebake")
+            fullsend.wake(job, time.time() + 600)
+            return {"pending": True}
+        merged = _merge_ios_retry_evidence(evidence, retry)
+        _save_prebake_retry(job["path"], {**retry, "sha": sha, "base_sha": base_sha, "tries": tries + 1, "evidence": merged})
+        return merged
+    if tries >= 1 and sha and base_sha:
+        if (evidence.get("bundle") or {}).get("ok"):
+            _save_prebake_retry(job["path"], None)
+        else:
+            merged = _merge_ios_retry_evidence(evidence, retry)
+            _save_prebake_retry(job["path"], {**retry, "sha": sha, "base_sha": base_sha, "tries": tries + 1, "evidence": merged})
+            return merged
+    return evidence
+
+
 def _prebake_job(r, plan):
     import local_gates  # noqa: PLC0415
-    base = local_gates._git(r["path"], "rev-parse", "--verify", plan["base"] + "^{commit}")
-    if not base or not plan["sha"] or plan["sha"] != r["mr"].get("sha"):
+    if not plan.get("sha") or plan["sha"] != r["mr"].get("sha"):
+        return None
+    base = (local_gates._git(r["path"], "merge-base", plan["base"], plan["sha"])
+            or local_gates._git(r["path"], "rev-parse", "--verify", plan["base"] + "^{commit}"))
+    if not base:
         return None
     return {"path": r["path"], "id": r["id"], "project": r["project"], "goal": r.get("goal"),
             "mr": {k: r["mr"].get(k) for k in ("iid", "sha", "source_branch", "target_branch", "title")},
@@ -906,20 +1034,27 @@ def _queue_prebake(job):
     """Pass only this workspace's lock to the child. A killed worker leaves no permanent reservation."""
     path = _prebake_path(job["path"])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sha = str((job.get("mr") or {}).get("sha") or "")
+    base_sha = str(job.get("base_sha") or "")
     with path.open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             fullsend.wake(job, time.time() + 60)
             return {"pending": True}
+        retry = _load_prebake_retry(job["path"], sha, base_sha)
         result = path.with_suffix(".json")
         if result.exists():
             try:
                 rec = json.loads(result.read_text())
                 if rec.get("job") == job and 0 <= time.time() - rec["ts"] < 1800:
-                    return rec["evidence"]
+                    return _consume_prebake_evidence(lock, job, rec["evidence"], retry)
+                reason = "expired" if rec.get("job") == job else _prebake_mismatch_reason(rec.get("job"), job)
+                diag.event("prebake", did="voided", reason=reason)
             finally:
                 result.unlink(missing_ok=True)
+        if int(retry.get("tries") or 0) >= 2 and isinstance(retry.get("evidence"), dict):
+            return retry["evidence"]
         _start_worker(lock, job, "prebake")
         fullsend.wake(job, time.time() + 600)
         return {"pending": True}
@@ -931,17 +1066,26 @@ def _run_prebake(job, lock=None):
     path, gen = job["path"], job["_fs_generation"]
     try:
         if fullsend.generation(job) != gen:
+            diag.event("prebake", did="voided", reason="generation")
             return
         with diag.span("prebake"):
             evidence = prebake_tryout(job)
         if fullsend.generation(job) == gen:
             result = _prebake_path(path).with_suffix(".json")
             write_private_atomic(result, json.dumps({"job": job, "ts": time.time(), "evidence": evidence}))
+        else:
+            diag.event("prebake", did="voided", reason="generation")
     finally:
         if lock:
             fcntl.flock(lock, fcntl.LOCK_UN)
         if microtick.orchestrator_enabled():
             microtick.enqueue(path, "verify", immediate=True, generation=gen)
+
+
+def _prebake_void(worker, reason):
+    if worker:
+        diag.event("prebake", did="voided", reason=reason)
+    return None
 
 
 def prebake_tryout(r):
@@ -953,13 +1097,14 @@ def prebake_tryout(r):
     sha = mr.get("sha") or ""
     if not path or not os.path.isdir(path):
         return None
+    worker = "base_sha" in r
     try:
         import local_gates  # noqa: PLC0415
         import tryout  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
-            return None
+            return _prebake_void(worker, "head_moved")
         if local_gates.dirty(path) is not False:
-            return None
+            return _prebake_void(worker, "dirty")
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
         if TICK_LOCK_FD is None and budget < 30:
@@ -973,23 +1118,37 @@ def prebake_tryout(r):
         if TICK_LOCK_FD is not None:
             job = _prebake_job(r, plan)
             return _queue_prebake(job) if job else None
-        if "base_sha" in r:
+        if worker:
             if _prebake_job(r, plan) != r:
-                return None
+                return _prebake_void(True, "inputs_changed")
         elif _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
             return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
         shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
         cfg = tryout.load_config(path)
         want_shots = shows_mac_app and bool(tryout.configured_hosts(cfg))
-        if "base_sha" in r:
+        avoid_host = ""
+        if worker:
             budget = 1200 + sum(tryout.gate_secs(cfg, g) or tryout.DEFAULT_GATE_SECS for g in plan.get("required_gates") or ())
-        bundle = tryout.run_tryout(
-            cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
-            fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
-        )
-        if "base_sha" in r and (bundle.get("sha") != sha or not bundle.get("revision_verified") or _prebake_job(r, plan) != r):
-            return None
+            avoid_host = str(_load_prebake_retry(path, sha, r.get("base_sha") or "").get("avoid_host") or "")
+        if avoid_host:
+            bundle = tryout.run_tryout(
+                cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
+                fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
+                avoid_host=avoid_host,
+            )
+        else:
+            bundle = tryout.run_tryout(
+                cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
+                fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
+            )
+        if worker:
+            if bundle.get("sha") != sha:
+                return _prebake_void(True, "sha_mismatch")
+            if not bundle.get("revision_verified"):
+                return _prebake_void(True, "unverified")
+            if _prebake_job(r, plan) != r:
+                return _prebake_void(True, "inputs_changed")
         return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": bundle.get("tests_only") is True and not plan.get("scenarios")}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
         return None

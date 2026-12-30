@@ -1021,6 +1021,145 @@ def test_prebake_worker_rejects_missing_or_moved_evidence(gl_home, git_repo, mon
     assert orchestrate.prebake_tryout(job) is None
 
 
+def test_prebake_survives_target_advance_with_same_merge_base(gl_home, git_repo, monkeypatch):
+    import diag
+    import tryout
+
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    (repo / ".greenlight-tryout.json").write_text("{}")
+    (repo / "Makefile").write_text("lint:\n\ttrue\ntest-ios:\n\ttrue\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    merge_base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", merge_base], check=True)
+    (repo / "feature.py").write_text("x = 1\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "feature"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "goal": "ship it",
+           "mr": {"iid": 1, "sha": sha, "source_branch": "feat", "target_branch": "main", "title": "Feat"}}
+    job = orchestrate._prebake_job(row, tryout.make_plan(repo))
+    assert job["base_sha"] == merge_base
+    bundle = {"ok": True, "sha": sha, "revision_verified": True}
+
+    def advance_main_during_run(**_kw):
+        blob = subprocess.check_output([*git, "hash-object", "-w", "--stdin"], input="moved\n", text=True).strip()
+        tree = subprocess.check_output([*git, "mktree"], input=f"100644 blob {blob}\tother.txt\n", text=True).strip()
+        new_tip = subprocess.check_output([*git, "commit-tree", tree, "-p", merge_base, "-m", "main moved"], text=True).strip()
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/main", new_tip], check=True)
+        return bundle
+
+    monkeypatch.setattr(tryout, "run_tryout", advance_main_during_run)
+    events: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(diag, "event", lambda *a, **kw: events.append((a, kw)))
+    got = orchestrate.prebake_tryout(job)
+    assert got is not None and got["bundle"] == bundle
+    assert orchestrate._prebake_job(row, tryout.make_plan(repo)) == job
+    # Voiding when goal, title, target, generation, or merge-base changes emits a token-only diag event.
+    with mock.patch.object(orchestrate, "_start_worker"):
+        for mutated in (
+            {**job, "goal": "changed"},
+            {**job, "mr": {**job["mr"], "title": "Renamed"}},
+            {**job, "mr": {**job["mr"], "target_branch": "release"}},
+            {**job, "_fs_generation": "gen2"},
+            {**job, "base_sha": "stale"},
+        ):
+            events.clear()
+            orchestrate._run_prebake(job)
+            assert orchestrate._queue_prebake(mutated) == {"pending": True}
+            assert any(a == ("prebake",) and kw.get("did") == "voided" and diag.token(kw.get("reason", "")) for a, kw in events)
+
+
+def test_prebake_retries_failed_ios_once_on_other_host_then_builder_fix(gl_home, git_repo, monkeypatch):
+    import diag
+    import tryout
+
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    (repo / ".greenlight-tryout.json").write_text("{}")
+    (repo / "Makefile").write_text("lint:\n\ttrue\ntest-ios:\n\ttrue\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+    (repo / "ios").mkdir()
+    (repo / "ios" / "App.swift").write_text("// change\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "ios"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "name": "ws", "card": "ws", "project": "owner/repo",
+           "goal": "fix ios", "next": {"step": "verified", "owner": "agent", "action": "verify"},
+           "mr": {"iid": 7, "sha": sha, "source_branch": "feat", "target_branch": "main", "title": "Fix iOS"}}
+    job = orchestrate._prebake_job(row, tryout.make_plan(repo))
+    runs = [
+        {"ok": False, "sha": sha, "revision_verified": True, "runner": "studio",
+         "gates": [{"name": "test-ios", "ok": False, "rc": 1, "test_failed": True,
+                    "detail": "Test case 'BoardTests.testAlpha()' failed"}]},
+        {"ok": False, "sha": sha, "revision_verified": True, "runner": "mini",
+         "gates": [{"name": "test-ios", "ok": False, "rc": 1, "test_failed": True,
+                    "detail": "Test case 'ChiefTests.testBeta()' failed"}]},
+    ]
+    seen_kwargs: list[dict] = []
+
+    def fake_tryout(**kw):
+        seen_kwargs.append(kw)
+        return runs.pop(0)
+
+    events: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(tryout, "run_tryout", fake_tryout)
+    monkeypatch.setattr(diag, "event", lambda *a, **kw: events.append((a, kw)))
+    monkeypatch.setattr(microtick, "orchestrator_enabled", lambda: False)
+    monkeypatch.setattr(orchestrate, "local_ahead", lambda _r: None)
+    monkeypatch.setattr(orchestrate, "local_gate_failure", lambda _r: None)
+    with mock.patch.object(orchestrate, "TICK_LOCK_FD", 99), \
+            mock.patch.object(orchestrate, "_start_worker") as spawn:
+        assert orchestrate._prepare_verified_turn(row, "ws", "ws", "#7", {})[3] == ["left ws: tryout running"]
+        assert spawn.call_count == 1
+        with mock.patch.object(orchestrate, "TICK_LOCK_FD", None):
+            orchestrate._run_prebake(job)
+        # First iOS failure retries once on another host.
+        assert orchestrate._prepare_verified_turn(row, "ws", "ws", "#7", {})[3] == ["left ws: tryout running"]
+        assert spawn.call_count == 2
+        assert any(a == ("prebake",) and kw.get("did") == "retry" for a, kw in events)
+        with mock.patch.object(orchestrate, "TICK_LOCK_FD", None):
+            orchestrate._run_prebake(job)
+        assert seen_kwargs[1].get("avoid_host") == "studio"
+        # Second iOS failure takes the builder-fix path with failing test names from both runs.
+        r2, _, failed, done = orchestrate._prepare_verified_turn(row, "ws", "ws", "#7", {})
+        assert done is None and failed == ["test-ios"] and spawn.call_count == 2
+        assert r2["mr"]["verify"]["phase"] == "fix"
+        joined = " ".join(r2["mr"]["verify"]["defects"])
+        assert "BoardTests.testAlpha" in joined and "ChiefTests.testBeta" in joined
+        # Never a third worker start on the same commit and merge-base.
+        r3, _, failed3, done3 = orchestrate._prepare_verified_turn(row, "ws", "ws", "#7", {})
+        assert done3 is None and failed3 == ["test-ios"] and spawn.call_count == 2
+        # A new commit starts fresh, and a passing retry clears the retry state.
+        (repo / "ios" / "App.swift").write_text("// change 2\n")
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "ios 2"], check=True)
+        sha2 = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        row2 = {**row, "mr": {**row["mr"], "sha": sha2}}
+        job2 = orchestrate._prebake_job(row2, tryout.make_plan(repo))
+        assert orchestrate._prepare_verified_turn(row2, "ws", "ws", "#7", {})[3] == ["left ws: tryout running"]
+        assert spawn.call_count == 3
+        runs.extend([
+            {"ok": False, "sha": sha2, "revision_verified": True, "runner": "local+studio",
+             "gates": [{"name": "test-ios", "ok": False, "rc": 1, "test_failed": True, "failed_tests": ["BoardTests/testFlake"]}]},
+            {"ok": True, "sha": sha2, "revision_verified": True, "runner": "mini",
+             "gates": [{"name": "test-ios", "ok": True, "rc": 0}]},
+        ])
+        with mock.patch.object(orchestrate, "TICK_LOCK_FD", None):
+            orchestrate._run_prebake(job2)
+        assert orchestrate._prepare_verified_turn(row2, "ws", "ws", "#7", {})[3] == ["left ws: tryout running"]
+        assert spawn.call_count == 4
+        with mock.patch.object(orchestrate, "TICK_LOCK_FD", None):
+            orchestrate._run_prebake(job2)
+        r_ok, _, failed_ok, done_ok = orchestrate._prepare_verified_turn(row2, "ws", "ws", "#7", {})
+        assert done_ok is None and not failed_ok and r_ok["_tryout_prebake"]["ok"] is True
+        assert not orchestrate._prebake_retry_path(str(repo)).exists()
+        assert orchestrate._ios_runner_host({"runner": "a->b"}) == "b"
+
+
 def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypatch):
     repo = git_repo()
     git = ["git", "-C", str(repo)]

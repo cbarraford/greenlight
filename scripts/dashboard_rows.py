@@ -94,6 +94,8 @@ def state_of(r, blk=None):
         return "done", "goal reached"  # merged, nothing left: the shelf, not a hex, even while an agent finishes its turn (cleanup waits on it)
     if nxt["owner"] == "ci" and nxt["step"] == "no_conflicts" and ag["state"] != "working":
         return "working", nxt["action"]
+    if r.get("_watchdog"):
+        return "raised", nxt.get("action") or "agent stalled"
     if ag["state"] == "working":
         return "working", "agent working"
     if nxt["owner"] == "ci":

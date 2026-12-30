@@ -1599,6 +1599,63 @@ def test_stall_ping_cannot_be_auto_answered_in_yolo(gl_home, monkeypatch):
     assert not automatic.called and key in greenlight.pinged()
 
 
+def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_waiting(watch, monkeypatch):
+    import dashboard_rows
+    from orch import planner
+    import fullsend
+
+    pane, _, _, _ = watch
+    t0 = time.time()
+    r = _working()
+    gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
+    monkeypatch.setattr(guardrails, "_yolo_on", lambda _row: True)
+    attempts = []
+    open_keys: set[str] = set()
+
+    def fake_ping(text, key=None, ws=(), kind=None, **kw):
+        attempts.append((key, kind, kw))
+        return None
+
+    monkeypatch.setattr(greenlight, "ping", fake_ping)
+    monkeypatch.setattr(greenlight, "pinged", lambda: set(open_keys))
+
+    assert guardrails.watchdog([r], {}, OPTS_W, now=t0) == []
+    r1 = _working()
+    assert guardrails.watchdog([r1], {}, OPTS_W, now=t0 + 31 * 60) == ["escalated stalled agent on ws"]
+    assert len(attempts) == 1
+    assert not guardrails._load_watch()[r1["id"]].get("pinged")
+    assert r1["next"]["owner"] == "me" and r1["_watchdog"]
+    # While unresolved, the PR counts as waiting/human, not working.
+    assert planner.wait_state(r1, {"do": "skip"}, publication_wait=None, agent_waits=False)[0] == "human"
+    assert dashboard_rows.state_of(r1)[0] == "raised"
+    card = ws_state.load("ws")
+    ws_state.record_flow(card, {**r1, "_fs_generation": gen}, "human", int(t0 + 31 * 60))
+    assert card["flow"]["state"] == "human"
+    assert r1["id"] in guardrails.stalled_ids([r1])
+    from dash_rpc import snapshot
+    frame = snapshot.DisplayFrame()
+    assert r1["id"] in frame.stalled
+    wait_card = {"full_send_wait": {"sha": "", "step": r1["next"]["step"], "why": "Decision required · agent stalled", "state": "human"}}
+    assert snapshot._full_send_status(r1 | {"mr": {"sha": ""}}, wait_card, r1["agent"], stalled=True) == "Decision required · agent stalled"
+    # Next watchdog pass must escalate again because no question is open.
+    r2 = _working()
+    assert guardrails.watchdog([r2], {}, OPTS_W, now=t0 + 40 * 60) == ["escalated stalled agent on ws"]
+    assert len(attempts) == 2
+    # Once a question actually opens, further passes stay quiet.
+    def open_ping(text, key=None, ws=(), kind=None, **kw):
+        attempts.append((key, kind, kw))
+        open_keys.add(key)
+        return {"asked": "q1"}
+
+    monkeypatch.setattr(greenlight, "ping", open_ping)
+    r3 = _working()
+    assert guardrails.watchdog([r3], {}, OPTS_W, now=t0 + 50 * 60) == ["escalated stalled agent on ws"]
+    assert guardrails._load_watch()[r3["id"]].get("pinged") == "@watchdog:ws"
+    r4 = _working()
+    assert guardrails.watchdog([r4], {}, OPTS_W, now=t0 + 60 * 60) == []
+    assert len(attempts) == 3
+
+
 @pytest.mark.parametrize("reason", ["held", "peer", "question", "rebase", "attached", "generation", "head", "diff", "vanished",
                                     "unknown job", "wedged simulator", "split", "none"])
 def test_recovery_requires_a_proven_stall(watch, monkeypatch, reason):

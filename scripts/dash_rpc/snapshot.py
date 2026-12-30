@@ -380,6 +380,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     import diag  # noqa: PLC0415
     import fullsend  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
+    import guardrails  # noqa: PLC0415
     import parking  # noqa: PLC0415
     import peers  # noqa: PLC0415
     from gl_core.lifecycle import BUILTIN  # noqa: PLC0415
@@ -395,7 +396,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
     if parked:
         with contextlib.suppress(Exception):  # unknown: the other hosts don't wait for this one
             wakes = parking.wakes(live)
-    stalled = attention.stalled(decisions.load())
+    stalled = attention.stalled(decisions.load()) | guardrails.stalled_ids(rows)
     for r in rows:
         raw_mr = r.get("mr")
         bad_mr = raw_mr is not None and not isinstance(raw_mr, dict)
@@ -411,7 +412,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
                 mr_inconclusive = True
         if entry is not None and not r.get("_live_only") and not mr_inconclusive:
             seen_members.add(id(entry))
-        st, why = state_of(safe_r, blk)
+        st, why = state_of(safe_r | ({"_watchdog": True} if r.get("id") in stalled else {}), blk)
         if st == "done":
             done += 1
             continue
@@ -689,6 +690,14 @@ class DisplayFrame:
         return parking.open_questions()
 
     @cached_property
+    def stalled(self) -> set[str]:
+        import attention  # noqa: PLC0415
+        import decisions  # noqa: PLC0415
+        import guardrails  # noqa: PLC0415
+
+        return attention.stalled(decisions.load()) | guardrails.stalled_ids()
+
+    @cached_property
     def parks(self) -> dict[str, dict[str, Any]]:
         import parking  # noqa: PLC0415
 
@@ -808,7 +817,7 @@ def _live_wait(row: dict[str, Any], agent: dict[str, Any]) -> str:
     return greenlight.waiting_action(agent) + note if state == "waiting" else ""
 
 
-def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str, Any]) -> str:
+def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str, Any], *, stalled: bool = False) -> str:
     import fullsend  # noqa: PLC0415
 
     mr = row.get("mr") or {}
@@ -850,7 +859,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     note = card.get("full_send_wait") or {}
     if note.get("generation") and note["generation"] != fullsend.generation(row):
         return ""
-    if note.get("sha") == mr.get("sha") and note.get("step") == row["next"]["step"] and agent.get("state") != "working":
+    if note.get("sha") == mr.get("sha") and note.get("step") == row["next"]["step"] and (agent.get("state") != "working" or stalled):
         return note.get("why", "")
     return ""
 
@@ -898,7 +907,8 @@ def _dashboard_puck(
     import yolo  # noqa: PLC0415
 
     blk = frame.blocks
-    state, why = state_of(r, blk)
+    is_stalled = r.get("id") in frame.stalled
+    state, why = state_of(r | ({"_watchdog": True} if is_stalled else {}), blk)
     stages = _display_stages(r, frame.checklists)
     prog, steps, idx = resolve("progress", progress, source=source)(r, stages)
     membership = _full_send_fields(r, members, card)
@@ -906,7 +916,7 @@ def _dashboard_puck(
     if deciding:
         state, why = "queued", "Chief is deciding"  # not yours: the watch, the menu bar and the board all go by the state
     if membership["full_send"]:
-        membership["full_send_status"] = "Chief is deciding" if deciding else _full_send_status(r, card, r["agent"])
+        membership["full_send_status"] = "Chief is deciding" if deciding else _full_send_status(r, card, r["agent"], stalled=is_stalled)
     step_meta = {
         s["key"]: {k: s[k] for k in ("req", "done", "run", "owner", "phase") if s.get(k)}
         for s in stages

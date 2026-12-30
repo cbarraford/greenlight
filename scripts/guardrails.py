@@ -572,23 +572,37 @@ def _escalate(r, rec, term, opts, mins, card=None):
         rec["changed"] = rec["sampled"]  # teardown may still be visible on the immediate rescan
         return [f"ended stalled agent on {r['name']} for one retry"]
     tracked = any(d.get("generation") and d.get("session") for d in card.get("dispatches", [])[:1])
-    killed = not tracked and opts.get("watchdog_action") == "kill" and not rec.get("pinged") and _kill(term)
+    killed = not tracked and opts.get("watchdog_action") == "kill" and not rec.get("pinged") and not rec.get("killed") and _kill(term)
     action = (f"agent stalled in {term.get('handle')}: no commit, diff or screen change for {mins}+ min"
               + (": greenlight ended its session, look at it before re-dispatching" if killed else ": look at it, then stop or redirect it"))
     r["next"] = {**r["next"], "owner": "me", "action": action}
     r["_watchdog"] = True
+    rec["stalled"] = action
     if rec.get("pinged"):
         return []
     key = f"{WATCH_PREFIX}{r.get('card') or r['id']}"
-    sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True, never_auto=member and tracked, verbatim=member and tracked)
-    if sent is not None or key in greenlight.pinged() or (not tracked and _yolo_on(r)):
+    sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True, never_auto=member, verbatim=member)
+    if (isinstance(sent, dict) and (sent.get("asked") or sent.get("open"))) or key in greenlight.pinged():
         rec["pinged"] = key
-    rec["killed"] = killed
+    rec["killed"] = bool(rec.get("killed") or killed)
     diag.event("guard", guard="watchdog", did="kill" if killed else "escalate",
                harness=harness.canonical((r.get("agent") or {}).get("type")) or None, mins=mins,
                **step_fields((r.get("next") or {}).get("step")))
     greenlight.note(r["name"], f"watchdog: {action} (orchestrator)")
     return [f"{'killed' if killed else 'escalated'} stalled agent on {r['name']}"]
+
+
+def stalled_ids(rows=None):
+    """Workspace ids with an unresolved stall in watchdog.json (matching the current pane when `rows` is given)."""
+    state = _load_watch()
+    if not state:
+        return set()
+    panes = {r["id"]: (r.get("agent") or {}).get("pane_key") for r in (rows or ()) if isinstance(r, dict) and r.get("id")}
+    return {
+        wid for wid, rec in state.items()
+        if isinstance(rec, dict) and (rec.get("stalled") or rec.get("pinged"))
+        and (not panes or wid not in panes or not rec.get("pane") or rec.get("pane") == panes[wid])
+    }
 
 
 def _minutes(opts):

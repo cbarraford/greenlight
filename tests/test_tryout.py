@@ -492,6 +492,38 @@ def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeyp
     assert ["--max-slots 1" in runs[0], "--max-slots 2" in runs[1], len(runs)] == [True, True, 2]
 
 
+def test_ios_pool_prefers_host_with_most_memory_and_keeps_config_order_for_cpu(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    cfg = {"max_slots": 1, "remote_root": str(tmp_path)}
+    probes = {
+        "mac8": {"host": "mac8", "reachable": True, "eligible": True, "busy": False, "any_busy": False, "ram_gb": 8.0},
+        "mac16": {"host": "mac16", "reachable": True, "eligible": True, "busy": False, "any_busy": False, "ram_gb": 16.0},
+        "unknown": {"host": "unknown", "reachable": True, "eligible": True, "busy": False, "any_busy": False, "ram_gb": None},
+        "mac16b": {"host": "mac16b", "reachable": True, "eligible": True, "busy": False, "any_busy": False, "ram_gb": 16.0},
+        "mac32busy": {"host": "mac32busy", "reachable": True, "eligible": True, "busy": True, "any_busy": True, "ram_gb": 32.0},
+    }
+    with mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *_a: probes[h]):
+        assert tryout.select_remote_host(["mac8", "mac16"], cfg, pool="ios") == "mac16"
+        assert tryout.select_remote_host(["mac8", "mac16"], cfg, pool="cpu") == "mac8"
+        assert tryout.select_remote_host(["mac8", "mac16"], cfg, pool="gui") == "mac8"
+        assert tryout.select_remote_host(["unknown", "mac8"], cfg, pool="ios") == "mac8"
+        assert tryout.select_remote_host(["unknown", "mac8"], cfg, pool="cpu") == "unknown"
+        assert tryout.select_remote_host(["mac16", "mac16b"], cfg, pool="ios") == "mac16"
+        assert tryout.select_remote_host(["mac32busy", "mac8"], cfg, pool="ios") == "mac8"
+        assert tryout.select_remote_host(["mac8", "mac16"], cfg, pool="ios", avoid={"mac16"}) == "mac8"
+        assert tryout.select_remote_host(["mac32busy", "mac16"], cfg, pool="ios", avoid={"mac16"}) == "mac16"
+        assert tryout._pick_run_host("", {"host": "mac8"}, {**cfg, "hosts": ["mac8", "mac16"]}, None, ["test-ios"], False, False, avoid_host="mac16") == "mac8"
+        assert tryout._select_windowless_split_host("mac32busy", ["mac32busy", "mac8", "mac16"], cfg, ["test-ios"]) == "mac16"
+    with mock.patch.object(tryout, "_remote_inline_py", return_value={"ok": True, "busy": False, "any_busy": False, "ram_gb": 16.0}):
+        assert tryout._probe_host_slot("mac16", str(tmp_path), "ios")["ram_gb"] == 16.0
+    with mock.patch.object(tryout.sys, "platform", "darwin"), \
+            mock.patch.object(tryout.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, str(16 * (1 << 30)) + "\n", "")):
+        assert tryout._local_ram_gb() == 16.0
+    ios_json = json.dumps({"ok": False, "tests": {"failures": [{"test": "BoardTests/testFilter", "message": "boom"}]}})
+    res = tryout._gate_result("test-ios", 1, 10, f"{ios_json}\nFAILED: iPhone tests, 10s", "iPhone tests failed: boom", False, 60)
+    assert res["test_failed"] is True and res["failed_tests"] == ["BoardTests/testFilter"] and "BoardTests/testFilter" in res["detail"]
+
+
 def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_path, monkeypatch):
     """`heavy_slots` goes only to the Mac it names, and the wait covers an iPhone suite the checkout gave more time."""
     _, _, tryout, *_ = isolated_env
