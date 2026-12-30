@@ -13405,6 +13405,184 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
   } finally { await p.close() }
 });
 
+test("List view: closePage restores prior scrollTop within 2px and focuses clicked row without jumping", async page => {
+  const p = await boot(page.context().browser(), {view: "list"});
+  try {
+    await p.setViewportSize({width: 1200, height: 828});
+    const pucks = Array.from({length: 44}, (_, i) => ({
+      ...puck(`ws-${i}`, `Goal for workspace ${i}`, "idle"),
+      state: i < 4 ? "needs" : "queued",
+      step: "mr_open",
+      why: `Waiting on step ${i}`,
+    }));
+    await p.evaluate(s => mc.update(s), {ts: 10, scanned: 10, pucks});
+    const scrolled = await p.evaluate(() => {
+      const m = document.getElementById("main");
+      m.scrollTop = 1200;
+      const mRect = m.getBoundingClientRect();
+      const row = [...m.querySelectorAll("article.lrow[data-name]")].find(r => {
+        const b = r.getBoundingClientRect();
+        return b.top >= mRect.top + 80 && b.bottom <= mRect.top + 320;
+      });
+      return {
+        scrollHeight: m.scrollHeight,
+        clientHeight: m.clientHeight,
+        scrollTop: m.scrollTop,
+        name: row?.dataset.name || null,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+      };
+    });
+    assert.ok(scrolled.scrollHeight > scrolled.clientHeight + 1200, "list must be tall enough to scroll to 1200");
+    assert.equal(Math.round(scrolled.scrollTop), 1200);
+    assert.ok(scrolled.name, "must find a visible row near the top of the scrolled viewport");
+
+    await p.click(`article.lrow[data-name="${scrolled.name}"]`);
+    assert.equal(await p.evaluate(() => ui.page?.name), scrolled.name, "clicked row opens its workspace page");
+    await p.keyboard.press("Escape");
+    const after = await p.evaluate(name => {
+      const m = document.getElementById("main");
+      const row = m.querySelector(`article.lrow[data-name="${name}"]`);
+      return {
+        page: ui.page,
+        scrollTop: m.scrollTop,
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        focused: document.activeElement?.dataset?.name || null,
+      };
+    }, scrolled.name);
+    assert.equal(after.page, null, "Escape closes workspace page");
+    assert.ok(Math.abs(after.scrollTop - 1200) <= 2, `closePage must restore List scrollTop=1200, got ${after.scrollTop}`);
+    assert.ok(Math.abs(after.rowTop - scrolled.rowTop) <= 2, `clicked row must stay at y=${scrolled.rowTop}, jumped to ${after.rowTop}`);
+    assert.equal(after.focused, scrolled.name, "focus returns to the clicked row");
+
+    // Also verify closing from a page scrolled internally returns to the prior List scrollTop (0 here).
+    await p.evaluate(() => { document.getElementById("main").scrollTop = 0 });
+    await p.click(`article.lrow[data-name="ws-0"]`);
+    await p.evaluate(() => { document.getElementById("main").scrollTop = 180 });
+    await p.keyboard.press("Escape");
+    assert.equal(await p.evaluate(() => document.getElementById("main").scrollTop), 0, "closing page resets to prior top=0, not page scroll");
+    assert.deepEqual(p._errs, []);
+  } finally { await p.close() }
+});
+
+test("Workspace page: rescan landing with unchanged puck clears footer indicator without replacing #main DOM or detaching textarea", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const baseSnap = (ts, scanned, extra = {}) => ({
+    ts, scanned,
+    pucks: [
+      {...puck("plan-a", "Alpha", "idle"), state: "queued", step: "mr_open", why: "Ready to open MR", ...extra},
+      puck("plan-b", "Beta", "working"),
+    ],
+  });
+  await page.evaluate(s => mc.update(s), baseSnap(now - 60, now - 60));
+  await page.click(".cell[data-name='plan-a']");
+  await page.click("#wp-goal");
+  await page.fill("#wp-goaltext", "my unsaved draft");
+  await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    tx.focus();
+    tx.setSelectionRange(3, 10);
+    window.__wpNode = document.querySelector("#main > .wp");
+    window.__txNode = tx;
+    window.__interactive = [...document.querySelectorAll("#main button, #main textarea, #main input, #main a[href]")];
+  });
+
+  // Trigger rescan via paletteAction (as command palette does) and confirm footer shows Refreshing…
+  await page.evaluate(() => window.mc.paletteAction("rescan"));
+  assert.match(await page.textContent("#foot .scan"), /Refreshing/);
+  assert.equal(await page.$eval("#rescan-btn", b => b.disabled), true);
+
+  // Rescan lands with bumped ts/scanned and identical workspace payload -> must NOT tear down #main.
+  await page.evaluate(s => mc.update(s), baseSnap(now, now));
+  const afterRescan = await page.evaluate(() => {
+    const tx = document.getElementById("wp-goaltext");
+    return {
+      scanText: document.querySelector("#foot .scan")?.textContent || "",
+      rescanDisabled: document.getElementById("rescan-btn")?.disabled,
+      sameWp: document.querySelector("#main > .wp") === window.__wpNode,
+      sameTx: tx === window.__txNode,
+      txConnected: window.__txNode?.isConnected,
+      txActive: document.activeElement === window.__txNode,
+      txValue: tx?.value,
+      selStart: tx?.selectionStart,
+      selEnd: tx?.selectionEnd,
+      detachedCount: window.__interactive.filter(el => !el.isConnected).length,
+      totalInteractive: window.__interactive.length,
+    };
+  });
+  assert.match(afterRescan.scanText, /Scanned just now/, "footer clears Refreshing after rescan lands");
+  assert.equal(afterRescan.rescanDisabled, false, "rescan button re-enabled after rescan lands");
+  assert.equal(afterRescan.sameWp, true, "#main > .wp must not be replaced when open workspace is unchanged");
+  assert.equal(afterRescan.sameTx, true, "Goal textarea DOM node must stay intact across unchanged rescan");
+  assert.equal(afterRescan.txConnected, true, "Goal textarea must stay connected");
+  assert.equal(afterRescan.txActive, true, "Goal textarea must keep focus");
+  assert.equal(afterRescan.txValue, "my unsaved draft");
+  assert.equal(afterRescan.selStart, 3, "selectionStart preserved");
+  assert.equal(afterRescan.selEnd, 10, "selectionEnd preserved");
+  assert.ok(afterRescan.totalInteractive > 0);
+  assert.equal(afterRescan.detachedCount, 0, "0 interactive #main nodes should detach on unchanged rescan");
+
+  // Rescan error clearing on a subsequent good scan also updates footer without replacing #main.
+  await page.evaluate(() => { window.mc.paletteAction("rescan"); window.mc.rescanned(255) });
+  assert.ok(await page.$("#foot .scanerr"), "SSH rescan error shown in footer");
+  await page.evaluate(s => mc.update(s), baseSnap(now + 5, now + 5));
+  assert.equal(await page.$("#foot .scanerr"), null, "good scan clears rescanErr in footer");
+  assert.equal(await page.evaluate(() => document.querySelector("#main > .wp") === window.__wpNode), true, "clearing rescanErr must not tear down #main");
+
+  // When the open workspace DOES change on rescan, #main re-renders with the updated facts.
+  await page.evaluate(s => mc.update(s), baseSnap(now + 10, now + 10, {why: "Needs rebase on main"}));
+  assert.match(await page.textContent("#main"), /Needs rebase on main/, "changed open workspace must still re-render");
+});
+
+test("Overview drill-in: large 44-workspace stack wraps within narrow pane width with zero horizontal overflow or clipped hexes", async page => {
+  const buildScaleSnap = n => {
+    const stacked = Array.from({length: n}, (_, i) => ({
+      ...puck(`ws-${i}`, `Stacked task ${i}`, "idle"),
+      state: "queued", step: "mr_open", owner: "parked", why: "Queued",
+    }));
+    const active = Array.from({length: 3}, (_, i) => ({
+      ...puck(`act-${i}`, `Active task ${i}`, "working"),
+      state: "working", step: `active_step_${i}`, owner: "working", why: "Running",
+    }));
+    const done = Array.from({length: 6}, (_, i) => ({
+      ...puck(`done-${i}`, `Done task ${i}`, "idle"),
+      state: "done", step: "done", owner: "parked", why: "Merged",
+      mr: {iid: 500 + i, ref: `#${500 + i}`, forge: "github", title: `Done ${i}`, state: "merged"},
+    }));
+    return {ts: 100, scanned: 100, pucks: [...stacked, ...active, ...done]};
+  };
+
+  for (const [n, width] of [[44, 662], [44, 728], [44, 580], [100, 580]]) {
+    const p = await boot(page.context().browser(), {view: "overview"});
+    try {
+      await p.setViewportSize({width, height: 800});
+      await p.evaluate(s => mc.update(s), buildScaleSnap(n));
+      await p.click(".fieldwrap .hub");
+      assert.ok(await p.evaluate(() => !!ui.drill), `${n}@${width}: clicking stacked hub must drill into stack`);
+      const geom = await p.evaluate(() => {
+        const m = document.getElementById("main");
+        const mr = m.getBoundingClientRect();
+        const cells = [...m.querySelectorAll(".fieldwrap > .cell")];
+        const clipped = cells.filter(c => {
+          const r = c.getBoundingClientRect();
+          return r.left < mr.left - 0.5 || r.right > mr.right + 0.5;
+        }).map(c => ({name: c.dataset.name, left: Math.round(c.getBoundingClientRect().left), right: Math.round(c.getBoundingClientRect().right)}));
+        return {
+          count: cells.length,
+          scrollW: m.scrollWidth,
+          clientW: m.clientWidth,
+          mainLeft: Math.round(mr.left),
+          mainRight: Math.round(mr.right),
+          clipped,
+        };
+      });
+      assert.equal(geom.count, n, `${n}@${width}: all ${n} drilled hexes must render`);
+      assert.ok(geom.scrollW <= geom.clientW, `${n}@${width}: drilled honeycomb overflowed sideways (${geom.scrollW} > ${geom.clientW})`);
+      assert.deepEqual(geom.clipped, [], `${n}@${width}: hexes clipped outside [${geom.mainLeft}, ${geom.mainRight}]: ${JSON.stringify(geom.clipped.slice(0, 5))}`);
+      assert.deepEqual(p._errs, []);
+    } finally { await p.close() }
+  }
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;
