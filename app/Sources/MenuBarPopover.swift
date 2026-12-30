@@ -232,7 +232,7 @@ final class Glance: ObservableObject {
 
 /// A tap in the glance. The App closes the popover first, then acts (except toggles, inline answers and Try again).
 enum GlanceAction: Equatable {
-    case filter(String), round, center, basement, voice, quiet, inbox(UUID?), open(String), answer(UUID, String), later, retry, quit
+    case filter(String), round, center, basement, voice, quiet, inbox(UUID?), open(String), answer(UUID, String), retry, quit
     /// Actions that leave the Glance popover open instead of dismissing it.
     var keepsGlanceOpen: Bool {
         switch self { case .quiet, .answer, .retry: return true; default: return false }
@@ -502,8 +502,6 @@ struct GlanceView: View {
     @ViewBuilder private func questionTrailing(_ q: Question) -> some View {
         let open = glanceQuestionOpen(q)
         GlanceButton(title: open.title, glyph: "external") { c.recordPingOpen(q, via: "glance"); act(open.action) }
-        GlanceButton(title: "Later", glyph: "waiting") { act(.later) }
-            .help("Close for now; the question stays waiting in your inbox")
     }
 
     // MARK: plan meters

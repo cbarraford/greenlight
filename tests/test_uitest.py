@@ -3595,15 +3595,9 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         assert "answers" not in b, "three or more answers don't fit a notification"
         r = ui1.action("bannerClick", info=b, glance=True)
         assert r["answered"] is False and r["glance"] == b["questionID"], r
-        # CSV (#0), JSON (#1), Parquet (#2), Excel (#3), Open (#4), Later (#5)
-        assert len(shoot("question")["controls"]) == quiet + 6, "the glance shows every answer, Open and Later"
-        # Real click on Later (#5): closes the glance, clears picked, and keeps the question waiting
-        press(ui1, "click:GlanceView#5@glance", timeout=5)
-        st = wait_state(ui1, lambda s: not s["glanceVisible"] and s["glancePicked"] == "" and s["waitingCount"] == 1,
-                        "Later closes glance and keeps question waiting", timeout=10)
-        assert st["waitingCount"] == 1, st
-        # Re-open from notification and real-click the 4th option (Excel, #3): settles the question with Excel
-        assert ui1.action("bannerClick", info=b, glance=True)["glance"] == b["questionID"]
+        # CSV (#0), JSON (#1), Parquet (#2), Excel (#3), Open (#4)
+        assert len(shoot("question")["controls"]) == quiet + 5, "the glance shows every answer and Open"
+        # Real-click the 4th option (Excel, #3): settles the question with Excel
         press(ui1, "click:GlanceView#3@glance", timeout=5)
         st = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"],
                         "4th option clicked in glance settles question", timeout=20)
@@ -3662,7 +3656,7 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         # Real click on Try again (#0): exercises retryLostHosts -> tailOutbox -> #start recovery
         press(ui1, "click:GlanceView#0@glance", timeout=5)
         wait_state(ui1, lambda s: s["menuBarMark"] == before["menuBarMark"], "Try again reconnects and restores the mark", timeout=15)
-        print("ok  silence: answered on notification, Later/4th/6th-scroll/Answer…/Try again real clicks, glance shot in 5 states")
+        print("ok  silence: answered on notification, 4th/10th-scroll/Answer…/Try again real clicks, glance shot in 5 states")
     finally:
         scan.write_text(orig)
         poke_stream(ui1)
