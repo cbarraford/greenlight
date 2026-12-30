@@ -77,6 +77,8 @@ def fallback_reason(
     """Return a diag token explaining why we should fall back to the next provider, or None."""
     if missing:
         return "missing"
+    if text and AGY_OAUTH_WAIT_RE.search(text):
+        return "auth"
     if is_limit_error(text):
         return "rate_limit"
     if is_unavailable_error(text):

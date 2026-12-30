@@ -1533,30 +1533,13 @@ def _cleanup_run_proc(p, birth, old_handlers, kill_child):
 
 
 def _start_stderr_drain(p, stderr_buf, *, abort_on_auth=None):
-    def _drain_stderr():
-        if not p.stderr:
-            return
-        total = 0
-        aborted = False
-        tail = ""
-        read = p.stderr.readline if abort_on_auth is not None else p.stderr.read
-        try:
-            while chunk := read(4096):
-                if total < 65536:
-                    stderr_buf.append(chunk[:65536 - total])
-                    total += len(chunk)
-                if abort_on_auth is not None and not aborted:
-                    window = tail + chunk
-                    if m := harness.AGY_OAUTH_WAIT_RE.search(window):
-                        aborted = True
-                        if total >= 65536:
-                            stderr_buf.append(f"\n{m.group(0)}")
-                        abort_on_auth()
-                    tail = window[-256:]
-        except (OSError, ValueError):
-            pass
-
-    t = threading.Thread(target=_drain_stderr, daemon=True)
+    abort_re = harness.AGY_OAUTH_WAIT_RE if abort_on_auth is not None else None
+    t = threading.Thread(
+        target=_cc_warm.drain_stderr,
+        args=(p.stderr, stderr_buf),
+        kwargs={"limit": 65536, "abort_re": abort_re, "on_abort": abort_on_auth},
+        daemon=True,
+    )
     t.start()
     return t
 
@@ -2865,17 +2848,13 @@ def _reset_stream_for_fallback(norm):
 def _clean_image_error(result, err_text, why):
     """Say an image was rejected in our words, then the provider's: they can name a limit to stay under. No error keeps the attachments' paths."""
     norm = result.norm
-    done = norm.pending_done if result.err == "model failed" else None
-    said = _said(done["text"] if done else result.err)
+    said = _shown_error(result)
     text = attach.without_paths(DIR, said, norm.stored)
     if text != said and text in [n for f in norm.stored for n in (f["name"], os.path.basename(f["path"]))]:  # only a path
         text = attach.IMAGE_ERROR
     elif not why and text != attach.IMAGE_ERROR and IMAGE_REJECTION.search(err_text):
         text = f"{attach.IMAGE_ERROR} {text}".strip()
-    if done:
-        done["text"] = text
-    else:
-        result.err = text
+    _set_shown_error(result, text)
 
 
 def _tidy_image_attempt(result):
@@ -2893,18 +2872,33 @@ def _tidy_image_attempt(result):
             d["tool_name"] = "run_command"
 
 
+_AGY_AUTH_ERR = "Antigravity isn't signed in or its login expired. Run `agy` once in a terminal on that machine to sign in."
+
+
 def _shown_error(result):
     done = result.norm.pending_done if result.err == "model failed" else None
     return _said(done["text"] if done else result.err)
 
 
-def _name_both_failures(result, first):
-    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
-    text = f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}"
+def _set_shown_error(result, text):
     if result.err == "model failed" and result.norm.pending_done:
         result.norm.pending_done["text"] = text
     else:
         result.err = text
+
+
+def _clean_auth_error(result, err_text, why):
+    """Replace a stale/killed agy OAuth browser-login prompt (and its query URL) with a clean sign-in instruction."""
+    if result.engine != "agy":
+        return
+    if not (harness.AGY_OAUTH_WAIT_RE.search(err_text) or (why == "auth" and ("http://" in err_text or "https://" in err_text))):
+        return
+    _set_shown_error(result, _AGY_AUTH_ERR)
+
+
+def _name_both_failures(result, first):
+    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
+    _set_shown_error(result, f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}")
 
 
 def _run_chat_candidates(ordered, proactive, request):
@@ -2942,6 +2936,7 @@ def _run_chat_candidates(ordered, proactive, request):
                 ordered[idx + 1:] = [c for c in ordered[idx + 1:] if harness.canonical(subscriptions.split(c[0])[0]) != "agy"]
         if result.norm.images:
             _clean_image_error(result, err_text, why)
+        _clean_auth_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             if first and first[0] != engine:
                 _name_both_failures(result, first)
