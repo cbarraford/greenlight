@@ -114,6 +114,9 @@ def test_store_private_seen_owner_and_continuation(tmp_path):
     assert store.session_owner(chat_dir, "claude", "", valid_ids={"default"}) is None
     assert store.session_owner(chat_dir, "codex", "", valid_ids={"default"}) is None
 
+    Path(os.path.join(chat_dir, "session_owner_claude")).write_bytes(b"\xff\xfe\x00corrupt")
+    assert store.session_owner(chat_dir, "claude", "", valid_ids={"default", "work"}) is None
+
     cpath = os.path.join(chat_dir, "continuation.json")
     store.write_json_private(chat_dir, cpath, {"scope": "all", "turns": []})
     assert store.load_continuation(cpath, "all") == {"scope": "all", "turns": []}
