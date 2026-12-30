@@ -1350,7 +1350,7 @@ func runVoiceEngineUnitTests(check: (String, Bool) -> Void) {
         }
         cc.send("table please")
         let tableInline = cc.msgs.last?.canvas == false && !cc.canvas.has && cc.msgs.last?.blocks.contains(where: \.isVisual) == true
-        replyText = "Here.\n```stage\n{\"html\": \"<p>hi</p>\"}\n```"
+        replyText = "Here.\n```stage html\n<p>hi</p>\n```"
         cc.send("html please")
         let marked = cc.msgs.last?.canvas == true && cc.canvas.has
         replyText = "Prose only."; cc.send("prose please"); let prose = cc.msgs.last?.canvas == false

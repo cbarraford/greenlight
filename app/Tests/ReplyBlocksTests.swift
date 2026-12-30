@@ -130,7 +130,13 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         let interruptedBlocks = parseReplyBlocks(partialStream, streaming: false, host: "mini", observedAt: observed)
         check("reply-blocks: interrupted stage block falls back to readable text and preserves raw source",
               interruptedBlocks.count == 3
-              && { if case .fallback(_, let fb) = interruptedBlocks[2] { return fb.title == "Half" && !fb.rawSource.isEmpty }; return false }())
+              && { if case .fallback(_, let fb) = interruptedBlocks[2] { return fb.title == "Interrupted visual" && fb.rawSource.contains("\"title\":\"Half") }; return false }())
+
+        let interruptedWithTitle = "Lead conclusion.\n\n```stage\n{\"chart\":\"bar\",\"title\":\"Half\",\"labels\":[\"A"
+        let interruptedTitledBlocks = parseReplyBlocks(interruptedWithTitle, streaming: false, host: "mini", observedAt: observed)
+        check("reply-blocks: interrupted stage block with completed title preserves extracted title and raw source",
+              interruptedTitledBlocks.count == 2
+              && { if case .fallback(_, let fb) = interruptedTitledBlocks[1] { return fb.title == "Half" && !fb.rawSource.isEmpty }; return false }())
 
         let malformed = "Check:\n```stage\n{\"title\":\"Broken\",\"items\":[\"a\", \"b\n```"
         let malformedBlocks = parseReplyBlocks(malformed, streaming: false)
@@ -520,8 +526,11 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
         // Core.send queued visualContexts isolation, spoken() capture, host-targeted stageAct, and Canvas popout (strictly offline via sshOverride)
         let savedSSH = sshOverride
         var sentPayloads = [String]()
-        sshOverride = { _, _, stdin, _, onExit in
+        sshOverride = { remote, _, stdin, onLine, onExit in
             if !stdin.isEmpty { sentPayloads.append(stdin) }
+            if remote.contains("chat.py send"), let d = try? JSONSerialization.data(withJSONObject: ["e": "done", "ok": true, "text": "ok"]) {
+                onLine(String(decoding: d, as: UTF8.self))
+            }
             onExit(0); return Process()
         }
         defer { sshOverride = savedSSH }
