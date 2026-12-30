@@ -110,6 +110,97 @@ struct VoiceAudioPinState {
     }
 }
 
+/// Serializes `AVSpeechSynthesizer.write` one utterance at a time, converting each buffer to `format` and signalling
+/// each line's end once on `didFinish`. On macOS 27.3.1 `write` never sends a 0-frame closing buffer (a 1-frame buffer
+/// arrives instead) and concurrent `write` calls drop audio on all but one utterance; on older versions concurrent calls
+/// can also interleave out of order.
+final class AppleSpeech: NSObject, AVSpeechSynthesizerDelegate {
+    private var synth: AVSpeechSynthesizer?
+    private let format: AVAudioFormat
+    private let voice: () -> AVSpeechSynthesisVoice?
+    var onOut: (AVAudioPCMBuffer?, Bool, Int) -> Void
+    private let epoch = OSAllocatedUnfairLock(initialState: 0)
+    private var queue = [(text: String, gen: Int)]()
+    private(set) var active: (utterance: AVSpeechUtterance, gen: Int)?
+
+    var isIdle: Bool { active == nil && queue.isEmpty }
+
+    /// `voice` is looked up when a line starts: listing the installed voices takes about 75 ms, and `stop()` runs for every engine.
+    init(format: AVAudioFormat, voice: @autoclosure @escaping () -> AVSpeechSynthesisVoice?, onOut: @escaping (AVAudioPCMBuffer?, Bool, Int) -> Void) {
+        self.format = format
+        self.voice = voice
+        self.onOut = onOut
+        super.init()
+    }
+
+    deinit {
+        epoch.withLock { $0 &+= 1 }
+        synth?.delegate = nil
+        synth?.stopSpeaking(at: .immediate)
+    }
+
+    func speak(_ text: String, gen: Int = 0) {
+        queue.append((text, gen))
+        if active == nil { startNext() }
+    }
+
+    func stop() {
+        epoch.withLock { $0 &+= 1 }
+        queue.removeAll()
+        let wasActive = active != nil
+        active = nil
+        if wasActive, let old = synth {
+            old.delegate = nil
+            old.stopSpeaking(at: .immediate)
+            synth = nil  // never reused: one stopped right after `write` can finish the next line with no audio (macOS 27.3.1)
+        }
+    }
+
+    private func startNext() {
+        guard active == nil, !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        let ep = epoch.withLock { $0 }
+        let u = AVSpeechUtterance(string: next.text)
+        u.voice = voice()
+        active = (u, next.gen)
+        let s = synth ?? {
+            let created = AVSpeechSynthesizer()
+            created.delegate = self
+            synth = created
+            return created
+        }()
+        let fmt = format
+        let epLock = epoch
+        var conv: AVAudioConverter?
+        s.write(u) { [weak self] buf in
+            guard self != nil, epLock.withLock({ $0 }) == ep, let b = buf as? AVAudioPCMBuffer, b.frameLength > 0 else { return }
+            if conv?.inputFormat != b.format { conv = AVAudioConverter(from: b.format, to: fmt) }
+            guard let out = conv.flatMap({ convert(b, $0, fmt) }) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, epLock.withLock({ $0 }) == ep else { return }
+                self.onOut(out, false, next.gen)
+            }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        finish(utterance)
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        finish(utterance)
+    }
+
+    private func finish(_ utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let cur = self.active, cur.utterance === utterance else { return }
+            self.active = nil
+            self.onOut(nil, true, cur.gen)
+            self.startNext()
+        }
+    }
+}
+
 extension Voice {
     /// The engine stopped itself (a headset in or out): start it again. If it won't, voice mode stops and says so, and the next start
     /// gets a new engine.
@@ -303,15 +394,8 @@ extension Voice {
     }
 
     func apple(_ t: String, _ g: Int) {
-        let u = AVSpeechUtterance(string: t)
-        u.voice = Voice.best
-        var over = false
-        synth.write(u) { [weak self] buf in
-            guard let self, let b = buf as? AVAudioPCMBuffer, !over else { return }
-            if b.frameLength == 0 { over = true; return self.play(nil, end: true, g) }  // the utterance is over (macOS 26 sends this twice: a second end would drop the next line's caption)
-            if self.synthConv?.inputFormat != b.format { self.synthConv = AVAudioConverter(from: b.format, to: self.speechFormat) }
-            self.synthConv.flatMap { convert(b, $0, self.speechFormat) }.map { self.play($0, end: false, g) }
-        }
+        guard g == gen else { return }
+        appleSpeech.speak(t, gen: g)
     }
 
     /// end: marks the line's end in the player (allocates a 1-frame sentinel only when buf is nil). Always touches AVAudioEngine/player on the main thread.
@@ -345,7 +429,7 @@ extension Voice {
     /// Drops what's playing and queued to play. The reply isn't muted: its next line is said.
     func silence() {
         gen += 1
-        synth.stopSpeaking(at: .immediate)
+        appleSpeech.stop()
         player.stop()
         speaking = 0; lines = []
     }
