@@ -68,9 +68,9 @@ struct Runway: View {
         let allMerged = store.filteredRunwayMerged
         let allGoals = store.filteredGoals
         let since = lookedSince > 0 ? lookedSince : now.timeIntervalSince1970 - 86400
-        let asked = searching ? allAsked.filter { Self.matchesQuestion($0, headline: store.headline($0), query: trimmedQuery) } : allAsked
-        let tracks = searching ? allTracks.filter { Self.matchesTrack($0, since: since, query: trimmedQuery) } : allTracks
-        let merged = searching ? allMerged.filter { Self.matchesMerged($0, query: trimmedQuery) } : allMerged
+        let asked = searching ? allAsked.filter { Self.matchesQuestion($0, headline: store.headline($0), query: trimmedQuery, projects: store.projectSearchTerms(for: $0.q.allProjects)) } : allAsked
+        let tracks = searching ? allTracks.filter { Self.matchesTrack($0, since: since, query: trimmedQuery, projects: store.projectSearchTerms(for: [$0.track.project])) } : allTracks
+        let merged = searching ? allMerged.filter { Self.matchesMerged($0, query: trimmedQuery, projects: store.projectSearchTerms(for: [$0.project])) } : allMerged
         let hasAny = !allAsked.isEmpty || !allTracks.isEmpty || !allMerged.isEmpty
         let loading = allTracks.isEmpty && allMerged.isEmpty && store.awaitingRunway
 
@@ -333,21 +333,21 @@ struct Runway: View {
         return tokens.allSatisfy { hay.contains($0) }
     }
 
-    static func matchesQuestion(_ a: Store.Asked, headline: String, query: String) -> Bool {
+    static func matchesQuestion(_ a: Store.Asked, headline: String, query: String, projects: [String] = []) -> Bool {
         let opts = a.q.options.flatMap { [$0.label, $0.does] }
-        return matches([a.q.question, a.q.about ?? "", headline, a.host.name] + a.q.allProjects + opts, query: query)
+        return matches([a.q.question, a.q.about ?? "", headline, a.host.name] + a.q.allProjects + projects + opts, query: query)
     }
 
-    static func matchesTrack(_ item: Store.RunwayItem, since: Double, query: String) -> Bool {
+    static func matchesTrack(_ item: Store.RunwayItem, since: Double, query: String, projects: [String] = []) -> Bool {
         let t = item.track, p = t.progress(since: since)
         let status = p.sentBack ? "Sent back to \(t.stage)" : t.say
-        return matches([t.title, t.ref, t.stage, status, t.kind.searchWords, item.host.name, t.project ?? ""], query: query)
+        return matches([t.title, t.ref, t.stage, status, t.kind.searchWords, item.host.name, t.project ?? ""] + projects, query: query)
     }
 
-    nonisolated static func matchesMerged(_ m: RunwayPage.Merged, query: String) -> Bool {
+    nonisolated static func matchesMerged(_ m: RunwayPage.Merged, query: String, projects: [String] = []) -> Bool {
         // Match Mac's mergedFinds: unchecked qualities are matched through `summary`, never by matching every "No proof recorded" row.
         let proofWords = (m.proof ?? []).filter { $0.state != .none }.map { "\($0.name) \($0.state.label)" }
-        return matches([m.title, m.ref, "merged", m.summary, m.project ?? ""] + proofWords, query: query)
+        return matches([m.title, m.ref, "merged", m.summary, m.project ?? ""] + projects + proofWords, query: query)
     }
 
     /// "Today", "Yesterday", weekday within a week, else short month & day (plus year when different).

@@ -17,6 +17,7 @@ import asks
 import greenlight
 import phone_answers
 import phone_loft
+import projects
 import safety_prompts
 from dash_rpc import pane_ask
 from dash_rpc.source import DashDataSource
@@ -70,14 +71,16 @@ def _state(p: dict[str, Any]) -> str:
 
 def _row(p: dict[str, Any]) -> dict[str, Any]:
     mr = p.get("mr") or {}
-    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p), "project": p.get("project") or p.get("repo") or "",
+    return {"id": phone_loft.ws_id(p), "name": p["name"], "title": phone_loft.title(p), "project": phone_loft.project_of(p),
             "ref": str(mr.get("ref") or ""), "url": str(mr.get("web_url") or ""), "state": _state(p), "agent": str(_agent(p).get("state") or "none"),
             "next": str(p.get("action") or p.get("why") or "")[:300]}
 
 
 def board() -> dict[str, Any]:
     """Every workspace but the parked ones, as the Mac's board."""
-    return {"workspaces": [_row(p) for p in phone_loft.board()["pucks"] if p.get("full_send") or not p.get("hidden")]}
+    snap = phone_loft.board()
+    groups = projects.phone_groups(snap)
+    return {"workspaces": [_row(p) for p in snap["pucks"] if p.get("full_send") or not p.get("hidden")], **({"projects": groups} if groups else {})}
 
 
 def _find(ws: str) -> dict[str, Any] | None:

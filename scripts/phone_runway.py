@@ -10,6 +10,7 @@ from typing import Any
 
 import phone_answers
 import phone_loft
+import projects
 
 STAGES = ("Build", "Review", "Check", "Try it out", "Merge")
 STAGE_AT: dict[str, int] = {
@@ -252,7 +253,8 @@ def runway(snap: dict[str, Any], questions: list[dict[str, Any]]) -> dict[str, A
             own_qs = [q for c in s.copies for q in group.asks[id(c)]]
             tracks.append(_track_row(s.puck, s.opens, part, _asked_at(own_qs or goal_qs, part)))
     tracks.sort(key=lambda x: x[0])
-    return {"stages": list(STAGES), "tracks": [row for _, row in tracks], "merged": _merged(snap)}
+    groups = projects.phone_groups(snap)
+    return {"stages": list(STAGES), "tracks": [row for _, row in tracks], "merged": _merged(snap), **({"projects": groups} if groups else {})}
 
 
 def current() -> dict[str, Any]:

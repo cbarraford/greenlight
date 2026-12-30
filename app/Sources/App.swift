@@ -1875,6 +1875,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
         savedProjectsCacheLoaded = true
         termWebs.forEach { $0.terminalJS.projects(list) }
         if projectsLoaded { refreshProjects() }
+        greenlight.shareProjects(d)
         return true
     }
     func standbySignature() -> String {

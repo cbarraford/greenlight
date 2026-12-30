@@ -75,4 +75,25 @@ extension Core {
     func awayKept(_ kept: SharedAway, sent: SharedAway, on h: String) {
         if kept.at > sent.at { meetAway(kept, from: h) } else { SharedAway.kept(kept, sent: sent) }
     }
+
+    // MARK: Desktop projects sync (projects.json → host's $GREENLIGHT_HOME/projects.json for the phone API)
+
+    /// Shares saved desktop projects with every connected host (local Mac and remote host).
+    func shareProjects(_ data: Data) {
+        guard !unittest && !uitest else { return }
+        awayHosts.forEach { sendProjects(data, to: $0) }
+    }
+
+    /// Sends this Mac's saved projects.json to `h` on connect when the file exists here.
+    func syncProjects(with h: String) {
+        guard !unittest && !uitest else { return }
+        let file = support.appendingPathComponent("projects.json")
+        guard FileManager.default.fileExists(atPath: file.path), let data = try? Data(contentsOf: file) else { return }
+        sendProjects(data, to: h)
+    }
+
+    func sendProjects(_ data: Data, to h: String) {
+        guard let body = String(data: data, encoding: .utf8) else { return }
+        _ = executor.run("\(pyCmd(on: h))/projects.py set", on: h, stdin: body) { _ in }  // older host has no projects.py: harmless
+    }
 }

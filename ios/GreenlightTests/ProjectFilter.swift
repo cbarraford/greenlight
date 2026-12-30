@@ -343,6 +343,181 @@ import Testing
         known.keep(try decode(LoftPage.self, #"{"goals":[],"shipped":[],"decided":[\#(rows.joined(separator: ","))],"confidence":"auto"}"#), "loft", h)
         #expect(makeStore([h], known: known).decided.map { $0.what.goal + $0.what.why } == ["cx", "bx", "az", "ay"])
     }
+
+    @Test @MainActor func desktopMultiRepoProjectsGroupMemberReposAcrossHostsAndKeepUnassignedRepos() throws {
+        let newer = host("studio", "d1"), older = host("mini", "d2")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let qShop = try decode(Question.self, #"{"id":"q-shop","seen":"s1","question":"Shop q?","asked":10,"options":[],"project":"acme/shop"}"#)
+        let qBill = try decode(Question.self, #"{"id":"q-bill","seen":"s2","question":"Bill q?","asked":20,"options":[],"project":"acme/billing"}"#)
+        let qBothCommerce = try decode(Question.self, #"{"id":"q-both","seen":"s3","question":"Both Commerce?","asked":25,"options":[],"projects":["acme/shop","acme/billing"]}"#)
+        let qSand = try decode(Question.self, #"{"id":"q-sand","seen":"s4","question":"Sandbox q?","asked":30,"options":[],"project":"acme/sandbox"}"#)
+        let qWide = try decode(Question.self, #"{"id":"q-wide","seen":"s5","question":"Host-wide outage?","asked":40,"options":[]}"#)
+        known.keep([qShop, qBothCommerce, qSand], "questions", newer)
+        known.keep([qBill, qWide], "questions", older)
+
+        // Host 1 (newer) exposes desktop Project "Commerce" with bare repo names ["shop", "billing"] plus "Infra".
+        // Host 2 (older) omits `projects`, has a member repo ("acme/billing"), an unassigned repo ("acme/legacy"), and a projectless item.
+        let loftNew = try decode(LoftPage.self, #"""
+        {"goals":[
+            {"id":"g-shop","title":"Shop goal","project":"acme/shop","kind":"track","say":"Building","progress":{"done":1,"of":2,"unit":"steps"},"driven":1,"moved":20,"asks":["q-shop"]},
+            {"id":"g-sand","title":"Sandbox goal","project":"acme/sandbox","kind":"quiet","say":"Idle","progress":{"done":0,"of":1,"unit":"steps"},"driven":0,"moved":10,"asks":[]}
+        ],"shipped":[
+            {"id":"s-shop","title":"Shop shipped","project":"acme/shop","at":100},
+            {"id":"s-sand","title":"Sandbox shipped","project":"acme/sandbox","at":80}
+        ],"decided":[
+            {"what":"Kept shop","why":"","goal":"Shop goal","workspace":"w1","project":"acme/shop","at":200}
+        ],"confidence":"auto",
+         "projects":[{"id":"p1","name":"Commerce","repos":["shop","billing"]},{"id":"p2","name":"Infra","repos":["deploy"]}]}
+        """#)
+        let loftOld = try decode(LoftPage.self, #"""
+        {"goals":[
+            {"id":"g-bill","title":"Billing goal","project":"acme/billing","kind":"move","say":"Ready","progress":{"done":1,"of":2,"unit":"steps"},"driven":1,"moved":15,"asks":["q-bill"]},
+            {"id":"g-old","title":"Old host goal","kind":"quiet","say":"Idle","progress":{"done":0,"of":1,"unit":"steps"},"driven":0,"moved":5,"asks":[]}
+        ],"shipped":[
+            {"id":"s-bill","title":"Billing shipped","project":"acme/billing","at":90}
+        ],"decided":[
+            {"what":"Kept billing","why":"","goal":"Billing goal","workspace":"w2","project":"acme/billing","at":150}
+        ],"confidence":"auto"}
+        """#)
+        known.keep(loftNew, "loft", newer)
+        known.keep(loftOld, "loft", older)
+
+        let rwyNew = try decode(RunwayPage.self, #"""
+        {"stages":["Build","Review","Check","Try it out","Merge"],"tracks":[
+            {"id":"t-shop","project":"acme/shop","workspace":"w1","pr":12,"ref":"#12","title":"Shop track","kind":"track","say":"Going","waiting":false,"stage":"Build","pos":0.1,"back":false,"at":10,"since":5,"asked_at":0,"moves":[]},
+            {"id":"t-sand","project":"acme/sandbox","workspace":"w3","pr":3,"ref":"#3","title":"Sandbox track","kind":"track","say":"Going","waiting":false,"stage":"Check","pos":0.5,"back":false,"at":10,"since":5,"asked_at":0,"moves":[]}
+        ],"merged":[
+            {"id":"m-shop","project":"acme/shop","pr":10,"ref":"#10","title":"Shop merge","at":100,"checked":1,"part":0,"of":1,"summary":"All checked"}
+        ],"projects":[{"id":"p1","name":"Commerce","repos":["shop","billing"]},{"id":"p2","name":"Infra","repos":["deploy"]}]}
+        """#)
+        let rwyOld = try decode(RunwayPage.self, #"""
+        {"stages":["Build","Review","Check","Try it out","Merge"],"tracks":[
+            {"id":"t-bill","project":"acme/billing","workspace":"w2","pr":12,"ref":"#12","title":"Billing track","kind":"move","say":"Ready","waiting":false,"stage":"Merge","pos":0.9,"back":false,"at":10,"since":5,"asked_at":0,"moves":[]},
+            {"id":"t-old","workspace":"w4","pr":4,"ref":"#4","title":"Old track","kind":"track","say":"Going","waiting":false,"stage":"Review","pos":0.3,"back":false,"at":10,"since":5,"asked_at":0,"moves":[]}
+        ],"merged":[
+            {"id":"m-bill","project":"acme/billing","pr":11,"ref":"#11","title":"Billing merge","at":90,"checked":1,"part":0,"of":1,"summary":"All checked"}
+        ]}
+        """#)
+        known.keep(rwyNew, "runway", newer)
+        known.keep(rwyOld, "runway", older)
+
+        // Two member repos in the same desktop Project share PR #12: neither may collide in Store.spots.
+        let boardNew = try decode(BoardPage.self, #"""
+        {"workspaces":[
+            {"id":"w1","name":"shop-ws","title":"Shop ws","project":"acme/shop","ref":"#12","url":"","state":"working","agent":"working","next":""},
+            {"id":"w3","name":"sand-ws","title":"Sand ws","project":"acme/sandbox","ref":"#3","url":"","state":"quiet","agent":"none","next":""}
+        ],"projects":[{"id":"p1","name":"Commerce","repos":["shop","billing"]},{"id":"p2","name":"Infra","repos":["deploy"]}]}
+        """#)
+        let boardOld = try decode(BoardPage.self, #"""
+        {"workspaces":[
+            {"id":"w2","name":"bill-ws","title":"Bill ws","project":"acme/billing","ref":"#12","url":"","state":"needs","agent":"waiting","next":""},
+            {"id":"w4","name":"legacy-ws","title":"Legacy ws","project":"acme/legacy","ref":"#4","url":"","state":"quiet","agent":"none","next":""},
+            {"id":"w5","name":"noproj-ws","title":"NoProj ws","project":"","ref":"","url":"","state":"quiet","agent":"none","next":""}
+        ]}
+        """#)
+        known.keep(boardNew, "board", newer)
+        known.keep(boardOld, "board", older)
+
+        let store = makeStore([newer, older], known: known)
+        // Picker lists desktop Projects ("Commerce", "Infra") plus unassigned repos ("acme/legacy", "acme/sandbox"), NOT individual "acme/shop" / "acme/billing".
+        #expect(store.availableProjects == ["acme/legacy", "acme/sandbox", "Commerce", "Infra"])
+        #expect(store.askedCount(in: "Commerce") == 3, "counts shop, billing, and the multi-repo Commerce question once each")
+        let commerceNote = store.projectNote(for: "Commerce"), infraNote = store.projectNote(for: "Infra")
+        #expect(commerceNote.text == "3 answers needed" && commerceNote.urgent)
+        #expect(infraNote.text == "No active items" && !infraNote.urgent)
+
+        // Select desktop Project "Commerce": filters across BOTH member repos on both newer & older hosts; projectless stays visible; asked stays unfiltered.
+        store.toggleProject("Commerce")
+        #expect(store.asked.count == 5, "widgets, notifications and Loft tab badge stay unfiltered")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-shop", "q-bill", "q-both", "q-wide"])
+        #expect(store.hiddenAskedCount == 1)
+        #expect(store.filteredGoals.map(\.id) == ["g-bill", "g-shop", "g-old"])
+        #expect(store.filteredShipped.map(\.id) == ["s-shop", "s-bill"])
+        #expect(store.filteredDecided.map(\.what.what) == ["Kept shop", "Kept billing"])
+        #expect(store.filteredRunwayTracks.map(\.track.id) == ["t-shop", "t-old", "t-bill"])
+        #expect(store.filteredRunwayMerged.map(\.id) == ["m-shop", "m-bill"])
+        #expect(store.filteredSpots.map(\.space.id) == ["w2", "w1", "w5"], "both member repos with PR #12 show without colliding, plus projectless")
+
+        // Select unassigned repo independently: hides Commerce member repos.
+        store.clearProjectFilter()
+        store.toggleProject("acme/sandbox")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-sand", "q-wide"])
+        #expect(store.filteredSpots.map(\.space.id) == ["w5", "w3"])
+
+        // Runway search matches by BOTH desktop Project name ("Commerce") and raw repo name ("acme/billing").
+        let billAsked = try #require(store.asked.first { $0.q.id == "q-bill" })
+        let billTrack = try #require(store.runwayTracks.first { $0.track.id == "t-bill" })
+        let billMerged = try #require(store.runwayMerged.first { $0.id == "m-bill" })
+        for query in ["Commerce", "acme/billing"] {
+            #expect(Runway.matchesQuestion(billAsked, headline: "", query: query, projects: store.projectSearchTerms(for: billAsked.q.allProjects)))
+            #expect(Runway.matchesTrack(billTrack, since: 0, query: query, projects: store.projectSearchTerms(for: [billTrack.track.project])))
+            #expect(Runway.matchesMerged(billMerged, query: query, projects: store.projectSearchTerms(for: [billMerged.project])))
+        }
+    }
+
+    @Test @MainActor func desktopProjectsSupportPreUpgradeSelectionCaseInsensitiveMergeAndUnpair() async throws {
+        let srv1 = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
+        defer { srv1.stop() }
+        let srv2 = try LocalHTTP { _ in .json(200, #"{"ok":true}"#) }
+        defer { srv2.stop() }
+        let h1 = Host(url: srv1.url, name: "studio", token: "t", device: "d1")
+        let h2 = Host(url: srv2.url, name: "mini", token: "t", device: "d2")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        // Pre-upgrade saved repo selection in Known.
+        known.saveSelectedProjects(["acme/shop"])
+        known.keep([ProjectGroup(id: "p1", name: "Commerce", repos: ["shop"])], "qprojects", h1)
+        known.keep([ProjectGroup(id: "p2", name: "commerce", repos: ["billing"])], "qprojects", h2)
+        known.keep(try questions(["acme/shop"]), "questions", h1)
+        known.keep(try questions(["acme/billing"]), "questions", h2)
+
+        let store = makeStore([h1, h2], known: known)
+        #expect(store.availableProjects == ["Commerce"], "case-insensitive Project names merge across hosts")
+        #expect(store.filteredAsked.map(\.q.project) == ["acme/shop"], "pre-upgrade saved repo selection still matches until unticked")
+        #expect(store.pickerProjects == ["acme/shop", "Commerce"])
+
+        // Switch to desktop Project "Commerce" and unpair h1: h2 still names "commerce" so "Commerce" stays selected.
+        store.clearProjectFilter()
+        store.toggleProject("Commerce")
+        await store.unpair(h1)
+        #expect(store.selectedProjects == ["Commerce"])
+        // Unpairing the last host clears the filter.
+        await store.unpair(h2)
+        #expect(!store.isProjectFiltered && known.selectedProjects.isEmpty)
+    }
+
+    @Test @MainActor func questionEndpointProjectsHydrateBeforeBoardPagesArrive() async throws {
+        let srv = try LocalHTTP { req in
+            if req.path == "/v1/questions" {
+                return .json(200, #"""
+                {"questions":[
+                    {"id":"q1","seen":"s1","question":"Shop q?","asked":10,"options":[],"project":"acme/shop"},
+                    {"id":"q2","seen":"s2","question":"Bill q?","asked":20,"options":[],"project":"acme/billing"},
+                    {"id":"q3","seen":"s3","question":"Docs q?","asked":30,"options":[],"project":"acme/docs"}
+                ],"projects":[{"id":"p1","name":"Commerce","repos":["shop","billing"]}]}
+                """#)
+            }
+            return .json(404, #"{"error":"not_found"}"#)
+        }
+        defer { srv.stop() }
+        let h = Host(url: srv.url, name: "studio", token: "t", device: "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let store = makeStore([h], known: known)
+        await store.refreshQuestions(h)
+        #expect(store.availableProjects == ["acme/docs", "Commerce"])
+        store.toggleProject("Commerce")
+        #expect(store.filteredAsked.map(\.q.id) == ["q1", "q2"] && store.hiddenAskedCount == 1)
+
+        // Cached questionProjects survive Store reload even before any board page is fetched.
+        let reloaded = makeStore([h], known: known)
+        #expect(reloaded.availableProjects == ["acme/docs", "Commerce"])
+        #expect(reloaded.filteredAsked.map(\.q.id) == ["q1", "q2"])
+    }
 }
 
 private struct StubHostVault: HostVault {

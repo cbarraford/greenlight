@@ -2563,6 +2563,7 @@ final class Core: ObservableObject {
             if sameHost(h, host) { serverConnected = true; syncConnected(); onHostBack() }
             reconcileSending(on: h)  // an answer the last run quit while sending
             syncAway(with: h)
+            syncProjects(with: h)
             return
         }
         setSeen(seen(h) + 1, h)

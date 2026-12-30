@@ -77,6 +77,18 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
             mac.awayKept(other, sent: sent, on: "local")
             check("away sharing: a host that answers an edit with a later one is believed", mac.settings.awayHoursConfig.endMinutes == 7 && SharedAway.saved() == other)
         }
+        // Desktop projects sync: sendProjects pipes projects.json to projects.py set over stdin
+        let projMock = MockExecutor { _, _, _ in RPCResult(stdout: "[]", exitCode: 0) }
+        let projCore = Core(session: -9052, executor: projMock)
+        let projPayload = Data(#"[{"id":"p1","name":"Commerce","repos":["shop","billing"],"dirs":[]}]"#.utf8)
+        projCore.sendProjects(projPayload, to: "devbox")
+        check("projects sharing: sendProjects pipes projects.json to projects.py set over stdin",
+              projMock.calls.count == 1
+              && projMock.calls[0].remote.contains("/projects.py set")
+              && projMock.calls[0].host == "devbox"
+              && projMock.calls[0].stdin == String(decoding: projPayload, as: UTF8.self))
+        try? FileManager.default.removeItem(at: projCore.transcriptFile)
+        try? FileManager.default.removeItem(at: projCore.questionsURL)
         for k in keys + [SharedAway.key] { ud.removeObject(forKey: k) }
     }
     let wrap = AwayHours(enabled: true, startMinutes: 23 * 60, endMinutes: 7 * 60, interruptKinds: [])

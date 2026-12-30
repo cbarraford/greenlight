@@ -574,3 +574,19 @@ def test_runway_tracks_and_merged_carry_project_name_with_repo_fallback():
     )
     assert {t["pr"]: t["project"] for t in out["tracks"]} == {11: "acme/billing", 12: "fallback-repo", 13: ""}
     assert {m["pr"]: m["project"] for m in out["merged"]} == {21: "acme/docs", 22: "legacy-repo"}
+
+
+def test_runway_includes_desktop_project_groups(tmp_path, monkeypatch):
+    import projects  # noqa: PLC0415
+
+    monkeypatch.setenv("GREENLIGHT_HOME", str(tmp_path))
+    monkeypatch.setattr(projects, "_CACHE", (None, []))
+    projects.save([{"id": "p1", "name": "Commerce", "repos": ["shop", "billing"], "dirs": []}])
+    out = phone_runway.runway(
+        {
+            "pucks": [puck("one", project="acme/billing", repo="billing", mr={"iid": 11, "ref": "#11", "state": "opened"})],
+            "merged": [{"name": "m1", "project": "acme/shop", "repo": "shop", "state": "done", "mr": {"iid": 21, "ref": "#21", "state": "merged", "merged_at": "2026-12-28T10:00:00Z"}}],
+        },
+        [],
+    )
+    assert out["projects"] == [{"id": "p1", "name": "Commerce", "repos": ["acme/billing", "acme/shop", "billing", "shop"]}]
