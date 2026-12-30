@@ -87,6 +87,7 @@ WAKE_CHECK_CMD = "pmset -g sched"
 WINDOWLESS_GATES = frozenset({"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios", "test-ios-push"})
 INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-ios-push", "test-webkit"})
 IOS_GATES = frozenset({"test-ios", "test-ios-push"})
+GUI_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
 
 
 # ---- Validation & pure policy helpers ----
@@ -141,18 +142,23 @@ def needs_window(gates: list[str] | set[str] | tuple[str, ...], want_screenshots
     return bool(want_screenshots or want_fuzz or any(g not in WINDOWLESS_GATES for g in gates))
 
 
+def pool_for_gates(gates: list[str] | set[str] | tuple[str, ...], want_screenshots: bool = False, want_fuzz: bool = False) -> str:
+    """Resource pool ('gui', 'ios', or 'cpu') for a gate set; distinct from desktop-window policy (`needs_window`)."""
+    if want_screenshots or want_fuzz or any(g in GUI_GATES for g in gates):
+        return "gui"
+    if IOS_GATES.intersection(gates):
+        return "ios"
+    return "cpu"
+
+
 def job_pool(meta: dict[str, Any]) -> str:
     """Infer the tryout pool ('gui', 'ios', 'cpu', or '') targeted by a server job spec."""
     raw_gates = meta.get("gates")
     gates = [str(g) for g in raw_gates if isinstance(g, str)] if isinstance(raw_gates, list) else []
-    if meta.get("needs_window") is True or meta.get("want_screenshots") is True or meta.get("want_fuzz") is True:
-        return "gui"
-    if gates and needs_window(gates):
-        return "gui"
-    if IOS_GATES.intersection(gates):
-        return "ios"
-    if gates:
-        return "cpu"
+    want_shots = meta.get("want_screenshots") is True
+    want_fuzz = meta.get("want_fuzz") is True
+    if gates or want_shots or want_fuzz:
+        return pool_for_gates(gates, want_screenshots=want_shots, want_fuzz=want_fuzz)
     explicit = meta.get("pool")
     return explicit if explicit in ("cpu", "ios", "gui") else ""
 
@@ -387,7 +393,6 @@ def _pool_busy_flags(
     status: dict[str, Any],
     pool: str,
     max_slots: int,
-    pending_jobs: int = 0,
     *,
     job_load: dict[str, int] | None = None,
 ) -> tuple[bool, bool, int]:
@@ -399,14 +404,11 @@ def _pool_busy_flags(
     ios_n = max(0, safe_int(pools.get("ios"), 0))
     gui = max(0, safe_int(pools.get("gui"), 0))
     active_jobs = _active_job_count(status)
-    if job_load is not None:
-        pend_total = max(0, safe_int(job_load.get("pending_total"), 0))
-        pend_pool = max(0, safe_int(job_load.get("pending_pool"), 0))
-        claim_total = max(0, safe_int(job_load.get("claimed_total"), 0))
-        claim_pool = max(0, safe_int(job_load.get("claimed_pool"), 0))
-    else:
-        pend_total = pend_pool = max(0, safe_int(pending_jobs, 0))
-        claim_total = claim_pool = 0
+    load_in = job_load or {}
+    pend_total = max(0, safe_int(load_in.get("pending_total"), 0))
+    pend_pool = max(0, safe_int(load_in.get("pending_pool"), 0))
+    claim_total = max(0, safe_int(load_in.get("claimed_total"), 0))
+    claim_pool = max(0, safe_int(load_in.get("claimed_pool"), 0))
     total = max(flat + cpu + ios_n + gui, active_jobs, claim_total) + pend_total
     if pool in ("cpu", "ios", "gui"):
         pool_n = max(max(0, safe_int(pools.get(pool), 0)) + flat, claim_pool) + pend_pool
@@ -445,7 +447,6 @@ def evaluate_worker_eligibility(
     pool: str = "",
     needs_window_flag: bool = False,
     max_slots: int = 1,
-    pending_jobs: int = 0,
     job_load: dict[str, int] | None = None,
     stale_secs: float = WORKER_STALE_SECS,
     min_gui_headroom: float = MIN_GUI_HEADROOM_SECS,
@@ -459,9 +460,7 @@ def evaluate_worker_eligibility(
         return {"reachable": False, "eligible": False, "busy": True, "any_busy": True, "reason": "stale", "age_secs": round(age, 1)}
     worker_cap = safe_int(status.get("max_slots"), 0)
     eff_slots = min(max(1, safe_int(max_slots, 1)), worker_cap) if worker_cap > 0 else max(1, safe_int(max_slots, 1))
-    busy, any_busy, pool_load = _pool_busy_flags(
-        status, pool, eff_slots, pending_jobs=pending_jobs, job_load=job_load,
-    )
+    busy, any_busy, pool_load = _pool_busy_flags(status, pool, eff_slots, job_load=job_load)
     end_ts = safe_float(status.get("gui_end_ts"), None)
     rem = (end_ts - cur) if end_ts is not None else (safe_float(status.get("gui_secs_remaining"), 0.0) or 0.0)
     windowed_ok = status.get("in_gui_window") is True and rem >= min_gui_headroom and status.get("screen_locked") is False
@@ -734,11 +733,6 @@ def server_job_load(tryout_dir: Path, worker_id: str, pool: str = "") -> dict[st
             if in_pool:
                 counts["claimed_pool"] += 1
     return counts
-
-
-def server_pending_count(tryout_dir: Path, worker_id: str) -> int:
-    load = server_job_load(tryout_dir, worker_id)
-    return load["pending_total"] + load["claimed_total"]
 
 
 def discover_workers(tryout_dir: Path, *, now: float | None = None, stale_secs: float = WORKER_STALE_SECS) -> list[str]:

@@ -97,9 +97,9 @@ MAC_ONLY_GATES = frozenset({"typecheck", "test-swift", "test-ui", "test-ios", "t
 PARALLEL_LOCAL_GATES = frozenset({"lint", "test-py", "test-js"})
 CPU_REMOTE_GATES = frozenset({"typecheck", "test-swift"})
 # A simulator needs no desktop, and a suite this long would starve the pre-push typecheck of the CPU slot.
-IOS_REMOTE_GATES = frozenset({"test-ios", "test-ios-push"})
+IOS_REMOTE_GATES = tryout_worker.IOS_GATES
 # Gates that drive the real app on the desktop. test-webkit is headless Playwright: it needs a Mac, not the desktop.
-GUI_REMOTE_GATES = frozenset({"test-ui", "bughunt-fuzz", "macos-test", "macos-snap"})
+GUI_REMOTE_GATES = tryout_worker.GUI_GATES
 GATE_CACHE_PRUNE_DAYS = 14
 # Tuple keys list the shards of one suite: they stand in for its gate only when every shard is green.
 CI_CHECK_GATE_MAP: dict[str | tuple[str, ...], tuple[str, ...]] = {
@@ -1937,7 +1937,7 @@ def _probe_local_slot(remote_root: str, pool: str, cap: int, hcap: int) -> dict[
     heavy_load = heavy_live + heavy_wait
     heavy_busy = eff_hcap > 0 and heavy_live >= eff_hcap
     pool_load = active_n + wait_n
-    active_load = max(pool_load, heavy_load) if eff_hcap > 0 else pool_load
+    active_load = max(pool_load, heavy_load + (wait_n if pool == "gui" else 0)) if eff_hcap > 0 else pool_load
     return {
         "host": "local", "reachable": True, "eligible": True,
         "busy": active_n >= cap or heavy_busy,
@@ -2014,7 +2014,7 @@ def _probe_host_slot(
         "hcap=hcap or int(0<mem<=8*(1<<30))\n"
         f"pload=live+wlive; hload=hlive+hwlive\n"
         f"busy=live>={cap} or (hcap>0 and hlive>=hcap)\n"
-        "active=max(pload,hload) if hcap>0 else pload\n"
+        f"active=max(pload,hload+(wlive if {pool!r}=='gui' else 0)) if hcap>0 else pload\n"
         "print(json.dumps({'ok':True,'busy':busy,'any_busy':total>0 or twlive>0,'active':active,'heavy':hlive,'ram_gb':round(mem/(1<<30),2) or None}))"
     )
     res = _remote_inline_py(h, body, timeout=8)
@@ -2248,11 +2248,7 @@ def _needs_mac_runner(gates: list[str], want_screenshots: bool, want_fuzz: bool)
 
 
 def _pool_for_gates(gates: list[str], want_screenshots: bool, want_fuzz: bool) -> str:
-    if want_screenshots or want_fuzz or any(g in GUI_REMOTE_GATES for g in gates):
-        return "gui"
-    if IOS_REMOTE_GATES.intersection(gates):
-        return "ios"
-    return "cpu"
+    return tryout_worker.pool_for_gates(gates, want_screenshots=want_screenshots, want_fuzz=want_fuzz)
 
 
 def _pick_run_host(host: str, plan: dict[str, Any], cfg: dict[str, Any],

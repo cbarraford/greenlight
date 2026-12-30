@@ -2498,6 +2498,20 @@ def test_select_remote_host_balances_by_active_and_queued_pool_load(isolated_env
             (heavy_dir / "wait-00000000000000000001.json").unlink(missing_ok=True)
     assert (rem_h["busy"], rem_h["any_busy"], rem_h["active"]) == (True, True, 2)
     assert (loc_h["busy"], loc_h["any_busy"], loc_h["active"]) == (True, True, 2)
+    # Overlapping gui + heavy queue on heavy-capped Mac: ios holds heavy, gui1 holds gui & waits on heavy, gui2 waits on gui -> 3 jobs.
+    gui_dir = Path(tryout.REMOTE_GUI_DIR).expanduser()
+    with here, tryout.acquire_slot(heavy_dir, wait_secs=1, label="ios-job"), \
+         tryout.acquire_slot(gui_dir, wait_secs=1, label="gui-1"):
+        (heavy_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "gui-1-heavy"}))
+        (gui_dir / "wait-00000000000000000001.json").write_text(json.dumps({"number": 1, "pid": os.getpid(), "label": "gui-2"}))
+        try:
+            rem_gh = tryout._probe_host_slot("mini", str(heavy_root), "gui", max_slots=1, heavy_slots=1)
+            loc_gh = tryout._probe_host_slot("local", str(heavy_root), "gui", max_slots=1, heavy_slots=1)
+        finally:
+            (heavy_dir / "wait-00000000000000000001.json").unlink(missing_ok=True)
+            (gui_dir / "wait-00000000000000000001.json").unlink(missing_ok=True)
+    assert (rem_gh["busy"], rem_gh["active"]) == (True, 3)
+    assert (loc_gh["busy"], loc_gh["active"]) == (True, 3)
     # In select_remote_host, a busy 16 GiB Mac with active=1 beats the heavy-busy 8 GiB Mac with active=2.
     heavy_probes = {
         "mini": {**rem_h, "ram_gb": 8.0},

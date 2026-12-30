@@ -1168,11 +1168,35 @@ def test_worker_eligibility_caps_by_worker_max_slots_and_prefers_daytime_worker_
     st_cap2 = {**st_cap1, "max_slots": 2}
     el2 = tw.evaluate_worker_eligibility(st_cap2, now=now, pool="cpu", needs_window_flag=False, max_slots=2)
     assert el2["busy"] is False and el2["any_busy"] is True and el2["windowed_ok"] is False and el2["active"] == 0
-    el_ios = tw.evaluate_worker_eligibility(st_cap2, now=now, pool="ios", needs_window_flag=False, max_slots=2, pending_jobs=2)
+    el_ios = tw.evaluate_worker_eligibility(
+        st_cap2, now=now, pool="ios", needs_window_flag=False, max_slots=2,
+        job_load={"pending_total": 2, "pending_pool": 2, "claimed_total": 0, "claimed_pool": 0},
+    )
     assert el_ios["busy"] is True and el_ios["active"] == 3
 
-    # Real pull-worker probe path: claimed running ios job is NOT double-counted and does not leak into cpu pool load.
+    # job_pool matches tryout._pool_for_gates: test-swift has needs_window=True for daytime policy, yet belongs to cpu pool.
+    assert tw.job_pool({"gates": ["test-swift"], "needs_window": True}) == "cpu"
+    assert tw.job_pool({"gates": ["test-swift", "test-ios"], "needs_window": True}) == "ios"
+    assert tw.job_pool({"gates": ["test-ui"], "needs_window": True}) == "gui"
+    assert tw.job_pool({"gates": ["test-swift"], "want_screenshots": True, "needs_window": True}) == "gui"
+    assert tw.job_pool({"gates": [], "want_fuzz": True}) == "gui"
+    assert tw.job_pool({"gates": ["test-webkit"], "needs_window": False}) == "cpu"
+    assert tw.job_pool({}) == ""
+
+    # Real pull-worker probe path: pending test-swift job (needs_window=True) charges cpu pool, not gui pool.
     root = tryout.tryout_root()
+    tw.server_enqueue_job(root, "swiftmac", {"job_id": "sw-1", "gates": ["test-swift"], "needs_window": True}, b"s")
+    _heartbeat(tryout, tw, "swiftmac", enabled=True, ac_power=True, in_gui_window=True, screen_locked=False,
+               gui_secs_remaining=600.0, max_slots=2, ram_gb=16.0, pools={"flat": 0, "cpu": 0, "ios": 0, "gui": 0}, active_jobs=[])
+    p_sw_cpu = tryout._probe_host_slot("worker:swiftmac", "~/.greenlight-tryout", "cpu", max_slots=2, needs_window_flag=True)
+    p_sw_gui = tryout._probe_host_slot("worker:swiftmac", "~/.greenlight-tryout", "gui", max_slots=1, needs_window_flag=True)
+    assert (p_sw_cpu["busy"], p_sw_cpu["active"]) == (False, 1)
+    assert (p_sw_gui["busy"], p_sw_gui["active"]) == (True, 1)  # gui max_slots=1 is saturated by overall pending_total=1
+    # With max_slots=2 on gui probe (testing pool isolation directly): pending test-swift adds 0 to gui pool_n.
+    assert tw.server_job_load(root, "swiftmac", pool="cpu") == {"pending_total": 1, "pending_pool": 1, "claimed_total": 0, "claimed_pool": 0}
+    assert tw.server_job_load(root, "swiftmac", pool="gui") == {"pending_total": 1, "pending_pool": 0, "claimed_total": 0, "claimed_pool": 0}
+
+    # Real pull-worker probe path: claimed running ios job is NOT double-counted and does not leak into cpu pool load.
     tw.server_enqueue_job(root, "mbp32", {"job_id": "ios-run", "gates": ["test-ios"], "needs_window": False}, b"s")
     assert tw.server_claim_job(root, "mbp32", "ios-run")["ok"] is True
     _heartbeat(tryout, tw, "mbp32", enabled=True, ac_power=True, in_gui_window=False, screen_locked=False,
