@@ -374,6 +374,18 @@ def _claude_shells(lines, live_shells=None):
     return bg_shells(lines, live_shells=live_shells() if live_shells else None)
 
 
+def _gemini_title_state(title, seen):
+    """Gemini CLI encodes Action Required (✋) and Working (✦/⏲) in its pane title."""
+    if seen in ("rate_limited", "logged_out"):
+        return None
+    g = (title or "")[:1]
+    if g == "✋":
+        return "waiting"
+    if g in ("✦", "⏲"):
+        return "working"
+    return None
+
+
 def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
     """Return (state, shells) for an agent pane; shells is True when an ended turn still has live background shells/tasks."""
     kind = agent_type(title, cmd)
@@ -396,6 +408,8 @@ def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
     seen = screen_state(tail or [], _ask_checked=True)["state"]
     if seen == "waiting_for_user":
         return "waiting", False
+    if kind == "gemini" and (gst := _gemini_title_state(title, seen)):
+        return gst, False
     if seen == "working":
         return "working", False
     if kind == "claude" and seen == "finished" and _claude_shells(tail or [], live_shells):
