@@ -142,14 +142,22 @@ def test_adopt_your_fork_pr_on_a_single_branch_clone(fork, tmp_path, monkeypatch
     assert got == {"path": str(dest), "branch": "my-feat"} and _git(dest, "rev-parse", "HEAD") == own
     assert _git(dest, "config", "branch.my-feat.remote") == "origin"
     assert _git(dest, "config", "branch.my-feat.merge") == "refs/heads/my-feat"
+    assert _git(dest, "rev-parse", "--symbolic-full-name", "my-feat@{u}") == "refs/remotes/origin/my-feat"
+    assert _git(dest, "rev-parse", "my-feat@{u}") == own
     assert worktree_trust.is_untrusted_checkout(str(dest)) is False
+    own2 = _commit(fork["fork_bare"], tmp_path / "scratch2", own, "refs/heads/my-feat", "mine2.txt")
+    _git(dest, "fetch", "-q", "origin")
+    assert _git(dest, "rev-parse", "my-feat@{u}") == own2
+    _git(fork["fork_bare"], "update-ref", "-d", "refs/heads/my-feat")
+    _git(dest, "fetch", "-q", "--prune", "origin")
+    assert subprocess.run(["git", "-C", str(dest), "rev-parse", "--verify", "-q", "refs/remotes/origin/my-feat"], capture_output=True).returncode != 0
 
 
 def test_adopt_on_a_plain_clone_never_checks_the_listed_commit(plain):
     main, wt = plain["main"], plain["wt"]
     _git(main, "remote", "set-url", "origin", str(plain["fork_bare"]))
     c = {"role": "author", "source_branch": "feat", "sha": "f" * 40, "iid": 1, "forge": "github", "fork": False}
-    assert adopt._fetch_adopt_base(str(main), c, None) == ("origin/feat", "feat", "feat", None)
+    assert adopt._fetch_adopt_base(str(main), c, None) == ("refs/remotes/origin/feat", "feat", "feat", None)
     assert _git(wt, "rev-parse", "origin/feat") == _git(wt, "rev-parse", "HEAD")
     pr_sha = _commit(plain["fork_bare"], main.parent / "pr_scratch", _git(wt, "rev-parse", "HEAD"), "refs/pull/1/head", "pr.txt")
     base, want, upstream, tmp_ref = adopt._fetch_adopt_base(str(main), c | {"fork": True}, None)

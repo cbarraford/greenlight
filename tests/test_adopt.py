@@ -325,7 +325,7 @@ def test_create_args_and_git_fetch_calls(gl_home):
         return [x.args[1:] for x in g.call_args_list], o.call_args.args
 
     g, o = calls(mine)
-    assert g == [("fetch", "--", "origin", "+refs/heads/me/x:refs/remotes/origin/me/x")] and o[o.index("--base-branch") + 1] == "origin/me/x"
+    assert g == [("fetch", "--", "origin", "+refs/heads/me/x:refs/remotes/origin/me/x")] and o[o.index("--base-branch") + 1] == "refs/remotes/origin/me/x"
     g, o = calls(theirs)
     tmp_ref = f"refs/greenlight/adopt/{adopt.os.getpid()}-6"
     assert g == [
@@ -1455,7 +1455,7 @@ def test_authored_fork_pr_on_direct_clone_fetches_pr_ref(gl_home, tmp_path, monk
 
 
 def test_single_branch_clone_adopt_creates_remote_tracking_ref(gl_home, tmp_path, monkeypatch):
-    """Adopting an authored non-fork PR on a --single-branch clone updates refs/remotes/origin/<branch> cleanly."""
+    """Adopting an authored non-fork PR on a depth-1 --single-branch clone sets a working @{u} that `git fetch origin` refreshes."""
     def sh(*a, cwd=None):
         return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -1469,14 +1469,15 @@ def test_single_branch_clone_adopt_creates_remote_tracking_ref(gl_home, tmp_path
     c_feat1 = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
     sh("git", "push", "-q", "origin", "HEAD:refs/heads/upstream-feat", cwd=g / "seed")
 
-    sh("git", "clone", "-q", "--single-branch", "--branch", "main", str(g / "origin.git"), str(g / "single"))
+    sh("git", "clone", "-q", "--depth", "1", "--single-branch", "--branch", "main", f"file://{g / 'origin.git'}", str(g / "single"))
     single = g / "single"
-    assert subprocess.run(["git", "-C", str(single), "rev-parse", "--verify", "origin/upstream-feat"], capture_output=True).returncode != 0
+    assert sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single) == "+refs/heads/main:refs/remotes/origin/main"
+    assert subprocess.run(["git", "-C", str(single), "rev-parse", "--verify", "refs/remotes/origin/upstream-feat"], capture_output=True).returncode != 0
 
     cand = {"role": "author", "fork": False, "source_branch": "upstream-feat", "iid": 7, "forge": "github", "title": "Feat",
             "project": "org/repo", "repo": {"id": str(single), "path": str(single), "forge": "github"}}
-    assert adopt._fetch_adopt_base(str(single), cand, None) == ("origin/upstream-feat", "upstream-feat", "upstream-feat", None)
-    assert sh("git", "rev-parse", "--verify", "origin/upstream-feat", cwd=single) == c_feat1
+    assert adopt._fetch_adopt_base(str(single), cand, None) == ("refs/remotes/origin/upstream-feat", "upstream-feat", "upstream-feat", None)
+    assert sh("git", "rev-parse", "--verify", "refs/remotes/origin/upstream-feat", cwd=single) == c_feat1
 
     # Force-push on origin must also update refs/remotes/origin/upstream-feat cleanly
     sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--amend", "--allow-empty", "-m", "feat2", cwd=g / "seed")
@@ -1496,6 +1497,140 @@ def test_single_branch_clone_adopt_creates_remote_tracking_ref(gl_home, tmp_path
     assert sh("git", "rev-parse", "HEAD", cwd=out["path"]) == c_feat2
     assert sh("git", "config", "branch.upstream-feat.remote", cwd=out["path"]) == "origin"
     assert sh("git", "config", "branch.upstream-feat.merge", cwd=out["path"]) == "refs/heads/upstream-feat"
+    assert sh("git", "rev-parse", "--symbolic-full-name", "upstream-feat@{u}", cwd=out["path"]) == "refs/remotes/origin/upstream-feat"
+    assert sh("git", "rev-parse", "upstream-feat@{u}", cwd=out["path"]) == c_feat2
+
+    # Advancing remote feat and running plain `git fetch origin` must refresh origin/upstream-feat (not leave it stale)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "feat3", cwd=g / "seed")
+    c_feat3 = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/upstream-feat", cwd=g / "seed")
+    sh("git", "fetch", "-q", "origin", cwd=out["path"])
+    assert sh("git", "rev-parse", "upstream-feat@{u}", cwd=out["path"]) == c_feat3
+    assert sh("git", "rev-parse", "refs/remotes/origin/upstream-feat", cwd=out["path"]) == c_feat3
+
+    # Force-pushing remote feat and running plain `git fetch origin` also refreshes cleanly
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--amend", "--allow-empty", "-m", "feat4", cwd=g / "seed")
+    c_feat4 = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "-f", "origin", "HEAD:refs/heads/upstream-feat", cwd=g / "seed")
+    sh("git", "fetch", "-q", "origin", cwd=out["path"])
+    assert sh("git", "rev-parse", "upstream-feat@{u}", cwd=out["path"]) == c_feat4
+
+    # Calling ensure_branch again does not duplicate the wildcard fetch refspec
+    assert adopt.ensure_branch(out["path"], "upstream-feat", "upstream-feat") == "upstream-feat"
+    fetch_specs = sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single).splitlines()
+    assert fetch_specs == ["+refs/heads/*:refs/remotes/origin/*"], fetch_specs
+
+    # Deleting the remote feature branch after merge must NOT break `git fetch origin` or `git fetch --prune origin`
+    sh("git", "push", "-q", "origin", ":refs/heads/upstream-feat", cwd=g / "seed")
+    sh("git", "checkout", "-q", "main", cwd=g / "seed")
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "main2", cwd=g / "seed")
+    c_main2 = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/main", cwd=g / "seed")
+    sh("git", "fetch", "-q", "origin", cwd=out["path"])
+    assert sh("git", "rev-parse", "refs/remotes/origin/main", cwd=out["path"]) == c_main2
+    sh("git", "fetch", "-q", "--prune", "origin", cwd=out["path"])
+    assert subprocess.run(["git", "-C", out["path"], "rev-parse", "--verify", "-q", "refs/remotes/origin/upstream-feat"], capture_output=True).returncode != 0
+
+    # Custom extra refspec alongside a single-branch refspec is preserved while widening to wildcard
+    sh("git", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main", cwd=single)
+    sh("git", "config", "--add", "remote.origin.fetch", "+refs/notes/*:refs/notes/*", cwd=single)
+    sh("git", "push", "-q", "origin", f"{c_feat4}:refs/heads/upstream-feat", cwd=g / "seed")
+    sh("git", "fetch", "-q", "--", "origin", "+refs/heads/upstream-feat:refs/remotes/origin/upstream-feat", cwd=single)
+    assert adopt.ensure_branch(out["path"], "upstream-feat", "upstream-feat") == "upstream-feat"
+    custom_specs = sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single).splitlines()
+    assert "+refs/notes/*:refs/notes/*" in custom_specs and "+refs/heads/*:refs/remotes/origin/*" in custom_specs, custom_specs
+
+    # Overlapping custom destination refspec (+refs/pull/*/head:refs/remotes/origin/pr/*) must NOT be widened with wildcard
+    sh("git", "push", "-q", "origin", f"{c_main2}:refs/pull/1/head", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", f"{c_feat4}:refs/heads/pr/1", cwd=g / "seed")
+    overlap_specs = ["+refs/heads/main:refs/remotes/origin/main", "+refs/pull/*/head:refs/remotes/origin/pr/*"]
+    sh("git", "config", "--replace-all", "remote.origin.fetch", overlap_specs[0], cwd=single)
+    sh("git", "config", "--add", "remote.origin.fetch", overlap_specs[1], cwd=single)
+    with pytest.raises(RuntimeError, match="overlaps refs/heads/\\* or refs/remotes/origin/\\*"):
+        adopt.ensure_branch(out["path"], "upstream-feat", "upstream-feat")
+    assert sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single).splitlines() == overlap_specs
+    sh("git", "fetch", "-q", "origin", cwd=single)  # fetch still succeeds without collision error
+
+    # Directly overlapping branch `pr/1` must NOT silently bind branch.pr/1.merge to refs/pull/1/head
+    sh("git", "fetch", "-q", "--", "origin", "+refs/heads/pr/1:refs/remotes/origin/pr/1", cwd=single)
+    wt_pr1 = g / "wt-pr1"
+    sh("git", "worktree", "add", "-q", "--no-track", "-b", "pr/1", str(wt_pr1), "refs/remotes/origin/pr/1", cwd=single)
+    with pytest.raises(RuntimeError, match="origin:refs/pull/1/head"):
+        adopt.ensure_branch(str(wt_pr1), "pr/1", "pr/1")
+    assert subprocess.run(["git", "-C", str(wt_pr1), "config", "--get", "branch.pr/1.remote"], capture_output=True).returncode != 0
+    assert subprocess.run(["git", "-C", str(wt_pr1), "config", "--get", "branch.pr/1.merge"], capture_output=True).returncode != 0
+    assert sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single).splitlines() == overlap_specs
+
+    # Conflicting source mapping (+refs/heads/*:refs/remotes/archive/*) must NOT silently resolve @{u} to refs/remotes/archive/*
+    archive_specs = ["+refs/heads/*:refs/remotes/archive/*"]
+    sh("git", "config", "--replace-all", "remote.origin.fetch", archive_specs[0], cwd=single)
+    with pytest.raises(RuntimeError, match="overlaps refs/heads/\\* or refs/remotes/origin/\\*"):
+        adopt.ensure_branch(out["path"], "upstream-feat", "upstream-feat")
+    assert sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single).splitlines() == archive_specs
+    # Even when both archive/* and origin/* are already configured, _verify_origin_upstream rejects @{u} resolving to archive/*
+    sh("git", "config", "--add", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*", cwd=single)
+    sh("git", "update-ref", "refs/remotes/archive/upstream-feat", c_feat4, cwd=single)
+    with pytest.raises(RuntimeError, match="resolved to refs/remotes/archive/upstream-feat"):
+        adopt.ensure_branch(out["path"], "upstream-feat", "upstream-feat")
+    assert subprocess.run(["git", "-C", out["path"], "config", "--get", "branch.upstream-feat.remote"], capture_output=True).returncode != 0
+    assert subprocess.run(["git", "-C", out["path"], "config", "--get", "branch.upstream-feat.merge"], capture_output=True).returncode != 0
+
+    # Negative fetch refspec (^refs/heads/private/*) must reject excluded upstream without mutating remote.origin.fetch
+    sh("git", "push", "-q", "origin", f"{c_feat4}:refs/heads/private/feat", cwd=g / "seed")
+    neg_specs = ["+refs/heads/main:refs/remotes/origin/main", "^refs/heads/private/*"]
+    sh("git", "config", "--replace-all", "remote.origin.fetch", neg_specs[0], cwd=single)
+    sh("git", "config", "--add", "remote.origin.fetch", neg_specs[1], cwd=single)
+    sh("git", "fetch", "-q", "--", "origin", "+refs/heads/private/feat:refs/remotes/origin/private/feat", cwd=single)
+    wt_priv = g / "wt-priv"
+    sh("git", "worktree", "add", "-q", "--no-track", "-b", "private/feat", str(wt_priv), "refs/remotes/origin/private/feat", cwd=single)
+    with pytest.raises(RuntimeError, match="excluded by negative remote.origin.fetch"):
+        adopt.ensure_branch(str(wt_priv), "private/feat", "private/feat")
+    assert sh("git", "config", "--get-all", "remote.origin.fetch", cwd=single).splitlines() == neg_specs
+    assert subprocess.run(["git", "-C", str(wt_priv), "rev-parse", "--symbolic-full-name", "private/feat@{u}"], capture_output=True).returncode != 0
+
+
+def test_colliding_origin_tag_does_not_block_adopt(gl_home, tmp_path, monkeypatch):
+    """A local tag named `origin/<branch>` must not make worktree creation, ancestor checks, trust, or upstream ambiguous."""
+    import worktree_trust
+
+    def sh(*a, cwd=None):
+        return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    g = tmp_path / "git"
+    sh("git", "init", "-q", "--bare", "-b", "main", str(g / "origin.git"))
+    sh("git", "clone", "-q", str(g / "origin.git"), str(g / "seed"))
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "main-c", cwd=g / "seed")
+    c_main = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/main", cwd=g / "seed")
+    sh("git", "checkout", "-q", "-b", "shadow", cwd=g / "seed")
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "shadow-c", cwd=g / "seed")
+    c_shadow = sh("git", "rev-parse", "HEAD", cwd=g / "seed")
+    sh("git", "push", "-q", "origin", "HEAD:refs/heads/shadow", cwd=g / "seed")
+
+    sh("git", "clone", "-q", "--single-branch", "--branch", "main", f"file://{g / 'origin.git'}", str(g / "repo"))
+    repo = g / "repo"
+    sh("git", "tag", "origin/shadow", "main", cwd=repo)
+    # Preserved local ancestor branch also tests `_prepare_branch` against the colliding tag
+    sh("git", "branch", "shadow", "main", cwd=repo)
+
+    def fake_orca(*args):
+        name = args[args.index("--name") + 1]
+        b = args[args.index("--base-branch") + 1]
+        assert b == "refs/remotes/origin/shadow", b
+        dest = g / f"wt-{name}"
+        sh("git", "worktree", "add", "-q", "--no-track", "-b", name, str(dest), b, cwd=repo)
+        return {"worktree": {"path": str(dest)}}
+
+    monkeypatch.setattr(greenlight, "orca", fake_orca)
+    cand = {"role": "author", "fork": False, "source_branch": "shadow", "iid": 8, "forge": "github", "title": "Shadow",
+            "project": "org/repo", "repo": {"id": str(repo), "path": str(repo), "forge": "github"}}
+    out = adopt.create(cand)
+    assert out["branch"] == "shadow"
+    assert sh("git", "rev-parse", "HEAD", cwd=out["path"]) == c_shadow and c_shadow != c_main
+    assert sh("git", "rev-parse", "--symbolic-full-name", "shadow@{u}", cwd=out["path"]) == "refs/remotes/origin/shadow"
+    assert sh("git", "rev-parse", "shadow@{u}", cwd=out["path"]) == c_shadow
+    assert worktree_trust._is_foreign_base(str(repo), "refs/remotes/origin/shadow") is False
+    assert worktree_trust.is_untrusted_checkout(out["path"]) is False
 
 
 def test_fork_pr_not_skipped_as_covered_branch(gl_home, tmp_path):
@@ -1715,7 +1850,7 @@ def test_unobserved_projects_preserve_dismissals_on_apply(gl_home, tmp_path, mon
         moved.rename(checkout)
 
 
-def test_github_search_pagination_and_incomplete_preserves_dismissals(gl_home, monkeypatch):
+def test_github_search_pagination_and_incomplete_preserves_dismissals(gl_home, monkeypatch, capsys):
     """GitHub search paginates past 100 PRs and preserves dismissals when pagination is incomplete or truncated."""
     def pr_node(n, repo="org/app"):
         return {
@@ -1762,9 +1897,18 @@ def test_github_search_pagination_and_incomplete_preserves_dismissals(gl_home, m
     assert set(json.loads(adopt.DISMISSED.read_text())) == {"org/app!101"}
     assert any("after=c1" in c for c in gh_calls)
 
-    # 2. Truncated / incomplete searches (omitted pageInfo on 100 nodes, issueCount > fetched, missing/repeating cursor,
-    #    GraphQL errors, or null node) must preserve dismissals so PR #101 is never un-ignored when moved onto page 1
+    # 2. Truncated / incomplete searches (missing/invalid pageInfo or issueCount even on nodes=[],
+    #    issueCount != unique_count, missing/repeating cursor, GraphQL errors, null node, or malformed response)
+    #    must preserve dismissals so PR #101 is never un-ignored when restored
     incomplete_responses = [
+        {"data": {"viewer": {"login": "octo"}, "search": {"nodes": []}}},  # empty nodes without issueCount or pageInfo
+        {"data": {"viewer": {"login": "octo"}, "search": {"pageInfo": {"hasNextPage": False}, "nodes": []}}},  # missing issueCount
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "nodes": []}}},  # missing pageInfo
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {}, "nodes": []}}},  # missing hasNextPage
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": None}, "nodes": []}}},
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": False, "pageInfo": {"hasNextPage": False}, "nodes": []}}},
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": -1, "pageInfo": {"hasNextPage": False}, "nodes": []}}},
+        {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": [pr_node(1)]}}},
         {"data": {"viewer": {"login": "octo"}, "search": {"nodes": page1}}},  # no pageInfo on full 100-node page
         {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 101, "pageInfo": {"hasNextPage": False}, "nodes": page1}}},
         {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 101, "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": page1}}},
@@ -1782,6 +1926,30 @@ def test_github_search_pagination_and_incomplete_preserves_dismissals(gl_home, m
         assert p_inc["pruned"] == {}, resp
         adopt.apply(p_inc)
         assert "org/app!101" in json.loads(adopt.DISMISSED.read_text()), resp
+
+    # End-to-end CLI flow: dismiss !101 -> apply --json --cap 0 on metadata-free nodes=[] -> restore 101 results -> scan --json --cap 150
+    import sys
+    (gl_home / "last.json").write_text(json.dumps({"ts": NOW, "rows": []}))
+    monkeypatch.setattr(adopt.time, "time", lambda: NOW)
+    adopt.save(adopt.DISMISSED, {})
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "dismiss", "org/app!101"])
+    adopt.main()
+    monkeypatch.setattr(greenlight, "gh", lambda *a: (
+        {"data": {"viewer": {"login": "octo"}, "search": {"nodes": []}}}
+        if "author:@me" in " ".join(a)
+        else {"data": {"viewer": {"login": "octo"}, "search": {"issueCount": 0, "pageInfo": {"hasNextPage": False}, "nodes": []}}}
+    ))
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "apply", "--json", "--cap", "0"])
+    adopt.main()
+    assert json.loads(capsys.readouterr().out) == []
+    assert "org/app!101" in json.loads(adopt.DISMISSED.read_text())
+    monkeypatch.setattr(greenlight, "gh", fake_gh_paginated)
+    monkeypatch.setattr(sys, "argv", ["adopt.py", "scan", "--json", "--cap", "150"])
+    adopt.main()
+    scanned = json.loads(capsys.readouterr().out)
+    by_key = {i["key"]: (i["verdict"], i["reason"]) for i in scanned}
+    assert by_key["org/app!101"][0] == "skip" and "tombstoned" in by_key["org/app!101"][1]
+    assert sum(1 for i in scanned if i["verdict"] == "create") == 100
 
     # Moving PR #101 onto page 1 after an incomplete apply still keeps it tombstoned (never create)
     monkeypatch.setattr(greenlight, "gh", lambda *a: {

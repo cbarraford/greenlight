@@ -212,7 +212,6 @@ GH_SEARCH = """query($q: String!, $after: String) {
   }
 }"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
-GH_PAGE_SIZE = 100
 GH_MAX_PAGES = 10
 GH_RENAMED_TTL = 86400
 SERVER_DOWN = 2  # rename lookups in a row without an answer
@@ -263,20 +262,41 @@ def _gh_cand(p, role, viewer_login):
     }
 
 
-def _gh_next_cursor(search, page, seen_cursors, nodes, unique_count):
+def _valid_count(raw):
+    """Non-negative int `issueCount` from GitHub GraphQL search, else None."""
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+
+
+def _gh_next_cursor(search, page, seen_cursors, unique_count):
     """-> (next_cursor_or_None, complete) from one GitHub GraphQL search page."""
     page_info = search.get("pageInfo")
-    if isinstance(page_info, dict) and page_info.get("hasNextPage"):
+    has_next = page_info.get("hasNextPage") if isinstance(page_info, dict) else None
+    if not isinstance(has_next, bool):
+        return None, False
+    if has_next:
         end_cursor = page_info.get("endCursor")
         if not isinstance(end_cursor, str) or not end_cursor or end_cursor in seen_cursors or page + 1 >= GH_MAX_PAGES:
             return None, False
         return end_cursor, True
-    if (not isinstance(page_info, dict) or page_info.get("hasNextPage") is not False) and len(nodes) >= GH_PAGE_SIZE:
-        return None, False
-    issue_count = search.get("issueCount")
-    if isinstance(issue_count, int) and not isinstance(issue_count, bool) and issue_count > unique_count:
+    issue_count = _valid_count(search.get("issueCount"))
+    if issue_count is None or issue_count != unique_count:
         return None, False
     return None, True
+
+
+def _gh_page_parts(d):
+    """Extract `(search, nodes, viewer_login, has_errors)` from one GraphQL response, or None if malformed."""
+    if not isinstance(d, dict):
+        return None
+    data = d.get("data")
+    if not isinstance(data, dict):
+        return None
+    search = data.get("search")
+    if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
+        return None
+    viewer = data.get("viewer")
+    viewer_login = viewer.get("login") if isinstance(viewer, dict) else None
+    return search, search["nodes"], viewer_login, bool(d.get("errors"))
 
 
 def _gh_cands_pages(role, host=""):
@@ -292,31 +312,23 @@ def _gh_cands_pages(role, host=""):
                 "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}"]
         if cursor:
             args += ["-f", f"after={cursor}"]
-        d = greenlight.gh(*args, "-f", f"query={GH_SEARCH}")
-        if d.get("errors"):
+        parts = _gh_page_parts(greenlight.gh(*args, "-f", f"query={GH_SEARCH}"))
+        if parts is None:
+            return out, False
+        search, nodes, viewer_login, has_errors = parts
+        ic = _valid_count(search.get("issueCount"))
+        if has_errors or ic is None or (page > 0 and ic != first_count):
             complete = False
-        data = d.get("data") or {}
-        viewer_login = (data.get("viewer") or {}).get("login")
-        search = data.get("search")
-        if not isinstance(search, dict):
-            return out, False
-        nodes = search.get("nodes")
-        if not isinstance(nodes, list):
-            return out, False
-        raw_ic = search.get("issueCount")
-        ic = raw_ic if isinstance(raw_ic, int) and not isinstance(raw_ic, bool) else None
         if page == 0:
             first_count = ic
-        elif ic != first_count:
-            complete = False
         for p in nodes:
-            if p:
+            if isinstance(p, dict) and p:
                 c = _gh_cand(p, role, viewer_login)
                 seen_keys.add(c["key"].lower())
                 out.append(c)
             else:
                 complete = False
-        cursor, page_ok = _gh_next_cursor(search, page, seen_cursors, nodes, len(seen_keys))
+        cursor, page_ok = _gh_next_cursor(search, page, seen_cursors, len(seen_keys))
         complete = complete and page_ok
         if not cursor:
             break
@@ -881,6 +893,75 @@ def _flag_and_switch(path, want, *, create_new, untrusted):
         raise
 
 
+_EXACT_ORIGIN_FETCH_RE = re.compile(r"^\+?refs/heads/([^*]+):refs/remotes/origin/\1$")
+_IDENTITY_ORIGIN_FETCH_RE = re.compile(r"^\+?refs/heads/(.+):refs/remotes/origin/\1$")
+
+
+def _ref_overlaps_prefix(pattern: str, prefix: str) -> bool:
+    stem = prefix.rstrip("/")
+    if pattern == stem or pattern.startswith(prefix):
+        return True
+    return "*" in pattern and prefix.startswith(pattern.split("*", 1)[0])
+
+
+def _conflicts_with_origin_wildcard(spec: str) -> bool:
+    """True when a positive non-identity refspec overlaps `refs/heads/*` or `refs/remotes/origin/*`."""
+    s = spec.strip()
+    if not s or s.startswith("^") or ":" not in s or _IDENTITY_ORIGIN_FETCH_RE.fullmatch(s):
+        return False
+    src, dst = s.lstrip("+").rsplit(":", 1)
+    return _ref_overlaps_prefix(src, "refs/heads/") or _ref_overlaps_prefix(dst, "refs/remotes/origin/")
+
+
+def _excluded_origin_ref(spec: str, src_ref: str) -> bool:
+    """True when negative fetch refspec `spec` (`^...`) excludes `src_ref`."""
+    s = spec.strip()
+    if not s.startswith("^"):
+        return False
+    pat = s[1:]
+    if "*" in pat:
+        pre, suf = pat.split("*", 1)
+        return src_ref.startswith(pre) and src_ref.endswith(suf) and len(src_ref) >= len(pre) + len(suf)
+    return src_ref == pat
+
+
+def _verify_origin_upstream(path, want, upstream, ref):
+    got_remote = git(path, "config", "--get", f"branch.{want}.remote", check=False)
+    got_merge = git(path, "config", "--get", f"branch.{want}.merge", check=False)
+    got_u = git(path, "rev-parse", "--verify", "-q", "--symbolic-full-name", f"{want}@{{u}}", check=False)
+    if got_remote != "origin" or got_merge != f"refs/heads/{upstream}" or got_u != ref:
+        for key in (f"branch.{want}.remote", f"branch.{want}.merge"):
+            _unset_config(path, key)
+        raise RuntimeError(
+            f"cannot set upstream {ref}: resolved to {got_u or '<none>'} ({got_remote or '<none>'}:{got_merge or '<none>'}), "
+            f"expected {ref} (origin:refs/heads/{upstream})"
+        )
+
+
+def _set_origin_upstream(path, want, upstream):
+    """Point local branch `want` at `refs/remotes/origin/<upstream>`, widening single-branch fetch refspecs."""
+    ref, src_ref = f"refs/remotes/origin/{upstream}", f"refs/heads/{upstream}"
+    try:
+        git(path, "branch", f"--set-upstream-to={ref}", "--", want)
+    except RuntimeError:
+        if not git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False):
+            raise
+        wildcard = "+refs/heads/*:refs/remotes/origin/*"
+        specs = git(path, "config", "--get-all", "remote.origin.fetch", check=False).splitlines()
+        if any(_excluded_origin_ref(s, src_ref) for s in specs):
+            raise RuntimeError(f"cannot set upstream {ref}: excluded by negative remote.origin.fetch refspec") from None
+        if any(_conflicts_with_origin_wildcard(s) for s in specs):
+            raise RuntimeError(
+                f"cannot set upstream {ref}: custom remote.origin.fetch overlaps refs/heads/* or refs/remotes/origin/*"
+            ) from None
+        if all(_EXACT_ORIGIN_FETCH_RE.fullmatch(s) for s in specs):
+            git(path, "config", "--replace-all", "--", "remote.origin.fetch", wildcard)
+        elif wildcard not in specs:
+            git(path, "config", "--add", "--", "remote.origin.fetch", wildcard)
+        git(path, "branch", f"--set-upstream-to={ref}", "--", want)
+    _verify_origin_upstream(path, want, upstream, ref)
+
+
 def ensure_branch(path, want, upstream=None, *, untrusted=False):
     """Put the new worktree on local branch `want` (Orca may pick `<name>-2`), tracking upstream."""
     if not _valid_branch(want):
@@ -900,11 +981,7 @@ def ensure_branch(path, want, upstream=None, *, untrusted=False):
         if cur and cur != want:
             git(path, "branch", "-D", "--", cur, check=False)  # same commit as HEAD
     if upstream:
-        try:
-            git(path, "branch", f"--set-upstream-to=origin/{upstream}", "--", want)
-        except RuntimeError:  # a single-branch clone: git won't track what origin's refspec doesn't fetch, so say it in config
-            git(path, "config", f"branch.{want}.remote", "origin")
-            git(path, "config", f"branch.{want}.merge", f"refs/heads/{upstream}")
+        _set_origin_upstream(path, want, upstream)
     else:
         for key in (f"branch.{want}.remote", f"branch.{want}.merge"):
             _unset_config(path, key)
@@ -924,6 +1001,7 @@ def _fetch_branch(path, remote, branch, sha):
     ref = f"refs/remotes/{remote}/{branch}"
     git(path, "fetch", "--", remote, f"+refs/heads/{branch}:{ref}")
     _verify_fetched_sha(git(path, "rev-parse", "--verify", f"{ref}^{{commit}}"), sha, f"{remote}/{branch}")
+    return ref
 
 
 def _fetch_adopt_base(path, c, fo):
@@ -934,14 +1012,13 @@ def _fetch_adopt_base(path, c, fo):
     if author and not _valid_branch(want):
         raise ValueError(f"invalid source branch name: {want!r}")
     if author and not fo and not c.get("fork"):
-        git(path, "fetch", "--", "origin", f"+refs/heads/{want}:refs/remotes/origin/{want}")
-        return f"origin/{want}", want, want, None
+        ref = f"refs/remotes/origin/{want}"
+        git(path, "fetch", "--", "origin", f"+refs/heads/{want}:{ref}")
+        return ref, want, want, None
     if author and _own_fork(c, fo):
-        _fetch_branch(path, "origin", want, c.get("sha"))
-        return f"origin/{want}", want, want, None
+        return _fetch_branch(path, "origin", want, c.get("sha")), want, want, None
     if author and not c.get("fork"):  # on the base repo itself: origin (the fork) has no such branch to track
-        _fetch_branch(path, remote, want, c.get("sha"))
-        return f"{remote}/{want}", want, None, None
+        return _fetch_branch(path, remote, want, c.get("sha")), want, None, None
     head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
     tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
     try:
