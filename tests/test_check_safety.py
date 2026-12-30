@@ -192,6 +192,10 @@ with tempfile.TemporaryDirectory() as td:
         ("from concurrent import futures\nfutures.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
         ("import concurrent.futures\nconcurrent.futures.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
         ("import concurrent.futures as cf\ncf.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
+        ("from concurrent.futures.process import ProcessPoolExecutor as Pool\n", "`ProcessPoolExecutor`"),
+        ("import concurrent.futures.process as proc\n", "`ProcessPoolExecutor`"),
+        ("import concurrent.futures.thread\nconcurrent.futures.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
+        ("import importlib\nimportlib.import_module('concurrent.futures').ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
         ("import scripts._gl.proc as proc\n", "`_gl.proc`"),
         ("from scripts import some_script\n", "`some_script`"),
     ):
