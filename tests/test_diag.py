@@ -1843,3 +1843,143 @@ def test_doctor_home_writable_walks_to_nearest_existing_ancestor(tmp_path, monke
         finally:
             ro.chmod(0o755)
 
+
+def test_version_reads_git_head_without_spawning_git(tmp_path, monkeypatch):
+    sha_loose = "19ff206fe3d2966cdef7bcd662e040d6569f82a4"
+    sha_packed = "abcdef1234567890abcdef1234567890abcdef12"
+    sha_detach = "9876543210fedcba9876543210fedcba98765432"
+
+    def no_subprocess(*a, **k):
+        raise AssertionError(f"subprocess.run should not be called: {a}")
+
+    monkeypatch.setattr(diag.subprocess, "run", no_subprocess)
+
+    # 1. Normal .git dir with loose ref
+    repo1 = tmp_path / "repo1"
+    (repo1 / "scripts").mkdir(parents=True)
+    (repo1 / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo1 / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo1 / ".git" / "refs" / "heads" / "main").write_text(f"{sha_loose}\n")
+    monkeypatch.setattr(diag, "HERE", repo1 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_loose[:9]
+
+    # 2. Normal .git dir with packed-refs
+    repo2 = tmp_path / "repo2"
+    (repo2 / "scripts").mkdir(parents=True)
+    (repo2 / ".git").mkdir(parents=True)
+    (repo2 / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo2 / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted\n"
+        f"{sha_packed} refs/heads/main\n"
+    )
+    monkeypatch.setattr(diag, "HERE", repo2 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_packed[:9]
+
+    # 3. Detached HEAD
+    repo3 = tmp_path / "repo3"
+    (repo3 / "scripts").mkdir(parents=True)
+    (repo3 / ".git").mkdir(parents=True)
+    (repo3 / ".git" / "HEAD").write_text(f"{sha_detach}\n")
+    monkeypatch.setattr(diag, "HERE", repo3 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_detach[:9]
+
+    # 4. Linked worktree (.git file with gitdir + commondir)
+    wt = tmp_path / "wt"
+    (wt / "scripts").mkdir(parents=True)
+    wt_gitdir = repo1 / ".git" / "worktrees" / "wt"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n")
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/main\n")
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+    monkeypatch.setattr(diag, "HERE", wt / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_loose[:9]
+
+    # 5. Non-git install with VERSION file
+    pkg = tmp_path / "pkg"
+    (pkg / "scripts").mkdir(parents=True)
+    (pkg / "VERSION").write_text("v1.2.3\n")
+    monkeypatch.setattr(diag, "HERE", pkg / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == "v1.2.3"
+
+    # 6. Non-UTF-8 unrelated ref in packed-refs still resolves ASCII HEAD without crashing or spawning git
+    repo_bin = tmp_path / "repo_bin"
+    (repo_bin / "scripts").mkdir(parents=True)
+    (repo_bin / ".git").mkdir(parents=True)
+    (repo_bin / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo_bin / ".git" / "packed-refs").write_bytes(
+        b"# pack-refs with: peeled\n"
+        b"0000000000000000000000000000000000000000 refs/heads/feat-\xff\n"
+        + f"{sha_packed} refs/heads/main\n".encode("ascii")
+    )
+    monkeypatch.setattr(diag, "HERE", repo_bin / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_packed[:9]
+
+
+def test_version_git_edge_cases_fall_back_safely(tmp_path, monkeypatch):
+    sha_stale = "1111111111111111111111111111111111111111"
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return type("P", (), {"stdout": "deadbeef1\n"})()
+
+    monkeypatch.setattr(diag.subprocess, "run", fake_run)
+
+    # Empty loose ref must not fall through to stale packed-refs; falls back to git
+    repo_empty = tmp_path / "repo_empty"
+    (repo_empty / "scripts").mkdir(parents=True)
+    (repo_empty / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo_empty / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo_empty / ".git" / "refs" / "heads" / "main").write_text("")
+    (repo_empty / ".git" / "packed-refs").write_text(f"{sha_stale} refs/heads/main\n")
+    monkeypatch.setattr(diag, "HERE", repo_empty / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == "deadbeef1"
+    assert len(calls) == 1
+
+    # Non-UTF-8 / NUL bytes in HEAD fall back to git instead of raising UnicodeDecodeError/ValueError
+    for raw in (b"ref: refs/heads/\xff\n", b"ref: refs/heads/a\x00b\n", b"ref: ../escape\n", b"ref: /etc/passwd\n"):
+        repo_bad = tmp_path / f"repo_bad_{len(calls)}"
+        (repo_bad / "scripts").mkdir(parents=True)
+        (repo_bad / ".git").mkdir(parents=True)
+        (repo_bad / ".git" / "HEAD").write_bytes(raw)
+        monkeypatch.setattr(diag, "HERE", repo_bad / "scripts")
+        monkeypatch.setattr(diag, "_ver", None)
+        assert diag.version() == "deadbeef1"
+    assert len(calls) == 5
+
+
+def test_failure_tolerates_partially_initialized_subprocess(monkeypatch):
+    monkeypatch.setitem(sys.modules, "subprocess", type(sys)("subprocess"))
+    info = diag.failure(RuntimeError("boom"))
+    assert info["ok"] is False
+    assert info["err"] == "RuntimeError"
+
+
+def test_diag_import_defers_typing_and_class_res(diag_env):
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import diag\n"
+        "before_mods = [m for m in ('typing', 'shutil', 'subprocess') if m in sys.modules]\n"
+        "before_class_res = 'CLASS_RES' in diag.__dict__\n"
+        "cls = diag.classify('HTTP 429 rate limit exceeded')\n"
+        "after_class_res = 'CLASS_RES' in diag.__dict__ and diag.CLASS_RES is diag.__dict__['CLASS_RES']\n"
+        "print(json.dumps({'before_mods': before_mods, 'before_class_res': before_class_res, 'cls': cls, 'after_class_res': after_class_res}))\n"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("COVERAGE_PROCESS_START", "PYTHONPATH")}
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(ROOT / "scripts")],
+        env=clean_env, capture_output=True, text=True, check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["before_mods"] == [], res
+    assert res["before_class_res"] is False
+    assert res["cls"] == "rate_limit"
+    assert res["after_class_res"] is True
