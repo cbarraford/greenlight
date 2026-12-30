@@ -1071,8 +1071,9 @@ def _gl_host_flags(project: str, *, gl: Any) -> list[str]:
 def _parse_gl_iid(raw: Any) -> int | None:
     if type(raw) is int and raw > 0:
         return raw
-    if isinstance(raw, str) and raw.isdigit() and int(raw) > 0:
-        return int(raw)
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        val = int(raw)
+        return val if val > 0 else None
     return None
 
 
@@ -1106,7 +1107,7 @@ def _gl_gid_int(raw: Any) -> int | None:
         return raw
     if isinstance(raw, str):
         tail = raw.rsplit("/", 1)[-1]
-        if tail.isdigit():
+        if tail.isascii() and tail.isdigit() and len(tail) <= 18:
             return int(tail)
     return None
 

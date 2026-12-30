@@ -11,7 +11,6 @@ from __future__ import annotations
 import atexit
 import contextlib
 import dataclasses
-import gzip
 import hashlib
 import http.client
 import json
@@ -60,7 +59,7 @@ _LOCK = threading.Lock()
 _CONFIG_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, Any]] = (None, {})
 _BIN_CACHE: tuple[tuple[str, str, int, int, int, int] | None, bool] = (None, False)
 _FALLBACK_HOSTS: set[str] = set()
-_UNAUTH_CACHE: set[tuple[tuple[str, int, int, int, int] | None, str, str]] = set()
+_UNAUTH_CACHE: dict[str, tuple[tuple[str, int, int, int, int] | None, str]] = {}
 _YAML_SPECIAL_PREFIXES = ("!", "&", "*", "|", ">")
 
 
@@ -255,11 +254,7 @@ def _unquote_yaml_scalar(raw: str) -> str | None:
 
 
 def _parse_host_kv(entry: dict[str, Any], stripped: str, indent: int, prop_indent: int, cur_key: str) -> tuple[int, str]:
-    if prop_indent >= 0 and indent > prop_indent:
-        if stripped.startswith("- ") and cur_key == "custom_headers":
-            entry["custom_headers"] = "present"
-        return prop_indent, cur_key
-    if stripped.startswith("- "):
+    if (prop_indent >= 0 and indent > prop_indent) or stripped.startswith("- "):
         if cur_key == "custom_headers":
             entry["custom_headers"] = "present"
         return prop_indent, cur_key
@@ -301,7 +296,7 @@ def _parse_glab_yaml(text: str) -> dict[str, Any]:
             host_indent, prop_indent, cur_host, cur_key = -1, -1, "", ""
             if not in_hosts and ":" in stripped and stripped.split(":", 1)[0].strip() == "host":
                 val = _unquote_yaml_scalar(stripped.split(":", 1)[1])
-                out["host"] = val if val is not None else ""
+                out["host"] = _UNSUPPORTED if val is None else val
             continue
         if not in_hosts:
             continue
@@ -424,14 +419,21 @@ def _token_digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
+def _resolve_target_host(explicit_host: str, cfg: dict[str, Any]) -> tuple[str | None, str | None]:
+    env_host = next((v for k in ("GITLAB_HOST", "GITLAB_URI", "GL_HOST") if (v := os.environ.get(k))), "")
+    cfg_host = cfg.get("host")
+    if not env_host and cfg_host is _UNSUPPORTED:
+        return (_normalize_host(explicit_host) if explicit_host else None), None
+    default_host = _normalize_host(env_host or str(cfg_host or "") or "gitlab.com")
+    return (_normalize_host(explicit_host) if explicit_host else default_host), default_host
+
+
 def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
     """Resolve GitLab host, endpoint, and token from env + `glab` config, or None to fallback."""
     if _http_disabled() or os.environ.get("CURL_CA_BUNDLE") or os.environ.get("GITLAB_API_HOST"):
         return None
     cfg_stat, cfg = _load_glab_config()
-    env_host = next((v for k in ("GITLAB_HOST", "GITLAB_URI", "GL_HOST") if (v := os.environ.get(k))), "")
-    default_host = _normalize_host(env_host or str(cfg.get("host") or "") or "gitlab.com")
-    host = _normalize_host(explicit_host) if explicit_host else default_host
+    host, default_host = _resolve_target_host(explicit_host, cfg)
     if not host:
         return None
     with _LOCK:
@@ -457,7 +459,7 @@ def resolve_host_auth(explicit_host: str = "") -> HostAuth | None:
             or bool(hcfg.get("oauth2_refresh_token"))
         )
     with _LOCK:
-        if (cfg_stat, host, _token_digest(token)) in _UNAUTH_CACHE:
+        if _UNAUTH_CACHE.get(host) == (cfg_stat, _token_digest(token)):
             return None
     subfolder = str(hcfg.get("subfolder") or "").strip("/")
     return HostAuth(
@@ -520,7 +522,7 @@ def _read_bounded(conn: http.client.HTTPConnection, resp: http.client.HTTPRespon
     total = 0
     while True:
         _set_conn_timeout(conn, _remaining(deadline))
-        chunk = resp.read(_READ_CHUNK_BYTES)
+        chunk = resp.read1(_READ_CHUNK_BYTES)
         if not chunk:
             break
         total += len(chunk)
@@ -533,16 +535,26 @@ def _read_bounded(conn: http.client.HTTPConnection, resp: http.client.HTTPRespon
 
 
 def _decompress_gzip_bounded(raw: bytes) -> bytes:
-    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    out = decomp.decompress(raw, _MAX_BODY_BYTES + 1)
-    if len(out) > _MAX_BODY_BYTES or decomp.unconsumed_tail:
-        raise ValueError("decompressed response exceeds safety limit")
-    tail = decomp.flush()
-    if len(out) + len(tail) > _MAX_BODY_BYTES:
-        raise ValueError("decompressed response exceeds safety limit")
-    if not decomp.eof:
-        raise EOFError("truncated gzip stream")
-    return out + tail
+    parts: list[bytes] = []
+    total = 0
+    buf = raw
+    while buf:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = decomp.decompress(buf, _MAX_BODY_BYTES - total + 1)
+        if len(out) > _MAX_BODY_BYTES - total or decomp.unconsumed_tail:
+            raise ValueError("decompressed response exceeds safety limit")
+        total += len(out)
+        tail = decomp.flush()
+        if len(tail) > _MAX_BODY_BYTES - total:
+            raise ValueError("decompressed response exceeds safety limit")
+        total += len(tail)
+        if not decomp.eof:
+            raise EOFError("truncated gzip stream")
+        parts.append(out)
+        if tail:
+            parts.append(tail)
+        buf = decomp.unused_data
+    return b"".join(parts)
 
 
 class GlabHttpPool:
@@ -725,7 +737,7 @@ def _map_response(
         return None
     if status == 401:
         with _LOCK:
-            _UNAUTH_CACHE.add((auth.cfg_stat, auth.host, _token_digest(auth.token)))
+            _UNAUTH_CACHE[auth.host] = (auth.cfg_stat, _token_digest(auth.token))
         invalidate_config_cache()
         return None
     text = raw.decode("utf-8", errors="replace")
@@ -772,6 +784,6 @@ def try_request(
         with _LOCK:
             _FALLBACK_HOSTS.add(auth.host)
         return None
-    except (OSError, http.client.HTTPException, ValueError, gzip.BadGzipFile, EOFError, zlib.error):
+    except (OSError, http.client.HTTPException, ValueError, EOFError, zlib.error):
         return None
     return _map_response(cmd, auth, status, reason, resp_headers, raw)

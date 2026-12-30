@@ -308,11 +308,13 @@ def test_gl_branch_mrs_batches_and_falls_back_on_truncation():
     assert got == {"feat-a": 9, "feat-b": 12, "feat-none": None}
     assert len(calls) == 1 and calls[0][:4] == ["glab", "api", "--hostname", "git.corp.local"]
 
-    # Truncated response, missing pageInfo, malformed node, or bad envelope omit batch so caller falls back per-branch
+    # Truncated response, missing pageInfo, malformed node (including non-ASCII / huge digit strings), or bad envelope fail closed
     for bad_payload in (
         {"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": True}, "nodes": []}}}},
         {"data": {"project": {"mergeRequests": {"nodes": []}}}},
         {"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"iid": "bad", "sourceBranch": "feat-a"}]}}}},
+        {"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"iid": "²", "sourceBranch": "feat-a"}]}}}},
+        {"data": {"project": {"mergeRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{"iid": "9" * 5000, "sourceBranch": "feat-a"}]}}}},
         {"data": ["bad"]},
     ):
         gl_bad = types.SimpleNamespace(
@@ -320,6 +322,15 @@ def test_gl_branch_mrs_batches_and_falls_back_on_truncation():
             forge_host=lambda p: "", forge_for_host=lambda h: "gitlab", CONFIG={}, repo_main=lambda p: None,
         )
         assert forge.gl_branch_mrs("acme/app", ["feat-a", "feat-b"], gl=gl_bad) == {}
+
+    # gl_live ignores non-ASCII and oversized digit IIDs without raising ValueError
+    gl_live_bad = types.SimpleNamespace(
+        run=lambda cmd, **_kw: json.dumps({"data": {"project": {"mergeRequests": {"nodes": [
+            {"iid": "²"}, {"iid": "9" * 5000}, {"iid": "7"},
+        ]}}}}),
+        forge_host=lambda p: "", forge_for_host=lambda h: "gitlab", CONFIG={}, repo_main=lambda p: None,
+    )
+    assert list(forge.gl_live("acme/app", [7], gl=gl_live_bad)) == [7]
 
 
 def test_gl_host_flags_and_rowscanner_gitlab_branch_wiring(gl_home, monkeypatch):
@@ -480,9 +491,77 @@ def test_cleanup_gitlab_seeding_blocking_skip_not_found_cache_and_merged_reuse(g
     # Stranger's fork MR and stale open MR superseded by newer merged MR are NOT seeded
     assert cleanup._seed_from_mr_cache(repo, "/w/c71", "fork-collision", "fork-collision", [], "h71", now) is None
     assert cleanup._seed_from_mr_cache(repo, "/w/c72", "superseded", "superseded", [], "h72", now) is None
-    # Host-scoped merged MR cache never matches a different GitLab host
+    # Host+port-scoped merged MR cache and mr_cache seeding never match another port or missing web_url
     assert cleanup._cached_merged_gitlab_mr("gitlab.com", "acme/widgets", 70) is not None
     assert cleanup._cached_merged_gitlab_mr("git.corp.local", "acme/widgets", 70) is None
+
+    (gl_home / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+        "scans": 1,
+        "mrs": {
+            "gitlab:acme/widgets#81": {
+                "at": now - 5,
+                "mr": {"iid": 81, "state": "merged", "sha": "h81", "source_branch": "port-81",
+                       "web_url": "https://git.corp.local:8443/acme/widgets/-/merge_requests/81",
+                       "target_branch": "main", "author": {"username": cleanup.ME}},
+            },
+            "gitlab:acme/widgets#82": {
+                "at": now - 5,
+                "mr": {"iid": 82, "state": "opened", "sha": "h82", "source_branch": "port-82",
+                       "web_url": "https://git.corp.local:8443/acme/widgets/-/merge_requests/82",
+                       "source_project_id": 1, "target_project_id": 1,
+                       "target_branch": "main", "author": {"username": cleanup.ME}, "_approved_by": [], "_can_approve": True},
+            },
+            "gitlab:acme/widgets#83": {
+                "at": now - 5,
+                "mr": {"iid": 83, "state": "opened", "sha": "h83", "source_branch": "no-url",
+                       "source_project_id": 1, "target_project_id": 1,
+                       "target_branch": "main", "author": {"username": cleanup.ME}, "_approved_by": [], "_can_approve": True},
+            },
+        },
+        "branches": {},
+    }))
+    cleanup.clear_caches()
+    assert cleanup._cached_merged_gitlab_mr("git.corp.local:8443", "acme/widgets", 81) is not None
+    assert cleanup._cached_merged_gitlab_mr("git.corp.local:9443", "acme/widgets", 81) is None
+    assert cleanup._cached_merged_gitlab_mr("git.corp.local", "acme/widgets", 81) is None
+    port_repo = cleanup.Repo.__new__(cleanup.Repo)
+    port_repo.path, port_repo.error, port_repo.host, port_repo.project, port_repo.base, port_repo.default = (
+        "/r", None, "git.corp.local:9443", "acme/widgets", "origin/main", "main"
+    )
+    port_repo._forge = "gitlab"
+    assert cleanup._seed_from_mr_cache(port_repo, "/w/p82", "port-82", "port-82", [82], "h82", now) is None
+    assert cleanup._seed_from_mr_cache(port_repo, "/w/p82", "port-82", "port-82", [], "h82", now) is None
+    port_repo.host = "git.corp.local:8443"
+    assert cleanup._seed_from_mr_cache(port_repo, "/w/p82", "port-82", "port-82", [82], "h82", now) is not None
+    assert cleanup._seed_from_mr_cache(port_repo, "/w/p82", "port-82", "port-82", [], "h82", now) is not None
+    # Missing web_url fails closed in both iid and branch seeding
+    assert cleanup._seed_from_mr_cache(port_repo, "/w/p83", "no-url", "no-url", [83], "h83", now) is None
+    assert cleanup._seed_from_mr_cache(port_repo, "/w/p83", "no-url", "no-url", [], "h83", now) is None
+
+    # Restore merged #70 in mr_cache for Repo.mrs() reuse test below
+    (gl_home / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+        "scans": 1,
+        "mrs": {
+            "gitlab:acme/widgets#70": {
+                "at": now - 500,
+                "mr": {"iid": 70, "state": "merged", "sha": "h70", "source_branch": "done-70",
+                       "web_url": "https://gitlab.com/acme/widgets/-/merge_requests/70",
+                       "target_branch": "main", "merged_at": "2026-12-28T10:00:00Z", "author": {"username": cleanup.ME}},
+            },
+        },
+        "branches": {},
+    }))
+    cleanup.clear_caches()
+
+    # _gl_open_review_keep fails closed when approved by me OR when my username is unknown and approvals exist
+    assert cleanup._gl_open_review_keep({"approved_by": [cleanup.ME], "can_approve": True}, "mr-1") is False
+    orig_me, orig_gl_me = cleanup.ME, cleanup.greenlight._me
+    monkeypatch.setattr(cleanup, "ME", "")
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "")
+    assert cleanup._gl_open_review_keep({"approved_by": ["someone"], "can_approve": True}, "mr-1") is False
+    assert cleanup._gl_open_review_keep({"approved_by": [], "can_approve": True}, "mr-1") is True
+    monkeypatch.setattr(cleanup, "ME", orig_me)
+    monkeypatch.setattr(cleanup.greenlight, "_me", orig_gl_me)
 
     # 3. Repo.mrs() reuses merged #70 from mr_cache.json, skips /approvals when blocking.cached() is blocking/None,
     #    and caches 404 MR #999 so a second pass makes 0 calls for #999!
@@ -580,7 +659,7 @@ def test_cleanup_gitlab_prefetch_batches_branches_and_iids(gl_home, monkeypatch)
     assert repo.mrs("feat-10", [999])[0]["state"] == "merged"
     assert repo.mrs("feat-11", [])[0]["state"] == "approved by me"
     assert len(calls) == 1
-    assert "first: 1" in calls[0][-1]  # byIid uses exact count, not 100
+    assert 'byIid: mergeRequests(iids: ["999"], first: 1)' in calls[0][-1]  # byIid uses exact count, not 100
 
 
 def test_cleanup_edge_cases_503_on_404_malformed_prefetch_fresh_paths_and_prefetch_wiring(gl_home, monkeypatch):
@@ -604,7 +683,9 @@ def test_cleanup_edge_cases_503_on_404_malformed_prefetch_fresh_paths_and_prefet
         assert getattr(exc, "_gl_class", None) == "transient"
     assert not cleanup._is_not_found("gitlab.com", "acme/widgets", 404)
 
-    # 2. Malformed GraphQL prefetch nodes (null author / missing pageInfo) fail closed instead of caching 404 or empty list
+    # 2. Malformed GraphQL prefetch nodes (null author / missing pageInfo / non-ASCII or huge iid) fail closed
+    assert cleanup._gl_gql_to_rest({"iid": "²", "state": "opened", "author": {"username": "a"}}) is None
+    assert cleanup._gl_gql_to_rest({"iid": "9" * 5000, "state": "opened", "author": {"username": "a"}}) is None
     found_b: dict = {}
     found_i: dict = {}
     bad_proj = {

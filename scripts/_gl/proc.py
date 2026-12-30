@@ -299,14 +299,15 @@ def run_with_retries(
             with acquire_slot(tool, wait=slot_wait):
                 _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
                 p = None
-                try_t0 = time.monotonic()
-                if tool == "glab" and cwd is None and not pass_fds and subprocess.run is _ORIG_SUBPROCESS_RUN:
+                attempted_http = tool == "glab" and cwd is None and not pass_fds and subprocess.run is _ORIG_SUBPROCESS_RUN
+                try_t0 = time.monotonic() if attempted_http else 0.0
+                if attempted_http:
                     p = glab_http.try_request(cmd, timeout=timeout, resolve_argv=resolve_argv)
                 if p is not None:
                     span_d["via"] = "http"
                 else:
                     rem_timeout = timeout
-                    if timeout is not None:
+                    if attempted_http and timeout is not None:
                         rem_timeout = timeout - (time.monotonic() - try_t0)
                         if rem_timeout <= 0:
                             raise subprocess.TimeoutExpired(list(cmd), timeout)

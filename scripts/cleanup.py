@@ -851,13 +851,22 @@ def _collect_gl_prefetched_iids(proj, i_part, found_i):
         found_i[iid] = by_id.get(iid)
 
 
+def _pos_ascii_int(raw):
+    if type(raw) is int and raw > 0:
+        return raw
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        val = int(raw)
+        return val if val > 0 else None
+    return None
+
+
 def _gl_gql_to_rest(node):
     """Normalize a GitLab GraphQL MR node from prefetch() into the REST MR dict shape mrs() reads."""
     if not isinstance(node, dict):
         return None
-    iid_raw = node.get("iid")
+    iid = _pos_ascii_int(node.get("iid"))
     state = str(node.get("state") or "").lower()
-    if not (isinstance(iid_raw, int | str) and str(iid_raw).isdigit() and int(iid_raw) > 0) or state not in ("opened", "locked", "merged", "closed"):
+    if iid is None or state not in ("opened", "locked", "merged", "closed"):
         return None
     author = node.get("author")
     if not isinstance(author, dict) or not isinstance(author.get("username"), str) or not author["username"]:
@@ -866,7 +875,7 @@ def _gl_gql_to_rest(node):
     ab_pi = ab_conn.get("pageInfo") if isinstance(ab_conn, dict) else None
     ab_nodes = ab_conn.get("nodes") if isinstance(ab_conn, dict) else None
     out = {
-        "iid": int(iid_raw),
+        "iid": iid,
         "state": state,
         "sha": node.get("diffHeadSha"),
         "title": node.get("title"),
@@ -932,23 +941,37 @@ def _clear_not_found(host, project, iid):
         _update_not_found(key, None)
 
 
-def _gl_url_host(url):
+def _gl_endpoint(host):
+    h = (host or "gitlab.com").strip().lower()
+    if "://" not in h:
+        h = f"https://{h}"
+    try:
+        p = urllib.parse.urlsplit(h)
+        port = p.port
+    except ValueError:
+        return ""
+    if not p.hostname:
+        return ""
+    return f"{p.hostname.lower()}:{port or (80 if p.scheme == 'http' else 443)}"
+
+
+def _gl_url_endpoint(url):
     if not isinstance(url, str) or "://" not in url:
         return ""
-    return (urllib.parse.urlsplit(url).hostname or "").lower()
+    return _gl_endpoint(url)
 
 
 def _cached_merged_gitlab_mr(host, project, iid):
-    """Reuse an immutable merged GitLab MR from mr_cache.json when its host matches `host`."""
+    """Reuse an immutable merged GitLab MR from mr_cache.json when its host:port matches `host`."""
     cache = _load_json_stat_cached(greenlight.STATE / greenlight.MR_CACHE, "_MR_CACHE_DATA")
     ent = (cache.get("mrs") or {}).get(f"gitlab:{project}#{iid}") if isinstance(cache, dict) else None
     mr = ent.get("mr") if isinstance(ent, dict) else None
     if not (isinstance(mr, dict) and mr.get("state") == "merged" and mr.get("iid") == iid
             and mr.get("sha") and isinstance(mr.get("author"), dict) and mr["author"].get("username")):
         return None
-    want_host = (host or "gitlab.com").lower().split(":", 1)[0]
-    mr_host = _gl_url_host(mr.get("web_url"))
-    if not mr_host or mr_host != want_host:
+    want_ep = _gl_endpoint(host)
+    mr_ep = _gl_url_endpoint(mr.get("web_url"))
+    if not want_ep or not mr_ep or mr_ep != want_ep:
         return None
     return dict(mr)
 
@@ -1016,12 +1039,14 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
     if not cache:
         return None
     mrs_map = cache.get("mrs") or {}
+    want_ep = _gl_endpoint(repo.host) if repo.forge == "gitlab" else ""
     if iids:
         top_iid = max(iids)
         ent = mrs_map.get(f"{repo.forge}:{repo.project}#{top_iid}")
         if isinstance(ent, dict) and 0 <= now - float(ent.get("at") or 0) <= SEED_MAX_AGE:
             mr = ent.get("mr")
             if (isinstance(mr, dict) and mr.get("state") == "opened"
+                    and (repo.forge != "gitlab" or (want_ep and _gl_url_endpoint(mr.get("web_url")) == want_ep))
                     and (not lookup or mr.get("source_branch") == lookup)
                     and _mr_cache_open_keep(repo, mr, branch)):
                 label = f"#{top_iid}" if repo.forge == "github" else f"!{top_iid}"
@@ -1029,9 +1054,8 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                          "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        if repo.forge == "gitlab":
+        if repo.forge == "gitlab" and want_ep:
             prefix = f"gitlab:{repo.project}#"
-            want_host = (repo.host or "gitlab.com").lower().split(":", 1)[0]
             newest_mr = None
             newest_fresh = False
             for k, ent in mrs_map.items():
@@ -1042,8 +1066,8 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                     continue
                 if greenlight.strangers_fork(mr):
                     continue
-                mr_host = _gl_url_host(mr.get("web_url"))
-                if mr_host and mr_host != want_host:
+                mr_ep = _gl_url_endpoint(mr.get("web_url"))
+                if not mr_ep or mr_ep != want_ep:
                     continue
                 if newest_mr is None or mr["iid"] > newest_mr["iid"]:
                     newest_mr = mr
@@ -1258,15 +1282,16 @@ def _prefetch(wts, repos):
                 lookup = _lookup_branch(path, branch, repo)[0]
                 tip = git(path, "rev-parse", "HEAD")
                 iids = mr_numbers(w, branch, repo)
+                if repo.forge == "gitlab" and os.path.normpath(path) in fresh_paths:
+                    continue  # evaluate() calls mrs(..., allow_seed=False), ignoring prefetched data
                 if _seeded_mrs(repo, path, branch, lookup, iids, tip) is not None:
                     continue
                 if lookup:
                     names.append(lookup)
                 if repo.forge == "gitlab":
-                    is_fresh = os.path.normpath(path) in fresh_paths
                     extra_iids.extend(
                         n for n in iids
-                        if is_fresh or (_cached_merged_gitlab_mr(repo.host, repo.project, n) is None and not _is_not_found(repo.host, repo.project, n))
+                        if _cached_merged_gitlab_mr(repo.host, repo.project, n) is None and not _is_not_found(repo.host, repo.project, n)
                     )
         with contextlib.suppress(Exception):  # it only saves calls: evaluate() asks for each workspace without it
             if repo.forge == "gitlab":
@@ -1292,6 +1317,7 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
         mrs = seeded
     else:
         try:
+            # Keep 2-arg call when seeding is enabled: tests stub repo.mrs as a 2-arg lambda.
             raw_mrs = repo.mrs(lookup or None, iids) if eff_seed else repo.mrs(lookup or None, iids, allow_seed=False)
             mrs = [m for m in raw_mrs if m["iid"] in iids or _is_ours(repo, path, branch, m)]
         except Exception as e:

@@ -260,19 +260,29 @@ hosts:
     assert glab_http.resolve_host_auth("tagged.example.com") is None
     assert glab_http.resolve_host_auth("anchored.example.com") is None
 
-    # Verify two clean hosts with inline comment stay completely isolated
+    # Verify two clean hosts with inline comment stay completely isolated, and mapping-style custom_headers falls back
     _write_cfg(tmp_path, """
+host: &default corp.example.com
 hosts:
     a.example.com:
         token: tok-a
     b.example.com: # comment on host header
         token: tok-b
+    mapcustom.example.com:
+        token: tok-m
+        custom_headers:
+            X-Foo: bar
 """)
     glab_http.reset_caches()
     a = glab_http.resolve_host_auth("a.example.com")
     b = glab_http.resolve_host_auth("b.example.com")
     assert a is not None and a.token == "tok-a"
     assert b is not None and b.token == "tok-b"
+    assert glab_http.resolve_host_auth("mapcustom.example.com") is None
+    # Unsupported top-level host: must never fall back to gitlab.com or leak GITLAB_TOKEN to gitlab.com
+    with mock.patch.dict("os.environ", {"GITLAB_TOKEN": "env-secret-tok"}):
+        assert glab_http.resolve_host_auth("") is None
+        assert glab_http.resolve_host_auth("gitlab.com") is None
 
 
 def test_is_native_glab_binary_distinguishes_stubs_from_native(tmp_path, monkeypatch):
@@ -541,6 +551,58 @@ hosts:
     assert glab_http.try_request(["glab", "api", "--hostname", "connfail.local", "user"], pool=err_pool, require_native_binary=False) is None
     assert glab_http.resolve_host_auth("connfail.local") is not None
 
+    # Real GlabHttpPool reconnects once when a reused socket raises SSLEOFError or SSLZeroReturnError
+    for exc_cls in (ssl.SSLEOFError, ssl.SSLZeroReturnError):
+        created = 0
+
+        class _FakeResp:
+            status = 200
+            reason = "OK"
+            will_close = False
+            length = 0
+
+            def __init__(self, data: bytes):
+                self._buf = data
+
+            def read1(self, n: int = -1) -> bytes:
+                out, self._buf = self._buf, b""
+                return out
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+        class _FakeConn:
+            def __init__(self, fail_on_second: bool):
+                self.sock = None
+                self.timeout = 5.0
+                self.calls = 0
+                self.fail_on_second = fail_on_second
+
+            def request(self, *_a, **_kw):
+                self.calls += 1
+                if self.fail_on_second and self.calls == 2:
+                    raise exc_cls("stale tls socket")
+
+            def getresponse(self):
+                return _FakeResp(b'{"reconnected":true}')
+
+            def close(self):
+                return
+
+        def _factory(_h, _p, _t):
+            nonlocal created
+            created += 1
+            return _FakeConn(fail_on_second=(created == 1))
+
+        real_pool = glab_http.GlabHttpPool(conn_factory=_factory)
+        try:
+            r1 = glab_http.try_request(["glab", "api", "--hostname", "eof.local", "user"], pool=real_pool, require_native_binary=False)
+            r2 = glab_http.try_request(["glab", "api", "--hostname", "eof.local", "user"], pool=real_pool, require_native_binary=False)
+            assert r1 is not None and r2 is not None and json.loads(r2.stdout) == {"reconnected": True}
+            assert created == 2
+        finally:
+            real_pool.close_all()
+
 
 def test_real_loopback_tls_verification_rejects_untrusted_cert(tmp_path):
     """Production default HTTPSConnection verifies TLS certificates and rejects untrusted self-signed certs."""
@@ -617,6 +679,34 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
                 self.send_header("Content-Length", str(len(bad)))
                 self.end_headers()
                 self.wfile.write(bad)
+            elif self.path.endswith("/multigzip"):
+                gz = gzip.compress(b'{"a":') + gzip.compress(b"1}")
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.end_headers()
+                self.wfile.write(gz)
+            elif self.path.endswith("/multigzipbomb"):
+                gz = gzip.compress(b"A" * 400) + gzip.compress(b"B" * 400)
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.end_headers()
+                self.wfile.write(gz)
+            elif self.path.endswith("/multigzipjunk"):
+                gz = gzip.compress(b'{"ok":true}') + b"trailing-garbage"
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.end_headers()
+                self.wfile.write(gz)
+            elif self.path.endswith("/chunked"):
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in (b'{"chunk":', b"true}"):
+                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
             elif self.path.endswith("/trunc"):
                 self.send_response(200)
                 self.send_header("Content-Length", "100")
@@ -625,9 +715,9 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
                 self.close_connection = True
             elif self.path.endswith("/trickle"):
                 self.send_response(200)
-                self.send_header("Content-Length", "50")
+                self.send_header("Content-Length", "100")
                 self.end_headers()
-                for _ in range(10):
+                for _ in range(20):
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                         self.wfile.write(b"a" * 5)
                         self.wfile.flush()
@@ -649,10 +739,20 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
             assert res is not None and res.returncode == 1
             assert token not in res.stderr and "tok-boundary" not in res.stderr and "[REDACTED]" in res.stderr
 
-            # 2. Gzip bomb exceeding _MAX_BODY_BYTES decompressed falls back cleanly
+            # 2. Gzip bomb exceeding _MAX_BODY_BYTES decompressed falls back cleanly (single & multi-member)
             monkeypatch.setattr(glab_http, "_MAX_BODY_BYTES", 512)
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "bomb"], pool=pool, require_native_binary=False) is None
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzipbomb"], pool=pool, require_native_binary=False) is None
             monkeypatch.setattr(glab_http, "_MAX_BODY_BYTES", 50 * 1024 * 1024)
+
+            # 2b. Valid multi-member gzip decodes completely; trailing garbage fails closed; chunked encoding works & reuses pool
+            mg = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzip"], pool=pool, require_native_binary=False)
+            assert mg is not None and json.loads(mg.stdout) == {"a": 1}
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzipjunk"], pool=pool, require_native_binary=False) is None
+            ch = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "chunked"], pool=pool, require_native_binary=False)
+            assert ch is not None and json.loads(ch.stdout) == {"chunk": True}
+            ch2 = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzip"], pool=pool, require_native_binary=False)
+            assert ch2 is not None and json.loads(ch2.stdout) == {"a": 1}
 
             # 3. Malformed/truncated gzip falls back cleanly without releasing/closing another worker's socket
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "badgzip"], pool=pool, require_native_binary=False) is None
@@ -661,9 +761,11 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
             # 4. Truncated Content-Length body never returns rc=0
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "trunc"], pool=pool, require_native_binary=False) is None
 
-            # 5. Slow trickling response still hits overall monotonic deadline
+            # 5. Slow trickling response hits overall monotonic deadline mid-body (via read1, not after all 0.8s arrive)
+            t0 = time.monotonic()
             with pytest.raises(subprocess.TimeoutExpired):
-                glab_http.try_request(["glab", "api", "--hostname", "sec.local", "trickle"], timeout=0.12, pool=pool, require_native_binary=False)
+                glab_http.try_request(["glab", "api", "--hostname", "sec.local", "trickle"], timeout=0.15, pool=pool, require_native_binary=False)
+            assert time.monotonic() - t0 < 0.45
 
             # 6. 401 is memoized for unchanged (config stat, token) so repeated calls don't keep failing over HTTP
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "unauth"], pool=pool, require_native_binary=False) is None
@@ -732,6 +834,49 @@ def test_proc_respects_mocked_subprocess_run(tmp_path):
             slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
         )
         assert out == "[]"
+
+
+def test_proc_fallback_timeout_budget_and_non_glab_untouched(monkeypatch):
+    """HTTP fallback deducts elapsed HTTP time from CLI timeout, expires before spawning if exhausted, and leaves non-glab untouched."""
+    seen_timeouts: list[float | None] = []
+
+    def fake_run(argv, **kw):
+        seen_timeouts.append(kw.get("timeout"))
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+    # Sync _ORIG_SUBPROCESS_RUN with fake_run so attempted_http is True for glab while still capturing subprocess.run kwargs
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(proc, "_ORIG_SUBPROCESS_RUN", fake_run)
+
+    # 1. Partial budget spent in try_request -> subprocess.run receives reduced remaining timeout
+    def slow_fallback(*_a, **_kw):
+        time.sleep(0.08)
+        return None
+
+    with mock.patch.object(glab_http, "try_request", side_effect=slow_fallback):
+        out = proc.run_with_retries(
+            ["glab", "api", "user"], timeout=0.5, tries=1,
+            slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
+        )
+    assert out == "ok" and len(seen_timeouts) == 1
+    assert seen_timeouts[0] is not None and 0 < seen_timeouts[0] < 0.45
+
+    # 2. Exhausted budget in try_request -> TimeoutExpired raised without calling subprocess.run
+    seen_timeouts.clear()
+    with mock.patch.object(glab_http, "try_request", side_effect=slow_fallback), \
+            pytest.raises(subprocess.TimeoutExpired):
+        proc.run_with_retries(
+            ["glab", "api", "user"], timeout=0.05, tries=1,
+            slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
+        )
+    assert seen_timeouts == []
+
+    # 3. Non-glab command receives the exact untouched timeout
+    out_other = proc.run_with_retries(
+        ["git", "status"], timeout=12.5, tries=1,
+        slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
+    )
+    assert out_other == "ok" and seen_timeouts == [12.5]
 
 
 def test_pool_eviction_ttl_oauth_bearer_connection_close_and_body_cap(tmp_path, monkeypatch):
