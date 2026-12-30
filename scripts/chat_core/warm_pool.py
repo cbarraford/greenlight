@@ -6,11 +6,15 @@ bootstrap and `--resume` session reload (~350-450 ms on Claude, ~1.2-4.2 s on Ag
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+import codecs
 import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -44,6 +48,53 @@ _KEY_SKIP_ENV = _CHILD_STRIP_ENV | frozenset({
 def request_path(chat_dir: str) -> str:
     """Return the per-turn request file path read by `greenlight.create_refused`."""
     return os.path.join(os.path.abspath(chat_dir), ".warm_request")
+
+
+def drain_stderr(
+    stream: Any,
+    buf: list[str],
+    *,
+    limit: int = 65536,
+    abort_re: re.Pattern[str] | None = None,
+    on_abort: Callable[[], None] | None = None,
+) -> None:
+    """Drain `stream` in available chunks (without waiting for LF or EOF) and trigger `on_abort` on `abort_re`."""
+    if not stream:
+        return
+    total = 0
+    aborted = False
+    tail = ""
+
+    def _consume(chunk: str) -> None:
+        nonlocal total, aborted, tail
+        if not chunk:
+            return
+        if total < limit:
+            buf.append(chunk[:limit - total])
+        total += len(chunk)
+        if abort_re is not None and not aborted:
+            window = tail + chunk
+            if m := abort_re.search(window):
+                aborted = True
+                if total > limit:
+                    buf.append(f"\n{m.group(0)}")
+                if on_abort is not None:
+                    on_abort()
+            tail = window[-256:]
+
+    raw = getattr(stream, "buffer", None)
+    try:
+        if raw is not None:
+            read_bytes = getattr(raw, "read1", None) or raw.read
+            dec = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True)
+            while data := read_bytes(4096):
+                _consume(dec.decode(data))
+            _consume(dec.decode(b"", final=True))
+        else:
+            while chunk := stream.read(4096):
+                _consume(chunk)
+    except (OSError, ValueError):
+        pass
 
 
 def _private_tmp_sock_dir() -> str:
@@ -193,17 +244,15 @@ class _WarmWorker:
                         s.close()
         self._clear_request()
 
-    def _drain_stderr(self, p: subprocess.Popen[str], buf: list[str]) -> None:
-        if not p.stderr:
-            return
-        total = 0
-        try:
-            while chunk := p.stderr.read(4096):
-                if total < 16384:
-                    buf.append(chunk[:16384 - total])
-                    total += len(chunk)
-        except (OSError, ValueError):
-            pass
+    def _drain_stderr(
+        self, p: subprocess.Popen[str], buf: list[str], abort_re: re.Pattern[str] | None = None,
+    ) -> None:
+        def _abort() -> None:
+            if p.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(p.pid, signal.SIGKILL)
+
+        drain_stderr(p.stderr, buf, limit=16384, abort_re=abort_re, on_abort=_abort if abort_re is not None else None)
 
     def stdout_fd(self) -> int | None:
         p = self.proc
@@ -262,6 +311,7 @@ class _WarmWorker:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 bufsize=1,
                 cwd=str(req.get("cwd") or self.chat_dir),
@@ -270,8 +320,12 @@ class _WarmWorker:
             )
         except OSError:
             return False
+        abort_re: re.Pattern[str] | None = None
+        if isinstance(raw_re := req.get("abort_stderr_re"), str) and raw_re:
+            with contextlib.suppress(re.error):
+                abort_re = re.compile(raw_re, re.I)
         buf: list[str] = []
-        t = threading.Thread(target=self._drain_stderr, args=(p, buf), daemon=True)
+        t = threading.Thread(target=self._drain_stderr, args=(p, buf, abort_re), daemon=True)
         t.start()
         self.proc, self.key, self.engine, self.sid, self.stderr_tail, self._stderr_thread = (
             p, key, engine, want_sid if isinstance(want_sid, str) else None, buf, t,
@@ -447,9 +501,18 @@ class _WarmWorker:
             self._write_request(str(req.get("request") or ""))
             if req.get("emit_pid"):
                 conn.sendall((json.dumps({"_warm_pid": p.pid}) + "\n").encode("utf-8"))
+        except OSError:
+            self.kill_child()
+            return
+        try:
             p.stdin.write(payload)
             p.stdin.flush()
         except OSError:
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.5)
+            if self.stderr_tail:
+                self._finish_eof(conn, p)
+                return
             self.kill_child()
             with contextlib.suppress(OSError):
                 conn.sendall(b'{"_warm_err":"stdin_closed"}\n')
@@ -660,6 +723,7 @@ def start_warm_turn(
     sid: str | None = None,
     env: dict[str, str] | None = None,
     emit_pid: bool = False,
+    abort_stderr_pattern: str | None = None,
 ) -> WarmStreamProc | None:
     """Submit a turn to the warm worker; returns None to fall back to cold Popen."""
     if engine not in WARM_ENGINES or not enabled():
@@ -682,6 +746,7 @@ def start_warm_turn(
         "payload": payload,
         "request": request_text,
         "emit_pid": emit_pid,
+        **({"abort_stderr_re": abort_stderr_pattern} if abort_stderr_pattern else {}),
     }
     try:
         s.settimeout(None)

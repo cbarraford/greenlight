@@ -3706,6 +3706,39 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
         slow.stop()
     }
 
+    do {  // a paused pane's output waits in the terminal, and all of it comes after; letting go of a paused one doesn't crash
+        let p = Pty(), stopped = Pty()
+        var got = Data(), code: Int32?
+        p.onOutput = { got.append($0) }; p.onExit = { code = $0 }
+        func pump(_ secs: Double, until done: () -> Bool) { let end = Date() + secs; while !done(), Date() < end { RunLoop.main.run(until: Date() + 0.02) } }
+        p.start(cols: 80, rows: 24, cmd: "stty raw && echo READY && read x; head -c 300000 /dev/zero | tr '\\0' z")
+        pump(10) { String(decoding: got, as: UTF8.self).contains("READY") }
+        p.pause(true); p.write("\n")
+        pump(0.5) { false }
+        let held = got.filter { $0 == 0x7A }.count
+        p.pause(false)
+        pump(10) { code != nil }
+        check("pty: a paused pane sends nothing, and all of it once it goes on", held == 0 && got.filter { $0 == 0x7A }.count == 300_000 && code == 0)
+        stopped.start(cols: 80, rows: 24, cmd: "sleep 30"); stopped.pause(true); stopped.stop()
+        var droppedOut = Data()
+        var dropped: Pty? = Pty(); dropped?.onOutput = { droppedOut.append($0) }
+        dropped?.start(cols: 80, rows: 24, cmd: "echo READY; exec cat")
+        pump(5) { String(decoding: droppedOut, as: UTF8.self).contains("READY") }
+        let droppedPid = dropped?.pid ?? 0
+        dropped?.pause(true); dropped = nil
+        // Dropping a paused Pty cancels its read source and closes master, so `cat` gets EOF/EIO and exits.
+        var reaped = false, st: Int32 = 0
+        if droppedPid > 0 {
+            pump(3) {
+                let r = waitpid(droppedPid, &st, WNOHANG)
+                if r == droppedPid || (r < 0 && errno == ECHILD) { reaped = true }
+                return reaped
+            }
+            if !reaped { kill(droppedPid, SIGKILL); _ = waitpid(droppedPid, &st, 0) }
+        }
+        check("pty: dropping a paused pane cancels its read source and closes master", dropped == nil && droppedPid > 0 && reaped)
+    }
+
     // 14. Fast terminal tab launch: direct Pty exec, SshMux socket/args, and paneLaunch (no outer login shells)
     do {
         let env = Pty.ptyEnv()

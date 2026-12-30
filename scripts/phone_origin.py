@@ -78,6 +78,8 @@ _TILDE = re.compile(rf"({QUOTED.pattern})|(^|[ \t;|&])~/")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 _GREP_LINKS = re.compile(r"--de|--di|-[^-]*[RSd]")
 _GREP_RECURSIVE = re.compile(r"--rec|-[^-]*r")
+_GREP_FILE_FLAG = re.compile(r"-[^-e]*f|--(?:file?(?:=|$)|exclude-f)")
+_DU_FILE_FLAG = re.compile(r"-[^-]*X|--exclude-")
 _FILE_LIST_FLAG = re.compile(r"--files(?:0|-from)")
 _FILE_LIST_PREFIXES = {
     "sort": ("--fil", "--files0-from"),  # --fi is ambiguous with --field-separator
@@ -281,30 +283,85 @@ def _plain_segments(text: str) -> tuple[list[tuple[list[str], bool]], list[str]]
     return chief_perms._segments_with_ops(norm)
 
 
+def _may_consume_dashes(head: str, prev: str) -> bool:
+    """Whether `prev` immediately before `--` could consume `--` as its own option-argument."""
+    if not prev.startswith("-") or prev == "-" or "=" in prev:
+        return False
+    return head != "cat" and not (head in GREPS and GREP_BARE.fullmatch(prev))
+
+
+def _split_plain_args(head: str, rest: list[str]) -> tuple[list[str], list[str]] | None:
+    """Split argv after the command into option flags (before `--`) and positional arguments (including anything after `--`).
+    Returns None (fail closed) when `--` could be consumed as an option-argument and another flag-like token follows."""
+    has_dd = "--" in rest
+    if has_dd:
+        i = rest.index("--")
+        before, after = rest[:i], rest[i + 1:]
+    else:
+        before, after = rest, []
+    if head in GREPS:  # "-A 3" is "-A3" (only before `--`)
+        before = [a + nxt if re.fullmatch("-[ABCm]", a) and nxt.isdecimal() else a
+                  for prev, a, nxt in zip(["", *before], before, [*before[1:], ""], strict=False)
+                  if not (a.isdecimal() and re.fullmatch("-[ABCm]", prev))]
+    if has_dd and before and any(a.startswith("-") and a != "-" for a in after) and _may_consume_dashes(head, before[-1]):
+        return None
+    flags = [a for a in before if a.startswith("-") and a != "-"]
+    pos = [a for a in before if not a.startswith("-") or a == "-"] + after
+    return flags, pos
+
+
+def _grep_operands(flags: list[str], pos: list[str]) -> tuple[bool, list[str], bool]:
+    """For grep-family commands: `(bare, file_pos, searches_cwd)` after dropping the pattern when flags are all bare."""
+    bare = all(GREP_BARE.fullmatch(a) for a in flags)
+    recursive = any(_GREP_RECURSIVE.match(a) for a in flags)
+    file_pos = pos[1:] if pos and bare else list(pos)
+    return bare, file_pos, recursive and (not file_pos or not bare)
+
+
+def _word_touches_secret(cmd_name: str, word: str, cwd: str, limits: _WalkLimits | None) -> bool:
+    """Whether `word` (or any attached flag value inside it) names or walks into a state-folder secret."""
+    if limits is not None and limits.expired():
+        return True
+    paths = _word_paths(word)
+    if paths is None:
+        return True
+    for name in paths:
+        real = os.path.realpath(os.path.join(cwd, name))
+        if secret(real) or cmd_name not in ("ls", "du", "stat") and _has_secret(real, limits=limits):
+            return True
+    return False
+
+
+def _flag_has_secret(head: str, flags: list[str], cwd: str, limits: _WalkLimits | None) -> bool:
+    """Whether any flag carries a path traversal, overlong cluster, or attached/inline secret path."""
+    return any("/" in a or ".." in a or _word_touches_secret(head, a, cwd, limits) for a in flags)
+
+
 def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None = None,
               limits: _WalkLimits | None = None) -> bool:
     """A command that only prints. The files it names must be ones Chief may read."""
     head, rest = argv[0], argv[1:]
     if head in NO_FILES:
         return True
-    if head in GREPS:  # "-A 3" is "-A3"
-        rest = [a + after if re.fullmatch("-[ABCm]", a) and after.isdecimal() else a for before, a, after in zip(["", *rest], rest, [*rest[1:], ""], strict=False)
-                if not (a.isdecimal() and re.fullmatch("-[ABCm]", before))]
-    flags = [a for a in rest if a.startswith("-") and a != "-"]
+    split = _split_plain_args(head, rest)
+    if split is None:
+        return False
+    flags, pos = split
     if any(_is_file_list_flag(head, a) for a in flags):
         return False
-    if head not in ("cut", "column") and any("/" in a or ".." in a for a in flags):  # grep -f/a/file, wc --files0-from=/a/file
+    if head == "du" and any(_DU_FILE_FLAG.match(a) for a in flags):
         return False
-    files = [a for a in rest if a not in flags and a != "-"]
+    if head not in ("cut", "column") and _flag_has_secret(head, flags, cwd, limits):
+        return False
     if head in GREPS:
-        if any(_GREP_LINKS.match(a) for a in flags):  # follows links out of the folder it searches
+        if any(_GREP_LINKS.match(a) or _GREP_FILE_FLAG.match(a) for a in flags):  # follows links or reads patterns from a file
             return False
-        bare = all(GREP_BARE.fullmatch(a) for a in flags)
-        recursive = any(_GREP_RECURSIVE.match(a) for a in flags)
-        if files and bare:
-            files = files[1:]  # what it looks for. With any other flag that could be a file, so it's checked as one
-        if recursive and (not files or not bare):
+        _, file_pos, searches_cwd = _grep_operands(flags, pos)
+        files = [a for a in file_pos if a != "-"]
+        if searches_cwd:
             files.append(cwd)
+    else:
+        files = [a for a in pos if a != "-"]
     return all(
         ".." not in a.split("/") and readable(os.path.join(cwd, a), deep=head in GREPS, perms=perms, limits=limits)
         for a in files
@@ -399,6 +456,24 @@ def _cd_unsafe(parts: list[tuple[list[str], bool]], ops: list[str]) -> bool:
     return len(parts) > 1 and (parts[0][0][0] != "cd" or ops[0] != "&&" or any(op in (";", "||") for op in ops))
 
 
+def _may_tell_words(argv: list[str], cmd_name: str) -> list[str] | None:
+    """Words of `argv` that could name or walk a filesystem path; None means ambiguous `--` (fail closed)."""
+    if forge_read(argv) or cmd_name in NO_FILES:
+        return []
+    if cmd_name in ("cut", "column"):
+        split = _split_plain_args(cmd_name, argv[1:])
+        return None if split is None else split[1]
+    if cmd_name in GREPS:
+        split = _split_plain_args(cmd_name, argv[1:])
+        if split is None:
+            return None
+        flags, pos = split
+        bare, file_pos, searches_cwd = _grep_operands(flags, pos)
+        base = [*flags, *file_pos] if bare else list(argv[1:])
+        return [*base, *(["."] if searches_cwd else [])]
+    return [*argv[1:], *(["."] if cmd_name == "rg" else [])]
+
+
 def may_tell(cmd: object, cwd: str, *, limits: _WalkLimits | None = None) -> bool:
     """Whether a command could print a secret from the state folder. Claude runs what only reads without asking, and its rules see a file's
     name but not a search of the folder it's in. One we can't read plainly might."""
@@ -421,15 +496,9 @@ def may_tell(cmd: object, cwd: str, *, limits: _WalkLimits | None = None) -> boo
             return True  # env assignments, shell keywords, wrappers and stdin-built commands can hide what is read
         if any(_is_file_list_flag(cmd_name, a) for a in argv[1:]) or _follows_links(cmd_name, argv[1:], cwd):
             return True  # file-list indirection and link-following can reach secrets from any workspace
-        here_too = cmd_name == "rg" or cmd_name in GREPS and any(_GREP_RECURSIVE.match(a) for a in argv[1:])
-        for word in (*argv[1:], *(["."] if here_too else [])):
-            paths = _word_paths(word)
-            if paths is None or lim.expired():
-                return True
-            for name in paths:
-                real = os.path.realpath(os.path.join(cwd, name))
-                if secret(real) or cmd_name not in ("ls", "du", "stat", "echo") and _has_secret(real, limits=lim):
-                    return True
+        words = _may_tell_words(argv, cmd_name)
+        if words is None or any(_word_touches_secret(cmd_name, word, cwd, lim) for word in words):
+            return True
         if argv[0] == "cd":
             cwd = os.path.realpath(os.path.join(cwd, argv[1]))
     return False

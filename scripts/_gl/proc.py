@@ -19,6 +19,7 @@ from typing import Any
 
 from . import config_store, paths
 from . import forge_limit
+from . import glab_http
 from .telemetry_gen import ERROR_CLASSES
 
 TRANSIENT_RE = re.compile(
@@ -91,13 +92,16 @@ def cmd_error(
     msg_class: str | None = None,
     rc: int | None = None,
     err: str = "",
+    host: str | None = None,
 ) -> RuntimeError:
-    """RuntimeError carrying tool metadata (`_gl_tool`, `_gl_class`, `_gl_rc`, `_gl_err`)."""
+    """RuntimeError carrying tool metadata (`_gl_tool`, `_gl_class`, `_gl_rc`, `_gl_err`, optional `_gl_host`)."""
     exc = RuntimeError(msg)
     exc._gl_tool = tool  # type: ignore[attr-defined]
     exc._gl_class = msg_class  # type: ignore[attr-defined]
     exc._gl_rc = rc  # type: ignore[attr-defined]
     exc._gl_err = err  # type: ignore[attr-defined]
+    if host:
+        exc._gl_host = host  # type: ignore[attr-defined]
     return exc
 
 
@@ -256,9 +260,7 @@ def _raise_if_held(cmd: Sequence[str], tool: str, span_d: dict[str, Any]) -> Non
     if hold := forge_limit.held(host):
         err = f"API rate limit exceeded for this account until {forge_limit.clock(hold['reset'])} (not sent)"
         span_d.update(tries=0, held=True, msg_class="rate_limit")
-        failure = cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err)
-        failure._gl_host = host  # type: ignore[attr-defined]
-        raise failure
+        raise cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err, host=host)
 
 
 def run_with_retries(
@@ -273,6 +275,7 @@ def run_with_retries(
     slot_cm: Callable[..., Any] | None = None,
     retry_wait_fn: Callable[[int, str, bool], float] | None = None,
     classify_exc: Callable[[BaseException], str] | None = None,
+    host_fn: Callable[[Sequence[str], str], str | None] | None = None,
     limit_tries: int = RATE_LIMIT_TRIES,
 ) -> str:
     """Run one command with retries, rate-limit backoff, and forge concurrency slots."""
@@ -291,20 +294,34 @@ def run_with_retries(
         span_d.pop("rc", None)
         span_d.pop("msg_class", None)
         span_d.pop("http_status", None)
+        span_d.pop("via", None)
         try:
             with acquire_slot(tool, wait=slot_wait):
                 _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
-                argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
-                p = subprocess.run(
-                    argv,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout,
-                    cwd=cwd,
-                    pass_fds=tuple(pass_fds or ()),
-                )
+                p = None
+                attempted_http = tool == "glab" and cwd is None and not pass_fds
+                try_t0 = time.monotonic() if attempted_http else 0.0
+                if attempted_http:
+                    p = glab_http.try_request(cmd, timeout=timeout, resolve_argv=resolve_argv)
+                if p is not None:
+                    span_d["via"] = "http"
+                else:
+                    rem_timeout = timeout
+                    if attempted_http and timeout is not None:
+                        rem_timeout = timeout - (time.monotonic() - try_t0)
+                        if rem_timeout <= 0:
+                            raise subprocess.TimeoutExpired(list(cmd), timeout)
+                    argv = resolve_argv(cmd) if resolve_argv is not None else list(cmd)
+                    p = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=rem_timeout,
+                        cwd=cwd,
+                        pass_fds=tuple(pass_fds or ()),
+                    )
         except SlotBusy as e:
             busy += 1
             span_d["slot_busy"] = busy
@@ -335,6 +352,7 @@ def run_with_retries(
             msg_class=cls,
             rc=p.returncode,
             err=err[:2000],
+            host=host_fn(cmd, tool) if host_fn is not None else None,
         )
         if tool in FORGE_TOOLS and is_rate_limited(err):
             limited += 1

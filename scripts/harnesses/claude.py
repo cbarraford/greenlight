@@ -26,6 +26,18 @@ SETUP_TEXT = "Claude Code's first-time setup isn't finished: answer its question
 _SETUP_BANNER_RE = re.compile(r"Welcome to Claude Code v\d")
 _SETUP_RE = re.compile(r"\s*(?:Choose the text style that looks best|Select login method:|Paste code here if prompted|Security notes:"
                        r"|Use Claude Code's terminal setup\?|\W*(?:Login successful\.\s*)?Press Enter to continue)", re.I)
+# In 30-37 row panes Claude draws its tall mascot and scrolls the banner off the top of the theme picker; short/narrow panes do too.
+_THEME_HEAD_RE = re.compile(r" {0,2}(?:Choose the text style that looks best\b|To change this later, run /theme$)", re.I)
+_THEME_OPT_RE = re.compile(r" {1,2}❯\s+\S")
+_THEME_FOOT_RE = re.compile(
+    r" {0,2}(?:↑/↓ to navigate · )?enter to continue · ctrl\+t to (?:disable|enable) highlighting$",
+    re.I,
+)
+_THEME_RULE_RE = re.compile(r" {1,2}╌{6,}$")
+_THEME_CLOSE_RE = re.compile(r" {1,2}3\s+\}$")
+_THEME_DIFF_RE = re.compile(r"(?: {1,2}2\s+| {3,4})([+-])(.*)$")
+_INDENT_0_2_RE = re.compile(r" {0,2}\S")
+_SESSION_EDGE = "❯›>⏺●•✦─╭"
 
 
 def project_folder(path: str) -> str:
@@ -57,14 +69,101 @@ _BASH_HEAD_RE = re.compile(r"\s*Bash command\s*", re.I)
 _NOT_YOU_RE = re.compile(r"\s*(?:<task-notification|<command-name>(?!/goal\b)|<local-command-|\Z)")
 
 
+def _joined(rows: Sequence[str], start: int, count: int) -> str:
+    return " ".join(r if i == 0 else r.lstrip() for i, r in enumerate(rows[start : start + count]))
+
+
+def _banner_end(rows: Sequence[str]) -> int:
+    """Last end-row index of Claude's 'Welcome to Claude Code v...' banner (allowing narrow wraps), or -1."""
+    end = -1
+    for i in range(len(rows)):
+        if rows[i][:1].isspace():
+            continue
+        for k in range(1, min(3, len(rows) - i) + 1):
+            if rows[i + k - 1][:1].isspace():
+                break
+            if _SETUP_BANNER_RE.match(_joined(rows, i, k)):
+                end = max(end, i + k - 1)
+                break
+    return end
+
+
+def _theme_foot_start(rows: Sequence[str]) -> int:
+    """Index where Claude's theme-picker footer begins at the bottom of `rows`, or -1."""
+    for k in range(1, min(5, len(rows)) + 1):
+        tail = rows[-k:]
+        if all(_INDENT_0_2_RE.match(r) for r in tail) and _THEME_FOOT_RE.match(_joined(tail, 0, k)):
+            return len(rows) - k
+    return -1
+
+
+def claude_theme_footer(lines: Sequence[object]) -> bool:
+    """Whether `lines` end with Claude Code's theme-picker footer (single source of truth for alt-screen checks)."""
+    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
+    return _theme_foot_start(rows) >= 0
+
+
+def _theme_head_end(rows: Sequence[str]) -> int:
+    """Last end-row index of a theme-picker heading in `rows` (allowing narrow-pane wraps), or -1."""
+    end = -1
+    for i in range(len(rows)):
+        if not _INDENT_0_2_RE.match(rows[i]):
+            continue
+        for k in range(1, min(4, len(rows) - i) + 1):
+            if not _INDENT_0_2_RE.match(rows[i + k - 1]):
+                break
+            if _THEME_HEAD_RE.match(_joined(rows, i, k)):
+                end = max(end, i + k - 1)
+                break
+    return end
+
+
+def _theme_preview(body: Sequence[str]) -> bool:
+    """True when `body` ends in Claude's theme preview diff (`Hello, World!` -> `Hello, Claude!`, `3  }`, `╌╌╌`)."""
+    if len(body) < 3 or not _THEME_RULE_RE.match(body[-1]) or not _THEME_CLOSE_RE.match(body[-2]):
+        return False
+    i = len(body) - 3
+    plus: list[str] = []
+    while i >= 0 and (m := _THEME_DIFF_RE.match(body[i])) and m[1] == "+":
+        plus.append(m[2])
+        i -= 1
+    if "".join("".join(reversed(plus)).split()) != 'console.log("Hello,Claude!");':
+        return False
+    minus: list[str] = []
+    while i >= 0 and (m := _THEME_DIFF_RE.match(body[i])) and m[1] == "-":
+        minus.append(m[2])
+        i -= 1
+    removed = "".join("".join(reversed(minus)).split())
+    return bool(removed) and removed.endswith('World!");') and 'console.log("Hello,World!");'.endswith(removed)
+
+
+def _theme_setup(rows: Sequence[str]) -> bool:
+    """Claude Code's first-run theme picker when the tall mascot (30–37 rows) or a short/narrow pane scrolls the banner off."""
+    if not rows or any(x[0] in _SESSION_EDGE for x in rows):
+        return False
+    foot = _theme_foot_start(rows)
+    if foot <= 0:
+        return False
+    body = rows[:foot]
+    head = _theme_head_end(body)
+    if head >= 0:
+        return any(_THEME_OPT_RE.match(x) for x in body[head + 1 :])
+    return _theme_preview(body)
+
+
 def claude_setup(lines: Sequence[object]) -> bool:
-    """Whether the screen is one of Claude Code's first-run setup screens: its banner, a known question, and no input box,
-    reply or rule at the left edge below them (a session that quotes these words has one).
-    ponytail: needs the banner on screen, so a pane too short to show it (under about 22 rows) isn't recognised."""
+    """Whether the screen is one of Claude Code's first-run setup screens: its banner and a known question with no input box,
+    reply or rule at the left edge below them (a session that quotes these words has one), or the first-run theme picker
+    when the tall mascot (30–37 rows) or a short/narrow pane pushes the banner (or heading/options) off the top."""
     rows = [t for x in lines if (t := plain(str(x)).rstrip())]
     top = max((i for i, x in enumerate(rows) if _SETUP_BANNER_RE.match(x)), default=-1)
-    under = rows[top + 1:]
-    return top >= 0 and any(_SETUP_RE.match(x) for x in under) and not any(x[0] in "❯›>⏺●─╭" for x in under)
+    if top >= 0:
+        under = rows[top + 1 :]
+        return not any(x[0] in _SESSION_EDGE for x in under) and (
+            any(_SETUP_RE.match(x) for x in under) or _theme_setup(under)
+        )
+    wtop = _banner_end(rows)
+    return _theme_setup(rows[wtop + 1 :] if wtop >= 0 else rows)
 
 
 def claude_prompted(d: dict[str, Any]) -> bool:

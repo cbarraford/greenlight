@@ -5314,12 +5314,21 @@ test("the standby follows the focused session within a workspace, including spli
   };
   await page.evaluate(() => newTab("@local"));
   const first = await hint();
+  assert.match(first.nextSession || "", /^mc-/, "focusWs carries pre-assigned nextSession");
   await page.click("#newtab");
   const second = await hint();
   assert.equal(second.ws, first.ws);
+  assert.equal(second.session, first.nextSession, "new plain tab claims the pre-announced nextSession");
   assert.notEqual(second.session, first.session);
+  assert.match(second.nextSession || "", /^mc-/);
+  assert.notEqual(second.nextSession, first.nextSession, "nextSession rotates after being claimed");
+  const openMsgs = await posts(page, "open");
+  const secondOpen = openMsgs.find(m => m.session === second.session);
+  assert.equal(secondOpen?.nextSession, second.nextSession, "open message carries rotated nextSession for replenishment");
   await page.evaluate(() => split(cur.focus, false));
-  assert.notEqual((await hint()).session, second.session);
+  const splitHint = await hint();
+  assert.equal(splitHint.session, second.nextSession, "split pane claims the pre-announced nextSession");
+  assert.notEqual(splitHint.session, second.session);
   await page.evaluate(() => focusPane(cur._panes[0]));
   assert.equal((await hint()).session, second.session);
   await page.evaluate(() => { __posts.length = 0; cur.focus.t.input("cd ..\r", true) });
@@ -5331,6 +5340,11 @@ test("the standby follows the focused session within a workspace, including spli
   const moved = await hint();
   assert.equal(moved.ws, "@local");
   assert.ok(!JSON.stringify(moved).includes("/untrusted"), "tmux resolves the folder from the session");
+  await page.evaluate(() => newTab("@local", "echo " + "x".repeat(1020)));
+  const runOpen = (await posts(page, "open")).at(-1);
+  assert.ok(runOpen?.run && runOpen.run.length > 1000, "long command sets open.run");
+  assert.notEqual(runOpen?.session, splitHint.nextSession, "run command does not consume nextSession");
+  assert.equal(runOpen?.nextSession, splitHint.nextSession, "run command preserves nextSession for next plain tab");
 });
 
 test("show() debounces focusWs hints and avoids standby thrash on synchronous background tab bounce", async page => {
@@ -5344,6 +5358,33 @@ test("show() debounces focusWs hints and avoids standby thrash on synchronous ba
   assert.equal(countAfter, countBefore, "synchronous A -> B -> A bounce must not thrash focusWs");
   await page.evaluate(() => { newTab("/w/sidebar") });
   await page.waitForFunction(() => window.__posts.filter(m => m.cmd === "focusWs").pop()?.ws === "/w/sidebar", null, {timeout: 2000});
+});
+
+test("narrow pane controls fit beside the sidebar and App Preview", async page => {
+  await page.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 61), {once: true})) });
+  await page.setViewportSize({width: 801, height: 520});
+  await page.evaluate(() => window.__rz);
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#tools [aria-label='Split right']");
+  await page.click("#pvbtn");
+  assert.ok(await page.isVisible("#side") && await page.isVisible("#preview"));
+  const panes = page.locator(".root:not([hidden]) .pane");
+  assert.equal(await panes.count(), 3);
+  for (const pane of await panes.all()) {
+    await pane.hover();
+    const box = await pane.boundingBox();
+    for (const name of ["Split right", "Split down", "Close pane"]) {
+      const button = pane.getByRole("button", {name, exact: true});
+      const b = await button.boundingBox();
+      assert.ok(b && b.x >= box.x && b.x + b.width <= box.x + box.width, name + " clipped in " + box.width + "px");
+      await button.click({trial: true, timeout: 2000});
+    }
+  }
+  await panes.nth(1).hover();
+  await panes.nth(1).getByRole("button", {name: "Split down"}).click();
+  assert.equal(await panes.count(), 4);
+  await panes.nth(2).getByRole("button", {name: "Close pane"}).click();
+  assert.equal(await panes.count(), 3);
 });
 
 test("Basement Apple preview drawer opens via toolbar button and ⌘⇧I, runs actions, and renders screenshots", async page => {
@@ -5983,6 +6024,124 @@ test("OSC 8 hyperlinks and file:line paths show destination preview, require ⌘
   // HTTP/1.1 on row 2 is NOT matched as a file link
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
   assert.equal(await page.evaluate(() => $("lnk").hidden || $("lnkDest").textContent !== "HTTP/1.1"), true, "HTTP/1.1 not treated as file link");
+}, "?editor=Zed");
+
+test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output and reject unsafe file URIs", async page => {
+  await page.evaluate(() => openWs("/w/fix-login"));
+  const id = (await posts(page, "open")).pop().id;
+  // Direct unit checks on parseFileTarget for valid RFC 8089 hostnames and unsafe inputs
+  const parsed = await page.evaluate(() => ({
+    localEmpty: parseFileTarget("file:///srv/gl/README.md"),
+    localhost: parseFileTarget("file://localhost/srv/gl/README.md"),
+    hostname: parseFileTarget("file://workbox.local/srv/gl/README.md"),
+    shortHost: parseFileTarget("file://devbox/srv/gl/my%20file.py:42:5"),
+    encodedHash: parseFileTarget("file://workbox.local/srv/gl/fix-%231.md"),
+    encodedColon: parseFileTarget("file://devbox/srv/report%3A42"),
+    encodedParen: parseFileTarget("file://devbox/srv/report%29"),
+    proseDot: parseFileTarget("file://workbox.local/srv/gl/README.md.", true),
+    proseLineDot: parseFileTarget("file://workbox.local/srv/gl/foo.py:42:5.", true),
+    fragment: parseFileTarget("file://workbox.local/srv/gl/README.md#L10"),
+    trailingDotHost: parseFileTarget("file://workbox.local./srv/gl/README.md"),
+    rejected: [
+      parseFileTarget("file://workbox.local/srv/gl/../etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/%2e%2e/etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/..:10"),
+      parseFileTarget("file://localhost/srv/gl/..", true),
+      parseFileTarget("file://localhost/srv/gl/..;", true),
+      parseFileTarget("file://localhost/srv/gl/..?", true),
+      parseFileTarget("file://localhost/srv/gl/...", true),
+      parseFileTarget("file://localhost/srv/gl/%2e.", true),
+      parseFileTarget("file://localhost/srv/gl/..:10.", true),
+      parseFileTarget("file://workbox.local/srv/gl/foo%00bar"),
+      parseFileTarget("file://workbox.local/srv/gl/foo%0abar"),
+      parseFileTarget("file://workbox.local/srv/gl/a%2fb"),
+      parseFileTarget("file://workbox.local/srv/gl/a%5cb"),
+      parseFileTarget("file:////server/share/file.txt"),
+      parseFileTarget("file://workbox.local\\srv\\gl\\README.md"),
+      parseFileTarget("file://workbox.local"),
+      parseFileTarget("file://acct@devbox/srv/gl/README.md"),
+      parseFileTarget("file://workbox.local:8080/srv/gl/README.md"),
+      parseFileTarget("file://a..b/srv/gl/README.md"),
+      parseFileTarget("file://_devbox/srv/gl/README.md"),
+      parseFileTarget("file://devbox_/srv/gl/README.md"),
+      parseFileTarget("file://256.0.0.1/srv/gl/README.md"),
+      parseFileTarget("file://bad host/srv/gl/README.md"),
+      parseFileTarget("smb://server/share/file.txt"),
+      parseFileTarget("javascript:alert(1)"),
+    ],
+  }));
+  assert.deepEqual(parsed.localEmpty, {path: "/srv/gl/README.md", line: null, col: null, uri: "file:///srv/gl/README.md"});
+  assert.deepEqual(parsed.localhost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://localhost/srv/gl/README.md"});
+  assert.deepEqual(parsed.hostname, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.shortHost, {path: "/srv/gl/my file.py", line: 42, col: 5, uri: "file://devbox/srv/gl/my%20file.py"});
+  assert.deepEqual(parsed.encodedHash, {path: "/srv/gl/fix-#1.md", line: null, col: null, uri: "file://workbox.local/srv/gl/fix-%231.md"});
+  assert.deepEqual(parsed.encodedColon, {path: "/srv/report:42", line: null, col: null, uri: "file://devbox/srv/report%3A42"});
+  assert.deepEqual(parsed.encodedParen, {path: "/srv/report)", line: null, col: null, uri: "file://devbox/srv/report)"});
+  assert.deepEqual(parsed.proseDot, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.proseLineDot, {path: "/srv/gl/foo.py", line: 42, col: 5, uri: "file://workbox.local/srv/gl/foo.py"});
+  assert.deepEqual(parsed.fragment, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.trailingDotHost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local./srv/gl/README.md"});
+  assert.equal(parsed.rejected.every(v => v === null), true, "all malformed/unsafe file URIs rejected");
+  // End-to-end OSC 8 rendering, hover preview, ⌘-click, and Open button for file://<hostname>/path
+  const seq = [
+    `\x1b]8;;file://workbox.local/srv/gl/README.md\x07README.md\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/gl/my%20file.py:42:5\x07my file.py\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%3A42\x07report:42\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%29\x07report)\x1b]8;;\x07`,
+    `\x1b]8;;file://other.example/srv/gl/config.json\x07foreign\x1b]8;;\x07`,
+    `\x1b]8;;file://workbox.local/srv/gl/%2e%2e/etc/passwd\x07badlink\x1b]8;;\x07`,
+    `\x1b]8;;file:////server/share/secret.txt\x07unclink\x1b]8;;\x07`,
+    `file://localhost/srv/gl/..`,
+  ].join("\r\n") + "\r\n";
+  await page.evaluate(([id, s]) => term.feed(id, btoa(s)), [id, seq]);
+  await page.waitForTimeout(100);
+  const r = await page.$eval("#stage .root:not([hidden]) .pane canvas", c => c.getBoundingClientRect().toJSON());
+  const {cw, ch} = await page.evaluate(() => { const t = cur.focus.t; return {cw: t.renderer.charWidth, ch: t.renderer.charHeight} });
+  // Row 0: file://workbox.local/srv/gl/README.md — hover preview + ⌘-click preserves file://<host> URI for Swift validation
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 0.5); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "file://workbox.local/srv/gl/README.md");
+  assert.match(await page.textContent("#lnkOpen"), /Open in Zed/);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 0.5);
+  await page.keyboard.up("Meta");
+  let opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://workbox.local/srv/gl/README.md", line: undefined, col: undefined});
+  // Row 1: file://devbox/srv/gl/my%20file.py:42:5 — hover preview + Open button preserves host URI and passes line/col separately
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 1.5); await page.waitForTimeout(80);
+  assert.equal(await page.textContent("#lnkDest"), "file://devbox/srv/gl/my%20file.py:42:5");
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/gl/my%20file.py", line: 42, col: 5});
+  // Row 2 & Row 3: encoded colon and paren survive without bogus :line extraction or punctuation stripping
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report%3A42", line: undefined, col: undefined});
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 3.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report)", line: undefined, col: undefined});
+  // Row 4: foreign hostname is preserved across the bridge so TerminalBridge.parseOpenFileURI rejects it against paneHost
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 4.5); await page.waitForTimeout(80);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 4.5);
+  await page.keyboard.up("Meta");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://other.example/srv/gl/config.json", line: undefined, col: undefined});
+  // Row 5, Row 6, Row 7: unsafe OSC 8 and plain-text traversal file URIs must NOT register as links
+  const openCountBefore = (await posts(page, "openFile")).length;
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 5.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("etc/passwd")), true, "traversal OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 6.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("secret.txt")), true, "UNC OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 7.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("/srv/gl/..")), true, "plain-text terminal .. ignored");
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 5.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 6.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 7.5);
+  await page.keyboard.up("Meta");
+  assert.equal((await posts(page, "openFile")).length, openCountBefore, "unsafe OSC 8 and plain-text traversal links never emit openFile");
 }, "?editor=Zed");
 
 test("auto-reconnect: exit 255 backoff is not reset by ssh stderr, resets on TMUX_MARK, and term.networkUp() reconnects immediately", async page => {

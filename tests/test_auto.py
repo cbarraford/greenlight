@@ -1192,3 +1192,84 @@ def test_failed_orchestrator_runs_attention_check_and_superseded_phone_push_stay
     auto.execute("orch")
     phone_push.tick(phone_api._devices)
     assert len(sent) == 4 and sent[3][2]["closed"] == [q2]
+
+
+def test_rm_and_edit_disabled_resolve_auto_fail_ping(gl_home, monkeypatch, capsys):
+    import decisions
+
+    def run_cli(*args):
+        monkeypatch.setattr(sys, "argv", ["auto.py", *args])
+        auto.main()
+        return capsys.readouterr()
+
+    # 1. Failing automation removed -> resolves @auto-fail:<name> in pinged.json, decisions.jsonl, and outbox.jsonl
+    auto.save({"broken_rm": {"schedule": "*/30 * * * *", "prompt": "hi", "precheck": "echo fail >&2; exit 2", "enabled": True}})
+    auto.execute("broken_rm")
+    assert "@auto-fail:broken_rm" in auto.pinged()
+    open_rm = [r for r in decisions.load() if r.get("key") == "@auto-fail:broken_rm" and decisions.is_open(r)]
+    assert len(open_rm) == 1
+
+    run_cli("rm", "broken_rm")
+    assert "@auto-fail:broken_rm" not in auto.pinged()
+    recs_rm = [r for r in decisions.load() if r.get("key") == "@auto-fail:broken_rm"]
+    assert len(recs_rm) == 1 and recs_rm[0]["closed"] == "resolved: automation broken_rm removed"
+    outbox = [json.loads(line) for line in (gl_home / "outbox.jsonl").read_text().splitlines() if line.strip()]
+    assert any(e.get("resolve") == "@auto-fail:broken_rm" for e in outbox)
+
+    # 2. Failing automation edited without disabling -> keeps @auto-fail:<name> open
+    auto.save({"broken_off": {"schedule": "*/30 * * * *", "prompt": "hi", "precheck": "echo fail >&2; exit 2", "enabled": True}})
+    auto.execute("broken_off")
+    assert "@auto-fail:broken_off" in auto.pinged()
+    run_cli("edit", "broken_off", "--schedule", "0 * * * *")
+    assert "@auto-fail:broken_off" in auto.pinged()
+    assert any(r.get("key") == "@auto-fail:broken_off" and decisions.is_open(r) for r in decisions.load())
+
+    # 3. Failing automation disabled -> resolves @auto-fail:<name>
+    run_cli("edit", "broken_off", "--disabled")
+    assert "@auto-fail:broken_off" not in auto.pinged()
+    recs_off = [r for r in decisions.load() if r.get("key") == "@auto-fail:broken_off"]
+    assert len(recs_off) == 1 and recs_off[0]["closed"] == "resolved: automation broken_off disabled"
+    outbox = [json.loads(line) for line in (gl_home / "outbox.jsonl").read_text().splitlines() if line.strip()]
+    assert any(e.get("resolve") == "@auto-fail:broken_off" for e in outbox)
+
+
+def test_provider_validation_in_cli_and_faults(gl_home, monkeypatch, capsys):
+    def run_cli(*args):
+        monkeypatch.setattr(sys, "argv", ["auto.py", *args])
+        auto.main()
+        return capsys.readouterr()
+
+    # add rejects unknown provider and does not write automations.json
+    with pytest.raises(SystemExit, match="invalid provider 'bogus'"):
+        run_cli("add", "job1", "--schedule", "*/30 * * * *", "--prompt", "hi", "--provider", "bogus")
+    assert auto.load() == {}
+
+    with pytest.raises(SystemExit, match="invalid provider 'bogus'"):
+        run_cli("add", "orch1", "--schedule", "*/30 * * * *", "--orchestrator", "--provider", "bogus")
+    assert auto.load() == {}
+
+    # valid harness name and alias are accepted
+    run_cli("add", "job1", "--schedule", "*/30 * * * *", "--prompt", "hi", "--provider", "claude")
+    assert auto.load()["job1"]["provider"] == "claude"
+    run_cli("edit", "job1", "--provider", "antigravity")
+    assert auto.provider(auto.load()["job1"]) == "agy"
+
+    # edit rejects typo and leaves existing provider intact
+    before = auto.load()
+    with pytest.raises(SystemExit, match="invalid provider 'claud'"):
+        run_cli("edit", "job1", "--provider", "claud")
+    assert auto.load() == before
+
+    # clearing provider with empty string is allowed
+    run_cli("edit", "job1", "--provider", "")
+    assert auto.faults(auto.load()["job1"]) == []
+
+    # hand-edited bogus provider is flagged as a fault in faults(), list, and run
+    auto.save({"hand_bad": {"schedule": "*/30 * * * *", "prompt": "hi", "provider": "bogus", "enabled": True}})
+    assert auto.faults(auto.load()["hand_bad"]) == ["provider"]
+    assert "broken: check its provider" in run_cli("list").out
+    with pytest.raises(SystemExit, match="hand_bad is broken: check its provider"):
+        run_cli("run", "hand_bad")
+
+    # orchestrator entries ignore provider in faults()
+    assert auto.faults({"schedule": "*/30 * * * *", "kind": "orchestrator", "provider": "bogus"}) == []

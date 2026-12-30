@@ -27,14 +27,18 @@ def _mr(iid, state="merged", branch="b", sha=None, author=None):
     }
 
 
+_WORLD_ME_DEFAULT = object()
+
+
 class World:
     """A fake GitLab project plus fake git worktrees. Every git/glab call cleanup.py makes goes through run()."""
 
-    def __init__(self, mrs=(), approvals=None, versions=None, cant=()):
+    def __init__(self, mrs=(), approvals=None, versions=None, cant=(), me=_WORLD_ME_DEFAULT):
         self.mrs = {m["iid"]: m for m in mrs}
         self.approvals = approvals or {}  # iid -> [username]
         self.versions = versions or {}  # iid -> [head sha], newest first
         self.cant = set(cant)  # iids GitLab won't let me approve
+        self.me = cleanup.ME if me is _WORLD_ME_DEFAULT else me
         self.trees = {}  # path -> {merge, tip, dirty, unpushed, ancestors}
         self.calls = []
 
@@ -48,14 +52,17 @@ class World:
             return subprocess.CompletedProcess(cmd, rc, out if isinstance(out, str) else json.dumps(out), "")
 
         if cmd[0] == "glab":
-            path = urllib.parse.urlparse(cmd[2])
+            endpoint = cmd[-1]
+            if endpoint == "user":
+                return ok({"username": self.me})
+            path = urllib.parse.urlparse(endpoint)
             parts = path.path.split("/")  # projects, pid, merge_requests[, iid[, approvals|versions]]
             if len(parts) == 3:
                 branch = urllib.parse.parse_qs(path.query)["source_branch"][0]
                 return ok(sorted((m for m in self.mrs.values() if m["source_branch"] == branch), key=lambda m: -m["iid"]))
             iid = int(parts[3])
             if iid not in self.mrs:
-                raise RuntimeError(f"glab api {cmd[2]}: 404 Not Found")
+                raise RuntimeError(f"glab api {endpoint}: 404 Not Found")
             if len(parts) == 4:
                 return ok(self.mrs[iid])
             if parts[4] == "approvals":
@@ -426,7 +433,7 @@ def test_post_merge_rejects_stale_and_ambiguous_done_rows(gl_home):
     assert _evaluate(world_reb, od, rp) == ("candidate", "MR !31 merged")
 
     # GitHub forge matching
-    gh_world = _gh_world([_gh_pr(31, "MERGED", "old-deploy", head_oid="h31")])
+    gh_world = _gh_world([_gh_pr(31, "MERGED", "old-deploy", head_oid="h31") | {"author": {"login": "gh-me"}}])
     gh_world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
     gh_rp = _gh_repo("acme/gizmos")
     write_last({"rows": [done_row]})  # gitlab row does not unlock github PR
@@ -1452,7 +1459,7 @@ def _gh_world(prs, timeline_pages=None, objects=None, commit_pages=None):
         if cmd[0] != "gh":
             return base_run(cmd, cwd=cwd, timeout=timeout, check=check)
         world.calls.append(cmd)
-        if cmd[:3] == ["gh", "api", "user"]:
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": "gh-me"}), "")
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = next(p for p in prs if str(p["number"]) == cmd[3])
@@ -1929,3 +1936,1259 @@ def test_branch_listing_spares_only_live_open_detail(gl_home, monkeypatch):
     assert len(calls) == 3 and calls[1].endswith("/1") and calls[2].endswith("/2/approvals")
     world.approvals[2] = [cleanup.ME]
     assert _repo().mrs("b", [2])[0]["state"] == "approved by me"
+
+
+def test_stacked_workspace_not_deleted_when_parent_pr_merges(gl_home, tmp_path, monkeypatch):
+    """A stacked branch cut from origin/<parent> (git autoSetupMerge sets branch.<child>.merge=refs/heads/<parent>)
+    must never be deleted when the parent PR merges, while a legitimately renamed branch still cleans up."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
+        "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def g(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    origin, main_wt, backup = tmp_path / "origin.git", tmp_path / "main", tmp_path / "backup.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, env=env)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(backup)], check=True, env=env)
+    subprocess.run(["git", "clone", "-q", str(origin), str(main_wt)], check=True, env=env, capture_output=True)
+    (main_wt / "base.txt").write_text("base\n")
+    g(main_wt, "add", "base.txt")
+    g(main_wt, "commit", "-q", "-m", "base")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "remote", "set-head", "origin", "main")
+    g(main_wt, "remote", "add", "backup", str(backup))
+
+    # Parent branch pushed to origin/parent-feat (PR #400)
+    parent_wt = tmp_path / "parent-feat"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-feat", str(parent_wt), "origin/main")
+    (parent_wt / "parent.txt").write_text("parent\n")
+    g(parent_wt, "add", "parent.txt")
+    g(parent_wt, "commit", "-q", "-m", "parent commit")
+    parent_sha = g(parent_wt, "rev-parse", "HEAD")
+    g(parent_wt, "push", "-q", "-u", "origin", "parent-feat")
+
+    # 1. Exact repro: stacked child worktree cut from origin/parent-feat, committed, pushed without -u
+    child_wt = tmp_path / "child-feat"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-feat", str(child_wt), "origin/parent-feat")
+    assert g(child_wt, "config", "branch.child-feat.merge") == "refs/heads/parent-feat"
+    (child_wt / "child.txt").write_text("child\n")
+    g(child_wt, "add", "child.txt")
+    g(child_wt, "commit", "-q", "-m", "child commit")
+    child_sha = g(child_wt, "rev-parse", "HEAD")
+    g(child_wt, "push", "-q", "origin", "child-feat")  # no -u: branch.child-feat.merge stays refs/heads/parent-feat
+    assert g(child_wt, "config", "branch.child-feat.merge") == "refs/heads/parent-feat"
+
+    # 2. Stacked child with commits NOT pushed to origin (only local or pushed to a separate backup remote)
+    child_local = tmp_path / "child-local"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-local", str(child_local), "origin/parent-feat")
+    (child_local / "local.txt").write_text("local\n")
+    g(child_local, "add", "local.txt")
+    g(child_local, "commit", "-q", "-m", "child local commit")
+
+    # 3. Fresh stacked child with 0 commits of its own yet, created before parent merges
+    child_fresh = tmp_path / "child-fresh"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-fresh", str(child_fresh), "origin/parent-feat")
+
+    # 4. Legitimate renamed local branch tracking its own remote PR branch
+    renamed_wt = tmp_path / "renamed-wt"
+    g(main_wt, "worktree", "add", "-q", "-b", "pushed-name", str(renamed_wt), "origin/main")
+    (renamed_wt / "renamed.txt").write_text("renamed\n")
+    g(renamed_wt, "add", "renamed.txt")
+    g(renamed_wt, "commit", "-q", "-m", "renamed work")
+    renamed_sha = g(renamed_wt, "rev-parse", "HEAD")
+    g(renamed_wt, "push", "-q", "-u", "origin", "pushed-name")
+    g(renamed_wt, "branch", "-m", "pushed-name", "local-name")
+    assert g(renamed_wt, "config", "branch.local-name.merge") == "refs/heads/pushed-name"
+
+    # Simulate parent-feat PR #400 merging onto main
+    g(main_wt, "merge", "-q", "--no-ff", "parent-feat", "-m", "Merge PR #400")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    # 5. Child cut from origin/parent-feat AFTER parent-feat PR #400 already merged
+    child_after = tmp_path / "child-after"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-after", str(child_after), "origin/parent-feat")
+
+    rp = _gh_repo()
+    rp.path = str(main_wt)
+    rp.remote = "origin"
+    rp.base = "origin/main"
+    rp.default = "main"
+
+    future_ms = int((time.time() + 3600) * 1000)
+    past_ms = 1_000  # 1970: guaranteed before branch creation
+    pr_by_branch: dict[str, list[dict]] = {}
+
+    def fake_mrs(branch, iids=()):
+        return list(pr_by_branch.get(branch, []))
+
+    rp.mrs = fake_mrs
+    rp.pushed_with = lambda m, tip: False
+    rp.commit_recoverable = lambda sha: False
+
+    parent_merged = {
+        "label": "#400", "iid": 400, "state": "merged", "sha": parent_sha, "source_branch": "parent-feat",
+        "title": "Parent PR", "web_url": "https://github.com/octo/app/pull/400",
+        "merged_at": future_ms, "ended_at": future_ms, "target": "main", "strangers": False,
+    }
+    child_open = {
+        "label": "#500", "iid": 500, "state": "open", "sha": child_sha, "source_branch": "child-feat",
+        "title": "Child PR", "web_url": "https://github.com/octo/app/pull/500",
+        "merged_at": None, "ended_at": None, "target": "main", "strangers": False,
+    }
+    renamed_merged = {
+        "label": "#600", "iid": 600, "state": "merged", "sha": renamed_sha, "source_branch": "pushed-name",
+        "title": "Renamed PR", "web_url": "https://github.com/octo/app/pull/600",
+        "merged_at": future_ms, "ended_at": future_ms, "target": "main", "strangers": False,
+    }
+
+    # Case 1a: parent merged, child has open PR #500 -> MUST keep as MR #500 is open
+    pr_by_branch.clear()
+    pr_by_branch.update({"parent-feat": [parent_merged], "child-feat": [child_open]})
+    assert cleanup.evaluate({"id": "c1", "path": str(child_wt), "branch": "refs/heads/child-feat"}, rp, set()) == (
+        "keep", "MR #500 is open",
+    )
+
+    # Case 1b: parent merged, child pushed to origin/child-feat with NO PR yet -> MUST keep (not candidate!)
+    pr_by_branch.pop("child-feat")
+    assert cleanup.evaluate({"id": "c1", "path": str(child_wt), "branch": "refs/heads/child-feat"}, rp, set()) == (
+        "keep", "no MR/PR, branch not merged",
+    )
+
+    # Case 2a: child with unpushed local commit (no origin/child-local, no PR) -> MUST keep (not skip/candidate for #400!)
+    assert cleanup.evaluate({"id": "c2", "path": str(child_local), "branch": "refs/heads/child-local"}, rp, set()) == (
+        "keep", "no MR/PR, branch not merged",
+    )
+
+    # Case 2b: child-local pushed to another remote (backup) so --not --remotes is empty, still no origin/child-local -> MUST keep!
+    g(child_local, "push", "-q", "backup", "child-local")
+    assert cleanup.evaluate({"id": "c2", "path": str(child_local), "branch": "refs/heads/child-local"}, rp, set()) == (
+        "keep", "no MR/PR, branch not merged",
+    )
+
+    # Case 3: fresh child with 0 commits of its own yet -> MUST keep when parent is merged (fresh) or approved-by-me
+    v_fresh = cleanup.evaluate({"id": "c3", "path": str(child_fresh), "branch": "refs/heads/child-fresh"}, rp, set())
+    assert v_fresh[0] == "keep" and "#400" not in v_fresh[1], v_fresh
+    pr_by_branch["parent-feat"] = [{**parent_merged, "state": "approved by me", "merged_at": None, "ended_at": None}]
+    v_appr = cleanup.evaluate({"id": "c3", "path": str(child_fresh), "branch": "refs/heads/child-fresh"}, rp, set())
+    assert v_appr[0] == "keep" and "#400" not in v_appr[1], v_appr
+
+    # Case 4: child created AFTER parent PR #400 ended (e.g. cut from release/parent branch) -> born_after rejects #400
+    pr_by_branch["parent-feat"] = [{**parent_merged, "merged_at": past_ms, "ended_at": past_ms}]
+    v_after = cleanup.evaluate({"id": "c5", "path": str(child_after), "branch": "refs/heads/child-after"}, rp, set())
+    assert v_after[0] == "keep" and "#400" not in v_after[1], v_after
+
+    # Case 5: child's OWN PR #500 later merges and origin/child-feat is pruned while branch.child-feat.merge still points to parent-feat
+    g(main_wt, "push", "-q", "origin", ":child-feat")
+    g(main_wt, "fetch", "-q", "--prune", "origin")
+    child_merged = {**child_open, "state": "merged", "merged_at": future_ms, "ended_at": future_ms}
+    pr_by_branch.update({"parent-feat": [parent_merged], "child-feat": [child_merged]})
+    assert cleanup.evaluate({"id": "c1", "path": str(child_wt), "branch": "refs/heads/child-feat"}, rp, set()) == (
+        "candidate", "MR #500 merged",
+    )
+
+    # Case 6: legitimate renamed local branch tracking its own remote PR branch still cleans up when merged and keeps when open
+    pr_by_branch["pushed-name"] = [renamed_merged]
+    assert cleanup.evaluate({"id": "r1", "path": str(renamed_wt), "branch": "refs/heads/local-name"}, rp, set()) == (
+        "candidate", "MR #600 merged",
+    )
+    pr_by_branch["pushed-name"] = [{**renamed_merged, "state": "open", "merged_at": None, "ended_at": None}]
+    assert cleanup.evaluate({"id": "r1", "path": str(renamed_wt), "branch": "refs/heads/local-name"}, rp, set()) == (
+        "keep", "MR #600 is open",
+    )
+
+
+def test_stacked_review_regressions_and_fork_clones(gl_home, tmp_path, monkeypatch):
+    """Covers review regressions: fresh pushed child, rebased 0-commit children (squash-merge & force-push),
+    missing reflogs, local-only remote='.', explicit iids alongside open upstream PR, squash-merged &
+    rebased-before-merge renamed branches, fork clones, mr_cache seeding, and prefetch of both branch names."""
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "octo")
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "tester",
+        "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "tester",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def g(cwd, *args):
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    origin, upstream, main_wt = tmp_path / "origin.git", tmp_path / "upstream.git", tmp_path / "main"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True, env=env)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(upstream)], check=True, env=env)
+    subprocess.run(["git", "clone", "-q", str(origin), str(main_wt)], check=True, env=env, capture_output=True)
+    (main_wt / "base.txt").write_text("base\n")
+    g(main_wt, "add", "base.txt")
+    g(main_wt, "commit", "-q", "-m", "base")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "remote", "set-head", "origin", "main")
+    g(main_wt, "remote", "add", "upstream", str(upstream))
+    g(main_wt, "push", "-q", "upstream", "main")
+
+    # Parent A (merge-commit merged) and Parent B (squash-merged) and Parent C (amended before merge)
+    parent_a = tmp_path / "parent-a"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-a", str(parent_a), "origin/main")
+    (parent_a / "a.txt").write_text("a\n")
+    g(parent_a, "add", "a.txt")
+    g(parent_a, "commit", "-q", "-m", "parent a")
+    parent_a_sha = g(parent_a, "rev-parse", "HEAD")
+    g(parent_a, "push", "-q", "-u", "origin", "parent-a")
+
+    parent_b = tmp_path / "parent-b"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-b", str(parent_b), "origin/main")
+    (parent_b / "b.txt").write_text("b\n")
+    g(parent_b, "add", "b.txt")
+    g(parent_b, "commit", "-q", "-m", "parent b")
+    parent_b_sha = g(parent_b, "rev-parse", "HEAD")
+    g(parent_b, "push", "-q", "-u", "origin", "parent-b")
+
+    parent_c = tmp_path / "parent-c"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-c", str(parent_c), "origin/main")
+    (parent_c / "c.txt").write_text("c1\n")
+    g(parent_c, "add", "c.txt")
+    g(parent_c, "commit", "-q", "-m", "parent c1")
+    g(parent_c, "push", "-q", "-u", "origin", "parent-c")
+
+    # 1. Fresh 0-commit stacked child pushed without -u before making its first commit
+    child_fp = tmp_path / "child-fresh-pushed"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-fresh-pushed", str(child_fp), "origin/parent-a")
+    g(child_fp, "push", "-q", "origin", "child-fresh-pushed")
+
+    # 2. Fresh 0-commit stacked child that will rebase onto origin/main after parent-b squash-merges
+    child_reb_main = tmp_path / "child-reb-main"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reb-main", str(child_reb_main), "origin/parent-b")
+
+    # 3. Fresh 0-commit stacked child that will rebase onto force-pushed origin/parent-c
+    child_reb_parent = tmp_path / "child-reb-parent"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reb-parent", str(child_reb_parent), "origin/parent-c")
+
+    # 4. Fresh 0-commit stacked child with missing/deleted reflog
+    child_noreflog = tmp_path / "child-noreflog"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-noreflog", str(child_noreflog), "origin/parent-a")
+    reflog_file = main_wt / ".git" / "logs" / "refs" / "heads" / "child-noreflog"
+    if reflog_file.exists():
+        reflog_file.unlink()
+
+    # 5. Local-only upstream tracking (branch.<local>.remote == ".")
+    child_dot = tmp_path / "child-dot"
+    g(main_wt, "worktree", "add", "-q", "--track", "-b", "child-dot", str(child_dot), "parent-a")
+    assert g(child_dot, "config", "branch.child-dot.remote") == "."
+    assert g(child_dot, "config", "branch.child-dot.merge") == "refs/heads/parent-a"
+
+    # 6. Legitimately renamed branch (squash-merged, and also tested with explicit closed iid + open upstream PR, and pushed_with)
+    ren_sq = tmp_path / "ren-sq"
+    g(main_wt, "worktree", "add", "-q", "-b", "pushed-sq", str(ren_sq), "origin/main")
+    (ren_sq / "sq.txt").write_text("sq\n")
+    g(ren_sq, "add", "sq.txt")
+    g(ren_sq, "commit", "-q", "-m", "squash work")
+    g(ren_sq, "push", "-q", "-u", "origin", "pushed-sq")
+    g(ren_sq, "branch", "-m", "pushed-sq", "local-sq")
+
+    # 7. Upstream-only org branch for fork-clone test (exists on refs/remotes/upstream/org-feat, NOT origin/org-feat)
+    org_wt = tmp_path / "org-wt"
+    g(main_wt, "worktree", "add", "-q", "-b", "org-feat", str(org_wt), "origin/parent-a")
+    g(org_wt, "push", "-q", "upstream", "org-feat")
+    g(main_wt, "fetch", "-q", "upstream")
+
+    # Merge parent-a (merge commit), squash-merge parent-b and pushed-sq, amend+force-push parent-c
+    g(main_wt, "merge", "-q", "--no-ff", "parent-a", "-m", "Merge parent-a")
+    g(main_wt, "merge", "-q", "--squash", "parent-b")
+    g(main_wt, "commit", "-q", "-m", "Squash parent-b")
+    g(main_wt, "merge", "-q", "--squash", "local-sq")
+    g(main_wt, "commit", "-q", "-m", "Squash local-sq")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    g(child_reb_main, "rebase", "-q", "origin/main")
+
+    g(parent_c, "commit", "-q", "--amend", "-m", "parent c2")
+    parent_c_sha = g(parent_c, "rev-parse", "HEAD")
+    g(parent_c, "push", "-q", "--force", "origin", "parent-c")
+    g(main_wt, "fetch", "-q", "origin")
+    g(child_reb_parent, "rebase", "-q", "origin/parent-c")
+
+    rp = _gh_repo()
+    rp.path, rp.remote, rp.base, rp.default, rp.head_repo = str(main_wt), "origin", "origin/main", "main", ""
+    future_ms = int((time.time() + 3600) * 1000)
+    pr_by_branch: dict[str, list[dict]] = {}
+    pr_by_iid: dict[int, dict] = {}
+
+    def fake_mrs(branch, iids=()):
+        out = {m["iid"]: m for m in pr_by_branch.get(branch, [])}
+        for iid in iids:
+            if iid in pr_by_iid:
+                out.setdefault(iid, pr_by_iid[iid])
+        return sorted(out.values(), key=lambda m: -m["iid"])
+
+    rp.mrs = fake_mrs
+    rp.pushed_with = lambda m, tip: False
+    rp.commit_recoverable = lambda sha: False
+
+    def _mk_pr(iid, branch, state, sha):
+        return {
+            "label": f"#{iid}", "iid": iid, "state": state, "sha": sha, "source_branch": branch,
+            "title": f"PR {iid}", "web_url": f"https://github.com/octo/app/pull/{iid}",
+            "merged_at": future_ms if state == "merged" else None,
+            "ended_at": future_ms if state in ("merged", "closed") else None,
+            "target": "main", "strangers": False,
+        }
+
+    pr_by_branch["parent-a"] = [_mk_pr(401, "parent-a", "merged", parent_a_sha)]
+    pr_by_branch["parent-b"] = [_mk_pr(402, "parent-b", "merged", parent_b_sha)]
+    pr_by_branch["parent-c"] = [_mk_pr(403, "parent-c", "merged", parent_c_sha)]
+
+    # 1. Fresh pushed stacked child (0 commits, pushed without -u): MUST stay kept by FRESH_HOURS (pushed_as_self=False)
+    assert cleanup._lookup_branch(str(child_fp), "child-fresh-pushed", rp) == ("child-fresh-pushed", False)
+    v_fp = cleanup.evaluate({"id": "fp", "path": str(child_fp), "branch": "refs/heads/child-fresh-pushed",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_fp[0] == "keep" and "fresh branch" in v_fp[1], v_fp
+
+    # 2. Fresh stacked child rebased onto origin/main after parent-b squash-merged: MUST NOT delete as MR #402 merged
+    v_rm = cleanup.evaluate({"id": "rm", "path": str(child_reb_main), "branch": "refs/heads/child-reb-main",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_rm[0] == "keep" and "#402" not in v_rm[1], v_rm
+
+    # 3. Fresh stacked child rebased onto force-pushed parent-c before parent-c merged: MUST NOT delete as MR #403 merged
+    v_rp = cleanup.evaluate({"id": "rp", "path": str(child_reb_parent), "branch": "refs/heads/child-reb-parent",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_rp[0] == "keep" and "#403" not in v_rp[1], v_rp
+
+    # 4. Missing reflog on fresh stacked child: fails closed -> MUST NOT delete as MR #401 merged
+    v_nr = cleanup.evaluate({"id": "nr", "path": str(child_noreflog), "branch": "refs/heads/child-noreflog",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_nr[0] == "keep" and "#401" not in v_nr[1], v_nr
+
+    # 5. Local-only upstream (remote="."): looked up by own branch name with pushed_as_self=False -> kept as fresh
+    assert cleanup._lookup_branch(str(child_dot), "child-dot", rp) == ("child-dot", False)
+    v_dot = cleanup.evaluate({"id": "dot", "path": str(child_dot), "branch": "refs/heads/child-dot",
+                              "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_dot[0] == "keep" and "#401" not in v_dot[1], v_dot
+
+    # 6a. Explicit closed linkedPR iid on renamed branch MUST NOT hide an open PR on its upstream branch!
+    pr_by_iid[100] = _mk_pr(100, "old-branch", "closed", "0" * 40)
+    pr_by_branch["pushed-sq"] = [_mk_pr(200, "pushed-sq", "open", "a" * 40)]
+    assert cleanup.evaluate(
+        {"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq", "linkedPR": 100}, rp, set(),
+    ) == ("keep", "MR #200 is open")
+
+    # 6b. Squash-merged renamed branch exercises _tip_in_finished_mrs's squash_landed path (strict_mr=True)
+    pr_by_branch["pushed-sq"] = [_mk_pr(601, "pushed-sq", "merged", "1" * 40)]
+    assert cleanup.evaluate({"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq"}, rp, set()) == (
+        "candidate", "MR #601 merged",
+    )
+
+    # 6c. Approved-by-me renamed branch exercises _pushed_head_safe path (strict_mr=True, bypassing squash_landed)
+    pr_by_branch["pushed-sq"] = [_mk_pr(602, "pushed-sq", "approved by me", "2" * 40)]
+    rp.pushed_with = lambda m, tip: m["iid"] == 602
+    rp.commit_recoverable = lambda sha: True
+    assert cleanup.evaluate({"id": "rsq", "path": str(ren_sq), "branch": "refs/heads/local-sq"}, rp, set()) == (
+        "candidate", "MR #602 approved by me",
+    )
+    rp.pushed_with = lambda m, tip: False
+    rp.commit_recoverable = lambda sha: False
+
+    # 7. Fork clone: refs/remotes/upstream/org-feat MUST NOT be treated as user's own remote ref on origin
+    fork_rp = _gh_repo()
+    fork_rp.path, fork_rp.remote, fork_rp.base, fork_rp.default, fork_rp.head_repo = (
+        str(main_wt), "upstream", "upstream/main", "main", "octo/app",
+    )
+    assert cleanup._lookup_branch(str(org_wt), "org-feat", fork_rp) == ("parent-a", False)
+
+    # 8. _seed_from_mr_cache: matches open PR when source_branch == branch != lookup, and doesn't hide branch on lookup-only miss
+    now = time.time()
+    tip_sq = g(ren_sq, "rev-parse", "HEAD")
+    cache_path = cleanup.greenlight.STATE / cleanup.greenlight.MR_CACHE
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({
+        "mrs": {
+            "github:octo/app#700": {
+                "at": now,
+                "mr": {"state": "opened", "source_branch": "local-sq", "sha": tip_sq,
+                       "target_branch": "main", "author": {"username": "octo"}},
+            },
+        },
+        "branches": {
+            "github:octo/app:pushed-sq": {"at": now, "iid": None, "sha": tip_sq},
+        },
+    }))
+    cleanup.clear_caches()
+    seeded_open = cleanup._seed_from_mr_cache(rp, str(ren_sq), "local-sq", "pushed-sq", [700], tip_sq, now)
+    assert seeded_open and seeded_open[0]["iid"] == 700
+    assert cleanup._seed_from_mr_cache(rp, str(ren_sq), "local-sq", "pushed-sq", [], tip_sq, now) is None
+
+    # 9. _prefetch sends both lookup and branch when lookup != branch
+    prefetched: list[str] = []
+    rp.prefetch = lambda names: prefetched.extend(names)
+    cleanup._prefetch([{"id": "rsq", "repoId": "r1", "path": str(ren_sq), "branch": "refs/heads/local-sq"}], {"r1": rp})
+    assert "pushed-sq" in prefetched and "local-sq" in prefetched
+
+    # 10. Stacked child cut from origin/parent at S1, parent pushes S2, main advances, child runs `git merge origin/main`
+    # (recording `Merge made`), then parent squash-merges onto main -> stacked_cut skips squash_landed -> MUST keep!
+    p_merge = tmp_path / "parent-merge"
+    g(main_wt, "worktree", "add", "-q", "-b", "parent-merge", str(p_merge), "origin/main")
+    (p_merge / "pm1.txt").write_text("s1\n")
+    g(p_merge, "add", "pm1.txt")
+    g(p_merge, "commit", "-q", "-m", "s1")
+    g(p_merge, "push", "-q", "-u", "origin", "parent-merge")
+
+    child_merge = tmp_path / "child-merge-main"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-merge-main", str(child_merge), "origin/parent-merge")
+
+    (p_merge / "pm2.txt").write_text("s2\n")
+    g(p_merge, "add", "pm2.txt")
+    g(p_merge, "commit", "-q", "-m", "s2")
+    p_merge_s2 = g(p_merge, "rev-parse", "HEAD")
+    g(p_merge, "push", "-q", "origin", "parent-merge")
+
+    (main_wt / "other.txt").write_text("other\n")
+    g(main_wt, "add", "other.txt")
+    g(main_wt, "commit", "-q", "-m", "main advances")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    g(child_merge, "merge", "-q", "--no-edit", "origin/main")  # reflog records "Merge made"
+
+    g(main_wt, "merge", "-q", "--squash", "parent-merge")
+    g(main_wt, "commit", "-q", "-m", "Squash parent-merge")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+
+    pr_by_branch["parent-merge"] = [_mk_pr(404, "parent-merge", "merged", p_merge_s2)]
+    v_cm = cleanup.evaluate({"id": "cm", "path": str(child_merge), "branch": "refs/heads/child-merge-main",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_cm[0] == "keep" and "#404" not in v_cm[1], v_cm
+
+    # 11. Stacked child commits WIP then runs `git reset --hard origin/parent` (0 commits after reset):
+    # pre-reset commit must NOT count as ownership -> MUST keep when parent merges!
+    child_reset0 = tmp_path / "child-reset-zero"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-reset-zero", str(child_reset0), "origin/parent-a")
+    (child_reset0 / "wip.txt").write_text("wip\n")
+    g(child_reset0, "add", "wip.txt")
+    g(child_reset0, "commit", "-q", "-m", "wip")
+    g(child_reset0, "reset", "-q", "--hard", "origin/parent-a")
+    v_r0 = cleanup.evaluate({"id": "r0", "path": str(child_reset0), "branch": "refs/heads/child-reset-zero",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_r0[0] == "keep" and "#401" not in v_r0[1], v_r0
+
+    # 12. Slash-named parent ending in a BASE_NAMES segment (`alice/dev`): child merges `origin/main` before parent
+    # squash-merges -> must still be treated as stacked_cut=True (NOT base!) -> MUST keep!
+    p_slash = tmp_path / "parent-alice-dev"
+    g(main_wt, "worktree", "add", "-q", "-b", "alice/dev", str(p_slash), "origin/main")
+    (p_slash / "ad1.txt").write_text("ad1\n")
+    g(p_slash, "add", "ad1.txt")
+    g(p_slash, "commit", "-q", "-m", "ad1")
+    g(p_slash, "push", "-q", "-u", "origin", "alice/dev")
+    child_slash = tmp_path / "child-alice-dev"
+    g(main_wt, "worktree", "add", "-q", "-b", "child-alice-dev", str(child_slash), "origin/alice/dev")
+    (p_slash / "ad2.txt").write_text("ad2\n")
+    g(p_slash, "add", "ad2.txt")
+    g(p_slash, "commit", "-q", "-m", "ad2")
+    p_slash_s2 = g(p_slash, "rev-parse", "HEAD")
+    g(p_slash, "push", "-q", "origin", "alice/dev")
+    (main_wt / "other2.txt").write_text("other2\n")
+    g(main_wt, "add", "other2.txt")
+    g(main_wt, "commit", "-q", "-m", "main advances 2")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+    g(child_slash, "merge", "-q", "--no-edit", "origin/main")
+    g(main_wt, "merge", "-q", "--squash", "alice/dev")
+    g(main_wt, "commit", "-q", "-m", "Squash alice/dev")
+    g(main_wt, "push", "-q", "origin", "main")
+    g(main_wt, "fetch", "-q", "origin")
+    pr_by_branch["alice/dev"] = [_mk_pr(405, "alice/dev", "merged", p_slash_s2)]
+    v_sl = cleanup.evaluate({"id": "sl", "path": str(child_slash), "branch": "refs/heads/child-alice-dev",
+                             "createdAt": cleanup.NOW_MS}, rp, set())
+    assert v_sl[0] == "keep" and "#405" not in v_sl[1], v_sl
+
+
+def test_gitlab_open_mr_not_overwritten_by_not_mine_to_approve(gl_home, monkeypatch):
+    """On GitLab, when local `feat-2` tracks `origin/feat` and names an open teammate MR `!55` where
+    `user_can_approve=False`, `repo.mrs(lookup)`'s `open` state must beat `repo.mrs(branch, iids)`'s
+    `not mine to approve` state so the active workspace is never deleted."""
+    monkeypatch.setattr(cleanup.blocking, "cached", lambda: set())
+    world = World([_mr(55, "opened", "feat", sha="h55", author="teammate")])
+    world.cant.add(55)
+    world.tree("/w/feat-2", tip="h55", merge="feat")
+    wt = {"path": "/w/feat-2", "branch": "refs/heads/feat-2", "linkedGitLabMR": 55}
+    assert _evaluate(world, wt) == ("keep", "MR !55 is open")
+
+
+def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_home, tmp_path):
+    """Transient MR/repo/evaluation lookup errors must preserve cleanup_skipped.json entries and keep
+    the open @cleanup Desk question unresolved until those workspaces can actually be checked."""
+    wt1 = tmp_path / "ws1"
+    wt2 = tmp_path / "ws2"
+    wt1.mkdir()
+    wt2.mkdir()
+    skip_reason = "MR !1 merged, but local commits aren't in the MR head or any remote"
+
+    # Pass 1: actionable skip writes cleanup_skipped.json and opens @cleanup
+    rows_pass1 = [
+        {"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ]
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief(rows_pass1)
+    skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
+    assert set(skipped) == {str(wt1), str(wt2)}
+    assert skipped[str(wt1)]["code"] == "local_commits"
+    assert "@cleanup" in cleanup.greenlight.pinged()
+
+    # Pass 2a: ws2 (previously skipped) and ws3 (new) hit transient MR lookup failures containing ", but "
+    # while ws1 remains actionable -> ws2 preserved & carried in @cleanup ws; ws3 excluded; no error text pinged
+    rows_partial = [
+        {"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip",
+         "reason": "MR lookup failed: request succeeded, but response was invalid"},
+        {"name": "ws3", "path": str(tmp_path / "ws3"), "tip": "ghi789", "verdict": "skip",
+         "reason": "MR lookup failed: request succeeded, but response was invalid"},
+    ]
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief(rows_partial)
+    skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
+    assert set(skipped) == {str(wt1), str(wt2)}
+    assert skipped[str(wt2)]["code"] == "dirty"
+    latest_ping = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert latest_ping["ws"] == ["ws1", "ws2"]
+    assert "ws3" not in latest_ping["text"]
+    assert "MR lookup failed:" not in latest_ping["text"]
+
+    # Pass 2b: every skipped workspace fails lookup (MR lookup / repo / error / unknown repo) -> preserved & NOT resolved
+    for err_reason in (
+        "MR lookup failed: API rate limit exceeded",
+        "MR lookup failed: request succeeded, but response was invalid",
+        "repo: git fetch failed: offline",
+        "error: timeout",
+        "unknown repo",
+    ):
+        rows_err = [{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": err_reason}]
+        cleanup.ask_chief(rows_err)
+        skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
+        assert list(skipped) == [str(wt1)], err_reason
+        assert skipped[str(wt1)]["code"] == "local_commits", err_reason
+        assert "@cleanup" in cleanup.greenlight.pinged(), err_reason
+        assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events()), err_reason
+
+    # Pass 2c: transient read OSError on cleanup_skipped.json must NOT overwrite the existing file or resolve @cleanup
+    skipped_path = cleanup.greenlight.STATE / "cleanup_skipped.json"
+    before_bytes = skipped_path.read_text()
+    orig_read_text = cleanup.Path.read_text
+
+    def fail_skipped_read(self, *args, **kwargs):
+        if self == skipped_path:
+            raise PermissionError("transient read failure")
+        return orig_read_text(self, *args, **kwargs)
+
+    with mock.patch.object(cleanup.Path, "read_text", fail_skipped_read):
+        with pytest.raises(PermissionError):
+            cleanup.save_skipped([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip",
+                                   "reason": "MR lookup failed: API rate limit exceeded"}])
+        cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip",
+                            "reason": "MR lookup failed: API rate limit exceeded"}])
+    assert skipped_path.read_text() == before_bytes
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+    # Pass 2d: write OSError on cleanup_skipped.json still preserves @cleanup and merges only once
+    with (
+        mock.patch.object(cleanup, "_write_skipped_file", side_effect=OSError("disk full")),
+        mock.patch.object(cleanup, "_merge_skipped", wraps=cleanup._merge_skipped) as spy_merge,
+    ):
+        cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip",
+                            "reason": "MR lookup failed: API rate limit exceeded"}])
+    assert spy_merge.call_count == 1
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+    # Pass 3: once lookup succeeds and workspace is clean/candidate, skipped file clears and @cleanup resolves
+    cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "candidate", "reason": "MR !1 merged"}])
+    assert json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text()) == {}
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+    # Pass 4: name-only rows (no path in cleanup_skipped.json) survive partial lookup failures before recovery
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws-nopath-2", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
+    # Pass 4a: ws-nopath-1 stays actionable while ws-nopath-2 fails lookup -> narrower @cleanup ping emitted
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws-nopath-2", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"},
+    ])
+    # Pass 4b: ws-nopath-1 clears while ws-nopath-2 still fails lookup -> must NOT prematurely resolve @cleanup
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "ws-nopath-2", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before
+    # Pass 4c: once ws-nopath-2 recovers and clears -> @cleanup resolves
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "ws-nopath-2", "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
+
+    # Pass 5: workspace cleared in an earlier pass must NOT block @cleanup resolution on a later unrelated lookup error
+    cleanup.ask_chief([
+        {"name": "ws-cleared", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws-still", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
+    # Pass 5b: ws-cleared clears while ws-still stays actionable -> ws-cleared retired from @cleanup
+    cleanup.ask_chief([
+        {"name": "ws-cleared", "verdict": "keep", "reason": "MR !99 is open"},
+        {"name": "ws-still", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ])
+    # Pass 5c: ws-still clears while ws-cleared hits an unrelated lookup error -> @cleanup MUST resolve
+    cleanup.ask_chief([
+        {"name": "ws-cleared", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {"name": "ws-still", "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
+
+
+@pytest.mark.parametrize("use_paths", [False, True])
+def test_ask_chief_alternating_partial_recovery_retires_cleared_names(gl_home, tmp_path, use_paths):
+    """When left is empty during partial recovery, cleared workspaces are retired so a later unrelated
+    lookup failure on them does not keep @cleanup stuck open."""
+    wt1 = tmp_path / "alt-a"
+    wt2 = tmp_path / "alt-b"
+    wt1.mkdir()
+    wt2.mkdir()
+    skip_reason = "MR !1 merged, but local commits aren't in the MR head or any remote"
+    a_row = {"name": "alt-a", **({"path": str(wt1), "tip": "abc123"} if use_paths else {})}
+    b_row = {"name": "alt-b", **({"path": str(wt2), "tip": "def456"} if use_paths else {})}
+
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief([
+            {**a_row, "verdict": "skip", "reason": skip_reason},
+            {**b_row, "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+        ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    # alt-a clears while alt-b fails lookup (left is empty) -> alt-a retired, @cleanup stays open for alt-b
+    cleanup.ask_chief([
+        {**a_row, "verdict": "keep", "reason": "MR !99 is open"},
+        {**b_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+    # alt-b clears while alt-a hits an unrelated lookup error -> @cleanup MUST resolve
+    cleanup.ask_chief([
+        {**a_row, "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {**b_row, "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+
+def test_ask_chief_preserves_text_on_supersede_same_names_and_chief_state_io_errors(gl_home, tmp_path):
+    """3-workspace supersede keeps carried skips visible in text; duplicate display names across repos
+    both stay in @cleanup; and read/write/corrupt failures on cleanup_chief.json fall back to outbox."""
+    skip_commits = "MR !1 merged, but local commits aren't in the MR head or any remote"
+    skip_dirty = "MR !2 merged, but has uncommitted/untracked changes"
+
+    # 1) 3-workspace partial lookup failure keeps preserved skip visible in superseded question text
+    cleanup.ask_chief([
+        {"name": "tri-1", "verdict": "skip", "reason": skip_commits},
+        {"name": "tri-2", "verdict": "skip", "reason": skip_dirty},
+        {"name": "tri-3", "verdict": "skip", "reason": skip_commits},
+    ])
+    cleanup.ask_chief([
+        {"name": "tri-1", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {"name": "tri-3", "verdict": "skip", "reason": skip_commits},
+    ])
+    latest_tri = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert set(latest_tri["ws"]) == {"tri-2", "tri-3"}
+    assert "tri-2" in latest_tri["text"] and "tri-3" in latest_tri["text"]
+    assert "tri-1" not in latest_tri["text"]
+    assert "MR lookup failed:" not in latest_tri["text"]
+
+    # 2) Read OSError on cleanup_chief.json during partial recovery falls back to outbox and leaves file intact
+    chief_path = cleanup.greenlight.STATE / "cleanup_chief.json"
+    before_chief = chief_path.read_text()
+    orig_read_text = cleanup.Path.read_text
+
+    def fail_chief_read(self, *args, **kwargs):
+        if self == chief_path:
+            raise PermissionError("transient chief read failure")
+        return orig_read_text(self, *args, **kwargs)
+
+    with mock.patch.object(cleanup.Path, "read_text", fail_chief_read):
+        cleanup.ask_chief([
+            {"name": "tri-3", "verdict": "skip", "reason": skip_commits},
+            {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+            {"name": "tri-4", "verdict": "skip", "reason": skip_dirty},
+        ])
+    assert chief_path.read_text() == before_chief
+    latest_ro = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert set(latest_ro["ws"]) == {"tri-2", "tri-3", "tri-4"}
+    assert "tri-2" in latest_ro["text"]
+
+    # 3) Corrupt JSON in cleanup_chief.json falls back to outbox instead of prematurely resolving
+    chief_path.write_text("{not valid json")
+    cleanup.ask_chief([
+        {"name": "tri-2", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        {"name": "tri-3", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "tri-4", "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+
+    # Clear @cleanup (writes empty cleanup_chief.json)
+    cleanup.ask_chief([{"name": "tri-2", "verdict": "candidate", "reason": "MR !2 merged"}])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+
+    # 4) Failed write to cleanup_chief.json leaving stale empty state must NOT prematurely resolve on next lookup error
+    orig_write_state = cleanup._write_state_json
+
+    def fail_chief_write(path, data):
+        if path == chief_path:
+            raise OSError("disk full")
+        return orig_write_state(path, data)
+
+    with mock.patch.object(cleanup, "_write_state_json", side_effect=fail_chief_write):
+        cleanup.ask_chief([{"name": "stale-a", "verdict": "skip", "reason": skip_commits}])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    cleanup.ask_chief([{"name": "stale-a", "verdict": "skip", "reason": "MR lookup failed: timeout"}])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    # Replacement ping while write fails (stale-a clears, stale-b opens): stale-b survives subsequent lookup failure
+    with mock.patch.object(cleanup, "_write_state_json", side_effect=fail_chief_write):
+        cleanup.ask_chief([
+            {"name": "stale-a", "verdict": "candidate", "reason": "MR !1 merged"},
+            {"name": "stale-b", "verdict": "skip", "reason": skip_dirty},
+        ])
+    cleanup.ask_chief([
+        {"name": "stale-a", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "stale-b", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+    ])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    cleanup.ask_chief([{"name": "stale-b", "verdict": "candidate", "reason": "MR !2 merged"}])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+
+    # 5) Two repos with the same workspace displayName keep both skip lines and preserve independently on lookup error
+    repo_a = tmp_path / "repo-a" / "fix"
+    repo_b = tmp_path / "repo-b" / "fix"
+    repo_a.mkdir(parents=True)
+    repo_b.mkdir(parents=True)
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief([
+            {"name": "fix", "path": str(repo_a), "tip": "aaa", "verdict": "skip", "reason": skip_commits},
+            {"name": "fix", "path": str(repo_b), "tip": "bbb", "verdict": "skip", "reason": skip_dirty},
+        ])
+    latest_dup = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert skip_commits in latest_dup["text"]
+    assert skip_dirty in latest_dup["text"]
+    # repo_b fails lookup while repo_a remains actionable -> both reasons stay preserved
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief([
+            {"name": "fix", "path": str(repo_a), "tip": "aaa", "verdict": "skip", "reason": skip_commits},
+            {"name": "fix", "path": str(repo_b), "tip": "bbb", "verdict": "skip", "reason": "MR lookup failed: timeout"},
+        ])
+    chief_data = json.loads(chief_path.read_text())
+    assert f"path:{repo_a}" in chief_data["entries"]
+    assert f"path:{repo_b}" in chief_data["entries"]
+    assert skip_dirty in chief_data["entries"][f"path:{repo_b}"]["line"]
+
+
+def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home, monkeypatch):
+    """Post-merge lifecycle steps apply only to your own MRs, never to someone else's merged MR or
+    detached-HEAD review checkouts (which greenlight.py never scans into last.json)."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    cleanup.clear_caches()
+
+    # GitHub: detached-HEAD review checkout and branch review checkout of someone else's merged PR
+    gh_prs = [
+        _gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}},
+        _gh_pr(126, "MERGED", "my-deploy", head_oid="h126") | {"author": {"login": "gh-me"}},
+        _gh_pr(127, "MERGED", "my-older-deploy", head_oid="h127") | {"author": {"login": "gh-me"}},
+        _gh_pr(128, "MERGED", "teammate/newer", head_oid="h128") | {"author": {"login": "teammate"}},
+        _gh_pr(129, "MERGED", "my-newer-deploy", head_oid="h129") | {"author": {"login": "gh-me"}},
+        _gh_pr(131, "CLOSED", "my-closed-newer", head_oid="h131") | {"author": {"login": "gh-me"}},
+    ]
+    gh_world = _gh_world(gh_prs)
+    gh_world.tree("/w/review-123", tip="h123")
+    gh_world.tree("/w/mr-123", tip="h123")
+    gh_world.tree("/w/my-deploy", tip="h126", merge="my-deploy")
+    gh_world.tree("/w/review-own-126", tip="h126")
+    gh_world.tree("/w/linked-127", tip="h127")
+    gh_rp = _gh_repo("acme/gizmos")
+
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-123", "branch": "", "comment": "Review #123: teammate fix"},
+        gh_rp,
+    ) == ("candidate", "MR #123 merged")
+    # Independent _is_detached_review coverage: detached "Review #126" of own merged PR clears post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review #126: self review"},
+        gh_rp,
+    ) == ("candidate", "MR #126 merged")
+    # Matching explicit link + Review comment clears post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review #126: self review", "linkedPR": {"number": 126}},
+        gh_rp,
+    ) == ("candidate", "MR #126 merged")
+    # Stale "Review #123" comment on a detached checkout linked to own newer PR #126 MUST NOT bypass #126's post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review #123: old review", "linkedPR": 126},
+        gh_rp,
+    ) == ("keep", "MR #126 merged, still to do: deploy")
+    # Reverse numbering order: linkedPR=127 (own older PR, HEAD=h127) + stale "Review #129"/"#128"/"#131" (merged or closed)
+    for linked_val in (127, {"number": 127}):
+        assert _evaluate(
+            gh_world,
+            {"path": "/w/linked-127", "branch": "", "comment": "Review #129: stale", "linkedPR": linked_val},
+            gh_rp,
+        ) == ("keep", "MR #127 merged, still to do: deploy")
+        assert _evaluate(
+            gh_world,
+            {"path": "/w/linked-127", "branch": "", "comment": "Review #128: stale teammate", "linkedPR": linked_val},
+            gh_rp,
+        ) == ("keep", "MR #127 merged, still to do: deploy")
+        assert _evaluate(
+            gh_world,
+            {"path": "/w/linked-127", "branch": "", "comment": "Review #131: stale closed", "linkedPR": linked_val},
+            gh_rp,
+        ) == ("keep", "MR #127 merged, still to do: deploy")
+    # Wrong forge prefix ("!" on GitHub) MUST NOT bypass post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review !126: wrong forge", "linkedPR": 126},
+        gh_rp,
+    ) == ("keep", "MR #126 merged, still to do: deploy")
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
+        gh_rp,
+    ) == ("candidate", "MR #123 merged")
+    # Your own merged non-detached PR with unfinished post-merge step IS still kept
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/my-deploy", "branch": "refs/heads/my-deploy"},
+        gh_rp,
+    ) == ("keep", "MR #126 merged, still to do: deploy")
+
+    # GitLab: per-host `glab api user` identity (even when ME/greenlight._me() differs, e.g. GitHub fallback)
+    monkeypatch.setattr(cleanup, "ME", "gh-only-user")
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "gh-only-user")
+    gl_world = World(
+        [
+            _mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate"),
+            _mr(125, "merged", "my-gl-deploy", sha="h125", author="gl-self"),
+            _mr(129, "merged", "teammate/newer", sha="h129", author="teammate"),
+            _mr(131, "closed", "my-closed-newer", sha="h131", author="gl-self"),
+        ],
+        me="gl-self",
+    )
+    gl_world.tree("/w/review-gl-124", tip="h124")
+    gl_world.tree("/w/mr-124", tip="h124")
+    gl_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
+    gl_world.tree("/w/review-gl-125", tip="h125")
+    gl_world.tree("/w/linked-gl-125", tip="h125")
+    gl_rp = _repo("acme/gizmos")
+    gl_rp.host = "gitlab.internal"
+    gl_rp._forge = "gitlab"
+
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-124", "branch": "", "comment": "Review !124: teammate fix"},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-125", "branch": "", "comment": "Review !125: self review"},
+        gl_rp,
+    ) == ("candidate", "MR !125 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-124", "branch": None, "linkedGitLabMR": 124},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    # Your own merged non-detached MR on self-hosted GitLab IS kept even though ME differs from gl-self
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"},
+        gl_rp,
+    ) == ("keep", "MR !125 merged, still to do: deploy")
+    assert ["glab", "api", "--hostname", "gitlab.internal", "user"] in gl_world.calls
+    # GitLab reverse numbering order: linkedGitLabMR=125 (own) + stale "Review !129" (merged) or "!131" (closed)
+    for stale_comment in ("Review !129: stale", "Review !131: stale closed"):
+        assert _evaluate(
+            gl_world,
+            {"path": "/w/linked-gl-125", "branch": "", "comment": stale_comment, "linkedGitLabMR": 125},
+            gl_rp,
+        ) == ("keep", "MR !125 merged, still to do: deploy")
+
+
+def test_forge_identity_caching_and_malformed_responses(gl_home):
+    """Identity lookup failures fail closed, are cached per Repo/scan to avoid serial timeouts,
+    retry on the next scan, and reject empty/malformed successful API payloads."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    cleanup.clear_caches()
+
+    # GitHub: fail closed when `gh api user` fails (bounded to 1 call per Repo), while detached matching Review still clears
+    gh_prs = [_gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}}]
+    gh_err_world = _gh_world(gh_prs)
+    gh_err_world.tree("/w/mr-123", tip="h123")
+    gh_err_world.tree("/w/mr-123-b", tip="h123")
+    gh_err_world.tree("/w/review-123", tip="h123")
+    orig_run = gh_err_world.run
+    gh_user_calls = 0
+
+    def fail_user(cmd, **kw):
+        nonlocal gh_user_calls
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+            gh_user_calls += 1
+            raise RuntimeError("rate limit")
+        return orig_run(cmd, **kw)
+
+    gh_err_world.run = fail_user
+    gh_err_rp = _gh_repo("acme/gizmos")
+    assert _evaluate(
+        gh_err_world,
+        {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
+        gh_err_rp,
+    ) == ("keep", "MR #123 merged, still to do: deploy")
+    assert _evaluate(
+        gh_err_world,
+        {"path": "/w/mr-123-b", "branch": "refs/heads/mr-123"},
+        gh_err_rp,
+    ) == ("keep", "MR #123 merged, still to do: deploy")
+    assert gh_user_calls == 1
+    assert _evaluate(
+        gh_err_world,
+        {"path": "/w/review-123", "branch": "", "comment": "Review #123: teammate fix"},
+        gh_err_rp,
+    ) == ("candidate", "MR #123 merged")
+
+    # Malformed/empty/whitespace/padded/non-printable/syntax-invalid GitHub `gh api user` responses fail closed
+    bad_gh_logins = (
+        "", "   ", "\t\n", " gh-me ", "gh-me ", " gh-me", "gh-me\n", "gh\tme",
+        "gh-me\x00", "gh-me\u200b", "gh-me\ufffd", "gh-me/", "gh-me/invalid", "@gh-me",
+        "_", "_gh-me", "a--b", "owner_a_b", "owner_x", "owner_ac-me", "a" * 40, "app/dependabot", 123, None,
+    )
+    for bad_login in bad_gh_logins:
+        gh_bad_prs = [
+            _gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}},
+            _gh_pr(130, "OPEN", "open-pr", head_oid="h130") | {"author": {"login": "teammate"}, "latestReviews": []},
+        ]
+        gh_bad_world = _gh_world(gh_bad_prs)
+        gh_bad_world.tree("/w/mr-123", tip="h123")
+        gh_bad_world.tree("/w/open-130", tip="h130", merge="open-pr")
+        orig_bad_run = gh_bad_world.run
+
+        def bad_gh_user(cmd, _orig=orig_bad_run, _bad=bad_login, **kw):
+            if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+                payload = [] if _bad is None else {"login": _bad}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+            return _orig(cmd, **kw)
+
+        gh_bad_world.run = bad_gh_user
+        assert _evaluate(
+            gh_bad_world,
+            {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
+            _gh_repo("acme/gizmos"),
+        ) == ("keep", "MR #123 merged, still to do: deploy")
+        assert _evaluate(
+            gh_bad_world,
+            {"path": "/w/open-130", "branch": "refs/heads/open-pr"},
+            _gh_repo("acme/gizmos"),
+        ) == ("skip", "MR lookup failed: missing GitHub login")
+
+    # Malformed/whitespace/padded/non-printable/syntax-invalid/case-matching PR author (and non-dict author) fails closed
+    bad_gh_authors = (
+        {"login": ""}, {"login": "   "}, {"login": " gh-me "}, {"login": "gh-me "},
+        {"login": "teammate\n"}, {"login": "gh-me\x00"}, {"login": "gh-me\u200b"}, {"login": "gh-me\ufffd"},
+        {"login": "gh-me/"}, {"login": "@gh-me"}, {"login": "app/"}, {"login": "_"}, {"login": "a--b"},
+        {"login": "owner_a_b"}, {"login": "owner_x"}, {"login": "owner_ac-me"},
+        {"login": "a" * 40}, {"login": "GH-ME"}, {"login": None}, {"login": 123}, "teammate", 123, None,
+    )
+    for bad_author in bad_gh_authors:
+        gh_auth_prs = [_gh_pr(126, "MERGED", "my-deploy", head_oid="h126") | {"author": bad_author}]
+        gh_auth_world = _gh_world(gh_auth_prs)
+        gh_auth_world.tree("/w/my-deploy", tip="h126", merge="my-deploy")
+        assert _evaluate(
+            gh_auth_world,
+            {"path": "/w/my-deploy", "branch": "refs/heads/my-deploy"},
+            _gh_repo("acme/gizmos"),
+        ) == ("keep", "MR #126 merged, still to do: deploy")
+
+    # Valid GitHub bot & EMU PR authors still clear post-merge, while matching bot alias (`dependabot[bot]` == `app/dependabot`) stays kept
+    for other_login in ("dependabot[bot]", "app/dependabot", "alice_acme"):
+        gh_bot_prs = [_gh_pr(126, "MERGED", "bot-bump", head_oid="h126") | {"author": {"login": other_login}}]
+        gh_bot_world = _gh_world(gh_bot_prs)
+        gh_bot_world.tree("/w/bot-bump", tip="h126", merge="bot-bump")
+        assert _evaluate(
+            gh_bot_world,
+            {"path": "/w/bot-bump", "branch": "refs/heads/bot-bump"},
+            _gh_repo("acme/gizmos"),
+        ) == ("candidate", "MR #126 merged")
+    gh_bot_self = _gh_repo("acme/gizmos")
+    gh_bot_self._gh_me = "dependabot[bot]"
+    assert gh_bot_self.is_others_mr({"author": "app/dependabot"}) is False
+    assert gh_bot_self.is_others_mr({"author": "app/renovate"}) is True
+    gh_emu_self = _gh_repo("acme/gizmos")
+    gh_emu_self._gh_me = "alice_acme"
+    assert gh_emu_self.is_others_mr({"author": "ALICE_ACME"}) is False
+    assert gh_emu_self.is_others_mr({"author": "bob_acme"}) is True
+
+    # GitLab: fail closed when `glab api user` fails (bounded to 1 call per Repo, retried on fresh Repo)
+    gl_err_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me="gl-self")
+    gl_err_world.tree("/w/mr-124", tip="h124")
+    gl_err_world.tree("/w/mr-124-b", tip="h124")
+    gl_err_world.tree("/w/mr-124-c", tip="h124")
+    orig_gl_run = gl_err_world.run
+    gl_user_calls = 0
+
+    def fail_gl_user(cmd, **kw):
+        nonlocal gl_user_calls
+        if cmd[0] == "glab" and cmd[-1] == "user":
+            gl_user_calls += 1
+            raise RuntimeError("glab offline")
+        return orig_gl_run(cmd, **kw)
+
+    gl_err_world.run = fail_gl_user
+    gl_err_rp = _repo("acme/gizmos")
+    for p in ("/w/mr-124", "/w/mr-124-b", "/w/mr-124-c"):
+        assert _evaluate(gl_err_world, {"path": p, "branch": "refs/heads/mr-124"}, gl_err_rp) == (
+            "keep",
+            "MR !124 merged, still to do: deploy",
+        )
+    assert gl_user_calls == 1
+    gl_err_world.run = orig_gl_run
+    assert _evaluate(gl_err_world, {"path": "/w/mr-124", "branch": "refs/heads/mr-124"}, _repo("acme/gizmos")) == (
+        "candidate",
+        "MR !124 merged",
+    )
+
+    # Malformed/empty/whitespace/padded/non-printable/syntax-invalid GitLab `glab api user` responses fail closed
+    bad_gl_users = (
+        "", "   ", "\t\n", " gl-self ", "gl-self ", " gl-self", "gl-self\n", "gl\tself",
+        "gl-self\x00", "gl-self\u200b", "gl-self\ufffd", "gl-self/", "@gl-self", "app/bot",
+        ".gl-self", "gl..self", "_", "gl-self-", "a.-b", "gl-self.git", "gl-self.atom", "a" * 256, None,
+    )
+    for bad_user in bad_gl_users:
+        gl_bad_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me=bad_user)
+        gl_bad_world.tree("/w/mr-124", tip="h124")
+        assert _evaluate(gl_bad_world, {"path": "/w/mr-124", "branch": "refs/heads/mr-124"}, _repo("acme/gizmos")) == (
+            "keep",
+            "MR !124 merged, still to do: deploy",
+        )
+
+    # Malformed/whitespace/padded/non-printable/syntax-invalid/case-matching GitLab MR author (and non-dict author) fails closed
+    bad_gl_authors = (
+        {"username": ""}, {"username": "   "}, {"username": " gl-self "}, {"username": "gl-self "},
+        {"username": "teammate\n"}, {"username": "gl-self\x00"}, {"username": "gl-self\u200b"}, {"username": "gl-self\ufffd"},
+        {"username": "gl-self/"}, {"username": "@gl-self"}, {"username": "app/dependabot"}, {"username": "a..b"},
+        {"username": "_"}, {"username": "gl-self-"}, {"username": "a.-b"},
+        {"username": "gl-self.git"}, {"username": "gl-self.atom"}, {"username": "a" * 256},
+        {"username": "GL-SELF"}, {"username": None}, {"username": 123}, "teammate", 123, None,
+    )
+    for bad_author in bad_gl_authors:
+        gl_mr = _mr(125, "merged", "my-gl-deploy", sha="h125") | {"author": bad_author}
+        gl_auth_world = World([gl_mr], me="gl-self")
+        gl_auth_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
+        assert _evaluate(gl_auth_world, {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"}, _repo("acme/gizmos")) == (
+            "keep",
+            "MR !125 merged, still to do: deploy",
+        )
+
+    # Valid dotted GitLab teammate username still clears post-merge
+    gl_dotted = World([_mr(125, "merged", "peer-fix", sha="h125", author="alice.smith")], me="gl-self")
+    gl_dotted.tree("/w/peer-fix", tip="h125", merge="peer-fix")
+    assert _evaluate(gl_dotted, {"path": "/w/peer-fix", "branch": "refs/heads/peer-fix"}, _repo("acme/gizmos")) == (
+        "candidate",
+        "MR !125 merged",
+    )
+
+    # GitLab GraphQL prefetch and merged-MR cache reject malformed author usernames and fall back safely
+    for bad_u in ("   ", " peer ", "peer\ufffd", "peer/", "peer\x00", "peer.git", "_", "peer-", "a.-b"):
+        assert cleanup._gl_gql_to_rest({"iid": "125", "state": "merged", "author": {"username": bad_u}}) is None
+        (cleanup.greenlight.STATE / cleanup.greenlight.MR_CACHE).write_text(json.dumps({
+            "mrs": {"gitlab:acme/gizmos#125": {"mr": {
+                "iid": 125, "state": "merged", "sha": "h125",
+                "web_url": "https://gitlab.com/acme/gizmos/-/merge_requests/125",
+                "author": {"username": bad_u},
+            }}}
+        }))
+        cleanup.clear_caches()
+        assert cleanup._cached_merged_gitlab_mr("gitlab.com", "acme/gizmos", 125) is None
+
+    # Direct pre-populated malformed cached identity on Repo still fails closed in is_others_mr
+    gh_cached = _gh_repo("acme/gizmos")
+    gh_cached._gh_me = "   "
+    assert gh_cached.is_others_mr({"author": "teammate"}) is False
+    gl_cached = _repo("acme/gizmos")
+    gl_cached._gl_me = " gl-self "
+    assert gl_cached.is_others_mr({"author": "teammate"}) is False
+
+
+def _make_merged_wt_repo(tmp_path, label, remote_url, branch):
+    bare = tmp_path / f"{label}-bare.git"
+    main_wt = tmp_path / f"{label}-main"
+    feat_wt = tmp_path / f"{label}-feat"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(main_wt)], check=True)
+    _git(main_wt, "remote", "add", "origin", str(bare))
+    (main_wt / "README.md").write_text("hi\n")
+    _git(main_wt, "add", "README.md")
+    _git(main_wt, "commit", "-q", "-m", "init")
+    _git(main_wt, "push", "-q", "-u", "origin", "main")
+    _git(main_wt, "remote", "set-head", "origin", "main")
+    _git(main_wt, "worktree", "add", "-q", "-b", branch, str(feat_wt), "origin/main")
+    (feat_wt / "feat.txt").write_text("change\n")
+    _git(feat_wt, "add", "feat.txt")
+    _git(feat_wt, "commit", "-q", "-m", "feat")
+    tip = _git(feat_wt, "rev-parse", "HEAD")
+    _git(feat_wt, "push", "-q", "-u", "origin", branch)
+    _git(main_wt, "merge", "-q", "--no-ff", branch, "-m", "merge feat")
+    _git(main_wt, "push", "-q", "origin", "main")
+    _git(main_wt, "remote", "set-url", "origin", remote_url)
+    return main_wt, feat_wt, tip
+
+
+def test_apply_retains_worktree_and_fullsend_on_malformed_forge_identity(gl_home, tmp_path, monkeypatch, capsys):
+    """End-to-end `cleanup.py apply --json` on real git worktrees must keep clean merged author
+    worktrees and their Full send memberships when current-user or MR/PR author identities are
+    whitespace-only, padded, non-printable, or syntax-invalid on GitHub or GitLab."""
+    import sys
+
+    for k, v in {
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+        "GIT_TERMINAL_PROMPT": "0",
+    }.items():
+        monkeypatch.setenv(k, v)
+
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    for name in ("gizmos", "gizmos-gl"):
+        (cleanup.greenlight.STATE / "lifecycles" / f"{name}.md").write_text(
+            f"# {name}\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+        )
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))
+
+    gh_main, gh_wt, gh_tip = _make_merged_wt_repo(tmp_path, "gh", "https://github.com/acme/gizmos.git", "my-gh-feat")
+    gl_main, gl_wt, gl_tip = _make_merged_wt_repo(tmp_path, "gl", "https://gitlab.com/acme/gizmos-gl.git", "my-gl-feat")
+
+    cleanup.fullsend.set_member(str(gh_wt), "my-gh-feat", "Merge #201", True, wid="w-gh", branch="my-gh-feat")
+    cleanup.fullsend.set_member(str(gl_wt), "my-gl-feat", "Merge !202", True, wid="w-gl", branch="my-gl-feat")
+
+    state = {"gh_me": "   ", "gl_me": "   ", "gh_author": "gh-owner", "gl_author": "gl-owner"}
+    removed_ids: list[str] = []
+    worktrees = [
+        {"id": "m-gh", "repoId": "r-gh", "path": str(gh_main), "branch": "refs/heads/main", "isMainWorktree": True, "displayName": "gh-main"},
+        {"id": "w-gh", "repoId": "r-gh", "path": str(gh_wt), "branch": "refs/heads/my-gh-feat", "isMainWorktree": False, "displayName": "my-gh-feat"},
+        {"id": "m-gl", "repoId": "r-gl", "path": str(gl_main), "branch": "refs/heads/main", "isMainWorktree": True, "displayName": "gl-main"},
+        {"id": "w-gl", "repoId": "r-gl", "path": str(gl_wt), "branch": "refs/heads/my-gl-feat", "isMainWorktree": False, "displayName": "my-gl-feat"},
+    ]
+
+    def fake_orca(*args):
+        if args[:2] == ("worktree", "list"):
+            return {"worktrees": worktrees}
+        if args[:2] == ("terminal", "list"):
+            return {"terminals": []}
+        if args[:2] == ("worktree", "rm"):
+            removed_ids.append(args[-1])
+            return {}
+        return {}
+
+    orig_run = cleanup.run
+
+    def fake_run(cmd, **kw):
+        if cmd and cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, "", "") if "fetch" in cmd else orig_run(cmd, **kw)
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": state["gh_me"]}), "")
+        if cmd[:2] == ["gh", "api"] and "graphql" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if cmd[:3] == ["gh", "pr", "list"]:
+            pr = _gh_pr(201, "MERGED", "my-gh-feat", head_oid=gh_tip) | {"author": {"login": state["gh_author"]}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([pr]), "")
+        if cmd[0] == "glab" and "graphql" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {}}), "")
+        if cmd[0] == "glab" and cmd[-1] == "user":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"username": state["gl_me"]}), "")
+        if cmd[0] == "glab" and "merge_requests?" in cmd[-1]:
+            mr = _mr(202, "merged", "my-gl-feat", sha=gl_tip) | {"author": {"username": state["gl_author"]}}
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([mr]), "")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(cleanup, "orca", fake_orca)
+    monkeypatch.setattr(cleanup, "run", fake_run)
+    monkeypatch.setattr(cleanup, "outside_agent", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup, "ask_chief", lambda *a, **k: None)
+    monkeypatch.setattr(cleanup, "_reap_open_sessions", list)
+    monkeypatch.setattr(sys, "argv", ["cleanup.py", "apply", "--json"])
+
+    # 1) Malformed current-user / MR-author identities and valid/case-variant owner controls stay kept
+    for cfg in (
+        {"gh_me": "   ", "gl_me": "   ", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": " gh-owner ", "gl_me": " gl-owner ", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner/", "gl_me": "gl-owner/", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner\ufffd", "gl_me": "gl-owner\ufffd", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner\x00", "gl_me": "@gl-owner", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "_", "gl_me": "gl-owner.git", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "   ", "gl_author": "   "},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": " gh-owner ", "gl_author": " gl-owner "},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "gh-owner/", "gl_author": "gl-owner\ufffd"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "a" * 40, "gl_author": "gl-owner.git"},
+        {"gh_me": "dependabot[bot]", "gl_me": "gl-owner", "gh_author": "app/dependabot", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "owner_a_b", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "gh-owner", "gl_author": "gl-owner"},
+        {"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "GH-OWNER", "gl_author": "GL-OWNER"},
+    ):
+        state.update(cfg)
+        cleanup.clear_caches()
+        cleanup.main()
+        rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+        assert rows["w-gh"]["verdict"] == "keep" and "still to do: deploy" in rows["w-gh"]["reason"]
+        assert rows["w-gl"]["verdict"] == "keep" and "still to do: deploy" in rows["w-gl"]["reason"]
+        assert removed_ids == []
+        assert not cleanup.LOG.exists()
+        assert gh_wt.is_dir() and gl_wt.is_dir()
+        assert cleanup.fullsend.member(str(gh_wt), wid="w-gh") is not None
+        assert cleanup.fullsend.member(str(gl_wt), wid="w-gl") is not None
+
+    # 2) Control: valid distinct teammate authors are removed and their Full send memberships are dropped
+    state.update({"gh_me": "gh-owner", "gl_me": "gl-owner", "gh_author": "teammate", "gl_author": "teammate"})
+    cleanup.clear_caches()
+    cleanup.main()
+    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["w-gh"]["verdict"] == "candidate" and rows["w-gh"]["removed"] is True
+    assert rows["w-gl"]["verdict"] == "candidate" and rows["w-gl"]["removed"] is True
+    assert sorted(removed_ids) == ["id:w-gh", "id:w-gl"]
+    assert cleanup.LOG.exists()
+    assert cleanup.fullsend.member(str(gh_wt), wid="w-gh") is None
+    assert cleanup.fullsend.member(str(gl_wt), wid="w-gl") is None

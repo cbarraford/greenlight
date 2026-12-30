@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,17 @@ from agent_sessions import add_sessions, agent_sessions, created, harness_bin
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
+    _is_keyable_row,
+    _last_rows,
     _scanned_row_for,
     bind_source,
     resolve,
 )
 
-_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple[Any, ...], str]] = {}
+_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple[Path, ...], tuple[Any, ...], str]] = {}
+_GIT_ENV_NOCACHE = ("GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+_GIT_SYS_CFG_CACHE: dict[tuple[str, str | None, str | None], tuple[Path, ...]] = {}
+_INCLUDE_SECTION_RE = re.compile(r"(?i)\[\s*include(?:if)?\b")
 _LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
 CFG = ".greenlight.json"
 BRANCH_RE = re.compile(r"\w[\w./-]{0,99}")
@@ -206,9 +212,14 @@ def _validate_auto_merge(
 
 def _build_merge_cmd(path: str, r: dict[str, Any], automatic: bool) -> tuple[list[str] | None, str | None]:
     import audit  # noqa: PLC0415
+    from dashboard_rows import valid_cmd  # noqa: PLC0415
 
-    cmd = r["next"]["cmd"]
+    cmd = (r.get("next") or {}).get("cmd")
+    if not valid_cmd(cmd):
+        return None, "merge command unavailable"
     manual = cmd[9:] if cmd[2:3] == ["checked-merge"] else cmd
+    if not valid_cmd(manual):
+        return None, "merge command unavailable"
     if automatic:
         mr = r["mr"]
         if not all((r.get("project"), r.get("forge"), mr.get("iid"), mr.get("target_branch"))):
@@ -267,8 +278,12 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
         }
         snap["dashboard_merges"] = (snap.get("dashboard_merges") or []) + [patch]
         patched = [pt["row"] for pt in snap.get("row_patches") or [] if isinstance(pt, dict) and isinstance(pt.get("row"), dict)]
-        for peer in snap["rows"] + patched:
-            pmr = peer.get("mr") or {}
+        raw_rows = snap.get("rows")
+        snap_rows = [row for row in raw_rows if isinstance(row, dict)] if isinstance(raw_rows, list) else []
+        for peer in snap_rows + patched:
+            pmr = peer.get("mr")
+            if not isinstance(pmr, dict):
+                continue
             if (peer.get("forge"), peer.get("project"), pmr.get("iid")) != mr_identity[1:4] or pmr.get("state") == "merged":
                 continue
             peer["mr"] = pmr | {"state": "merged"}
@@ -278,7 +293,7 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
             snap["scan_id"] = uuid.uuid4().hex
             snap["scan_started_ns"] = time.monotonic_ns()
             snap["scan_clock_id"] = current_clock
-            for row in snap["rows"]:
+            for row in snap_rows:
                 row["_scan_id"] = snap["scan_id"]
         tmp = greenlight.STATE / f"last.dashboard.{uuid.uuid4().hex}.json"
         marker = greenlight.STATE / f"scan_id.dashboard.{uuid.uuid4().hex}"
@@ -315,6 +330,13 @@ def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dic
     return None
 
 
+def _last_row_at(path: str) -> dict[str, Any]:
+    from dashboard_rows import _normalize_row  # noqa: PLC0415
+
+    row = {r["path"]: r for r in _last_rows() if isinstance(r.get("path"), str)}.get(path)
+    return _normalize_row(dict(row)) if isinstance(row, dict) else {}
+
+
 def tree_merge(
     path: str,
     automatic: bool = False,
@@ -328,10 +350,9 @@ def tree_merge(
 
     if phone_origin.here():
         return {"error": phone_origin.WHY}
-    rows = {r["path"]: r for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}
-    r = rows.get(path) or {}
+    r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
+    m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r and not r.get("_mr_inconclusive") else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
     if expected is not None and (drift := _validate_expected_merge(r, m, expected)):
@@ -359,11 +380,14 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
     """The card's Mark ready: greenlight's own ready cmd for this workspace's draft."""
     import greenlight  # noqa: PLC0415
 
-    r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
+    from dashboard_rows import valid_cmd  # noqa: PLC0415
+
+    r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    if not r or not any(x["kind"] == "ready" for x in moves_fn(r)):
+    cmd = (r.get("next") or {}).get("cmd")
+    if not r or r.get("_mr_inconclusive") or not valid_cmd(cmd) or not any(x["kind"] == "ready" for x in moves_fn(r)):
         return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
-    greenlight.run(r["next"]["cmd"], timeout=90)
+    greenlight.run(cmd, timeout=90)
     return {"op": "ready", "path": path, "ok": True, "ref": r["mr"].get("ref"), "sha": r["mr"].get("sha")}
 
 
@@ -374,9 +398,9 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
     if phone_origin.here():
         return {"error": phone_origin.WHY}
 
-    r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
+    r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r else None
+    m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r and not r.get("_mr_inconclusive") else None
     base = {
         "op": "signoff",
         "path": path,
@@ -384,7 +408,10 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
         "sha": (r.get("mr") or {}).get("sha"),
         "step": m and m["step"],
     }
-    if not m:
+    from dashboard_rows import valid_cmd  # noqa: PLC0415
+
+    cmd = (r.get("next") or {}).get("cmd")
+    if not m or not valid_cmd(cmd):
         return {**base, "error": "greenlight doesn't say a sign-off step waits on you"}
     if m["run"]:
         if not os.path.isdir(path):
@@ -395,7 +422,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
             return {**base, "error": f"`{m['run']}` ran past 10 minutes"}
         if p.returncode:
             return {**base, "error": f"`{m['run']}` exited {p.returncode}: " + (p.stderr or p.stdout).strip()[-600:]}
-    greenlight.run(r["next"]["cmd"], timeout=30)
+    greenlight.run(cmd, timeout=30)
     return {**base, "ok": True, "ran": m["run"]}
 
 
@@ -411,39 +438,196 @@ def _native_worktrees(failed: list[str] | None = None, *, frame: Any = None) -> 
         return []
 
 
-def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple[Any, ...]:
+def _git_dirs(ws_path: str) -> tuple[Path, Path] | None:
     gp = Path(ws_path) / ".git"
     try:
-        if gp.is_file():
+        mode = os.stat(gp).st_mode
+        if stat.S_ISREG(mode):
             line = gp.read_text(errors="replace").strip()
-            if line.startswith("gitdir:"):
-                gd = Path(line.split(":", 1)[1].strip())
-                gp = gd if gd.is_absolute() else (Path(ws_path) / gd)
+            if not line.startswith("gitdir:"):
+                return None
+            gd = Path(line.split(":", 1)[1].strip())
+            gp = gd if gd.is_absolute() else (Path(ws_path) / gd)
+            if not gp.is_dir():
+                return None
+        elif not stat.S_ISDIR(mode):
+            return None
         common = gp
         commondir = gp / "commondir"
         if commondir.is_file():
-            cd = Path(commondir.read_text(errors="replace").strip())
-            common = cd if cd.is_absolute() else (gp / cd)
-        targets = [gp / "HEAD", common / "config", common / "packed-refs"]
-        if symref:
-            targets.append(common / symref)
-        parts: list[Any] = []
-        for p in targets:
-            try:
-                st = p.stat()
-                parts.append((st.st_mtime_ns, st.st_size))
-            except OSError:
-                parts.append(None)
-        return tuple(parts)
+            cd_str = commondir.read_text(errors="replace").strip()
+            if cd_str:
+                cd = Path(cd_str)
+                common = cd if cd.is_absolute() else (gp / cd)
+        return gp, common
     except OSError:
+        return None
+
+
+def _git_system_config_paths(ws_path: str) -> tuple[Path, ...]:
+    if os.environ.get("GIT_CONFIG_NOSYSTEM", "").strip().lower() in ("1", "true", "yes", "on"):
         return ()
+    if "GIT_CONFIG_SYSTEM" in os.environ:
+        val = os.environ["GIT_CONFIG_SYSTEM"]
+        if not val:
+            return ()
+        p = Path(val)
+        return (p if p.is_absolute() else (Path(ws_path) / p),)
+    import shutil  # noqa: PLC0415
+
+    git_bin = shutil.which("git") or "git"
+    ckey = (git_bin, os.environ.get("GIT_CONFIG_SYSTEM"), os.environ.get("GIT_CONFIG_NOSYSTEM"))
+    if (cached := _GIT_SYS_CFG_CACHE.get(ckey)) is not None:
+        return cached
+    try:
+        h = subprocess.run(
+            [git_bin, "var", "GIT_CONFIG_SYSTEM"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (Path("/etc/gitconfig"),)
+    res: tuple[Path, ...] | None = None
+    if h.returncode == 0:
+        lines = [ln.strip() for ln in h.stdout.splitlines() if ln.strip()]
+        if lines and all(os.path.isabs(ln) for ln in lines):
+            res = tuple(Path(ln) for ln in dict.fromkeys(lines))
+    elif h.returncode == 129:  # git < 2.42 lacks `git var GIT_CONFIG_SYSTEM`; cache fallback to avoid per-hit spawns
+        res = (Path("/etc/gitconfig"),)
+    elif h.returncode == 1 and os.environ.get("GIT_CONFIG_NOSYSTEM"):
+        res = ()
+    if res is not None:
+        if len(_GIT_SYS_CFG_CACHE) >= 32:
+            _GIT_SYS_CFG_CACHE.clear()
+        _GIT_SYS_CFG_CACHE[ckey] = res
+        return res
+    return (Path("/etc/gitconfig"),)
+
+
+def _git_config_paths(ws_path: str) -> tuple[Path, ...]:
+    paths: list[Path] = []
+    if "GIT_CONFIG_GLOBAL" in os.environ:
+        if val := os.environ["GIT_CONFIG_GLOBAL"]:
+            p = Path(val)
+            paths.append(p if p.is_absolute() else (Path(ws_path) / p))
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        paths.append((Path(xdg) if xdg else Path.home() / ".config") / "git" / "config")
+        paths.append(Path.home() / ".gitconfig")
+    paths.extend(_git_system_config_paths(ws_path))
+    return tuple(paths)
+
+
+def _stat_stamp_path(p: Path, *, allow_devnull: bool = False) -> tuple[Any, ...] | None:
+    if allow_devnull and str(p) == os.devnull:
+        return (str(p), "devnull")
+    try:
+        st = p.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return (str(p), None)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (str(p), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _stat_paths(paths: tuple[Path, ...], *, allow_devnull: bool = False) -> tuple[Any, ...] | None:
+    parts: list[Any] = []
+    for p in paths:
+        token = _stat_stamp_path(p, allow_devnull=allow_devnull)
+        if token is None:
+            return None
+        parts.append(token)
+    return tuple(parts)
+
+
+def _git_refs_stamp(
+    ws_path: str,
+    symref: str = "",
+    dirs: tuple[Path, Path] | None = None,
+    extra_paths: tuple[Path, ...] = (),
+) -> tuple[Any, ...]:
+    if any(k in os.environ for k in _GIT_ENV_NOCACHE):
+        return ()
+    resolved = dirs if dirs is not None else _git_dirs(ws_path)
+    if resolved is None:
+        return ()
+    gp, common = resolved
+    if (common / "reftable").exists():
+        return ()
+    head_tok = _stat_stamp_path(gp / "HEAD")
+    if head_tok is None or head_tok[1] is None:
+        return ()
+    repo_part = _stat_paths((common / "config", gp / "config.worktree", common / "packed-refs"))
+    cfg_part = _stat_paths(_git_config_paths(ws_path), allow_devnull=True)
+    extra_part = _stat_paths(extra_paths, allow_devnull=True)  # precedes symref for pre_stamp prefix check
+    sym_part = _stat_paths((common / symref,)) if symref else ()  # must stay last
+    if repo_part is None or cfg_part is None or extra_part is None or sym_part is None:
+        return ()
+    return (head_tok, *repo_part, *cfg_part, *extra_part, *sym_part)
+
+
+def _config_has_includes(ws_path: str, dirs: tuple[Path, Path]) -> bool:
+    gp, common = dirs
+    for p in (common / "config", gp / "config.worktree", *_git_config_paths(ws_path)):
+        if str(p) == os.devnull:
+            continue
+        try:
+            st = p.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+            return True
+        try:
+            if _INCLUDE_SECTION_RE.search(p.read_text(encoding="utf-8", errors="replace")):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+_UPSTREAM_CACHE_MISS = object()
+
+
+def _cached_upstream_sha(ws_path: str, dirs: tuple[Path, Path] | None = None) -> Any:
+    if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
+        symref, extra_paths, prev_stamp, prev_sha = hit
+        if prev_stamp and _git_refs_stamp(ws_path, symref, dirs=dirs, extra_paths=extra_paths) == prev_stamp:
+            return prev_sha or None
+    return _UPSTREAM_CACHE_MISS
+
+
+def _cache_upstream_sha(
+    ws_path: str,
+    symref: str,
+    sha: str | None,
+    dirs: tuple[Path, Path] | None = None,
+    pre_stamp: tuple[Any, ...] | None = None,
+    extra_paths: tuple[Path, ...] = (),
+) -> None:
+    if symref and not sha:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
+        return
+    stamp = _git_refs_stamp(ws_path, symref, dirs=dirs, extra_paths=extra_paths)
+    if stamp and (pre_stamp is None or (bool(pre_stamp) and stamp[:len(pre_stamp)] == pre_stamp)):
+        if len(_UPSTREAM_SHA_CACHE) >= 256:
+            _UPSTREAM_SHA_CACHE.clear()
+        _UPSTREAM_SHA_CACHE[ws_path] = (symref, extra_paths, stamp, sha or "")
+    else:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
 
 
 def _git_upstream_sha(ws_path: str) -> str | None:
-    if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
-        symref, prev_stamp, prev_sha = hit
-        if prev_stamp and _git_refs_stamp(ws_path, symref) == prev_stamp:
-            return prev_sha
+    dirs = _git_dirs(ws_path)
+    if (cached := _cached_upstream_sha(ws_path, dirs=dirs)) is not _UPSTREAM_CACHE_MISS:
+        return cached
+    pre_stamp = _git_refs_stamp(ws_path, "", dirs=dirs) if dirs is not None else ()
     try:
         h = subprocess.run(
             ["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
@@ -456,15 +640,182 @@ def _git_upstream_sha(ws_path: str) -> str | None:
         symref = lines[1].strip() if len(lines) > 1 and lines[1].strip().startswith("refs/") else ""
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if sha and symref:
-        stamp = _git_refs_stamp(ws_path, symref)
-        if stamp:
-            if len(_UPSTREAM_SHA_CACHE) >= 256:
-                _UPSTREAM_SHA_CACHE.clear()
-            _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha)
+    if sha and symref and dirs is not None and not _config_has_includes(ws_path, dirs):
+        _cache_upstream_sha(ws_path, symref, sha, dirs=dirs, pre_stamp=pre_stamp)
     else:
         _UPSTREAM_SHA_CACHE.pop(ws_path, None)
     return sha
+
+
+def _git_head_branch(git_dir: Path) -> tuple[bool, str | None]:
+    """Return (ok, branch_ref): (True, None) for detached HEAD, (False, None) on unreadable/reftable HEAD."""
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8", errors="surrogateescape").strip()
+    except OSError:
+        return False, None
+    if head == "ref: refs/heads/.invalid":
+        return False, None
+    return True, (head[5:] if head.startswith("ref: refs/heads/") else None)
+
+
+def _resolve_include_path(raw_val: str, origin_path: Path) -> Path | None:
+    if not raw_val:
+        return None
+    if raw_val.startswith("~") and "/" in raw_val:
+        return Path(os.path.expanduser(raw_val))
+    inc = Path(raw_val)
+    return inc if inc.is_absolute() else (origin_path.parent / inc)
+
+
+def _parse_config_extra_paths(raw: bytes, sample_ws: str, base: set[str]) -> tuple[Path, ...] | None:
+    parts = raw.split(b"\x00")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    if len(parts) % 2 != 0:
+        return None
+    extra: list[Path] = []
+    for i in range(0, len(parts), 2):
+        origin = parts[i].decode("utf-8", "surrogateescape")
+        if not origin.startswith("file:"):
+            return None
+        key_b, sep, val_b = parts[i + 1].partition(b"\n")
+        key = key_b.decode("utf-8", "surrogateescape")
+        if key.startswith("includeif.") and key.endswith(".path"):
+            return None
+        orig_p = Path(origin[5:])
+        if not orig_p.is_absolute():
+            orig_p = Path(sample_ws) / orig_p
+        if os.path.normpath(orig_p) not in base:
+            extra.append(orig_p)
+        if key == "include.path":
+            raw_val = val_b.decode("utf-8", "surrogateescape")
+            if not sep or raw_val.startswith("%(prefix)/"):
+                return None
+            inc_p = _resolve_include_path(raw_val, orig_p)
+            if inc_p is not None and os.path.normpath(inc_p) not in base:
+                extra.append(inc_p)
+    return tuple(dict.fromkeys(extra))
+
+
+def _repo_config_extra_paths(sample_ws: str, dirs: tuple[Path, Path]) -> tuple[Path, ...] | None:
+    if any(k in os.environ for k in _GIT_ENV_NOCACHE) or any(
+        (v := os.environ.get(k)) and not Path(v).is_absolute()
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
+    ):
+        return None
+    try:
+        h = subprocess.run(
+            ["git", "-C", sample_ws, "config", "-z", "--show-origin", "--includes", "--list"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if h.returncode != 0:
+        return None
+    gp, common = dirs
+    base = {os.path.normpath(p) for p in (common / "config", gp / "config.worktree", *_git_config_paths(sample_ws))}
+    return _parse_config_extra_paths(h.stdout, sample_ws, base)
+
+
+def _repo_upstreams(
+    sample_ws: str,
+    dirs: tuple[Path, Path] | None = None,
+) -> tuple[dict[str, str], dict[str, str], tuple[Path, ...], tuple[Any, ...]] | None:
+    resolved = dirs if dirs is not None else _git_dirs(sample_ws)
+    if resolved is None:
+        return None
+    extra_paths = _repo_config_extra_paths(sample_ws, resolved)
+    if extra_paths is None:
+        return None
+    pre_extra = _stat_paths(extra_paths, allow_devnull=True)
+    if pre_extra is None:
+        return None
+    if extra_paths and _repo_config_extra_paths(sample_ws, resolved) != extra_paths:
+        return None
+    try:
+        h = subprocess.run(
+            ["git", "-C", sample_ws, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(upstream)%00", "refs/heads/", "refs/remotes/"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if h.returncode != 0:
+        return None
+    oids: dict[str, str] = {}
+    upstreams: dict[str, str] = {}
+    for rec in h.stdout.split(b"\x00"):
+        rec = rec.removeprefix(b"\n")
+        if not rec:
+            continue
+        parts = rec.split(b"\t")
+        ref = parts[0].decode("utf-8", "surrogateescape") if parts else ""
+        oid = parts[1].decode("ascii", "ignore") if len(parts) > 1 else ""
+        up = parts[2].decode("utf-8", "surrogateescape") if len(parts) > 2 else ""
+        if ref and oid:
+            oids[ref] = oid
+        if ref.startswith("refs/heads/") and up:
+            upstreams[ref] = up
+    return oids, upstreams, extra_paths, pre_extra
+
+
+def _apply_repo_upstreams(
+    entries: list[tuple[dict[str, Any], str, str, tuple[Path, Path], tuple[Any, ...]]],
+    fallback: list[tuple[dict[str, Any], str]],
+) -> None:
+    res = _repo_upstreams(entries[0][1], entries[0][3]) if len(entries) >= 2 else None
+    if res is None:
+        fallback.extend((item, ws_path) for item, ws_path, _, _, _ in entries)
+        return
+    oids, upstreams, extra_paths, pre_extra = res
+    for item, ws_path, head_ref, dirs, pre_stamp in entries:
+        symref = upstreams.get(head_ref, "")
+        if symref and symref not in oids and not symref.startswith(("refs/heads/", "refs/remotes/")):
+            fallback.append((item, ws_path))
+            continue
+        sha = oids.get(symref) if symref else None
+        item["pushed"] = sha
+        _cache_upstream_sha(
+            ws_path,
+            symref,
+            sha,
+            dirs=dirs,
+            pre_stamp=pre_stamp + pre_extra if pre_stamp else (),
+            extra_paths=extra_paths,
+        )
+
+
+def _populate_pushed_shas(pending: list[tuple[dict[str, Any], str]], *, source: DashDataSource | None = None) -> None:
+    upstream_fn = resolve("_git_upstream_sha", _git_upstream_sha, source=source)
+    if upstream_fn is not _git_upstream_sha:
+        for item, ws_path in pending:
+            item["pushed"] = upstream_fn(ws_path)
+        return
+    grouped: dict[str, list[tuple[dict[str, Any], str, str, tuple[Path, Path], tuple[Any, ...]]]] = {}
+    fallback: list[tuple[dict[str, Any], str]] = []
+    for item, ws_path in pending:
+        dirs = _git_dirs(ws_path)
+        if (cached := _cached_upstream_sha(ws_path, dirs=dirs)) is not _UPSTREAM_CACHE_MISS:
+            item["pushed"] = cached
+            continue
+        if dirs is None or (dirs[1] / "reftable").exists() or (dirs[0] / "config.worktree").exists():
+            fallback.append((item, ws_path))
+            continue
+        pre_stamp = _git_refs_stamp(ws_path, "", dirs=dirs)
+        ok, head_ref = _git_head_branch(dirs[0])
+        if not ok:
+            fallback.append((item, ws_path))
+            continue
+        if head_ref is None:
+            item["pushed"] = None
+            _cache_upstream_sha(ws_path, "", None, dirs=dirs, pre_stamp=pre_stamp)
+            continue
+        grouped.setdefault(os.path.realpath(dirs[1]), []).append((item, ws_path, head_ref, dirs, pre_stamp))
+    for entries in grouped.values():
+        _apply_repo_upstreams(entries, fallback)
+    for item, ws_path in fallback:
+        item["pushed"] = _git_upstream_sha(ws_path)
 
 
 def trees(
@@ -486,6 +837,7 @@ def trees(
         default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
         choice, _ = launch_choice(resolve("workspace_chain", _default_workspace_chain, source=source)())
         out, seen = [], set()
+        pending_pushed: list[tuple[dict[str, Any], str]] = []
         ws = (listings or {}).get("native")
         bases = frame.bases if ws is not None else None
         ws = _native_worktrees(failed, frame=frame) if ws is None else ws
@@ -499,10 +851,12 @@ def trees(
             ag = greenlight.primary_agent(w.get("agents"))
             item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
             if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
-                _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+                _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source, pending_pushed=pending_pushed)
             elif _unscannable(w, bases):
                 item["noforge"] = True
             out.append(item)
+        if pending_pushed:
+            _populate_pushed_shas(pending_pushed, source=source)
         resolve("mark_external", mark_external, source=source)(out)
         return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
 
@@ -524,11 +878,14 @@ def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
     try:
         raw_rows = _clone_last_json(frame.scan).get("rows")
         valid_rows = [
-            r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+            r for r in (raw_rows if isinstance(raw_rows, list) else [])
+            if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
+            and ("id" not in r or (isinstance(rid := r["id"], str) and rid) or (isinstance(rid, int) and not isinstance(rid, bool)))
         ]
-        keyed_rows = frame.cards.keyed(valid_rows) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
-        scan = {r["path"]: r for r in keyed_rows}
-        _default_seed_display_mains(keyed_rows, frame.checklists, frame.remotes)
+        if keyable := [r for r in valid_rows if _is_keyable_row(r)]:
+            frame.cards.keyed(keyable)
+        scan = {r["path"]: r for r in valid_rows}
+        _default_seed_display_mains(valid_rows, frame.checklists, frame.remotes)
         return scan, frame.blocks
     except (OSError, ValueError, KeyError, AttributeError):
         return {}, None
@@ -585,19 +942,23 @@ def _apply_sidebar_scan(
     blk: Any,
     *,
     source: DashDataSource | None = None,
+    pending_pushed: list[tuple[dict[str, Any], str]] | None = None,
 ) -> None:
+    import guardrails  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
     from dash_rpc.page_design import suggestion_fields  # noqa: PLC0415
     from dashboard_rows import _normalize_row, advice, held_row, live_asking, live_stage, live_state, progress, scanned_reply, state_of  # noqa: PLC0415
 
     _normalize_row(r)
-    item["puck"] = r.get("name") or item["name"]
+    puck_name = r["name"] if isinstance(r.get("name"), str) and r["name"] else item["name"]
+    item["puck"] = puck_name
     reply = scanned_reply(r["agent"])
     r["agent"] = {**r["agent"], "state": live_state(r["agent"], {**(ag or {}), "state": item["agent"]}, w)}
     item["agent"] = r["agent"]["state"]
     live_asking(r["agent"], ag)
+    guardrails.mark_stalled(r, frame.stalls, ag)
     rk = held_row(r, reply, ag)
-    card = frame.card(r, r.get("name") or item["name"])
+    card = frame.card(r, puck_name)
     att = ws_state.stage_attempts(card, rk, check_local=True, local_cache=frame.local_work, live_agents=w.get("agents"))
     if att:
         item["attempts"] = att
@@ -614,7 +975,10 @@ def _apply_sidebar_scan(
     if mv := moves_fn(r, blk, card=card, attempts=att, autorun_config=frame.auto):
         item["moves"] = mv
         if any("auto" in m for m in mv):
-            item["pushed"] = _git_upstream_sha(w["path"])
+            if pending_pushed is not None:
+                pending_pushed.append((item, w["path"]))
+            else:
+                item["pushed"] = _git_upstream_sha(w["path"])
     if r.get("forge"):
         item["forge"] = r["forge"]  # GitHub's PR or GitLab's MR, before there is one
     if mr := r.get("mr"):
@@ -739,17 +1103,419 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
-    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
-    remote's default branch. ("", "") when there's no such ref here."""
+_BARE_DIFF_ERROR = "this is a bare clone, with no files of its own: open one of its worktrees"
+_HEX_OID_RE = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_ASCII_WS = b" \t\r\n\v\f"
+_REF_META_BYTES = frozenset(b" ~^:?*[\\")
+_PER_WORKTREE_PREFIXES = (b"refs/bisect/", b"refs/worktree/", b"refs/rewritten/")
+_REF_FALLBACK = object()
+_PackedCache = list[tuple[tuple[int, int, int] | None, dict[bytes, bytes]]]
+_FastGitCtx = tuple[Path, Path, str, _PackedCache]
+
+
+def _is_bare_repo(path: str, git_fn: Any = None) -> bool:
+    """True when ``path`` is a bare git repository (no working tree)."""
+    try:
+        r = (
+            git_fn("rev-parse", "--is-bare-repository")
+            if git_fn is not None
+            else subprocess.run(
+                ["git", "-C", path, "rev-parse", "--is-bare-repository"],
+                capture_output=True, text=True, errors="replace", timeout=10,
+            )
+        )
+        return r.returncode == 0 and r.stdout.strip() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _non_origin_remotes(path: str, git_fn: Any, *, exclude: set[str] | frozenset[str] = frozenset()) -> list[str]:
     import ade_common  # noqa: PLC0415
 
-    mr = _scanned_row_for(path=path).get("mr") or {}
-    target = ade_common.target_refs(path, mr["target_branch"]) if mr.get("target_branch") else []
-    for ref in (*target, *ade_common.default_branch_refs(path), "origin/develop"):
-        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
-            return base, ref
-    return "", ""
+    r = git_fn("remote")
+    if r.returncode != 0:
+        return []
+    remotes = [name for line in r.stdout.splitlines() if (name := line.strip()) and name != "origin" and name not in exclude]
+    if len(remotes) <= 1:
+        return remotes
+
+    def _ok_git(_p: str, *a: str) -> str:
+        res = git_fn(*a)
+        return res.stdout.strip() if res.returncode == 0 else ""
+
+    ordered: list[str] = []
+    base_rem = ade_common.base_remote(path, git_fn=_ok_git)[0]
+    if base_rem in remotes:
+        ordered.append(base_rem)
+    if "upstream" in remotes and "upstream" not in ordered:
+        ordered.append("upstream")
+    for name in remotes:
+        if name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+_BAD_BRANCH_CHARS = frozenset(" ~^:?*[\\")
+
+
+def _valid_branch_name(name: Any) -> str | None:
+    if not isinstance(name, str) or not name or name.startswith(("-", "/")) or name.endswith(("/", ".")):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _BAD_BRANCH_CHARS for ch in name):
+        return None
+    if "//" in name or ".." in name or "@{" in name:
+        return None
+    if any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")):
+        return None
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return name
+
+
+def _qualify_remote_refs(refs: Iterable[str], remotes: Iterable[str]) -> list[tuple[str, str]]:
+    """Qualify abbreviated ``<remote>/<branch>`` refs unconditionally as ``refs/remotes/...``."""
+    ordered_rems = sorted(dict.fromkeys(r for r in remotes if r), key=len, reverse=True)
+    out: list[tuple[str, str]] = []
+    for ref in refs:
+        if "\x00" in ref:
+            continue
+        rem = next((r for r in ordered_rems if ref.startswith(f"{r}/")), ref.partition("/")[0])
+        out.append((f"refs/remotes/{ref}", rem))
+    return out
+
+
+def _valid_ref_str(ref: str) -> bool:
+    if "\x00" in ref:
+        return False
+    try:
+        ref.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _merge_base_ref(git_fn: Any, ref: str, remote: str) -> tuple[str, str, str] | None:
+    r = git_fn("merge-base", "HEAD", ref)
+    if r.returncode == 0 and (base := r.stdout.strip()):
+        return base, ref, remote
+    return None
+
+
+def _first_merge_base(git_fn: Any, refs: Iterable[tuple[str, str]]) -> tuple[str, str, str]:
+    for ref, remote in refs:
+        if _valid_ref_str(ref) and (hit := _merge_base_ref(git_fn, ref, remote)) is not None:
+            return hit
+    return "", "", ""
+
+
+def _branch_base_label(ref: str, remote: str, git_fn: Any) -> str:
+    if ref.startswith("refs/heads/"):
+        return ref.removeprefix("refs/heads/")
+    if remote:
+        prefix = f"refs/remotes/{remote}/"
+        target = ref
+        if ref == f"{prefix}HEAD":
+            sym = git_fn("symbolic-ref", "--quiet", ref)
+            if sym.returncode == 0 and (resolved := sym.stdout.strip()):
+                target = resolved
+        if target.startswith(prefix):
+            return target.removeprefix(prefix)
+        for pfx in ("refs/remotes/", "refs/heads/"):
+            if target.startswith(pfx):
+                return target.removeprefix(pfx)
+        return target
+    return git_fn("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
+
+
+def _ref_bytes(ref: str | bytes) -> bytes:
+    return ref if isinstance(ref, bytes) else os.fsencode(ref)
+
+
+def _read_packed_refs(common_dir: Path) -> tuple[tuple[int, int, int] | None, dict[bytes, bytes]] | None:
+    pf = common_dir / "packed-refs"
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(pf, flags)
+    except FileNotFoundError:
+        return None, {}
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fh:
+            data = fh.read()
+    except OSError:
+        return None
+    packed: dict[bytes, bytes] = {}
+    for line in data.split(b"\n"):
+        if line and line[0] not in (35, 94):  # '#' or '^'
+            oid, sep, name = line.partition(b" ")
+            if sep and name:
+                packed[name] = oid
+    return (st.st_mtime_ns, st.st_size, st.st_ino), packed
+
+
+def _is_safe_ref_name(cur: bytes) -> bool:
+    if cur == b"HEAD":
+        return True
+    if not cur or not cur.startswith(b"refs/"):
+        return False
+    if any(b < 0x20 or b == 0x7F or b in _REF_META_BYTES for b in cur) or b"@{" in cur or b".." in cur:
+        return False
+    return all(part and part not in (b".", b"..") for part in cur.split(b"/"))
+
+
+def _read_loose_ref(git_dir: Path, common_dir: Path, cur: bytes) -> bytes | None | object:
+    if not _is_safe_ref_name(cur):
+        return _REF_FALLBACK
+    per_wt = cur == b"HEAD" or cur.startswith(_PER_WORKTREE_PREFIXES)
+    base_b = os.fsencode(git_dir if per_wt else common_dir)
+    target_b = os.path.join(base_b, cur)
+    try:
+        real_base = os.path.realpath(base_b)
+        real_target = os.path.realpath(target_b)
+        if os.path.commonpath([real_base, real_target]) != real_base:
+            return _REF_FALLBACK
+    except (OSError, ValueError):
+        return _REF_FALLBACK
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target_b, flags)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    except OSError:
+        return _REF_FALLBACK
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return _REF_FALLBACK
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+    except OSError:
+        return _REF_FALLBACK
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fh:
+            raw = fh.read(4097)
+    except OSError:
+        return _REF_FALLBACK
+    if len(raw) > 4096:
+        return _REF_FALLBACK
+    return raw.strip(_ASCII_WS)
+
+
+def _lookup_packed_ref(common_dir: Path, cur: str | bytes, cache: _PackedCache) -> str | None | object:
+    cur_b = _ref_bytes(cur)
+    pf = common_dir / "packed-refs"
+    try:
+        st = pf.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return _REF_FALLBACK
+        stamp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        cache[:] = [(None, {})]
+        return None
+    except OSError:
+        return _REF_FALLBACK
+    if not cache or cache[0][0] != stamp:
+        loaded = _read_packed_refs(common_dir)
+        if loaded is None:
+            return _REF_FALLBACK
+        cache[:] = [loaded]
+    raw = cache[0][1].get(cur_b)
+    if raw is None:
+        return None
+    return raw.decode("ascii") if _HEX_OID_RE.fullmatch(raw) else _REF_FALLBACK
+
+
+def _resolve_git_ref(git_dir: Path, common_dir: Path, ref: str | bytes, packed_cache: _PackedCache) -> str | None | object:
+    cur = _ref_bytes(ref)
+    for _ in range(8):
+        val = _read_loose_ref(git_dir, common_dir, cur)
+        if val is _REF_FALLBACK:
+            return _REF_FALLBACK
+        if val is None:
+            return _lookup_packed_ref(common_dir, cur, packed_cache)
+        if not isinstance(val, bytes) or not val:
+            return None
+        if val.startswith(b"ref:"):
+            cur = val[4:].strip(_ASCII_WS)
+            continue
+        return val.decode("ascii") if _HEX_OID_RE.fullmatch(val) else _REF_FALLBACK
+    return _REF_FALLBACK
+
+
+def _fast_git_ctx(path: str) -> _FastGitCtx | None:
+    import ade_common  # noqa: PLC0415
+
+    dirs = ade_common.git_dirs(path)
+    if dirs is None or (dirs[1] / "reftable").exists():
+        return None
+    git_dir, common_dir = dirs
+    packed_cache: _PackedCache = []
+    head_oid = _resolve_git_ref(git_dir, common_dir, b"HEAD", packed_cache)
+    if head_oid is _REF_FALLBACK or not isinstance(head_oid, str):
+        return None
+    return git_dir, common_dir, head_oid, packed_cache
+
+
+def _branch_base_fast(
+    path: str,
+    candidates: Iterable[tuple[str, str]],
+    git_fn: Any,
+    *,
+    ctx: _FastGitCtx | None = None,
+) -> tuple[str, str, str] | None:
+    resolved_ctx = _fast_git_ctx(path) if ctx is None else ctx
+    if resolved_ctx is None:
+        return None
+    git_dir, common_dir, head_oid, packed_cache = resolved_ctx
+    for ref, remote in candidates:
+        if not _valid_ref_str(ref):
+            continue
+        oid = _resolve_git_ref(git_dir, common_dir, ref, packed_cache)
+        if oid is _REF_FALLBACK:
+            return None
+        if not isinstance(oid, str):
+            continue
+        if oid == head_oid:
+            return head_oid, ref, remote
+        if (hit := _merge_base_ref(git_fn, ref, remote)) is not None:
+            return hit
+    return "", "", ""
+
+
+def _try_merge_base(
+    path: str,
+    ctx: _FastGitCtx | None,
+    git_fn: Any,
+    refs: Iterable[tuple[str, str]],
+) -> tuple[str, str, str]:
+    ref_list = list(refs)
+    if not ref_list:
+        return "", "", ""
+    if ctx is not None and (fast := _branch_base_fast(path, ref_list, git_fn, ctx=ctx)) is not None:
+        return fast
+    return _first_merge_base(git_fn, ref_list)
+
+
+def _has_remote_refs(common_dir: Path, packed_cache: _PackedCache) -> bool:
+    """True if any loose or packed ref under ``refs/remotes/`` may exist (True conservatively on error)."""
+    refs_dir = common_dir / "refs"
+    rem_dir = refs_dir / "remotes"
+    if os.path.islink(refs_dir) or os.path.islink(rem_dir):
+        return True
+    try:
+        with os.scandir(rem_dir) as it:
+            if next(it, None) is not None:
+                return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    if not packed_cache:
+        loaded = _read_packed_refs(common_dir)
+        if loaded is None:
+            return True
+        packed_cache[:] = [loaded]
+    return any(name.startswith(b"refs/remotes/") for name in packed_cache[0][1])
+
+
+def _lazy_other_remotes(path: str, ctx: _FastGitCtx | None, tried: set[str], git_fn: Any) -> list[str]:
+    if ctx is not None and not _has_remote_refs(ctx[1], ctx[3]):
+        return []
+    return _non_origin_remotes(path, git_fn, exclude=tried)
+
+
+def _head_branch_fast(git_dir: Path, common_dir: Path) -> str | None:
+    """Current local branch name from ``HEAD`` without spawning git, '' when detached, or None to fall back."""
+    cur = b"HEAD"
+    for _ in range(8):
+        val = _read_loose_ref(git_dir, common_dir, cur)
+        if val is _REF_FALLBACK:
+            return None
+        if val is None:
+            return os.fsdecode(cur[len(b"refs/heads/"):]) if cur.startswith(b"refs/heads/") else None
+        if not isinstance(val, bytes) or not val:
+            return None
+        if val.startswith(b"ref:"):
+            cur = val[4:].strip(_ASCII_WS)
+            continue
+        if not _HEX_OID_RE.fullmatch(val):
+            return None
+        if cur == b"HEAD":
+            return ""
+        return os.fsdecode(cur[len(b"refs/heads/"):]) if cur.startswith(b"refs/heads/") else None
+    return None
+
+
+def _current_branch(ctx: _FastGitCtx | None, git_fn: Any) -> str:
+    if ctx is not None and (cur := _head_branch_fast(ctx[0], ctx[1])) is not None:
+        return cur
+    cur_res = git_fn("symbolic-ref", "--quiet", "--short", "HEAD")
+    return cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+
+
+def _branch_base(path: str, git_fn: Any) -> tuple[str, str, str]:
+    """(commit, ref, remote) a branch's own changes start from: its open MR's target (a stacked MR, a release branch),
+    else the remote's default branch (origin, then another remote like upstream), else a local default branch when HEAD
+    is on another branch. ("", "", "") when there's no such ref here."""
+    import ade_common  # noqa: PLC0415
+
+    mr = _scanned_row_for(path=path).get("mr")
+    target_branch = _valid_branch_name(mr.get("target_branch") if isinstance(mr, dict) else None)
+    base_rem = ade_common.base_remote_name(path)
+    tried = {"origin", base_rem}
+    ctx = _fast_git_ctx(path)
+    other_remotes: list[str] | None = None
+
+    if target_branch:
+        base, ref, remote = _try_merge_base(
+            path, ctx, git_fn, _qualify_remote_refs(ade_common.target_refs(path, target_branch), tried),
+        )
+        if base:
+            return base, ref, remote
+        other_remotes = _lazy_other_remotes(path, ctx, tried, git_fn)
+        base, ref, remote = _try_merge_base(
+            path, ctx, git_fn, [(f"refs/remotes/{rem}/{target_branch}", rem) for rem in other_remotes],
+        )
+        if base:
+            return base, ref, remote
+
+    base, ref, remote = _try_merge_base(
+        path, ctx, git_fn, _qualify_remote_refs((*ade_common.default_branch_refs(path), "origin/develop"), tried),
+    )
+    if base:
+        return base, ref, remote
+
+    if other_remotes is None:
+        other_remotes = _lazy_other_remotes(path, ctx, tried, git_fn)
+    for rem in other_remotes:
+        base, ref, remote = _try_merge_base(
+            path, ctx, git_fn, [(f"refs/remotes/{rem}/{b}", rem) for b in ("HEAD", "main", "master", "develop")],
+        )
+        if base:
+            return base, ref, remote
+
+    cur = _current_branch(ctx, git_fn)
+    local_cands = dict.fromkeys(([target_branch] if target_branch else []) + ["main", "master", "develop"])
+    return _try_merge_base(path, ctx, git_fn, [(f"refs/heads/{b}", "") for b in local_cands if b != cur])
 
 
 def _tree_info_shortstat(path: str, git_fn: Any) -> str:
@@ -771,7 +1537,8 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
 
     cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
     main_fn = resolve("main_of", main_of, source=source)
-    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=6) as pool:
+    bare = False
+    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=7) as pool:
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
@@ -781,11 +1548,17 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
         st = f_st.result()
         if st.returncode:
-            return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": f_out.result()}
-        last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
-    lines = st.stdout.splitlines()
+            if not _is_bare_repo(path, git):
+                return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": f_out.result()}
+            bare = True
+            last, lp, out_ag, cmd = f_last.result(), f_ports.result(), f_out.result(), f_cmd.result()
+            ahead, sh = [], ""
+        else:
+            last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
+    lines = [] if bare else st.stdout.splitlines()
     n = lambda w: int(m[1]) if (m := re.search(rf"(\d+) {w}", sh)) else 0
     return {
+        **({"bare": True} if bare else {}),
         "dirty": len(lines),
         "unpushed": len(ahead),
         "commit": int(last) * 1000 if last.isdigit() else None,
@@ -825,7 +1598,6 @@ def tree_session(path: str, *, source: DashDataSource | None = None) -> dict[str
 
 
 def outside_agent(path: str) -> str | None:
-    import cleanup  # noqa: PLC0415
     import external  # noqa: PLC0415
 
     p = external.real(path).rstrip("/")
@@ -840,6 +1612,8 @@ def outside_agent(path: str) -> str | None:
         return "an agent (the process check failed, so it can't be ruled out)"
     if not near:
         return None
+    import cleanup  # noqa: PLC0415
+
     try:
         ab = importlib.import_module("ade_basement")
         if ab.worktrees is getattr(ab, "_WORKTREES_FN", None):
@@ -1086,6 +1860,8 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
     _, w = resolve("tree", tree, source=source)(path)
     if not w.get("isMainWorktree"):
         return {"error": "only a repo's main checkout holds .greenlight.json"}
+    if _is_bare_repo(path):
+        return {"error": "this is a bare clone, with no working tree to hold .greenlight.json"}
     try:
         o = json.loads(text)
     except (ValueError, RecursionError):
@@ -1115,7 +1891,7 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
 def main_of(path: str) -> str | None:
     import ade_common  # noqa: PLC0415
 
-    return ade_common.git_info(path)["repoId"] or None
+    return ade_common.git_roots(path)[1] or None
 
 
 def hook(cmd: str, path: str) -> str | None:
@@ -1389,15 +2165,17 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, errors="replace", timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
-        base, ref = _branch_base(path, git)
+        base, ref, remote = _branch_base(path, git)
         if not base:
+            if _is_bare_repo(path, git):
+                return {"error": _BARE_DIFF_ERROR}
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
-        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
+        label = _branch_base_label(ref, remote, git)
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)
-    if num.returncode and git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
-        return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
+    if num.returncode and _is_bare_repo(path, git):
+        return {"error": _BARE_DIFF_ERROR}
     if num.returncode:
         return {"error": (num.stderr.strip() or "not a git checkout")[:200]}
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1557,8 +2335,18 @@ def ports(path: str) -> list[tuple[int, str]]:
     if not roots:
         return []
     pids = under(external.ps_pairs(), roots)
-    lsof_out = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], capture_output=True, text=True, timeout=10).stdout
-    return sorted({(p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps})
+    ordered = sorted(pids)
+    found: set[tuple[int, str]] = set()
+    for i in range(0, len(ordered), 256):
+        pid_arg = ",".join(str(p) for p in ordered[i : i + 256])
+        lsof_out = subprocess.run(
+            ["lsof", "-b", "-w", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpcn", "-p", pid_arg],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        found.update((p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps)
+    return sorted(found)
 
 
 def _call_frame(fn: Any, default_fn: Any, *args: Any, active_frame: Any, explicit_frame: bool) -> Any:
