@@ -536,11 +536,8 @@ def _unscannable(w: dict[str, Any], bases: dict[str, str]) -> bool:
 def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
     try:
         raw_rows = _clone_last_json(frame.scan).get("rows")
-        valid_rows = [
-            r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
-        ]
-        keyable = [r for r in valid_rows if _is_keyable_row(r)]
-        if keyable:
+        valid_rows = [r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]]
+        if keyable := [r for r in valid_rows if _is_keyable_row(r)]:
             frame.cards.keyed(keyable)
         scan = {r["path"]: r for r in valid_rows}
         _default_seed_display_mains(valid_rows, frame.checklists, frame.remotes)

@@ -230,12 +230,7 @@ def _read_cached_json_file(
 
 def _is_keyable_row(r: Any) -> bool:
     """True when ``r`` has the string id/name and optional string card needed by ``ws_state.keyed``."""
-    return (
-        isinstance(r, dict)
-        and isinstance(r.get("id"), str) and bool(r["id"])
-        and isinstance(r.get("name"), str) and bool(r["name"])
-        and isinstance(r.get("card"), str | None)
-    )
+    return isinstance(r, dict) and isinstance(r.get("id"), str) and bool(r["id"]) and isinstance(r.get("name"), str) and bool(r["name"]) and (r.get("card") is None or isinstance(r.get("card"), str))
 
 
 def _scanned_row_for(*, worktree_id: str | None = None, path: str | None = None) -> dict[str, Any]:

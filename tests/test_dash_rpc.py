@@ -1564,3 +1564,89 @@ def test_damaged_mr_string_on_live_row_does_not_crash_board_snapshot_or_trees(tm
     q_a = snap_mod.quick_puck_snapshot("wt", path=str(wt_a), source=quick_hooks)
     assert q_a is not None and q_a["pucks"][0]["path"] == str(wt_a)
     assert q_a["pucks"][0].get("page_id", "").startswith("wt@")
+
+
+def test_row_fast_path_and_cold_repair_match_on_edge_shapes(tmp_path):
+    """Fast-path guards in _normalize_row, live_rows, _is_keyable_row, and block_of preserve damaged-row safety."""
+    import dash_rpc.source as src_mod
+    import dashboard_rows as dr
+    import lifestage
+
+    healthy = {
+        "id": "w1",
+        "name": "wt",
+        "project": "acme/widgets",
+        "path": str(tmp_path),
+        "goal": "ship it",
+        "card": "wt",
+        "mr": {"iid": 7, "state": "opened"},
+        "life": {"pile": "active", "by": "agent"},
+        "rebase": None,
+        "local": None,
+        "agent": {"state": "working", "type": "codex", "last": "ok"},
+        "next": {"step": "ready", "owner": "greenlight", "action": "mark ready"},
+    }
+    assert dr._normalize_row(dict(healthy)) == healthy
+
+    # Each damaged field triggers _repair_row and is normalized cleanly.
+    for field, bad, check in (
+        ("project", 123, lambda r: r["project"] == ""),
+        ("path", None, lambda r: r["path"] == ""),
+        ("goal", ["x"], lambda r: r["goal"] == ""),
+        ("card", 99, lambda r: "card" not in r),
+        ("mr", "broken", lambda r: r["mr"] is None and r.get("_mr_inconclusive") is True),
+        ("life", "broken", lambda r: "life" not in r),
+        ("rebase", 7, lambda r: "rebase" not in r),
+        ("local", [], lambda r: "local" not in r),
+        ("agent", "broken", lambda r: r["agent"] == {"state": "none", "type": None, "last": ""}),
+        ("agent", {"state": "", "type": "codex", "last": "ok"}, lambda r: r["agent"]["state"] == "none"),
+        ("agent", {"state": "working", "last": "ok"}, lambda r: "type" in r["agent"] and r["agent"]["type"] is None),
+        ("agent", {"state": "working", "type": "codex", "last": 42}, lambda r: r["agent"]["last"] == ""),
+        ("next", "broken", lambda r: r["next"] == {"step": "freeform", "owner": "parked", "action": ""}),
+        ("next", {"step": "", "owner": "greenlight", "action": "ok"}, lambda r: r["next"]["step"] == "freeform"),
+        ("next", {"step": "ready", "owner": "", "action": "ok"}, lambda r: r["next"]["owner"] == "parked"),
+        ("next", {"step": "ready", "owner": "greenlight", "action": 9}, lambda r: r["next"]["action"] == ""),
+    ):
+        row = {**healthy, "agent": dict(healthy["agent"]), "next": dict(healthy["next"]), field: bad}
+        assert check(dr._normalize_row(row)), f"failed repair for {field}={bad!r}: {row}"
+
+    # live_rows rejects bool (even when int key 1 exists) and unhashable ids, repairs damaged fields, and keeps healthy rows.
+    live = {
+        1: ({"worktreeId": 1, "displayName": "int-wt", "path": str(tmp_path / "int"), "repo": "widgets", "branch": "refs/heads/f1", "comment": "live goal", "agents": []}, {}),
+        "w2": ({"worktreeId": "w2", "displayName": "ok-wt", "path": str(tmp_path / "ok"), "repo": "widgets", "branch": "refs/heads/f2", "comment": "ok", "agents": []}, {}),
+    }
+    joined = dr.live_rows(
+        [
+            {"id": True, "name": "bool-id", "path": str(tmp_path / "b")},
+            {"id": ["unhashable"], "name": "list-id", "path": str(tmp_path / "l")},
+            {"id": 1, "name": "", "path": "", "goal": 123, "card": ["bad"]},
+            {"id": "w2", "name": "ok-wt", "path": str(tmp_path / "ok"), "goal": "ok", "card": "w2"},
+        ],
+        live,
+        bases={},
+    )
+    assert len(joined) == 2 and all(not isinstance(r["id"], bool) for r in joined)
+    by_id = {r["id"]: r for r in joined}
+    assert set(by_id) == {1, "w2"}
+    assert by_id[1]["name"] == "int-wt" and by_id[1]["path"] == str(tmp_path / "int")
+    assert by_id[1]["goal"] == "live goal" and "card" not in by_id[1]
+    assert by_id["w2"]["card"] == "w2"
+    # Even without a scanned int-1 row, id=True must not be accepted as int key 1.
+    bool_only = dr.live_rows([{"id": True, "name": "bool-id", "path": str(tmp_path / "b")}], {1: live[1]}, bases={})
+    assert len(bool_only) == 1 and type(bool_only[0]["id"]) is int and bool_only[0]["name"] == "int-wt"
+
+    # _is_keyable_row accepts str id/name with optional str card and rejects non-str/empty/bad card.
+    assert src_mod._is_keyable_row({"id": "w1", "name": "wt"}) is True
+    assert src_mod._is_keyable_row({"id": "w1", "name": "wt", "card": "c1"}) is True
+    assert src_mod._is_keyable_row({"id": "w1", "name": "wt", "card": 123}) is False
+    assert src_mod._is_keyable_row({"id": "", "name": "wt"}) is False
+    assert src_mod._is_keyable_row({"id": "w1", "name": ""}) is False
+    assert src_mod._is_keyable_row("not-a-dict") is False
+
+    # lifestage.block_of handles empty/None roster, non-dict mr, closed mr, and matching open mr.
+    roster = {"acme/widgets!7": {"reason": "review", "why": "requested"}}
+    assert lifestage.block_of(healthy, None) is None
+    assert lifestage.block_of(healthy, {}) is None
+    assert lifestage.block_of({"project": "acme/widgets", "mr": "broken"}, roster) is None
+    assert lifestage.block_of({"project": "acme/widgets", "mr": {"iid": 7, "state": "merged"}}, roster) is None
+    assert lifestage.block_of(healthy, roster) == {"reason": "review", "why": "requested"}

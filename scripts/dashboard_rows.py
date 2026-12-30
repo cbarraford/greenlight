@@ -230,11 +230,9 @@ def hidden_tree(w, row=None):
     shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR or goal (a backfill) keeps it. The comment counts
     as the scan reads it: an old "dispatched <date>" status line is no goal (greenlight.goal_with_backfill)."""
     c = (w.get("comment") or "").strip()
-    raw_goal = (row or {}).get("goal")
-    goal = (raw_goal if isinstance(raw_goal, str) else "") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
-    raw_mr = (row or {}).get("mr")
+    goal = (g if isinstance(g := (row or {}).get("goal"), str) else "") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
     return ade_common.hidden_scratch(w.get("path"), goal=goal, agents=w.get("agents"),
-                                     mr=raw_mr if isinstance(raw_mr, dict) else None, main=bool(w.get("isMainWorktree")))
+                                     mr=m if isinstance(m := (row or {}).get("mr"), dict) else None, main=bool(w.get("isMainWorktree")))
 
 
 def live_rows(rows, live, *, bases=None):
@@ -242,12 +240,9 @@ def live_rows(rows, live, *, bases=None):
     rows for new workspaces. The ADE repo name groups each window's projects."""
     if bases is None:
         bases = greenlight.base_branches([w for w, _ in live.values()])
-    rows = [
-        r for r in (rows if isinstance(rows, list) else ())
-        if isinstance(r, dict) and isinstance(r.get("id"), str | int) and not isinstance(r.get("id"), bool)
-        and r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)  # a scan from before on_base
-        and not hidden_tree(live[r["id"]][0], r)  # a scan from before scratch_row
-    ]
+    rows = [r for r in (rows if isinstance(rows, list) else ())
+            if isinstance(r, dict) and (isinstance(rid := r.get("id"), str) or (isinstance(rid, int) and not isinstance(rid, bool)))
+            and rid in live and not greenlight.on_base(live[rid][0], bases) and not hidden_tree(live[rid][0], r)]
     known = {r["id"] for r in rows}
     for wid, (w, ag) in live.items():  # with an agent or a goal
         if wid in known or w.get("isMainWorktree") or w.get("isArchived") or not w.get("branch") or greenlight.on_base(w, bases) \
@@ -260,29 +255,27 @@ def live_rows(rows, live, *, bases=None):
     for r in rows:
         w = live[r["id"]][0]
         r["repo"] = w.get("repo") or ""
-        if not (isinstance(r.get("path"), str) and r["path"]):  # a corrupt scan row: the live worktree knows where it is
-            r["path"] = w["path"]
-        if not (isinstance(r.get("name"), str) and r["name"]):
-            r["name"] = w.get("displayName") or ""
-        if not isinstance(r.get("goal"), str):
-            r["goal"] = (w.get("comment") or "").strip()
-        if not isinstance(r.get("card"), str | None):
-            r.pop("card", None)
+        if not (isinstance(r.get("path"), str) and r["path"] and isinstance(r.get("name"), str) and r["name"]
+                and isinstance(r.get("goal"), str) and (r.get("card") is None or isinstance(r.get("card"), str))):
+            if not (isinstance(r.get("path"), str) and r["path"]):  # a corrupt scan row: the live worktree knows where it is
+                r["path"] = w["path"]
+            if not (isinstance(r.get("name"), str) and r["name"]):
+                r["name"] = w.get("displayName") or ""
+            if not isinstance(r.get("goal"), str):
+                r["goal"] = (w.get("comment") or "").strip()
+            if r.get("card") is not None and not isinstance(r.get("card"), str):
+                r.pop("card", None)
     return rows
 
 
-def _normalize_row(r):
-    """Ensure a scan row's nested fields have safe shapes (handles corrupt/partial last.json rows)."""
-    if not isinstance(r.get("project"), str):
-        r["project"] = ""  # progress(), moves() and the sign-off move read r["project"] once a row has a forge or an MR
-    if not isinstance(r.get("path"), str):
-        r["path"] = ""
-    if not isinstance(r.get("goal"), str):
-        r["goal"] = ""
-    if not isinstance(r.get("card"), str | None):
+def _repair_row(r):
+    """Repair damaged or missing fields on a scan row (cold path for corrupt/partial last.json rows)."""
+    for key in ("project", "path", "goal"):
+        if not isinstance(r.get(key), str):
+            r[key] = ""  # progress(), moves() and the sign-off move read r["project"] once a row has a forge or an MR
+    if r.get("card") is not None and not isinstance(r.get("card"), str):
         r.pop("card", None)
-    mr = r.get("mr")
-    if mr is not None and not isinstance(mr, dict):
+    if r.get("mr") is not None and not isinstance(r.get("mr"), dict):
         r["mr"] = None
         r["_mr_inconclusive"] = True
     for key in ("life", "rebase", "local"):
@@ -293,17 +286,31 @@ def _normalize_row(r):
     if not isinstance(r["agent"].get("state"), str) or not r["agent"]["state"]:
         r["agent"]["state"] = "none"
     r["agent"].setdefault("type", None)
-    last = r["agent"].get("last")
-    r["agent"]["last"] = last if isinstance(last, str) else ""
+    if not isinstance(r["agent"].get("last"), str):
+        r["agent"]["last"] = ""
     nx = r.get("next")
     r["next"] = nx if isinstance(nx, dict) else {"step": "freeform", "owner": "parked", "action": ""}
     if not isinstance(r["next"].get("step"), str) or not r["next"]["step"]:
         r["next"]["step"] = "freeform"
     if not isinstance(r["next"].get("owner"), str) or not r["next"]["owner"]:
         r["next"]["owner"] = "parked"
-    action = r["next"].get("action")
-    r["next"]["action"] = action if isinstance(action, str) else ""
+    if not isinstance(r["next"].get("action"), str):
+        r["next"]["action"] = ""
     return r
+
+
+def _normalize_row(r):
+    """Ensure a scan row's nested fields have safe shapes (handles corrupt/partial last.json rows)."""
+    ag, nx, mr, card = r.get("agent"), r.get("next"), r.get("mr"), r.get("card")
+    if (isinstance(r.get("project"), str) and isinstance(r.get("path"), str) and isinstance(r.get("goal"), str)
+            and (card is None or isinstance(card, str)) and (mr is None or isinstance(mr, dict))
+            and (r.get("life") is None or isinstance(r.get("life"), dict))
+            and (r.get("rebase") is None or isinstance(r.get("rebase"), dict))
+            and (r.get("local") is None or isinstance(r.get("local"), dict))
+            and isinstance(ag, dict) and isinstance(ag.get("state"), str) and ag["state"] and "type" in ag and isinstance(ag.get("last"), str)
+            and isinstance(nx, dict) and isinstance(nx.get("step"), str) and nx["step"] and isinstance(nx.get("owner"), str) and nx["owner"] and isinstance(nx.get("action"), str)):
+        return r
+    return _repair_row(r)
 
 
 def parked_by_hand(w, r):

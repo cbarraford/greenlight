@@ -608,9 +608,7 @@ def blocks(max_age=6 * 3600):
 def block_of(r, roster):
     """The block on me for this row's open MR, or None."""
     mr = r.get("mr")
-    if not isinstance(mr, dict):
-        return None
-    return mr.get("state") == "opened" and (roster or {}).get(f"{r.get('project')}!{mr.get('iid')}") or None
+    return isinstance(mr, dict) and bool(roster) and mr.get("state") == "opened" and roster.get(f"{r.get('project')}!{mr.get('iid')}") or None
 
 
 WAS = ("pile", "by", "holder", "do", "why", "suggestion", "blocker", "stage", "stage_name", "sub", "sub_name", "at")
