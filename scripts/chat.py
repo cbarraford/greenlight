@@ -1230,10 +1230,11 @@ def session(engine, val=None, subscription=None):
             if scope_current_unlocked():
                 _write_private(f, val)
     try:
-        with open(f) as fh:
-            return fh.read().strip()
-    except FileNotFoundError:
+        with open(f, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
+    return sid if sid and "\x00" not in sid else None
 
 
 def cleanup_run(pid, birth=None):
@@ -2546,9 +2547,12 @@ def _session_stamp(engine, path=None):
     """Native session files are rewritten on success. A failed cache update must never enable a stale Compact."""
     path = path or session_path(engine)
     try:
-        with open(path) as fh:
-            return _session_digest(fh.read().strip(), os.stat(path).st_mtime_ns)
-    except FileNotFoundError:
+        with open(path, encoding="utf-8") as fh:
+            sid = fh.read().strip()
+        if not sid or "\x00" in sid:
+            return None
+        return _session_digest(sid, os.stat(path).st_mtime_ns)
+    except (FileNotFoundError, UnicodeDecodeError):
         return None
 
 
