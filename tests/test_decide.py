@@ -940,7 +940,7 @@ def test_haiku_cli_respects_deadline_cap(decide_env, monkeypatch):
     assert seen_timeouts == [12.0]
 
 
-def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, monkeypatch):
+def test_audit_keeps_working_across_api_and_subscription_limits(decide_env, signed_in_agents, monkeypatch):
     import audit
 
     monkeypatch.setenv("TYPESAFE_API_KEY", "jev-test")
@@ -1296,7 +1296,7 @@ def test_haiku_cli_holds_back_on_its_own_limit_with_logins_listed(decide_env, mo
 
 
 @pytest.mark.parametrize(("primary", "backup"), [("claude", "agy"), ("agy", "codex"), ("codex", "claude")])
-def test_tool_free_decisions_and_quota_chain(decide_env, monkeypatch, primary, backup):
+def test_tool_free_decisions_and_quota_chain(decide_env, signed_in_agents, monkeypatch, primary, backup):
     """Exercise argv, stdin, envelopes, workspace cleanup, cooldown and cache through real subprocesses, with the production
     tool controls (no synthetic switch): each CLI checks the flags it gets and answers in its real output format."""
     home = decide_env.home
