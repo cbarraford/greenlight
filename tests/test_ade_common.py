@@ -1321,6 +1321,113 @@ def test_claude_setup_screens_wait_on_the_user():
         assert ade_basement.state("host.local", screen, "claude") == "waiting"  # its pane title is still the host's name
 
 
+# Claude Code 2.1.358's first-run theme picker in desktop-sized panes (30-35 rows, where its tall ASCII mascot pushes
+# "Welcome to Claude Code v2.1.358" off the top) and in short/narrow panes (12-18 rows or 40 cols), captured live.
+CLAUDE_THEME_NO_BANNER_100X30 = """\
+ *                                 ░░░░
+                                 ░░░░░░░░
+                               ░░░░░░░░░░░░░░░░
+       █████████                                        *
+      ██▄█████▄██                        *
+       █████████      *
+.......█ █   █ █..........................................
+
+ Let's get started.
+
+ Choose the text style that looks best with your terminal
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-friendly)
+     Light mode (colorblind-friendly)
+     Dark mode (ANSI colors only)
+     Light mode (ANSI colors only)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+""".splitlines()
+
+CLAUDE_THEME_NO_BANNER_40X24 = """\
+ Let's get started.
+
+ Choose the text style that looks best
+ with your terminal
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-friendly)
+     Light mode (colorblind-friendly)
+     Dark mode (ANSI colors only)
+     Light mode (ANSI colors only)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ enter to continue · ctrl+t to disable
+ highlighting
+""".splitlines()
+
+CLAUDE_THEME_NO_BANNER_80X12 = """\
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+""".splitlines()
+
+
+def test_claude_theme_setup_without_top_banner_waits_on_the_user():
+    """In 30-35 row panes Claude draws its mascot and scrolls 'Welcome to Claude Code v...' off the top; short and narrow
+    panes do the same. Without bannerless recognition, '❯ ✔ Auto (match terminal)' looked like an unsent draft and
+    ade_basement.state reported done instead of waiting."""
+    ask = {"agent": "claude", "kind": "trust", "text": ade_common.SETUP_TEXT, "cmd": ""}
+    dark_picked = [
+        x.replace(" ❯ ✔ Auto", "   ✔ Auto").replace("     Dark mode", " ❯   Dark mode")
+        for x in CLAUDE_THEME_NO_BANNER_100X30
+    ]
+    ctrl_t_off = [x.replace("disable highlighting", "enable highlighting") for x in CLAUDE_THEME_NO_BANNER_100X30]
+    tall_35 = ["   ░░░░░░░░░░░░░░░░░░░    *                ██▓░░      ▓", "                                             ░▓▓███▓▓░",
+               *CLAUDE_THEME_NO_BANNER_100X30]
+    ansi = [
+        x.replace("Choose", "\x1b[1mChoose\x1b[0m").replace("❯", "\x1b[38;5;153m❯\x1b[39m")
+        for x in CLAUDE_THEME_NO_BANNER_100X30
+    ]
+    short_18_bottom = [
+        " Choose the text style that looks best with your terminal",
+        " To change this later, run /theme", "",
+        "   ↑ 2 more", "     Light mode", " ❯   Light mode (ANSI colors only)", "",
+        *CLAUDE_THEME_NO_BANNER_80X12[-7:],
+    ]
+    for screen in (CLAUDE_THEME_NO_BANNER_100X30, tall_35, dark_picked, ctrl_t_off, ansi,
+                   CLAUDE_THEME_NO_BANNER_40X24, short_18_bottom, CLAUDE_THEME_NO_BANNER_80X12):
+        assert ade_common.claude_setup(screen), screen[:3]
+        assert ade_common.first_run(screen) == ("claude", ade_common.SETUP_TEXT)
+        assert ade_common.prompt_ask(screen) == ask
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "claude") == "waiting"
+
+
 # Codex 0.180.0 with nobody signed in, captured live
 CODEX_SIGN_IN = """\
   Welcome to Codex, OpenAI's command-line coding agent
@@ -1573,13 +1680,34 @@ def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):
 def test_claude_setup_words_in_a_session_are_not_the_setup():
     """Setup is over once a trust question, an input box or a reply follows it, and a session may quote its words."""
     rule = "─" * 60
-    for screen in CLAUDE_SETUP_SCREENS:
+    for screen in (*CLAUDE_SETUP_SCREENS, CLAUDE_THEME_NO_BANNER_100X30, CLAUDE_THEME_NO_BANNER_40X24):
         typed = [*screen, rule, "❯ fix the bug", rule, "  ⏵⏵ auto mode on (shift+tab to cycle)"]
         assert ade_common.prompt_ask(typed) is None
         assert ade_common.draft(typed) == "fix the bug"
         assert (ade_common.prompt_ask([*screen, *CLAUDE_REAL_REPO_TRUST]) or {}).get("text") == "Trust this repository?"
         assert not ade_common.claude_setup(["⏺ Bash(cat setup.txt)", *(f"     {x}" for x in screen)])
     assert not ade_common.claude_setup(CLAUDE_SETUP_SCREENS[0][:4])  # the banner alone
+    # Indented tool output whose leading `⏺ Bash(...)` scrolled off the top, or Codex/Gemini quoting the theme screen
+    assert not ade_common.claude_setup([f"     {x}" for x in CLAUDE_THEME_NO_BANNER_100X30])
+    assert not ade_common.claude_setup(["• Ran cat theme.txt", *CLAUDE_THEME_NO_BANNER_100X30])
+    assert not ade_common.claude_setup(["✦ Here is the menu:", *CLAUDE_THEME_NO_BANNER_100X30])
+    # Code, diffs, prose, user drafts, or partial fragments must never false-positive
+    code_snippet = [
+        ' _SETUP_RE = re.compile(r"Choose the text style that looks best")',
+        '  1  function greet() {',
+        '  2 -  console.log("Hello, World!");',
+        '  2 +  console.log("Hello, Claude!");',
+        '  3  }',
+    ]
+    assert not ade_common.claude_setup(code_snippet) and ade_common.prompt_ask(code_snippet) is None
+    draft_with_prose = [" Choose the text style that looks best with your terminal", " To change this later, run /theme",
+                        "❯ ✔ Auto (match terminal)"]
+    assert not ade_common.claude_setup(draft_with_prose)
+    assert ade_common.draft(draft_with_prose) == "✔ Auto (match terminal)"
+    assert ade_common.screen_state(draft_with_prose)["state"] == "unsent_draft"
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:10])  # mascot + heading only, no picker/footer
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:-1])  # missing theme footer
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[-2:])  # footer alone
 
 
 # Claude Code 2.1.341's one-time warning for `--permission-mode bypassPermissions` (until settings.json has

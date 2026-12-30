@@ -26,6 +26,14 @@ SETUP_TEXT = "Claude Code's first-time setup isn't finished: answer its question
 _SETUP_BANNER_RE = re.compile(r"Welcome to Claude Code v\d")
 _SETUP_RE = re.compile(r"\s*(?:Choose the text style that looks best|Select login method:|Paste code here if prompted|Security notes:"
                        r"|Use Claude Code's terminal setup\?|\W*(?:Login successful\.\s*)?Press Enter to continue)", re.I)
+# In 30-37 row panes Claude draws its tall mascot and scrolls the banner off the top of the theme picker; short/narrow panes do too.
+_THEME_HEAD_RE = re.compile(r" {0,2}(?:Choose the text style that looks best\b|To change this later, run /theme$)", re.I)
+_THEME_OPT_RE = re.compile(r" {1,2}❯\s+(?:✔\s+)?\S")
+_THEME_FOOT_RE = re.compile(
+    r" {0,2}(?:↑/↓ to navigate · )?enter to continue · ctrl\+t to (?:disable|enable) highlighting$",
+    re.I,
+)
+_SESSION_EDGE = "❯›>⏺●•✦─╭"
 
 
 def project_folder(path: str) -> str:
@@ -57,14 +65,32 @@ _BASH_HEAD_RE = re.compile(r"\s*Bash command\s*", re.I)
 _NOT_YOU_RE = re.compile(r"\s*(?:<task-notification|<command-name>(?!/goal\b)|<local-command-|\Z)")
 
 
+def _theme_setup(rows: Sequence[str]) -> bool:
+    """Claude Code's first-run theme picker when the tall mascot (30–37 rows) or a short pane pushes the banner off the top."""
+    if not rows or any(x[0] in _SESSION_EDGE for x in rows):
+        return False
+    head = max((i for i, x in enumerate(rows) if _THEME_HEAD_RE.match(x)), default=-1)
+    if head < 0:
+        return False
+    under = rows[head + 1 :]
+    if not under or not any(_THEME_OPT_RE.match(x) for x in under):
+        return False
+    return any(
+        _THEME_FOOT_RE.match(" ".join([under[-k], *(r.lstrip() for r in under[len(under) - k + 1 :])]))
+        for k in range(1, min(3, len(under)) + 1)
+    )
+
+
 def claude_setup(lines: Sequence[object]) -> bool:
-    """Whether the screen is one of Claude Code's first-run setup screens: its banner, a known question, and no input box,
-    reply or rule at the left edge below them (a session that quotes these words has one).
-    ponytail: needs the banner on screen, so a pane too short to show it (under about 22 rows) isn't recognised."""
+    """Whether the screen is one of Claude Code's first-run setup screens: its banner and a known question with no input box,
+    reply or rule at the left edge below them (a session that quotes these words has one), or the first-run theme picker
+    when the tall mascot (30–37 rows) or a short pane pushes the banner off the top."""
     rows = [t for x in lines if (t := plain(str(x)).rstrip())]
     top = max((i for i, x in enumerate(rows) if _SETUP_BANNER_RE.match(x)), default=-1)
-    under = rows[top + 1:]
-    return top >= 0 and any(_SETUP_RE.match(x) for x in under) and not any(x[0] in "❯›>⏺●─╭" for x in under)
+    if top >= 0:
+        under = rows[top + 1 :]
+        return any(_SETUP_RE.match(x) for x in under) and not any(x[0] in "❯›>⏺●─╭" for x in under)
+    return _theme_setup(rows)
 
 
 def claude_prompted(d: dict[str, Any]) -> bool:
