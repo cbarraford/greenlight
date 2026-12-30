@@ -1151,3 +1151,39 @@ def test_a_worker_job_is_waited_for_past_the_suites_ahead_of_it(env, tmp_path, m
         tryout._run_worker_tryout("worker:macbook", tmp_path, tmp_path / "out", ["test-ui"], "swift",
                                   {"max_slots": 1, "min_free_gb": 0.01, "gc_hours": 24, **cfg}, False, True)
     assert start + wait <= poll.call_args.args[-1] <= time.monotonic() + wait
+
+
+def test_worker_eligibility_caps_by_worker_max_slots_and_prefers_daytime_worker_for_windowless(env, monkeypatch):
+    _, tryout, tw = env
+    now = time.time()
+    # Server cfg says host_slots=2, but worker itself advertises max_slots=1 with 1 active job -> must report busy.
+    st_cap1 = {
+        "enabled": True, "ac_power": True, "disk_ok": True, "in_gui_window": False, "screen_locked": False,
+        "pools": {"flat": 0, "cpu": 0, "ios": 1, "gui": 0}, "active_jobs": ["j1"], "max_slots": 1, "server_ts": now,
+    }
+    el1 = tw.evaluate_worker_eligibility(st_cap1, now=now, pool="cpu", needs_window_flag=False, max_slots=2)
+    assert el1["busy"] is True and el1["windowed_ok"] is False
+
+    # Worker advertises max_slots=2 and server allows 2: cpu pool is free alongside 1 ios job.
+    st_cap2 = {**st_cap1, "max_slots": 2}
+    el2 = tw.evaluate_worker_eligibility(st_cap2, now=now, pool="cpu", needs_window_flag=False, max_slots=2)
+    assert el2["busy"] is False and el2["any_busy"] is True and el2["windowed_ok"] is False
+
+    # Daytime idle worker is preferred over idle desktop mini for windowless jobs.
+    _heartbeat(tryout, tw, "macbook", enabled=True, ac_power=True, in_gui_window=False, screen_locked=False, max_slots=2)
+    mini_idle = {"host": "mini", "reachable": True, "eligible": True, "busy": False, "any_busy": False}
+    real_probe = tryout._probe_host_slot
+    with mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+         mock.patch.object(tryout, "_probe_host_slot", side_effect=lambda h, *a, **kw: mini_idle if h == "mini" else real_probe(h, *a, **kw)):
+        assert tryout.select_remote_host(["mini", "worker:macbook"], {"max_slots": 1}, pool="cpu", needs_window=False) == "worker:macbook"
+
+    # default_worker_max_slots scales to 2 on >=16 GiB / >=8-core Macs and stays 1 on 8 GiB or fewer cores.
+    monkeypatch.setattr(tw.sys, "platform", "darwin")
+    monkeypatch.setattr(tw.os, "cpu_count", lambda: 12)
+    with mock.patch("subprocess.check_output", return_value=str(32 << 30)):
+        assert tw.default_worker_max_slots() == 2
+    with mock.patch("subprocess.check_output", return_value=str(8 << 30)):
+        assert tw.default_worker_max_slots() == 1
+    monkeypatch.setattr(tw.os, "cpu_count", lambda: 4)
+    with mock.patch("subprocess.check_output", return_value=str(32 << 30)):
+        assert tw.default_worker_max_slots() == 1
