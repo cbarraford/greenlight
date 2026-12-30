@@ -6182,10 +6182,13 @@ def test_chat_no_fallback_agy_oauth_sanitizes_url(gl_home, tmp_path, monkeypatch
     base_env = {k: v for k, v in os.environ.items() if k != "GREENLIGHT_REQUEST_FILE"}
     base_env.update(GREENLIGHT_HOME=str(gl_home), AGY_HOME=str(agy_dir))
     monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["agy"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {"agy": {"bin": str(agy_bin), "bypass": True}})
 
     for warm in (False, True):
         chat.harness.clear_auth_failure("agy")
         chat.harness.clear_limit("agy")
+        assert chat.harness.unavailable("agy") is None
         if spawn_log.exists():
             spawn_log.unlink()
         env = base_env | {"GREENLIGHT_WARM_CHIEF": "1" if warm else "0"}
