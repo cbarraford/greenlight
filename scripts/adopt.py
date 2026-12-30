@@ -194,9 +194,11 @@ def cand(m, me=None):
     return out
 
 
-GH_SEARCH = """query($q: String!) {
+GH_SEARCH = """query($q: String!, $after: String) {
   viewer { login }
-  search(type: ISSUE, first: 100, query: $q) {
+  search(type: ISSUE, first: 100, after: $after, query: $q) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
     nodes {
       ... on PullRequest {
         number title isDraft isCrossRepository headRefName headRefOid updatedAt url
@@ -210,6 +212,7 @@ GH_SEARCH = """query($q: String!) {
   }
 }"""
 GH_ROLES = {"author": "author:@me", "reviewer": "review-requested:@me"}
+GH_MAX_PAGES = 10
 GH_RENAMED_TTL = 86400
 SERVER_DOWN = 2  # rename lookups in a row without an answer
 INTERVAL_GRACE_S = 120
@@ -244,18 +247,99 @@ def _gh_cand_extra(p, viewer_login):
     return extra
 
 
+def _gh_cand(p, role, viewer_login):
+    return {
+        "key": f"{p['repository']['nameWithOwner']}!{p['number']}",
+        "project": p["repository"]["nameWithOwner"],
+        "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"],
+        "source_branch": p["headRefName"], "draft": p["isDraft"],
+        "role": "author" if role == "author" else "review",
+        "author": (p["author"] or {}).get("login"),
+        "fork": bool(p.get("isCrossRepository")),
+        "head_repo": greenlight._forge.gh_head_repo(p),
+        "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"],
+        **_gh_cand_extra(p, viewer_login),
+    }
+
+
+def _valid_count(raw):
+    """Non-negative int `issueCount` from GitHub GraphQL search, else None."""
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0 else None
+
+
+def _gh_next_cursor(search, page, seen_cursors, unique_count):
+    """-> (next_cursor_or_None, complete) from one GitHub GraphQL search page."""
+    page_info = search.get("pageInfo")
+    has_next = page_info.get("hasNextPage") if isinstance(page_info, dict) else None
+    if not isinstance(has_next, bool):
+        return None, False
+    if has_next:
+        end_cursor = page_info.get("endCursor")
+        if not isinstance(end_cursor, str) or not end_cursor or end_cursor in seen_cursors or page + 1 >= GH_MAX_PAGES:
+            return None, False
+        return end_cursor, True
+    issue_count = _valid_count(search.get("issueCount"))
+    if issue_count is None or issue_count != unique_count:
+        return None, False
+    return None, True
+
+
+def _gh_page_parts(d):
+    """Extract `(search, nodes, viewer_login, has_errors)` from one GraphQL response, or None if malformed."""
+    if not isinstance(d, dict):
+        return None
+    data = d.get("data")
+    if not isinstance(data, dict):
+        return None
+    search = data.get("search")
+    if not isinstance(search, dict) or not isinstance(search.get("nodes"), list):
+        return None
+    viewer = data.get("viewer")
+    viewer_login = viewer.get("login") if isinstance(viewer, dict) else None
+    return search, search["nodes"], viewer_login, bool(d.get("errors"))
+
+
+def _gh_cands_pages(role, host=""):
+    """-> (candidates, complete) for one GitHub role/host, paginating through search results."""
+    out: list[dict] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    seen_keys: set[str] = set()
+    first_count: int | None = None
+    complete = True
+    for page in range(GH_MAX_PAGES):
+        args = ["api", *(["--hostname", host] if host else []), "graphql",
+                "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}"]
+        if cursor:
+            args += ["-f", f"after={cursor}"]
+        parts = _gh_page_parts(greenlight.gh(*args, "-f", f"query={GH_SEARCH}"))
+        if parts is None:
+            return out, False
+        search, nodes, viewer_login, has_errors = parts
+        ic = _valid_count(search.get("issueCount"))
+        if has_errors or ic is None or (page > 0 and ic != first_count):
+            complete = False
+        if page == 0:
+            first_count = ic
+        for p in nodes:
+            if isinstance(p, dict) and p:
+                c = _gh_cand(p, role, viewer_login)
+                seen_keys.add(c["key"].lower())
+                out.append(c)
+            else:
+                complete = False
+        cursor, page_ok = _gh_next_cursor(search, page, seen_cursors, len(seen_keys))
+        complete = complete and page_ok
+        if not cursor:
+            break
+        seen_cursors.add(cursor)
+    return out, complete
+
+
 def gh_cands(role, host=""):
     """Open PRs I wrote or was asked to review, in cand()'s shape. The key keeps `!` like GitLab's (adopt.json,
     dismissed.json and greenlight's rows all use <project>!<n>)."""
-    d = greenlight.gh("api", *(["--hostname", host] if host else []), "graphql", "-f", f"q=is:pr is:open archived:false {GH_ROLES[role]}", "-f", f"query={GH_SEARCH}")
-    data = d.get("data") or {}
-    viewer_login = (data.get("viewer") or {}).get("login")
-    return [{"key": f"{p['repository']['nameWithOwner']}!{p['number']}", "project": p["repository"]["nameWithOwner"],
-             "project_id": None, "iid": p["number"], "forge": "github", "title": p["title"], "source_branch": p["headRefName"],
-             "draft": p["isDraft"], "role": "author" if role == "author" else "review", "author": (p["author"] or {}).get("login"),
-             "fork": bool(p.get("isCrossRepository")), "head_repo": greenlight._forge.gh_head_repo(p),
-             "updated_at": p["updatedAt"], "sha": p["headRefOid"], "web_url": p["url"], **_gh_cand_extra(p, viewer_login)}
-            for p in data["search"]["nodes"] if p]
+    return _gh_cands_pages(role, host)[0]
 
 
 def _renamed_cache_file() -> Path:
@@ -359,15 +443,15 @@ def _roles():
 
 
 def _hosted(forge, host, role):
-    """One self-hosted server's candidates, or None when it didn't answer (a VPN that's down mustn't stop the others)."""
+    """One self-hosted server's candidates, or (None, False) when it didn't answer (a VPN that's down mustn't stop the others)."""
     try:
-        out = gh_cands(role, host) if forge == "github" else gl_cands(role, host)
+        out, ok = _gh_cands_pages(role, host) if forge == "github" else (gl_cands(role, host), True)
     except Exception as e:  # noqa: BLE001
         print(greenlight.scan_cause(e, greenlight.scan_failure(e), f"adopt: {host} didn't answer"), file=sys.stderr)
-        return None
+        return None, False
     for c in out:
         c["host"] = host
-    return out
+    return out, ok
 
 
 def _add_blocked(seen, blocks, down):
@@ -401,28 +485,37 @@ def _add_blocked(seen, blocks, down):
 
 def candidates(forges=("gitlab", "github"), hosts=()):
     """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
-    blocking scan, role config, and every self-hosted server answered). Each MR I'm blocking carries c["block"] = its
-    reason. Only the forges the ADE has repos on are asked, so a GitHub-only setup never needs glab (and vice versa).
-    `hosts`: (forge, host) of each self-hosted server."""
+    blocking scan, all roles, every search page, and every self-hosted server answered). Each MR I'm blocking carries
+    c["block"] = its reason. Only the forges the ADE has repos on are asked, so a GitHub-only setup never needs glab
+    (and vice versa). `hosts`: (forge, host) of each self-hosted server."""
     seen: dict = {}
     roles, roles_ok = _parse_roles()
     down: set[tuple[str, str]] = set()
+    pages_ok = True
     for r in roles:
-        for c in (gl_cands(r) if "gitlab" in forges else []) + (gh_cands(r) if "github" in forges else []):
-            seen.setdefault((c["forge"], "", c["key"].lower()), c)
+        if "gitlab" in forges:
+            for c in gl_cands(r):
+                seen.setdefault((c["forge"], "", c["key"].lower()), c)
+        if "github" in forges:
+            gh_got, gh_ok = _gh_cands_pages(r)
+            pages_ok = pages_ok and gh_ok
+            for c in gh_got:
+                seen.setdefault((c["forge"], "", c["key"].lower()), c)
         for forge, host in hosts:
             if (forge, host) in down:
                 continue
-            got = _hosted(forge, host, r)
+            got, got_ok = _hosted(forge, host, r)
             if got is None:
                 down.add((forge, host))
                 continue
+            pages_ok = pages_ok and got_ok
             for c in got:
                 seen.setdefault((c["forge"], host, c["key"].lower()), c)
     has_gitlab = "gitlab" in forges or any(f == "gitlab" for f, _ in hosts)
     blocks = blocking.blocks() if has_gitlab else {}
     _add_blocked(seen, blocks, down)
-    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), blocks is not None and roles_ok and not down
+    complete = blocks is not None and roles_ok and len(roles) == len(ROLES) and not down and pages_ok
+    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), complete
 
 
 def iso_ts(s):
@@ -614,7 +707,31 @@ def _check_tombstone_and_review(c, dismissed):
     return done, True
 
 
-def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
+def _fork_origin_for(path, project):
+    fo = greenlight.ade_common.fork_origin(path) if path and os.path.isdir(path) else None
+    if fo and project and fo[3].lower() != project.lower():
+        return None
+    return fo
+
+
+def _branch_covered(c, repo, covered_branch, fo_cache=None):
+    if (c["project"], c["source_branch"]) not in covered_branch:
+        return False
+    if not c.get("fork"):
+        return True
+    if c.get("role") != "author" or not repo or not repo.get("path"):
+        return False
+    key = (repo["path"], (c.get("project") or "").lower())
+    if fo_cache is not None and key in fo_cache:
+        fo = fo_cache[key]
+    else:
+        fo = _fork_origin_for(repo["path"], c.get("project"))
+        if fo_cache is not None:
+            fo_cache[key] = fo
+    return _own_fork(c, fo)
+
+
+def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap, fo_cache=None):
     """Return `(verdict, reason, ok)` for one candidate `c`, appending to `create` when adopted."""
     k = c["key"]
     r_any, repo = repos.get(c["project"]), _repo_for(repos, c)
@@ -622,7 +739,7 @@ def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, cr
         return "skip", "ambiguous: several clones match this project path", True
     if r_any and not repo:
         return "skip", f"ambiguous: {c['project']} in the ADE belongs to another host/forge ({c.get('host') or c['forge']} skipped)", True
-    if k in cur or (c["project"], c["source_branch"]) in covered_branch:
+    if k in cur or _branch_covered(c, repo, covered_branch, fo_cache):
         return "skip", "covered: a workspace already has it", True
     if created.get(k, 0) > rows_ts:
         return "skip", "covered: created by an earlier adopt run, not scanned yet", True
@@ -642,7 +759,7 @@ def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, cr
 # --- the plan --------------------------------------------------------------------------------
 
 def plan(rows=None, rows_ts=None, cap=CAP, now=None):
-    """Decide everything, change nothing. -> {"items", "create", "dismissed", "seen", "pings"}."""
+    """Decide everything, change nothing. -> {"items", "create", "dismissed", "pruned", "seen", "pings"}."""
     now = now or time.time()
     if rows is None:
         rows, rows_ts = current_rows()
@@ -654,6 +771,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     covered_branch = {(r["project"], r["branch"]) for r in rows}
     repos, items = repo_map(), []
     busy_cache: dict = {}
+    fo_cache: dict = {}
     create: list = []
     preserve_projs = {p for p, r in repos.items() if r.get("ambiguous")}
     ambig_low = {p.lower() for p in preserve_projs}
@@ -668,7 +786,8 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     # Tombstones: drop ones whose MR closed; add workspaces that vanished while their MR stayed open.
     # Without the blocking scan, an MR missing from open_keys may be a blocked-only one that's still open: keep
     # its tombstone and its seen entry until a run that can tell.
-    dismissed = dict(load(_dismissed(), {}))
+    dismissed_before = dict(load(_dismissed(), {}))
+    dismissed = dict(dismissed_before)
     for k, v in seen_before.items():
         # a swarm worker's checkout that held it is hidden now, not removed: its MR still needs a workspace
         if k in open_keys and k not in cur and v["id"] not in ids and k not in dismissed and not ade_basement.agent_worktree(v["id"]):
@@ -676,7 +795,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
 
     for c in cands:
         verdict, reason, ok = _evaluate_candidate(
-            c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap)
+            c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap, fo_cache)
         blocks_ok = blocks_ok and ok
         c.update(verdict=verdict, reason=reason)
         items.append(c)
@@ -697,13 +816,16 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
                       + "; ".join(f"{i['key']} ({i['reason']})" for i in busy) + "\nOptions: free the branches | leave them"))
     cleared = {i["key"] for i in items if i.get("cleared")}
 
-    def _keep_ambig(k):
-        return k.split("!", 1)[0] in preserve_projs
+    observed_projs = repos.keys() - preserve_projs
 
-    dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_ambig(k)) and k not in cleared}
-    kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_ambig(k))}
+    def _keep_unobserved(k):
+        return k.split("!", 1)[0] not in observed_projs
+
+    dismissed = {k: v for k, v in dismissed.items() if (k in open_keys or not blocks_ok or _keep_unobserved(k)) and k not in cleared}
+    pruned = {k: v for k, v in dismissed_before.items() if k not in dismissed}
+    kept_seen = {k: v for k, v in seen_before.items() if k not in open_keys and (not blocks_ok or _keep_unobserved(k))}
     seen = {**kept_seen, **cur}
-    return {"items": items, "create": create, "dismissed": dismissed, "seen": seen, "pings": pings}
+    return {"items": items, "create": create, "dismissed": dismissed, "pruned": pruned, "seen": seen, "pings": pings}
 
 
 # --- creating --------------------------------------------------------------------------------
@@ -751,7 +873,96 @@ def _prepare_branch(path, want, base):
     return f"{want}-{n}", None
 
 
-def ensure_branch(path, want, upstream=None):
+def _unset_config(path, key):
+    """Unset git config `key`; exit code 5 (key absent) is ok, any other failure (e.g. config.lock) raises."""
+    p = subprocess.run(["git", "-C", path, "config", "--unset-all", "--", key], capture_output=True, text=True, timeout=60)
+    if p.returncode not in (0, 5):
+        raise RuntimeError(f"git config --unset-all {key}: {(p.stderr or p.stdout).strip()[:300]}")
+
+
+def _flag_and_switch(path, want, *, create_new, untrusted):
+    """Switch to `want` (`-c` when new, `-C` when moving an ancestor), flagging it untrusted first if required."""
+    import harness  # noqa: PLC0415
+
+    flagged = bool(untrusted and harness.flag_untrusted_branch(path, want))
+    try:
+        git(path, "switch", "-c" if create_new else "-C", want)
+    except Exception:
+        if flagged and create_new:
+            harness.unflag_missing_branch(path, want)
+        raise
+
+
+_EXACT_ORIGIN_FETCH_RE = re.compile(r"^\+?refs/heads/([^*]+):refs/remotes/origin/\1$")
+_IDENTITY_ORIGIN_FETCH_RE = re.compile(r"^\+?refs/heads/(.+):refs/remotes/origin/\1$")
+
+
+def _ref_overlaps_prefix(pattern: str, prefix: str) -> bool:
+    stem = prefix.rstrip("/")
+    if pattern == stem or pattern.startswith(prefix):
+        return True
+    return "*" in pattern and prefix.startswith(pattern.split("*", 1)[0])
+
+
+def _conflicts_with_origin_wildcard(spec: str) -> bool:
+    """True when a positive non-identity refspec overlaps `refs/heads/*` or `refs/remotes/origin/*`."""
+    s = spec.strip()
+    if not s or s.startswith("^") or ":" not in s or _IDENTITY_ORIGIN_FETCH_RE.fullmatch(s):
+        return False
+    src, dst = s.lstrip("+").rsplit(":", 1)
+    return _ref_overlaps_prefix(src, "refs/heads/") or _ref_overlaps_prefix(dst, "refs/remotes/origin/")
+
+
+def _excluded_origin_ref(spec: str, src_ref: str) -> bool:
+    """True when negative fetch refspec `spec` (`^...`) excludes `src_ref`."""
+    s = spec.strip()
+    if not s.startswith("^"):
+        return False
+    pat = s[1:]
+    if "*" in pat:
+        pre, suf = pat.split("*", 1)
+        return src_ref.startswith(pre) and src_ref.endswith(suf) and len(src_ref) >= len(pre) + len(suf)
+    return src_ref == pat
+
+
+def _verify_origin_upstream(path, want, upstream, ref):
+    got_remote = git(path, "config", "--get", f"branch.{want}.remote", check=False)
+    got_merge = git(path, "config", "--get", f"branch.{want}.merge", check=False)
+    got_u = git(path, "rev-parse", "--verify", "-q", "--symbolic-full-name", f"{want}@{{u}}", check=False)
+    if got_remote != "origin" or got_merge != f"refs/heads/{upstream}" or got_u != ref:
+        for key in (f"branch.{want}.remote", f"branch.{want}.merge"):
+            _unset_config(path, key)
+        raise RuntimeError(
+            f"cannot set upstream {ref}: resolved to {got_u or '<none>'} ({got_remote or '<none>'}:{got_merge or '<none>'}), "
+            f"expected {ref} (origin:refs/heads/{upstream})"
+        )
+
+
+def _set_origin_upstream(path, want, upstream):
+    """Point local branch `want` at `refs/remotes/origin/<upstream>`, widening single-branch fetch refspecs."""
+    ref, src_ref = f"refs/remotes/origin/{upstream}", f"refs/heads/{upstream}"
+    try:
+        git(path, "branch", f"--set-upstream-to={ref}", "--", want)
+    except RuntimeError:
+        if not git(path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False):
+            raise
+        wildcard = "+refs/heads/*:refs/remotes/origin/*"
+        specs = git(path, "config", "--get-all", "remote.origin.fetch", check=False).splitlines()
+        if any(_excluded_origin_ref(s, src_ref) for s in specs):
+            raise RuntimeError(f"cannot set upstream {ref}: excluded by negative remote.origin.fetch refspec") from None
+        if any(_conflicts_with_origin_wildcard(s) for s in specs):
+            raise RuntimeError(
+                f"cannot set upstream {ref}: custom remote.origin.fetch overlaps refs/heads/* or refs/remotes/origin/*"
+            ) from None
+        if all(_EXACT_ORIGIN_FETCH_RE.fullmatch(s) for s in specs):
+            git(path, "config", "--replace-all", "--", "remote.origin.fetch", wildcard)
+        elif wildcard not in specs:
+            git(path, "config", "--add", "--", "remote.origin.fetch", wildcard)
+        git(path, "branch", f"--set-upstream-to={ref}", "--", want)
+    _verify_origin_upstream(path, want, upstream, ref)
+
+
+def ensure_branch(path, want, upstream=None, *, untrusted=False):
     """Put the new worktree on local branch `want` (Orca may pick `<name>-2`), tracking upstream."""
     if not _valid_branch(want):
         raise ValueError(f"invalid branch name: {want!r}")
@@ -761,20 +972,19 @@ def ensure_branch(path, want, upstream=None):
     if cur != want:
         exists = git(path, "rev-parse", "--verify", "-q", f"refs/heads/{want}", check=False)
         if not exists:
-            git(path, "switch", "-c", want)
+            _flag_and_switch(path, want, create_new=True, untrusted=untrusted)
         elif subprocess.run(["git", "-C", path, "merge-base", "--is-ancestor", f"refs/heads/{want}", "HEAD"],
                             capture_output=True, text=True, timeout=60).returncode == 0:
-            git(path, "switch", "-C", want)  # want is behind HEAD: moving it loses nothing
+            _flag_and_switch(path, want, create_new=False, untrusted=untrusted)  # want is behind HEAD: moving it loses nothing
         else:
             want = cur  # a diverged local branch of that name: leave it alone, keep Orca's
         if cur and cur != want:
             git(path, "branch", "-D", "--", cur, check=False)  # same commit as HEAD
     if upstream:
-        try:
-            git(path, "branch", f"--set-upstream-to=origin/{upstream}", "--", want)
-        except RuntimeError:  # a single-branch clone: git won't track what origin's refspec doesn't fetch, so say it in config
-            git(path, "config", f"branch.{want}.remote", "origin")
-            git(path, "config", f"branch.{want}.merge", f"refs/heads/{upstream}")
+        _set_origin_upstream(path, want, upstream)
+    else:
+        for key in (f"branch.{want}.remote", f"branch.{want}.merge"):
+            _unset_config(path, key)
     return want
 
 
@@ -791,6 +1001,7 @@ def _fetch_branch(path, remote, branch, sha):
     ref = f"refs/remotes/{remote}/{branch}"
     git(path, "fetch", "--", remote, f"+refs/heads/{branch}:{ref}")
     _verify_fetched_sha(git(path, "rev-parse", "--verify", f"{ref}^{{commit}}"), sha, f"{remote}/{branch}")
+    return ref
 
 
 def _fetch_adopt_base(path, c, fo):
@@ -800,15 +1011,14 @@ def _fetch_adopt_base(path, c, fo):
     want = c.get("source_branch") if author else f"mr-{c['iid']}"
     if author and not _valid_branch(want):
         raise ValueError(f"invalid source branch name: {want!r}")
-    if author and not fo:
-        git(path, "fetch", "origin", "--", f"refs/heads/{want}")
-        return f"origin/{want}", want, want, None
+    if author and not fo and not c.get("fork"):
+        ref = f"refs/remotes/origin/{want}"
+        git(path, "fetch", "--", "origin", f"+refs/heads/{want}:{ref}")
+        return ref, want, want, None
     if author and _own_fork(c, fo):
-        _fetch_branch(path, "origin", want, c.get("sha"))
-        return f"origin/{want}", want, want, None
+        return _fetch_branch(path, "origin", want, c.get("sha")), want, want, None
     if author and not c.get("fork"):  # on the base repo itself: origin (the fork) has no such branch to track
-        _fetch_branch(path, remote, want, c.get("sha"))
-        return f"{remote}/{want}", want, None, None
+        return _fetch_branch(path, remote, want, c.get("sha")), want, None, None
     head = f"refs/pull/{c['iid']}/head" if c["forge"] == "github" else f"refs/merge-requests/{c['iid']}/head"
     tmp_ref = f"refs/greenlight/adopt/{os.getpid()}-{c['iid']}"
     try:
@@ -831,9 +1041,7 @@ def create(c):
     import harness  # noqa: PLC0415
 
     path = c["repo"]["path"]
-    fo = greenlight.ade_common.fork_origin(path) if os.path.isdir(path) else None
-    if fo and c.get("project") and fo[3].lower() != c["project"].lower():
-        fo = None
+    fo = _fork_origin_for(path, c.get("project"))
     tmp_ref = None
     try:
         base, want, upstream, tmp_ref = _fetch_adopt_base(path, c, fo)
@@ -857,7 +1065,7 @@ def create(c):
     wt = (res.get("worktree") or res)
     if wt.get("path") and untrusted:
         harness.mark_untrusted_worktree(wt["path"])
-    branch = ensure_branch(wt["path"], want, upstream) if wt.get("path") else None
+    branch = ensure_branch(wt["path"], want, upstream, untrusted=untrusted) if wt.get("path") else None
     return {"path": wt.get("path"), "branch": branch, **({"setup_error": str(res["error"])[-300:]} if res.get("error") else {})}
 
 
@@ -880,9 +1088,13 @@ def apply(p):
     d_f.parent.mkdir(parents=True, exist_ok=True)
     with (d_f.parent / "adopt.lock").open("a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-        cleared = {i["key"] for i in p.get("items") or () if i.get("cleared")}
-        cur_d = {k: v for k, v in load(d_f, {}).items() if k not in cleared}
-        save(d_f, cur_d | p["dismissed"])
+        if "pruned" in p:
+            pruned = _dict(p["pruned"])
+            cur_d = {k: v for k, v in load(d_f, {}).items() if k not in pruned or v != pruned[k]}
+        else:
+            cleared = {i["key"] for i in p.get("items") or () if i.get("cleared")}
+            cur_d = {k: v for k, v in load(d_f, {}).items() if k not in cleared}
+        save(d_f, p["dismissed"] | cur_d)
     st = load(_state_file(), {})
     created = {k: t for k, t in _dict(st.get("created")).items() if k not in p["seen"]}
     for c in p["create"]:
