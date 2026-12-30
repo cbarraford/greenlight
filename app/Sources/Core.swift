@@ -1418,6 +1418,9 @@ final class Core: ObservableObject {
         return changed
     }
 
+    /// Optional test seam: lets `--unittest` exercise `Core.deliver` (`decisions.py answer`) without breaking legacy `selftest` tests.
+    var deliverInTests = false
+
     /// Answers only the selected inbox question (chip, reply field, banner reply or chat chip).
     /// `replyTo`: when an L1 window (or a banner routed to one) answers an outbox ping held by `greenlight`, its chat note/turn goes to that window's Chief.
     func answer(_ q: Question, _ text: String, send doSend: Bool = true, replyTo targetCore: Core? = nil) {
@@ -1449,14 +1452,32 @@ final class Core: ObservableObject {
         // a ping's reply (or its follow-up Options reply) goes to the Chief on the host that asked: its decisions.jsonl holds the question and its board the workspace
         let chatTarget = targetCore.flatMap { ($0 !== self && !$0.closed) ? $0 : nil }
         if doSend {
-            let tag = q.decisionID.map { "@\($0)" } ?? ""
-            let prefix = q.ping ? "(Replying to your question: " : "(Replying to your chat question #\(number)\(tag): "
+            let pingTag: String
+            if q.ping, let rawRecord = q.record {
+                guard let valid = Self.validRecordTag(rawRecord) else {
+                    answersSending.removeValue(forKey: q.id)
+                    unmarkSending(q.id)
+                    for i in questions.indices where questions[i].id == q.id { questions[i].answer = "(resolved: invalid question id)" }
+                    onAnswer(q, text, "stale", "invalid question id")
+                    return
+                }
+                pingTag = valid
+            } else {
+                pingTag = ""
+            }
+            let chatTag = q.decisionID.map { "@\($0)" } ?? ""
+            let prefix = q.ping ? "(Replying to your question\(pingTag): " : "(Replying to your chat question #\(number)\(chatTag): "
             let msg = "\(prefix)\"\(q.text)\")\n\(text)", on = q.host ?? (q.ping ? host : nil)
             onAnswer(q, text, "sending", nil)
-            if q.ping && !selftest { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
+            if q.ping && (!selftest || deliverInTests) { return deliver(q, text, msg, on: on ?? host, replyTo: chatTarget) }
             (chatTarget ?? self).send(msg, shown: text, on: on, answering: Answering(q: q, text: text, owner: chatTarget == nil ? nil : self))
         }
         if !doSend && text == "(dismissed)" && !selftest { dismissOn([q]) }  // the ✕: autonomy.py's gate counts it against its kind
+    }
+
+    private static func validRecordTag(_ id: String) -> String? {
+        guard !id.isEmpty, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }) else { return nil }
+        return "@\(id)"
     }
     /// A ping's answer is recorded by the host that asked before anything else (decisions.py deliver, about a second, never behind a
     /// running turn): one the tick carries out starts there now with no Chief turn; Chief still gets a typed reply, or a kind only it

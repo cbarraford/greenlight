@@ -419,4 +419,45 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
         .replacingOccurrences(of: #""interrupt":"#, with: #""interruptGone":"#).utf8))
     check("interrupt: kept across a relaunch, absent in an older file",
           back?.first?.interrupt == Interrupt(why: "blocking", stuck: 2) && old?.count == 1 && old?.first?.interrupt == nil)
+
+    // Identical blocking pings carry their exact @record ID through decisions.py answer and chat follow-up; stale and malformed IDs stop before chat
+    do {
+        reset()
+        c.deliverInTests = true
+        defer { c.deliverInTests = false }
+        ask("ws1", "18f5fc830445ab31-14694c", text: "Deploy now?")
+        ask("ws2", "18f5fc8350ee1a30-146b9a", text: "Deploy now?")
+        ask("ws3", "bad id", text: "Deploy now?")
+        interrupt("18f5fc830445ab31-14694c", "blocking", 1)
+        interrupt("18f5fc8350ee1a30-146b9a", "blocking", 1)
+        let q1 = open("ws1").first, q2 = open("ws2").first, qBad = open("ws3").first
+        var answerStdins: [String] = []
+        var chatStdins: [String] = []
+        var callCount = 0
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("decisions.py answer") {
+                answerStdins.append(stdin)
+                callCount += 1
+                if callCount == 1 { onLine(#"{"did":"chief","id":"18f5fc830445ab31-14694c"}"#) }
+                else { onLine(#"{"did":"stale","why":"it was already answered"}"#) }
+            } else if remote.contains("chat.py send") {
+                chatStdins.append(stdin)
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        if let q1 { c.answer(q1, "Yes") }
+        _ = spin { c.run == nil && !chatStdins.isEmpty }
+        if let q2 { c.answer(q2, "No") }
+        _ = spin { answerStdins.count == 2 && c.questions.first { $0.id == q2?.id }?.sending == nil }
+        if let qBad { c.answer(qBad, "Yes") }
+        let expected1 = "(Replying to your question@18f5fc830445ab31-14694c: \"Deploy now?\")\nYes"
+        let expected2 = "(Replying to your question@18f5fc8350ee1a30-146b9a: \"Deploy now?\")\nNo"
+        let q2Stale = c.questions.first { $0.id == q2?.id }?.answer == "(resolved: it was already answered)"
+        let qBadStale = c.questions.first { $0.id == qBad?.id }?.answer == "(resolved: invalid question id)"
+            && c.questions.first { $0.id == qBad?.id }?.sending == nil
+        check("interrupt: ping answer carries @record to decisions.py answer and chat.py, and stale/malformed IDs stop before chat",
+              answerStdins == [expected1, expected2] && chatStdins == [expected1] && q2Stale && qBadStale)
+    }
 }
