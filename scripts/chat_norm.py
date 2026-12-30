@@ -6,7 +6,6 @@ JSON event streams into Greenlight's unified chat event stream.
 import contextlib
 import glob
 import json
-import math
 import os
 import random
 import re
@@ -670,7 +669,7 @@ class Norm:
                 return [{"e": "step", "id": step_id(it.get("id")), "title": short(title, 80), "detail": short(detail)}]
             res = it.get("error") or it.get("result") or ""
             return [{"e": "step_done", "id": step_id(it.get("id")), "ok": it.get("status") != "failed" and not it.get("error"),
-                     "out": short(res if isinstance(res, str) else json.dumps(res, ensure_ascii=False), 120)}]
+                     "out": short(_output_text(res), 120)}]
         if t == "item.completed" and itype == "file_change":
             names = [os.path.basename(p) for c in _as_list(it.get("changes")) if isinstance(c, dict) and (p := _as_str(c.get("path")))]
             fid = step_id(it.get("id"))
@@ -919,12 +918,11 @@ class Norm:
             self.last_error = detail
             self.note_error(detail)
             reason = said_text(raw_err) or ("agy was denied permission for " + ", ".join(str(x.get("action") or "a tool") for x in denied) if denied else "")
-            if isinstance(duration, int) and not isinstance(duration, bool):
-                ms: int | None = duration * 1000
-            elif isinstance(duration, float) and math.isfinite(duration * 1000):
-                ms = round(duration * 1000)
-            else:
-                ms = None
+            ms = (
+                round(duration * 1000)
+                if isinstance(duration, int | float) and not isinstance(duration, bool) and -10**12 <= duration <= 10**12
+                else None
+            )
             out.append({"e": "done", "ok": ok, "text": reply if ok else reason or reply or "agy failed",
                         "context": self.context, "window": None, "ms": ms})
         elif event == "error":

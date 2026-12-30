@@ -356,6 +356,31 @@ def test_codex_structured_error_preserves_fallback_across_events_and_auto(gl_hom
     assert recorded and recorded[0][0] == "codex" and "usage_limit_reached" in recorded[0][1]
     assert "Request rejected" in log.getvalue() and "{" not in log.getvalue()
 
+    # Two-event Codex failure (error without code + turn.failed with code) and stderr-only Codex turn.failed both fall back
+    codex_two_bin = _write_stub(
+        tmp_path / "codex_two",
+        "emit(type='error', message='Try again later.')\n"
+        "emit(type='turn.failed', error={'message': 'Request rejected', 'code': 'insufficient_quota'})\n"
+        "sys.exit(1)\n",
+    )
+    bins["codex"] = codex_two_bin
+    monkeypatch.setattr(auto, "_auto_chain", lambda _a: [("codex", None, None), ("claude", None, None)])
+    recorded.clear()
+    rec_two = auto._run_candidates({"prompt": "hi", "cwd": str(tmp_path), "provider": "codex"}, io.StringIO())
+    assert rec_two["status"] == "ok" and rec_two["engine"] == "claude"
+    assert recorded and "insufficient_quota" in recorded[0][1]
+
+    codex_stderr_bin = _write_stub(
+        tmp_path / "codex_stderr",
+        "print(json.dumps({'type': 'turn.failed', 'error': {'message': 'Request rejected', 'code': 'usage_limit_reached'}}), file=sys.stderr, flush=True)\n"
+        "sys.exit(1)\n",
+    )
+    bins["codex"] = codex_stderr_bin
+    recorded.clear()
+    rec_stderr = auto._run_candidates({"prompt": "hi", "cwd": str(tmp_path), "provider": "codex"}, io.StringIO())
+    assert rec_stderr["status"] == "ok" and rec_stderr["engine"] == "claude"
+    assert recorded and "usage_limit_reached" in recorded[0][1]
+
     # Recovered Gemini severity=error on stdout or JSON error on stderr must NOT cause false automation rate-limit fallback
     gemini_bin = _write_stub(
         tmp_path / "gemini",
@@ -403,6 +428,17 @@ def test_structured_tool_outputs_preserve_all_fields_and_mask_non_ascii(tmp_path
     assert "4711-0815" not in non_ascii_ev[0]["out"]
     assert "4711-0815" not in non_ascii_ev[0].get("full", "")
 
+    codex_mcp = n.codex({
+        "type": "item.completed",
+        "item": {"id": "m1", "type": "mcp_tool_call", "tool": "read", "status": "completed", "result": {"content": secret_line}},
+    })
+    assert "für Büro" in codex_mcp[0]["out"]
+    mask_attachment_events(
+        codex_mcp, True, needles, set(),
+        chat_dir=str(tmp_path), mentions_fn=attach.mentions, hide_fn=attach.hide, hidden_text=attach.HIDDEN,
+    )
+    assert "4711-0815" not in codex_mcp[0]["out"]
+
 
 def test_codex_resumed_usage_never_goes_negative():
     n = Norm()
@@ -426,7 +462,9 @@ def test_agy_non_finite_duration_and_terminal_norm_crash_never_fakes_success(gl_
     assert done_nan[0]["ms"] is None
 
     done_bigint = n.agy({"event": "result", "result": {"status": "SUCCESS", "response": "answer", "duration_seconds": 10**310}})
-    assert done_bigint[0]["ok"] is True and done_bigint[0]["text"] == "answer" and done_bigint[0]["ms"] == 10**313
+    assert done_bigint[0]["ok"] is True and done_bigint[0]["text"] == "answer" and done_bigint[0]["ms"] is None
+    done_huge = n.agy({"event": "result", "result": {"status": "SUCCESS", "response": "answer", "duration_seconds": 10**4300 - 1}})
+    assert done_huge[0]["ok"] is True and done_huge[0]["ms"] is None and json.dumps(done_huge[0])
 
     # An unforeseen normalizer exception on a terminal error event on an exit-0 harness must never emit ok=True
     norm = Norm()
@@ -483,6 +521,23 @@ def test_agy_non_finite_duration_and_terminal_norm_crash_never_fakes_success(gl_
     _, rec_err = chat.run([sys.executable, "-c", rec_script], "codex", "", rec_norm)
     assert rec_err == "model failed"
     assert any(e.get("e") == "done" and e.get("text") == "clean fail" for e in rec_events)
+
+    # _record_norm_error extracts fallback hints from Codex `message` and Claude `is_error` `errors`
+    codex_crash = Norm()
+    monkeypatch.setattr(codex_crash, "codex", lambda _d: (_ for _ in ()).throw(RuntimeError("boom")))
+    _, msg_err = chat.run(
+        [sys.executable, "-c", "import json; print(json.dumps({'type':'error','message':{'message':'Try again','code':'insufficient_quota'}}), flush=True)"],
+        "codex", "", codex_crash,
+    )
+    assert msg_err is not None and "insufficient_quota" in msg_err
+
+    claude_crash = Norm()
+    monkeypatch.setattr(claude_crash, "claude", lambda _d: (_ for _ in ()).throw(RuntimeError("boom")))
+    _, errs_err = chat.run(
+        [sys.executable, "-c", "import json; print(json.dumps({'type':'result','is_error':True,'errors':['usage limit reached']}), flush=True)"],
+        "claude", "", claude_crash,
+    )
+    assert errs_err is not None and "usage limit reached" in errs_err
 
 
 def test_image_events_and_remaining_norm_guards(tmp_path, monkeypatch):
