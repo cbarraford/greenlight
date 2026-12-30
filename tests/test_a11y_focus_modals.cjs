@@ -278,20 +278,41 @@ test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recove
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close #pp");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-dq", "Escape on #pp should restore focus to replaced #bar-dq");
 
-    // Stacked #pp over open #dq: #pp owns focus and Tab/Shift+Tab/Alt+Tab, disarm timer cannot steal focus, Escape returns focus to #dq
-    await page.evaluate(d => window.mc.decisions(d), DECISIONS);
+    // Stacked #pp over armed #dq: arm a real Bash approval with key "1", open #pp, let the real 5s DQ_ARM timer fire dqDisarm()
+    await page.clock.install();
+    const armedDecisions = {
+      busy: false,
+      pings: [],
+      approvals: [{ id: "11111111-2222-3333-4444-555555555555", ts: 90, calls: [{ tool: "Bash", what: "git push --force origin main" }] }],
+    };
+    await page.evaluate(d => window.mc.decisions(d), armedDecisions);
     await page.click("#bar-dq");
     await page.waitForSelector("#dq[role=dialog]");
+    await page.keyboard.press("1");
+    assert.ok(await page.$("#dq .dqarm"), "pressing 1 on a Bash approval should arm confirmation");
     await page.evaluate(ps => window.mc.pickProjects(ps, null, false), projects);
     await page.waitForSelector("#pp:not([hidden]) form[role=dialog]");
     assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), "#pp stacked over #dq must keep initial focus inside #pp");
-    // Simulate armed #dq disarm timer firing while #pp is open on top: dqDisarm() -> dqFocus() must NOT steal focus
-    await page.evaluate(() => { ui.dq.armed = { key: "p-1", i: 0, target: "t" }; dqDisarm(); });
-    assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), "dqDisarm() while #pp is stacked over #dq must not steal focus behind #pp");
+    await page.clock.runFor(5100);
+    assert.equal(await page.$("#dq .dqarm"), null, "real 5s DQ_ARM timer should disarm #dq");
+    assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), "DQ_ARM timer expiry while #pp is stacked over #dq must not steal focus behind #pp");
     await assertFocusStaysInside(page, "#pp form", 6, "Stacked #pp over #dq");
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close top #pp first");
     assert.ok(await page.evaluate(() => !!document.getElementById("dq") && document.getElementById("dq").contains(document.activeElement)), "Closing #pp over #dq should keep #dq open and return focus to #dq");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$("#dq"), null);
+
+    // All output (#aout, ui.out) covering an open #dq: dqFocus() must not steal focus out of #aout
+    await page.click("#ol-billing");
+    await page.waitForSelector("#aout");
+    await page.evaluate(() => window.mc.queue(true));
+    await page.waitForSelector("#dq[role=dialog]");
+    assert.ok(await page.evaluate(() => document.getElementById("aout").contains(document.activeElement)), "native mc.queue(true) while All output (#aout) is open must not steal focus from #aout");
+    await page.keyboard.press(TAB_KEY);
+    assert.ok(await page.evaluate(() => document.getElementById("aout").contains(document.activeElement)), "moving focus inside #aout over open #dq must not bounce focus back to #dq");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$("#aout"), null, "Escape should close #aout");
     await page.keyboard.press("Escape");
     assert.equal(await page.$("#dq"), null);
     assert.deepEqual(page._errs, []);
