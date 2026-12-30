@@ -411,7 +411,7 @@ def _native_worktrees(failed: list[str] | None = None, *, frame: Any = None) -> 
         return []
 
 
-def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple[Any, ...]:
+def _git_dirs(ws_path: str) -> tuple[Path, Path] | None:
     gp = Path(ws_path) / ".git"
     try:
         if gp.is_file():
@@ -424,26 +424,44 @@ def _git_refs_stamp(ws_path: str, symref: str = "") -> tuple[Any, ...]:
         if commondir.is_file():
             cd = Path(commondir.read_text(errors="replace").strip())
             common = cd if cd.is_absolute() else (gp / cd)
-        targets = [gp / "HEAD", common / "config", common / "packed-refs"]
-        if symref:
-            targets.append(common / symref)
-        parts: list[Any] = []
-        for p in targets:
-            try:
-                st = p.stat()
-                parts.append((st.st_mtime_ns, st.st_size))
-            except OSError:
-                parts.append(None)
-        return tuple(parts)
+        return gp, common
     except OSError:
+        return None
+
+
+def _git_refs_stamp(ws_path: str, symref: str = "", dirs: tuple[Path, Path] | None = None) -> tuple[Any, ...]:
+    resolved = dirs if dirs is not None else _git_dirs(ws_path)
+    if resolved is None:
         return ()
+    gp, common = resolved
+    targets = [gp / "HEAD", common / "config", common / "packed-refs"]
+    if symref:
+        targets.append(common / symref)
+    parts: list[Any] = []
+    for p in targets:
+        try:
+            st = p.stat()
+            parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def _cache_upstream_sha(ws_path: str, symref: str, sha: str | None, dirs: tuple[Path, Path] | None = None) -> None:
+    stamp = _git_refs_stamp(ws_path, symref, dirs=dirs)
+    if stamp:
+        if len(_UPSTREAM_SHA_CACHE) >= 256:
+            _UPSTREAM_SHA_CACHE.clear()
+        _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha or "")
+    else:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
 
 
 def _git_upstream_sha(ws_path: str) -> str | None:
     if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
         symref, prev_stamp, prev_sha = hit
         if prev_stamp and _git_refs_stamp(ws_path, symref) == prev_stamp:
-            return prev_sha
+            return prev_sha or None
     try:
         h = subprocess.run(
             ["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
@@ -457,14 +475,88 @@ def _git_upstream_sha(ws_path: str) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     if sha and symref:
-        stamp = _git_refs_stamp(ws_path, symref)
-        if stamp:
-            if len(_UPSTREAM_SHA_CACHE) >= 256:
-                _UPSTREAM_SHA_CACHE.clear()
-            _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha)
+        _cache_upstream_sha(ws_path, symref, sha)
     else:
         _UPSTREAM_SHA_CACHE.pop(ws_path, None)
     return sha
+
+
+_GIT_UPSTREAM_SHA_FN = _git_upstream_sha
+
+
+def _git_head_branch(git_dir: Path) -> str | None:
+    try:
+        head = (git_dir / "HEAD").read_text(errors="replace").strip()
+    except OSError:
+        return None
+    return head[5:] if head.startswith("ref: refs/heads/") else None
+
+
+def _repo_upstreams(sample_ws: str) -> tuple[dict[str, str], dict[str, str]] | None:
+    try:
+        h = subprocess.run(
+            ["git", "-C", sample_ws, "for-each-ref", "--format=%(refname)\t%(objectname)\t%(upstream)", "refs/heads/", "refs/remotes/"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if h.returncode != 0:
+        return None
+    oids: dict[str, str] = {}
+    upstreams: dict[str, str] = {}
+    for line in h.stdout.splitlines():
+        parts = line.split("\t")
+        ref = parts[0] if parts else ""
+        oid = parts[1] if len(parts) > 1 else ""
+        up = parts[2] if len(parts) > 2 else ""
+        if ref and oid:
+            oids[ref] = oid
+        if ref.startswith("refs/heads/") and up:
+            upstreams[ref] = up
+    return oids, upstreams
+
+
+def _populate_pushed_shas(pending: list[tuple[dict[str, Any], str]]) -> None:
+    if _git_upstream_sha is not _GIT_UPSTREAM_SHA_FN:
+        for item, ws_path in pending:
+            item["pushed"] = _git_upstream_sha(ws_path)
+        return
+    grouped: dict[str, list[tuple[dict[str, Any], str, str, tuple[Path, Path]]]] = {}
+    fallback: list[tuple[dict[str, Any], str]] = []
+    for item, ws_path in pending:
+        dirs = _git_dirs(ws_path)
+        if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
+            symref, prev_stamp, prev_sha = hit
+            if prev_stamp and _git_refs_stamp(ws_path, symref, dirs=dirs) == prev_stamp:
+                item["pushed"] = prev_sha or None
+                continue
+        if dirs is None or (dirs[0] / "config.worktree").exists():
+            fallback.append((item, ws_path))
+            continue
+        head_ref = _git_head_branch(dirs[0])
+        if head_ref is None:
+            item["pushed"] = None
+            _cache_upstream_sha(ws_path, "", None, dirs=dirs)
+            continue
+        grouped.setdefault(os.path.realpath(dirs[1]), []).append((item, ws_path, head_ref, dirs))
+    for entries in grouped.values():
+        res = _repo_upstreams(entries[0][1])
+        if res is None:
+            fallback.extend((item, ws_path) for item, ws_path, _, _ in entries)
+            continue
+        oids, upstreams = res
+        for item, ws_path, head_ref, dirs in entries:
+            symref = upstreams.get(head_ref, "")
+            if symref and symref not in oids and not symref.startswith(("refs/heads/", "refs/remotes/")):
+                fallback.append((item, ws_path))
+                continue
+            sha = oids.get(symref) if symref else None
+            item["pushed"] = sha
+            _cache_upstream_sha(ws_path, symref, sha, dirs=dirs)
+    for item, ws_path in fallback:
+        item["pushed"] = _git_upstream_sha(ws_path)
 
 
 def trees(
@@ -486,6 +578,7 @@ def trees(
         default_agent = harness.canonical((greenlight.CONFIG.get("agents") or ["claude"])[0])
         choice, _ = launch_choice(resolve("workspace_chain", _default_workspace_chain, source=source)())
         out, seen = [], set()
+        pending_pushed: list[tuple[dict[str, Any], str]] = []
         ws = (listings or {}).get("native")
         bases = frame.bases if ws is not None else None
         ws = _native_worktrees(failed, frame=frame) if ws is None else ws
@@ -499,10 +592,12 @@ def trees(
             ag = greenlight.primary_agent(w.get("agents"))
             item = _sidebar_tree("native", w, ag, choice, default_agent, source=source)
             if not item["main"] and not greenlight.on_base(w, bases) and (row := scan.get(path)):
-                _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source)
+                _apply_sidebar_scan(item, row, w, ag, frame, blocks, source=source, pending_pushed=pending_pushed)
             elif _unscannable(w, bases):
                 item["noforge"] = True
             out.append(item)
+        if pending_pushed:
+            _populate_pushed_shas(pending_pushed)
         resolve("mark_external", mark_external, source=source)(out)
         return sorted(out, key=lambda x: (x["project"].lower(), not x["main"], x["name"].lower()))
 
@@ -585,6 +680,7 @@ def _apply_sidebar_scan(
     blk: Any,
     *,
     source: DashDataSource | None = None,
+    pending_pushed: list[tuple[dict[str, Any], str]] | None = None,
 ) -> None:
     import ws_state  # noqa: PLC0415
     from dash_rpc.page_design import suggestion_fields  # noqa: PLC0415
@@ -614,7 +710,10 @@ def _apply_sidebar_scan(
     if mv := moves_fn(r, blk, card=card, attempts=att, autorun_config=frame.auto):
         item["moves"] = mv
         if any("auto" in m for m in mv):
-            item["pushed"] = _git_upstream_sha(w["path"])
+            if pending_pushed is not None:
+                pending_pushed.append((item, w["path"]))
+            else:
+                item["pushed"] = _git_upstream_sha(w["path"])
     if r.get("forge"):
         item["forge"] = r["forge"]  # GitHub's PR or GitLab's MR, before there is one
     if mr := r.get("mr"):

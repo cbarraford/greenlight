@@ -79,15 +79,35 @@ def _clean_override(val):
     return s
 
 
+_CONF_CACHE: tuple[tuple[str, int, int, int, int], dict[str, object] | None] | None = None
+
+
+def _bins_config() -> dict[str, object] | None:
+    global _CONF_CACHE
+    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag
+    cfg = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight") / "config.json"
+    key: tuple[str, int, int, int, int] | None = None
+    try:
+        with cfg.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            key = (str(cfg), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+            cached = _CONF_CACHE
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            raw = json.loads(fh.read()).get("bins")
+    except (OSError, ValueError, AttributeError):
+        raw = None
+        if key is None:
+            return None
+    conf = raw if isinstance(raw, dict) else None
+    _CONF_CACHE = (key, conf)
+    return conf
+
+
 def configured(name):
     """config.json's bins.<name>, "~" expanded; None when unset, invalid, or relative."""
-    # diag.home()'s lookup, repeated: diag imports bins, so bins can't import diag
-    home = Path(os.environ.get("GREENLIGHT_HOME") or Path.home() / ".greenlight")
-    try:
-        conf = json.loads((home / "config.json").read_text()).get("bins")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return _clean_override(conf.get(name)) if isinstance(conf, dict) else None
+    conf = _bins_config()
+    return _clean_override(conf.get(name)) if conf is not None else None
 
 
 def find(name, env=None, override=None):
