@@ -473,7 +473,7 @@ def draft(lines, *, capture=None):
     A plain-text read can't tell a dim placeholder from typed text: the known placeholders read as empty."""
     if q := agy_question(lines):
         return q["typed"]
-    if first_run(lines):
+    if first_run(capture if capture is not None else lines):
         return ""  # its menu's highlighted row, not typed text
     box, open_ = [], False
     for i, x in enumerate(lines):
