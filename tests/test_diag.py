@@ -1598,3 +1598,67 @@ def test_doctor_with_fixes_covers_scheduler_and_self_update_states():
     assert "fetch" in diverged_fix and "fast-forward" in diverged_fix and "push" not in diverged_fix.lower()
     branch_fix = diag.with_fixes({"ok": False, "checks": [{"check": "self_update", "ok": False, "state": "branch"}]})["fixes"]["self_update"]
     assert branch_fix.index("save any commits") < branch_fix.index("switch back")  # switching away from a detached HEAD strands them
+
+
+def test_version_reads_git_head_without_spawning_git(tmp_path, monkeypatch):
+    sha_loose = "19ff206fe3d2966cdef7bcd662e040d6569f82a4"
+    sha_packed = "abcdef1234567890abcdef1234567890abcdef12"
+    sha_detach = "9876543210fedcba9876543210fedcba98765432"
+
+    def no_subprocess(*a, **k):
+        raise AssertionError(f"subprocess.run should not be called: {a}")
+
+    monkeypatch.setattr(diag.subprocess, "run", no_subprocess)
+
+    # 1. Normal .git dir with loose ref
+    repo1 = tmp_path / "repo1"
+    (repo1 / "scripts").mkdir(parents=True)
+    (repo1 / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo1 / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo1 / ".git" / "refs" / "heads" / "main").write_text(f"{sha_loose}\n")
+    monkeypatch.setattr(diag, "HERE", repo1 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_loose[:9]
+
+    # 2. Normal .git dir with packed-refs
+    repo2 = tmp_path / "repo2"
+    (repo2 / "scripts").mkdir(parents=True)
+    (repo2 / ".git").mkdir(parents=True)
+    (repo2 / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (repo2 / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted\n"
+        f"{sha_packed} refs/heads/main\n"
+    )
+    monkeypatch.setattr(diag, "HERE", repo2 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_packed[:9]
+
+    # 3. Detached HEAD
+    repo3 = tmp_path / "repo3"
+    (repo3 / "scripts").mkdir(parents=True)
+    (repo3 / ".git").mkdir(parents=True)
+    (repo3 / ".git" / "HEAD").write_text(f"{sha_detach}\n")
+    monkeypatch.setattr(diag, "HERE", repo3 / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_detach[:9]
+
+    # 4. Linked worktree (.git file with gitdir + commondir)
+    wt = tmp_path / "wt"
+    (wt / "scripts").mkdir(parents=True)
+    wt_gitdir = repo1 / ".git" / "worktrees" / "wt"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "commondir").write_text("../..\n")
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/main\n")
+    (wt / ".git").write_text(f"gitdir: {wt_gitdir}\n")
+    monkeypatch.setattr(diag, "HERE", wt / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == sha_loose[:9]
+
+    # 5. Non-git install with VERSION file
+    pkg = tmp_path / "pkg"
+    (pkg / "scripts").mkdir(parents=True)
+    (pkg / "VERSION").write_text("v1.2.3\n")
+    monkeypatch.setattr(diag, "HERE", pkg / "scripts")
+    monkeypatch.setattr(diag, "_ver", None)
+    assert diag.version() == "v1.2.3"
+

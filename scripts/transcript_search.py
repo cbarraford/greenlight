@@ -15,10 +15,8 @@ Stdlib only.
 """
 from __future__ import annotations
 
-import argparse
 import contextlib
 import functools
-import hashlib
 import json
 import os
 import re
@@ -27,16 +25,11 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import agent_sessions  # noqa: E402
 import diag  # noqa: E402
-import harness  # noqa: E402
-import subscriptions  # noqa: E402
 
 SCHEMA_VERSION = 3
 DEFAULT_DAYS = 30
@@ -52,6 +45,8 @@ SNIPPET_RADIUS = 64
 EXCERPT_RADIUS = 240
 
 KNOWN_HARNESSES = frozenset({"claude", "codex", "agy", "opencode", "gemini", "pi"})
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_BIN_RE = re.compile(r"/[\w./@+-]{1,300}")
 _UUID_TAIL_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$")
 _CLAUDE_CMD_RE = re.compile(r"<command-name>(.*?)</command-name>")
 _CLAUDE_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
@@ -66,18 +61,64 @@ _AGY_ARG_KEYS = (
 _CLAUDE_ARG_KEYS = ("command", "file_path", "pattern", "description", "url", "prompt")
 
 
-@dataclass(frozen=True)
 class DiscoveredSource:
-    source_key: str
-    harness: str
-    session_id: str
-    cwd: str
-    title: str
-    login_home: str
-    mtime_ns: int
-    size: int
-    path: Path | None = None
-    db_path: Path | None = None
+    __slots__ = (
+        "source_key", "harness", "session_id", "cwd", "title", "login_home",
+        "mtime_ns", "size", "path", "db_path",
+    )
+
+    def __init__(
+        self,
+        source_key: str,
+        harness: str,
+        session_id: str,
+        cwd: str,
+        title: str,
+        login_home: str,
+        mtime_ns: int,
+        size: int,
+        path: Path | None = None,
+        db_path: Path | None = None,
+    ) -> None:
+        self.source_key = source_key
+        self.harness = harness
+        self.session_id = session_id
+        self.cwd = cwd
+        self.title = title
+        self.login_home = login_home
+        self.mtime_ns = mtime_ns
+        self.size = size
+        self.path = path
+        self.db_path = db_path
+
+    def with_storable_meta(self) -> DiscoveredSource:
+        return DiscoveredSource(
+            source_key=self.source_key, harness=self.harness, session_id=self.session_id,
+            cwd=_storable(self.cwd), title=_storable(self.title), login_home=self.login_home,
+            mtime_ns=self.mtime_ns, size=self.size, path=self.path, db_path=self.db_path,
+        )
+
+
+_AGENT_SESSIONS: Any = None
+_SUBSCRIPTIONS: Any = None
+
+
+def _agent_sessions() -> Any:
+    global _AGENT_SESSIONS
+    if _AGENT_SESSIONS is None:
+        import agent_sessions as mod
+
+        _AGENT_SESSIONS = mod
+    return _AGENT_SESSIONS
+
+
+def _subscriptions() -> Any:
+    global _SUBSCRIPTIONS
+    if _SUBSCRIPTIONS is None:
+        import subscriptions as mod
+
+        _SUBSCRIPTIONS = mod
+    return _SUBSCRIPTIONS
 
 
 def index_path() -> Path:
@@ -85,7 +126,7 @@ def index_path() -> Path:
 
 
 def _valid_sid(val: object) -> str:
-    return val if isinstance(val, str) and harness.SESSION_ID_RE.fullmatch(val) else ""
+    return val if isinstance(val, str) and _SESSION_ID_RE.fullmatch(val) else ""
 
 
 def _norm_cwd(val: object) -> str:
@@ -95,6 +136,8 @@ def _norm_cwd(val: object) -> str:
     if not s:
         return ""
     if s.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+
         parsed = urlparse(s)
         s = unquote(parsed.path or "")
     if not s.startswith("/"):
@@ -114,6 +157,8 @@ def _clean_text(text: str, cap: int = MAX_ENTRY_CHARS) -> str:
 
 
 def _head_hash(path: Path) -> str | None:
+    import hashlib
+
     try:
         with path.open("rb") as fh:
             head = fh.readline(4096)
@@ -123,9 +168,10 @@ def _head_hash(path: Path) -> str | None:
 
 
 def _login_name(harness_name: str, login_dir: Path) -> str:
-    if len(subscriptions.directories(harness_name)) < 2:
+    subs = _subscriptions()
+    if len(subs.directories(harness_name)) < 2:
         return ""
-    return "~" if subscriptions.is_default(harness_name, login_dir) else str(login_dir)
+    return "~" if subs.is_default(harness_name, login_dir) else str(login_dir)
 
 
 # ---------- database schema & lifecycle ----------
@@ -264,7 +310,7 @@ def _rebuilds(fn: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]
 def _discover_claude(cutoff: float) -> list[DiscoveredSource]:
     out: list[DiscoveredSource] = []
     seen_real: set[str] = set()
-    for login_dir in subscriptions.directories("claude"):
+    for login_dir in _subscriptions().directories("claude"):
         projects = login_dir / "projects"
         try:
             real_proj = os.path.realpath(projects)
@@ -305,7 +351,7 @@ def _discover_claude(cutoff: float) -> list[DiscoveredSource]:
 def _discover_codex(cutoff: float) -> list[DiscoveredSource]:
     out: list[DiscoveredSource] = []
     seen_real: set[str] = set()
-    for login_dir in subscriptions.directories("codex"):
+    for login_dir in _subscriptions().directories("codex"):
         sess_root = login_dir / "sessions"
         try:
             real_root = os.path.realpath(sess_root)
@@ -315,7 +361,7 @@ def _discover_codex(cutoff: float) -> list[DiscoveredSource]:
         except OSError:
             continue
         lhome = _login_name("codex", login_dir)
-        for day_dir in agent_sessions._codex_day_dirs(sess_root, cutoff, prune=False):
+        for day_dir in _agent_sessions()._codex_day_dirs(sess_root, cutoff, prune=False):
             try:
                 ents = list(os.scandir(day_dir))
             except OSError:
@@ -441,7 +487,7 @@ def _discover_opencode(cutoff: float) -> tuple[list[DiscoveredSource], bool]:
         sid = _valid_sid(sid_raw)
         if not sid:
             continue
-        ts_ms = agent_sessions._parse_ts_ms(updated) or 0
+        ts_ms = _agent_sessions()._parse_ts_ms(updated) or 0
         if ts_ms / 1000.0 <= cutoff:
             continue
         out.append(DiscoveredSource(
@@ -662,7 +708,7 @@ def _parse_claude_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]
     m = d.get("message")
     if not isinstance(m, dict):
         return cwd, sid, []
-    ts = agent_sessions._parse_ts_ms(d.get("timestamp")) or 0
+    ts = _agent_sessions()._parse_ts_ms(d.get("timestamp")) or 0
     role = "user" if d["type"] == "user" else "assistant"
     ct = m.get("content")
     blocks = [{"type": "text", "text": ct}] if isinstance(ct, str) else (ct if isinstance(ct, list) else [])
@@ -710,7 +756,7 @@ def _parse_codex_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]]
         return "", "", []
     cwd = _norm_cwd(p.get("cwd"))
     sid = _valid_sid(p.get("id") or p.get("session_id")) if d.get("type") == "session_meta" else ""
-    ts = agent_sessions._parse_ts_ms(d.get("timestamp") or p.get("timestamp")) or 0
+    ts = _agent_sessions()._parse_ts_ms(d.get("timestamp") or p.get("timestamp")) or 0
     return cwd, sid, _codex_payload_entries(p, ts)
 
 
@@ -723,7 +769,7 @@ def _parse_agy_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]]:
         return "", "", []
     if not isinstance(d, dict):
         return "", "", []
-    ts = agent_sessions._parse_ts_ms(d.get("timestamp")) or 0
+    ts = _agent_sessions()._parse_ts_ms(d.get("timestamp")) or 0
     kind = d.get("type")
     entries: list[tuple[str, int, str]] = []
     if kind == "USER_INPUT":
@@ -761,7 +807,7 @@ def _parse_pi_line(raw: bytes) -> tuple[str, str, list[tuple[str, int, str]]]:
     m = d.get("message")
     if not isinstance(m, dict) or m.get("role") not in ("user", "assistant"):
         return "", "", []
-    ts = agent_sessions._parse_ts_ms(d.get("timestamp") or m.get("timestamp")) or 0
+    ts = _agent_sessions()._parse_ts_ms(d.get("timestamp") or m.get("timestamp")) or 0
     role = str(m["role"])
     ct = m.get("content")
     entries: list[tuple[str, int, str]] = []
@@ -831,7 +877,7 @@ def _parse_gemini_source(src: DiscoveredSource) -> tuple[str, str, list[tuple[st
         role = "user" if mtype == "user" else "assistant" if mtype in ("gemini", "model", "assistant") else ""
         if not role:
             continue
-        ts = agent_sessions._parse_ts_ms(msg.get("timestamp")) or 0
+        ts = _agent_sessions()._parse_ts_ms(msg.get("timestamp")) or 0
         content = msg.get("content")
         if isinstance(content, str):
             if cleaned := _clean_text(content):
@@ -860,7 +906,7 @@ def _parse_opencode_source(src: DiscoveredSource) -> list[tuple[str, int, str]] 
                     md = {}
                 role = md.get("role") if isinstance(md, dict) else ""
                 if role in ("user", "assistant"):
-                    msg_roles[str(mid)] = (str(role), agent_sessions._parse_ts_ms(mcreated) or 0)
+                    msg_roles[str(mid)] = (str(role), _agent_sessions()._parse_ts_ms(mcreated) or 0)
             for mid, pdata, pcreated in db.execute(
                 "select message_id, data, time_created from part where session_id = ? order by time_created asc",
                 (src.session_id,),
@@ -874,7 +920,7 @@ def _parse_opencode_source(src: DiscoveredSource) -> list[tuple[str, int, str]] 
                     continue
                 if not isinstance(pd, dict):
                     continue
-                ts = agent_sessions._parse_ts_ms(pcreated) or mts
+                ts = _agent_sessions()._parse_ts_ms(pcreated) or mts
                 ptype = pd.get("type")
                 if ptype == "text" and (cleaned := _clean_text(str(pd.get("text") or ""))):
                     entries.append((role, ts, cleaned))
@@ -1076,7 +1122,7 @@ def sync_index(
         total = int(conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0])
         return {"indexed": 0, "pending": last_pending, "pruned": 0, "total_sources": total}
     found, failed_harnesses = _discover_sources_with_status(days=days, harness_filter=harness_filter)
-    discovered = [replace(s, cwd=_storable(s.cwd), title=_storable(s.title)) for s in found]
+    discovered = [s.with_storable_meta() for s in found]
     deadline = (time.monotonic() + budget_secs) if budget_secs is not None else None
     existing_rows = {
         row["source_key"]: dict(row)
@@ -1237,10 +1283,31 @@ def _format_hit(
     return hit
 
 
+def _active_harnesses_cfg() -> dict[str, Any]:
+    """Read `harnesses` from an already-loaded runtime CONFIG override, or directly from config.json."""
+    for mod_name in ("greenlight", "harness"):
+        mod = sys.modules.get(mod_name)
+        cfg = getattr(mod, "CONFIG", None) if mod is not None else None
+        if isinstance(cfg, dict):
+            hs = cfg.get("harnesses")
+            return hs if isinstance(hs, dict) else {}
+    try:
+        raw = json.loads((diag.home() / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    hs = raw.get("harnesses") if isinstance(raw, dict) else None
+    return hs if isinstance(hs, dict) else {}
+
+
 def _harness_bins(harnesses: set[str] | None = None) -> dict[str, str]:
+    hs = _active_harnesses_cfg()
+    if not hs:
+        return {}
     out: dict[str, str] = {}
     for h in (harnesses if harnesses is not None else KNOWN_HARNESSES):
-        if b := agent_sessions.harness_bin(h):
+        c = hs.get(h)
+        b = c.get("bin") if isinstance(c, dict) else None
+        if isinstance(b, str) and _BIN_RE.fullmatch(b) and ".." not in b:
             out[h] = b
     return out
 
@@ -1406,7 +1473,24 @@ def build_index(*, days: int = DEFAULT_DAYS, harness_filter: str | None = None, 
 # ---------- CLI ----------
 
 
-def _parse_args(argv: list[str]) -> argparse.Namespace:
+class _Args:
+    __slots__ = ("cmd", "query", "stdin", "limit", "days", "harness", "budget", "sync_ttl", "no_sync")
+
+    def __init__(self, cmd: str) -> None:
+        self.cmd = cmd
+        self.query: list[str] = []
+        self.stdin = False
+        self.limit = DEFAULT_LIMIT
+        self.days = DEFAULT_DAYS
+        self.harness: str | None = None
+        self.budget = 30.0 if cmd == "index" else DEFAULT_SEARCH_BUDGET
+        self.sync_ttl = 0.0
+        self.no_sync = False
+
+
+def _parse_args_argparse(argv: list[str]) -> Any:
+    import argparse
+
     p = argparse.ArgumentParser(prog="transcript_search.py")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1435,6 +1519,89 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     sub.add_parser("status")
     return p.parse_args(argv)
+
+
+_FLAG_SPECS: dict[str, dict[str, tuple[str, Callable[[str], Any] | None]]] = {
+    "search": {
+        "--stdin": ("stdin", None),
+        "--no-sync": ("no_sync", None),
+        "--limit": ("limit", int),
+        "--days": ("days", int),
+        "--harness": ("harness", str),
+        "--budget": ("budget", float),
+        "--sync-ttl": ("sync_ttl", float),
+    },
+    "recent": {
+        "--no-sync": ("no_sync", None),
+        "--limit": ("limit", int),
+        "--days": ("days", int),
+        "--harness": ("harness", str),
+        "--budget": ("budget", float),
+        "--sync-ttl": ("sync_ttl", float),
+    },
+    "index": {
+        "--days": ("days", int),
+        "--harness": ("harness", str),
+        "--budget": ("budget", float),
+    },
+    "status": {},
+}
+
+
+def _consume_flag(
+    argv: list[str],
+    i: int,
+    specs: dict[str, tuple[str, Callable[[str], Any] | None]],
+    out: _Args,
+) -> int | None:
+    flag, eq, val = argv[i].partition("=")
+    spec = specs.get(flag)
+    if spec is None:
+        return None
+    attr, conv = spec
+    if conv is None:
+        if eq:
+            return None
+        setattr(out, attr, True)
+        return i + 1
+    if not eq:
+        if i + 1 >= len(argv):
+            return None
+        val = argv[i + 1]
+        nxt = i + 2
+    else:
+        nxt = i + 1
+    try:
+        setattr(out, attr, conv(val))
+    except ValueError:
+        return None
+    return nxt
+
+
+def _parse_args(argv: list[str]) -> Any:
+    """Fast CLI parser avoiding `argparse` import (~4ms) on the hot Cmd+K path; falls back for --help/errors."""
+    if not argv or argv[0] not in _FLAG_SPECS:
+        return _parse_args_argparse(argv)
+    cmd = argv[0]
+    specs = _FLAG_SPECS[cmd]
+    out = _Args(cmd)
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--" and cmd == "search":
+            out.query.extend(argv[i + 1:])
+            break
+        if tok.startswith("-"):
+            nxt = _consume_flag(argv, i, specs, out)
+            if nxt is None:
+                return _parse_args_argparse(argv)
+            i = nxt
+        elif cmd == "search":
+            out.query.append(tok)
+            i += 1
+        else:
+            return _parse_args_argparse(argv)
+    return out
 
 
 def main(argv: list[str] | None = None) -> None:

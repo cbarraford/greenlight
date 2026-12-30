@@ -823,3 +823,101 @@ def test_codex_agents_md_isnt_something_you_said(isolated_env: dict[str, Path]) 
     _write_codex_rollout(isolated_env["codex"], ws, _sid(1), said)
     assert mod.search("linter")["hits"] == []
     assert len(mod.search("login")["hits"]) == 1
+
+
+def test_warm_search_and_recent_avoid_heavy_imports_and_git_subprocesses(isolated_env: dict[str, Path]) -> None:
+    """Warm Cmd+K search/recent (--sync-ttl) must skip heavy harness/session imports and spawn zero subprocesses."""
+    tmp, gl, claude = isolated_env["tmp"], isolated_env["gl"], isolated_env["claude"]
+    ws = tmp / "ws"
+    ws.mkdir(exist_ok=True)
+    (gl / "config.json").write_text(json.dumps({"harnesses": {"claude": {"bin": "/usr/local/bin/claude"}}}), encoding="utf-8")
+    _write_claude_session(claude, ws, _sid(1), [_say("warm-fast-path-token")])
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(tmp),
+        "GREENLIGHT_HOME": str(gl),
+        "CLAUDE_CONFIG_DIR": str(claude),
+        "CODEX_HOME": str(isolated_env["codex"]),
+        "AGY_HOME": str(isolated_env["agy"]),
+        "OPENCODE_DATA_HOME": str(isolated_env["opencode"]),
+        "GEMINI_HOME": str(isolated_env["gemini"]),
+        "PI_CODING_AGENT_DIR": str(isolated_env["pi"]),
+    }
+    # Build & warm index so sync_ttl skips discovery/sync
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "transcript_search.py"), "index", "--days", "30", "--budget", "10"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+
+    probe = (
+        "import io, json, subprocess, sys\n"
+        "subprocs = []\n"
+        "_orig_popen = subprocess.Popen\n"
+        "class _WrapPopen(_orig_popen):\n"
+        "    def __init__(self, *a, **kw):\n"
+        "        subprocs.append(list(a[0]) if a and isinstance(a[0], (list, tuple)) else [str(a[0] if a else '')])\n"
+        "        super().__init__(*a, **kw)\n"
+        "subprocess.Popen = _WrapPopen\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "if sys.argv[2]:\n"
+        "    sys.stdin = io.StringIO(sys.argv[2])\n"
+        "import diag, transcript_search\n"
+        "diag.install('transcript_search')\n"
+        "buf = io.StringIO()\n"
+        "orig = sys.stdout\n"
+        "sys.stdout = buf\n"
+        "try:\n"
+        "    transcript_search.main(json.loads(sys.argv[3]))\n"
+        "finally:\n"
+        "    sys.stdout = orig\n"
+        "forbidden = ['harness', 'harness_models', 'harness_limits', 'ade_common', 'agent_sessions', 'subscriptions', 'greenlight']\n"
+        "loaded = [m for m in forbidden if m in sys.modules]\n"
+        "print(json.dumps({'loaded': loaded, 'subprocs': subprocs, 'out': json.loads(buf.getvalue())}))\n"
+    )
+    for cmd_args, stdin_text in (
+        (["search", "--stdin", "--limit", "25", "--budget", "0.4", "--sync-ttl", "60"], "warm-fast-path-token\n"),
+        (["recent", "--sync-ttl", "60"], ""),
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", probe, str(ROOT / "scripts"), stdin_text, json.dumps(cmd_args)],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        res = json.loads(proc.stdout)
+        assert res["loaded"] == [], f"{cmd_args[0]} imported heavy modules: {res['loaded']}"
+        assert res["subprocs"] == [], f"{cmd_args[0]} spawned subprocesses: {res['subprocs']}"
+        assert len(res["out"]["hits"]) == 1
+        assert res["out"]["hits"][0]["session_id"] == _sid(1)
+        assert res["out"]["hits"][0]["bin"] == "/usr/local/bin/claude"
+
+
+def test_local_regexes_match_canonical_definitions() -> None:
+    import agent_sessions
+    import harness
+    import transcript_search
+
+    assert transcript_search._SESSION_ID_RE.pattern == harness.SESSION_ID_RE.pattern
+    assert transcript_search._BIN_RE.pattern == agent_sessions.BIN_RE.pattern
+
+
+def test_fast_parse_args_matches_argparse_and_falls_back() -> None:
+    import transcript_search as ts
+
+    a = ts._parse_args(["search", "--stdin", "--limit=12", "--days", "7", "--budget=0.4", "--sync-ttl=5", "--no-sync", "--", "-dash"])
+    assert (a.cmd, a.stdin, a.limit, a.days, a.budget, a.sync_ttl, a.no_sync, a.query) == (
+        "search", True, 12, 7, 0.4, 5.0, True, ["-dash"]
+    )
+    b = ts._parse_args(["recent", "--limit=5", "--harness=claude"])
+    assert (b.cmd, b.limit, b.harness) == ("recent", 5, "claude")
+    with pytest.raises(SystemExit):
+        ts._parse_args(["--help"])
+    with pytest.raises(SystemExit):
+        ts._parse_args(["search", "--limit=notanint"])
+    with pytest.raises(SystemExit):
+        ts._parse_args(["search", "--stdin=1"])
+    with pytest.raises(SystemExit):
+        ts._parse_args(["search", "--limit"])
+    with pytest.raises(SystemExit):
+        ts._parse_args(["status", "extra"])
+
+
