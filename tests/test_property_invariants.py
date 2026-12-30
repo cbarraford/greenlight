@@ -1,0 +1,225 @@
+"""Fast deterministic shrinking property & finite-state invariant verification tests.
+
+Exercises:
+  1. `scripts/_gl/propcheck.py` (seeded generation, replay tokens, value & FSM sequence shrinking).
+  2. `scripts/gl_core/evaluator.py` lifecycle, hold/park/draft/CI/thread/merge safety invariants.
+  3. Orchestrator / Full-Send / Parking / `ws_state` finite-state machine invariants (isolated tempdir).
+  4. `scripts/diag.py` & `scripts/_gl/redaction.py` privacy & fail-closed redaction invariants.
+  5. Integration with `scripts/prop_suites.py` CLI and `scripts/fuzz_backend.py` (`invariants` suite).
+"""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import diag
+import fuzz_backend
+import orchestrate
+import prop_suites
+from _gl import propcheck as pc
+from gl_core import evaluator
+
+
+# ---------------------------------------------------------------------------
+# 1. Propcheck engine: determinism, replay tokens, value & FSM shrinking
+# ---------------------------------------------------------------------------
+
+def test_propcheck_determinism_and_replay_tokens() -> None:
+    gen = pc.fixed_dict({
+        "n": pc.integers(-50, 50),
+        "flag": pc.booleans(),
+        "tag": pc.optional(pc.sampled_from(("a", "b", "c"))),
+        "s": pc.text("abcxyz", min_size=0, max_size=12),
+    })
+
+    r1 = pc.check_property("det_ok", gen, lambda d: isinstance(d["n"], int), seed=123, examples=30)
+    r2 = pc.check_property("det_ok", gen, lambda d: isinstance(d["n"], int), seed=123, examples=30)
+    assert r1 == r2 and r1.passed and r1.examples_run == 30
+
+    tok = pc.encode_replay("det_ok", 123, {"n": 7, "step": pc.Step("go", 1)})
+    decoded = pc.decode_replay(tok)
+    assert decoded["n"] == "det_ok" and decoded["s"] == 123 and decoded["v"]["n"] == 7
+
+    with pytest.raises(ValueError):
+        pc.decode_replay(pc.base64.urlsafe_b64encode(b'{"bad":1}').decode("ascii"))
+
+    with pytest.raises(ValueError):
+        pc.integers(5, 1)
+    with pytest.raises(ValueError):
+        pc.sampled_from(())
+    with pytest.raises(ValueError):
+        pc.one_of()
+    with pytest.raises(ValueError):
+        pc.text("", min_size=0, max_size=5)
+    with pytest.raises(ValueError):
+        pc.lists(pc.booleans(), min_size=3, max_size=1)
+
+
+def test_propcheck_shrinks_integers_strings_lists_and_dicts() -> None:
+    # Integer shrinks to exact boundary (10)
+    rep_int = pc.check_property("lt10", pc.integers(0, 200), lambda x: x < 10, seed=7, examples=50)
+    assert not rep_int.passed and rep_int.failure is not None
+    assert rep_int.failure.minimal == 10
+    assert rep_int.failure.shrink_steps > 0
+    assert pc.decode_replay(rep_int.failure.replay_token)["v"] == 10
+
+    # String shrinks to minimal failing substring containing two 'z's
+    rep_str = pc.check_property(
+        "no_two_z",
+        pc.text("abcz", min_size=0, max_size=24),
+        lambda s: s.count("z") < 2,
+        seed=3,
+        examples=80,
+    )
+    assert not rep_str.passed and rep_str.failure is not None
+    assert rep_str.failure.minimal == "zz"
+
+    # List shrinks to minimal single failing element
+    rep_list = pc.check_property(
+        "sum_cap",
+        pc.lists(pc.integers(0, 30), min_size=0, max_size=10),
+        lambda xs: sum(xs) < 15,
+        seed=11,
+        examples=50,
+    )
+    assert not rep_list.passed and rep_list.failure is not None
+    assert sum(rep_list.failure.minimal) == 15
+    assert len(rep_list.failure.minimal) <= len(rep_list.failure.original)
+
+    # Dict + one_of + exception-raising property shrinks cleanly
+    gen_dict = pc.fixed_dict({
+        "k": pc.one_of(pc.just(0), pc.integers(1, 100)),
+        "noise": pc.booleans(),
+        "opt": pc.optional(pc.integers(0, 20)),
+    })
+
+    def _boom_over_20(d: dict[str, Any]) -> None:
+        if d["k"] >= 20:
+            raise RuntimeError("boom")
+
+    rep_dict = pc.check_property("dict_boom", gen_dict, _boom_over_20, seed=5, examples=80)
+    assert not rep_dict.passed and rep_dict.failure is not None
+    assert rep_dict.failure.minimal == {"k": 20, "noise": False, "opt": None}
+    assert "RuntimeError: boom" in rep_dict.failure.error
+
+
+def test_propcheck_state_machine_shrinks_failing_action_sequence() -> None:
+    class _ToyMachine:
+        def __init__(self) -> None:
+            self.armed = False
+            self.counter = 0
+            self.tripped = False
+
+        def check_invariants(self) -> None:
+            assert not self.tripped, "machine tripped"
+
+    rules = [
+        pc.Rule("noop", pc.integers(0, 10), lambda m, x: setattr(m, "counter", m.counter + x)),
+        pc.Rule("arm", pc.just(None), lambda m, _: setattr(m, "armed", True), guard=lambda m: not m.armed),
+        pc.Rule("disarm", pc.just(None), lambda m, _: setattr(m, "armed", False), guard=lambda m: m.armed),
+        pc.Rule("trigger", pc.integers(0, 20), lambda m, x: setattr(m, "tripped", m.armed and x >= 5)),
+    ]
+
+    rep = pc.check_state_machine("toy_fsm", _ToyMachine, rules, seed=4, trials=40, max_steps=16)
+    assert not rep.passed and rep.failure is not None
+    assert rep.failure.minimal_steps == (pc.Step("arm", None), pc.Step("trigger", 5))
+    assert len(rep.failure.minimal_steps) <= len(rep.failure.original_steps)
+
+    # Replaying the minimal trace reproduces the failure; violating a guard reports invalid trace
+    err = pc.replay_state_machine(_ToyMachine, rules, rep.failure.minimal_steps)
+    assert err is not None and "machine tripped" in err
+    bad_guard = pc.replay_state_machine(_ToyMachine, rules, [pc.Step("disarm", None)])
+    assert bad_guard is not None and "invalid trace" in bad_guard
+
+
+# ---------------------------------------------------------------------------
+# 2. Greenlight evaluator, orchestrator FSM, and diag privacy invariant suites
+# ---------------------------------------------------------------------------
+
+def test_evaluator_lifecycle_and_goal_safety_invariants() -> None:
+    reports = prop_suites.check_evaluator_invariants(seed=0, scale="fast")
+    for rep in reports:
+        assert rep.passed, f"{rep.name} failed: {rep.failure}"
+
+
+def test_orchestrator_fullsend_parking_state_machine_invariants() -> None:
+    rep = prop_suites.check_orchestrator_state_machine(seed=100, scale="fast")
+    assert rep.passed, f"{rep.name} failed: {rep.failure}"
+
+
+def test_diag_privacy_and_redaction_invariants(gl_home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reports = prop_suites.check_diag_privacy_invariants(seed=200, scale="fast")
+    for rep in reports:
+        assert rep.passed, f"{rep.name} failed: {rep.failure}"
+
+    # Fail-closed check: malformed or empty-matching leak.re MUST cause diag.gate() to raise
+    for bad_re in ("[unclosed\n", ".*\n"):
+        (gl_home / "leak.re").write_text(bad_re, encoding="utf-8")
+        monkeypatch.setattr(diag, "_leak", False)
+        with pytest.raises(re.error):
+            diag.gate()
+
+
+# ---------------------------------------------------------------------------
+# 3. Synthetic fault injection (proves suites catch bugs & shrink cleanly)
+# ---------------------------------------------------------------------------
+
+def test_synthetic_faults_are_caught_shrunk_and_formatted(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A. Evaluator hold-bypass fault -> caught & reported as security finding
+    monkeypatch.setattr(evaluator, "HOLD_RE", re.compile(r"(?!x)x"))
+    ev_reports = prop_suites.check_evaluator_invariants(seed=0, scale="fast")
+    failed_ev = [r for r in ev_reports if not r.passed]
+    assert failed_ev, "evaluator suite missed disabled HOLD_RE"
+    finding_ev = prop_suites.report_to_finding(failed_ev[0], seed=0, make_finding_fn=fuzz_backend.make_finding)
+    assert finding_ev["oracle"] == "security" and finding_ev["fixture"] == "invariants"
+    assert "replay_token=" in finding_ev["details"]
+    monkeypatch.undo()
+
+    # B. Orchestrator stale-scan skip fault -> caught & shrunk to 1-step trace
+    orig_plan = orchestrate.plan
+
+    def _buggy_plan(rows: list[dict[str, Any]], cards: dict[str, Any], judge: bool = True) -> list[dict[str, Any]]:
+        if any(r.get("_stale_forge") for r in rows):
+            return [{"ws": rows[0]["name"], "id": rows[0]["id"], "do": "dispatch", "sig": "bug"}]
+        return orig_plan(rows, cards, judge=judge)
+
+    monkeypatch.setattr(orchestrate, "plan", _buggy_plan)
+    fsm_rep = prop_suites.check_orchestrator_state_machine(seed=1, scale="fast")
+    assert not fsm_rep.passed and fsm_rep.failure is not None
+    assert fsm_rep.failure.minimal_steps == (pc.Step("plan_scan", "stale_forge"),)
+    finding_fsm = prop_suites.report_to_finding(fsm_rep, seed=1, make_finding_fn=fuzz_backend.make_finding)
+    assert finding_fsm["fixture"] == "invariants" and "minimal_len=1" in finding_fsm["details"]
+    monkeypatch.undo()
+
+    # C. Diag privacy leak.re fault -> caught & reported as security finding
+    monkeypatch.setattr(diag, "leak", lambda strict=False: None)
+    diag_reports = prop_suites.check_diag_privacy_invariants(seed=0, scale="fast")
+    assert any(not r.passed for r in diag_reports), "diag suite missed disabled leak.re"
+
+
+# ---------------------------------------------------------------------------
+# 4. CLI & fuzz_backend integration
+# ---------------------------------------------------------------------------
+
+def test_prop_suites_cli_and_fuzz_backend_invariants_suite(
+    gl_home: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _ = gl_home
+    rc_json = prop_suites.main(["--seed", "0", "--scale", "fast", "--suite", "evaluator", "--json"])
+    assert rc_json == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == 2 and all(r["passed"] for r in rows)
+
+    rc_text = prop_suites.main(["--seed", "0", "--scale", "fast", "--suite", "evaluator"])
+    out = capsys.readouterr().out
+    assert rc_text == 0 and "PASS" in out
+
+    # fuzz_backend exposes and runs the invariants suite cleanly
+    assert "invariants" in fuzz_backend.SUITES
+    assert "invariants" in fuzz_backend.SMOKE_SUITES
+    assert fuzz_backend.fuzz_invariants(seed=0, scale="fast") == []
