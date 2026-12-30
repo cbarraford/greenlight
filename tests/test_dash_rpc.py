@@ -1051,26 +1051,42 @@ def test_settings_dot_prefixed_repo_rejected_on_import_and_removable_if_legacy(g
     assert rm_normal.get("ok") is True and rm_normal["unregistered"] == [str(dotremote_clone.resolve())], rm_normal
     assert str(dotremote_clone.resolve()) not in ade_basement.saved()
 
-    # A registered bare-with-worktrees checkout (.../.bare) unregisters and purges its logical repo config even if an older client sends arg=".bare"
+    # A registered bare-with-worktrees checkout (.../.bare) unregisters and purges only its own logical repo config
+    # even if an older client sends arg=".bare" with a conflicting stdin path naming another org's repo
     import prompt_store
 
     bare_wrap = tmp_path / "bare-app"
     bare_dir = bare_wrap / ".bare"
     bare_dir.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "--bare"], cwd=bare_dir, check=True)
+    subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/bare-app.git"], cwd=bare_dir, check=True)
     (bare_wrap / ".git").write_text("gitdir: ./.bare\n")
     ade_basement.remember(str(bare_dir.resolve()))
     admin.settings("prompt-set", "bare-app/ci", "Bare app CI")
+    admin.settings("prompt-set", "acme/bare-app/ci", "Acme bare CI")
+    admin.settings("prompt-set", "other/bare-app/ci", "Other bare CI")
+    admin.settings("prompt-agent-set", "other/bare-app/ci", json.dumps({"model": "claude-opus-5-5"}))
     admin.settings("autorun-set", "bare-app", json.dumps({"ci": 1}))
+    admin.settings("autorun-set", "acme/bare-app", json.dumps({"ci": 1}))
+    admin.settings("autorun-set", "other/bare-app", json.dumps({"ci": 0}))
     (gl_home / "lifecycles").mkdir(exist_ok=True)
     (gl_home / "lifecycles" / "bare-app.md").write_text("# bare-app\n")
-    rm_bare = admin.settings("repo-remove", ".bare", json.dumps({"checkout": str(bare_dir.resolve())}))
+    (gl_home / "lifecycles" / "acme__bare-app.md").write_text("# acme/bare-app\n")
+    (gl_home / "lifecycles" / "other__bare-app.md").write_text("# other/bare-app\n")
+    rm_bare = admin.settings("repo-remove", ".bare", json.dumps({"checkout": str(bare_dir.resolve()), "path": "other/bare-app"}))
     assert rm_bare.get("ok") is True and rm_bare["unregistered"] == [str(bare_dir.resolve())], rm_bare
     assert set(rm_bare["removed_config"]) >= {"autorun", "lifecycle", "prompts"}, rm_bare
     assert str(bare_dir.resolve()) not in ade_basement.saved()
     assert not prompt_store.own_prompt("bare-app", "ci").exists()
+    assert not prompt_store.own_prompt("acme/bare-app", "ci").exists()
     assert not (gl_home / "lifecycles" / "bare-app.md").exists()
-    assert "bare-app" not in prompt_store.autorun()
+    assert not (gl_home / "lifecycles" / "acme__bare-app.md").exists()
+    assert "bare-app" not in prompt_store.autorun() and "acme/bare-app" not in prompt_store.autorun()
+    # Unrelated org's qualified settings survive intact
+    assert prompt_store.own_prompt("other/bare-app", "ci").exists()
+    assert prompt_store._agents_file("other/bare-app").exists()
+    assert (gl_home / "lifecycles" / "other__bare-app.md").exists()
+    assert "other/bare-app" in prompt_store.autorun()
 
 
 def test_settings_qualified_org_repo_prompts_and_autorun(gl_home, tmp_path, monkeypatch, signed_in_agents):

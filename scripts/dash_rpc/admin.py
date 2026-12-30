@@ -457,6 +457,7 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
         canonical = repo_config.repo_name(match)
         if canonical_stem := _lifecycle_key(canonical):
             purge_arg, purge_stem = canonical, canonical_stem
+        forge_path = matched_fp
     unregistered = []
     if match:
         ade_basement.forget(match)

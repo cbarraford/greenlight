@@ -1580,8 +1580,12 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
     let inhSaved = (sentPromptSet?.0.contains("acme/app/review") ?? false) && sentPromptSet?.1 == ""
         && !inhStore.reviewOwn && inhStore.reviewInheritedFrom == "app"
         && inhStore.promptModel == "codex:gpt-5.5" && inhStore.promptInheritedModel.isEmpty
-        && inhStore.status.contains("still inheriting from app")
-    check("RulesStore preserves inherited prompt/agent metadata separately from own overrides on load and partial save", inhLoaded && inhSaved)
+        && inhStore.status.contains("Saved; still inheriting the prompt from app")
+    inhStore.gotReview(["kind": "review", "text": "Own", "default": "Bundled", "own": true, "vars": ["mr"], "model": "", "effort": ""])
+    inhStore.reviewOwn = false
+    inhStore.saveReview()
+    let inhCleared = !inhStore.reviewOwn && inhStore.status.contains("Cleared this repo’s prompt; still inheriting from app")
+    check("RulesStore preserves inherited prompt/agent metadata separately from own overrides on load, partial save, and reset", inhLoaded && inhSaved && inhCleared)
 
     // 11b. RepoConfigKey decoding/text (CFBoolean vs NSNumber int), RulesStore.gotConfig/setConfig, sequence guard, draft preservation & error/mirror status
     let numKey = RepoConfigKey(["key": "k", "value": NSNumber(value: 1), "source": "repo", "kind": "text"])

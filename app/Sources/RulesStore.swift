@@ -678,6 +678,7 @@ final class RulesStore: ObservableObject {
         guard promptLoaded else { status = "This prompt hasn't loaded yet."; return }
         promptLoadSeq += 1; promptLoading = ""
         let r = repo, k = kind, text = review, model = promptModel, sent = promptNow, asked = promptLoadSeq
+        let hadOwn = savedPrompt.first == "own"
         let own = reviewOwn && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let pick = String(decoding: (try? JSONSerialization.data(withJSONObject: model.isEmpty ? [:] : ["model": model, "effort": promptEffort])) ?? Data(), as: UTF8.self)
         let savePrompt: () -> Void = { [weak self] in
@@ -686,7 +687,10 @@ final class RulesStore: ObservableObject {
                 guard let self, self.repo == r else { return }
                 if self.kind == k {
                     let inheritedFrom = (j["inherited_from"] as? String) ?? ""
-                    self.status = own ? "Saved the prompt." : inheritedFrom.isEmpty ? "Using the default prompt." : "Cleared this repo’s prompt; still inheriting from \(inheritedFrom)."
+                    self.status = own ? "Saved the prompt."
+                        : inheritedFrom.isEmpty ? "Using the default prompt."
+                        : hadOwn ? "Cleared this repo’s prompt; still inheriting from \(inheritedFrom)."
+                        : "Saved; still inheriting the prompt from \(inheritedFrom)."
                 }
                 if self.kind == k && !self.promptLoaded { self.getPrompt(); return }  // see reloadLifecycle
                 let edited = self.kind == k && self.promptNow != sent && (self.promptLoadSeq == asked || self.promptEdited), typed = (self.review, self.reviewOwn, self.promptModel, self.promptEffort)
