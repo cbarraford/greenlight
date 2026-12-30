@@ -666,8 +666,19 @@ def _cli_tree(a: list[str]) -> None:
         base["name"] = str(o.get("name") or "")[:100]  # which one this answers: the page may have several on their way
         return _resolve("tree_new", tmod.tree_new)(arg, o)
 
+    def info() -> Any:
+        import contextvars  # noqa: PLC0415
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        info_fn = _resolve("tree_info", tmod.tree_info)
+        sess_fn = _resolve("tree_session", tmod.tree_session)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_info = pool.submit(contextvars.copy_context().run, info_fn, arg)
+            f_sess = pool.submit(contextvars.copy_context().run, sess_fn, arg)
+            return {**f_info.result(), **f_sess.result()}
+
     dispatch: dict[str, Any] = {
-        "info": lambda: {**_resolve("tree_info", tmod.tree_info)(arg), **_resolve("tree_session", tmod.tree_session)(arg)},
+        "info": info,
         "merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=False, expected=_read_merge_expected()),
         "auto-merge": lambda: _resolve("tree_merge", tmod.tree_merge)(arg, automatic=True),
         "ready": lambda: _resolve("tree_ready", tmod.tree_ready)(arg),

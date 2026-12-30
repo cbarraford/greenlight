@@ -290,9 +290,51 @@ def fork_origin(path):
     return ohost, oproj, bname, bproj
 
 
+def _first_line(p: Path) -> str:
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+    return lines[0].strip() if lines else ""
+
+
+def _resolve_git_path(base: Path, raw: str) -> Path:
+    return Path(os.path.realpath(raw if os.path.isabs(raw) else (base / raw)))
+
+
+def git_dirs(path: str) -> tuple[Path, Path] | None:
+    """Resolve (git_dir, common_dir) directly from ``path/.git`` without spawning git, else None to fall back."""
+    if not path or os.environ.get("GIT_DIR") or os.environ.get("GIT_COMMON_DIR"):
+        return None
+    try:
+        root = Path(path)
+        gp = root / ".git"
+        if gp.is_dir() and (gp / "HEAD").is_file():
+            real = Path(os.path.realpath(gp))
+            return real, real
+        if not gp.is_file():
+            return None
+        first = _first_line(gp)
+        raw_gd = first[7:].strip() if first.startswith("gitdir:") else ""
+        if not raw_gd:
+            return None
+        gd = _resolve_git_path(root, raw_gd)
+        if not (gd / "HEAD").is_file():
+            return None
+        cd_file = gd / "commondir"
+        if cd_file.is_file():
+            raw_cd = _first_line(cd_file)
+            common = _resolve_git_path(gd, raw_cd) if raw_cd else None
+        else:
+            common = gd
+        return (gd, common) if common and common.is_dir() else None
+    except OSError:
+        return None
+
+
 def git_roots(path):
     """Return Git's common directory and main checkout, also for linked worktrees."""
-    common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") if path else ""
+    if not path:
+        return "", ""
+    dirs = git_dirs(path)
+    common = str(dirs[1]) if dirs is not None else git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
     repo = str(Path(common).parent) if common.endswith("/.git") else common
     return common, repo
 

@@ -741,6 +741,68 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
+_HEX_OID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _read_packed_refs(common_dir: Path) -> dict[str, str]:
+    packed: dict[str, str] = {}
+    pf = common_dir / "packed-refs"
+    try:
+        if not pf.is_file():
+            return packed
+        for line in pf.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line and line[0] not in "#^":
+                oid, sep, name = line.partition(" ")
+                if sep and name:
+                    packed[name] = oid
+    except OSError:
+        return {}
+    return packed
+
+
+def _resolve_git_ref(git_dir: Path, common_dir: Path, ref: str, packed: dict[str, str]) -> str | None:
+    cur = ref
+    for _ in range(8):
+        target = git_dir / "HEAD" if cur == "HEAD" else common_dir / cur
+        val: str | None = None
+        try:
+            if target.is_file():
+                val = target.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if val is None:
+            val = packed.get(cur)
+        if not val:
+            return None
+        if val.startswith("ref:"):
+            cur = val[4:].strip()
+            continue
+        return val if _HEX_OID_RE.fullmatch(val) else None
+    return None
+
+
+def _branch_base_fast(path: str, candidates: tuple[str, ...], git_fn: Any) -> tuple[str, str] | None:
+    import ade_common  # noqa: PLC0415
+
+    dirs = ade_common.git_dirs(path)
+    if dirs is None or (dirs[1] / "reftable").exists():
+        return None
+    git_dir, common_dir = dirs
+    packed = _read_packed_refs(common_dir)
+    head_oid = _resolve_git_ref(git_dir, common_dir, "HEAD", packed)
+    if not head_oid:
+        return None
+    for ref in candidates:
+        oid = _resolve_git_ref(git_dir, common_dir, f"refs/remotes/{ref}", packed)
+        if not oid:
+            continue
+        if oid == head_oid:
+            return head_oid, ref
+        if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
+            return base, ref
+    return "", ""
+
+
 def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
     """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
     remote's default branch. ("", "") when there's no such ref here."""
@@ -748,7 +810,10 @@ def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
 
     mr = _scanned_row_for(path=path).get("mr") or {}
     target = ade_common.target_refs(path, mr["target_branch"]) if mr.get("target_branch") else []
-    for ref in (*target, *ade_common.default_branch_refs(path), "origin/develop"):
+    candidates = (*target, *ade_common.default_branch_refs(path), "origin/develop")
+    if (fast := _branch_base_fast(path, candidates, git_fn)) is not None:
+        return fast
+    for ref in candidates:
         if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
             return base, ref
     return "", ""
@@ -773,7 +838,7 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
 
     cfg_fn = resolve("repo_cfg", repo_cfg, source=source)
     main_fn = resolve("main_of", main_of, source=source)
-    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=6) as pool:
+    with external.snapshot_scope(), ThreadPoolExecutor(max_workers=7) as pool:
         f_st = pool.submit(git, "status", "--porcelain", "--untracked-files=normal")
         f_last = pool.submit(lambda: git("log", "-1", "--format=%ct").stdout.strip())
         f_ahead = pool.submit(lambda: git("log", "--format=%h %s", "HEAD", "--not", "--remotes").stdout.splitlines())
@@ -827,7 +892,6 @@ def tree_session(path: str, *, source: DashDataSource | None = None) -> dict[str
 
 
 def outside_agent(path: str) -> str | None:
-    import cleanup  # noqa: PLC0415
     import external  # noqa: PLC0415
 
     p = external.real(path).rstrip("/")
@@ -842,6 +906,8 @@ def outside_agent(path: str) -> str | None:
         return "an agent (the process check failed, so it can't be ruled out)"
     if not near:
         return None
+    import cleanup  # noqa: PLC0415
+
     try:
         ab = importlib.import_module("ade_basement")
         if ab.worktrees is getattr(ab, "_WORKTREES_FN", None):
@@ -1117,7 +1183,7 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
 def main_of(path: str) -> str | None:
     import ade_common  # noqa: PLC0415
 
-    return ade_common.git_info(path)["repoId"] or None
+    return ade_common.git_roots(path)[1] or None
 
 
 def hook(cmd: str, path: str) -> str | None:
@@ -1559,8 +1625,20 @@ def ports(path: str) -> list[tuple[int, str]]:
     if not roots:
         return []
     pids = under(external.ps_pairs(), roots)
-    lsof_out = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], capture_output=True, text=True, timeout=10).stdout
-    return sorted({(p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps})
+    if not pids:
+        return []
+    ordered = sorted(pids)
+    found: set[tuple[int, str]] = set()
+    for i in range(0, len(ordered), 256):
+        pid_arg = ",".join(str(p) for p in ordered[i : i + 256])
+        lsof_out = subprocess.run(
+            ["lsof", "-b", "-w", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpcn", "-p", pid_arg],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        found.update((p, c[:40]) for pid, (c, ps) in listeners(lsof_out).items() if pid in pids for p in ps)
+    return sorted(found)
 
 
 def _call_frame(fn: Any, default_fn: Any, *args: Any, active_frame: Any, explicit_frame: bool) -> Any:

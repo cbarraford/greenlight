@@ -984,3 +984,136 @@ def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
     git("add", ".")
     d = trees_mod.tree_diff(str(tmp_path), "head")
     assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]
+
+
+def test_tree_info_bounded_subprocesses_and_scoped_lsof(tmp_path, monkeypatch):
+    """tree_info() bounds git subprocesses, scopes lsof to pane PIDs, skips lsof with no panes, and avoids ps on macOS."""
+    import external
+    from dash_rpc import trees as trees_mod
+
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    local_only = tmp_path / "local_only"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git = lambda d, *a: subprocess.run(["git", "-C", str(d), *a], check=True, capture_output=True)
+    git(repo, "config", "user.email", "test")
+    git(repo, "config", "user.name", "T")
+    git(repo, "remote", "add", "origin", str(origin))
+    (repo / "a.txt").write_text("hello\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "push", "-q", "-u", "origin", "HEAD:main")
+    git(repo, "remote", "set-head", "origin", "main")
+    (repo / ".greenlight.json").write_text('{"teardown": "echo bye"}\n')
+    git(repo, "worktree", "add", "-q", "-b", "feat", str(wt))
+    (wt / "a.txt").write_text("hello\nworld\n")
+    (wt / "b.txt").write_text("new\n")
+
+    subprocess.run(["git", "init", "-q", str(local_only)], check=True)
+    git(local_only, "config", "user.email", "test")
+    git(local_only, "config", "user.name", "T")
+    (local_only / "x.txt").write_text("1\n")
+    git(local_only, "add", "x.txt")
+    git(local_only, "commit", "-q", "-m", "local")
+
+    wt_real = os.path.realpath(str(wt))
+    me_pid = os.getpid()
+    calls: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def traced_run(cmd, *a, **kw):
+        argv = list(cmd) if isinstance(cmd, list | tuple) else [str(cmd)]
+        calls.append(argv)
+        if argv and os.path.basename(argv[0]) == "lsof" and "-iTCP" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=f"p{me_pid}\ncnode\nn*:5173\n", stderr="")
+        return orig_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", traced_run)
+    monkeypatch.setattr(external, "_tmux_roots", lambda: {me_pid: wt_real})
+    external.clear_ps_cache()
+
+    # 1) Worktree at HEAD == origin/HEAD with a live tmux pane
+    info = trees_mod.tree_info(wt_real)
+    assert info["dirty"] == 2 and info["untracked"] == 1 and info["unpushed"] == 0
+    assert info["added"] == 1 and info["removed"] == 0
+    assert info["ports"] == [5173] and info["procs"] == {"5173": "node"}
+    assert info["teardown"] == "echo bye" and info["outside"] is None
+    assert info["files"] == [["M", "a.txt"], ["??", "b.txt"]]
+
+    git_calls = [c for c in calls if os.path.basename(c[0]) == "git"]
+    lsof_listen = [c for c in calls if os.path.basename(c[0]) == "lsof" and "-iTCP" in c]
+    ps_calls = [c for c in calls if os.path.basename(c[0]) == "ps"]
+    assert len(git_calls) <= 4, f"expected <=4 git calls when HEAD==origin/HEAD, got {len(git_calls)}: {git_calls}"
+    assert len(lsof_listen) == 1 and "-a" in lsof_listen[0] and "-p" in lsof_listen[0], f"lsof must be scoped with -a -p: {lsof_listen}"
+    if sys.platform == "darwin":
+        assert ps_calls == [], f"macOS tree_info should use native libproc/sysctl, not ps: {ps_calls}"
+
+    # 2) Worktree with an unpushed commit ahead of origin/HEAD and NO tmux pane -> lsof skipped, <=5 git calls
+    (wt / "c.txt").write_text("c1\nc2\n")
+    git(wt, "add", "c.txt")
+    git(wt, "commit", "-q", "-m", "feat commit")
+    calls.clear()
+    monkeypatch.setattr(external, "_tmux_roots", dict)
+    external.clear_ps_cache()
+    info2 = trees_mod.tree_info(wt_real)
+    assert info2["unpushed"] == 1 and info2["commits"][0].endswith(" feat commit")
+    assert info2["added"] == 3 and info2["ports"] == []
+    git_calls2 = [c for c in calls if os.path.basename(c[0]) == "git"]
+    lsof_listen2 = [c for c in calls if os.path.basename(c[0]) == "lsof" and "-iTCP" in c]
+    assert len(git_calls2) <= 5, f"expected <=5 git calls on feature branch, got {len(git_calls2)}: {git_calls2}"
+    assert lsof_listen2 == [], f"lsof must be skipped when no tmux pane in worktree: {lsof_listen2}"
+
+    # 3) Local-only repo (no remotes) -> <=4 git calls (no 4x failed merge-base or remote get-url calls)
+    calls.clear()
+    external.clear_ps_cache()
+    info3 = trees_mod.tree_info(os.path.realpath(str(local_only)))
+    assert info3["unpushed"] == 1 and info3["dirty"] == 0
+    git_calls3 = [c for c in calls if os.path.basename(c[0]) == "git"]
+    assert len(git_calls3) <= 4, f"expected <=4 git calls on local-only repo, got {len(git_calls3)}: {git_calls3}"
+
+
+def test_main_of_avoids_git_subprocesses_for_checkout_and_worktree(tmp_path, monkeypatch):
+    """main_of() resolves main checkout and linked worktree via .git without spawning git, and falls back for subdirs."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt"
+    sub = repo / "nested" / "dir"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "feat", str(wt)], check=True)
+    sub.mkdir(parents=True)
+
+    calls: list[list[str]] = []
+    orig_run = subprocess.run
+
+    def traced_run(cmd, *a, **kw):
+        calls.append(list(cmd))
+        return orig_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", traced_run)
+    expected = os.path.realpath(str(repo))
+    assert trees_mod.main_of(str(repo)) == expected
+    assert trees_mod.main_of(str(wt)) == expected
+    assert calls == [], f"expected 0 git subprocesses for main/wt, got {calls}"
+    assert trees_mod.main_of(str(sub)) == expected
+    assert len(calls) == 1, f"expected 1 git fallback for subdir, got {calls}"
+
+
+def test_outside_agent_skips_cleanup_import_when_no_agent_near(tmp_path, monkeypatch):
+    """outside_agent() does not import cleanup when no agent runs near the worktree."""
+    import external
+    from dash_rpc import trees as trees_mod
+
+    monkeypatch.setattr(external, "agents", lambda fresh=False, strict=False: [])
+    saved_cleanup = sys.modules.pop("cleanup", None)
+    try:
+        assert trees_mod.outside_agent(str(tmp_path)) is None
+        assert "cleanup" not in sys.modules, "outside_agent must not import cleanup when no agent is near"
+    finally:
+        if saved_cleanup is not None:
+            sys.modules["cleanup"] = saved_cleanup

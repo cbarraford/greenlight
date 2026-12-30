@@ -136,6 +136,8 @@ def test_linux_proc_table_reads_this_process():
 
 
 def test_mac_parsers(monkeypatch):
+    monkeypatch.setattr(external, "_read_mac_native", lambda: None)
+    monkeypatch.setattr(external, "_cwds_mac_native", lambda pids: None)
     monkeypatch.setattr(external.time, "time", lambda: 1000000)
     sup = "/opt/Application Support/x/claude"  # spaces in the path (as under ~/Library): whitespace-split args lose it
     out = {"pid=,args=": f" 101 {sup} --resume\n 102 node x\n",
@@ -470,6 +472,7 @@ def test_cleanup_removes_a_finished_workspace_under_a_quiet_external_agent(monke
 def test_unified_ps_snapshot_shared_between_external_and_kids(monkeypatch):
     """external.ps_snapshot(), ade_basement._kids(), and external.ps_pairs() share one short-TTL ps pass."""
     external.clear_ps_cache()
+    monkeypatch.setattr(external, "_read_mac_native", lambda: None)
     monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
     ps_calls = []
 
@@ -512,3 +515,28 @@ def test_outside_agent_uses_fast_worktree_paths_without_fleet_scan(monkeypatch):
     monkeypatch.setattr(ade_basement, "_worktrees", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("full fleet scan called")))
     assert dash.outside_agent("/srv/w/x") == "codex"
     assert fast_calls == ["/srv/w/x"]
+
+
+def test_parse_procargs2_preserves_spaced_executable():
+    import struct
+
+    sup = "/opt/Application Support/x/claude"
+    raw = struct.pack("=i", 2) + sup.encode() + b"\x00\x00\x00" + sup.encode() + b"\x00--resume\x00"
+    exec_path, argv = external._parse_procargs2(raw)
+    assert exec_path == sup and argv == [sup, "--resume"]
+    assert external.agent_of(argv) == "claude"
+    assert external._parse_procargs2(b"") == ("", [])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libproc + sysctl")
+def test_mac_native_proc_and_cwd_zero_subprocesses(monkeypatch):
+    monkeypatch.setattr(external.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected subprocess")))
+    res = external._read_mac_native()
+    assert res is not None
+    procs, kids, pairs = res
+    me = os.getpid()
+    assert me in procs and procs[me]["ppid"] == os.getppid() and procs[me]["other"] is False
+    assert (me, os.getppid()) in pairs
+    assert any(pid == me for pid, _, _ in kids.get(os.getppid(), []))
+    cwds = external._cwds_mac([me])
+    assert cwds == {me: os.path.realpath(os.getcwd())}
