@@ -10,6 +10,7 @@ modules and zero third-party dependencies. Provides:
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import random
 from collections.abc import Callable, Iterator, Sequence
@@ -23,6 +24,7 @@ class Gen[T]:
 
     sample: Callable[[random.Random], T]
     shrink: Callable[[T], Iterator[T]]
+    contains: Callable[[Any], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ def _safe_json(value: Any) -> Any:
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, Step):
-        return {"rule": value.rule, "arg": _safe_json(value.arg)}
+        return [value.rule, _safe_json(value.arg)]
     if isinstance(value, dict):
         return {str(k): _safe_json(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
@@ -153,7 +155,11 @@ def _no_shrink(_val: Any) -> Iterator[Any]:
 
 
 def just[T](value: T) -> Gen[T]:
-    return Gen(sample=lambda _rng: value, shrink=_no_shrink)
+    return Gen(
+        sample=lambda _rng: value,
+        shrink=_no_shrink,
+        contains=lambda v: type(v) is type(value) and v == value,
+    )
 
 
 def booleans(true_prob: float = 0.5) -> Gen[bool]:
@@ -161,10 +167,10 @@ def booleans(true_prob: float = 0.5) -> Gen[bool]:
         return rng.random() < true_prob
 
     def _shrink(val: bool) -> Iterator[bool]:
-        if val:
+        if isinstance(val, bool) and val:
             yield False
 
-    return Gen(sample=_sample, shrink=_shrink)
+    return Gen(sample=_sample, shrink=_shrink, contains=lambda v: isinstance(v, bool))
 
 
 def integers(lo: int, hi: int) -> Gen[int]:
@@ -172,8 +178,11 @@ def integers(lo: int, hi: int) -> Gen[int]:
         raise ValueError(f"integers range invalid: {lo} > {hi}")
     target = 0 if lo <= 0 <= hi else lo
 
+    def _contains(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi
+
     def _shrink(val: int) -> Iterator[int]:
-        if val == target:
+        if not _contains(val) or val == target:
             return
         yield target
         diff = val - target
@@ -185,11 +194,8 @@ def integers(lo: int, hi: int) -> Gen[int]:
                 seen.add(cand)
                 yield cand
             step = int(step / 2)
-        near = val - (1 if diff > 0 else -1)
-        if lo <= near <= hi and near not in seen:
-            yield near
 
-    return Gen(sample=lambda rng: rng.randint(lo, hi), shrink=_shrink)
+    return Gen(sample=lambda rng: rng.randint(lo, hi), shrink=_shrink, contains=_contains)
 
 
 def sampled_from[T](values: Sequence[T]) -> Gen[T]:
@@ -197,33 +203,41 @@ def sampled_from[T](values: Sequence[T]) -> Gen[T]:
     if not items:
         raise ValueError("sampled_from requires at least one value")
 
+    def _contains(val: Any) -> bool:
+        return any(type(val) is type(item) and val == item for item in items)
+
     def _shrink(val: T) -> Iterator[T]:
-        try:
-            idx = items.index(val)
-        except ValueError:
+        idx = next((i for i, item in enumerate(items) if type(val) is type(item) and val == item), None)
+        if idx is None:
             return
         for i in range(idx):
             yield items[i]
 
-    return Gen(sample=lambda rng: rng.choice(items), shrink=_shrink)
+    return Gen(sample=lambda rng: rng.choice(items), shrink=_shrink, contains=_contains)
 
 
 def optional[T](inner: Gen[T], *, none_prob: float = 0.25) -> Gen[T | None]:
+    def _contains(val: Any) -> bool:
+        return val is None or (inner.contains is None or inner.contains(val))
+
     def _sample(rng: random.Random) -> T | None:
         return None if rng.random() < none_prob else inner.sample(rng)
 
     def _shrink(val: T | None) -> Iterator[T | None]:
-        if val is None:
+        if val is None or not _contains(val):
             return
         yield None
         yield from inner.shrink(val)
 
-    return Gen(sample=_sample, shrink=_shrink)
+    return Gen(sample=_sample, shrink=_shrink, contains=_contains)
 
 
 def one_of(*gens: Gen[Any]) -> Gen[Any]:
     if not gens:
         raise ValueError("one_of requires at least one generator")
+
+    def _contains(val: Any) -> bool:
+        return any(g.contains is None or g.contains(val) for g in gens)
 
     def _sample(rng: random.Random) -> Any:
         return rng.choice(gens).sample(rng)
@@ -231,8 +245,12 @@ def one_of(*gens: Gen[Any]) -> Gen[Any]:
     def _shrink(val: Any) -> Iterator[Any]:
         seen: set[str] = {_dedup_key(val)}
         for g in gens:
+            if g.contains is not None and not g.contains(val):
+                continue
             try:
                 for cand in g.shrink(val):
+                    if g.contains is not None and not g.contains(cand):
+                        continue
                     k = _dedup_key(cand)
                     if k not in seen:
                         seen.add(k)
@@ -240,7 +258,7 @@ def one_of(*gens: Gen[Any]) -> Gen[Any]:
             except (TypeError, ValueError, KeyError, IndexError):
                 continue
 
-    return Gen(sample=_sample, shrink=_shrink)
+    return Gen(sample=_sample, shrink=_shrink, contains=_contains)
 
 
 def _chunk_removals(n: int, min_size: int) -> Iterator[tuple[int, int]]:
@@ -264,13 +282,17 @@ def text(alphabet: str, *, min_size: int = 0, max_size: int = 24) -> Gen[str]:
     if not alphabet or min_size < 0 or max_size < min_size:
         raise ValueError("invalid text generator arguments")
     simplest = alphabet[0]
+    allowed = frozenset(alphabet)
+
+    def _contains(val: Any) -> bool:
+        return isinstance(val, str) and min_size <= len(val) <= max_size and all(ch in allowed for ch in val)
 
     def _sample(rng: random.Random) -> str:
         n = rng.randint(min_size, max_size)
         return "".join(rng.choice(alphabet) for _ in range(n))
 
     def _shrink(val: str) -> Iterator[str]:
-        if not isinstance(val, str):
+        if not _contains(val):
             return
         for start, end in _chunk_removals(len(val), min_size):
             yield val[:start] + val[end:]
@@ -278,18 +300,25 @@ def text(alphabet: str, *, min_size: int = 0, max_size: int = 24) -> Gen[str]:
             if ch != simplest:
                 yield val[:i] + simplest + val[i + 1 :]
 
-    return Gen(sample=_sample, shrink=_shrink)
+    return Gen(sample=_sample, shrink=_shrink, contains=_contains)
 
 
 def lists[T](elem: Gen[T], *, min_size: int = 0, max_size: int = 10) -> Gen[list[T]]:
     if min_size < 0 or max_size < min_size:
         raise ValueError("invalid lists generator arguments")
 
+    def _contains(val: Any) -> bool:
+        return (
+            isinstance(val, list)
+            and min_size <= len(val) <= max_size
+            and (elem.contains is None or all(elem.contains(x) for x in val))
+        )
+
     def _sample(rng: random.Random) -> list[T]:
         return [elem.sample(rng) for _ in range(rng.randint(min_size, max_size))]
 
     def _shrink(val: list[T]) -> Iterator[list[T]]:
-        if not isinstance(val, list):
+        if not _contains(val):
             return
         for start, end in _chunk_removals(len(val), min_size):
             yield val[:start] + val[end:]
@@ -297,25 +326,33 @@ def lists[T](elem: Gen[T], *, min_size: int = 0, max_size: int = 10) -> Gen[list
             for shrunk in elem.shrink(item):
                 yield [*val[:i], shrunk, *val[i + 1 :]]
 
-    return Gen(sample=_sample, shrink=_shrink)
+    return Gen(sample=_sample, shrink=_shrink, contains=_contains)
 
 
 def fixed_dict(fields: dict[str, Gen[Any]]) -> Gen[dict[str, Any]]:
     keys = tuple(fields.keys())
+    key_set = frozenset(keys)
+
+    def _contains(val: Any) -> bool:
+        if not isinstance(val, dict) or set(val.keys()) != key_set:
+            return False
+        for k in keys:
+            chk = fields[k].contains
+            if chk is not None and not chk(val[k]):
+                return False
+        return True
 
     def _sample(rng: random.Random) -> dict[str, Any]:
         return {k: fields[k].sample(rng) for k in keys}
 
     def _shrink(val: dict[str, Any]) -> Iterator[dict[str, Any]]:
-        if not isinstance(val, dict):
+        if not _contains(val):
             return
         for k in keys:
-            if k not in val:
-                continue
             for shrunk in fields[k].shrink(val[k]):
                 yield {**val, k: shrunk}
 
-    return Gen(sample=_sample, shrink=_shrink)
+    return Gen(sample=_sample, shrink=_shrink, contains=_contains)
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +362,7 @@ def fixed_dict(fields: dict[str, Gen[Any]]) -> Gen[dict[str, Any]]:
 def _eval_prop[T](prop: Callable[[T], Any], value: T) -> str | None:
     """Return error string if `prop(value)` fails (False or exception), else None."""
     try:
-        res = prop(value)
+        res = prop(copy.deepcopy(value))
     except AssertionError as exc:
         return f"AssertionError: {exc}" if str(exc) else "AssertionError"
     except Exception as exc:  # noqa: BLE001 - property falsification captures any crash
@@ -405,7 +442,7 @@ def check_property[T](
 # Stateful model checking & action-sequence shrinking
 # ---------------------------------------------------------------------------
 
-def _run_sequence[S](
+def _run_sequence[S: StateMachine](
     machine_factory: Callable[[], S],
     rule_map: dict[str, Rule[S]],
     steps: Sequence[Step],
@@ -413,7 +450,7 @@ def _run_sequence[S](
     """Replay `steps` on a fresh machine. Returns `(valid_trace, failure_error_or_None)`."""
     machine = machine_factory()
     try:
-        machine.check_invariants()  # type: ignore[attr-defined]
+        machine.check_invariants()
     except Exception as exc:  # noqa: BLE001
         return True, f"init: {type(exc).__name__}: {exc}"
     for i, st in enumerate(steps):
@@ -423,8 +460,8 @@ def _run_sequence[S](
         if rule.guard is not None and not rule.guard(machine):
             return False, None
         try:
-            rule.apply(machine, st.arg)
-            machine.check_invariants()  # type: ignore[attr-defined]
+            rule.apply(machine, copy.deepcopy(st.arg))
+            machine.check_invariants()
         except Exception as exc:  # noqa: BLE001
             return True, f"step {i} ({st.rule}): {type(exc).__name__}: {exc}"
     return True, None
@@ -442,7 +479,7 @@ def _shrink_step_candidates(steps: tuple[Step, ...], rule_map: dict[str, Rule[An
             yield (*steps[:i], Step(st.rule, shrunk_arg), *steps[i + 1 :])
 
 
-def _shrink_sequence[S](
+def _shrink_sequence[S: StateMachine](
     steps: tuple[Step, ...],
     initial_err: str,
     machine_factory: Callable[[], S],
@@ -472,7 +509,7 @@ def _shrink_sequence[S](
     return best, best_err, count
 
 
-def replay_state_machine[S](
+def replay_state_machine[S: StateMachine](
     machine_factory: Callable[[], S],
     rules: Sequence[Rule[S]],
     steps: Sequence[Step],
@@ -485,7 +522,7 @@ def replay_state_machine[S](
     return err
 
 
-def _run_random_trial[S](
+def _run_random_trial[S: StateMachine](
     machine_factory: Callable[[], S],
     rules: Sequence[Rule[S]],
     rng: random.Random,
@@ -494,7 +531,7 @@ def _run_random_trial[S](
     """Execute one random trace up to `max_steps`, stopping at the first invariant violation."""
     machine = machine_factory()
     try:
-        machine.check_invariants()  # type: ignore[attr-defined]
+        machine.check_invariants()
     except Exception as exc:  # noqa: BLE001
         return (), f"init: {type(exc).__name__}: {exc}"
     trace: list[Step] = []
@@ -506,14 +543,14 @@ def _run_random_trial[S](
         arg = rule.arg_gen.sample(rng)
         trace.append(Step(rule.name, arg))
         try:
-            rule.apply(machine, arg)
-            machine.check_invariants()  # type: ignore[attr-defined]
+            rule.apply(machine, copy.deepcopy(arg))
+            machine.check_invariants()
         except Exception as exc:  # noqa: BLE001
             return tuple(trace), f"step {i} ({rule.name}): {type(exc).__name__}: {exc}"
     return tuple(trace), None
 
 
-def check_state_machine[S](
+def check_state_machine[S: StateMachine](
     name: str,
     machine_factory: Callable[[], S],
     rules: Sequence[Rule[S]],

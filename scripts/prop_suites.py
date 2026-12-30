@@ -51,7 +51,6 @@ def _state_attr_updates(home: Path) -> list[tuple[str, str, Any]]:
         ("fullsend", "STATE", home),
         ("fullsend", "FILE", home / "fullsend.json"),
         ("decisions", "STATE", home),
-        ("decisions", "FILE", home / "decisions.jsonl"),
         ("blocking", "FILE", home / "blocks.json"),
         ("ade_common", "GOALS", home / "goals.json"),
     ]
@@ -81,20 +80,21 @@ def _clear_caches() -> None:
 def isolated_home(prefix: str = "gl-prop-") -> Iterator[tuple[Path, dict[tuple[Any, str], Any]]]:
     """Isolate `GREENLIGHT_HOME` and cached module state inside a fresh tempdir."""
     prev_env = {k: os.environ.get(k) for k in ("GREENLIGHT_HOME", "GREENLIGHT_USAGE", "GREENLIGHT_NO_MICROTICK")}
+    prev_gl_loaded = "greenlight" in sys.modules
     prev_leak = getattr(diag, "_leak", False)
     prev_app_path = diag.app_path
     prev_crash_dir = diag.crash_dir
+    saved: dict[tuple[Any, str], Any] = {}
     with tempfile.TemporaryDirectory(prefix=prefix) as td:
         home = Path(td).resolve()
-        os.environ["GREENLIGHT_HOME"] = str(home)
-        os.environ["GREENLIGHT_USAGE"] = "off"
-        os.environ["GREENLIGHT_NO_MICROTICK"] = "1"
-        diag._leak = False
-        diag.app_path = lambda: home / "no-app.jsonl"  # type: ignore[assignment]
-        diag.crash_dir = lambda: home / "no-crashes"  # type: ignore[assignment]
-        saved: dict[tuple[Any, str], Any] = {}
-        _rebind_state_globals(home, saved)
         try:
+            os.environ["GREENLIGHT_HOME"] = str(home)
+            os.environ["GREENLIGHT_USAGE"] = "off"
+            os.environ["GREENLIGHT_NO_MICROTICK"] = "1"
+            diag._leak = False
+            diag.app_path = lambda: home / "no-app.jsonl"  # type: ignore[assignment]
+            diag.crash_dir = lambda: home / "no-crashes"  # type: ignore[assignment]
+            _rebind_state_globals(home, saved)
             yield home, saved
         finally:
             _clear_caches()
@@ -104,6 +104,9 @@ def isolated_home(prefix: str = "gl-prop-") -> Iterator[tuple[Path, dict[tuple[A
                         delattr(mod, attr)
                 else:
                     setattr(mod, attr, old)
+            if not prev_gl_loaded and "greenlight" in sys.modules:
+                gl_mod: Any = sys.modules["greenlight"]
+                gl_mod.STATE = Path(prev_env["GREENLIGHT_HOME"]) if prev_env["GREENLIGHT_HOME"] else Path.home() / ".greenlight"
             diag._leak = prev_leak
             diag.app_path = prev_app_path  # type: ignore[assignment]
             diag.crash_dir = prev_crash_dir  # type: ignore[assignment]
@@ -327,8 +330,8 @@ def _build_eval_inputs(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
     sigil = "#" if case["forge"] == "github" else "!"
     title = case["title"]
     base = f"Merge {sigil}42: {title}" if case["prefix_title"] else "Ship the change"
-    tomorrow = (dt.date.today() + dt.timedelta(days=5)).isoformat()
-    yesterday = (dt.date.today() - dt.timedelta(days=5)).isoformat()
+    future = (dt.date.today() + dt.timedelta(days=5)).isoformat()
+    past = (dt.date.today() - dt.timedelta(days=5)).isoformat()
     suffix_map = {
         "normal": "",
         "hold": " (hold)",
@@ -336,8 +339,8 @@ def _build_eval_inputs(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, 
         "dont_merge": "\ndon't merge yet",
         "parked": " (parked)",
         "stay_draft": " — stay draft",
-        "revisit_future": f" revisit {tomorrow}",
-        "revisit_past": f" revisit {yesterday}",
+        "revisit_future": f" revisit {future}",
+        "revisit_past": f" revisit {past}",
         "pause_dep": f" pause until {sigil}99 merges",
         "after_dep": f" (after {sigil}99)",
         "plan": "",
@@ -398,14 +401,22 @@ def _assert_opened_mr_gates(case: dict[str, Any], res: dict[str, Any]) -> None:
         assert not is_auto_merge, f"held MR resolved to unattended merge: {res}"
     if case["draft"] and case["goal_kind"] == "stay_draft":
         assert not (res["step"] == "ready" and res["owner"] == "greenlight"), f"stay-draft bypassed: {res}"
-        assert res["step"] != "merge", f"draft MR reached merge: {res}"
-    if case["ci_status"] in ("running", "pending", "failed", "canceled") or case["has_conflicts"] or case["thread_kind"] != "none":
+    if (
+        case["draft"]
+        or case["verify_phase"] != "pass"
+        or case["approvals_left"] > 0
+        or case["ci_status"] in ("running", "pending", "failed", "canceled")
+        or case["has_conflicts"]
+        or case["thread_kind"] != "none"
+    ):
         assert res["step"] != "merge", f"blocked pre-merge step reached merge: {res}"
     if (
         case["merge_status"] != "mergeable"
         or case["peer_hold"]
         or not case["audit_ok"]
         or case["audit_pending"]
+        or (not case["auto_merge"] and not case["full_send"])
+        or (case["human_approval"] and "alice" not in case["approved_by"])
         or (case["target_branch"] != "main" and not case["merge_any_base"])
     ):
         assert not is_auto_merge, f"unsafe merge bypassed gate: {res}"
@@ -454,6 +465,7 @@ def _assert_said_and_ref_invariants(case: dict[str, Any]) -> None:
     with_own = f"Depends on !{case['dep_id']}; merge !{case['own_id']} (after !{case['dep_id']})"
     assert evaluator.own_mr_ref(with_own) == case["own_id"]
     stripped = evaluator.without_pause(dep_only, case["dep_id"])
+    assert evaluator.paused_on_mr(stripped) is None, f"without_pause left pause clause: {stripped!r}"
     assert evaluator.without_pause(stripped, case["dep_id"]) == stripped
 
 
@@ -583,8 +595,20 @@ class _OrchestratorModel:
             assert rec is None, f"unparked workspace left stale park record: {rec}"
 
         card = ws_state.load(self.card)
-        pending = [d for d in card.get("dispatches") or [] if d.get("pending")]
+        dispatches = card.get("dispatches") or []
+        pending = [d for d in dispatches if d.get("pending")]
         assert (len(pending) > 0) == (self.pending_ts is not None), f"pending mismatch: {pending} vs {self.pending_ts}"
+        actual_by_step: dict[str, int] = {}
+        for d in dispatches:
+            if not d.get("pending"):
+                st = str(d.get("step") or "")
+                actual_by_step[st] = actual_by_step.get(st, 0) + 1
+        total_expected = sum(self.completed_by_step.values()) + (1 if self.pending_ts is not None else 0)
+        if total_expected <= ws_state.CAPS["dispatches"]:
+            assert actual_by_step == self.completed_by_step, f"completed step mismatch: {actual_by_step} vs {self.completed_by_step}"
+        else:
+            for st, cnt in actual_by_step.items():
+                assert cnt <= self.completed_by_step.get(st, 0), f"unexpected step count {st}={cnt}"
 
 
 def _rule_toggle_hold(m: _OrchestratorModel, on: bool) -> None:
@@ -604,7 +628,10 @@ def _rule_park(m: _OrchestratorModel, held_needs: list[str]) -> None:
     after = m.goal_text()
     with parking.changing(m.wid, before, after, again=True, live={}):
         ade_common.set_goal(m.path, after)
-    parking._set(m.wid, {"held": list(m.park_held), "at": m.now * 1_000_000_000})
+    rec = parking.records().get(m.wid)
+    assert rec is not None and isinstance(rec.get("at"), int), f"parking.changing failed to persist record for {m.wid}"
+    if m.park_held:
+        parking._set(m.wid, {"held": list(m.park_held), "at": rec["at"]})
 
 
 def _rule_unpark(m: _OrchestratorModel, _arg: Any) -> None:
@@ -693,6 +720,20 @@ def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
     import ws_state
 
     step = None if scope == "all" else (m.next_step if scope == "current" else "threads")
+    before = ws_state.load(m.card)
+    keep_dispatches = [
+        d for d in before.get("dispatches") or []
+        if d.get("pending") or (step is not None and d.get("step") != step)
+    ]
+    keep_forks = (
+        {}
+        if step is None
+        else {
+            k: v
+            for k, v in (before.get("forks") or {}).items()
+            if not k.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) and k != step
+        }
+    )
     c = ws_state.reset_attempts(m.card, step=step)
     non_pending = [d for d in c.get("dispatches") or [] if not d.get("pending")]
     if step is None:
@@ -703,8 +744,8 @@ def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
     m.completed_by_step.pop(step, None)
     if step == m.next_step:
         m.latest_same_sig_ts = None
-    assert all(d.get("step") != step for d in non_pending)
-    assert all(not fk.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) for fk in c.get("forks") or {})
+    assert c.get("dispatches") == keep_dispatches, f"scoped reset altered unrelated dispatches: {c.get('dispatches')} != {keep_dispatches}"
+    assert c.get("forks") == keep_forks, f"scoped reset altered unrelated forks: {c.get('forks')} != {keep_forks}"
 
 
 def _rule_mutate_mr(m: _OrchestratorModel, arg: dict[str, Any]) -> None:
@@ -828,13 +869,11 @@ def check_orchestrator_state_machine(*, seed: int = 0, scale: str = "fast") -> p
     with isolated_home("gl-prop-fsm-") as (root, saved_globals):
         import orchestrate
         import ws_state
-        from orch import planner as orch_planner
 
         _rebind_state_globals(root, saved_globals)
         clock = [1_700_000_000]
         orig = (
             orchestrate.time.time,
-            orch_planner.time.time,
             orchestrate.fullsend.relation,
             orchestrate.head,
             orchestrate._ci_gate_action,
@@ -857,32 +896,30 @@ def check_orchestrator_state_machine(*, seed: int = 0, scale: str = "fast") -> p
         def _no_recover(*_a: Any, **_kw: Any) -> Any:
             return None
 
-        orchestrate.time.time = _now_fn
-        orch_planner.time.time = _now_fn
-        orchestrate.fullsend.relation = _sync_rel
-        orchestrate.head = _empty_head
-        orchestrate._ci_gate_action = _no_ci
-        orchestrate._recover_local = _no_recover
-        ws_state.index = _fast_mem_index  # type: ignore[assignment]
-        rules = _make_orch_rules(clock)
-        run_idx = [0]
-
-        def _factory() -> _OrchestratorModel:
-            run_idx[0] += 1
-            sub = root / f"trial-{run_idx[0]}"
-            sub.mkdir(parents=True, exist_ok=True)
-            _rebind_state_globals(sub, saved_globals)
-            clock[0] = 1_700_000_000
-            return _OrchestratorModel(sub)
-
         try:
+            orchestrate.time.time = _now_fn
+            orchestrate.fullsend.relation = _sync_rel
+            orchestrate.head = _empty_head
+            orchestrate._ci_gate_action = _no_ci
+            orchestrate._recover_local = _no_recover
+            ws_state.index = _fast_mem_index  # type: ignore[assignment]
+            rules = _make_orch_rules(clock)
+            run_idx = [0]
+
+            def _factory() -> _OrchestratorModel:
+                run_idx[0] += 1
+                sub = root / f"trial-{run_idx[0]}"
+                sub.mkdir(parents=True, exist_ok=True)
+                _rebind_state_globals(sub, saved_globals)
+                clock[0] = 1_700_000_000
+                return _OrchestratorModel(sub)
+
             return pc.check_state_machine(
                 "orchestrator_fullsend_fsm", _factory, rules, seed=seed, trials=trials, max_steps=max_steps,
             )
         finally:
             (
                 orchestrate.time.time,
-                orch_planner.time.time,
                 orchestrate.fullsend.relation,
                 orchestrate.head,
                 orchestrate._ci_gate_action,
@@ -896,19 +933,19 @@ def check_orchestrator_state_machine(*, seed: int = 0, scale: str = "fast") -> p
 # ---------------------------------------------------------------------------
 
 _LEAK_TERMS = ("zebracorn", "secretcodename", "proj777")
-_SECRET_SAMPLES = (
-    "_".join(("ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")),
-    "_".join(("github", "pat", "a1B2c3D4e5" * 4)),
-    "-".join(("glpat", "1234567890abcdefghij")),
-    "".join(("AKIA", "1234567890ABCDEF")),
-    "-".join(("sk", "ant", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8")),
-    "-".join(("xoxb", "123456789012", "123456789012", "abcdefghijklmnop")),
-    "".join(("AIza", "AbCdEfGhIjKlMnOpQrStUvWxYz012345678")),
-    ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3OCJ9", "abcDEF12345678")),
-    " ".join(("Authorization:", "Bearer", "abcdef1234567890ABCDEF123456")),
-    " ".join(("-----BEGIN", "RSA", "PRIVATE", "KEY-----")),
-    "".join(("postgres://", "admin", ":", "supersecret99", "@", "db.internal/prod")),
-    " = ".join(("password", '"very-secret-value-99"')),
+_SECRET_SAMPLES: tuple[tuple[str, str], ...] = (
+    ("_".join(("ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")), "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
+    ("_".join(("github", "pat", "a1B2c3D4e5" * 4)), "a1B2c3D4e5" * 4),
+    ("-".join(("glpat", "1234567890abcdefghij")), "1234567890abcdefghij"),
+    ("".join(("AKIA", "1234567890ABCDEF")), "1234567890ABCDEF"),
+    ("-".join(("sk", "ant", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8")), "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8"),
+    ("-".join(("xoxb", "123456789012", "123456789012", "abcdefghijklmnop")), "abcdefghijklmnop"),
+    ("".join(("AIza", "AbCdEfGhIjKlMnOpQrStUvWxYz012345678")), "AbCdEfGhIjKlMnOpQrStUvWxYz012345678"),
+    (".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3OCJ9", "abcDEF12345678")), "abcDEF12345678"),
+    (" ".join(("Authorization:", "Bearer", "abcdef1234567890ABCDEF123456")), "abcdef1234567890ABCDEF123456"),
+    (" ".join(("-----BEGIN", "RSA", "PRIVATE", "KEY-----")), "PRIVATE"),
+    ("".join(("postgres://", "admin", ":", "supersecret99", "@", "db.internal/prod")), "supersecret99"),
+    (" = ".join(("password", '"very-secret-value-99"')), "very-secret-value-99"),
 )
 _PII_AND_FREETEXT = (
     "/" + "Users/alice/work/secret-repo",
@@ -971,17 +1008,26 @@ def _assert_diag_clean_and_event(case: dict[str, Any]) -> None:
     }
     rec = diag.clean(fields)
     _assert_clean_schema(rec, diag.leak())
-    serialized = json.dumps(rec)
     if not diag.token(payload):
-        assert payload not in serialized, f"non-token payload leaked in clean(): {payload!r} -> {serialized}"
+        assert all(payload not in s for s in diag.strings(rec)), f"non-token payload leaked in clean(): {payload!r} -> {rec!r}"
     assert rec.get("dropped", 0) >= 2
 
+    ev_path = diag.path()
+    before_size = ev_path.stat().st_size if ev_path.exists() else 0
     diag.event(case["kind"], **{k: v for k, v in fields.items() if k != "kind"})
-    lines = diag.path().read_text(encoding="utf-8").splitlines()
-    parsed = json.loads(lines[-1])
+    assert ev_path.exists(), "diag.event did not create events.jsonl"
+    with ev_path.open("rb") as fh:
+        fh.seek(before_size)
+        appended = fh.read().decode("utf-8")
+    new_lines = appended.splitlines()
+    assert len(new_lines) == 1, f"diag.event appended {len(new_lines)} lines (expected 1): {appended!r}"
+    parsed = json.loads(new_lines[0])
     assert isinstance(parsed, dict)
+    _assert_clean_schema(parsed, diag.leak())
+    if not diag.token(payload):
+        assert all(payload not in s for s in diag.strings(parsed)), f"non-token payload leaked in event(): {payload!r} -> {parsed!r}"
     for term in _LEAK_TERMS:
-        assert term not in lines[-1].lower(), f"leak.re term {term!r} in events.jsonl"
+        assert term not in new_lines[0].lower(), f"leak.re term {term!r} in events.jsonl"
 
     hv = diag.h(payload)
     assert hv is not None and diag.HASH.fullmatch(hv) and not hv.isdigit() and hv == diag.h(payload)
@@ -989,7 +1035,7 @@ def _assert_diag_clean_and_event(case: dict[str, Any]) -> None:
 
 def _bundle_redaction_case_gen() -> pc.Gen[dict[str, Any]]:
     return pc.fixed_dict({
-        "secret": pc.sampled_from(_SECRET_SAMPLES),
+        "secret_pair": pc.sampled_from(_SECRET_SAMPLES),
         "pii": pc.sampled_from((
             "@".join(("alice", "private-corp.test")),
             "-".join(("555", "234", "5678")),
@@ -1003,14 +1049,17 @@ def _bundle_redaction_case_gen() -> pc.Gen[dict[str, Any]]:
 
 def _assert_bundle_and_redaction(case: dict[str, Any]) -> None:
     hit = diag.gate()
-    secret, pii, term = case["secret"], case["pii"], case["leak_term"]
+    secret, core = case["secret_pair"]
+    pii, term = case["pii"], case["leak_term"]
     assert hit(secret) is not None, f"gate missed secret: {secret!r}"
     assert hit(pii) is not None, f"gate missed PII: {pii!r}"
     assert hit(term) == "a private term", f"gate missed leak.re term: {term!r}"
 
     wrapped_secret = case["wrapper"].format(secret)
-    assert secret not in redaction.redact_secrets(wrapped_secret), f"redact_secrets left secret verbatim: {secret!r}"
-    assert secret not in redaction.redact_quoted_secrets(wrapped_secret), f"redact_quoted_secrets left secret: {secret!r}"
+    red_s = redaction.redact_secrets(wrapped_secret)
+    red_q = redaction.redact_quoted_secrets(wrapped_secret)
+    assert secret not in red_s and core not in red_s, f"redact_secrets left secret verbatim: {secret!r}"
+    assert secret not in red_q and core not in red_q, f"redact_quoted_secrets left secret: {secret!r}"
     assert pii not in redaction.redact_diff_pii(case["wrapper"].format(pii)), f"redact_diff_pii left PII: {pii!r}"
 
     tainted_events = [
@@ -1020,8 +1069,9 @@ def _assert_bundle_and_redaction(case: dict[str, Any]) -> None:
         {"ts": time.time(), "kind": "probe", "name": "safe_token", "rc": 0},
     ]
     b = diag.bundle(0, app_events=tainted_events, hit=hit)
+    assert any(ev.get("name") == "safe_token" and ev.get("rc") == 0 for ev in b["events"]), "bundle dropped safe control event"
     all_strs = list(diag.strings(b))
-    for bad in (secret, pii, term):
+    for bad in (secret, core, pii, term):
         assert not any(bad.lower() in s.lower() for s in all_strs), f"bundle leaked {bad!r}"
 
 
@@ -1029,13 +1079,13 @@ def check_diag_privacy_invariants(*, seed: int = 0, scale: str = "fast") -> list
     n_clean = 75 if scale == "fast" else 200
     n_bundle = 30 if scale == "fast" else 80
     with isolated_home("gl-prop-diag-") as (home, _saved):
-        (home / "leak.re").write_text("\n".join(_LEAK_TERMS) + "\n", encoding="utf-8")
-        diag._leak = False
         orig_doctor = diag.doctor
         orig_cli = diag._cli
-        diag.doctor = lambda quick=False: {"ok": True, "checks": []}  # type: ignore[assignment]
-        diag._cli = lambda _name: False  # type: ignore[assignment]
         try:
+            (home / "leak.re").write_text("\n".join(_LEAK_TERMS) + "\n", encoding="utf-8")
+            diag._leak = False
+            diag.doctor = lambda quick=False: {"ok": True, "checks": []}  # type: ignore[assignment]
+            diag._cli = lambda _name: False  # type: ignore[assignment]
             r1 = pc.check_property("diag_clean_event_privacy", _diag_event_case_gen(), _assert_diag_clean_and_event, seed=seed, examples=n_clean)
             r2 = pc.check_property("diag_bundle_and_redaction", _bundle_redaction_case_gen(), _assert_bundle_and_redaction, seed=seed + 31, examples=n_bundle)
             return [r1, r2]
@@ -1047,6 +1097,15 @@ def check_diag_privacy_invariants(*, seed: int = 0, scale: str = "fast") -> list
 # ---------------------------------------------------------------------------
 # Unified runner & fuzz_backend integration
 # ---------------------------------------------------------------------------
+
+_SUITE_FINDING_META: dict[str, tuple[str, str]] = {
+    "evaluator_safety_gates": ("security", "scripts/gl_core/evaluator.py:evaluate"),
+    "evaluator_said_monotonicity": ("security", "scripts/gl_core/evaluator.py:said"),
+    "orchestrator_fullsend_fsm": ("python_exception", "scripts/orchestrate.py:plan"),
+    "diag_clean_event_privacy": ("security", "scripts/diag.py:clean"),
+    "diag_bundle_and_redaction": ("security", "scripts/diag.py:bundle"),
+}
+
 
 def run_property_suites(
     *,
@@ -1073,14 +1132,7 @@ def report_to_finding(
     make_finding_fn: Any,
 ) -> dict[str, Any]:
     """Convert a failed PropertyReport or StateMachineReport into a `fuzz_backend` finding."""
-    oracle = "security" if "privacy" in rep.name or "safety" in rep.name or "said" in rep.name else "python_exception"
-    where_map = {
-        "evaluator_safety_gates": "scripts/gl_core/evaluator.py:evaluate",
-        "evaluator_said_monotonicity": "scripts/gl_core/evaluator.py:said",
-        "orchestrator_fullsend_fsm": "scripts/orchestrate.py:plan",
-        "diag_clean_event_privacy": "scripts/diag.py:clean",
-        "diag_bundle_and_redaction": "scripts/diag.py:bundle",
-    }
+    oracle, where = _SUITE_FINDING_META.get(rep.name, ("python_exception", "scripts/prop_suites.py:run_property_suites"))
     fail = rep.failure
     assert fail is not None
     if isinstance(fail, pc.StateMachineFailure):
@@ -1102,7 +1154,7 @@ def report_to_finding(
         title=f"Invariant `{rep.name}` falsified (seed={seed})",
         summary=f"{rep.name}: {fail.error}",
         details=details,
-        where=where_map.get(rep.name, "scripts/prop_suites.py:run_property_suites"),
+        where=where,
         reproducible=True,
         repro_cmd=f"python3 scripts/fuzz_backend.py --seed {int(seed)} --suite invariants",
     )
@@ -1122,6 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
     payload = [
         {
             "name": r.name,
+            "base_seed": args.seed,
             "seed": r.seed,
             "passed": r.passed,
             "error": r.failure.error if r.failure else None,
@@ -1133,8 +1186,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
     else:
         for row in payload:
-            status = "PASS" if row["passed"] else f"FAIL ({row['error']})"
-            print(f"prop_suites: {row['name']} [seed={row['seed']}] {status}")
+            status = "PASS" if row["passed"] else f"FAIL ({row['error']}; replay={row['replay_token']})"
+            print(f"prop_suites: {row['name']} [seed={args.seed}] {status}")
     return 1 if failed else 0
 
 

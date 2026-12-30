@@ -9,6 +9,8 @@ Exercises:
 """
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
 import re
 from pathlib import Path
@@ -19,7 +21,9 @@ import pytest
 import diag
 import fuzz_backend
 import orchestrate
+import parking
 import prop_suites
+import ws_state
 from _gl import propcheck as pc
 from gl_core import evaluator
 
@@ -45,7 +49,7 @@ def test_propcheck_determinism_and_replay_tokens() -> None:
     assert decoded["n"] == "det_ok" and decoded["s"] == 123 and decoded["v"]["n"] == 7
 
     with pytest.raises(ValueError):
-        pc.decode_replay(pc.base64.urlsafe_b64encode(b'{"bad":1}').decode("ascii"))
+        pc.decode_replay(base64.urlsafe_b64encode(b'{"bad":1}').decode("ascii"))
 
     with pytest.raises(ValueError):
         pc.integers(5, 1)
@@ -105,6 +109,23 @@ def test_propcheck_shrinks_integers_strings_lists_and_dicts() -> None:
     assert not rep_dict.passed and rep_dict.failure is not None
     assert rep_dict.failure.minimal == {"k": 20, "noise": False, "opt": None}
     assert "RuntimeError: boom" in rep_dict.failure.error
+
+    # one_of shrinking must never cross into another branch's domain
+    gen_mixed = pc.one_of(pc.just("ABCD"), pc.text("x", min_size=1, max_size=1))
+    assert list(gen_mixed.shrink("ABCD")) == []
+    assert list(gen_mixed.shrink("x")) == []
+
+    # Mutable generated inputs mutated by callbacks must not corrupt original/minimal counterexamples
+    def _mutating_prop(xs: list[int]) -> bool:
+        had = len(xs) >= 2
+        xs.clear()
+        return not had
+
+    rep_mut = pc.check_property("mut_list", pc.lists(pc.integers(1, 5), min_size=0, max_size=6), _mutating_prop, seed=2, examples=50)
+    assert not rep_mut.passed and rep_mut.failure is not None
+    assert len(rep_mut.failure.original) >= 2
+    assert rep_mut.failure.minimal == [1, 1]
+    assert _mutating_prop(list(rep_mut.failure.minimal)) is False
 
 
 def test_propcheck_state_machine_shrinks_failing_action_sequence() -> None:
@@ -195,10 +216,34 @@ def test_synthetic_faults_are_caught_shrunk_and_formatted(monkeypatch: pytest.Mo
     assert finding_fsm["fixture"] == "invariants" and "minimal_len=1" in finding_fsm["details"]
     monkeypatch.undo()
 
-    # C. Diag privacy leak.re fault -> caught & reported as security finding
+    # C. Diag privacy leak.re fault -> BOTH diag reports fail & map to security oracle
     monkeypatch.setattr(diag, "leak", lambda strict=False: None)
     diag_reports = prop_suites.check_diag_privacy_invariants(seed=0, scale="fast")
-    assert any(not r.passed for r in diag_reports), "diag suite missed disabled leak.re"
+    failed_diag = [r for r in diag_reports if not r.passed]
+    assert {r.name for r in failed_diag} == {"diag_clean_event_privacy", "diag_bundle_and_redaction"}
+    for rep in failed_diag:
+        finding_diag = prop_suites.report_to_finding(rep, seed=0, make_finding_fn=fuzz_backend.make_finding)
+        assert finding_diag["oracle"] == "security", finding_diag
+    monkeypatch.undo()
+
+    # D. Silent diag.event drop is caught by appended-line check
+    monkeypatch.setattr(diag, "event", lambda *_a, **_kw: None)
+    drop_reports = prop_suites.check_diag_privacy_invariants(seed=0, scale="fast")
+    assert not drop_reports[0].passed and drop_reports[0].failure is not None
+    monkeypatch.undo()
+
+    # E. Scoped reset_attempts erroneously wiping all steps is caught by FSM
+    orig_reset = ws_state.reset_attempts
+    monkeypatch.setattr(ws_state, "reset_attempts", lambda key, *, step=None: orig_reset(key, step=None))
+    reset_rep = prop_suites.check_orchestrator_state_machine(seed=3, scale="fast")
+    assert not reset_rep.passed and reset_rep.failure is not None
+    monkeypatch.undo()
+
+    # F. parking.changing failing to persist parks.json record is caught without masking by _set
+    monkeypatch.setattr(parking, "changing", lambda *_a, **_kw: contextlib.nullcontext())
+    park_rep = prop_suites.check_orchestrator_state_machine(seed=2, scale="fast")
+    assert not park_rep.passed and park_rep.failure is not None
+    assert park_rep.failure.minimal_steps and park_rep.failure.minimal_steps[-1].rule == "park_ws"
 
 
 # ---------------------------------------------------------------------------
