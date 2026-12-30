@@ -855,6 +855,193 @@ def test_scan_worktrees_real_tmux_restart_prunes_closed_and_preserves_live_sibli
         _kill_server()
 
 
+def test_scan_worktrees_real_tmux_prunes_replaced_node_codex_sibling(gl_home, tmp_path, monkeypatch):
+    """Real isolated tmux server: replacing a Codex sibling in the same session and directory with an unidentified
+    `node --interactive` titled `terminal` before a targeted scan prunes it from revive.<socket>.json so a tmux
+    restart does not relaunch Codex."""
+    import secrets
+    import shutil
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    node_exe = shutil.which("node")
+    if not node_exe or not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux or node not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wt1, wt2 = (tmp_path / "wt-1").resolve(), (tmp_path / "wt-2").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat-1", str(wt1))
+    _git(repo, "worktree", "add", "-qb", "feat-2", str(wt2))
+
+    # Harmless stand-in Codex script run under real `node`
+    fake_codex = tmp_path / "codex.js"
+    fake_codex.write_text("process.stdout.write('\\x1b]2;⌬ Codex\\x07'); setInterval(() => {}, 60000);\n")
+
+    sock = f"gl-test-revive-node-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab.harness, "revive", lambda name, cwd, sid=None, launched=True: ["sleep", "301"])
+    ab.remember(str(repo))
+
+    def _wait_pane(session: str, pred, desc: str, secs: float = 15.0) -> dict:
+        end = time.time() + secs
+        last = None
+        while time.time() < end:
+            mine = [p for p in ab.panes() if p["session"] == session]
+            last = mine
+            if len(mine) == 1 and pred(mine[0]):
+                return mine[0]
+            time.sleep(0.1)
+        pytest.fail(f"{session} never reached {desc}: {last}")
+
+    def _kill_server() -> None:
+        subprocess.run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+    s1, s2 = "mc-51000001", "mc-51000002"
+    try:
+        now_ms = int(time.time() * 1000)
+        ab.tmux("new-session", "-d", "-s", s1, "-c", str(wt1), "exec sleep 300")
+        _wait_pane(s1, lambda p: p["cmd"] == "sleep", "sleep")
+        ab.last_agent.note({str(wt1): ("claude", s1, now_ms)}, force=True)
+
+        ab.tmux("new-session", "-d", "-s", s2, "-c", str(wt2), node_exe, str(fake_codex))
+        _wait_pane(s2, lambda p: p["cmd"] == "node" and "⌬" in p["title"], "codex node")
+
+        # Full scan records both Claude (wt1) and Codex (wt2) in revive.<socket>.json
+        ab.worktrees()
+        recorded = json.loads(ab._revive_file().read_text())
+        assert set(recorded["agents"]) == {s1, s2}
+        assert recorded["agents"][s2]["harness"] == "codex"
+        assert recorded["agents"][s2].get("pids")
+
+        # Replace s2 in the same session and directory with `node --interactive` titled `terminal`
+        ab.tmux("respawn-pane", "-k", "-t", f"={s2}:", "-c", str(wt2), node_exe, "--interactive")
+        ab.tmux("select-pane", "-t", f"={s2}:", "-T", "terminal")
+        _wait_pane(s2, lambda p: p["cmd"] == "node" and p["title"] == "terminal", "node terminal")
+
+        # Targeted scan on wt1 must prune the replaced Codex sibling
+        ab.scan_worktrees(str(wt1))
+        after_scoped = json.loads(ab._revive_file().read_text())
+        assert set(after_scoped["agents"]) == {s1}, after_scoped["agents"]
+
+        # Restart tmux and scan again: only wt1 revives; replaced Codex sibling never relaunches
+        _kill_server()
+        time.sleep(1.1)
+        ab.scan_worktrees(str(wt1))
+        _wait_pane(s1, lambda p: p["cmd"] == "sleep", "revived s1")
+        assert {p["session"] for p in ab.panes()} == {s1}
+    finally:
+        _kill_server()
+
+
+def test_scan_worktrees_real_tmux_repeated_restarts_preserve_restored_siblings(gl_home, tmp_path, monkeypatch):
+    """Real isolated tmux server: full scan with Claude in wt1, wt3, and another repo, restart tmux, run targeted
+    scan on wt1 twice, verify all restored siblings are rebuilt in revive.<socket>.json, then restart tmux again
+    and scan wt1 — every restored sibling must return on the second restart too."""
+    import secrets
+    import shutil
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    if not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wt1, wt3 = (tmp_path / "wt-1").resolve(), (tmp_path / "wt-3").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat-1", str(wt1))
+    _git(repo, "worktree", "add", "-qb", "feat-3", str(wt3))
+    other_repo = _init_repo(tmp_path / "other-repo").resolve()
+    _git(other_repo, "remote", "add", "origin", "https://github.com/acme/other.git")
+    other_wt = (tmp_path / "other-wt").resolve()
+    _git(other_repo, "worktree", "add", "-qb", "other-1", str(other_wt))
+
+    sock = f"gl-test-revive-repeat-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab.harness, "revive", lambda name, cwd, sid=None, launched=True: ["sleep", "301"])
+    ab.remember(str(repo))
+    ab.remember(str(other_repo))
+
+    def _wait_cmd(session: str, want: str, secs: float = 15.0) -> None:
+        end = time.time() + secs
+        got: list[str] = []
+        while time.time() < end:
+            got = [p["cmd"] for p in ab.panes() if p["session"] == session]
+            if got == [want]:
+                return
+            time.sleep(0.1)
+        pytest.fail(f"{session} runs {got}, not {want}")
+
+    def _kill_server() -> None:
+        subprocess.run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+    s1, s3, s_other = "mc-52000001", "mc-52000003", "mc-52000009"
+    try:
+        now_ms = int(time.time() * 1000)
+        for sess, wt in ((s1, wt1), (s3, wt3), (s_other, other_wt)):
+            ab.tmux("new-session", "-d", "-s", sess, "-c", str(wt), "exec sleep 300")
+            _wait_cmd(sess, "sleep")
+            ab.last_agent.note({str(wt): ("claude", sess, now_ms)}, force=True)
+
+        # Full scan records wt1, wt3, and other_wt
+        ab.worktrees()
+        recorded = json.loads(ab._revive_file().read_text())
+        assert set(recorded["agents"]) == {s1, s3, s_other}
+
+        # Restart 1: run targeted scan on wt1 twice (waiting for restored agents between scans)
+        _kill_server()
+        time.sleep(1.1)
+        got1, _ = ab.scan_worktrees(str(wt1))
+        assert {w["path"] for w in got1} == {str(repo), str(wt1)}
+        for sess in (s1, s3, s_other):
+            _wait_cmd(sess, "sleep")
+        got2, _ = ab.scan_worktrees(str(wt1))
+        assert {w["path"] for w in got2} == {str(repo), str(wt1)}
+        after_two = json.loads(ab._revive_file().read_text())
+        assert set(after_two["agents"]) == {s1, s3, s_other}, after_two["agents"]
+        assert not ab._revive_pending_file().exists()
+
+        # Restart 2: targeted scan on wt1 must still revive wt1, wt3, and other_wt
+        _kill_server()
+        time.sleep(1.1)
+        ab.scan_worktrees(str(wt1))
+        for sess in (s1, s3, s_other):
+            _wait_cmd(sess, "sleep")
+        assert {p["session"] for p in ab.panes()} == {s1, s3, s_other}
+    finally:
+        _kill_server()
+
+
 def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch):
     """Scoped revive merge prunes absent, quit, moved, and switched siblings while keeping live and concurrently added ones."""
     import ade_basement as ab
@@ -899,6 +1086,10 @@ def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch
             "mc-60000013": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other-nested"},
             "mc-60000014": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-wt2-nested-git"},
             "mc-60000015": {"path": str(wt1), "cwd": str(wt1), "harness": "claude", "sid": "sid-moved-concurrent"},
+            "mc-60000018": {"path": str(wt2), "cwd": str(wt2), "harness": "codex", "sid": "sid-node-repl"},
+            "mc-60000019": {"path": str(wt2), "cwd": str(wt2), "harness": "opencode", "sid": "sid-bun-repl"},
+            "mc-60000020": {"path": str(wt2), "cwd": str(wt2), "harness": "opencode", "sid": "sid-bun-opencode"},
+            "mc-60000021": {"path": str(wt2), "cwd": str(wt2), "harness": "codex", "sid": "sid-codex-glyph"},
         },
     }
     concurrent_entry = {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-concurrent"}
@@ -912,7 +1103,7 @@ def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch
         {"handle": "%3", "session": "mc-60000003", "cwd": str(wt2), "at": now, "cmd": "zsh", "title": "✳ Claude Code", "created": str(now - 60), "pid": "703"},
         # mc-60000004 left wt2 to tmp_path while running claude
         {"handle": "%4", "session": "mc-60000004", "cwd": str(tmp_path), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "704"},
-        # mc-60000005 codex running under node with a braille spinner title must NOT be falsely pruned as claude
+        # mc-60000005 codex running under node with a braille spinner title AND codex process evidence stays kept
         {"handle": "%5", "session": "mc-60000005", "cwd": str(wt2), "at": now, "cmd": "node", "title": "⠋ Codex", "created": str(now - 60), "pid": "705"},
         # mc-60000006 gemini under node switched to codex (codex title glyph + node cmd)
         {"handle": "%6", "session": "mc-60000006", "cwd": str(wt2), "at": now, "cmd": "node", "title": "⌬ Codex", "created": str(now - 60), "pid": "706"},
@@ -926,7 +1117,24 @@ def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch
         {"handle": "%14", "session": "mc-60000014", "cwd": str(wt2_nested / ".git" / "hooks"), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "714"},
         # mc-60000015 was in wt1 during our snapshot, then moved to wt2 and a concurrent scan recorded wt2
         {"handle": "%15", "session": "mc-60000015", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "715"},
+        # mc-60000018 codex replaced by unidentified `node --interactive` titled `terminal` -> must be pruned
+        {"handle": "%18", "session": "mc-60000018", "cwd": str(wt2), "at": now, "cmd": "node", "title": "terminal", "created": str(now - 60), "pid": "718"},
+        # mc-60000019 opencode replaced by unidentified `bun repl` titled `terminal` -> must be pruned
+        {"handle": "%19", "session": "mc-60000019", "cwd": str(wt2), "at": now, "cmd": "bun", "title": "terminal", "created": str(now - 60), "pid": "719"},
+        # mc-60000020 opencode running under bun with positive process evidence -> must be kept
+        {"handle": "%20", "session": "mc-60000020", "cwd": str(wt2), "at": now, "cmd": "bun", "title": "terminal", "created": str(now - 60), "pid": "720"},
+        # mc-60000021 codex running under node with positive `⌬` title glyph -> must be kept
+        {"handle": "%21", "session": "mc-60000021", "cwd": str(wt2), "at": now, "cmd": "node", "title": "⌬ Codex", "created": str(now - 60), "pid": "721"},
     ]
+    fake_kids = {
+        1: [
+            (705, "00:10", "zsh"),
+            (718, "00:05", "node --interactive"),
+            (719, "00:05", "bun repl"),
+            (720, "00:10", "bun /usr/local/bin/opencode"),
+        ],
+        705: [(7050, "00:09", "node /usr/local/lib/node_modules/@openai/codex/bin/codex.js")],
+    }
 
     def panes_with_concurrent_writer():
         # Simulate another scan adding mc-60000099, replacing mc-60000009, and moving mc-60000015 to wt2
@@ -940,6 +1148,7 @@ def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch
     monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(other_repo)])
     monkeypatch.setattr(ab, "revive", lambda: 100)
     monkeypatch.setattr(ab, "_server_start", lambda: 100)
+    monkeypatch.setattr(ab, "_kids", lambda fresh=False: fake_kids)
     monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
     monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
     monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
@@ -951,13 +1160,147 @@ def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch
 
     ab.scan_worktrees(str(wt1))
     after = json.loads(ab._revive_file().read_text())["agents"]
-    assert set(after) == {"mc-60000001", "mc-60000005", "mc-60000008", "mc-60000009", "mc-60000015", "mc-60000099"}
+    assert set(after) == {
+        "mc-60000001", "mc-60000005", "mc-60000008", "mc-60000009", "mc-60000015",
+        "mc-60000020", "mc-60000021", "mc-60000099",
+    }
     assert after["mc-60000001"]["sid"] == "sid-fresh"
     assert after["mc-60000005"] == revive_seed["agents"]["mc-60000005"]
     assert after["mc-60000008"] == revive_seed["agents"]["mc-60000008"]
     assert after["mc-60000009"] == replaced_entry
     assert after["mc-60000015"] == moved_to_sibling_entry
+    assert after["mc-60000020"] == revive_seed["agents"]["mc-60000020"]
+    assert after["mc-60000021"] == revive_seed["agents"]["mc-60000021"]
     assert after["mc-60000099"] == concurrent_entry
+
+    # Transient _kids() failure fails safe for shared-command entries rather than falsely pruning live agents
+    monkeypatch.setattr(ab, "_kids", lambda fresh=False: (_ for _ in ()).throw(OSError("ps unavailable")))
+    assert ab._revive_entry_live(
+        "mc-60000018",
+        revive_seed["agents"]["mc-60000018"],
+        {"mc-60000018": [{"handle": "%18", "session": "mc-60000018", "cwd": str(wt2), "cmd": "node", "title": "terminal", "pid": "718"}]},
+        ab._path_map([str(repo), str(wt1)]),
+        set(),
+    )
+    monkeypatch.setattr(ab, "_kids", lambda fresh=False: fake_kids)
+
+    # Slow-booting revived sibling: Scan 1 sees server change while wt2 is still running /bin/sh, keeps wt2 in
+    # .revive-pending.<socket>.json without time expiry, then a delayed Scan 2 (>5 min later) picks up wt2 once it
+    # starts Claude and cleans up pending state.
+    ab._write_json_0600(ab._revive_file(), {"server": 99, "agents": {"mc-60000001": revive_seed["agents"]["mc-60000001"]}})
+    ab._save_revive_pending(100, {"mc-60000001": str(wt1), "mc-60000022": str(wt2), "mc-60000023": str(other_wt)}, rebuild=True)
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
+        p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude", "sid": f"sid-{p['session']}"}
+        for p in ps if p["cmd"] == "claude" and ab._owner_of(p["cwd"], pm)
+    })
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "sh", "title": "sh", "created": str(now - 60), "pid": "722"},
+        # mc-60000023 already closed before Scan 1
+    ])
+    ab.scan_worktrees(str(wt1))
+    after_s1 = json.loads(ab._revive_file().read_text())["agents"]
+    assert set(after_s1) == {"mc-60000001"}
+    pend1 = json.loads(ab._revive_pending_file().read_text())
+    assert pend1["rebuild"] is False and pend1["sessions"] == {"mc-60000022": str(wt2)}
+    # Advance wall clock well past 2 minutes: pending sibling must NOT expire before being scanned
+    real_time = ab.time.time
+    monkeypatch.setattr(ab.time, "time", lambda: real_time() + 600)
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "722"},
+    ])
+    ab.scan_worktrees(str(wt1))
+    after_s2 = json.loads(ab._revive_file().read_text())["agents"]
+    assert set(after_s2) == {"mc-60000001", "mc-60000022"}
+    assert not ab._revive_pending_file().exists()
+    monkeypatch.setattr(ab.time, "time", real_time)
+
+    # Overlapping rebuild scans: slow Scan A snapshots panes() while mc-60000022 is still booting; fast Scan B finishes
+    # first and writes both wt1 + wt2 and clears pending; Scan A finishing afterward preserves Scan B's concurrent wt2.
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    ab._save_revive_pending(100, {"mc-60000001": str(wt1), "mc-60000022": str(wt2)}, rebuild=True)
+    concurrent_wt2 = {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-from-scan-b"}
+
+    def panes_overlapping_rebuild():
+        # Fast Scan B finishes after Scan A captured revive_before={} and pending=(True, ...)
+        ab._write_json_0600(
+            ab._revive_file(),
+            {"server": 100, "agents": {"mc-60000001": revive_seed["agents"]["mc-60000001"], "mc-60000022": concurrent_wt2}},
+        )
+        ab._revive_pending_file().unlink(missing_ok=True)
+        return [
+            {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+            {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "sh", "title": "sh", "created": str(now - 60), "pid": "722"},
+        ]
+
+    monkeypatch.setattr(ab, "panes", panes_overlapping_rebuild)
+    ab.scan_worktrees(str(wt1))
+    after_overlap = json.loads(ab._revive_file().read_text())["agents"]
+    assert after_overlap["mc-60000022"] == concurrent_wt2
+    assert after_overlap["mc-60000001"]["sid"] == "sid-mc-60000001"
+
+    # Transient OSError reading .revive-pending.<socket>.json must NOT unlink it; once readable, Scan recovers wt2.
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {"mc-60000001": revive_seed["agents"]["mc-60000001"]}})
+    ab._save_revive_pending(100, {"mc-60000022": str(wt2)}, rebuild=False)
+    real_read_text = Path.read_text
+    pending_path = ab._revive_pending_file()
+
+    def flaky_read_text(self, *args, **kwargs):
+        if self == pending_path:
+            raise OSError("EMFILE")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "722"},
+    ])
+    ab.scan_worktrees(str(wt1))
+    assert pending_path.exists()
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    ab.scan_worktrees(str(wt1))
+    assert set(json.loads(ab._revive_file().read_text())["agents"]) == {"mc-60000001", "mc-60000022"}
+    assert not pending_path.exists()
+
+    # Scan B overlapping with Scan A's revive(): Scan B captures panes() before Scan A finishes spawning mc-60000022 and
+    # writes .revive-pending.<socket>.json; Scan B finishing must NOT prune mc-60000022 or clear rebuild from pending.
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    pending_path.unlink(missing_ok=True)
+
+    def panes_predating_revive_pending():
+        # Scan A finishes spawning mc-60000022 and publishes .revive-pending after Scan B read pending_before=None
+        ab._save_revive_pending(100, {"mc-60000001": str(wt1), "mc-60000022": str(wt2)}, rebuild=True)
+        return [
+            {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        ]
+
+    monkeypatch.setattr(ab, "panes", panes_predating_revive_pending)
+    ab.scan_worktrees(str(wt1))
+    kept_pending = json.loads(pending_path.read_text())
+    assert kept_pending["rebuild"] is True
+    assert kept_pending["sessions"] == {"mc-60000001": str(wt1), "mc-60000022": str(wt2)}
+
+    # Also verify replacing an EXISTING pending file with a new token during panes() preserves the replacement
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    ab._save_revive_pending(100, {"mc-60000001": str(wt1)}, rebuild=False, token="old-token")
+
+    def panes_replacing_revive_pending():
+        ab._save_revive_pending(100, {"mc-60000022": str(wt2)}, rebuild=True, token="new-token")
+        return [
+            {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        ]
+
+    monkeypatch.setattr(ab, "panes", panes_replacing_revive_pending)
+    ab.scan_worktrees(str(wt1))
+    replaced_pending = json.loads(pending_path.read_text())
+    assert replaced_pending == {"server": 100, "rebuild": True, "sessions": {"mc-60000022": str(wt2)}, "token": "new-token"}
+    pending_path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
+        p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude", "sid": "sid-fresh"}
+        for p in ps if ab._owner_of(p["cwd"], pm)
+    })
 
     # If the pre-panes revive snapshot fails to read (e.g. transient corrupt/unreadable file) and a concurrent scan
     # repairs it before _revive_lock(), newly recorded out-of-scope siblings are preserved fail-safe.

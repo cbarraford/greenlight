@@ -1205,29 +1205,45 @@ def _partition_panes(ps, pm, scope, clock_keys, *, scoped=False):
     return owned, owned_panes, skipped_keys
 
 
+class _LiveScope(NamedTuple):
+    panes: list[dict[str, Any]]
+    pm: _WorktreePaths
+    scope: set[str] | None
+    all_panes: list[dict[str, Any]] | None
+    revive_before: dict[str, Any] | object | None
+    clear_rebuild: bool = False
+    pending_token: str | object | None = None
+
+
 def _attach_live_sessions(
     out,
     start,
-    live_panes,
-    pm,
+    live_scope: _LiveScope,
     recs,
     owned_panes,
     status_by_handle,
-    *,
-    scope=None,
-    all_panes=None,
-    revive_before=None,
 ):
-    """Attach live session IDs/cwds to worktree agent rows via _note_live (scoped merge when `scope` is set)."""
+    """Attach live session IDs/cwds to worktree agent rows via _note_live (scoped merge when `live_scope.scope` is set)."""
     with contextlib.suppress(OSError, subscriptions.ConfigError):  # a config.json mistake: the last record stands until it's fixed
         for p, _ in owned_panes:
             if (status_by_handle[p["handle"]][2] or {}).get("kind") == "update":
                 p["updating"] = True
-        live = (
-            _note_live(start, live_panes, pm, recs, scope=scope, all_panes=all_panes, revive_before=revive_before)
-            if scope is not None
-            else _note_live(start, live_panes, pm, recs)
-        ) or {}
+        if live_scope.scope is not None:
+            live = _note_live(
+                start,
+                live_scope.panes,
+                live_scope.pm,
+                recs,
+                scope=live_scope.scope,
+                all_panes=live_scope.all_panes,
+                revive_before=live_scope.revive_before,
+                clear_rebuild=live_scope.clear_rebuild,
+                pending_token_before=live_scope.pending_token,
+            ) or {}
+        elif live_scope.pending_token is not None:
+            live = _note_live(start, live_scope.panes, live_scope.pm, recs, pending_token_before=live_scope.pending_token) or {}
+        else:
+            live = _note_live(start, live_scope.panes, live_scope.pm, recs) or {}
         for row in out:
             for ag in row["agents"]:
                 rec = live.get(ag.get("session"), {})
@@ -1252,18 +1268,66 @@ def _fetch_worktree_inputs(paths, cwd_infos, missing_git, owned_panes, recs, now
     return ext, infos, status_by_handle
 
 
+def _extend_revive_pm(
+    extra_panes: list[dict[str, Any]],
+    paths: list[str],
+    pm: _WorktreePaths,
+) -> _WorktreePaths:
+    extra_paths = _extra_revive_paths(extra_panes, paths, pm)
+    return pm if extra_paths is paths else _path_map(extra_paths)
+
+
+def _resolve_live_scope(
+    scoped: bool,
+    paths: list[str],
+    pm: _WorktreePaths,
+    scope: set[str],
+    live_panes: list[dict[str, Any]],
+    remaining: list[dict[str, Any]],
+    *,
+    server_changed: bool,
+    pending: tuple[bool, dict[str, str], str | object | None],
+    revive_before: dict[str, Any] | object | None,
+) -> _LiveScope:
+    """Expand scoped live tracking to rebuild siblings after a server change or while revived siblings are still booting."""
+    pending_rebuild, pending_sessions, pending_token = pending
+    if not scoped:
+        return _LiveScope(remaining, pm, None, None, None, True, pending_token)
+    if server_changed or pending_rebuild:
+        live_pm = _extend_revive_pm(remaining, paths, pm)
+        return _LiveScope(remaining, live_pm, scope, remaining, revive_before, True, pending_token)
+    if pending_sessions:
+        have = {p["handle"] for p in live_panes}
+        pending_panes = [p for p in remaining if p.get("session") in pending_sessions and p["handle"] not in have]
+        if pending_panes:
+            live_pm = _extend_revive_pm(pending_panes, paths, pm)
+            return _LiveScope([*live_panes, *pending_panes], live_pm, scope, remaining, revive_before, False, pending_token)
+    return _LiveScope(live_panes, pm, scope, remaining, revive_before, False, pending_token)
+
+
 def _worktrees(target=None, *, display=False, with_pane_states=False, with_terminals=False):
     import importers  # here: importers imports this module
     importers.first_run()  # the first listing on this install brings the other ADEs' repos and goals in (and retries a
     # source that wasn't up, a few times); a no-op after that
+    want_scoped = target is not None and not display
+    prev_server, prev_agents = _read_revive_snapshot() if want_scoped else (None, None)
     try:
         start = revive()  # first: an agent a dead server took is back before this scan decides anything
     except OSError:  # a read-only or full GREENLIGHT_HOME: a listing never fails over it
         start = None
     before, run_before = _load_starts(), _load_run_starts()
-    revive_before = _load_revive_agents(start) if target is not None and not display else None
+    pending = _load_revive_pending(start) if start is not None else (False, {}, None)
+    if want_scoped:
+        if start is None:
+            revive_before: dict[str, Any] | object | None = None
+        elif prev_server == start:
+            revive_before = prev_agents
+        else:
+            revive_before = _load_revive_agents(start)
+    else:
+        revive_before = None
     ps, g = panes(), goals()
-    scoped_res = _scoped_repo_paths(target, ps) if target is not None and not display else None
+    scoped_res = _scoped_repo_paths(target, ps) if want_scoped else None
     if scoped_res is not None:
         paths, cwd_infos, scan_paths, scoped_target = scoped_res
     else:
@@ -1307,18 +1371,12 @@ def _worktrees(target=None, *, display=False, with_pane_states=False, with_termi
         _sync_run_starts(run_before, seen_runs, now_ms)
         remaining = [p for p in ps if p["handle"] not in gone_handles]
         live_panes = [p for p, _ in owned_panes if p["handle"] not in gone_handles] if scoped else remaining
-        _attach_live_sessions(
-            out,
-            start,
-            live_panes,
-            pm,
-            recs,
-            owned_panes,
-            status_by_handle,
-            scope=scope if scoped else None,
-            all_panes=remaining if scoped else None,
-            revive_before=revive_before if scoped else None,
+        server_changed = start is not None and prev_server is not _REVIVE_UNAVAILABLE and prev_server != start
+        live_scope = _resolve_live_scope(
+            scoped, paths, pm, scope, live_panes, remaining,
+            server_changed=server_changed, pending=pending, revive_before=revive_before,
         )
+        _attach_live_sessions(out, start, live_scope, recs, owned_panes, status_by_handle)
         for row in out:
             _attach_agy_said(row)
             _attach_own_said(row)
@@ -2289,6 +2347,142 @@ def _merge_previous_live(agents, previous):
 _REVIVE_UNAVAILABLE = object()
 
 
+def _revive_pending_file() -> Path:
+    return _home() / f".revive-pending.{TMUX_SOCKET}.json"
+
+
+def _read_revive_snapshot() -> tuple[int | object | None, dict[str, Any] | object]:
+    """Read (server, agents) from revive.<socket>.json once; returns (_REVIVE_UNAVAILABLE, _REVIVE_UNAVAILABLE) on error."""
+    try:
+        raw = json.loads(_revive_file().read_text())
+    except FileNotFoundError:
+        return None, {}
+    except (OSError, ValueError):
+        return _REVIVE_UNAVAILABLE, _REVIVE_UNAVAILABLE
+    if not isinstance(raw, dict):
+        return _REVIVE_UNAVAILABLE, _REVIVE_UNAVAILABLE
+    srv = raw.get("server")
+    server = srv if isinstance(srv, int) and not isinstance(srv, bool) else None
+    agents = raw.get("agents")
+    return server, (dict(agents) if isinstance(agents, dict) else _REVIVE_UNAVAILABLE)
+
+
+def _read_revive_pending(start: int | None) -> tuple[bool, dict[str, str], str] | object | None:
+    """Read validated (rebuild, {session: path}, token) for `start` from .revive-pending.<socket>.json.
+    Returns None if absent/corrupt/superseded by another server, or _REVIVE_UNAVAILABLE on transient OSError."""
+    if start is None:
+        return None
+    try:
+        raw = json.loads(_revive_pending_file().read_text())
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return _REVIVE_UNAVAILABLE
+    except ValueError:
+        return None
+    if not isinstance(raw, dict) or raw.get("server") != start:
+        return None
+    raw_sess = raw.get("sessions")
+    sessions = (
+        {s: p for s, p in raw_sess.items() if isinstance(s, str) and isinstance(p, str) and p}
+        if isinstance(raw_sess, dict)
+        else {}
+    )
+    tok = raw.get("token")
+    return bool(raw.get("rebuild")), sessions, (tok if isinstance(tok, str) else "")
+
+
+def _load_revive_pending(start: int | None) -> tuple[bool, dict[str, str], str | object | None]:
+    """Return (needs_full_rebuild, {session: path}, token) for agents revived on `start` before panes()."""
+    parsed = _read_revive_pending(start)
+    if parsed is _REVIVE_UNAVAILABLE:
+        return False, {}, _REVIVE_UNAVAILABLE
+    if isinstance(parsed, tuple):
+        return parsed
+    return False, {}, None
+
+
+def _save_revive_pending(start: int, sessions: dict[str, str], *, rebuild: bool, token: str | None = None) -> None:
+    """Persist pending post-revive rebuild state (best-effort, caller holds _revive_lock)."""
+    pf = _revive_pending_file()
+    with contextlib.suppress(OSError):
+        if not rebuild and not sessions:
+            pf.unlink(missing_ok=True)
+            return
+        tok = f"{os.getpid()}:{time.time_ns()}" if token is None else token
+        _write_json_0600(pf, {"server": start, "rebuild": rebuild, "sessions": sessions, "token": tok})
+
+
+def _prune_revive_pending(
+    start: int,
+    recorded: dict[str, Any],
+    panes_list: list[dict[str, Any]] | None,
+    *,
+    clear_rebuild: bool,
+    pending_token_before: str | object | None = None,
+) -> None:
+    """Drop pending revived sessions once recorded, closed, or superseded by another server (caller holds _revive_lock)."""
+    pf = _revive_pending_file()
+    if not pf.exists():
+        return
+    parsed = _read_revive_pending(start)
+    if parsed is _REVIVE_UNAVAILABLE:
+        return  # transient read error: never delete pending state we could not read
+    if not isinstance(parsed, tuple):
+        with contextlib.suppress(OSError):
+            pf.unlink(missing_ok=True)
+        return
+    was_rebuild, sessions, disk_token = parsed
+    if pending_token_before is _REVIVE_UNAVAILABLE or disk_token != pending_token_before:
+        return  # created or replaced after our panes() snapshot: never prune unseen revived sessions
+    rebuild = False if clear_rebuild else was_rebuild
+    live_sessions = (
+        {p["session"] for p in panes_list if isinstance(p.get("session"), str)}
+        if panes_list is not None
+        else None
+    )
+    remaining_sess = {
+        s: p for s, p in sessions.items()
+        if s not in recorded and (live_sessions is None or s in live_sessions)
+    }
+    _save_revive_pending(start, remaining_sess, rebuild=rebuild, token=disk_token)
+
+
+def _extra_revive_paths(
+    extra_panes: list[dict[str, Any]],
+    base_paths: list[str],
+    base_pm: _WorktreePaths,
+) -> list[str]:
+    """Resolve worktree paths for out-of-scope agent panes not already owned (or inside a nested repo) in `base_pm`."""
+    all_cmds = set().union(*last_agent.CMDS.values())
+    ceilings = _git_ceilings()
+    seen_cwds: set[str] = set()
+    seen_repos: set[str] = set()
+    extra: list[str] = []
+    for p in extra_panes:
+        s = p.get("session") or ""
+        if not last_agent.SESSION_RE.fullmatch(s) or last_agent.cmd(p) not in all_cmds:
+            continue
+        cwd = (p.get("cwd") or "").removesuffix(" (deleted)")
+        if not cwd or cwd in seen_cwds:
+            continue
+        seen_cwds.add(cwd)
+        owner = _owner_of(cwd, base_pm)
+        if owner is not None and not _has_nested_worktree_between(cwd, os.path.realpath(owner), ceilings):
+            continue
+        probe = cwd if os.path.isdir(cwd) else _nearest_existing_dir(cwd, ceilings)
+        if not probe:
+            continue
+        _, pane_repo = ade_common.git_roots(probe)
+        if not pane_repo:
+            continue
+        real_repo = os.path.realpath(pane_repo)
+        if real_repo not in seen_repos:
+            seen_repos.add(real_repo)
+            extra.extend(_repo_worktree_paths(pane_repo))
+    return list(dict.fromkeys([*base_paths, *extra])) if extra else base_paths
+
+
 def _load_revive_agents(start: int | None) -> dict[str, Any] | object | None:
     """Snapshot recorded agents in revive.<socket>.json before panes(), for concurrent-write preservation."""
     if start is None:
@@ -2342,12 +2536,64 @@ def _has_nested_worktree_between(cwd: str, real_path: str, ceilings: set[str]) -
     return False
 
 
+def _is_shared_cmd(cmd: str) -> bool:
+    """Whether `cmd` is a generic runtime or shared across harnesses and therefore needs positive harness evidence."""
+    if cmd in external.LAUNCHERS:
+        return True
+    return sum(cmd in cmds for cmds in last_agent.CMDS.values()) > 1
+
+
+def _pane_has_agent(
+    p: dict[str, Any],
+    kind: str,
+    kids: dict[int, list[tuple[int, str, str]]],
+    by_pid: dict[int, str],
+) -> bool:
+    """Positive process-tree evidence that pane `p` runs harness `kind` (via external.agent_of)."""
+    pid_s = str(p.get("pid") or "")
+    if not pid_s.isdigit():
+        return False
+    root = int(pid_s)
+    root_args = by_pid.get(root)
+    if root_args and external.agent_of(root_args.split()) == kind:
+        return True
+    wrappers = (*external.LAUNCHERS, "npx", "pnpm", "yarn")
+    todo, seen = [root], {root}
+    while todo:
+        cur = todo.pop()
+        for child, _, args in kids.get(cur, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            argv = args.split()
+            if not argv:
+                continue
+            if external.agent_of(argv) == kind:
+                return True
+            if len(seen) < 32 and (osc.is_bare_shell(argv[0]) or os.path.basename(argv[0]).lower() in wrappers):
+                todo.append(child)
+    return False
+
+
+def _lazy_kids(cache: dict[str, Any]) -> tuple[dict[int, list[tuple[int, str, str]]], dict[int, str]] | None:
+    """Read _kids() at most once per scoped merge; returns None on transient ps failure."""
+    if not cache:
+        try:
+            kids = _kids()
+            by_pid = {pid: args for children in kids.values() for pid, _, args in children}
+            cache["val"] = (kids, by_pid)
+        except (OSError, subprocess.SubprocessError):
+            cache["val"] = None
+    return cache["val"]
+
+
 def _revive_entry_live(
     session: str,
     entry: Any,
     by_session: dict[str, list[dict[str, Any]]],
     pm: _WorktreePaths,
     ceilings: set[str],
+    kids_cache: dict[str, Any] | None = None,
 ) -> bool:
     """Whether an out-of-scope revive entry still has a matching live agent pane in the fleet snapshot."""
     if not isinstance(session, str) or not last_agent.SESSION_RE.fullmatch(session) or not isinstance(entry, dict):
@@ -2376,6 +2622,10 @@ def _revive_entry_live(
             continue
         if _has_nested_worktree_between(cwd, real_path, ceilings):
             continue
+        if _is_shared_cmd(cmd) and detected != kind:
+            snap = _lazy_kids(kids_cache if kids_cache is not None else {})
+            if snap is not None and not _pane_has_agent(p, kind, snap[0], snap[1]):
+                continue
         return True
     return False
 
@@ -2397,6 +2647,7 @@ def _merge_scoped_revive(
             if isinstance(sess, str) and sess:
                 by_session.setdefault(sess, []).append(p)
     ceilings = _git_ceilings() if by_session is not None else set()
+    kids_cache: dict[str, Any] = {}
     concurrent: set[str] = set()
     merged: dict[str, Any] = {}
     for s, a in previous.items():
@@ -2405,13 +2656,24 @@ def _merge_scoped_revive(
         if isinstance(revive_before, dict) and revive_before.get(s) != a:
             concurrent.add(s)
             merged[s] = a
-        elif by_session is None or revive_before is _REVIVE_UNAVAILABLE or _revive_entry_live(s, a, by_session, pm, ceilings):
+        elif by_session is None or revive_before is _REVIVE_UNAVAILABLE or _revive_entry_live(s, a, by_session, pm, ceilings, kids_cache):
             merged[s] = a
     merged.update({s: a for s, a in agents.items() if s not in concurrent})
     return merged
 
 
-def _note_live(start, ps, pm, recs, *, scope=None, all_panes=None, revive_before=None):
+def _note_live(
+    start,
+    ps,
+    pm,
+    recs,
+    *,
+    scope=None,
+    all_panes=None,
+    revive_before=None,
+    clear_rebuild=False,
+    pending_token_before=None,
+):
     """Record which agents this server runs, for revive() once it's gone. Never over a newer server's record (a scan that
     listed the old server's panes and finished after the new one started), or once this server is gone.
     When `scope` is set, update entries under `scope` and retain only out-of-scope entries still live in `all_panes`."""
@@ -2429,13 +2691,23 @@ def _note_live(start, ps, pm, recs, *, scope=None, all_panes=None, revive_before
         else:
             merged = agents
         new = {"server": start, "agents": merged}
-        if cur == new:
+        has_pending = _revive_pending_file().exists()
+        if cur == new and not has_pending:
             return agents
         # server died or restarted mid-scan: keep the dead server's agents for revive(). Never compare starts by size: a
         # clock that went back across a reboot would stop this server's agents from ever being recorded
         if _server_start() != start:
             return
-        _write_json_0600(_revive_file(), new)
+        if cur != new:
+            _write_json_0600(_revive_file(), new)
+        if has_pending:
+            _prune_revive_pending(
+                start,
+                merged,
+                all_panes if scope_keys is not None else ps,
+                clear_rebuild=clear_rebuild or scope_keys is None,
+                pending_token_before=pending_token_before,
+            )
     return agents
 
 
@@ -2538,6 +2810,7 @@ def revive():
             return start
         _write_json_0600(_revive_file(), {"server": start, "agents": {}})  # once: before anything can fail and be retried each scan
         ps = panes()
+        revived: dict[str, str] = {}
         for s, a in _revive_order(rec["agents"]):
             if a is None:
                 diag.event("revive", did="dup", harness=rec["agents"][s].get("harness"))
@@ -2546,9 +2819,13 @@ def revive():
                 did = _revive_one(s, a, ps) if last_agent.SESSION_RE.fullmatch(s) and isinstance(a, dict) else "gone"
             except Exception:  # noqa: BLE001 - one agent's failure never stops the others or the scan
                 did = "fail"
+            if did in ("start", "respawn") and isinstance(a, dict) and isinstance(a.get("path"), str):
+                revived[s] = a["path"]
             diag.event("revive", did=did, harness=a.get("harness") if isinstance(a, dict) else None)
         start = _server_start()  # again: the first _spawn may have started the server, a new start
         _write_json_0600(_revive_file(), {"server": start, "agents": {}})
+        if start is not None:
+            _save_revive_pending(start, revived, rebuild=True)
     return start
 
 
