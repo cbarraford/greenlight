@@ -3725,25 +3725,34 @@ def _merge_after_ready(r, generation, peers):
     return result
 
 
-def _post_merge(r):
+def _merge_fs_member(r):
+    """Snapshot the matching Full send membership before a merge command or forge lookup runs."""
+    if not r.get("path"):
+        return None
+    with contextlib.suppress(Exception):
+        cur = fullsend.member(r["path"], wid=r.get("id"), branch=fullsend._branch(r))
+        gen = r.get("_fs_generation")
+        if cur and (not gen or (cur.get("generation") or str(cur.get("since") or "legacy")) == gen):
+            return cur
+    return None
+
+
+def _post_merge(r, fs_member=None):
     """Confirm forge state after a merge command exits 0 before marking merged or ending Full send."""
     iid = (r.get("mr") or {}).get("iid")
     result = None
     if iid and r.get("project") and r.get("forge"):
         with contextlib.suppress(Exception):
             result = task_forge_state("mr", r["project"], iid, r["forge"])
-    if isinstance(result, tuple) and result[0] == "merged":
-        is_merged, stamp = True, fullsend.merge_time(result[1])
-    else:
-        is_merged, stamp = False, None
+    is_merged, merged_at = (True, result[1]) if isinstance(result, tuple) and result[0] == "merged" else (False, None)
     if is_merged:
         r["_merged_now"] = True
         with contextlib.suppress(Exception):
             _stop_merged_agents([r], force_attached=True)
-    if (is_merged or result == "closed") and r.get("path"):
+    if (is_merged or result == "closed") and fs_member and r.get("path"):
         with contextlib.suppress(Exception):
-            if cur := fullsend.member(r["path"], wid=r.get("id")):
-                fullsend.remove_if_same(r["path"], cur, merged_ms=stamp, closed=result == "closed", merged=is_merged)
+            stamp = fullsend.merge_time(merged_at) if is_merged else None
+            fullsend.remove_if_same(r["path"], fs_member, merged_ms=stamp, closed=result == "closed", merged=is_merged)
 
 
 def _act_cmd(r, name, a, key, ref, snapshot, peers):
@@ -3751,9 +3760,11 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
     if why:
         greenlight.note(name, f"{ref} {a['action']} → not run: {why} (orchestrator)")
         return [f"left {name}: {why}"]
+    is_merge = _is_merge_cmd(a["cmd"])
+    fs_member = _merge_fs_member(r) if is_merge else None
     ok, out = run_cmd(cmd)
-    if ok and _is_merge_cmd(a["cmd"]):
-        _post_merge(r)
+    if ok and is_merge:
+        _post_merge(r, fs_member)
     # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
     log({"ws": name, "mr": _merge_ref(ref, cmd), "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
         | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),

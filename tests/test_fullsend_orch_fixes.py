@@ -1,4 +1,5 @@
 """Focused unit tests for Cluster A Full Send / orchestrator / conflict_radar fixes."""
+import json
 from pathlib import Path
 from unittest import mock
 
@@ -439,8 +440,6 @@ def test_verifier_fallback_picks_independent_model_when_other_harnesses_capped(g
 
 
 def _fullsend_off_events(home: Path) -> list[dict]:
-    import json  # noqa: PLC0415
-
     diag_file = home / "diag" / "events.jsonl"
     if not diag_file.exists():
         return []
@@ -448,6 +447,20 @@ def _fullsend_off_events(home: Path) -> list[dict]:
         ev for line in diag_file.read_text().splitlines() if line
         if (ev := json.loads(line)).get("kind") == "full_send" and ev.get("did") == "off"
     ]
+
+
+def _patch_merge_cmd(monkeypatch, forge_state, stopped, *, run_cmd=None, stop_ret=None):
+    monkeypatch.setattr(orchestrate, "guard_merge", lambda _r, cmd, *_a: (cmd, None))
+    monkeypatch.setattr(orchestrate, "run_cmd", run_cmd or (lambda _cmd: (True, "ok")))
+    if callable(forge_state):
+        monkeypatch.setattr(orchestrate, "task_forge_state", forge_state)
+    else:
+        monkeypatch.setattr(orchestrate, "task_forge_state", lambda *_a: forge_state)
+    monkeypatch.setattr(
+        orchestrate, "_stop_merged_agents",
+        lambda rows, **kw: (stopped.append((rows, kw)), stop_ret)[1],
+    )
+    monkeypatch.setattr(greenlight, "note", lambda *_a, **_kw: None)
 
 
 @pytest.mark.parametrize(
@@ -469,11 +482,7 @@ def test_act_cmd_post_merge_verifies_forge_state(
     fullsend.set_member(str(wt), "ws1", "ws1", True, wid="id-ws1", branch="ws1")
     r = _merge_row("ws1", 42, path=str(wt))
     stopped = []
-    monkeypatch.setattr(orchestrate, "guard_merge", lambda _r, cmd, *_a: (cmd, None))
-    monkeypatch.setattr(orchestrate, "run_cmd", lambda _cmd: (True, "Added to merge queue"))
-    monkeypatch.setattr(orchestrate, "task_forge_state", lambda *_a: forge_state)
-    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda rows, **kw: stopped.append((rows, kw)))
-    monkeypatch.setattr(greenlight, "note", lambda *_a, **_kw: None)
+    _patch_merge_cmd(monkeypatch, forge_state, stopped, run_cmd=lambda _cmd: (True, "Added to merge queue"))
 
     out = orchestrate._act_cmd(r, "ws1", {"cmd": ["gh", "pr", "merge", "42"], "action": "merge"}, "ws1", "#42", {}, [])
     assert out == ["ran ws1: merge"]
@@ -505,20 +514,116 @@ def test_act_cmd_post_merge_non_fullsend_still_verifies_forge_state(gl_home, tmp
     wt.mkdir()
     r = _merge_row("plain", 7, path=str(wt))
     stopped = []
-    monkeypatch.setattr(orchestrate, "guard_merge", lambda _r, cmd, *_a: (cmd, None))
-    monkeypatch.setattr(orchestrate, "run_cmd", lambda _cmd: (True, "ok"))
-    monkeypatch.setattr(orchestrate, "task_forge_state", lambda *_a: forge_state)
-    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda rows, **kw: stopped.append((rows, kw)))
-    monkeypatch.setattr(greenlight, "note", lambda *_a, **_kw: None)
+    _patch_merge_cmd(monkeypatch, forge_state, stopped)
 
     orchestrate._act_cmd(r, "plain", {"cmd": ["gh", "pr", "merge", "7"], "action": "merge"}, "plain", "#7", {}, [])
     assert bool(r.get("_merged_now")) is want_merged_now
     assert bool(stopped) is want_merged_now
 
 
+@pytest.mark.parametrize("case", ["raise", "no_iid", "no_project", "no_forge"])
+def test_act_cmd_post_merge_fails_closed_on_forge_error_or_missing_metadata(gl_home, tmp_path, monkeypatch, case):
+    wt = tmp_path / f"wt-{case}"
+    wt.mkdir()
+    fullsend.set_member(str(wt), "ws1", "ws1", True, wid="id-ws1", branch="ws1")
+    r = _merge_row("ws1", 42, path=str(wt))
+    if case == "no_iid":
+        r["mr"] = {**r["mr"], "iid": None}
+    elif case == "no_project":
+        r["project"] = ""
+    elif case == "no_forge":
+        r["forge"] = ""
+
+    def _boom(*_a):
+        raise RuntimeError("transient forge failure")
+
+    stopped = []
+    _patch_merge_cmd(monkeypatch, _boom if case == "raise" else ("merged", "2026-12-30T01:02:03Z"), stopped)
+
+    out = orchestrate._act_cmd(r, "ws1", {"cmd": ["gh", "pr", "merge", "42"], "action": "merge"}, "ws1", "#42", {}, [])
+    assert out == ["ran ws1: merge"]
+    assert not r.get("_merged_now")
+    assert stopped == []
+    assert fullsend.member(str(wt), wid="id-ws1") is not None
+    assert _fullsend_off_events(gl_home) == []
+
+
+@pytest.mark.parametrize("when", ["during_forge_lookup", "during_run_cmd", "new_enrollment_non_fs", "different_branch", "stale_generation"])
+def test_act_cmd_post_merge_preserves_concurrent_or_other_fullsend_membership(gl_home, tmp_path, monkeypatch, when):
+    wt = tmp_path / f"wt-{when}"
+    wt.mkdir()
+    r = _merge_row("ws1", 42, path=str(wt))
+    replaced: dict[str, dict] = {}
+
+    def _replace_with_gen_b(branch="ws1"):
+        fullsend.set_member(str(wt), "ws1", "ws1", False)
+        entry_b, _ = fullsend.set_member(str(wt), "ws1", "ws1", True, wid="id-ws1", branch=branch)
+        replaced["entry"] = entry_b
+
+    if when in ("during_forge_lookup", "during_run_cmd", "stale_generation"):
+        entry_a, _ = fullsend.set_member(str(wt), "ws1", "ws1", True, wid="id-ws1", branch="ws1")
+        if when == "stale_generation":
+            r["_fs_generation"] = entry_a["generation"]
+            _replace_with_gen_b()
+    elif when == "different_branch":
+        entry_b, _ = fullsend.set_member(str(wt), "ws1", "ws1", True, wid="id-ws1", branch="feat-2")
+        replaced["entry"] = entry_b
+
+    def _run_cmd(_cmd):
+        if when == "during_run_cmd":
+            _replace_with_gen_b()
+        elif when == "new_enrollment_non_fs":
+            entry_b, _ = fullsend.set_member(str(wt), "ws1", "ws1", True, wid="id-ws1", branch="ws1")
+            replaced["entry"] = entry_b
+        return True, "ok"
+
+    def _forge_state(*_a):
+        if when == "during_forge_lookup":
+            _replace_with_gen_b()
+        return ("merged", "2026-12-30T01:02:03Z")
+
+    stopped = []
+    _patch_merge_cmd(monkeypatch, _forge_state, stopped, run_cmd=_run_cmd)
+
+    out = orchestrate._act_cmd(r, "ws1", {"cmd": ["gh", "pr", "merge", "42"], "action": "merge"}, "ws1", "#42", {}, [])
+    assert out == ["ran ws1: merge"]
+    assert r.get("_merged_now") is True
+    assert stopped == [([r], {"force_attached": True})]
+    live = fullsend.member(str(wt), wid="id-ws1")
+    assert live == replaced["entry"]
+    assert all(ev.get("result") != "merged" for ev in _fullsend_off_events(gl_home))
+
+
+@pytest.mark.parametrize("forge_state", ["opened", ("merged", "2026-12-30T01:02:03Z")])
+def test_merge_after_ready_real_act_one_propagates_merged_now(gl_home, tmp_path, monkeypatch, forge_state):
+    wt = tmp_path / "wt-ready-merge"
+    wt.mkdir()
+    entry, _ = fullsend.set_member(str(wt), "lead", "lead", True, wid="id-lead", branch="lead")
+    gen = entry["generation"]
+    r = _merge_row("lead", 10, path=str(wt))
+    live = {"draft": False, "sha": "abc123", "target_branch": "main", "source_branch": "lead"}
+    cmd = ["python3", "scripts/audit.py", "checked-merge", "10"]
+    nxt = {"step": "merge", "owner": "greenlight", "cmd": cmd, "action": "merge #10 (semantic audit passed)"}
+
+    stopped = []
+    _patch_merge_cmd(monkeypatch, forge_state, stopped, stop_ret=[])
+    monkeypatch.setattr(greenlight, "mr_details", lambda *_a: dict(live))
+    monkeypatch.setattr(greenlight, "evaluate", lambda *_a: dict(nxt))
+    monkeypatch.setattr(
+        orchestrate, "plan",
+        lambda rows, cards, judge=True: [{"do": "cmd", "id": "id-lead", "ws": "lead", "cmd": cmd, "action": nxt["action"], "generation": gen}],
+    )
+
+    out = orchestrate._merge_after_ready(r, gen, [])
+    is_merged = isinstance(forge_state, tuple) and forge_state[0] == "merged"
+    assert out == [f"ran lead: {nxt['action']}"]
+    assert bool(r.get("_merged_now")) is is_merged
+    assert bool(stopped) is is_merged
+    assert bool(fullsend.member(str(wt), wid="id-lead")) is (not is_merged)
+
+
 @pytest.mark.parametrize("forge_state", ["opened", None, "closed", ("merged", "2026-12-30T01:02:03Z")])
 def test_act_and_tick_post_merge_propagation_and_side_effects(gl_home, tmp_path, monkeypatch, forge_state):
-    import json  # noqa: PLC0415
     import peers as peers_mod  # noqa: PLC0415
 
     wt = tmp_path / "wt-fs"
@@ -530,10 +635,7 @@ def test_act_and_tick_post_merge_propagation_and_side_effects(gl_home, tmp_path,
     (gl_home / "last.json").write_text(json.dumps({"ts": 1, "rows": [lead, sib]}))
 
     woke_fs, chained, scripts, poked, stopped = [], [], [], [], []
-    monkeypatch.setattr(orchestrate, "guard_merge", lambda _r, cmd, *_a: (cmd, None))
-    monkeypatch.setattr(orchestrate, "run_cmd", lambda _cmd: (True, "ok"))
-    monkeypatch.setattr(orchestrate, "task_forge_state", lambda *_a: forge_state)
-    monkeypatch.setattr(orchestrate, "_stop_merged_agents", lambda rows, **kw: (stopped.append(kw), [])[1])
+    _patch_merge_cmd(monkeypatch, forge_state, stopped, stop_ret=[])
     monkeypatch.setattr(fullsend, "wake", lambda r, *a, **kw: woke_fs.append(r["id"]))
     monkeypatch.setattr(orchestrate, "chain_step", lambda r, reason="step": chained.append((r["id"], reason)))
     monkeypatch.setattr(orchestrate, "script", lambda name, *a, **kw: (scripts.append((name, a)), (0, "ok"))[1])
@@ -543,7 +645,6 @@ def test_act_and_tick_post_merge_propagation_and_side_effects(gl_home, tmp_path,
     monkeypatch.setattr(orchestrate, "phase_tasks", lambda *_a, **_kw: {"ok": True})
     monkeypatch.setattr(orchestrate, "_stop_outdated_verifiers", lambda *_a, **_kw: [])
     monkeypatch.setattr(peers_mod, "poke_cleanup", lambda: (poked.append(1), ["box"])[1])
-    monkeypatch.setattr(greenlight, "note", lambda *_a, **_kw: None)
     monkeypatch.setattr(greenlight, "orca", lambda *_a: {"worktrees": []})
     monkeypatch.setattr(
         orchestrate, "plan_tick",
@@ -558,7 +659,7 @@ def test_act_and_tick_post_merge_propagation_and_side_effects(gl_home, tmp_path,
     assert (("id-lead", "step") in chained) is (not is_merged)
     assert (("cleanup.py", ("apply",)) in scripts) is is_merged
     assert (poked == [1]) is is_merged
-    assert any(kw.get("force_attached") for kw in stopped) is is_merged
+    assert any(kw.get("force_attached") for _, kw in stopped) is is_merged
     assert bool(fullsend.member(str(wt), wid="id-lead")) is (forge_state in ("opened", None))
     assert woke_fs == []
 
