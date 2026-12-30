@@ -2744,6 +2744,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
                 wakeApp.greenlight.questions = []
                 wakeApp.dashStream.stopAll()
                 wakeApp.wakeWork?.cancel()
+                wakeApp.timer?.invalidate()
             }
             var spawnCount = 0
             var spawnedProcs = [Process]()
@@ -2807,7 +2808,7 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             let onlyOpenShown = wakeApp.greenlight.lastBanner?["text"] as? String == "ws-open: still waiting?"
                 && wakeApp.greenlight.questions.first { $0.key == "ws-stale" }?.answer == "(resolved: merged)"
 
-            // Screen wake coalescing: within 5s of a launch does not churn; after >= 5s restarts stale remote tail
+            // Screen wake coalescing: within 5s of a live launch does not churn; after >= 5s, backward clock jump, or exit restarts
             let countBeforeScreenWake = spawnCount
             fakeNow = fakeNow.addingTimeInterval(10)
             wakeApp.handleScreenWake()
@@ -2815,26 +2816,65 @@ func runCoreUnitTests(check: (String, Bool) -> Void) {
             fakeNow = fakeNow.addingTimeInterval(1)
             wakeApp.handleScreenWake()
             let coalescedBackToBack = spawnCount == countBeforeScreenWake + 1
+            fakeNow = fakeNow.addingTimeInterval(-30)  // backward NTP step must not suppress recovery
+            wakeApp.handleScreenWake()
+            let restartedOnClockBackstep = spawnCount == countBeforeScreenWake + 2
+            fakeNow = fakeNow.addingTimeInterval(1)
+            emitExit?(255)  // failed launch within minAge must not stay trapped in 15s backoff on screen wake
+            wakeApp.handleScreenWake()
+            let restartedAfterEarlyExit = spawnCount == countBeforeScreenWake + 3
 
-            // Network roam & offline recovery: cancels 15s backoff after exit and restarts immediately; unchanged path is a no-op
+            // Network roam & offline recovery: cancels 15s backoff after exit and restarts immediately; initial/unchanged path is a no-op
+            let countBeforeBaseline = spawnCount
             wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // baseline
-            let countAfterBaseline = spawnCount
+            let ignoredBaseline = spawnCount == countBeforeBaseline
             wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // unchanged
-            let ignoredUnchanged = spawnCount == countAfterBaseline
+            let ignoredUnchanged = spawnCount == countBeforeBaseline
             emitExit?(255)  // simulate drop entering 15s backoff
             wakeApp.handleNetworkPathUpdate(satisfied: false, ifaces: [])
-            let ignoredDown = spawnCount == countAfterBaseline
+            let ignoredDown = spawnCount == countBeforeBaseline
             wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // recovered
-            let restartedOnRecovery = spawnCount == countAfterBaseline + 1
+            let restartedOnRecovery = spawnCount == countBeforeBaseline + 1
             wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0", "utun4"])  // VPN / interface handoff
-            let restartedOnRoam = spawnCount == countAfterBaseline + 2
+            let restartedOnRoam = spawnCount == countBeforeBaseline + 2
+
+            // Expired give-up deadline (>5m offline) + network recovery and brief #start (<30s) + VPN roam must hold stale pings
+            emitExit?(255)
+            fakeNow = fakeNow.addingTimeInterval(Core.outboxGiveUp + 60)
+            var staleNetQ = Question(text: "ws-net-stale: resolved while offline?", options: ["ok"], ping: true, ts: wakeAt(7, 4), key: "ws-net-stale", kind: "goal")
+            var openNetQ = Question(text: "ws-net-open: still waiting after roam?", options: ["ok"], ping: true, ts: wakeAt(7, 4), key: "ws-net-open", kind: "goal")
+            staleNetQ.host = testH; staleNetQ.awayHeldAt = wakeAt(7, 4)
+            openNetQ.host = testH; openNetQ.awayHeldAt = wakeAt(7, 4)
+            wakeApp.greenlight.questions = [staleNetQ, openNetQ]
+            wakeApp.greenlight.lastBanner = nil
+            let expiredBeforeRecovery = wakeApp.greenlight.outboxCaughtUp(testH)
+            wakeApp.handleNetworkPathUpdate(satisfied: false, ifaces: [])
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0"])  // recovers after >5m offline
+            let heldAfterExpiredRecovery = !wakeApp.greenlight.outboxCaughtUp(testH) && wakeApp.greenlight.flushAwayHeld() == 0
+            // Brief #start (<30s) after an expired outboxDown followed by VPN handoff must not snap back to expired outboxDown
+            fakeNow = fakeNow.addingTimeInterval(Core.outboxGiveUp + 60)  // expire outboxDown again before #start arrives
+            emitLine?("#start 0 1")
+            fakeNow = fakeNow.addingTimeInterval(5)
+            wakeApp.handleNetworkPathUpdate(satisfied: true, ifaces: ["en0", "utun4"])
+            let heldAfterBriefStartRoam = !wakeApp.greenlight.outboxCaughtUp(testH) && wakeApp.greenlight.flushAwayHeld() == 0
+            // New tail connects, replays resolve for ws-net-stale, waits outboxGrace, then releases only ws-net-open
+            emitLine?("#start 0 1")
+            emitLine?(#"{"resolve":"ws-net-stale","why":"merged"}"#)
+            let waitsAfterRoamStart = wakeApp.greenlight.flushAwayHeld() == 0
+            fakeNow = fakeNow.addingTimeInterval(Core.defaultOutboxGrace + 1)
+            let flushedAfterRoamReplay = wakeApp.greenlight.flushAwayHeld()
+            let onlyOpenNetShown = wakeApp.greenlight.lastBanner?["text"] as? String == "ws-net-open: still waiting after roam?"
+                && wakeApp.greenlight.questions.first { $0.key == "ws-net-stale" }?.answer == "(resolved: merged)"
 
             check("core: wake restarts remote outbox immediately, resets caught-up past 30s grace until new #start, and suppresses resolved stale pings",
                   neverStartedNoOp && localOnlyNoOp && caughtUpPreWake && spawnCount >= 2 && oldTerminated
                   && !replayedWhileConnecting && !caughtUpWhileConnecting && flushedBeforeStart == 0 && stillNotCaughtUp
                   && waitsAfterNewStart && flushedAfterReplay == 1 && onlyOpenShown)
             check("core: screen wake coalesces back-to-back wakes and NWPathMonitor restarts remote outbox on recovery and interface roam",
-                  restartedAfterGap && coalescedBackToBack && ignoredUnchanged && ignoredDown && restartedOnRecovery && restartedOnRoam)
+                  restartedAfterGap && coalescedBackToBack && restartedOnClockBackstep && restartedAfterEarlyExit
+                  && ignoredBaseline && ignoredUnchanged && ignoredDown && restartedOnRecovery && restartedOnRoam
+                  && expiredBeforeRecovery && heldAfterExpiredRecovery && heldAfterBriefStartRoam
+                  && waitsAfterRoamStart && flushedAfterRoamReplay == 1 && onlyOpenNetShown)
         } catch {
             check("core: tailOutbox real-shell setup (\(error))", false)
         }

@@ -2844,8 +2844,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
     }
     func handleSystemWake() {
         scheduleNetworkReconnect()
-        warmTermMetadata()
-        warmLocalTmux()
+        if !unittest {
+            warmTermMetadata()
+            warmLocalTmux()
+        }
         greenlight.outboxWoke()  // held pings wait for the tails to catch up on what was resolved during the sleep
         greenlight.restartRemoteOutbox()
         allCenters.forEach { $0.core.flushAwayHeld() }

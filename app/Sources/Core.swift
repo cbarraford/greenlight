@@ -2496,7 +2496,7 @@ final class Core: ObservableObject {
 
     var outboxProc: Process?, localOutboxProc: Process?
     private var outboxGen = 0, localOutboxGen = 0
-    private var remoteOutbox: (host: String, home: String?, launchedAt: Date)?
+    private var remoteOutbox: (host: String, home: String?, launchedAt: Date, exited: Bool)?
     /// Terminates active outbox tail processes (and their process groups) and invalidates pending reconnect timers.
     func stopOutbox() {
         outboxGen &+= 1
@@ -2509,10 +2509,17 @@ final class Core: ObservableObject {
     /// and terminating any wedged pre-sleep/pre-roam SSH socket. `minAge` coalesces back-to-back wake notifications.
     @discardableResult
     func restartRemoteOutbox(minAge: TimeInterval = 0) -> Bool {
-        guard !Core.quitting, let target = remoteOutbox, !isLocalHost(target.host) else { return false }
+        guard !Core.quitting, let target = remoteOutbox else { return false }
         let now = Self.outboxNow()
-        if minAge > 0, now.timeIntervalSince(target.launchedAt) < minAge { return false }
+        let activeProc = sameHost(target.host, host) ? outboxProc : localOutboxProc
+        if minAge > 0, !target.exited, activeProc?.isRunning == true {
+            let age = now.timeIntervalSince(target.launchedAt)
+            if age >= 0, age < minAge { return false }
+        }
         tailOutbox(on: target.host, home: target.home)
+        // A wake or network recovery gives a down/expired host one grace window to reconnect and replay resolves.
+        let k = hostNorm(target.host), cutoff = now.addingTimeInterval(Self.outboxGrace - Self.outboxGiveUp)
+        outboxDown[k] = max(outboxDown[k] ?? outboxSince, cutoff)
         return true
     }
     /// Tails `h`'s outbox.jsonl: the configured host's, and (macSide) this Mac's too, whose scan asks about its own workspaces.
@@ -2532,7 +2539,7 @@ final class Core: ObservableObject {
             localOutboxGen &+= 1
             terminateProcessGroup(localOutboxProc); localOutboxProc = nil
         }
-        if !isLocalHost(h) { remoteOutbox = (host: h, home: home, launchedAt: Self.outboxNow()) }
+        if !isLocalHost(h) { remoteOutbox = (host: h, home: home, launchedAt: Self.outboxNow(), exited: false) }
         // Replacing an active tail suppresses its old onFinish (gen bumped), so clear pre-restart caught-up/replayed state now.
         let k = hostNorm(h)
         if outboxStarted[k] != nil { outboxExited(h) }
@@ -2560,6 +2567,7 @@ final class Core: ObservableObject {
             },
             onFinish: { [weak self] _ in  // network drop, sleep, host reboot: reconnect
                 guard let self, !Core.quitting, (main ? self.outboxGen : self.localOutboxGen) == gen else { return }
+                if !isLocalHost(h), self.remoteOutbox?.host == h { self.remoteOutbox?.exited = true }
                 self.outboxExited(h)
                 if main { self.serverConnected = false; self.syncConnected() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
