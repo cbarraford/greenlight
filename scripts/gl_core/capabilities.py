@@ -66,7 +66,7 @@ class StateReader(Protocol):
 
 @runtime_checkable
 class VerifyReader(Protocol):
-    """Read-only verification receipt lookup and rebase carry-over."""
+    """Verification receipt lookup, and the rebase carry-over, which writes the carried receipt to `verify.json`."""
 
     def verify_status(self, project: str, iid: Any, head_sha: Any, workspace: Any = None) -> dict[str, Any] | None: ...
     def _carry_verify(self, proj: str, mr: dict[str, Any], workspace: Any) -> Any: ...

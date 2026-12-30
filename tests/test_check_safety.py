@@ -160,6 +160,7 @@ with tempfile.TemporaryDirectory() as td:
     for ok_src in (
         "import os\nimport re\nimport datetime\nfrom .lifecycle import x\nfrom . import report\nos.path.join('a', 'b')\nos.getenv('X')\n",
         "import importlib as _il\n_il.import_module('json')\n",
+        "from concurrent.futures import ThreadPoolExecutor\n",
     ):
         pure_target.write_text(ok_src, encoding="utf-8")
         assert check_safety.check_pure_core_effects(root) == [], ok_src
@@ -183,6 +184,13 @@ with tempfile.TemporaryDirectory() as td:
         ("from _gl import state_io\n", "`_gl.state_io`"),
         ("import _gl.proc\n", "`_gl.proc`"),
         ("import some_script\n", "`some_script`"),
+        ("import imaplib\n", "`imaplib`"),
+        ("import webbrowser\n", "`webbrowser`"),
+        ("import os\nos.lockf(3, os.F_LOCK, 0)\n", "`os.lockf`"),
+        ("from concurrent.futures import ProcessPoolExecutor\n", "`ProcessPoolExecutor`"),
+        ("from concurrent import futures\nfutures.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
+        ("import scripts._gl.proc as proc\n", "`_gl.proc`"),
+        ("from scripts import some_script\n", "`some_script`"),
     ):
         pure_target.write_text(bad_src, encoding="utf-8")
         pure_errs = check_safety.check_pure_core_effects(root)
@@ -193,6 +201,21 @@ with tempfile.TemporaryDirectory() as td:
     syn_errs = check_safety.check_pure_core_effects(root)
     assert len(syn_errs) == 1 and "syntax error" in syn_errs[0], syn_errs
     pure_target.unlink()
+    nested = root / "scripts" / "gl_core" / "sub" / "deep.py"  # a subpackage is no way round it
+    nested.parent.mkdir()
+    for bad_src, named in (
+        ("import subprocess\n", "`subprocess`"),
+        ("from ..forge import x\n", "`gl_core.forge`"),
+        ("from .. import forge\n", "`gl_core.forge`"),
+    ):
+        nested.write_text(bad_src, encoding="utf-8")
+        nested_errs = check_safety.check_pure_core_effects(root)
+        assert len(nested_errs) == 1 and named in nested_errs[0], (bad_src, nested_errs)
+        assert nested_errs[0].startswith("scripts/gl_core/sub/deep.py:"), nested_errs
+    nested.write_text("from . import forge\nfrom ..lifecycle import x\n", encoding="utf-8")  # sub's own forge, not gl_core's
+    assert check_safety.check_pure_core_effects(root) == []
+    nested.unlink()
+    nested.parent.rmdir()
     effect_target = root / "scripts" / "gl_core" / "forge.py"
     effect_target.write_text("import subprocess\n", encoding="utf-8")
     assert check_safety.check_pure_core_effects(root) == []

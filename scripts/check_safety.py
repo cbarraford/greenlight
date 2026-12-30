@@ -382,10 +382,10 @@ def check_gl_layering(root=ROOT):
 
 
 IMPURE_IO_MODULES: frozenset[str] = frozenset({
-    "asyncio", "fcntl", "ftplib", "http", "multiprocessing", "pty", "smtplib", "socket", "socketserver", "ssl", "subprocess",
-    "urllib", "xmlrpc",
+    "asyncio", "fcntl", "ftplib", "http", "imaplib", "multiprocessing", "nntplib", "poplib", "posix", "pty", "smtplib", "socket",
+    "socketserver", "ssl", "subprocess", "telnetlib", "urllib", "webbrowser", "wsgiref", "xmlrpc",
 })
-IMPURE_OS_CALL = re.compile(r"(system|popen|kill|killpg|fork|forkpty|exec[lv]\w*|spawn[lv]\w*|posix_spawnp?)")
+IMPURE_OS_CALL = re.compile(r"(system|popen|lockf|kill|killpg|fork|forkpty|exec[lv]\w*|spawn[lv]\w*|posix_spawnp?)")
 
 PURE_CORE_PACKAGES: tuple[str, ...] = ("_gl", "gl_core", "orch")
 # The packages' imperative shell: everything else in them is pure core, so a new module is checked unless it's added here.
@@ -400,10 +400,11 @@ PURE_CORE_IMPORT_EXEMPT: frozenset[tuple[str, str]] = frozenset({("orch.planner"
 
 
 def _import_from_targets(node: ast.ImportFrom, package: str) -> list[str]:
-    """Dotted names a `from … import …` may load, relative ones resolved against `package`."""
+    """Dotted names a `from … import …` may load, relative ones resolved against `package` (dotted when nested)."""
     base = node.module or ""
-    if node.level == 1:
-        base = f"{package}.{base}" if base else package
+    if node.level:
+        parents = package.split(".")
+        base = ".".join([*parents[:len(parents) - node.level + 1], *([base] if base else [])])
     return [base, *(f"{base}.{a.name}" for a in node.names)]
 
 
@@ -423,6 +424,21 @@ def _pure_core_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
     return os_names, importers
 
 
+def _target_problem(module: str, target: str, scripts: set[str]) -> str:
+    """Why pure-core `module` may not load the dotted name `target`; '' when it may."""
+    parts = target.removeprefix("scripts.").split(".")
+    top = parts[0]
+    if parts[-1] == "ProcessPoolExecutor":  # threads are fine: `concurrent.futures` itself stays allowed
+        return "must not use `ProcessPoolExecutor`"
+    if top in IMPURE_IO_MODULES:
+        return f"must not import I/O module `{top}`"
+    if effect := next((e for i in range(2, len(parts) + 1) if (e := ".".join(parts[:i])) in EFFECT_MODULES), ""):
+        return f"must not import effect module `{effect}`"
+    if top in scripts and (module, top) not in PURE_CORE_IMPORT_EXEMPT:
+        return f"must not import top-level script `{top}`"
+    return ""
+
+
 def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tuple[int, str]]:
     """(line, problem) for each effect a pure-core module reaches directly."""
     os_names, importers = _pure_core_bindings(tree)
@@ -433,9 +449,11 @@ def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tup
         if isinstance(node, ast.Import):
             targets = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
-            targets = _import_from_targets(node, module.split(".")[0])
+            targets = _import_from_targets(node, module.rpartition(".")[0])
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_names:
             os_attr = node.attr
+        elif isinstance(node, ast.Attribute) and node.attr == "ProcessPoolExecutor":
+            targets = [node.attr]
         elif isinstance(node, ast.Call) and ast.unparse(node.func) in importers and node.args:
             arg = node.args[0]
             targets = [arg.value] if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else []
@@ -444,14 +462,8 @@ def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tup
             if IMPURE_OS_CALL.fullmatch(name):
                 errs.add((line, f"must not use `os.{name}`"))
         for t in targets:
-            top = t.split(".")[0]
-            effect = ".".join(t.split(".")[:2])
-            if top in IMPURE_IO_MODULES:
-                errs.add((line, f"must not import I/O module `{top}`"))
-            elif effect in EFFECT_MODULES:
-                errs.add((line, f"must not import effect module `{effect}`"))
-            elif top in scripts and (module, top) not in PURE_CORE_IMPORT_EXEMPT:
-                errs.add((line, f"must not import top-level script `{top}`"))
+            if why := _target_problem(module, t, scripts):
+                errs.add((line, why))
     return sorted(errs)
 
 
@@ -461,8 +473,8 @@ def check_pure_core_effects(root=ROOT):
     scripts = {p.stem for p in scripts_dir.glob("*.py")}
     errs = []
     for package in PURE_CORE_PACKAGES:
-        for path in sorted((scripts_dir / package).glob("*.py")):
-            module = f"{package}.{path.stem}"
+        for path in sorted((scripts_dir / package).rglob("*.py")):
+            module = ".".join(path.relative_to(scripts_dir).with_suffix("").parts)
             if module in EFFECT_MODULES:
                 continue
             rel = path.relative_to(root)

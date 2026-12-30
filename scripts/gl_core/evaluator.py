@@ -685,6 +685,7 @@ def step_result(
 
 
 def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: ParkedStepContext, clock: Clock | None = None) -> dict[str, Any] | None:
+    """The parked step, or None. `clock` dates only the revisit check: `gl.intents` reads "tomorrow" by the system date."""
     goal = gl.intents(ws, mr)
     snooze = goal["revisit_date"]
     if PLAN_RE.match(ws["goal"]):
