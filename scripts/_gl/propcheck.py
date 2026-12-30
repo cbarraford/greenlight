@@ -10,7 +10,6 @@ modules and zero third-party dependencies. Provides:
 from __future__ import annotations
 
 import base64
-import copy
 import json
 import random
 from collections.abc import Callable, Iterator, Sequence
@@ -359,10 +358,27 @@ def fixed_dict(fields: dict[str, Gen[Any]]) -> Gen[dict[str, Any]]:
 # Property checking & greedy shrinking
 # ---------------------------------------------------------------------------
 
+def _clone_input(value: Any) -> Any:
+    """Copy standard mutable containers to isolate callbacks without altering object identities."""
+    t = type(value)
+    if t is list:
+        return [_clone_input(x) for x in value]
+    if t is dict:
+        return {k: _clone_input(v) for k, v in value.items()}
+    if t is set:
+        return {_clone_input(x) for x in value}
+    if t is bytearray:
+        return bytearray(value)
+    if t is tuple:
+        return tuple(_clone_input(x) for x in value)
+    return value
+
+
 def _eval_prop[T](prop: Callable[[T], Any], value: T) -> str | None:
     """Return error string if `prop(value)` fails (False or exception), else None."""
+    arg = _clone_input(value)
     try:
-        res = prop(copy.deepcopy(value))
+        res = prop(arg)
     except AssertionError as exc:
         return f"AssertionError: {exc}" if str(exc) else "AssertionError"
     except Exception as exc:  # noqa: BLE001 - property falsification captures any crash
@@ -460,7 +476,7 @@ def _run_sequence[S: StateMachine](
         if rule.guard is not None and not rule.guard(machine):
             return False, None
         try:
-            rule.apply(machine, copy.deepcopy(st.arg))
+            rule.apply(machine, _clone_input(st.arg))
             machine.check_invariants()
         except Exception as exc:  # noqa: BLE001
             return True, f"step {i} ({st.rule}): {type(exc).__name__}: {exc}"
@@ -543,7 +559,7 @@ def _run_random_trial[S: StateMachine](
         arg = rule.arg_gen.sample(rng)
         trace.append(Step(rule.name, arg))
         try:
-            rule.apply(machine, copy.deepcopy(arg))
+            rule.apply(machine, _clone_input(arg))
             machine.check_invariants()
         except Exception as exc:  # noqa: BLE001
             return tuple(trace), f"step {i} ({rule.name}): {type(exc).__name__}: {exc}"

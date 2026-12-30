@@ -512,7 +512,7 @@ class _OrchestratorModel:
         self.prev_entries: list[dict[str, Any]] = []
         self.pending_ts: int | None = None
         self.latest_same_sig_ts: int | None = None
-        self.completed_by_step: dict[str, int] = {}
+        self.retained_dispatches: list[tuple[str, bool]] = []
 
     def goal_text(self) -> str:
         parts = ["Merge #42: core feature"]
@@ -603,12 +603,11 @@ class _OrchestratorModel:
             if not d.get("pending"):
                 st = str(d.get("step") or "")
                 actual_by_step[st] = actual_by_step.get(st, 0) + 1
-        total_expected = sum(self.completed_by_step.values()) + (1 if self.pending_ts is not None else 0)
-        if total_expected <= ws_state.CAPS["dispatches"]:
-            assert actual_by_step == self.completed_by_step, f"completed step mismatch: {actual_by_step} vs {self.completed_by_step}"
-        else:
-            for st, cnt in actual_by_step.items():
-                assert cnt <= self.completed_by_step.get(st, 0), f"unexpected step count {st}={cnt}"
+        expected_by_step: dict[str, int] = {}
+        for st, is_pending in self.retained_dispatches:
+            if not is_pending:
+                expected_by_step[st] = expected_by_step.get(st, 0) + 1
+        assert actual_by_step == expected_by_step, f"completed step mismatch: {actual_by_step} vs {expected_by_step}"
 
 
 def _rule_toggle_hold(m: _OrchestratorModel, on: bool) -> None:
@@ -708,12 +707,12 @@ def _rule_record_dispatch(m: _OrchestratorModel, arg: dict[str, Any]) -> None:
         if not arg["pending"]:
             c.setdefault("forks", {})[sig_val] = {"choice": orchestrate.FORK[-1], "provider": "rule", "ts": m.now}
         ws_state.save(c)
-    if arg["pending"]:
+    is_pending = bool(arg["pending"])
+    m.retained_dispatches = [(step, is_pending), *m.retained_dispatches][: ws_state.CAPS["dispatches"]]
+    if is_pending:
         m.pending_ts = m.now
-    else:
-        m.completed_by_step[step] = m.completed_by_step.get(step, 0) + 1
-        if arg["same_sig"] and m.next_owner == "agent":
-            m.latest_same_sig_ts = m.now
+    elif arg["same_sig"] and m.next_owner == "agent":
+        m.latest_same_sig_ts = m.now
 
 
 def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
@@ -721,27 +720,20 @@ def _rule_reset_attempts(m: _OrchestratorModel, scope: str) -> None:
 
     step = None if scope == "all" else (m.next_step if scope == "current" else "threads")
     before = ws_state.load(m.card)
-    keep_dispatches = [
-        d for d in before.get("dispatches") or []
-        if d.get("pending") or (step is not None and d.get("step") != step)
-    ]
-    keep_forks = (
-        {}
-        if step is None
-        else {
-            k: v
-            for k, v in (before.get("forks") or {}).items()
-            if not k.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) and k != step
-        }
-    )
     c = ws_state.reset_attempts(m.card, step=step)
     non_pending = [d for d in c.get("dispatches") or [] if not d.get("pending")]
     if step is None:
-        m.completed_by_step.clear()
+        m.retained_dispatches = [(st, pend) for st, pend in m.retained_dispatches if pend]
         m.latest_same_sig_ts = None
         assert c.get("forks") == {} and non_pending == []
         return
-    m.completed_by_step.pop(step, None)
+    keep_dispatches = [d for d in before.get("dispatches") or [] if d.get("pending") or d.get("step") != step]
+    keep_forks = {
+        k: v
+        for k, v in (before.get("forks") or {}).items()
+        if not k.startswith((f"{step}@", f"{step}-fix@", f"{step}-push@")) and k != step
+    }
+    m.retained_dispatches = [(st, pend) for st, pend in m.retained_dispatches if pend or st != step]
     if step == m.next_step:
         m.latest_same_sig_ts = None
     assert c.get("dispatches") == keep_dispatches, f"scoped reset altered unrelated dispatches: {c.get('dispatches')} != {keep_dispatches}"
@@ -943,7 +935,7 @@ _SECRET_SAMPLES: tuple[tuple[str, str], ...] = (
     ("".join(("AIza", "AbCdEfGhIjKlMnOpQrStUvWxYz012345678")), "AbCdEfGhIjKlMnOpQrStUvWxYz012345678"),
     (".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3OCJ9", "abcDEF12345678")), "abcDEF12345678"),
     (" ".join(("Authorization:", "Bearer", "abcdef1234567890ABCDEF123456")), "abcdef1234567890ABCDEF123456"),
-    (" ".join(("-----BEGIN", "RSA", "PRIVATE", "KEY-----")), "PRIVATE"),
+    (" ".join(("-----BEGIN", "RSA", "PRIVATE", "KEY-----")), "PRIVATE KEY-----"),
     ("".join(("postgres://", "admin", ":", "supersecret99", "@", "db.internal/prod")), "supersecret99"),
     (" = ".join(("password", '"very-secret-value-99"')), "very-secret-value-99"),
 )
@@ -1019,6 +1011,9 @@ def _assert_diag_clean_and_event(case: dict[str, Any]) -> None:
     with ev_path.open("rb") as fh:
         fh.seek(before_size)
         appended = fh.read().decode("utf-8")
+    assert appended.endswith("\n") and appended.count("\n") == 1 and "\r" not in appended, (
+        f"diag.event appended malformed JSONL framing: {appended!r}"
+    )
     new_lines = appended.splitlines()
     assert len(new_lines) == 1, f"diag.event appended {len(new_lines)} lines (expected 1): {appended!r}"
     parsed = json.loads(new_lines[0])

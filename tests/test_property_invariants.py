@@ -127,6 +127,12 @@ def test_propcheck_shrinks_integers_strings_lists_and_dicts() -> None:
     assert rep_mut.failure.minimal == [1, 1]
     assert _mutating_prop(list(rep_mut.failure.minimal)) is False
 
+    # Identity-sensitive and non-copyable inputs stay intact instead of failing in deepcopy
+    sentinel = object()
+    assert pc.check_property("identity", pc.just(sentinel), lambda x: x is sentinel, seed=0, examples=5).passed
+    lock = contextlib.nullcontext()
+    assert pc.check_property("ctx_obj", pc.just(lock), lambda x: x is lock, seed=0, examples=5).passed
+
 
 def test_propcheck_state_machine_shrinks_failing_action_sequence() -> None:
     class _ToyMachine:
@@ -226,13 +232,34 @@ def test_synthetic_faults_are_caught_shrunk_and_formatted(monkeypatch: pytest.Mo
         assert finding_diag["oracle"] == "security", finding_diag
     monkeypatch.undo()
 
-    # D. Silent diag.event drop is caught by appended-line check
+    # D. Silent diag.event drop or missing trailing newline is caught by appended-line framing check
     monkeypatch.setattr(diag, "event", lambda *_a, **_kw: None)
     drop_reports = prop_suites.check_diag_privacy_invariants(seed=0, scale="fast")
     assert not drop_reports[0].passed and drop_reports[0].failure is not None
     monkeypatch.undo()
 
-    # E. Scoped reset_attempts erroneously wiping all steps is caught by FSM
+    def _no_newline_event(_kind: str, **_kw: Any) -> None:
+        p = diag.path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write('{"kind":"probe"}')
+
+    monkeypatch.setattr(diag, "event", _no_newline_event)
+    frame_reports = prop_suites.check_diag_privacy_invariants(seed=0, scale="fast")
+    assert not frame_reports[0].passed and frame_reports[0].failure is not None
+    monkeypatch.undo()
+
+    # E. Cap-eviction + scoped reset stays consistent with ws_state.CAPS["dispatches"]
+    with prop_suites.isolated_home("gl-cap-test-") as (home, saved):
+        prop_suites._rebind_state_globals(home, saved)
+        m = prop_suites._OrchestratorModel(home)
+        prop_suites._rule_record_dispatch(m, {"pending": False, "same_sig": False})
+        for _ in range(ws_state.CAPS["dispatches"]):
+            prop_suites._rule_record_dispatch(m, {"pending": False, "same_sig": True})
+        prop_suites._rule_reset_attempts(m, "current")
+        m.check_invariants()
+
+    # F. Scoped reset_attempts erroneously wiping all steps is caught by FSM
     orig_reset = ws_state.reset_attempts
     monkeypatch.setattr(ws_state, "reset_attempts", lambda key, *, step=None: orig_reset(key, step=None))
     reset_rep = prop_suites.check_orchestrator_state_machine(seed=3, scale="fast")
