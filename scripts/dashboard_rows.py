@@ -95,7 +95,7 @@ def state_of(r, blk=None):
     if nxt["owner"] == "ci" and nxt["step"] == "no_conflicts" and ag["state"] != "working":
         return "working", nxt["action"]
     if r.get("_watchdog"):
-        return "raised", nxt.get("action") or "agent stalled"
+        return "raised", nxt["action"]
     if ag["state"] == "working":
         return "working", "agent working"
     if nxt["owner"] == "ci":
@@ -216,6 +216,8 @@ def advice(r, attempts=None):
         if local := attempts.get("local"):
             return f"A prior attempt left local work ({ws_state.local_summary(local)}) without advancing this stage — inspect the workspace or push before retrying."
         return f"A prior attempt failed without moving this stage ({attempts['reason'].lower()}) — ask Chief or inspect the last run before retrying."
+    if r.get("_watchdog"):
+        return "Look at the agent, then stop it or tell it what to do."
     if nxt["owner"] == "me":
         return _advice_me(r)
     if nxt["owner"] == "agent" and ag.get("state") != "working":  # owner is the scan's; the agent state is live

@@ -1160,6 +1160,45 @@ def test_prebake_retries_failed_ios_once_on_other_host_then_builder_fix(gl_home,
         assert orchestrate._ios_runner_host({"runner": "a->b"}) == "b"
 
 
+def _ios_evidence(*gates, **bundle):
+    return {"bundle": {"ok": all(g.get("ok") for g in gates), "runner": "studio", "gates": list(gates), **bundle}, "plan": {}}
+
+
+@pytest.mark.parametrize(("second", "failed", "says"), [
+    # it passed the retry: only what the retry itself failed goes to the builder, and a busy desktop stays a wait
+    (_ios_evidence({"name": "test-ios", "ok": True}, {"name": "test-ui", "ok": False, "rc": 1, "test_failed": True, "detail": "ui broke"}), ["test-ui"], "ui broke"),
+    (_ios_evidence({"name": "test-ios", "ok": True}, ok=False, telemetry={"gui_busy": True}), [], ""),
+    # the retry never judged it: the first failure still goes to the builder
+    (None, ["test-ios"], "BoardTests/testAlpha; run 2: no result"),
+    (_ios_evidence(ok=False, telemetry={"gui_busy": True}), ["test-ios"], "BoardTests/testAlpha; run 2: no result"),
+])
+def test_prebake_ios_retry_that_passes_or_says_nothing(gl_home, tmp_path, monkeypatch, second, failed, says):
+    from orch import planner
+
+    job = {"path": str(tmp_path), "mr": {"sha": "a" * 40}, "base_sha": "b" * 40, "_fs_generation": "g1"}
+    first = _ios_evidence({"name": "lint", "ok": True},
+                          {"name": "test-ios", "ok": False, "rc": 1, "test_failed": True, "failed_tests": ["BoardTests/testAlpha"]})
+    result = orchestrate._prebake_path(tmp_path).with_suffix(".json")
+
+    def finish(evidence, job=job):
+        result.write_text(json.dumps({"job": job, "ts": time.time(), "evidence": evidence}))
+        return orchestrate._queue_prebake(job)
+
+    monkeypatch.setattr(orchestrate.fullsend, "wake", lambda *_a, **_k: None)
+    with mock.patch.object(orchestrate, "_start_worker") as spawn:
+        assert orchestrate._queue_prebake(job) == {"pending": True}
+        assert finish(first) == {"pending": True} and spawn.call_count == 2
+        got = finish(second)
+        gates = planner.failed_tryout_gates(got["bundle"]["gates"])
+        assert [g["name"] for g in gates] == failed and says in "".join(g["detail"] for g in gates)
+        assert spawn.call_count == 2 and not got["bundle"]["ok"]
+        if failed == ["test-ios"]:  # judged: no third run on this commit and merge-base, until Full send starts over
+            assert orchestrate._queue_prebake(job) == got and spawn.call_count == 2
+            assert orchestrate._queue_prebake({**job, "_fs_generation": "g2"}) == {"pending": True} and spawn.call_count == 3
+        else:
+            assert not orchestrate._prebake_retry_path(tmp_path).exists()
+
+
 def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypatch):
     repo = git_repo()
     git = ["git", "-C", str(repo)]

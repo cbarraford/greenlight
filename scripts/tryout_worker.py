@@ -296,6 +296,17 @@ def _local_pool_counts(root: Path) -> dict[str, int]:
     return counts
 
 
+def local_ram_gb() -> float | None:
+    """This Mac's memory in GiB; None off a Mac or when it can't be read."""
+    if sys.platform != "darwin":
+        return None
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        p = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
+        if p.returncode == 0 and p.stdout.strip().isdigit():
+            return round(int(p.stdout.strip()) / (1 << 30), 2) or None
+    return None
+
+
 def local_sensors(
     root_dir: Path | None = None,
     policy_file: Path | None = None,
@@ -322,17 +333,11 @@ def local_sensors(
         k: bool(shutil.which(k))
         for k in ("swiftc", "xcodebuild", "xcodegen", "node", "uv", "python3", "git", "tmux", "caffeinate")
     }
-    ram_gb: float | None = None
-    if sys.platform == "darwin":
-        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-            p = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3)
-            if p.returncode == 0 and p.stdout.strip().isdigit():
-                ram_gb = round(int(p.stdout.strip()) / (1 << 30), 2)
     return {
         "ok": True,
         "os": platform.system(),
         "arch": platform.machine(),
-        "ram_gb": ram_gb,
+        "ram_gb": local_ram_gb(),
         "cpus": os.cpu_count() or 1,
         "enabled": pol["enabled"],
         "gui_start": pol["gui_start"],

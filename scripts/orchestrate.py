@@ -874,15 +874,19 @@ def _prebake_retry_path(path):
     return _prebake_path(path).with_suffix(".retry.json")
 
 
-def _load_prebake_retry(path, sha, base_sha):
-    if not (sha and base_sha):
-        return {}
-    p = _prebake_retry_path(path)
+def _prebake_retry_key(job):
+    """What the one iPhone retry belongs to. A Full send turned off and on again gets a new one."""
+    return {"sha": job["mr"]["sha"], "base_sha": job["base_sha"], "generation": job["_fs_generation"]}
+
+
+def _load_prebake_retry(job):
+    """The first failed iPhone run on this commit and merge-base, or {} before one: {"first": evidence, "avoid_host",
+    "final": evidence once the retry is judged}."""
     try:
-        rec = json.loads(p.read_text())
+        rec = json.loads(_prebake_retry_path(job["path"]).read_text())
     except (OSError, ValueError):
         return {}
-    return rec if isinstance(rec, dict) and rec.get("sha") == sha and rec.get("base_sha") == base_sha else {}
+    return rec if isinstance(rec, dict) and rec.get("key") == _prebake_retry_key(job) else {}
 
 
 def _save_prebake_retry(path, rec):
@@ -936,63 +940,38 @@ def _failed_ios_gates(evidence):
     return failed if failed and all(g.get("name") in tryout.IOS_REMOTE_GATES for g in failed) else []
 
 
-def _merge_ios_retry_evidence(evidence, retry):
-    import tryout  # noqa: PLC0415
-    first_gates = retry.get("first_gates") if isinstance(retry.get("first_gates"), list) else []
-    if not first_gates:
-        return evidence
-    first_map = {str(g.get("name") or "test-ios"): str(g.get("detail") or "failed") for g in first_gates if isinstance(g, dict)}
-    first_all = "; ".join(f"{n}: {d}" if len(first_map) > 1 else d for n, d in first_map.items())
-    bundle = dict(evidence.get("bundle") or {})
-    gates = [dict(g) if isinstance(g, dict) else g for g in (bundle.get("gates") or ())]
-    failed_names = {g.get("name") for g in _orch_planner.failed_tryout_gates(gates)}
-    merged_any = False
-    for g in gates:
-        if isinstance(g, dict) and g.get("name") in failed_names and g.get("name") in tryout.IOS_REMOTE_GATES:
-            d1 = first_map.get(str(g["name"])) or first_all
-            d2 = _ios_failure_summary(g)
-            g["detail"] = f"run 1: {d1}; run 2: {d2}" if d1 and d1 != d2 else f"{d2} (failed twice)"
-            merged_any = True
-    if not merged_any:
-        run2_note = next((str(g.get("detail") or "failed") for g in gates if isinstance(g, dict) and not g.get("ok")), "") or str(bundle.get("error") or "failed")
-        for fg in first_gates:
-            if isinstance(fg, dict):
-                d1 = str(fg.get("detail") or "failed")
-                gates.append({**fg, "ok": False, "test_failed": True, "detail": f"run 1: {d1}; run 2: {run2_note}"})
-    bundle["gates"] = gates
-    return {**evidence, "bundle": bundle}
+def _merge_ios_retry(first, second):
+    """The retry's evidence with the first run's iPhone failures that it didn't pass, or None when it passed them all."""
+    gates = [g for g in ((second or {}).get("bundle") or {}).get("gates") or () if isinstance(g, dict)]
+    if second is None:  # the retry said nothing: the first run's evidence stands
+        second, gates = first, [g for g in first["bundle"]["gates"] if isinstance(g, dict) and g.get("ok")]
+    owed = {g["name"]: g for g in _failed_ios_gates(first)}
+    passed = {g.get("name") for g in gates if g.get("ok")}
+    if not owed.keys() - passed:
+        return None
+    failed_again = {g["name"]: g for g in _orch_planner.failed_tryout_gates(gates) if g.get("name") in owed}
+    merged = [g for g in gates if g.get("name") not in owed or g.get("ok")]
+    for name, gate in owed.items():
+        if name not in passed:
+            again = _ios_failure_summary(failed_again[name]) if name in failed_again else "no result"
+            merged.append({**gate, "detail": f"run 1: {_ios_failure_summary(gate)}; run 2: {again}"})
+    return {**second, "bundle": {**second["bundle"], "ok": False, "gates": merged}}
 
 
 def _consume_prebake_evidence(lock, job, evidence, retry):
-    if evidence is None:
-        return None
-    sha = str((job.get("mr") or {}).get("sha") or "")
-    base_sha = str(job.get("base_sha") or "")
-    ios_failed = _failed_ios_gates(evidence)
-    tries = int(retry.get("tries") or 0)
-    if ios_failed and sha and base_sha:
-        if tries < 1:
-            first_gates = [{"name": str(g.get("name") or "test-ios"), "detail": _ios_failure_summary(g)} for g in ios_failed]
-            _save_prebake_retry(job["path"], {
-                "sha": sha, "base_sha": base_sha, "tries": 1,
-                "avoid_host": _ios_runner_host(evidence.get("bundle")),
-                "first_gates": first_gates,
-            })
-            diag.event("prebake", did="retry", reason="ios_failed")
-            _start_worker(lock, job, "prebake")
-            fullsend.wake(job, time.time() + 600)
-            return {"pending": True}
-        merged = _merge_ios_retry_evidence(evidence, retry)
-        _save_prebake_retry(job["path"], {**retry, "sha": sha, "base_sha": base_sha, "tries": tries + 1, "evidence": merged})
-        return merged
-    if tries >= 1 and sha and base_sha:
-        if (evidence.get("bundle") or {}).get("ok"):
-            _save_prebake_retry(job["path"], None)
-        else:
-            merged = _merge_ios_retry_evidence(evidence, retry)
-            _save_prebake_retry(job["path"], {**retry, "sha": sha, "base_sha": base_sha, "tries": tries + 1, "evidence": merged})
-            return merged
-    return evidence
+    """The evidence to act on. The first failed iPhone run starts its one retry instead; what that retry leaves failed is final."""
+    if not retry:
+        if not _failed_ios_gates(evidence):
+            return evidence
+        _save_prebake_retry(job["path"], {"key": _prebake_retry_key(job), "first": evidence,
+                                          "avoid_host": _ios_runner_host(evidence["bundle"])})
+        diag.event("prebake", did="retry", reason="ios_failed")
+        _start_worker(lock, job, "prebake")
+        fullsend.wake(job, time.time() + 600)
+        return {"pending": True}
+    merged = _merge_ios_retry(retry["first"], evidence)
+    _save_prebake_retry(job["path"], merged and {**retry, "final": merged})
+    return merged or evidence
 
 
 def _prebake_job(r, plan):
@@ -1034,15 +1013,15 @@ def _queue_prebake(job):
     """Pass only this workspace's lock to the child. A killed worker leaves no permanent reservation."""
     path = _prebake_path(job["path"])
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sha = str((job.get("mr") or {}).get("sha") or "")
-    base_sha = str(job.get("base_sha") or "")
     with path.open("a+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             fullsend.wake(job, time.time() + 60)
             return {"pending": True}
-        retry = _load_prebake_retry(job["path"], sha, base_sha)
+        retry = _load_prebake_retry(job)
+        if retry.get("final"):
+            return retry["final"]
         result = path.with_suffix(".json")
         if result.exists():
             try:
@@ -1053,8 +1032,6 @@ def _queue_prebake(job):
                 diag.event("prebake", did="voided", reason=reason)
             finally:
                 result.unlink(missing_ok=True)
-        if int(retry.get("tries") or 0) >= 2 and isinstance(retry.get("evidence"), dict):
-            return retry["evidence"]
         _start_worker(lock, job, "prebake")
         fullsend.wake(job, time.time() + 600)
         return {"pending": True}
@@ -1130,18 +1107,11 @@ def prebake_tryout(r):
         avoid_host = ""
         if worker:
             budget = 1200 + sum(tryout.gate_secs(cfg, g) or tryout.DEFAULT_GATE_SECS for g in plan.get("required_gates") or ())
-            avoid_host = str(_load_prebake_retry(path, sha, r.get("base_sha") or "").get("avoid_host") or "")
-        if avoid_host:
-            bundle = tryout.run_tryout(
-                cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
-                fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
-                avoid_host=avoid_host,
-            )
-        else:
-            bundle = tryout.run_tryout(
-                cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
-                fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
-            )
+            avoid_host = _load_prebake_retry(r).get("avoid_host") or ""
+        bundle = tryout.run_tryout(
+            cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
+            fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget, avoid_host=avoid_host,
+        )
         if worker:
             if bundle.get("sha") != sha:
                 return _prebake_void(True, "sha_mismatch")

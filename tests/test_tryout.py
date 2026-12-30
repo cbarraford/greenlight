@@ -518,10 +518,32 @@ def test_ios_pool_prefers_host_with_most_memory_and_keeps_config_order_for_cpu(i
         assert tryout._probe_host_slot("mac16", str(tmp_path), "ios")["ram_gb"] == 16.0
     with mock.patch.object(tryout.sys, "platform", "darwin"), \
             mock.patch.object(tryout.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, str(16 * (1 << 30)) + "\n", "")):
-        assert tryout._local_ram_gb() == 16.0
+        assert tryout.tryout_worker.local_ram_gb() == 16.0
     ios_json = json.dumps({"ok": False, "tests": {"failures": [{"test": "BoardTests/testFilter", "message": "boom"}]}})
     res = tryout._gate_result("test-ios", 1, 10, f"{ios_json}\nFAILED: iPhone tests, 10s", "iPhone tests failed: boom", False, 60)
     assert res["test_failed"] is True and res["failed_tests"] == ["BoardTests/testFilter"] and "BoardTests/testFilter" in res["detail"]
+    failures = [{"test": t, "message": "BoardTests.swift:42: Expectation failed: (a) == b"} for t in ("BoardTests/testA", "ChiefTests/testB")]
+    out = "build {ok}\n" + json.dumps({"ok": False, "tests": {"failures": failures}}, indent=1)  # its message alone reads as a test failure
+    res = tryout._gate_result("test-ios", 1, 10, out, "", False, 60)
+    assert res["failed_tests"] == ["BoardTests/testA", "ChiefTests/testB"] and res["detail"].startswith("BoardTests/testA, ChiefTests/testB: ")
+
+
+@pytest.mark.parametrize(("hosts", "ios_on"), [(["gui", "studio", "mini"], "mini"), (["gui", "studio"], "gui")])
+def test_a_mixed_run_keeps_the_iphone_retry_off_the_mac_that_failed(isolated_env, tmp_path, hosts, ios_on):
+    _, _, tryout, *_ = isolated_env
+    cfg, ram, ran = {"hosts": hosts, "remote_root": str(tmp_path)}, {"gui": 8.0, "studio": 64.0, "mini": 16.0}, {}
+
+    def run(host, _hosts, _root, _out, gates, *_a, **_k):
+        ran.update(dict.fromkeys(gates, host))
+        return {"ok": True, "gates": [], "runner": host}
+
+    def probe(h, *_a):
+        return {"host": h, "reachable": True, "eligible": True, "busy": False, "any_busy": False, "ram_gb": ram[h]}
+
+    with mock.patch.object(tryout, "_run_remote_with_failover", side_effect=run), mock.patch.object(tryout, "_probe_host_slot", side_effect=probe):
+        for avoid, want in (("studio", ios_on), ("", "studio")):
+            tryout._execute_pending_gates("gui", tmp_path, tmp_path, ["test-ui", "test-ios"], "full", "remote", cfg, None, False, True, True, avoid_host=avoid)
+            assert ran == {"test-ui": "gui", "test-ios": want}
 
 
 def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_path, monkeypatch):

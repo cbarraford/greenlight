@@ -522,7 +522,7 @@ def _restart(r, rec, term, card):
     import orchestrate  # noqa: PLC0415
     job, mr = rec.get("job"), r.get("mr") or {}
     if (not job or job["waits"] or job["cpu"] or rec.get("root") != job["root"]
-            or rec.get("pinged") or r.get("rebase") or r["agent"].get("asking")):
+            or rec.get("pinged") or rec.get("answered") or r.get("rebase") or r["agent"].get("asking")):
         return False
     d = card["dispatches"][0]
     if (d.get("step") != r["next"]["step"] or d.get("assignment") != ws_state.situation_token(card)
@@ -558,9 +558,16 @@ def _restart(r, rec, term, card):
     return True
 
 
-def _yolo_on(r):
-    import yolo  # noqa: PLC0415
-    return yolo.on(r)
+def _question(key):
+    """The stall question's state: "open", "answered" (dismissing it is an answer too), "closed" (nobody answered it) or "" (no record)."""
+    import decisions  # noqa: PLC0415
+    rec = next((d for d in reversed(decisions.load()) if d.get("key") == key), None)
+    if rec is None:
+        return "open" if key in greenlight.pinged() else ""
+    if decisions.is_open(rec):
+        return "open"
+    closed = str(rec.get("closed") or "")
+    return "closed" if rec.get("answer") is None and closed.startswith(("resolved:", "superseded")) else "answered"
 
 
 def _escalate(r, rec, term, opts, mins, card=None):
@@ -568,41 +575,57 @@ def _escalate(r, rec, term, opts, mins, card=None):
     import fullsend  # noqa: PLC0415
     card = card or {}
     member = fullsend.is_member(r)
+    if rec.get("pinged") and (asked := _question(rec["pinged"])) in ("answered", "closed"):
+        del rec["pinged"]
+        if asked == "answered":  # you saw it: ask again only after another full stall, and never end the session by itself
+            rec.update(answered=True, changed=rec["sampled"])
+            rec.pop("reported", None)
+            return []
     if member and _restart(r, rec, term, card):
         rec["changed"] = rec["sampled"]  # teardown may still be visible on the immediate rescan
         return [f"ended stalled agent on {r['name']} for one retry"]
     tracked = any(d.get("generation") and d.get("session") for d in card.get("dispatches", [])[:1])
-    killed = not tracked and opts.get("watchdog_action") == "kill" and not rec.get("pinged") and not rec.get("killed") and _kill(term)
+    ended = not tracked and opts.get("watchdog_action") == "kill" and not rec.get("pinged") and not rec.get("killed") and _kill(term)
+    killed = bool(rec.get("killed") or ended)
     action = (f"agent stalled in {term.get('handle')}: no commit, diff or screen change for {mins}+ min"
               + (": greenlight ended its session, look at it before re-dispatching" if killed else ": look at it, then stop or redirect it"))
     r["next"] = {**r["next"], "owner": "me", "action": action}
     r["_watchdog"] = True
-    rec["stalled"] = action
+    rec.update(stalled=action, killed=killed)
     if rec.get("pinged"):
         return []
     key = f"{WATCH_PREFIX}{r.get('card') or r['id']}"
     sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True, never_auto=member, verbatim=member)
-    if (isinstance(sent, dict) and (sent.get("asked") or sent.get("open"))) or key in greenlight.pinged():
+    if (asked := _question(key)) == "open" or (not asked and isinstance(sent, dict) and sent.get("asked")):
         rec["pinged"] = key
-    rec["killed"] = bool(rec.get("killed") or killed)
-    diag.event("guard", guard="watchdog", did="kill" if killed else "escalate",
+    if rec.get("reported"):  # each pass tries to ask until a question opens; one stall is reported once
+        return []
+    rec["reported"] = True
+    diag.event("guard", guard="watchdog", did="kill" if ended else "escalate",
                harness=harness.canonical((r.get("agent") or {}).get("type")) or None, mins=mins,
                **step_fields((r.get("next") or {}).get("step")))
     greenlight.note(r["name"], f"watchdog: {action} (orchestrator)")
-    return [f"{'killed' if killed else 'escalated'} stalled agent on {r['name']}"]
+    return [f"{'killed' if ended else 'escalated'} stalled agent on {r['name']}"]
 
 
-def stalled_ids(rows=None):
-    """Workspace ids with an unresolved stall in watchdog.json (matching the current pane when `rows` is given)."""
-    state = _load_watch()
-    if not state:
-        return set()
-    panes = {r["id"]: (r.get("agent") or {}).get("pane_key") for r in (rows or ()) if isinstance(r, dict) and r.get("id")}
-    return {
-        wid for wid, rec in state.items()
-        if isinstance(rec, dict) and (rec.get("stalled") or rec.get("pinged"))
-        and (not panes or wid not in panes or not rec.get("pane") or rec.get("pane") == panes[wid])
-    }
+def stalls():
+    """{workspace id: watch record} of the agents the watchdog holds as stalled."""
+    return {wid: rec for wid, rec in _load_watch().items() if isinstance(rec.get("stalled"), str)}
+
+
+def mark_stalled(r, stalled, live=None):
+    """Make a saved scan's row yours while its agent is stalled, as the watchdog does in its own tick's rows. Call it once the row
+    has its live agent state. live: the live agent, whose pane may be newer than the scan's."""
+    rec, ag, nxt = stalled.get(r.get("id")), r.get("agent") or {}, r.get("next") or {}
+    if not rec or nxt.get("owner") == "done" or nxt.get("step") == "error" or "logged out" in (nxt.get("action") or ""):
+        return
+    if ag.get("state") == "working":
+        if ((live or {}).get("paneKey") or ag.get("pane_key")) != rec.get("pane"):
+            return  # another agent took over
+    elif not rec.get("killed") or ag.get("state") not in ("none", "done"):
+        return
+    r["_watchdog"] = True
+    r["next"] = {**nxt, "owner": "me", "action": rec["stalled"]}
 
 
 def _minutes(opts):
@@ -687,6 +710,7 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
             baseline = rec.get("cpu_base") or {}
             rec["cpu_base"] = {pid: baseline.get(pid, seconds) for pid, seconds in job["cpu"].items()}
         rec["asleep"] = asleep
+        rec.pop("stalled", None)  # _escalate says so again while it lasts
         waiting_job = bool((rec.get("job") or {}).get("waits"))
         if t - rec["since"] >= mins * 60 and t - rec["changed"] >= mins * 60:
             if not waiting_job or t - rec["changed"] >= mins * 120:

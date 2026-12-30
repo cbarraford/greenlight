@@ -1608,7 +1608,6 @@ def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_
     t0 = time.time()
     r = _working()
     gen = fullsend.set_member(r["path"], "ws", "ws", True, wid=r["id"], branch="ws")[0]["generation"]
-    monkeypatch.setattr(guardrails, "_yolo_on", lambda _row: True)
     attempts = []
     open_keys: set[str] = set()
 
@@ -1622,7 +1621,7 @@ def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_
     assert guardrails.watchdog([r], {}, OPTS_W, now=t0) == []
     r1 = _working()
     assert guardrails.watchdog([r1], {}, OPTS_W, now=t0 + 31 * 60) == ["escalated stalled agent on ws"]
-    assert len(attempts) == 1
+    assert len(attempts) == 1 and attempts[0][2]["never_auto"] and attempts[0][2]["verbatim"]
     assert not guardrails._load_watch()[r1["id"]].get("pinged")
     assert r1["next"]["owner"] == "me" and r1["_watchdog"]
     # While unresolved, the PR counts as waiting/human, not working.
@@ -1631,15 +1630,12 @@ def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_
     card = ws_state.load("ws")
     ws_state.record_flow(card, {**r1, "_fs_generation": gen}, "human", int(t0 + 31 * 60))
     assert card["flow"]["state"] == "human"
-    assert r1["id"] in guardrails.stalled_ids([r1])
     from dash_rpc import snapshot
-    frame = snapshot.DisplayFrame()
-    assert r1["id"] in frame.stalled
     wait_card = {"full_send_wait": {"sha": "", "step": r1["next"]["step"], "why": "Decision required · agent stalled", "state": "human"}}
-    assert snapshot._full_send_status(r1 | {"mr": {"sha": ""}}, wait_card, r1["agent"], stalled=True) == "Decision required · agent stalled"
-    # Next watchdog pass must escalate again because no question is open.
+    assert snapshot._full_send_status(r1 | {"mr": {"sha": ""}}, wait_card, r1["agent"]) == "Decision required · agent stalled"
+    # Next watchdog pass must ask again because no question is open, without reporting the same stall twice.
     r2 = _working()
-    assert guardrails.watchdog([r2], {}, OPTS_W, now=t0 + 40 * 60) == ["escalated stalled agent on ws"]
+    assert guardrails.watchdog([r2], {}, OPTS_W, now=t0 + 40 * 60) == [] and r2["_watchdog"]
     assert len(attempts) == 2
     # Once a question actually opens, further passes stay quiet.
     def open_ping(text, key=None, ws=(), kind=None, **kw):
@@ -1649,11 +1645,83 @@ def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_
 
     monkeypatch.setattr(greenlight, "ping", open_ping)
     r3 = _working()
-    assert guardrails.watchdog([r3], {}, OPTS_W, now=t0 + 50 * 60) == ["escalated stalled agent on ws"]
+    assert guardrails.watchdog([r3], {}, OPTS_W, now=t0 + 50 * 60) == []
     assert guardrails._load_watch()[r3["id"]].get("pinged") == "@watchdog:ws"
     r4 = _working()
     assert guardrails.watchdog([r4], {}, OPTS_W, now=t0 + 60 * 60) == []
     assert len(attempts) == 3
+
+
+@pytest.mark.parametrize("how", ["resolved", "answered", "dismissed"])
+def test_watchdog_asks_again_only_when_nobody_answered(gl_home, monkeypatch, how):
+    """The real question, closed while the agent is still stalled."""
+    import decisions
+
+    pane, notes, t0 = Pane(), [], time.time()
+    monkeypatch.setattr(greenlight, "orca", pane.orca)
+    monkeypatch.setattr(greenlight, "note", lambda *a, **k: notes.append(a))
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    key = "@watchdog:ws"
+
+    def look(mins):
+        r = _working()
+        said = guardrails.watchdog([r], {}, OPTS_W, now=t0 + mins * 60)
+        return said, bool(r.get("_watchdog")), sum(decisions.is_open(d) for d in decisions.load() if d.get("key") == key)
+
+    assert look(0) == ([], False, 0)
+    assert look(31) == (["escalated stalled agent on ws"], True, 1)
+    if how == "resolved":
+        greenlight.resolve(key, "head moved")
+        assert look(32) == ([], True, 1) and len(notes) == 1  # asked again at once, reported once
+        return
+    question = decisions.load()[-1]["question"]
+    if how == "answered":
+        with decisions.book() as recs:
+            decisions.settle(recs[-1], "leave it", "inbox", enqueue=False)
+    else:
+        decisions.dismiss(question, key)
+    assert look(32) == look(60) == ([], False, 0)  # you saw it: quiet for another full stall
+    rec = guardrails._load_watch()[_working()["id"]]
+    assert not guardrails._restart(_working(), rec | {"job": {"root": 1, "waits": [], "cpu": {}}, "root": 1}, {}, {})
+    said, stalled, n = look(63)
+    assert (said, stalled, n) == (["escalated stalled agent on ws"], True, how == "answered")
+    assert look(64) == look(70) == ([], True, n) and len(notes) == 2  # a dismissed question stays muted, and unreported
+
+
+def test_a_stalled_agent_reads_the_same_in_every_view(gl_home, monkeypatch):
+    import dashboard_rows
+    import parking
+    from dash_rpc import snapshot, trees
+
+    pane = "basement:%7"
+    saved = _working() | {"repo": "x", "branch": "ws", "goal": "g"}
+    saved["next"] = {"step": "freeform", "owner": "agent", "action": "fix CI"}
+    saved["life"] = {"at": "2.1", "pile": "agents", "by": "agent", "holder": "agent", "sub": "build", "why": "", "do": ""}
+    (gl_home / "last.json").write_text(json.dumps({"ts": time.time(), "rows": [saved]}))
+    guardrails._save_watch({saved["id"]: {"pane": pane, "since": 0, "changed": 0, "stalled": "agent stalled in %7"}})
+
+    def views(state="working", at=pane):
+        ag = {"state": state, "agentType": "claude", "paneKey": at}
+        w = {"id": saved["id"], "displayName": "ws", "path": saved["path"], "repo": "x", "branch": "ws", "comment": "g", "agents": [ag]}
+        live = {saved["id"]: (w, ag)}
+        monkeypatch.setattr(snapshot, "live_agents", lambda *_a, **_k: live)
+        rows = snapshot._read_board_rows()[0]
+        board = snapshot.board_json()["rows"][0]
+        puck = snapshot.snapshot(live=live)["pucks"][0]
+        item = {"name": "ws", "agent": state, "path": saved["path"]}
+        trees._apply_sidebar_scan(item, json.loads(json.dumps(saved)), w, ag, snapshot.DisplayFrame(), {})
+        assert "stalled" in (text := snapshot.board()) if board["state"] == "raised" else "stalled" not in snapshot.board(), text
+        return rows[0], [(board["state"], board["owner"], board["detail"]), (puck["state"], puck["owner"], puck["why"]),
+                         (item["state"], item["owner"], item["why"])]
+
+    r, got = views()
+    assert got == [("raised", "me", "agent stalled in %7")] * 3
+    assert dashboard_rows.advice(r).startswith("Look at the agent")
+    assert parking.needs(r, {}, {}, {}) == {}  # its question is the need: a stall doesn't bring back what you parked
+    for other in (views(at="basement:%9"), views(state="done")):  # another agent took over, or it stopped by itself
+        assert all(st != "raised" for st, *_ in other[1])
+    guardrails._save_watch({saved["id"]: {"pane": pane, "stalled": "agent stalled in %7", "killed": True}})
+    assert views(state="done")[1][1][0] == "raised"  # greenlight ended it: yours until you look
 
 
 @pytest.mark.parametrize("reason", ["held", "peer", "question", "rebase", "attached", "generation", "head", "diff", "vanished",
