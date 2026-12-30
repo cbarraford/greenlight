@@ -1694,10 +1694,13 @@ def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, 
         diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
         assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": True, "state": "watch"}, line
 
-    # 4. Non-watcher processes mentioning auto.py watch (pgrep or similar command names) do not falsely match
+    # 4. Non-watcher processes mentioning auto.py watch (pgrep/grep or similarly named scripts) do not falsely match
     for fake in (
         " 11 01:00 pgrep -fl auto.py watch\n",
         " 12 01:00 python3 scripts/auto.py watchtower\n",
+        " 13 01:00 python3 /tmp/notauto.py watch\n",
+        " 14 01:00 grep python3 scripts/auto.py watch\n",
+        " 15 01:00 python3\n 16 01:00 -u scripts/auto.py watch\n",
     ):
         monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=fake, **k: subprocess.CompletedProcess(a, 0, _l, ""))
         out.clear()
@@ -1719,10 +1722,35 @@ def test_doctor_with_fixes_covers_all_failing_checks(diag_env, monkeypatch):
         "tmux_servers": "tmux_server.py status",
         "ios_mac_bridge": "ios_bridge.py status",
     }
+    monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
     checks = [{"check": name, "ok": False, "state": "invalid"} for name in expected]
     fixes = diag.with_fixes({"ok": False, "checks": checks}).get("fixes", {})
     for name, needle in expected.items():
         assert name in fixes and needle in fixes[name], (name, fixes.get(name))
+
+    # Custom GREENLIGHT_TMUX_SOCKET must never tell the user to kill `-L greenlight` or run launchd `ensure`
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", "custom-sock")
+    custom_fixes = diag.with_fixes({
+        "ok": False,
+        "checks": [
+            {"check": "tmux_server", "ok": False, "state": "app_coalition"},
+            {"check": "tmux_fds", "ok": False, "n": 250, "limit": 256},
+            {"check": "tmux_servers", "ok": False, "n": 2},
+        ],
+    }).get("fixes", {})
+    for name in ("tmux_server", "tmux_fds", "tmux_servers"):
+        assert "$GREENLIGHT_TMUX_SOCKET" in custom_fixes[name], (name, custom_fixes[name])
+        assert "-L greenlight" not in custom_fixes[name], (name, custom_fixes[name])
+        assert "tmux_server.py ensure" not in custom_fixes[name], (name, custom_fixes[name])
+        assert "custom-sock" not in custom_fixes[name], (name, custom_fixes[name])  # fixed text only: never leak env value
+    monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
+
+    # Stale timer tick_driver points directly to auto.py install (auto.py watch does not refresh auto/last_tick)
+    timer_fix = diag.with_fixes({
+        "ok": False,
+        "checks": [{"check": "tick_driver", "ok": False, "state": "timer"}],
+    }).get("fixes", {}).get("tick_driver", "")
+    assert "auto.py install" in timer_fix and "auto.py watch" not in timer_fix, timer_fix
 
     # End-to-end with real failing stale_pids and ade_config in doctor(quick=True)
     (diag_env / "config.json").write_text(json.dumps({"ade": "bogus"}))
@@ -1771,23 +1799,28 @@ def test_doctor_home_writable_walks_to_nearest_existing_ancestor(tmp_path, monke
     assert home_ok(nested) is True
     assert not (tmp_path / "nested").exists()
 
-    # 2. Existing regular file blocking a nested path -> not writable
+    # 2. Existing regular file blocking a nested path (including via `..` traversal) -> not writable
     blocker = tmp_path / "blocker_file"
     blocker.write_text("x")
     assert home_ok(blocker / "nested" / "gl") is False
+    assert home_ok(blocker / ".." / "gl") is False
 
     # 3. Broken symlink at GREENLIGHT_HOME -> not writable
     broken = tmp_path / "broken_gl"
     broken.symlink_to(tmp_path / "missing_target")
     assert home_ok(broken) is False
 
-    # 4. Nested non-existent path under a read-only ancestor -> not writable
+    # 4. Nested non-existent path under a read-only ancestor (direct or via symlink + `..`) -> not writable
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         ro = tmp_path / "readonly"
-        ro.mkdir()
+        ro_sub = ro / "sub"
+        ro_sub.mkdir(parents=True)
+        link_to_ro_sub = tmp_path / "link_to_ro_sub"
+        link_to_ro_sub.symlink_to(ro_sub)
         ro.chmod(0o555)
         try:
             assert home_ok(ro / "nested" / "gl") is False
+            assert home_ok(link_to_ro_sub / ".." / "gl") is False
         finally:
             ro.chmod(0o755)
 
