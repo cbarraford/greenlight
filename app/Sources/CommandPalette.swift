@@ -561,30 +561,14 @@ enum PaletteBuilder {
         return nonEmpty(row?["_runHost"] as? String)
     }
 
-    private static func explicitRowHost(_ row: [String: Any]?, primaryHost: String, knownHosts: Set<String>) -> String? {
-        guard let host = nonEmpty(row?["host"] as? String) else { return nil }
-        if !isNativeRow(row) { return host }
-        // In single-host Mac mode every native row lives on this Mac even if its OS hostname
-        // (e.g. "mini") also appears in ~/.ssh/config; otherwise only accept known routing hosts.
-        return !isLocalHost(primaryHost) && knownHosts.contains(hostNorm(host)) ? host : nil
-    }
-
-    private static func workspaceHost(
-        puck: [String: Any]?,
-        tree: [String: Any]?,
-        primaryHost: String,
-        knownHosts: Set<String>
-    ) -> String? {
-        if let h = nativeRunHost(puck)
-            ?? nativeRunHost(tree)
-            ?? explicitRowHost(puck, primaryHost: primaryHost, knownHosts: knownHosts)
-            ?? explicitRowHost(tree, primaryHost: primaryHost, knownHosts: knownHosts) {
-            return h
-        }
-        let nonNativeOnly = (puck != nil || tree != nil)
-            && !(puck.map(isNativeRow) ?? false)
-            && !(tree.map(isNativeRow) ?? false)
-        return nonNativeOnly ? nil : primaryHost
+    private static func workspaceHost(puck: [String: Any]?, tree: [String: Any]?, primaryHost: String) -> String? {
+        // Live native trees win over scan snapshots (App.swift:rebuildWorkspaceHostIndex);
+        // unmerged native rows belong to primaryHost (never their OS hostname in `host`);
+        // non-native-only rows fall back to their explicit foreign `host` (or nil if hostless).
+        if let h = nativeRunHost(tree) ?? nativeRunHost(puck) { return h }
+        if (tree != nil && isNativeRow(tree)) || (puck != nil && isNativeRow(puck)) { return primaryHost }
+        if puck == nil && tree == nil { return primaryHost }
+        return nonEmpty(puck?["host"] as? String) ?? nonEmpty(tree?["host"] as? String)
     }
 
     private static func indexTrees(_ trees: [[String: Any]]) -> (
@@ -936,19 +920,15 @@ enum PaletteBuilder {
             wsRecords.append((nil, t))
         }
 
-        let knownHosts = Set(
-            ["local", hostNorm(primaryHost)] + sshHosts.filter { !$0.isEmpty }.map(hostNorm)
-        )
-
         for rec in wsRecords {
-            if let item = buildWorkspaceItem(puck: rec.puck, tree: rec.tree, primaryHost: primaryHost, localHostLabel: localHostLabel, knownHosts: knownHosts, tabsByWs: tabsByWs) {
+            if let item = buildWorkspaceItem(puck: rec.puck, tree: rec.tree, primaryHost: primaryHost, localHostLabel: localHostLabel, tabsByWs: tabsByWs) {
                 out.append(item)
             }
         }
 
         // 2. Basement open tabs (sorted by recency)
         for t in visibleTabs {
-            if let item = buildTabItem(t, puckByPath: puckByPath, treeByPath: treeByPath, primaryHost: primaryHost, localHostLabel: localHostLabel, knownHosts: knownHosts) {
+            if let item = buildTabItem(t, puckByPath: puckByPath, treeByPath: treeByPath, primaryHost: primaryHost, localHostLabel: localHostLabel) {
                 out.append(item)
             }
         }
@@ -964,7 +944,6 @@ enum PaletteBuilder {
             sshHosts: sshHosts,
             primaryHost: primaryHost,
             localHostLabel: localHostLabel,
-            knownHosts: knownHosts,
             rawTrees: visibleTrees,
             rawTabs: visibleTabs,
             puckByPath: puckByPath,
@@ -1022,7 +1001,6 @@ enum PaletteBuilder {
         tree: [String: Any]?,
         primaryHost: String,
         localHostLabel: String,
-        knownHosts: Set<String>,
         tabsByWs: [String: [[String: Any]]]
     ) -> PaletteItem? {
         let name = (puck?["name"] as? String) ?? (tree?["name"] as? String) ?? ""
@@ -1042,7 +1020,7 @@ enum PaletteBuilder {
         let branch = (puck?["branch"] as? String) ?? (tree?["branch"] as? String) ?? ""
         let goal = (puck?["goal"] as? String) ?? (tree?["goal"] as? String) ?? ""
         let why = (puck?["why"] as? String) ?? (tree?["why"] as? String) ?? ""
-        let wsHost = workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost, knownHosts: knownHosts)
+        let wsHost = workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost)
         let hostShown = wsHost.map { isLocalHost($0) ? localHostLabel : $0 }
 
         let mrRef = mr?["ref"] as? String
@@ -1164,8 +1142,7 @@ enum PaletteBuilder {
         puckByPath: [String: [String: Any]],
         treeByPath: [String: [String: Any]],
         primaryHost: String,
-        localHostLabel: String,
-        knownHosts: Set<String>
+        localHostLabel: String
     ) -> PaletteItem? {
         guard let key = tab["key"] as? String, !key.isEmpty else { return nil }
         let name = (tab["name"] as? String) ?? "Session"
@@ -1211,7 +1188,7 @@ enum PaletteBuilder {
         if !branch.isEmpty { facts.append(PaletteFact("Branch", branch)) }
         let wsHost: String? = ws.hasPrefix("@")
             ? nonEmpty(String(ws.dropFirst()))
-            : workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost, knownHosts: knownHosts)
+            : workspaceHost(puck: puck, tree: tree, primaryHost: primaryHost)
         if let wsHost {
             facts.append(PaletteFact("Host", isLocalHost(wsHost) ? localHostLabel : wsHost))
         }
@@ -1306,7 +1283,6 @@ enum PaletteBuilder {
         sshHosts: [String],
         primaryHost: String,
         localHostLabel: String,
-        knownHosts: Set<String>,
         rawTrees: [[String: Any]],
         rawTabs: [[String: Any]],
         puckByPath: [String: [String: Any]],
@@ -1323,7 +1299,7 @@ enum PaletteBuilder {
         for t in rawTrees {
             let path = (t["path"] as? String) ?? ""
             let puck = path.isEmpty ? nil : puckByPath[path]
-            if let th = workspaceHost(puck: puck, tree: t, primaryHost: primaryHost, knownHosts: knownHosts) {
+            if let th = workspaceHost(puck: puck, tree: t, primaryHost: primaryHost) {
                 wsCounts[hostNorm(th), default: 0] += 1
             }
         }
@@ -1341,7 +1317,7 @@ enum PaletteBuilder {
                     hostHomeTabs.insert(tagNorm)
                     tabCounts[tagNorm, default: 0] += 1
                 }
-            } else if let th = workspaceHost(puck: puckByPath[tw], tree: treeByPath[tw], primaryHost: primaryHost, knownHosts: knownHosts) {
+            } else if let th = workspaceHost(puck: puckByPath[tw], tree: treeByPath[tw], primaryHost: primaryHost) {
                 tabCounts[hostNorm(th), default: 0] += 1
             }
         }

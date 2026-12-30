@@ -256,7 +256,7 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
             ["name": "metrics-tree", "path": "/w/metrics/tree", "project": "acme/metrics", "branch": "main", "main": true, "host": "gpu-box"],
             ["name": "auto-tree", "path": "/w/auto/main", "project": "acme/auto", "branch": "main", "main": true, "host": "devbox",
              "cfg": ["name": "Auto"]],
-            ["name": "dir-tree", "path": "/w/notes/sub", "project": "", "branch": "", "host": "local"],
+            ["name": "dir-tree", "path": "/w/notes/sub", "project": "", "branch": "", "host": "local", "_runHost": "local"],
             ["name": "loose-tree", "path": "/w/loose/tree", "project": "other/loose", "branch": "main", "host": "devbox"],
         ],
     ]
@@ -676,7 +676,7 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
         ["name": "srv-puck", "path": "/w/srv/puck", "repo": "acme/srv", "branch": "feat", "state": "working",
          "host": "devbox-01", "_runHost": "devbox"],
         ["name": "legacy-explicit", "path": "/w/gpu/legacy", "repo": "acme/gpu", "branch": "exp", "state": "working",
-         "host": "gpu-box"],
+         "host": "gpu-box", "nativeHost": false],
     ]
     let dualTermSnap: [String: Any] = [
         "curWs": "/w/mac/only-a",
@@ -781,7 +781,7 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
         termSnap: ["tabs": [
             ["key": "ss-1", "name": "srv shell", "ws": "/w/srv/solo", "wsName": "srv-solo", "used": 300],
         ]],
-        sshHosts: ["devbox"],
+        sshHosts: ["devbox", "devbox-01"],
         primaryHost: "devbox",
         localHostLabel: "Studio Mac",
         savedProjects: [],
@@ -790,9 +790,11 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
         settingsMac: [],
         settingsGl: []
     )
-    check("palette unmerged server: OS hostname different from SSH alias stays counted on primary host",
+    check("palette unmerged server: OS hostname different from SSH alias stays counted on primary host even when it matches another sshHost",
           factIn(unmergedSrvItems, "host:@devbox", "Workspaces") == "1"
           && factIn(unmergedSrvItems, "host:@devbox", "Tabs") == "1 open"
+          && factIn(unmergedSrvItems, "host:@devbox-01", "Workspaces") == "0"
+          && factIn(unmergedSrvItems, "host:@devbox-01", "Tabs") == "0 open"
           && factIn(unmergedSrvItems, "ws:/w/srv/solo", "Host") == "devbox"
           && factIn(unmergedSrvItems, "tab:ss-1", "Host") == "devbox")
 
@@ -838,7 +840,9 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
         settingsGl: []
     )
     check("palette non-native rows: ignore reporter _runHost in favor of native counterpart or explicit foreign host, and skip hostless non-native counts",
-          factIn(nnItems, "ws:/w/mac/from-tree", "Host") == "Studio Mac"
+          nnItems.contains { $0.id == "ws:/w/other/mystery" }
+          && nnItems.contains { $0.id == "tab:nn-mystery" }
+          && factIn(nnItems, "ws:/w/mac/from-tree", "Host") == "Studio Mac"
           && factIn(nnItems, "tab:nn-mac", "Host") == "Studio Mac"
           && factIn(nnItems, "ws:/w/gpu/exp", "Host") == "gpu-box"
           && factIn(nnItems, "tab:nn-gpu", "Host") == "gpu-box"
@@ -850,4 +854,52 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && factIn(nnItems, "host:@gpu-box", "Tabs") == "1 open"
           && factIn(nnItems, "host:@devbox", "Workspaces") == "0"
           && factIn(nnItems, "host:@devbox", "Tabs") == "0 open")
+
+    // 15. Native precedence edge cases:
+    // - Conflicting native `_runHost`: live native tree beats stale native puck (matches App.swift:rebuildWorkspaceHostIndex).
+    // - Unmerged native counterpart (no `_runHost`) paired with a non-native row (either orientation): native `primaryHost` wins.
+    let precItems = PaletteBuilder.buildItems(
+        pucks: [
+            ["name": "moved-ws", "path": "/w/shared/moved", "repo": "acme/x", "branch": "feat", "state": "working",
+             "host": "devbox-01", "_runHost": "devbox"],
+            ["name": "unmerged-tree-ws", "path": "/w/srv/unmerged-tree", "repo": "acme/srv", "branch": "a", "state": "working",
+             "host": "devbox-01", "_runHost": "local", "nativeHost": false],
+            ["name": "unmerged-puck-ws", "path": "/w/srv/unmerged-puck", "repo": "acme/srv", "branch": "b", "state": "working",
+             "host": "devbox-01"],
+        ],
+        treesObj: ["trees": [
+            ["name": "moved-ws", "path": "/w/shared/moved", "project": "acme/x", "branch": "feat", "_runHost": "local"],
+            ["name": "unmerged-tree-ws", "path": "/w/srv/unmerged-tree", "project": "acme/srv", "branch": "a"],
+            ["name": "unmerged-puck-ws", "path": "/w/srv/unmerged-puck", "project": "acme/srv", "branch": "b",
+             "host": "gpu-box", "_runHost": "local", "nativeHost": false],
+        ]],
+        termSnap: ["tabs": [
+            ["key": "pr-moved", "name": "moved tab", "ws": "/w/shared/moved", "wsName": "moved-ws", "used": 300],
+            ["key": "pr-utree", "name": "utree tab", "ws": "/w/srv/unmerged-tree", "wsName": "unmerged-tree-ws", "used": 250],
+            ["key": "pr-upuck", "name": "upuck tab", "ws": "/w/srv/unmerged-puck", "wsName": "unmerged-puck-ws", "used": 200],
+        ]],
+        sshHosts: ["devbox", "devbox-01", "gpu-box"],
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        savedProjects: [],
+        forwardedPorts: [],
+        currentFloor: "center",
+        settingsMac: [],
+        settingsGl: []
+    )
+    check("palette native precedence: live native tree beats stale native puck, and unmerged native rows beat non-native counterparts in both orientations",
+          factIn(precItems, "ws:/w/shared/moved", "Host") == "Studio Mac"
+          && factIn(precItems, "tab:pr-moved", "Host") == "Studio Mac"
+          && factIn(precItems, "ws:/w/srv/unmerged-tree", "Host") == "devbox"
+          && factIn(precItems, "tab:pr-utree", "Host") == "devbox"
+          && factIn(precItems, "ws:/w/srv/unmerged-puck", "Host") == "devbox"
+          && factIn(precItems, "tab:pr-upuck", "Host") == "devbox"
+          && factIn(precItems, "host:@local", "Workspaces") == "1"
+          && factIn(precItems, "host:@local", "Tabs") == "1 open"
+          && factIn(precItems, "host:@devbox", "Workspaces") == "2"
+          && factIn(precItems, "host:@devbox", "Tabs") == "2 open"
+          && factIn(precItems, "host:@devbox-01", "Workspaces") == "0"
+          && factIn(precItems, "host:@devbox-01", "Tabs") == "0 open"
+          && factIn(precItems, "host:@gpu-box", "Workspaces") == "0"
+          && factIn(precItems, "host:@gpu-box", "Tabs") == "0 open")
 }
