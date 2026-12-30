@@ -1072,6 +1072,7 @@ def mr_reusable(mr, forge=None):
 _BRANCH_MISS: Any = object()
 BY_BRANCH_FOUND_TTL = 86400  # ... and a PR it found: the branch's next PR is in the open listing, which wins
 BY_BRANCH_CACHE_TTL = 300  # seconds to reuse by_branch() results (including None misses) while HEAD is unchanged
+NOT_FOUND_CACHE_TTL = 6 * 3600  # seconds to avoid repeating expected 404 lookups (e.g. non-existent GitLab issue refs)
 
 
 class MrCache(_forge.MrCache):
@@ -1088,6 +1089,54 @@ class MrCache(_forge.MrCache):
         self.branch_written: dict[str, Any] = {}
         self.branch_deleted: set[str] = set()
         self.branch_hits = self.branch_misses = 0
+        nf = raw.get("not_found") if isinstance(raw, dict) else None
+        self.nf_entries: dict[str, float] = self._parse_not_found(nf)
+        self.nf_seen: set[str] = set()
+        self.nf_written: dict[str, float] = {}
+        self.nf_deleted: set[str] = set()
+
+    @staticmethod
+    def _parse_not_found(raw: Any) -> dict[str, float]:
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: float(v) for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool)
+        }
+
+    def is_not_found(self, key: str) -> bool:
+        with self.lock:
+            if self.force:
+                return False
+            self.nf_seen.add(key)
+            at = self.nf_entries.get(key)
+            return at is not None and 0 <= time.time() - at <= NOT_FOUND_CACHE_TTL
+
+    def put_not_found(self, key: str) -> None:
+        with self.lock:
+            now = time.time()
+            self.nf_seen.add(key)
+            self.nf_entries[key] = now
+            self.nf_written[key] = now
+            self.nf_deleted.discard(key)
+
+    def clear_not_found(self, key: str) -> None:
+        with self.lock:
+            self.nf_entries.pop(key, None)
+            self.nf_written.pop(key, None)
+            self.nf_seen.discard(key)
+            self.nf_deleted.add(key)
+
+    def _merge_disk_not_found(
+        self, disk: Any, snap_written: dict[str, float], snap_deleted: set[str],
+    ) -> dict[str, float]:
+        raw = disk.get("not_found") if isinstance(disk, dict) else None
+        merged = self._parse_not_found(raw)
+        for k in snap_deleted:
+            merged.pop(k, None)
+        merged.update(snap_written)
+        now = time.time()
+        return {k: v for k, v in merged.items() if 0 <= now - v <= NOT_FOUND_CACHE_TTL}
 
     @staticmethod
     def branch_key(forge, project, branch):
@@ -1143,6 +1192,8 @@ class MrCache(_forge.MrCache):
             snap_written, snap_deleted = dict(self.written), set(self.deleted)
             snap_b_entries, snap_b_seen = dict(self.branch_entries), set(self.branch_seen)
             snap_b_written, snap_b_deleted = dict(self.branch_written), set(self.branch_deleted)
+            snap_nf_entries, snap_nf_seen = dict(self.nf_entries), set(self.nf_seen)
+            snap_nf_written, snap_nf_deleted = dict(self.nf_written), set(self.nf_deleted)
             scans = self.scans
         with contextlib.suppress(OSError):
             self.state.mkdir(parents=True, exist_ok=True)
@@ -1162,10 +1213,20 @@ class MrCache(_forge.MrCache):
                         if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
                         and self._branch_live(e, now)
                     }
+                    keep_nf = {
+                        k: v for k, v in snap_nf_entries.items()
+                        if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
+                        and 0 <= now - v <= NOT_FOUND_CACHE_TTL
+                    }
                     out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
+                    if keep_nf:
+                        out["not_found"] = keep_nf
                 else:
                     out = self._merge_disk(snap_written, snap_deleted, scans)
                     out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
+                    merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
+                    if merged_nf:
+                        out["not_found"] = merged_nf
                 tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                 try:
                     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1205,6 +1266,14 @@ def gh_open_prs_with(project, number):
 
 def gh_branch_prs(project, branches, *, head_repo=""):
     return _forge.gh_branch_prs(project, branches, head_repo=head_repo, gl=_SELF)
+
+
+def gl_live(project, numbers):
+    return _forge.gl_live(project, numbers, gl=_SELF)
+
+
+def gl_branch_mrs(project, branches):
+    return _forge.gl_branch_mrs(project, branches, gl=_SELF)
 
 
 def branch_cache_key(branch, head_repo=""):
@@ -3387,6 +3456,7 @@ def mr_summary(r, mr):
         "source_branch": mr.get("source_branch"), "target_branch": mr.get("target_branch"), "labels": mr.get("labels", []),
         "description": (mr.get("description") or "")[:2000],  # Basement ⌘J matches on it; ponytail: first 2000 chars
         "milestone": (mr.get("milestone") or {}).get("title"), "approved_by": mr.get("_approved_by", []),
+        "can_approve": bool(mr.get("_can_approve", True)),
         "pipeline_url": (mr.get("head_pipeline") or {}).get("web_url"),
         "sha": mr.get("sha"), "reviewed_sha": mr.get("_reviewed_sha"),  # the review prompt's {sha} and {last_review_sha}
         "reviewed_base": mr.get("_reviewed_base"),  # and {last_review_base}: GitLab's only, a GitHub review carries none
@@ -3452,33 +3522,51 @@ class RowScanner:
             if head_repo := _row_head_repo(r):
                 return self.closes_by_fork.get((r["project"], head_repo.lower(), issue))
             return self.closes.get((r["project"], issue))
+        nf_key = f"gitlab:{r['project']}:issue#{issue}"
+        if self.cache is not None and hasattr(self.cache, "is_not_found") and self.cache.is_not_found(nf_key):
+            return None
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
-        except RuntimeError:  # no such issue (or not visible): fall back to the branch
+        except RuntimeError as e:  # no such issue (or not visible): fall back to the branch
+            if getattr(e, "_gl_class", None) == "not_found":
+                if self.cache is not None and hasattr(self.cache, "put_not_found"):
+                    self.cache.put_not_found(nf_key)
             return None
+        if self.cache is not None and hasattr(self.cache, "clear_not_found"):
+            self.cache.clear_not_found(nf_key)
         return hits[0]["iid"] if hits else None
 
     def look_up_branches(self, rows):
-        """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
-        want: dict[tuple[str, str], set[str]] = {}
+        """Ask GitHub/GitLab once per repo, not once per branch, for the PRs/MRs of branches by_branch() has no answer for."""
+        want_gh: dict[tuple[str, str], set[str]] = {}
+        want_gl: dict[str, set[str]] = {}
         for r in rows:
-            if r["forge"] != "github" or r["linked_mr"]:
+            if r["linked_mr"]:
                 continue
             head_repo = _row_head_repo(r)
             branch = lookup_branch(r)[0]
             for b in dict.fromkeys((r["branch"], branch)):
-                if b and self._open_for(r, b, head_repo) is None and \
-                        self.cache.get_branch("github", r["project"], branch_cache_key(b, head_repo), _local_head_sha(r)) is _BRANCH_MISS:
-                    want.setdefault((r["project"], head_repo.lower()), set()).add(b)
-        for (project, hr), branches in want.items():
+                if not b or self._open_for(r, b, head_repo) is not None:
+                    continue
+                if self.cache.get_branch(r["forge"], r["project"], branch_cache_key(b, head_repo), _local_head_sha(r)) is not _BRANCH_MISS:
+                    continue
+                if r["forge"] == "github":
+                    want_gh.setdefault((r["project"], head_repo.lower()), set()).add(b)
+                elif r["forge"] == "gitlab":
+                    want_gl.setdefault(r["project"], set()).add(b)
+        for (project, hr), branches in want_gh.items():
             if len(branches) > 1:
                 found = gh_branch_prs(project, branches, head_repo=hr)
-                self.looked_up |= {(project, hr, b): n for b, n in found.items()}
+                self.looked_up |= {("github", project, hr, b): n for b, n in found.items()}
+        for project, branches in want_gl.items():
+            if len(branches) > 1:
+                found = gl_branch_mrs(project, branches)
+                self.looked_up |= {("gitlab", project, "", b): n for b, n in found.items()}
 
     def _by_branch_forge(self, r, branch, head_repo=""):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
-            key = (r["project"], head_repo.lower(), branch)
+            key = ("github", r["project"], head_repo.lower(), branch)
             if key in self.looked_up:
                 return self.looked_up[key]
             if head_repo:
@@ -3488,6 +3576,9 @@ class RowScanner:
                 return _BRANCH_TRUNCATED if truncated else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
+        key = ("gitlab", r["project"], "", branch)
+        if key in self.looked_up:
+            return self.looked_up[key]
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
@@ -3960,6 +4051,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     with diag.span("scan_phase", name="renew", one=only is not None):
         _forge.gh_renew(mr_cache, listed, gl=_SELF)
+        _forge.gl_renew(mr_cache, listed, gl=_SELF)
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows, prefetched=prefetched)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, scanned_pairs)  # a partial listing cannot prune other edges
