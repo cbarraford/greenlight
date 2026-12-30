@@ -799,6 +799,30 @@ def test_current_mr_state_catches_parent_merge_during_non_cascade_stacked_step(h
         assert orchestrate.current_mr_state(r) != orchestrate.scanned_mr_state(r)
 
 
+def test_current_mr_state_preserves_base_mr_at_merge_step(home, monkeypatch):
+    auto(monkeypatch)
+    k = stacks.key("github", "octo/app", 5)
+    stacks.update(lambda d: d["edges"].__setitem__(k, edge()))
+    mergeable = mr(iid=5, target_branch="parent", _base_mr=4)
+    nxt = greenlight.evaluate(ws(), mergeable, None)
+    assert nxt["step"] == "merge" and nxt["owner"] == "dependency" and "waiting on #4" in nxt["action"]
+    r = {"id": "c", "name": "child", "path": "/nonexistent/child", "branch": "child", "project": "octo/app", "forge": "github",
+         "goal": "Merge #5: child", "comment": "", "linked_mr": 5, "agent": {"state": "none"},
+         "next": nxt, "_base_next": dict(nxt), "mr": greenlight.mr_summary(ws(), mergeable)}
+    live_mergeable = mr(iid=5, target_branch="parent")  # raw mr_details omits _base_mr
+    with mock.patch.object(greenlight, "mr_details", return_value=live_mergeable), \
+            mock.patch.object(greenlight, "mr_state", return_value={"state": "opened", "target": "main"}):
+        assert orchestrate.current_mr_state(r) == orchestrate.scanned_mr_state(r)
+    with mock.patch.object(greenlight, "mr_details", return_value=live_mergeable), \
+            mock.patch.object(greenlight, "branch_exists", return_value=False), \
+            mock.patch.object(greenlight, "mr_state", return_value={"state": "merged", "target": "main", "sha": "p4"}):
+        assert orchestrate.current_mr_state(r) != orchestrate.scanned_mr_state(r)
+    with mock.patch.object(greenlight, "mr_details", return_value=live_mergeable), \
+            mock.patch.object(greenlight, "branch_exists", return_value=False), \
+            mock.patch.object(greenlight, "mr_state", return_value={"state": "closed", "target": "main"}):
+        assert orchestrate.current_mr_state(r) != orchestrate.scanned_mr_state(r)
+
+
 def test_current_mr_state_matches_scan_on_gitlab_without_default_branch(home, monkeypatch):
     auto(monkeypatch)
     k = stacks.key("gitlab", "grp/app", 5)
