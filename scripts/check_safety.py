@@ -346,7 +346,7 @@ def check_css_ring_outline(root: Path = ROOT) -> list[str]:
     """Fail when CSS passes --ds-ring / --ring (a box-shadow value) to outline/border."""
     errs: list[str] = []
     root = Path(root)
-    bad = re.compile(r"\b(?:outline|border)(?:-[a-z]+)?\s*:[^;{}]*var\(\s*--(?:ds-)?ring(?:\s*,|\s*\))", re.S)
+    bad = re.compile(r"\b(?:outline|border)(?:-[a-z]+)*\s*:[^;{}]*var\(\s*--(?:ds-)?ring(?:\s*,|\s*\))", re.S)
     targets = [
         *sorted((root / "app").glob("*.html")),
         root / "app" / "diff.js",

@@ -194,6 +194,26 @@ test("polish-9: Answer sheet traps Tab/Alt+Tab, preserves IME Tab, and restores 
     await page.keyboard.press("Escape");
     assert.equal(await page.$(".sheetbg .sheet"), null);
     assert.equal(await page.evaluate(() => document.activeElement?.id), listBtnId, "Escape from List Answer sheet should restore focus to List row button");
+
+    // Full send row Answer (#fsans-...) and banner Answer… (#fsf-answer) -> Escape restores trigger focus
+    const fsSnap = makeSnap();
+    fsSnap.pucks[0].full_send = true;
+    fsSnap.pucks[0].full_send_since = fsSnap.ts - 600;
+    await page.evaluate(s => { window.mc.update(s); window.mc.paletteAction("view", "fullsend"); }, fsSnap);
+    const fsBtnSel = '.fsrow[data-fs="auth-login"] button[id^="fsans-"]';
+    await page.waitForSelector(fsBtnSel);
+    const fsBtnId = await page.getAttribute(fsBtnSel, "id");
+    await page.click(fsBtnSel);
+    await page.waitForSelector(".sheetbg .sheet[role=dialog]");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$(".sheetbg .sheet"), null);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), fsBtnId, "Escape from Full send row Answer sheet should restore focus to #fsans-...");
+    await page.waitForSelector("#fsf-answer");
+    await page.click("#fsf-answer");
+    await page.waitForSelector(".sheetbg .sheet[role=dialog]");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.$(".sheetbg .sheet"), null);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "fsf-answer", "Escape from Full send banner Answer sheet should restore focus to #fsf-answer");
     assert.deepEqual(page._errs, []);
   } finally { await page.close(); }
 });
@@ -258,13 +278,16 @@ test("polish-9: Open Projects (#pp) traps Tab/Alt+Tab, preserves IME Tab, recove
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close #pp");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "bar-dq", "Escape on #pp should restore focus to replaced #bar-dq");
 
-    // Stacked #pp over open #dq: #pp owns focus and Tab/Shift+Tab/Alt+Tab; Escape returns focus to #dq
+    // Stacked #pp over open #dq: #pp owns focus and Tab/Shift+Tab/Alt+Tab, disarm timer cannot steal focus, Escape returns focus to #dq
     await page.evaluate(d => window.mc.decisions(d), DECISIONS);
     await page.click("#bar-dq");
     await page.waitForSelector("#dq[role=dialog]");
     await page.evaluate(ps => window.mc.pickProjects(ps, null, false), projects);
     await page.waitForSelector("#pp:not([hidden]) form[role=dialog]");
     assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), "#pp stacked over #dq must keep initial focus inside #pp");
+    // Simulate armed #dq disarm timer firing while #pp is open on top: dqDisarm() -> dqFocus() must NOT steal focus
+    await page.evaluate(() => { ui.dq.armed = { key: "p-1", i: 0, target: "t" }; dqDisarm(); });
+    assert.ok(await page.evaluate(() => document.querySelector("#pp form").contains(document.activeElement)), "dqDisarm() while #pp is stacked over #dq must not steal focus behind #pp");
     await assertFocusStaysInside(page, "#pp form", 6, "Stacked #pp over #dq");
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.getElementById("pp").hidden), true, "Escape should close top #pp first");
@@ -295,6 +318,21 @@ test("polish-8: real keyboard Tab reveals visible :focus-visible rings on .wtabs
     await dash.waitForSelector("#main .gldiff .seg button[aria-checked=true]");
     await tabToAndCheckFocusRing(dash, "#main .gldiff .seg button[aria-checked=true]", "dashboard .gldiff active seg");
     await tabToAndCheckFocusRing(dash, "#main .gldiff input[type=checkbox]", "dashboard .gldiff checkbox");
+    // Click a diff line to open a diff-note textarea, Shift+Tab off and real Tab back to verify :focus-visible ring + accent border
+    await dash.click("#main .gldiff .dl[data-at]");
+    await dash.waitForSelector("#main .gldiff .dn textarea");
+    await dash.keyboard.press(TAB_KEY === "Alt+Tab" ? "Shift+Alt+Tab" : "Shift+Tab");
+    await tabToAndCheckFocusRing(dash, "#main .gldiff .dn textarea", "dashboard .gldiff .dn textarea");
+    const borderCheck = await dash.evaluate(() => {
+      const ta = document.querySelector("#main .gldiff .dn textarea");
+      const probe = document.createElement("span");
+      probe.style.color = "var(--ds-accent-ring)";
+      document.body.append(probe);
+      const want = getComputedStyle(probe).color;
+      probe.remove();
+      return { got: getComputedStyle(ta).borderTopColor, want };
+    });
+    assert.equal(borderCheck.got, borderCheck.want, `dashboard .gldiff .dn textarea:focus-visible border must use --ds-accent-ring: ${JSON.stringify(borderCheck)}`);
     assert.deepEqual(dash._errs, []);
   } finally { await dash.close(); }
 
@@ -304,6 +342,10 @@ test("polish-8: real keyboard Tab reveals visible :focus-visible rings on .wtabs
     await term.waitForSelector("#dlg:not([hidden]) .gldiff .seg button[aria-checked=true]");
     await tabToAndCheckFocusRing(term, "#dlg .gldiff .seg button[aria-checked=true]", "terminal .gldiff active seg");
     await tabToAndCheckFocusRing(term, "#dlg .gldiff input[type=checkbox]", "terminal .gldiff checkbox");
+    await term.click("#dlg .gldiff .dl[data-at]");
+    await term.waitForSelector("#dlg .gldiff .dn textarea");
+    await term.keyboard.press(TAB_KEY === "Alt+Tab" ? "Shift+Alt+Tab" : "Shift+Tab");
+    await tabToAndCheckFocusRing(term, "#dlg .gldiff .dn textarea", "terminal .gldiff .dn textarea");
     assert.deepEqual(term._errs, []);
   } finally { await term.close(); }
 });

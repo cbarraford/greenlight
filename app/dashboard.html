@@ -1938,7 +1938,6 @@ const GLDiff = (() => {
 .gldiff .seg button{border:0;background:none;color:var(--ds-fg-muted);font:var(--ds-type-label);padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-xs);cursor:pointer}
 .gldiff .seg button[aria-checked=true]{background:var(--ds-bg-raised);color:var(--ds-fg-default);box-shadow:var(--ds-elevation-1)}
 .gldiff button:focus-visible,.gldiff input:focus-visible{outline:2px solid var(--ds-accent-ring);outline-offset:1px;box-shadow:none}
-.gldiff textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)}
 .gldiff .seg button[aria-checked=true]:focus-visible{box-shadow:var(--ds-elevation-1)}
 @media (prefers-contrast: more){.gldiff button:focus-visible,.gldiff input:focus-visible{outline-width:3px}}
 .gldiff .dvw{font:var(--ds-type-label);color:var(--ds-fg-muted);font-variant-numeric:tabular-nums;padding:var(--ds-space-2) var(--ds-space-8);border-radius:var(--ds-radius-full);background:var(--ds-element-rest)}
@@ -1970,6 +1969,7 @@ const GLDiff = (() => {
 .gldiff .dn{display:flex;gap:var(--ds-space-8);align-items:flex-start;margin:var(--ds-space-4) var(--ds-space-12) var(--ds-space-4) 52px;padding:var(--ds-space-8);border-radius:var(--ds-radius-md);background:var(--ds-bg-raised);box-shadow:var(--ds-elevation-1);font:var(--ds-type-body-copy)}
 .gldiff .dn>div{flex:1;display:grid;gap:var(--ds-space-4)} .gldiff .dn .lb{color:var(--ds-fg-muted);font:var(--ds-type-label)}
 .gldiff .dn textarea{flex:1;resize:vertical;font:var(--ds-type-body-copy);color:var(--ds-fg-default);background:var(--ds-bg-surface);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-sm);padding:var(--ds-space-4) var(--ds-space-8)}
+.gldiff textarea:focus-visible,.gldiff .dn textarea:focus-visible{outline:none;border-color:var(--ds-accent-ring);box-shadow:var(--ds-ring)}
 .gldiff .dn button.lite{color:var(--ds-diff-remove-fg)}
 .gldiff.page{border-radius:var(--ds-radius-md);overflow:hidden;background:var(--ds-bg-surface);box-shadow:inset 0 0 0 1px var(--ds-border-subtle);height:min(720px,calc(100vh - 220px));min-height:360px}
 @media (max-width:720px){.gldiff .dfb nav{display:none}}`;
@@ -7393,8 +7393,9 @@ function batchReview(st, qs, busy){
         h("button", {type: "button", class: "btn sm", id: `arev-${i}`, disabled: busy, onclick: () => { b.step = i; bNext() }}, ok ? "Change" : "Answer")) })));
 }
 const MODAL_FOCUSABLE = "button:not([disabled]), [href], input:not([disabled]):not([type='hidden']), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
+const isTrapTab = e => e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e);
 function trapTab(e, box){
-  if (e.key !== "Tab" || e.metaKey || e.ctrlKey || imeKey(e) || !box) return false;
+  if (!isTrapTab(e) || !box) return false;
   const fs = [...box.querySelectorAll(MODAL_FOCUSABLE)].filter(x => x.tabIndex >= 0 && x.getClientRects().length > 0 && getComputedStyle(x).visibility !== "hidden");
   e.preventDefault(); e.stopPropagation();
   if (!fs.length) { box.focus(); return true }
@@ -7405,7 +7406,7 @@ function trapTab(e, box){
 /* the sheet's keys, on the sheet itself (never the window): digits pick (a one-question picker or a reply sends at once, as a
    click does), ←/→ move between questions, ⌘↵ sends them all, J goes to the next agent that needs you */
 function answerKeys(e){
-  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e)) { trapTab(e, e.currentTarget); return }
+  if (isTrapTab(e)) { trapTab(e, e.currentTarget); return }
   const p = answeringPuck(); if (!p || e.altKey) return;
   const st = askOf(p) || {}, qs = !st.loading && asking(p) && !trustSheet(p) && !pingAsks(p) ? batchQs(st) : null, b = qs && bState(st);  // never a stale picker under a trust prompt
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { if (qs) { e.preventDefault(); bSend(p, st, qs) } return }
@@ -10409,7 +10410,7 @@ function dqToggle(force, trigger = null){
   const now = Date.now(); if (now - ui.dq.t < 300) return; ui.dq.t = now;  // the menu's ⌘⇧U and the page's are one press
   if (force || !ui.dq.open) dqOpen(trigger); else dqClose(true);
 }
-function dqFocus(){ const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
+function dqFocus(){ if (ui.out || OverlayStack.has("pp")) return; const el = document.querySelector("#dq .dqsel") || document.getElementById("dq"); if (el) el.focus({preventScroll: false}) }
 function dqMove(d){
   const items = dqItems(); if (!items.length) return;
   dqCur(items); const i = Math.max(0, Math.min(items.length - 1, ui.dq.idx + d));
@@ -10582,7 +10583,7 @@ function dqKeys(e){
   if (ui.out || OverlayStack.has("pp")) return;  // All output or Open Projects on top covers the queue
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "u") { e.preventDefault(); e.stopImmediatePropagation(); post({cmd: "queue"}); dqToggle(); return }
   if (!ui.dq.open) return;
-  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e)) { e.stopImmediatePropagation(); trapTab(e, document.getElementById("dq")); return }
+  if (isTrapTab(e)) { e.stopImmediatePropagation(); trapTab(e, document.getElementById("dq")); return }
   const t = e.target, items = dqItems(), it = dqCur(items);
   if (t && t.id === "dq-reply") {  // typing: only Enter and Escape are the queue's
     if (e.key === "Enter" && !e.shiftKey && !imeKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); if (it && it.reply && !e.repeat) dqSend(it, t.value) }
@@ -10627,7 +10628,7 @@ function pickProjects(list, only, here = true){
   const f = h("form", {class: "big nw", role: "dialog", "aria-modal": "true", "aria-label": "Open projects"}, dh, pk.body, btns);
   f.onsubmit = e => { e.preventDefault(); post({cmd: pk.isInPlace() ? "project" : "window", only: pk.selected()}); end() };
   f.onkeydown = e => {
-    if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e)) { trapTab(e, f); return }
+    if (isTrapTab(e)) { trapTab(e, f); return }
     if (e.key !== "Escape") e.stopPropagation();
   };
   d.replaceChildren(f); d.hidden = false; pk.syncMode(yes);
@@ -11307,7 +11308,7 @@ document.addEventListener("keydown", e => {
   if (e.metaKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); post({cmd: "toggleChat"}); return }  // if the menu's ⌘⇧C doesn't reach us
   if (ui.out) { if (e.key === "Escape") closeOut(true); return }  // All output covers everything: its keys are its own
   if (centerKeys(e)) return;  // j/k, b a g, ?: never while typing or in a dialog (⌘N stays the menu's New Window)
-  if (e.key === "Tab" && !e.metaKey && !e.ctrlKey && !imeKey(e)) {
+  if (isTrapTab(e)) {
     const ppForm = document.querySelector("#pp:not([hidden]) form[role=dialog]");
     if (ppForm) { trapTab(e, ppForm); return }
     if (ui.stats && !ui.dq.open && !document.querySelector(".kdlg,.vzoom")) { statsTrap(e); return }

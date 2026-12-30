@@ -543,15 +543,17 @@ with tempfile.TemporaryDirectory() as td:
     (root / "app" / "diff.js").write_text(
         ".gldiff button:focus-visible{\n  outline:\n    2px solid var(--ds-ring, #fff)\n}\n"
         ".gldiff input:focus-visible{border-color:var(--ds-ring)}\n"
+        ".gldiff a:focus-visible{border-top-color:var(--ds-ring);border-inline-start:2px solid var(--ring)}\n"
     )
     (root / "app" / "dashboard.html").write_text(
         '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'self\'">'
         "<style>.x:focus-visible{outline:2px solid var(--ring)}.ok:focus-visible{box-shadow:var(--ds-ring);outline:2px solid var(--ds-accent-ring)}</style>\n"
     )
     ring_errs = check_safety.check_css_ring_outline(root)
-    assert len(ring_errs) == 3, ring_errs
+    assert len(ring_errs) == 5, ring_errs
     assert any("diff.js:2:" in e for e in ring_errs), ring_errs
     assert any("diff.js:5:" in e for e in ring_errs), ring_errs
+    assert sum("diff.js:6:" in e for e in ring_errs) == 2, ring_errs
     assert any("dashboard.html:1:" in e for e in ring_errs), ring_errs
 assert check_safety.check_css_ring_outline(ROOT) == []
 
