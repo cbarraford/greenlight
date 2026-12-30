@@ -305,7 +305,7 @@ def test_numeric_and_unhashable_tool_ids_mask_attachments_safely(tmp_path):
     assert norm.more({"e": "step", "id": ["s"]}, shell=123)["id"] == '["s"]'
 
 
-def test_codex_structured_error_preserves_fallback_across_events_and_auto(gl_home, tmp_path, monkeypatch):
+def test_codex_structured_error_preserves_fallback_across_events_and_auto(signed_in_agents, gl_home, tmp_path, monkeypatch):
     # Error with code followed by plain turn.failed keeps the code in norm.error
     n = Norm()
     n.codex({"type": "error", "message": {"message": "Try again later.", "code": "insufficient_quota"}})
