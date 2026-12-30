@@ -1276,5 +1276,198 @@ const { launchBrowser, ENGINE, chromium, browserPath } = require("./js_harness.c
     columns: ["WS", "State"], rows: [["api", "ok"]], observed_at: new Date().toISOString() }));
   assert.match(await p.textContent("#s .foot"), /^Observed \d\d:\d\d$/, "table uses HH:mm for same-day observed_at");
 
+  // polish regressions: Phosphor past-card WCAG AA contrast, narrow h1 + 5-col table containment, web link --ds-ring focus
+  {
+    const qp = await b.newPage({ viewport: { width: 440, height: 420 } });
+    await qp.goto("file://" + require("path").join(__dirname, "../app/stage.html"));
+    const contrast = (fg, bg) => {
+      const rgb = s => s.match(/\d+/g).slice(0, 3).map(Number);
+      const lum = c => {
+        const [r, g, bl] = rgb(c).map(v => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+      };
+      const l1 = Math.max(lum(fg), lum(bg)), l2 = Math.min(lum(fg), lum(bg));
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+    for (const scheme of ["light", "dark"]) {
+      for (const theme of [null, "phosphor"]) {
+        await qp.emulateMedia({ colorScheme: scheme });
+        await qp.evaluate(th => {
+          document.documentElement.dataset.look = "phosphor";
+          if (th) document.documentElement.dataset.theme = th;
+          else delete document.documentElement.dataset.theme;
+          stage.text({ lead: "Earlier turn.", md: "Waiting on CI.\n\n> secondary note" });
+          stage.text({ lead: "Current turn.", md: "Done." });
+        }, theme);
+        await qp.click("#hist [data-go=back]");
+        const past = await qp.evaluate(() => ({
+          isPast: document.body.classList.contains("past"),
+          leadText: document.querySelector("#s .lead")?.textContent,
+          beforeContent: getComputedStyle(document.querySelector("#s"), "::before").content,
+          bg: getComputedStyle(document.body).backgroundColor,
+          lead: getComputedStyle(document.querySelector("#s .lead")).color,
+          body: getComputedStyle(document.querySelector("#s p:not(.lead)")).color,
+          dim: getComputedStyle(document.querySelector("#s p.quote")).color,
+          earlier: getComputedStyle(document.querySelector("#s"), "::before").color,
+        }));
+        assert.ok(past.isPast, `back button sets body.past (${scheme}/${theme || "forest"})`);
+        assert.equal(past.leadText, "Earlier turn.");
+        assert.notEqual(past.beforeContent, "none", `Earlier ::before renders (${scheme}/${theme || "forest"})`);
+        for (const role of ["lead", "body", "dim", "earlier"]) {
+          const ratio = contrast(past[role], past.bg);
+          assert.ok(ratio >= 4.5, `phosphor body.past ${role} (${scheme}/${theme || "forest"}): ${ratio.toFixed(2)}:1 < 4.5:1`);
+        }
+      }
+    }
+    await qp.evaluate(() => { delete document.documentElement.dataset.look; delete document.documentElement.dataset.theme; });
+    const checkFit = async (sel, label) => {
+      const m = await qp.evaluate(s => {
+        const el = document.querySelector(s);
+        return {
+          found: !!el,
+          elScroll: el ? el.scrollWidth : -1,
+          elClient: el ? el.clientWidth : -1,
+          docScroll: document.documentElement.scrollWidth,
+          vw: window.innerWidth,
+        };
+      }, sel);
+      assert.ok(m.found && m.elScroll <= m.elClient + 1 && m.docScroll <= m.vw + 1, `${label} (${sel}): ${JSON.stringify(m)}`);
+    };
+    for (const width of [320, 440]) {
+      await qp.setViewportSize({ width, height: 420 });
+      await qp.evaluate(() => stage.spec({
+        kind: "diff",
+        eyebrow: "org/authentication/middleware/very_long_unbroken_eyebrow_identifier",
+        title: "src/authentication/middleware/session_validator.py",
+        files: [{ path: "src/authentication/middleware/session_validator.py", add: 12, del: 4 }],
+      }));
+      await checkFit(".eyebrow", `diff eyebrow fits at ${width}px`);
+      await checkFit("h1", `diff h1 fits at ${width}px`);
+      await qp.evaluate(() => stage.wait(
+        "src/authentication/middleware/session_validator.py",
+        "checking_very_long_unbroken_subtitle_authentication_session_validator_path",
+      ));
+      await checkFit(".sub", `wait sub fits at ${width}px`);
+      await qp.evaluate(() => stage.spec({
+        kind: "lifecycle",
+        eyebrow: "org/authentication/middleware/very_long_unbroken_eyebrow_identifier",
+        title: "src/authentication/middleware/session_validator.py",
+        at: "3.2",
+        holder: "very_long_unbroken_footer_agent_session_validator_identifier_token",
+        stages: [{ label: "mr_open", state: "done" }, { label: "ci_green", state: "now" }],
+      }));
+      await checkFit(".foot", `lifecycle foot fits at ${width}px`);
+    }
+    await qp.setViewportSize({ width: 320, height: 420 });
+    for (const run of [
+      () => qp.evaluate(() => stage.spec({
+        kind: "table",
+        title: "Board status",
+        columns: ["Workspace", "MR", "CI", "Review", "Action"],
+        rows: [
+          ["auth_session_validator", "!4834", "passed", "approved", "merge"],
+          ["billing_webhook_retry", "!5013", "failed", "pending", "rerun"],
+        ],
+        tones: ["ok", "bad"],
+      })),
+      () => qp.evaluate(() => stage.text({
+        lead: "Table",
+        md: "| Workspace | MR | CI | Review | Action |\n|---|---|---|---|---|\n| auth_session_validator | !4834 | passed | approved | merge |",
+      })),
+    ]) {
+      await run();
+      const tm = await qp.evaluate(() => ({
+        docScroll: document.documentElement.scrollWidth,
+        bodyScroll: document.body.scrollWidth,
+        vw: window.innerWidth,
+      }));
+      assert.ok(tm.docScroll <= tm.vw + 1 && tm.bodyScroll <= tm.vw + 1, `5-col table.grid does not overflow 320px page: ${JSON.stringify(tm)}`);
+    }
+    // overflowing 5-col tables: page stays contained and real horizontal wheel input reveals the rightmost column
+    for (const [label, renderWide] of [
+      ["spec table", () => qp.evaluate(() => stage.spec({
+        kind: "table",
+        title: "Wide board",
+        columns: ["Workspace", "BranchRefIdentifier", "PipelineJobIdentifier", "ReviewerHandleName", "FinalActionToken"],
+        rows: [
+          ["auth_session_validator", "feat_auth_session_token_ref", "pipeline_stage_webkit_ui_check", "reviewer_cross_model_check", "READY_TO_MERGE_FINAL"],
+        ],
+        tones: ["ok"],
+      }))],
+      ["markdown pipe table", () => qp.evaluate(() => stage.text({
+        lead: "Wide table",
+        md: "| Workspace | BranchRefIdentifier | PipelineJobIdentifier | ReviewerHandleName | FinalActionToken |\n|---|---|---|---|---|\n| auth_session_validator | feat_auth_session_token_ref | pipeline_stage_webkit_ui_check | reviewer_cross_model_check | READY_TO_MERGE_FINAL |",
+      }))],
+    ]) {
+      await renderWide();
+      const before = await qp.evaluate(() => {
+        const wrap = document.querySelector(".table-wrap");
+        const last = wrap?.querySelector("tbody tr td:last-child");
+        const wr = wrap?.getBoundingClientRect(), lr = last?.getBoundingClientRect();
+        return {
+          docScroll: document.documentElement.scrollWidth,
+          bodyScroll: document.body.scrollWidth,
+          vw: window.innerWidth,
+          wrapScroll: wrap?.scrollWidth || 0,
+          wrapClient: wrap?.clientWidth || 0,
+          scrollLeft: wrap?.scrollLeft || 0,
+          wrapBox: wr ? { x: wr.x, y: wr.y, width: wr.width, height: wr.height, right: wr.right } : null,
+          lastRight: lr ? lr.right : -1,
+        };
+      });
+      assert.ok(before.docScroll <= before.vw + 1 && before.bodyScroll <= before.vw + 1, `${label}: page does not overflow 320px: ${JSON.stringify(before)}`);
+      assert.ok(before.wrapScroll > before.wrapClient + 20, `${label}: .table-wrap actually overflows horizontally: ${JSON.stringify(before)}`);
+      assert.ok(before.lastRight > before.wrapBox.right + 1, `${label}: final cell starts off-screen right: ${JSON.stringify(before)}`);
+      await qp.mouse.move(before.wrapBox.x + before.wrapBox.width / 2, before.wrapBox.y + before.wrapBox.height / 2);
+      const maxScroll = before.wrapScroll - before.wrapClient;
+      for (let i = 0; i < 6; i++) {
+        await qp.mouse.wheel(Math.ceil(maxScroll / 2), 0);
+        const cur = await qp.evaluate(() => document.querySelector(".table-wrap").scrollLeft);
+        if (cur >= maxScroll - 2) break;
+      }
+      await qp.waitForFunction(() => document.querySelector(".table-wrap").scrollLeft > 0);
+      await qp.evaluate(() => new Promise(resolve => {
+        const w = document.querySelector(".table-wrap");
+        let last = w.scrollLeft, stable = 0;
+        const step = () => {
+          if (w.scrollLeft === last) { stable++; if (stable >= 4) return setTimeout(resolve, 110); }
+          else { last = w.scrollLeft; stable = 0; }
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      }));
+      const after = await qp.evaluate(() => {
+        const wrap = document.querySelector(".table-wrap");
+        const last = wrap.querySelector("tbody tr td:last-child");
+        const wr = wrap.getBoundingClientRect(), lr = last.getBoundingClientRect();
+        return { scrollLeft: wrap.scrollLeft, lastLeft: lr.left, lastRight: lr.right, wrapLeft: wr.left, wrapRight: wr.right };
+      });
+      assert.ok(after.scrollLeft > 0, `${label}: wheel scrolled .table-wrap: ${JSON.stringify(after)}`);
+      assert.ok(after.lastLeft >= after.wrapLeft - 1 && after.lastRight <= after.wrapRight + 1, `${label}: final cell became visible inside .table-wrap: ${JSON.stringify(after)}`);
+    }
+    await qp.evaluate(() => { window.__rz = new Promise(r => addEventListener("resize", () => setTimeout(r, 65), { once: true })); });
+    await qp.setViewportSize({ width: 440, height: 240 });
+    await qp.evaluate(() => window.__rz);
+    await qp.evaluate(() => {
+      stage.text({ lead: "Read the docs", md: "Check [GitLab CI docs](https://docs.gitlab.com)." });
+      document.activeElement?.blur();
+    });
+    await qp.click("#s .lead");
+    const tab = ENGINE === "webkit" ? "Alt+Tab" : "Tab";
+    await qp.keyboard.press(tab);
+    const linkFocus = await qp.evaluate(() => {
+      const a = document.activeElement, cs = getComputedStyle(a);
+      const probe = document.createElement("span");
+      probe.style.boxShadow = "var(--ds-ring)";
+      document.body.append(probe);
+      const ring = getComputedStyle(probe).boxShadow;
+      probe.remove();
+      return { href: a?.getAttribute("href"), outlineStyle: cs.outlineStyle, boxShadow: cs.boxShadow, ring };
+    });
+    assert.equal(linkFocus.href, "https://docs.gitlab.com/");
+    assert.equal(linkFocus.outlineStyle, "none", "web link suppresses browser default focus outline");
+    assert.equal(linkFocus.boxShadow, linkFocus.ring, "web link applies --ds-ring on :focus-visible");
+    await qp.close();
+  }
   console.log("stage ok"); await b.close();
 })().catch(e => { console.error(e); process.exit(1); });

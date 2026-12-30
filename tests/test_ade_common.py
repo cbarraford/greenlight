@@ -1321,6 +1321,307 @@ def test_claude_setup_screens_wait_on_the_user():
         assert ade_basement.state("host.local", screen, "claude") == "waiting"  # its pane title is still the host's name
 
 
+# Claude Code 2.1.358's first-run theme picker in desktop-sized panes (30-35 rows, where its tall ASCII mascot pushes
+# "Welcome to Claude Code v2.1.358" off the top) and in short/narrow panes (12-18 rows or 40 cols), captured live.
+CLAUDE_THEME_NO_BANNER_100X30 = """\
+ *                                 ░░░░
+                                 ░░░░░░░░
+                               ░░░░░░░░░░░░░░░░
+       █████████                                        *
+      ██▄█████▄██                        *
+       █████████      *
+.......█ █   █ █..........................................
+
+ Let's get started.
+
+ Choose the text style that looks best with your terminal
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-friendly)
+     Light mode (colorblind-friendly)
+     Dark mode (ANSI colors only)
+     Light mode (ANSI colors only)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+""".splitlines()
+
+CLAUDE_THEME_NO_BANNER_40X24 = """\
+ Let's get started.
+
+ Choose the text style that looks best
+ with your terminal
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-friendly)
+     Light mode (colorblind-friendly)
+     Dark mode (ANSI colors only)
+     Light mode (ANSI colors only)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ enter to continue · ctrl+t to disable
+ highlighting
+""".splitlines()
+
+CLAUDE_THEME_NO_BANNER_80X12 = """\
+ To change this later, run /theme
+
+ ❯ ✔ Auto (match terminal)
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, World!");
+  2 +  console.log("Hello, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+""".splitlines()
+
+# Live Claude Code 2.1.358 captures in narrow/short panes: headings wrap at 26 and 32 cols, and at 26x12 (or 20x12,
+# or with tput smcup) only the diff preview and wrapped footer stay on screen.
+CLAUDE_THEME_26X30 = """\
+ Let's get started.
+
+ Choose the text style
+ that looks best with
+ your terminal
+ To change this later,
+ run /theme
+
+ ❯ ✔ Auto (match termina…
+     Dark mode
+     Light mode
+     Dark mode (colorbli…
+     Light mode (colorbl…
+     Dark mode (ANSI col…
+     Light mode (ANSI co…
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hel
+    -lo, World!");
+  2 +  console.log("Hel
+    +lo, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ enter to continue ·
+ ctrl+t to disable
+ highlighting
+""".splitlines()
+
+CLAUDE_THEME_32X30 = """\
+Welcome to Claude Code v2.1.358
+
+ Let's get started.
+
+ Choose the text style that
+ looks best with your terminal
+ To change this later, run
+ /theme
+
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+     Dark mode (colorblind-fri…
+     Light mode (colorblind-fr…
+     Dark mode (ANSI colors on…
+     Light mode (ANSI colors o…
+
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hello, Wo
+    -rld!");
+  2 +  console.log("Hello, Cl
+    +aude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ enter to continue · ctrl+t to
+ disable highlighting
+""".splitlines()
+
+CLAUDE_THEME_26X12 = """\
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1  function greet() {
+  2 -  console.log("Hel
+    -lo, World!");
+  2 +  console.log("Hel
+    +lo, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ enter to continue ·
+ ctrl+t to disable
+ highlighting
+""".splitlines()
+
+CLAUDE_THEME_26X12_CTRL_T = """\
+  1  function greet()
+     {
+  2 -  console.log("Hel
+    -lo, World!");
+  2 +  console.log("Hel
+    +lo, Claude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ enter to continue ·
+ ctrl+t to enable
+ highlighting
+""".splitlines()
+
+CLAUDE_THEME_20X12 = """\
+    -g("Hello, Wo
+    -rld!");
+  2 +  console.lo
+    +g("Hello, Cl
+    +aude!");
+  3  }
+ ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ enter to continue
+ · ctrl+t to
+ disable
+ highlighting
+""".splitlines()
+
+
+def test_claude_theme_setup_without_top_banner_waits_on_the_user():
+    """In 30-35 row panes Claude draws its mascot and scrolls 'Welcome to Claude Code v...' off the top; short and narrow
+    panes do the same (and at 26/32 cols both headings wrap; at 26x12 only preview + footer remain). Without recognizing
+    these shapes, '❯ ✔ Auto (match terminal)' looked like an unsent draft and Basement reported done instead of waiting."""
+    ask = {"agent": "claude", "kind": "trust", "text": ade_common.SETUP_TEXT, "cmd": ""}
+    dark_picked = [
+        " ❯   Dark mode" if x == "     Dark mode" else x.replace(" ❯ ✔ Auto", "   ✔ Auto")
+        for x in CLAUDE_THEME_NO_BANNER_100X30
+    ]
+    ctrl_t_off = [x.replace("disable highlighting", "enable highlighting") for x in CLAUDE_THEME_NO_BANNER_100X30]
+    tall_35 = ["   ░░░░░░░░░░░░░░░░░░░    *                ██▓░░      ▓", "                                             ░▓▓███▓▓░",
+               *CLAUDE_THEME_NO_BANNER_100X30]
+    ansi = [
+        x.replace("Choose", "\x1b[1mChoose\x1b[0m").replace("❯", "\x1b[38;5;153m❯\x1b[39m")
+        for x in CLAUDE_THEME_NO_BANNER_100X30
+    ]
+    short_18_bottom = [
+        " Choose the text style that looks best with your terminal",
+        " To change this later, run /theme", "",
+        "   ↑ 2 more", "     Light mode", " ❯   Light mode (ANSI colors only)", "",
+        *CLAUDE_THEME_NO_BANNER_80X12[-7:],
+    ]
+    wrapped_banner_26 = [*(str(i) for i in range(4, 51)), "Welcome to Claude Code", "v2.1.358", "", *CLAUDE_THEME_26X30]
+    smcup_26x12 = [*(str(i) for i in range(1, 40)), *CLAUDE_THEME_26X12]
+    # Wrap right at the space after "Hello," (28-col diff split)
+    space_split_28 = [
+        " ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        '  1  function greet() {',
+        '  2 -  console.log("Hello,',
+        '    -World!");',
+        '  2 +  console.log("Hello,',
+        '    +Claude!");',
+        "  3  }",
+        " ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+        " enter to continue · ctrl+t",
+        " to disable highlighting",
+    ]
+    for screen in (CLAUDE_THEME_NO_BANNER_100X30, tall_35, dark_picked, ctrl_t_off, ansi,
+                   CLAUDE_THEME_NO_BANNER_40X24, short_18_bottom, CLAUDE_THEME_NO_BANNER_80X12,
+                   CLAUDE_THEME_26X30, CLAUDE_THEME_32X30, CLAUDE_THEME_32X30[1:],
+                   CLAUDE_THEME_26X12, CLAUDE_THEME_26X12_CTRL_T, CLAUDE_THEME_20X12,
+                   wrapped_banner_26, smcup_26x12, space_split_28):
+        assert ade_common.claude_setup(screen), screen[:4]
+        assert ade_common.first_run(screen) == ("claude", ade_common.SETUP_TEXT)
+        assert ade_common.prompt_ask(screen) == ask
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "claude") == "waiting"
+    # On ANSI-only themes, Claude wraps the subtitle, preview line numbers and footer in SGR dim (\x1b[2m);
+    # ade_basement.read() strips dim via plain(x, ghost=False) and passes the raw -e lines as capture=.
+    for base in (CLAUDE_THEME_NO_BANNER_100X30, CLAUDE_THEME_NO_BANNER_80X12, CLAUDE_THEME_26X30, CLAUDE_THEME_26X12):
+        dim_raw = [
+            f" \x1b[2m\x1b[37m{x.lstrip()}\x1b[0m"
+            if any(k in x for k in ("/theme", "To change", "enter to continue", "ctrl+t", "highlighting", "3  }"))
+            else x
+            for x in base
+        ]
+        no_ghost = [ade_common.plain(x, ghost=False) for x in dim_raw]
+        assert ade_common.draft(no_ghost, capture=dim_raw) == ""
+
+
+def test_the_scan_sees_claude_theme_picker_in_narrow_and_short_panes():
+    """Real tmux: 26x12 after seq 1 50 (normal and alternate screen), 26x30 and 32x30 read waiting on both
+    Basement and greenlight.screen, while pasted theme text in a signed-in composer stays an unsent draft."""
+    if not shutil.which("tmux"):
+        import pytest
+        pytest.skip("tmux not installed")
+    sock = f"gl-test-claude-theme-{os.getpid()}-{secrets.token_hex(4)}"
+    seq50 = [str(i) for i in range(1, 51)]
+    hist_26x12 = [*seq50, "Welcome to Claude Code", "v2.1.358", "", *CLAUDE_THEME_26X30]
+    pasted_claude = ["─" * 26, "❯ check this:", *CLAUDE_THEME_26X12, "─" * 26, "  ? for shortcuts"]
+    pasted_codex = ["› Why does this appear?", *(f"  {x}" for x in CLAUDE_THEME_20X12), "", "  gpt-6-luna · ~/app"]
+    cases = {
+        "n26x12": (26, 12, "\n".join(hist_26x12)),
+        "alt26x12": (26, 12, "\n".join([*seq50, "\x1b[?1049h\x1b[H" + CLAUDE_THEME_26X12[0], *CLAUDE_THEME_26X12[1:]])),
+        "alt_prompt": (26, 12, "\n".join(["❯ claude", *seq50[:35], "\x1b[?1049h\x1b[H" + CLAUDE_THEME_26X12[0], *CLAUDE_THEME_26X12[1:]])),
+        "alt_codex": (26, 12, "\n".join(["Welcome to Codex,", "❯ claude", *seq50[:25], "\x1b[?1049h\x1b[H" + CLAUDE_THEME_26X12[0], *CLAUDE_THEME_26X12[1:]])),
+        "alt_stale_head": (26, 12, "\n".join([" To change this later,", " run /theme", *seq50[:25], "\x1b[?1049h\x1b[H" + CLAUDE_THEME_26X12[0], *CLAUDE_THEME_26X12[1:]])),
+        "n26x30": (26, 30, "\n".join(["Welcome to Claude Code", "v2.1.358", "", *CLAUDE_THEME_26X30])),
+        "n32x30": (32, 30, "\n".join(CLAUDE_THEME_32X30)),
+        "paste_claude": (26, 12, "\n".join(pasted_claude)),
+        "paste_codex": (26, 12, "\n".join(pasted_codex)),
+    }
+    show = "import sys,time;sys.stdout.write(sys.argv[1]);sys.stdout.flush();time.sleep(600)"
+
+    def run_case(name, last, agent="claude"):
+        cols, rows, payload = cases[name]
+        win, pane = ade_basement.tmux(
+            "new-session", "-d", "-s", name, "-x", str(cols), "-y", str(rows),
+            "-P", "-F", "#{window_id}:#{pane_id}", sys.executable, "-c", show, payload,
+        ).strip().split(":")
+        deadline = time.monotonic() + 10
+        while last not in "\n".join(ade_basement.screen(pane)):
+            assert time.monotonic() < deadline, f"{name}: pane never drew {last!r}"
+            time.sleep(0.05)
+        vis = ade_basement.screen(pane)
+        b_state = ade_basement.state("host.local", vis, agent)
+        read = ade_basement.read(pane, 60)["terminal"]
+        ws = {"id": "w", "agent": {"type": agent, "state": b_state or "done", "pane_key": f"{win}:{pane}"}}
+        g_state = greenlight.screen(ws, {"w": [{"handle": pane, "tabId": win, "leafId": pane}]})
+        return b_state, read, g_state["state"], ws["agent"].get("asking")
+
+    try:
+        with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(greenlight, "orca", ade_basement.call):
+            for name in ("n26x12", "alt26x12", "alt_prompt", "alt_codex", "alt_stale_head", "n26x30", "n32x30"):
+                b_state, read, g_state, asking = run_case(name, "highlighting")
+                assert b_state == "waiting", f"{name}: basement={b_state}"
+                assert g_state == "waiting_for_user", f"{name}: g_state={g_state}"
+                assert asking and asking["text"] == ade_common.SETUP_TEXT, f"{name}: asking={asking}"
+                assert read["draft"] == "", f"{name}: draft={read['draft']!r}"
+            b_state, read, g_state, asking = run_case("paste_claude", "? for shortcuts", agent="claude")
+            assert b_state == "done" and g_state == "unsent_draft" and not asking
+            assert read["draft"].startswith("check this:")
+            b_state, read, g_state, asking = run_case("paste_codex", "gpt-6-luna", agent="codex")
+            assert b_state == "done" and g_state == "unsent_draft" and not asking
+            assert read["draft"].startswith("Why does this appear?")
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10, check=False)
+
+
 # Codex 0.180.0 with nobody signed in, captured live
 CODEX_SIGN_IN = """\
   Welcome to Codex, OpenAI's command-line coding agent
@@ -1424,6 +1725,86 @@ GEMINI_END_26X12 = """\
 ╰────────────────────────╯
 
 """.splitlines()
+# Live 0.74.1 at 26x12 (alt buffer, TERM=tmux-256color, COLORTERM unset): color warning pushes sign-in text offscreen.
+GEMINI_WARN_26X12 = """\
+
+⚠  Warning: True color
+   (24-bit) support not
+   detected. Using a
+   terminal with true
+   color enabled will
+   result in a better
+   visual experience.
+
+
+╭────────────────────────╮
+│                        │
+""".splitlines()
+# Live 0.74.1 folder trust screens in short panes (noalt 80x12 / 26x12 after `seq 1 50`, and alt 26x12 / warned).
+GEMINI_TRUST_NOALT_80X12 = """\
+ │ These configurations could execute code on your behalf or change the       │
+ │ ... last 2 lines hidden (Ctrl+O to show) ...                               │
+ │                                                                            │
+ │ ● 1. Trust folder (untrusted-folder)                                       │
+ │   2. Trust parent folder (repro-trust)                                     │
+ │   3. Don't trust                                                           │
+ │                                                                            │
+ ╰────────────────────────────────────────────────────────────────────────────╯
+   Press Ctrl+O to show more lines
+""".splitlines()
+GEMINI_TRUST_NOALT_26X12 = """\
+ │ load its local       │
+ │ ... last 11 lines h… │
+ │                      │
+ │ ● 1. Trust folder (… │
+ │   2. Trust parent f… │
+ │   3. Don't trust     │
+ │                      │
+ ╰──────────────────────╯
+   Press Ctrl+O to sho…
+""".splitlines()
+GEMINI_TRUST_ALT_26X12 = """\
+
+ ╭──────────────────────╮
+ │ Do you trust the     │
+ │ files in this        │
+ │ folder?              │
+ │                      │
+ │ Trusting a folder   █│
+ │ allows Gemini CLI    │
+ │ to load its local    │
+ │ configurations,      │
+ │                      │
+ │ ● 1. Trust folder (… │
+""".splitlines()
+GEMINI_TRUST_WARN_26X12 = """\
+
+⚠  Warning: True color
+   (24-bit) support not
+   detected. Using a
+   terminal with true
+   color enabled will
+   result in a better
+   visual experience.
+
+
+ ╭──────────────────────╮
+ │ Do you trust the     │
+""".splitlines()
+GEMINI_TRUST_WARN_80X12 = """\
+
+⚠  Warning: True color (24-bit) support not detected. Using a terminal with true
+   color enabled will result in a better visual experience.
+
+
+ ╭────────────────────────────────────────────────────────────────────────────╮
+ │ Do you trust the files in this folder?                                     │
+ │                                                                            │
+ │ including custom commands, hooks, MCP servers, agent skills, and           │
+ │ settings. These configurations could execute code on your behalf or       █│
+ │ change the behavior of the CLI.                                           █│
+ │                                                                           █│
+""".splitlines()
 
 
 def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
@@ -1431,12 +1812,237 @@ def test_gemini_sign_in_menu_cut_by_a_short_pane_waits_on_the_user():
     warned = ["", "⚠  Warning: True color (24-bit) support not detected. Using a terminal with true", "   color enabled will result in a better visual experience.",
               "", *GEMINI_CUT_80X12[:9]]
     history = ["49", "50", "", " Gemini CLI v0.74.1", "4. Be specific for the", "best results"]  # the scan reads 60 lines back
+    seq_history = [str(i) for i in range(1, 51)]
     for screen in (GEMINI_CUT_80X12, GEMINI_CUT_80X12[:6], warned, warned[:8], GEMINI_CUT_26X12, GEMINI_CUT_26X12[:8],
-                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12]):
+                   GEMINI_END_26X12, GEMINI_END_26X12[4:], [*history, *GEMINI_END_26X12], GEMINI_WARN_26X12, GEMINI_WARN_26X12[:-1],
+                   [*seq_history, *GEMINI_WARN_26X12], [*seq_history, *GEMINI_WARN_26X12[:-1]]):
         assert ade_common.prompt_ask(screen) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
         assert ade_common.draft(screen) == ""
         assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("◇  Ready (repo)", screen, "node") == "waiting"
         assert ade_basement.state("host.local", screen, "gemini") == "waiting"
+
+
+def test_gemini_trust_menu_clipped_in_short_panes_waits_on_the_user():
+    """Real 0.74.1 short-pane trust captures (80x12/26x12 noalt, 26x12 alt wrapped, and color-warned) stay waiting."""
+    opt2 = [x.replace("● 1.", "  1.").replace("  2.", "● 2.") for x in GEMINI_TRUST_NOALT_26X12]
+    opt3 = [x.replace("● 1.", "  1.").replace("  3.", "● 3.") for x in GEMINI_TRUST_NOALT_80X12]
+    two_opt = [x for x in GEMINI_TRUST_NOALT_80X12 if "Trust parent" not in x]
+    two_opt = [x.replace("3. Don't trust", "2. Don't trust") for x in two_opt]
+    seq_history = [str(i) for i in range(1, 51)]
+    for screen in (
+        GEMINI_TRUST_NOALT_80X12,
+        GEMINI_TRUST_NOALT_26X12,
+        GEMINI_TRUST_ALT_26X12,
+        [*seq_history, "> old shell prompt", *GEMINI_TRUST_ALT_26X12],
+        GEMINI_TRUST_WARN_26X12,
+        GEMINI_TRUST_WARN_26X12[:-1],
+        [*seq_history, *GEMINI_TRUST_WARN_26X12],
+        [*seq_history, *GEMINI_TRUST_WARN_26X12[:-1]],
+        GEMINI_TRUST_WARN_80X12,
+        [*seq_history, *GEMINI_TRUST_WARN_80X12],
+        opt2,
+        opt3,
+        two_opt,
+    ):
+        assert ade_common.prompt_ask(screen) == {
+            "agent": "gemini",
+            "kind": "trust",
+            "text": "Do you trust the files in this folder?",
+            "cmd": "",
+        }
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("◇  Ready (untrusted-folder)", screen, "node") == "waiting"
+    # All three tmux color-compatibility startup warnings keep clipped sign-in/trust boxes waiting and idle panes done.
+    for warn_lines in (
+        ["⚠  Warning: 256-color", "   support not detected.", "   Using a terminal..."],
+        ["⚠  Warning: Limited", "   color support detected", "   (TERM=screen)."],
+    ):
+        for prefix in ([], seq_history):
+            signin_box = [*prefix, *warn_lines, "", "╭────────────────────────╮", "│                        │"]
+            trust_box = [*prefix, *warn_lines, "", " ╭──────────────────────╮", " │ Do you trust the     │"]
+            assert ade_common.prompt_ask(signin_box) == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+            assert ade_common.prompt_ask(trust_box) == {"agent": "gemini", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
+            assert ade_common.prompt_ask([*prefix, *warn_lines]) is None
+            assert ade_basement.state("◇  Ready (trusted-folder)", [*prefix, *warn_lines], "node") == "done"
+
+
+def test_gemini_short_pane_negatives_stay_done():
+    """Idle color-warned panes, init-error boxes, and quoted trust/sign-in boxes never falsely read as waiting."""
+    seq_history = [str(i) for i in range(1, 51)]
+    idle_warned = GEMINI_WARN_26X12[:-2]  # live 26x12 idle pane under color warning has no rounded box
+    init_err = [*idle_warned, "╭────────────────────────╮", "│ Initialization Error:  │", "│ Invalid API key        │"]
+    composer = ["─" * 80, " Shift+Tab to accept edits", "▄" * 80, " > fix the bug", "▀" * 80, " ~/proj     no sandbox     Auto"]
+    for screen in (
+        idle_warned,
+        [*seq_history, *idle_warned],
+        init_err,
+        [*seq_history, *init_err],
+        [*seq_history, *idle_warned, "✦ Done.", "╭────────────────────────╮", "│                        │"],
+        [*GEMINI_TRUST_NOALT_80X12, *composer],
+        [*GEMINI_TRUST_ALT_26X12, *composer],
+        ["✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_NOALT_80X12 if x)],
+        ["✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_ALT_26X12 if x)],
+        [*seq_history, "✦ It shows:", *(f"  {x}" for x in GEMINI_TRUST_WARN_26X12 if x)],
+        [*seq_history, "✦ It shows:", *(f"  {x}" for x in GEMINI_WARN_26X12 if x)],
+        ["╭" + "─" * 40 + "╮", "│ Do you trust the files in this folder? │", "│ No radio menu here                     │", "╰" + "─" * 40 + "╯"],
+        [r.replace("Do you trust the files in this folder?", "Which example should I show you next? ") for r in GEMINI_REAL_WT_TRUST],
+        ["", "Press Ctrl+O to show more lines"],
+        [" ╭──────────────────────╮", " │ Do you trust the     │", "   Press Ctrl+O to show more lines"],
+    ):
+        assert ade_common.gemini_trust(screen) == "", screen
+        assert not ade_common.gemini_setup(screen), screen
+        assert ade_common.prompt_ask(screen) is None, screen
+        assert ade_basement.state("◇  Ready (trusted-folder)", screen, "node") == "done", screen
+
+
+def test_wrapped_gemini_placeholder_is_not_an_unsent_draft():
+    """A 26x12 (or narrower) idle Gemini composer wraps `Type your message or @path/to/file` across lines;
+    it must read as an empty idle box, while real drafts and spinner/question overlays still work."""
+    boxed_26 = [
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "╰────────────────────────╯",
+        " ~/proj  no sandbox  Auto",
+    ]
+    boxed_24 = [
+        "╭──────────────────────╮",
+        "│ > Type your message  │",
+        "│   or @path/to/file   │",
+        "╰──────────────────────╯",
+    ]
+    boxed_22 = [
+        "╭────────────────────╮",
+        "│ > Type your        │",
+        "│   message or       │",
+        "│   @path/to/file    │",
+        "╰────────────────────╯",
+    ]
+    ruled_26 = [
+        "─" * 26,
+        " > Type your message or",
+        "   @path/to/file",
+        "─" * 26,
+        " ~/proj  no sandbox  Auto",
+    ]
+    seq_history = [str(i) for i in range(1, 51)]
+    for idle_box in (boxed_26, boxed_26[:3], boxed_24, boxed_22, ruled_26, [*seq_history, "✦ Done.", *boxed_26]):
+        assert ade_common.draft(idle_box) == "", idle_box
+        st = ade_common.screen_state(idle_box)
+        assert st["state"] == "finished" and st.get("idle") is True, (idle_box, st)
+        assert ade_basement.state("Gemini CLI (repo)", idle_box, "node") == "done"
+        with mock.patch("decide.choice", return_value=_said("working")):
+            assert ade_common.agent_state(idle_box, "gemini")["state"] == "finished"
+
+    # A spinner, question, Choose: menu, or usage-limit menu above the wrapped placeholder still classifies properly.
+    busy_26 = ["✦ Reading files", "⠼ Thinking (esc to cancel, 3s)", *boxed_26]
+    assert ade_common.screen_state(busy_26)["state"] == "working"
+    ask_26 = ["• Should I push?", *boxed_26]
+    assert ade_common.screen_state(ask_26)["state"] == "waiting_for_user"
+    choose_26 = ["Choose:", "1. Keep cache", "2. Drop cache", *boxed_26]
+    assert ade_common.screen_state(choose_26)["state"] == "waiting_for_user"
+    limit_26 = ["You've hit your usage limit", "1. Wait for limit to reset", "2. Switch to extra usage", *boxed_26]
+    assert ade_common.screen_state(limit_26)["state"] == "rate_limited"
+
+    # A prior `>` line (blockquote or shell prompt) directly above a wrapped Gemini composer keeps idle_prompt True.
+    for prior_screen in (["> old shell prompt", *boxed_26], ["> old shell prompt", *ruled_26]):
+        ws = {"id": "w", "agent": {"type": "gemini", "state": "done", "pane_key": "basement:%7"}}
+        terms = {"w": [{"tabId": "basement", "leafId": "%7", "handle": "%7", "agentIdentity": "gemini", "lastOutputAt": 1}]}
+        with mock.patch.object(greenlight, "orca", return_value={"terminal": {"tail": prior_screen}}):
+            seen = greenlight.screen(ws, terms)
+        assert seen["state"] == "finished" and seen.get("idle_prompt") is True, (prior_screen, seen)
+
+    # Real drafts (including extra spaces, multiline non-Gemini phrases, text added after placeholder lines,
+    # or placeholder text quoted inside a draft) stay unsent_draft.
+    for real_draft, expected_prefix in (
+        (["╭────────────────────────╮", "│ > fix the bug          │", "│   and run tests        │", "╰────────────────────────╯"], "fix the bug\nand run tests"),
+        (["╭────────────────────────╮", "│ > Type your message or │", "│   @path/to/file        │", "│   fix the bug          │", "╰────────────────────────╯"], "Type your message or\n@path/to/file\nfix the bug"),
+        (["╭──────────────────────╮", "│ > Type your message  │", "│   and fix the bug    │", "╰──────────────────────╯"], "Type your message\nand fix the bug"),
+        (["⏺ Done.", RULE, "❯ Please check:", "  > Type your message or", "    @path/to/file", *CLAUDE_FOOTER], "Please check:\n> Type your message or\n@path/to/file"),
+        (["⏺ Done.", RULE, "❯ Ask  anything", *CLAUDE_FOOTER], "Ask  anything"),
+        (["⏺ Done.", RULE, "❯ Ask", "  anything", *CLAUDE_FOOTER], "Ask\nanything"),
+        (["⏺ Done.", RULE, '❯ Try "run', '  tests"', *CLAUDE_FOOTER], 'Try "run\ntests"'),
+        (["⏺ Done.", RULE, "❯ Type your message or", "  @path/to/file", *CLAUDE_FOOTER], "Type your message or\n@path/to/file"),
+        (["⏺ Done.", RULE, "❯ Auto mode: foo", "  bar (shift+tab to cycle)", *CLAUDE_FOOTER], "Auto mode: foo\nbar (shift+tab to cycle)"),
+    ):
+        assert ade_common.draft(real_draft) == expected_prefix, real_draft
+        assert ade_common.screen_state(real_draft)["state"] == "unsent_draft", real_draft
+
+
+def test_gemini_short_pane_scrollback_and_wrapped_placeholder_in_real_tmux():
+    """Real 26x12 tmux panes after `seq 1 50` + alt screen: color-warned trust and sign-in report waiting_for_user with
+    their ask through `ade_basement.read(..., 60)` and `greenlight.screen`, while an idle 26x12 Gemini pane with a
+    wrapped placeholder reports finished with an empty draft."""
+    if not shutil.which("tmux"):
+        import pytest
+        pytest.skip("tmux not installed")
+    sock = f"gl-test-gemini-26x12-{os.getpid()}-{secrets.token_hex(4)}"
+    history = [str(i) for i in range(1, 51)]
+    idle_26x12 = [
+        "✦ Done.",
+        "",
+        "╭────────────────────────╮",
+        "│ > Type your message or │",
+        "│   @path/to/file        │",
+        "╰────────────────────────╯",
+        " ~/proj  no sandbox  Auto",
+    ]
+    draft_26x12 = [
+        "✦ Done.",
+        "",
+        "╭────────────────────────╮",
+        "│ > fix the bug          │",
+        "│   and run tests        │",
+        "╰────────────────────────╯",
+        " ~/proj  no sandbox  Auto",
+    ]
+    payloads = {
+        "trust": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(GEMINI_TRUST_WARN_26X12), "Do you trust the", "◇  Ready (repo)"),
+        "signin": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(GEMINI_WARN_26X12), "╭────────────────────────╮", "◇  Ready (repo)"),
+        "idle": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(idle_26x12), "@path/to/file", "Gemini CLI (repo)"),
+        "draft": ("\n".join(history) + "\n\x1b[?1049h\x1b[H\x1b[2J" + "\n".join(draft_26x12), "and run tests", "Gemini CLI (repo)"),
+    }
+    show = "import sys,time;sys.stdout.write(sys.argv[1]);sys.stdout.flush();time.sleep(600)"
+
+    def inspect_case(name: str):
+        body, marker, title = payloads[name]
+        win, pane_id = ade_basement.tmux(
+            "new-session", "-d", "-s", name, "-x", "26", "-y", "12", "-P", "-F", "#{window_id}:#{pane_id}",
+            sys.executable, "-c", show, body,
+        ).strip().split(":")
+        deadline = time.monotonic() + 10
+        while marker not in "\n".join(ade_basement.screen(pane_id)):
+            assert time.monotonic() < deadline, f"pane {name} never rendered {marker!r}"
+            time.sleep(0.05)
+        ws = {"id": "w", "agent": {"type": "gemini", "state": "done", "pane_key": f"{win}:{pane_id}"}}
+        seen = greenlight.screen(ws, {"w": [{"handle": pane_id, "tabId": win, "leafId": pane_id, "agentIdentity": "gemini"}]})
+        read = ade_basement.read(pane_id, 60)["terminal"]
+        bstate = ade_basement.state(title, ade_basement.screen(pane_id), "node")
+        return read, seen, ws["agent"].get("asking"), bstate
+
+    try:
+        with mock.patch.object(ade_basement, "TMUX_SOCKET", sock), mock.patch.object(greenlight, "orca", ade_basement.call):
+            read, seen, asking, bstate = inspect_case("trust")
+            assert "38" in read["tail"] and read["draft"] == ""
+            assert bstate == "waiting" and seen["state"] == "waiting_for_user"
+            assert asking == {"agent": "gemini", "kind": "trust", "text": "Do you trust the files in this folder?", "cmd": ""}
+
+            read, seen, asking, bstate = inspect_case("signin")
+            assert "38" in read["tail"] and read["draft"] == ""
+            assert bstate == "waiting" and seen["state"] == "waiting_for_user"
+            assert asking == {"agent": "gemini", "kind": "trust", "text": ade_common.GEMINI_SETUP_TEXT, "cmd": ""}
+
+            read, seen, asking, bstate = inspect_case("idle")
+            assert read["draft"] == ""
+            assert bstate == "done" and seen["state"] == "finished" and seen.get("idle_prompt") is True and not asking
+
+            read, seen, asking, bstate = inspect_case("draft")
+            assert read["draft"] == "fix the bug\nand run tests"
+            assert seen["state"] == "unsent_draft" and not asking
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, timeout=10, check=False)
 
 
 def test_half_of_gemini_sign_in_menu_in_a_session_is_not_the_menu():
@@ -1560,26 +2166,170 @@ def test_a_draft_typed_while_the_menu_is_checked_is_read():
         assert ade_basement.read("%1", 60, join=True)["terminal"]["tail"][0] == "49" and tm.call_count == 1
 
 
+# Antigravity (agy 1.6.5/1.6.6) with nobody signed in, captured live
+AGY_SIGN_IN = """\
+
+     ▄▀▀▄
+    ▀▀▀▀▀▀
+   ▀▀▀▀▀▀▀▀
+  ▄▀▀    ▀▀▄
+ ▄▀▀      ▀▀▄
+
+ Welcome to the Antigravity CLI. You are currently not signed in.
+
+ Select login method:
+ > 1. Continue with Google
+   2. Use enterprise SSO
+
+   ↑/↓ Navigate · enter Select
+""".splitlines()
+
+AGY_SIGN_IN_NARROW_30X12 = """\
+
+     ▄▀▀▄
+    ▀▀▀▀▀▀
+   ▀▀▀▀▀▀▀▀
+  ▄▀▀    ▀▀▄
+ ▄▀▀      ▀▀▄
+
+ Welcome to the Antigravity
+ CLI. You are currently not
+ signed in.
+
+ Select login method:
+""".splitlines()
+
+
+def test_agy_sign_in_menu_waits_on_the_user():
+    """Signed-out agy 1.6.5+ sits on its login menu and must read as waiting, not finished/done."""
+    ansi = [
+        x.replace("Antigravity CLI", "\x1b[38;5;69mAntigravity CLI\x1b[39m")
+         .replace("↑/↓", "\x1b[1m\x1b[94m↑/↓\x1b[0m\x1b[90m")
+        for x in AGY_SIGN_IN
+    ]
+    read = [ade_common.screen_line(x) for x in ansi]
+    second = [x.replace("> 1.", "  1.").replace("  2.", "> 2.") for x in AGY_SIGN_IN]
+    unindented = [x.lstrip() if x.startswith(" ") and not x.startswith("  ") else x for x in AGY_SIGN_IN]
+    with_history = ["$ agy", "Checking credentials...", *AGY_SIGN_IN]
+    narrow_20 = [
+        " Welcome to the",
+        " Antigravity CLI.",
+        " You are currently",
+        " not signed in.",
+        "",
+        " Select login method:",
+    ]
+    narrow_20_google = [*narrow_20, " > 1. Continue with", "   Google", "   2. Use enterprise", "   SSO"]
+    narrow_20_sso = [*narrow_20, "   1. Continue with", "   Google", " > 2. Use enterprise", "   SSO"]
+    ask = {"agent": "agy", "kind": "trust", "text": ade_common.AGY_SETUP_TEXT, "cmd": ""}
+    for screen in (AGY_SIGN_IN, read, second, unindented, AGY_SIGN_IN_NARROW_30X12, narrow_20, narrow_20_google, narrow_20_sso, with_history):
+        assert ade_common.prompt_ask(screen) == ask
+        assert ade_common.draft(screen) == ""
+        assert ade_common.screen_state(screen)["state"] == "waiting_for_user"
+        assert ade_basement.state("host.local", screen, "agy") == "waiting"
+
+
+def test_agy_sign_in_words_in_a_session_are_not_the_menu():
+    """Quoted agy sign-in output, a banner alone, or a screen followed by a composer/trust prompt is not the login menu."""
+    rule = "─" * 60
+    assert not ade_common.agy_setup(AGY_SIGN_IN[:8])  # banner alone without login method/options
+    assert not ade_common.agy_setup(["⏺ Bash(cat signin.txt)", *(f"     {x}" for x in AGY_SIGN_IN)])
+    assert not ade_common.agy_setup(["● Here is what agy prints:", *(f"  {x}" for x in AGY_SIGN_IN)])
+    for under in ([rule, "> fix the bug", rule], [rule, "❯ fix the bug", rule], ["› fix the bug", "", "  gpt-6-luna · ~/app"]):
+        typed = [*AGY_SIGN_IN, *under]
+        assert not ade_common.agy_setup(typed)
+        assert ade_common.prompt_ask(typed) is None
+        assert ade_common.draft(typed) == "fix the bug"
+    trust_after = [*AGY_SIGN_IN, "Do you trust the contents of this folder?", "> Yes, I trust this folder", "  No, exit"]
+    assert not ade_common.agy_setup(trust_after)
+    assert (ade_common.prompt_ask(trust_after) or {}).get("text") == "Do you trust the contents of this folder?"
+    numbered_trust_after = [*AGY_SIGN_IN, *AGY_TRUST]
+    assert not ade_common.agy_setup(numbered_trust_after)
+    assert (ade_common.prompt_ask(numbered_trust_after) or {}).get("text") == "Do you trust the contents of this project?"
+    # Claude's setup screen also contains "Select login method:" and must stay classified as claude
+    for screen in CLAUDE_SETUP_SCREENS:
+        assert not ade_common.agy_setup(screen)
+
+
 def test_the_notification_says_which_agent_is_not_signed_in(tmp_path):
-    for agent, screen in (("codex", CODEX_SIGN_IN), ("gemini", GEMINI_SIGN_IN)):
+    for agent, label, screen in (
+        ("codex", "Codex", CODEX_SIGN_IN),
+        ("gemini", "Gemini", GEMINI_SIGN_IN),
+        ("agy", "Antigravity", AGY_SIGN_IN),
+    ):
         ws = str(tmp_path / agent)
         with mock.patch.object(ade_basement, "tmux", return_value="\n".join(screen)):
             ask = ade_basement._wait_trust_prompt("%9", agent, ws)
         ade_basement.surface_trust_prompt(ws, agent, ask)
         texts = [e["text"] for e in greenlight.outbox_events() if e.get("key") == f"@trust:{ws}"]
-        assert texts == [f"{agent}: {ask['text']}."] and f"{agent.capitalize()} isn't signed in" in texts[0]
+        assert texts == [f"{agent}: {ask['text']}."] and f"{label} isn't signed in" in texts[0]
 
 
 def test_claude_setup_words_in_a_session_are_not_the_setup():
     """Setup is over once a trust question, an input box or a reply follows it, and a session may quote its words."""
     rule = "─" * 60
-    for screen in CLAUDE_SETUP_SCREENS:
+    for screen in (*CLAUDE_SETUP_SCREENS, CLAUDE_THEME_NO_BANNER_100X30, CLAUDE_THEME_NO_BANNER_40X24,
+                   CLAUDE_THEME_26X30, CLAUDE_THEME_32X30, CLAUDE_THEME_26X12):
         typed = [*screen, rule, "❯ fix the bug", rule, "  ⏵⏵ auto mode on (shift+tab to cycle)"]
         assert ade_common.prompt_ask(typed) is None
         assert ade_common.draft(typed) == "fix the bug"
         assert (ade_common.prompt_ask([*screen, *CLAUDE_REAL_REPO_TRUST]) or {}).get("text") == "Trust this repository?"
         assert not ade_common.claude_setup(["⏺ Bash(cat setup.txt)", *(f"     {x}" for x in screen)])
     assert not ade_common.claude_setup(CLAUDE_SETUP_SCREENS[0][:4])  # the banner alone
+    # Indented tool output whose leading `⏺ Bash(...)` scrolled off the top, or Codex/Gemini quoting the theme screen
+    assert not ade_common.claude_setup([f"     {x}" for x in CLAUDE_THEME_NO_BANNER_100X30])
+    assert not ade_common.claude_setup([f"     {x}" for x in CLAUDE_THEME_26X12])
+    assert not ade_common.claude_setup([f"  {x}" for x in CLAUDE_THEME_26X12])  # Codex-indented continuation rows
+    assert not ade_common.claude_setup(["• Ran cat theme.txt", *CLAUDE_THEME_NO_BANNER_100X30])
+    assert not ade_common.claude_setup(["• Ran cat theme.txt", *CLAUDE_THEME_26X12])
+    assert not ade_common.claude_setup(["✦ Here is the menu:", *CLAUDE_THEME_NO_BANNER_100X30])
+    # Pasted narrow/short theme fragments in Claude or Codex composers must stay drafts
+    pasted_claude_26x12 = ["❯ explain this:", *CLAUDE_THEME_26X12]
+    assert not ade_common.claude_setup(pasted_claude_26x12) and ade_common.prompt_ask(pasted_claude_26x12) is None
+    assert ade_common.draft(pasted_claude_26x12).startswith("explain this:")
+    pasted_codex_26x12 = ["› Why does this appear?", *(f"  {x}" for x in CLAUDE_THEME_26X12), "", "  gpt-6-luna · ~/app"]
+    assert not ade_common.claude_setup(pasted_codex_26x12) and ade_common.prompt_ask(pasted_codex_26x12) is None
+    assert ade_common.draft(pasted_codex_26x12).startswith("Why does this appear?")
+    # Signed-in Codex Ctrl+J draft whose continuation wraps to col 0 with banner + wrapped heading or login prompt stays a draft
+    pasted_codex_wrapped = [
+        "›", "  " + "x" * 30, "Welcome to Claude Code v2.1.358",
+        "  Choose the text style that", "  looks best with your terminal", "", "  gpt-6-luna · ~/app",
+    ]
+    assert not ade_common.claude_setup(pasted_codex_wrapped) and ade_common.prompt_ask(pasted_codex_wrapped) is None
+    assert ade_common.draft(pasted_codex_wrapped).endswith("looks best with your terminal")
+    assert ade_common.screen_state(pasted_codex_wrapped)["state"] == "unsent_draft"
+    pasted_codex_wrapped_banner = [
+        "›", "  " + "x" * 21, "Welcome to Claude Code ", "v2.1.358",
+        "  Select login method:", "", "  gpt-6-luna · ~/app",
+    ]
+    assert not ade_common.claude_setup(pasted_codex_wrapped_banner) and ade_common.prompt_ask(pasted_codex_wrapped_banner) is None
+    assert ade_common.draft(pasted_codex_wrapped_banner).endswith("Select login method:")
+    assert ade_common.screen_state(pasted_codex_wrapped_banner)["state"] == "unsent_draft"
+    # Unrelated diff above the theme footer must not false-positive
+    wrong_diff = [x.replace("Claude", "Universe") for x in CLAUDE_THEME_26X12]
+    assert not ade_common.claude_setup(wrong_diff) and ade_common.prompt_ask(wrong_diff) is None
+    assert not ade_common.claude_setup(CLAUDE_THEME_26X12[:-3])  # preview alone without footer
+    assert not ade_common.claude_setup(CLAUDE_THEME_26X12[-3:])  # wrapped footer alone
+    # Code, diffs, prose, user drafts, or partial fragments must never false-positive
+    code_snippet = [
+        ' _SETUP_RE = re.compile(r"Choose the text style that looks best")',
+        '  1  function greet() {',
+        '  2 -  console.log("Hello, World!");',
+        '  2 +  console.log("Hello, Claude!");',
+        '  3  }',
+    ]
+    assert not ade_common.claude_setup(code_snippet) and ade_common.prompt_ask(code_snippet) is None
+    draft_with_prose = [" Choose the text style that looks best with your terminal", " To change this later, run /theme",
+                        "❯ ✔ Auto (match terminal)"]
+    assert not ade_common.claude_setup(draft_with_prose)
+    assert ade_common.draft(draft_with_prose) == "✔ Auto (match terminal)"
+    assert ade_common.screen_state(draft_with_prose)["state"] == "unsent_draft"
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:12])  # mascot + heading only, no picker/footer
+    assert not ade_common.claude_setup([x for x in CLAUDE_THEME_NO_BANNER_100X30 if "❯" not in x])  # heading + footer, no picker row
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[:-1])  # missing theme footer
+    assert not ade_common.claude_setup(CLAUDE_THEME_NO_BANNER_100X30[-2:])  # footer alone
+    assert not ade_common.claude_setup([*CLAUDE_SETUP_SCREENS[0], "• Done."])
+    assert not ade_common.claude_setup([*CLAUDE_SETUP_SCREENS[0], "✦ Quoted setup."])
 
 
 # Claude Code 2.1.341's one-time warning for `--permission-mode bypassPermissions` (until settings.json has

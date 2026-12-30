@@ -314,7 +314,8 @@ def test_doctor_fixes_match_the_failure():
     assert fix("glab_auth", msg_class="auth").startswith("glab auth login")
     assert fix("glab_auth", msg_class="timeout") == "run glab auth status to see what's wrong"  # not a sign-in problem
     assert "brew install worktrunk" in fix("worktrunk", state="missing") and "brew install tmux" in fix("tmux", state="missing")
-    assert fix("stale_pids") is None
+    assert "auto.py tick" in fix("stale_pids")
+    assert fix("unknown_check") is None
     # signed-out agent_cli without matching agent_* notes falls back cleanly instead of emitting a dangling "do one: "
     assert fix("agent_cli", state="signed_out").startswith("install a coding agent")
     # bare agent names without the "agent_" prefix do not trigger the agent fix branch
@@ -619,7 +620,7 @@ def test_usage_rollup_and_auto_reply_and_execute(diag_env, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_}:/usr/bin:/bin")
     monkeypatch.setitem(auto.CONFIG, "agents", ["claude", "codex"])
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    monkeypatch.setenv("CODEX_API_KEY", "test")
     (diag_env / "automations.json").write_text(json.dumps({"t": {"schedule": "0 3 * * *", "prompt": "hi", "provider": "claude", "model": "opus"}}))
 
     auto.execute("t")
@@ -1663,6 +1664,184 @@ def test_read_kinds_fast_scan_matches_unfiltered_read(diag_env):
 
     got_all = diag.read(after=0, kinds=("uncaught", "js_error"))
     assert [e["ts"] for e in got_all] == [101, 103, 104, 106]
+
+
+def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, monkeypatch):
+    """setup-3: tick_driver recognizes README's `auto.py watch` and stays informational when all automations are disabled."""
+    monkeypatch.setattr(diag.sys, "platform", "linux")
+    disabled = {"greenlight": {"schedule": "*/30 * * * *", "enabled": False, "engine": "orchestrator"}}
+    (diag_env / "microticks").mkdir()
+
+    # 1. All automations disabled, 0 pending microticks, no watcher -> informational (ok=None), not a failure
+    monkeypatch.setattr(diag.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "  1 01:00 /bin/zsh\n", ""))
+    out = []
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+    assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": None, "state": "none"}
+
+    # 2. Pending microtick with no watcher (and only disabled automations) -> fails tick_driver
+    (diag_env / "microticks" / "a.json").write_text(json.dumps({"path": "/w", "pending": True, "due": 1350.0}))
+    out.clear()
+    diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+    assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}
+
+    # 3. `auto.py watch` (including flags like `-u`, `--interval 60`, apostrophes, or interpreter paths with spaces) satisfies tick_driver
+    for line in (
+        "  9 01:00 python3 /h/scripts/auto.py watch --interval 60\n",
+        " 10 01:00 /usr/bin/python3 -u scripts/auto.py watch\n",
+        " 11 01:00 /Volumes/Work Drive/venv/bin/python3 -u scripts/auto.py watch\n",
+        " 12 01:00 python3 /opt/O'Brien/scripts/auto.py watch\n",
+    ):
+        monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=line, **k: subprocess.CompletedProcess(a, 0, _l, ""))
+        out.clear()
+        diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+        assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": True, "state": "watch"}, line
+
+    # 4. Non-watcher processes mentioning auto.py watch (pgrep/grep, wrapper scripts, or similarly named scripts) do not falsely match
+    for fake in (
+        " 11 01:00 pgrep -fl auto.py watch\n",
+        " 12 01:00 python3 scripts/auto.py watchtower\n",
+        " 13 01:00 python3 /tmp/notauto.py watch\n",
+        " 14 01:00 python3 /tmp/worker.py scripts/auto.py watch\n",
+        " 15 01:00 python3 -c auto.py watch\n",
+        " 16 01:00 python3 -m auto.py watch\n",
+        " 17 01:00 python3 -cprint(123) auto.py watch\n",
+        " 18 01:00 grep python3 scripts/auto.py watch\n",
+        " 19 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
+        " 20 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
+        " 21 01:00 /usr/bin/grep foo/bar/python3 scripts/auto.py watch\n",
+        " 22 01:00 python3\n 23 01:00 -u scripts/auto.py watch\n",
+    ):
+        monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=fake, **k: subprocess.CompletedProcess(a, 0, _l, ""))
+        out.clear()
+        diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
+        assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}, fake
+
+    # 5. Linear-time and filesystem-free on long adversarial command lines (no stat calls, no quadratic backtracking)
+    monkeypatch.setattr(diag.os.path, "isfile", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected stat")))
+    t0 = time.monotonic()
+    assert not diag._is_watch_cmd("/bin/x" + " ./x/python3" * 4000 + " no")
+    assert not diag._is_watch_cmd("/opt/x" + " ./x/python3" * 4000 + " auto.py watch")
+    assert not diag._is_watch_cmd("/opt/x" + " dir" * 4000 + " auto.py watch")
+    assert time.monotonic() - t0 < 0.2
+
+
+def test_doctor_with_fixes_covers_all_failing_checks(diag_env, monkeypatch):
+    """setup-4: every failing check in doctor() must include an actionable fix in with_fixes()."""
+    import ast
+
+    expected = {
+        "stale_pids": "auto.py tick",
+        "ade": "GREENLIGHT_ADE",
+        "ade_config": "config.json",
+        "playbook_files": "trust.py status",
+        "tmux_server": "tmux_server.py ensure",
+        "tmux_fds": "tmux_server.py ensure",
+        "tmux_servers": "tmux_server.py status",
+        "ios_mac_bridge": "ios_bridge.py status",
+    }
+    monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
+    checks = [{"check": name, "ok": False, "state": "invalid"} for name in expected]
+    fixes = diag.with_fixes({"ok": False, "checks": checks}).get("fixes", {})
+    for name, needle in expected.items():
+        assert name in fixes and needle in fixes[name], (name, fixes.get(name))
+
+    # Custom GREENLIGHT_TMUX_SOCKET must never tell the user to kill `-L greenlight` or run launchd `ensure`
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", "custom-sock")
+    custom_fixes = diag.with_fixes({
+        "ok": False,
+        "checks": [
+            {"check": "tmux_server", "ok": False, "state": "app_coalition"},
+            {"check": "tmux_fds", "ok": False, "n": 250, "limit": 256},
+            {"check": "tmux_servers", "ok": False, "n": 2},
+        ],
+    }).get("fixes", {})
+    for name in ("tmux_server", "tmux_fds", "tmux_servers"):
+        assert "$GREENLIGHT_TMUX_SOCKET" in custom_fixes[name], (name, custom_fixes[name])
+        assert "-L greenlight" not in custom_fixes[name], (name, custom_fixes[name])
+        assert "tmux_server.py ensure" not in custom_fixes[name], (name, custom_fixes[name])
+        assert "custom-sock" not in custom_fixes[name], (name, custom_fixes[name])  # fixed text only: never leak env value
+    assert "unset GREENLIGHT_TMUX_SOCKET" in custom_fixes["tmux_server"] and "restart" not in custom_fixes["tmux_server"]
+    assert "stop it" in custom_fixes["tmux_fds"] and "restart" not in custom_fixes["tmux_fds"]
+    monkeypatch.delenv("GREENLIGHT_TMUX_SOCKET", raising=False)
+
+    # Stale timer tick_driver points directly to auto.py install (auto.py watch does not refresh auto/last_tick)
+    timer_fix = diag.with_fixes({
+        "ok": False,
+        "checks": [{"check": "tick_driver", "ok": False, "state": "timer"}],
+    }).get("fixes", {}).get("tick_driver", "")
+    assert "auto.py install" in timer_fix and "auto.py watch" not in timer_fix, timer_fix
+
+    # End-to-end with real failing stale_pids and ade_config in doctor(quick=True)
+    (diag_env / "config.json").write_text(json.dumps({"ade": "bogus"}))
+    (diag_env / "auto").mkdir(exist_ok=True)
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    (diag_env / "auto" / "dead.pid").write_text(str(dead.pid))
+    d = diag.with_fixes(diag.doctor(quick=True))
+    assert "stale_pids" in d.get("fixes", {}) and "ade_config" in d.get("fixes", {}), d
+
+    # Guard: every literal check emitted by doctor() / _doctor_*() that can fail has a fix
+    info_only = {"config_schema", "system_one", "ios_xcode"}
+    tree = ast.parse(Path(diag.__file__).read_text(encoding="utf-8"))
+    literal_checks = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and (node.name == "doctor" or node.name.startswith("_doctor_")):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "add"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and isinstance(sub.args[0].value, str)
+                ):
+                    literal_checks.add(sub.args[0].value)
+    for name in sorted(literal_checks - info_only):
+        state = "dirty" if name == "self_update" else "missing" if name == "agent_cli" else "invalid"
+        got = diag.with_fixes({"ok": False, "checks": [{"check": name, "ok": False, "state": state}]}).get("fixes", {})
+        assert got.get(name), f"doctor check {name!r} has no fix in diag.with_fixes()"
+
+
+def test_doctor_home_writable_walks_to_nearest_existing_ancestor(tmp_path, monkeypatch):
+    """setup-5: home_writable walks up to the nearest existing ancestor instead of failing on nested non-existent paths."""
+    monkeypatch.setattr(diag, "app_path", lambda: tmp_path / "no-app.jsonl")
+    monkeypatch.setattr(diag, "crash_dir", lambda: tmp_path / "crashes")
+    monkeypatch.setattr(diag, "_leak", False)
+
+    def home_ok(target):
+        monkeypatch.setenv("GREENLIGHT_HOME", str(target))
+        checks = {c["check"]: c for c in diag.doctor(quick=True)["checks"]}
+        return checks["home_writable"]["ok"]
+
+    # 1. Nested non-existent path inside a writable ancestor -> ok, without creating the directory
+    nested = tmp_path / "nested" / "does" / "not" / "exist" / "gl"
+    assert home_ok(nested) is True
+    assert not (tmp_path / "nested").exists()
+
+    # 2. Existing regular file blocking a nested path (including via `..` traversal) -> not writable
+    blocker = tmp_path / "blocker_file"
+    blocker.write_text("x")
+    assert home_ok(blocker / "nested" / "gl") is False
+    assert home_ok(blocker / ".." / "gl") is False
+
+    # 3. Broken symlink at GREENLIGHT_HOME -> not writable
+    broken = tmp_path / "broken_gl"
+    broken.symlink_to(tmp_path / "missing_target")
+    assert home_ok(broken) is False
+
+    # 4. Nested non-existent path under a read-only ancestor (direct or via symlink + `..`) -> not writable
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro = tmp_path / "readonly"
+        ro_sub = ro / "sub"
+        ro_sub.mkdir(parents=True)
+        link_to_ro_sub = tmp_path / "link_to_ro_sub"
+        link_to_ro_sub.symlink_to(ro_sub)
+        ro.chmod(0o555)
+        try:
+            assert home_ok(ro / "nested" / "gl") is False
+            assert home_ok(link_to_ro_sub / ".." / "gl") is False
+        finally:
+            ro.chmod(0o755)
 
 
 def test_version_reads_git_head_without_spawning_git(tmp_path, monkeypatch):

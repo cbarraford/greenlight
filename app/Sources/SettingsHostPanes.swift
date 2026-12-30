@@ -641,8 +641,11 @@ extension SettingsView {
         }
     }
 
+    static func optBinding(_ k: String, in rs: RulesStore) -> Binding<Bool> {
+        Binding(get: { rs.flagOption(k) }, set: { rs.setFlagOption(k, $0) })
+    }
     func optBinding(_ k: String) -> Binding<Bool> {
-        Binding(get: { rs.options[k] != nil }, set: { v in if v { rs.options[k] = "" } else { rs.options[k] = nil } })
+        Self.optBinding(k, in: rs)
     }
     func optText(_ k: String) -> Binding<String> {
         Binding(get: { rs.options[k] ?? "" }, set: { v in
@@ -650,22 +653,17 @@ extension SettingsView {
             if s.isEmpty { rs.options[k] = nil } else { rs.options[k] = s }
         })
     }
+    static func optChoice(_ k: String, in rs: RulesStore) -> Binding<String> {
+        Binding(get: { rs.choiceOption(k) }, set: { rs.setChoiceOption(k, $0) })
+    }
     func optChoice(_ k: String) -> Binding<String> {
-        Binding(get: { (rs.options[k] ?? "").lowercased() }, set: { v in
-            if v.isEmpty { rs.options[k] = nil } else { rs.options[k] = v }
-        })
+        Self.optChoice(k, in: rs)
+    }
+    static func humanApprovalBinding(in rs: RulesStore) -> Binding<String> {
+        Binding(get: { rs.humanApprovalOption() }, set: { rs.setHumanApprovalOption($0) })
     }
     var humanApprovalBinding: Binding<String> {
-        Binding(
-            get: {
-                if let v = rs.options["human_approval"]?.lowercased(), v == "true" || v == "false" { return v }
-                return rs.options["no_human_approval"] != nil ? "false" : ""
-            },
-            set: { v in
-                rs.options["no_human_approval"] = nil
-                if v.isEmpty { rs.options["human_approval"] = nil } else { rs.options["human_approval"] = v }
-            }
-        )
+        Self.humanApprovalBinding(in: rs)
     }
 
     @ViewBuilder var lifecycle: some View {
