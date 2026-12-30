@@ -344,11 +344,14 @@ def test_concurrent_boards_send_one_timer_ping(net):
             orig_site
             + f"\nimport sys\nsys.path.insert(0, {beta_scripts!r})\nimport diag\ndiag._awake_secs = lambda: 1e9\n"
         )
-        procs = [
-            subprocess.Popen([str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": cmd},
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL)
+        procs.extend(
+            subprocess.Popen(
+                [str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": cmd},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )
             for _ in range(3)
-        ]
+        )
         for p in procs:
             out, err = p.communicate(timeout=30)
             assert p.returncode == 0, err
@@ -356,7 +359,8 @@ def test_concurrent_boards_send_one_timer_ping(net):
     finally:
         for p in procs:
             if p.poll() is None:
-                p.kill()
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(p.pid, signal.SIGKILL)
                 with contextlib.suppress(subprocess.SubprocessError):
                     p.communicate(timeout=5)
         site_py.write_text(orig_site)
@@ -414,7 +418,8 @@ def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
         run_cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py run beta -- dash.py board"
         run_proc = subprocess.Popen(
             [str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": run_cmd},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home,
+            stdin=subprocess.DEVNULL, start_new_session=True,
         )
         poke_pid = int(alpha.py(
             "import peers, subprocess\n"
@@ -439,11 +444,12 @@ def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
         beta.thaw()
         if run_proc is not None:
             if run_proc.poll() is None:
-                run_proc.kill()
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(run_proc.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.SubprocessError):
                 run_proc.communicate(timeout=5)
         if poke_pid is not None and not poke_exited:
-            ps = subprocess.run(["ps", "-p", str(poke_pid), "-o", "command="], capture_output=True, text=True)
+            ps = subprocess.run(["ps", "-ww", "-p", str(poke_pid), "-o", "command="], capture_output=True, text=True)
             if ps.returncode == 0 and "cleanup.py" in ps.stdout:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(poke_pid, signal.SIGKILL)

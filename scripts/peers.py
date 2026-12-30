@@ -117,9 +117,12 @@ def _cache_lock():
     """Exclusive lock around peers-cache.json read-merge-ping-write; yields False if locking failed."""
     with contextlib.ExitStack() as stack:
         locked = False
-        with contextlib.suppress(OSError):
+        try:
             stack.enter_context(state_io.file_lock(_cache_path().with_suffix(".lock"), mode=0o600))
             locked = True
+        except OSError as e:
+            import diag  # noqa: PLC0415
+            diag.event("peers", op="lock", **diag.failure(e))
         yield locked
 
 
@@ -135,22 +138,23 @@ def _at(entry):
         return 0.0
 
 
-def _merge_peer(prev, got, now=None):
+def _fresh(entry, now):
+    """True when a cached peer entry is a dict stamped within PEERS_TTL of `now` (and not future-dated)."""
+    return isinstance(entry, dict) and 0 <= now - _at(entry) <= PEERS_TTL
+
+
+def _merge_peer(prev, got, now):
     """Merge a fetched entry with a cached one, preserving newer entries and previously learned hostnames."""
-    if isinstance(prev, dict):
-        now = time.time() if now is None else now
-        prev_at, got_at = _at(prev), _at(got)
-        if got_at < prev_at <= now:
-            if not prev.get("host"):
-                learned = _short(str(got.get("host") or ""))
-                if learned:
-                    prev = {**prev, "host": learned}
-            return prev, False
-        if not got.get("host"):
-            learned = _short(str(prev.get("host") or ""))
-            if learned:
-                got = {**got, "host": learned}
-    return got, True
+    if not isinstance(prev, dict):
+        return got, True
+    prev_at, got_at = _at(prev), _at(got)
+    keep_prev = got_at < prev_at and (prev_at <= now or got_at > now)
+    winner, fallback = (prev, got) if keep_prev else (got, prev)
+    if not winner.get("host"):
+        learned = _short(str(fallback.get("host") or ""))
+        if learned:
+            winner = {**winner, "host": learned}
+    return winner, not keep_prev
 
 
 SCOPED_RUNS = {("dash.py", "board")}  # what reads the chat window's pick there too
@@ -347,7 +351,7 @@ def boards(refresh=False):
     ps = peers()
     cache = read_cache()["peers"]
     now = time.time()
-    stale = [p for p in ps if refresh or not isinstance(cache.get(p), dict) or not 0 <= now - _at(cache[p]) <= PEERS_TTL]
+    stale = [p for p in ps if refresh or not _fresh(cache.get(p), now)]
     if stale:
         import diag  # noqa: PLC0415 - here: dash.board imports this module on every board
         with diag.span("peers", op="boards") as sp, concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -477,11 +481,11 @@ def refresh_later():
     ps = peers()
     cache = read_cache()["peers"]
     now = time.time()
-    if not ps or all(isinstance(cache.get(p), dict) and 0 <= now - _at(cache[p]) <= PEERS_TTL for p in ps):
+    if not ps or all(_fresh(cache.get(p), now) for p in ps):
         return
     mark = home() / "peers-refresh.mark"
     try:
-        if time.time() - mark.stat().st_mtime < LIST_TIMEOUT + 10:
+        if 0 <= now - mark.stat().st_mtime < LIST_TIMEOUT + 10:
             return
     except OSError:
         pass

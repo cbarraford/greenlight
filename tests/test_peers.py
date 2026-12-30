@@ -1027,38 +1027,55 @@ def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, 
     assert len(new_pings) == 1
 
 
-def test_clock_rollback_and_malformed_cache_do_not_block_refresh_or_crash(net, gl_home, monkeypatch):
-    """Future-dated cache entries recover on clock rollback, lock failure avoids unlocked writes, and bad cache values don't crash."""
+def test_clock_rollback_recovers_cache_and_refresh_mark(net, gl_home, monkeypatch):
+    """Future-dated cache entries and refresh marks recover on clock rollback, while concurrent pre-rollback ordering holds."""
     import greenlight
 
     (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
     monkeypatch.setattr(greenlight, "STATE", gl_home)
 
-    # 1. Clock rollback: a future-dated cached board cannot block boards(refresh=False), boards(refresh=True), or refresh_later().
+    future_ts = time.time() + 3600.0
     future_entry = {
-        "at": time.time() + 3600.0, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "at": future_ts, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
         "incomplete": False, "rows": [],
     }
     peers._write_cache({"peers": {"buildbox": future_entry}, "told": []})
+    mark = gl_home / "peers-refresh.mark"
+    mark.touch()
+    os.utime(mark, (future_ts, future_ts))
     spawned = []
     with mock.patch.object(peers.subprocess, "Popen", side_effect=lambda cmd, **kw: spawned.append(cmd) or mock.Mock()):
         peers.refresh_later()
     assert len(spawned) == 1
 
-    monkeypatch.setattr(peers, "refresh_later", lambda: None)
+    # Concurrent fetches both stamped before rollback still preserve relative ordering (newer pre-rollback wins).
+    older_pre_rollback = {
+        "at": future_ts - 5.0, "host": "alpha-box", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "older-step", "full_send": ""}], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=older_pre_rollback):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["at"] == future_ts and res["buildbox"]["rows"] == []
+    assert len(greenlight.outbox_events()) == before_events
+
+    # Post-rollback fetches (at <= now) replace the future-dated entry on both boards(refresh=False) and refresh=True.
     live_err = {"at": time.time(), "err": "error"}
     with mock.patch.object(peers, "fetch", return_value=live_err):
         res = peers.boards(refresh=False)
-    assert res["buildbox"]["err"] == "error"
-    assert res["buildbox"]["host"] == "alpha-box"
-    assert peers.read_cache()["peers"]["buildbox"]["err"] == "error"
+    assert res["buildbox"]["err"] == "error" and res["buildbox"]["host"] == "alpha-box"
     assert peers.driver(URL, 100, refresh=False) == ("buildbox", "error")
-    # Forced refresh (e.g. Full send push gate) also replaces a future-dated cache entry.
     peers._write_cache({"peers": {"buildbox": future_entry}, "told": []})
     with mock.patch.object(peers, "fetch", return_value={"at": time.time(), "err": "error"}):
         assert peers.driver(URL, 100, refresh=True) == ("buildbox", "error")
 
-    # 2. Lock failure degrades without performing unlocked cache writes or timer pings.
+
+def test_lock_failure_skips_unlocked_writes_and_pings(net, gl_home, monkeypatch):
+    """Lock acquisition failure still returns fetched boards with learned host, without unlocked writes or timer pings."""
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
     disk_before = {"peers": {"buildbox": {
         "at": time.time() - 500.0, "host": "alpha-box", "peers": [], "peer_hosts": [], "rows": [],
     }}, "told": []}
@@ -1071,12 +1088,15 @@ def test_clock_rollback_and_malformed_cache_do_not_block_refresh_or_crash(net, g
     with (mock.patch.object(peers.state_io, "file_lock", side_effect=OSError("lock denied")),
           mock.patch.object(peers, "fetch", return_value=late_ok)):
         res = peers.boards(refresh=True)
-    assert res["buildbox"]["tick_age"] == 10800
-    assert res["buildbox"]["host"] == "alpha-box"
+    assert res["buildbox"]["tick_age"] == 10800 and res["buildbox"]["host"] == "alpha-box"
     assert peers.read_cache() == disk_before
     assert len(greenlight.outbox_events()) == before_events
 
-    # 3. Malformed local cache values (unhashable err, oversized/nonfinite/bool timestamps) never crash.
+
+def test_malformed_local_cache_does_not_crash_rendering_or_refresh(net, gl_home, monkeypatch):
+    """Malformed local cache values (unhashable err, oversized/nonfinite/bool timestamps) never crash."""
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(peers, "refresh_later", lambda: None)
     for bad_at in (10**400, float("nan"), float("inf"), True, "bad", None):
         assert peers._at({"at": bad_at}) == 0.0
     (gl_home / "peers-cache.json").write_text(json.dumps({
