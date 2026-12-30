@@ -1,6 +1,9 @@
 """Helpers the non-Orca backends share: git facts Orca reports itself, orca flag parsing, what an agent's terminal shows
 (agent_state: one System One choice over its last lines, for any harness; draft: text typed but not sent), and goal
 storage for ADEs with no comment/description field."""
+
+from __future__ import annotations
+
 import contextlib
 import fcntl
 import hashlib
