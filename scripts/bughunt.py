@@ -2242,12 +2242,12 @@ def agent_candidates(
         chain.sort(key=lambda entry: entry[0] == author)
     if _logins_listed(chain):  # quota by bughunt's own login: local checks only in eligible()
         ready, held = _own_login_free(chain)
-        eligible, skips = harness.eligible(ready, quota_checked=True, record=record and chain[0] not in held)
+        eligible, skips = harness.eligible(ready, quota_checked=True, record=record and chain[0] not in held, headless=mode != "lifecycle")
         if record and eligible and (why := held.get(chain[0])):  # as eligible() reports a skipped first choice
             harness.emit_fallback(harness.canonical(chain[0][0]), harness.canonical(eligible[0][0]), eligible[0][1], why)
         skips = [f"{h}:{m} ({why})" if m else f"{h} ({why})" for (h, m, _), why in held.items()] + skips
     else:
-        eligible, skips = harness.eligible(chain, record=record)
+        eligible, skips = harness.eligible(chain, record=record, headless=mode != "lifecycle")
     for reason in skips:
         print(f"Skipping {reason}", file=sys.stderr)
     return eligible
@@ -4428,7 +4428,7 @@ def _probe_agent_auth(eng: str) -> tuple[bool, str]:
         if not agent_candidates([eng], "bughunt"):
             return False, f"capped ({capped})"
         return True, "fallback model available"
-    if why := harness.unavailable(eng):
+    if why := harness.unavailable(eng, headless=True):
         return False, "not installed" if why == "missing" else "logged out"
     return True, "installed+auth" if eng in ("claude", "codex", "agy") else "installed"
 

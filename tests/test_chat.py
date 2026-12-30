@@ -3913,11 +3913,15 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
     for sid in (None, "previous"):
         cmd, _ = chat.harness.argv(engine, "hi", sid=sid, settings=chat._chief_settings(engine))
         flags = " ".join(cmd)
-        assert all(str(p) in flags for p in [home, *roots]) and str(outside) not in flags.replace(f"read_file({outside})", "").replace(f"Read(/{outside}/**)", "")
+        cleaned = flags.replace(f"Read(/{outside}/**)", "")
+        for tool in chat.chief_perms.AGY_READ_TOOLS:
+            cleaned = cleaned.replace(f"{tool}({outside}/**)", "").replace(f"{tool}({outside})", "")
+        assert all(str(p) in flags for p in [home, *roots]) and str(outside) not in cleaned
         assert ("echo private" in flags) == (engine == "claude")
         if engine == "codex":
             assert "workspace-write" not in flags and "features.shell_tool=false" in flags
             assert "chief_read.py" in flags and 'default_permissions="chief"' in flags
+            assert f'"{home}/diag/salt"="none"' in flags and f'"{home}/secrets"="none"' in flags
         else:
             policy = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
             assert any("gh pr view" in rule for rule in policy["allow"])
@@ -3926,10 +3930,14 @@ def test_chief_scoped_provider_launch(engine, tmp_path, monkeypatch):
                 assert "--mode" not in cmd
                 settings = json.loads(cmd[cmd.index("--settings") + 1])
                 assert settings["toolPermission"] == "request-review" and not settings["allowNonWorkspaceAccess"]
-                # chief_perms._secret_rules() adds exactly these two, each once; past them the list is what it was
-                for folder in ("secrets", "webhooks"):
-                    policy["deny"].remove(f"read_file({home}/{folder})")
-                assert set(policy["deny"]) == {"write_file(*)", "edit_file(*)", f"read_file({outside})"}
+                expected_read_pats = {
+                    str(outside), f"{outside}/**",
+                    *(f"{home}/{p}" for p in ("secrets", "secrets/**", "webhooks", "webhooks/**", "diag/salt", "salt", "**/salt",
+                                              "*.token", "**/*.token", "*.key", "**/*.key", "*.p8", "**/*.p8")),
+                }
+                expected_deny = ({f"{t}(*)" for t in chat.chief_perms.AGY_WRITE_TOOLS}
+                                 | {f"{t}({p})" for t in chat.chief_perms.AGY_READ_TOOLS for p in expected_read_pats})
+                assert set(policy["deny"]) == expected_deny
                 assert set(policy["allow"]) == {f"command({cli} {group} {verb})"
                                                 for cli, group, verbs in chat.chief_perms.FORGE_READS for verb in verbs}
                 assert {cmd[i + 1] for i, flag in enumerate(cmd) if flag == "--add-dir"} == {
@@ -7333,3 +7341,31 @@ def test_hex_sha_boundaries_whitespace_normalization_and_binding_module():
     assert chat.head_bound("I  can merge #42. Watch #42?")
     assert chat.head_bound("I\t\tcan approve #42. Hold #42?")
     assert not chat.head_bound("Your  push  landed.  Watch  #42?")
+
+
+def test_corrupt_utf8_session_files_fall_back_to_fresh_session(gl_home, monkeypatch):
+    """Corrupted non-UTF-8 or NUL-containing Chief session files must return None rather than crashing turns."""
+    chat_dir = gl_home / "chat-corrupt"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(chat, "DIR", str(chat_dir))
+    monkeypatch.setattr(chat, "PIDFILE", str(chat_dir / "pid"))
+    monkeypatch.delenv("GREENLIGHT_ONLY", raising=False)
+
+    sess_path = pathlib.Path(chat.session_path("claude"))
+    owner_path = chat_dir / f"session_owner_claude{chat.scope_suffix()}"
+
+    sess_path.write_bytes(b"\xff\xfe\x00corrupt")
+    owner_path.write_bytes(b"\xff\xfe\x00corrupt")
+    assert chat.session("claude") is None
+    assert chat.session_owner("claude") is None
+    assert chat._session_stamp("claude") is None
+
+    # Valid UTF-8 containing embedded NUL or empty content also falls back cleanly
+    for bad in (b"sid\x00bad", b""):
+        sess_path.write_bytes(bad)
+        assert chat.session("claude") is None
+        assert chat._session_stamp("claude") is None
+
+    # Writing a fresh session recovers cleanly
+    assert chat.session("claude", "fresh-sid") == "fresh-sid"
+    assert chat._session_stamp("claude") is not None
