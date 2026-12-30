@@ -943,10 +943,9 @@ func normalizePosixPath(_ raw: String, cwd: String = "", localHome: String? = ni
 }
 /// Local machine hostnames (lowercased: full, short, and `<short>.local`) used to match RFC 8089 `file://<host>/path` URIs on local panes.
 func currentLocalHostNames() -> Set<String> {
-    var raw = [ProcessInfo.processInfo.hostName, localDefault]
     var buf = [CChar](repeating: 0, count: 256)
-    if gethostname(&buf, 255) == 0 { raw.append(String(cString: buf)) }
-    return normalizedFileHostAliases(raw)
+    guard gethostname(&buf, 255) == 0 else { return [] }
+    return normalizedFileHostAliases([String(cString: buf)])
 }
 private func stripTrailingHostDot(_ s: String) -> String {
     s.hasSuffix(".") && !s.hasSuffix("..") ? String(s.dropLast()) : s
@@ -972,16 +971,18 @@ private func normalizedFileHostAliases(_ names: [String]) -> Set<String> {
 }
 private func isValidFileURIHost(_ host: String) -> Bool {
     guard !host.isEmpty, host.count <= 255, !host.contains(".."),
-          !host.hasPrefix("."), !host.hasSuffix("."), !host.hasPrefix("-"), !host.hasSuffix("-") else { return false }
+          !host.hasPrefix("."), !host.hasSuffix("."),
+          !host.hasPrefix("-"), !host.hasSuffix("-"),
+          !host.hasPrefix("_"), !host.hasSuffix("_") else { return false }
     return host.unicodeScalars.allSatisfy { s in
         (s.value >= 0x30 && s.value <= 0x39)
         || (s.value >= 0x61 && s.value <= 0x7a)
         || s.value == 0x2d || s.value == 0x2e || s.value == 0x5f
     }
 }
-private func isAllowedFileURIHost(_ uriHost: String, paneHost: String, localHosts: Set<String>) -> Bool {
+private func isAllowedFileURIHost(_ uriHost: String, paneHost: String, localHosts: Set<String>?) -> Bool {
     if uriHost.isEmpty || uriHost == "localhost" || uriHost == "localhost.localdomain" || uriHost == "127.0.0.1" { return true }
-    if isLocalHost(paneHost) { return normalizedFileHostAliases(Array(localHosts)).contains(uriHost) }
+    if isLocalHost(paneHost) { return normalizedFileHostAliases(Array(localHosts ?? currentLocalHostNames())).contains(uriHost) }
     var target = paneHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if let at = target.lastIndex(of: "@") { target = String(target[target.index(after: at)...]) }
     if let colon = target.firstIndex(of: ":") { target = String(target[..<colon]) }
@@ -990,14 +991,15 @@ private func isAllowedFileURIHost(_ uriHost: String, paneHost: String, localHost
     if uriHost == target { return true }
     guard !isIPv4HostLiteral(target), !isIPv4HostLiteral(uriHost),
           let tShort = target.split(separator: ".").first,
-          let uShort = uriHost.split(separator: ".").first else { return false }
-    return tShort == uShort
+          let uShort = uriHost.split(separator: ".").first,
+          tShort == uShort else { return false }
+    return !target.contains(".") || !uriHost.contains(".") || target == "\(tShort).local" || uriHost == "\(uShort).local"
 }
 /// Validates and extracts a POSIX path from a standard RFC 8089 `file://` URI for `.openFile`.
 /// Accepts empty host, `localhost`/`127.0.0.1`, this Mac's hostname (local panes), or the pane's remote host
-/// (exact or short-name match for non-IP hostnames). Rejects non-`file:` schemes, userinfo, ports, backslashes,
-/// UNC `file:////...` paths, traversal (`..` / `%2e%2e`), encoded slashes (`%2f` / `%5c`), and control bytes.
-func parseOpenFileURI(_ raw: String, paneHost: String, localHosts: Set<String> = currentLocalHostNames()) -> String? {
+/// (exact match, or short-name / `<short>.local` match for non-IP hostnames). Rejects non-`file:` schemes,
+/// userinfo, ports, backslashes, UNC `file:////...` paths, traversal (`..` / `%2e%2e`), encoded slashes (`%2f` / `%5c`), and control bytes.
+func parseOpenFileURI(_ raw: String, paneHost: String, localHosts: Set<String>? = nil) -> String? {
     guard raw.lowercased().hasPrefix("file://"), !raw.contains("\\") else { return nil }
     let afterScheme = raw.dropFirst(7)
     let endOfPath = afterScheme.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
@@ -1005,13 +1007,11 @@ func parseOpenFileURI(_ raw: String, paneHost: String, localHosts: Set<String> =
     guard let firstSlash = authorityAndPath.firstIndex(of: "/") else { return nil }
     let rawHost = String(authorityAndPath[..<firstSlash])
     let rawPath = String(authorityAndPath[firstSlash...])
-    guard rawPath.hasPrefix("/"), !rawPath.hasPrefix("//") else { return nil }
+    guard !rawPath.hasPrefix("//") else { return nil }
     if !rawHost.isEmpty {
         let hostNorm = stripTrailingHostDot(rawHost.lowercased())
         guard isValidFileURIHost(hostNorm), isAllowedFileURIHost(hostNorm, paneHost: paneHost, localHosts: localHosts) else { return nil }
     }
-    guard let u = URL(string: raw) ?? raw.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
-          u.scheme?.lowercased() == "file", u.user == nil, u.password == nil, u.port == nil else { return nil }
     var segments = [String]()
     for seg in rawPath.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
         guard let dec = String(seg).removingPercentEncoding else { return nil }

@@ -5995,11 +5995,15 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
     hostname: parseFileTarget("file://workbox.local/srv/gl/README.md"),
     shortHost: parseFileTarget("file://devbox/srv/gl/my%20file.py:42:5"),
     encodedHash: parseFileTarget("file://workbox.local/srv/gl/fix-%231.md"),
+    encodedColon: parseFileTarget("file://devbox/srv/report%3A42"),
+    encodedParen: parseFileTarget("file://devbox/srv/report%29"),
+    proseDot: parseFileTarget("file://workbox.local/srv/gl/README.md.", true),
     fragment: parseFileTarget("file://workbox.local/srv/gl/README.md#L10"),
     trailingDotHost: parseFileTarget("file://workbox.local./srv/gl/README.md"),
     rejected: [
       parseFileTarget("file://workbox.local/srv/gl/../etc/passwd"),
       parseFileTarget("file://workbox.local/srv/gl/%2e%2e/etc/passwd"),
+      parseFileTarget("file://workbox.local/srv/gl/..:10"),
       parseFileTarget("file://workbox.local/srv/gl/foo%00bar"),
       parseFileTarget("file://workbox.local/srv/gl/foo%0abar"),
       parseFileTarget("file://workbox.local/srv/gl/a%2fb"),
@@ -6010,23 +6014,32 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
       parseFileTarget("file://acct@devbox/srv/gl/README.md"),
       parseFileTarget("file://workbox.local:8080/srv/gl/README.md"),
       parseFileTarget("file://a..b/srv/gl/README.md"),
+      parseFileTarget("file://_devbox/srv/gl/README.md"),
+      parseFileTarget("file://devbox_/srv/gl/README.md"),
+      parseFileTarget("file://256.0.0.1/srv/gl/README.md"),
       parseFileTarget("file://bad host/srv/gl/README.md"),
       parseFileTarget("smb://server/share/file.txt"),
       parseFileTarget("javascript:alert(1)"),
     ],
   }));
-  assert.deepEqual(parsed.localEmpty, {path: "/srv/gl/README.md", line: null, col: null});
-  assert.deepEqual(parsed.localhost, {path: "/srv/gl/README.md", line: null, col: null});
-  assert.deepEqual(parsed.hostname, {path: "/srv/gl/README.md", line: null, col: null});
-  assert.deepEqual(parsed.shortHost, {path: "/srv/gl/my file.py", line: 42, col: 5});
-  assert.deepEqual(parsed.encodedHash, {path: "/srv/gl/fix-#1.md", line: null, col: null});
-  assert.deepEqual(parsed.fragment, {path: "/srv/gl/README.md", line: null, col: null});
-  assert.deepEqual(parsed.trailingDotHost, {path: "/srv/gl/README.md", line: null, col: null});
+  assert.deepEqual(parsed.localEmpty, {path: "/srv/gl/README.md", line: null, col: null, uri: "file:///srv/gl/README.md"});
+  assert.deepEqual(parsed.localhost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://localhost/srv/gl/README.md"});
+  assert.deepEqual(parsed.hostname, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.shortHost, {path: "/srv/gl/my file.py", line: 42, col: 5, uri: "file://devbox/srv/gl/my%20file.py"});
+  assert.deepEqual(parsed.encodedHash, {path: "/srv/gl/fix-#1.md", line: null, col: null, uri: "file://workbox.local/srv/gl/fix-%231.md"});
+  assert.deepEqual(parsed.encodedColon, {path: "/srv/report:42", line: null, col: null, uri: "file://devbox/srv/report%3A42"});
+  assert.deepEqual(parsed.encodedParen, {path: "/srv/report)", line: null, col: null, uri: "file://devbox/srv/report)"});
+  assert.deepEqual(parsed.proseDot, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.fragment, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local/srv/gl/README.md"});
+  assert.deepEqual(parsed.trailingDotHost, {path: "/srv/gl/README.md", line: null, col: null, uri: "file://workbox.local./srv/gl/README.md"});
   assert.equal(parsed.rejected.every(v => v === null), true, "all malformed/unsafe file URIs rejected");
   // End-to-end OSC 8 rendering, hover preview, ⌘-click, and Open button for file://<hostname>/path
   const seq = [
     `\x1b]8;;file://workbox.local/srv/gl/README.md\x07README.md\x1b]8;;\x07`,
     `\x1b]8;;file://devbox/srv/gl/my%20file.py:42:5\x07my file.py\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%3A42\x07report:42\x1b]8;;\x07`,
+    `\x1b]8;;file://devbox/srv/report%29\x07report)\x1b]8;;\x07`,
+    `\x1b]8;;file://other.example/srv/gl/config.json\x07foreign\x1b]8;;\x07`,
     `\x1b]8;;file://workbox.local/srv/gl/%2e%2e/etc/passwd\x07badlink\x1b]8;;\x07`,
     `\x1b]8;;file:////server/share/secret.txt\x07unclink\x1b]8;;\x07`,
   ].join("\r\n") + "\r\n";
@@ -6034,7 +6047,7 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
   await page.waitForTimeout(100);
   const r = await page.$eval("#stage .root:not([hidden]) .pane canvas", c => c.getBoundingClientRect().toJSON());
   const {cw, ch} = await page.evaluate(() => { const t = cur.focus.t; return {cw: t.renderer.charWidth, ch: t.renderer.charHeight} });
-  // Row 0: file://workbox.local/srv/gl/README.md — hover preview + ⌘-click
+  // Row 0: file://workbox.local/srv/gl/README.md — hover preview + ⌘-click preserves file://<host> URI for Swift validation
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 0.5); await page.waitForTimeout(80);
   assert.equal(await page.textContent("#lnkDest"), "file://workbox.local/srv/gl/README.md");
   assert.match(await page.textContent("#lnkOpen"), /Open in Zed/);
@@ -6042,22 +6055,38 @@ test("OSC 8 file://<hostname>/path hyperlinks work across standard tool output a
   await page.mouse.click(r.x + 2 * cw, r.y + ch * 0.5);
   await page.keyboard.up("Meta");
   let opened = (await posts(page, "openFile")).pop();
-  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "/srv/gl/README.md", line: undefined, col: undefined});
-  // Row 1: file://devbox/srv/gl/my%20file.py:42:5 — hover preview + Open button
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://workbox.local/srv/gl/README.md", line: undefined, col: undefined});
+  // Row 1: file://devbox/srv/gl/my%20file.py:42:5 — hover preview + Open button preserves host URI and passes line/col separately
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 1.5); await page.waitForTimeout(80);
   assert.equal(await page.textContent("#lnkDest"), "file://devbox/srv/gl/my%20file.py:42:5");
   await page.click("#lnkOpen");
   opened = (await posts(page, "openFile")).pop();
-  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "/srv/gl/my file.py", line: 42, col: 5});
-  // Row 2 & Row 3: unsafe OSC 8 file URIs must NOT register as links
-  const openCountBefore = (await posts(page, "openFile")).length;
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/gl/my%20file.py", line: 42, col: 5});
+  // Row 2 & Row 3: encoded colon and paren survive without bogus :line extraction or punctuation stripping
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 2.5); await page.waitForTimeout(80);
-  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("etc/passwd")), true, "traversal OSC 8 ignored");
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report%3A42", line: undefined, col: undefined});
   await page.mouse.move(r.x + 2 * cw, r.y + ch * 3.5); await page.waitForTimeout(80);
+  await page.click("#lnkOpen");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://devbox/srv/report)", line: undefined, col: undefined});
+  // Row 4: foreign hostname is preserved across the bridge so TerminalBridge.parseOpenFileURI rejects it against paneHost
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 4.5); await page.waitForTimeout(80);
+  await page.keyboard.down("Meta");
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 4.5);
+  await page.keyboard.up("Meta");
+  opened = (await posts(page, "openFile")).pop();
+  assert.deepEqual({ws: opened.ws, path: opened.path, line: opened.line, col: opened.col}, {ws: "/w/fix-login", path: "file://other.example/srv/gl/config.json", line: undefined, col: undefined});
+  // Row 5 & Row 6: unsafe OSC 8 file URIs must NOT register as links
+  const openCountBefore = (await posts(page, "openFile")).length;
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 5.5); await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("etc/passwd")), true, "traversal OSC 8 ignored");
+  await page.mouse.move(r.x + 2 * cw, r.y + ch * 6.5); await page.waitForTimeout(80);
   assert.equal(await page.evaluate(() => $("lnk").hidden || !$("lnkDest").textContent.includes("secret.txt")), true, "UNC OSC 8 ignored");
   await page.keyboard.down("Meta");
-  await page.mouse.click(r.x + 2 * cw, r.y + ch * 2.5);
-  await page.mouse.click(r.x + 2 * cw, r.y + ch * 3.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 5.5);
+  await page.mouse.click(r.x + 2 * cw, r.y + ch * 6.5);
   await page.keyboard.up("Meta");
   assert.equal((await posts(page, "openFile")).length, openCountBefore, "unsafe OSC 8 links never emit openFile");
 }, "?editor=Zed");

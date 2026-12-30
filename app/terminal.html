@@ -1807,33 +1807,36 @@ function logicalLine(t, absRow){
   return {y0, y1, text, starts};
 }
 const FILE_HOST_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?$/;
-function parseFileTarget(raw){
+function parseFileTarget(raw, fromText = false){
   if (!raw || typeof raw !== "string") return null;
   let path = raw, line = null, col = null;
   if (/^file:\/\//i.test(path)) {
+    if (fromText) path = path.replace(/[.,;!?]+$/, "");
     if (path.includes("\\")) return null;
     const fm = path.match(/^file:\/\/([^/?#]*)(\/[^?#]*)(?:[?#].*)?$/i);
     if (!fm) return null;
-    const host = fm[1], rawPath = fm[2];
+    const host = fm[1];
+    let rawPath = fm[2];
     if (rawPath.startsWith("//")) return null;
     if (host) {
       const h = host.endsWith(".") ? host.slice(0, -1) : host;
       if (!FILE_HOST_RE.test(h) || h.includes("..")) return null;
     }
-    try {
-      const u = new URL(path);
-      if (u.protocol !== "file:" || u.username || u.password || u.port) return null;
-      const parts = [];
-      for (const seg of rawPath.slice(1).split("/")) {
-        const dec = decodeURIComponent(seg);
-        if (dec === ".." || dec.includes("/") || dec.includes("\\") || /[\x00-\x1f\x7f]/.test(dec)) return null;
-        parts.push(dec);
-      }
-      path = "/" + parts.join("/");
-    } catch { return null }
-  } else if (/^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?::\d+)?$)/.test(path)) {
-    return null;
+    try { new URL(path) } catch { return null }
+    const lm = rawPath.match(/^(\/.+?):(\d+)(?::(\d+))?$/);
+    if (lm) { rawPath = lm[1]; line = +lm[2]; col = lm[3] ? +lm[3] : null }
+    const parts = [];
+    for (const seg of rawPath.slice(1).split("/")) {
+      let dec;
+      try { dec = decodeURIComponent(seg) } catch { return null }
+      if (dec === ".." || dec.includes("/") || dec.includes("\\") || /[\x00-\x1f\x7f]/.test(dec)) return null;
+      parts.push(dec);
+    }
+    path = "/" + parts.join("/");
+    const uri = "file://" + host + "/" + parts.map(encodeURIComponent).join("/");
+    return {path, line, col, uri};
   }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?::\d+)?$)/.test(path)) return null;
   const m = path.match(/^(.*?):(\d+)(?::(\d+))?$/);
   if (m) { path = m[1]; line = +m[2]; col = m[3] ? +m[3] : null }
   path = path.replace(/[.,;!?)\]]+$/, "");
@@ -1863,7 +1866,7 @@ function cellLinkAt(p, e){
     const prev = m.index > 0 ? ln.text.slice(Math.max(0, m.index - 3), m.index) : "";
     if (prev.endsWith("://") || /[\w@:-]$/.test(prev)) continue;  // avoid matching inside wrapped https://... URLs or user@host
     if (m.index <= at && at < m.index + m[0].length) {
-      const ft = parseFileTarget(m[0]);
+      const ft = parseFileTarget(m[0], true);
       if (ft) return {kind: "file", url: m[0], label: m[0], file: ft, x0: Math.max(0, col - (at - m.index)), x1: Math.min(t.cols - 1, col + (m.index + m[0].length - at - 1)), vy};
     }
   }
@@ -1871,7 +1874,7 @@ function cellLinkAt(p, e){
 }
 function openResolvedLink(p, link){
   if (link.kind === "url") return post({cmd: "url", url: link.url, ws: p.tab.ws});
-  if (link.kind === "file" && link.file) return post({cmd: "openFile", ws: p.tab.ws, cwd: p.cwd || "", path: link.file.path, ...(link.file.line ? {line: link.file.line} : {}), ...(link.file.col ? {col: link.file.col} : {})});
+  if (link.kind === "file" && link.file) return post({cmd: "openFile", ws: p.tab.ws, cwd: p.cwd || "", path: link.file.uri || link.file.path, ...(link.file.line ? {line: link.file.line} : {}), ...(link.file.col ? {col: link.file.col} : {})});
 }
 let lnkT;
 function linkHover(p, e){
