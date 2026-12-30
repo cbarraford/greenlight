@@ -38,10 +38,10 @@ MAIN_ID = "main"
 DEFAULT_TITLE = "Main"
 TAB_ID_RE = re.compile(r"^(?:main|tab-[1-9][0-9]{0,9})$")
 ORPHAN_DIR_RE = re.compile(r"^chat(?:-phone)?-(tab-[1-9][0-9]{0,9})$")
-CHAT_DIR_NAME_RE = re.compile(r"^chat(?:-[1-9][0-9]{0,9})?(?:-tab-[1-9][0-9]{0,9})?$")
-CLAUDE_SESSION_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?$")
-CLAUDE_OWNER_RE = re.compile(r"^session_owner_claude(?:\.[0-9a-f]+)?$")
-CONTINUATION_RE = re.compile(r"^continuation(?:\.[0-9a-f]+)?\.json$")
+SECONDARY_DIR_NAME_RE = re.compile(r"^chat-[1-9][0-9]{0,9}(?:-tab-[1-9][0-9]{0,9})?$")
+CLAUDE_SESSION_RE = re.compile(r"^session(?:_claude\.[0-9a-f]+)?(?:\.[0-9a-f]+)?(?:_window)?$")
+CLAUDE_OWNER_RE = re.compile(r"^session_owner_claude(?:\.[0-9a-f]+)?(?:_window)?$")
+CONTINUATION_RE = re.compile(r"^continuation(?:\.[0-9a-f]+)?(?:_window)?\.json$")
 MAX_TABS = 12
 MAX_TITLE = 40
 AUTO_TITLE_MAX = 24
@@ -211,6 +211,8 @@ def _whole(doc: Any) -> bool:
             return False
         if "auto" in t and not isinstance(t["auto"], bool):
             return False
+        if "forked_from" in t and not valid_id(t["forked_from"]):
+            return False
         seen.add(t["id"])
     sel, seq, rev = doc.get("selected"), doc.get("select_seq"), doc.get("rev")
     if sel is not None and (not valid_id(sel) or sel not in seen):
@@ -251,7 +253,13 @@ def _store() -> Iterator[dict[str, Any]]:
 
 
 def _public_tabs(tabs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{"id": t["id"], "title": t["title"], "created": t["created"], "updated": t["updated"]} for t in tabs]
+    out: list[dict[str, Any]] = []
+    for t in tabs:
+        rec: dict[str, Any] = {"id": t["id"], "title": t["title"], "created": t["created"], "updated": t["updated"]}
+        if valid_id(t.get("forked_from")):
+            rec["forked_from"] = t["forked_from"]
+        out.append(rec)
+    return out
 
 
 def state() -> tuple[list[dict[str, Any]], str, int, int]:
@@ -436,6 +444,11 @@ def _fork_title(source_title: str) -> str:
     return clean_title(f"{base[: MAX_TITLE - len(suffix)].rstrip()}{suffix}", DEFAULT_TITLE)
 
 
+def _session_digest(sid: str) -> str:
+    """Match `chat._session_digest(sid, '')` so Claude's copied continuation `seen` hashes remain valid."""
+    return hashlib.sha256(json.dumps([sid, ""]).encode()).hexdigest()
+
+
 def _sanitize_continuation(raw: bytes, claude_sids: set[str]) -> bytes | None:
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -444,7 +457,7 @@ def _sanitize_continuation(raw: bytes, claude_sids: set[str]) -> bytes | None:
     if not isinstance(doc, dict):
         return None
     # Keep seen hashes only for copied Claude sessions (which use --fork-session); clear all others so Codex/Agy/etc. get recent exchanges.
-    keep_hashes = {hashlib.sha256((sid + "\0").encode()).hexdigest()[:16] for sid in claude_sids if sid}
+    keep_hashes = {_session_digest(sid) for sid in claude_sids if sid}
     for key in ("recent", "questions"):
         rows = doc.get(key)
         if isinstance(rows, list):
@@ -482,46 +495,109 @@ def _sanitize_phone_thread(raw: bytes) -> bytes | None:
     return json.dumps(out).encode("utf-8")
 
 
-def _fork_chat_dir(src: Path, dst: Path, *, phone: bool = False) -> None:
-    """Copy Claude sessions (marked for one-shot --fork-session), continuation context, and (for phone) thread history."""
-    if not src.is_dir():
+def _materialize_phone_thread(source_id: str) -> None:
+    """Flush any completed turn logs into `thread.json` before forking (caller holds `tab_lock_path(source_id)`)."""
+    if not (phone_dir(source_id) / "thread.json").is_file():
         return
-    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fork_claude: dict[str, str] = {}
-    with contextlib.suppress(OSError):
-        for entry in src.iterdir():
+    import phone_chief
+    with phone_chief._thread_inner(source_id):
+        pass
+
+
+def _merge_source_fork_marker(src: Path, fork_claude: dict[str, str]) -> None:
+    """Mark `src` so its next Claude turn also runs `--fork-session`, freezing the shared snapshot for all forks."""
+    marker = src / ".fork-claude"
+    existing_sids: dict[str, str] = {}
+    role = "source"
+    if marker.exists():
+        raw = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            if isinstance(raw.get("sids"), dict):
+                existing_sids = {str(k): str(v) for k, v in raw["sids"].items()}
+                if raw.get("role") == "fork":
+                    role = "fork"
+            else:
+                existing_sids = {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+                role = "fork"
+    existing_sids.update(fork_claude)
+    state_io.write_private_atomic(marker, json.dumps({"sids": existing_sids, "role": role}))
+
+
+def _scan_fork_sources(src: Path) -> tuple[dict[str, str], dict[str, str], dict[str, bytes]]:
+    """Read Claude session, owner, and continuation files from `src` (ignoring vanished entries, propagating other OSErrors)."""
+    sessions: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    continuations: dict[str, bytes] = {}
+    for entry in src.iterdir():
+        try:
             if not entry.is_file():
                 continue
             name = entry.name
             if CLAUDE_SESSION_RE.fullmatch(name):
-                with contextlib.suppress(OSError):
-                    sid = entry.read_text(encoding="utf-8").strip()
-                    if sid:
-                        state_io.write_private_atomic(dst / name, sid)
-                        fork_claude[name] = sid
+                if sid := entry.read_text(encoding="utf-8").strip():
+                    sessions[name] = sid
             elif CLAUDE_OWNER_RE.fullmatch(name):
-                with contextlib.suppress(OSError):
-                    state_io.write_private_atomic(dst / name, entry.read_text(encoding="utf-8"))
-    if fork_claude:
-        state_io.write_private_atomic(dst / ".fork-claude", json.dumps(fork_claude))
-    sids = set(fork_claude.values())
-    with contextlib.suppress(OSError):
-        for entry in src.iterdir():
-            if entry.is_file() and CONTINUATION_RE.fullmatch(entry.name):
-                with contextlib.suppress(OSError):
-                    if clean := _sanitize_continuation(entry.read_bytes(), sids):
-                        state_io.write_private_atomic(dst / entry.name, clean.decode("utf-8"))
+                owners[name] = entry.read_text(encoding="utf-8")
+            elif CONTINUATION_RE.fullmatch(name):
+                continuations[name] = entry.read_bytes()
+        except FileNotFoundError:
+            continue
+    return sessions, owners, continuations
+
+
+def _fork_chat_dir(src: Path, dst: Path, *, phone: bool = False) -> None:
+    """Copy Claude sessions (marked for one-shot --fork-session), continuation context, and (for phone) thread history.
+    Raises OSError on I/O failure so callers never commit a half-copied fork."""
+    if not src.is_dir():
+        return
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sessions, owners, continuations = _scan_fork_sources(src)
+    # Write `.fork-claude` markers BEFORE copying session files so a crash can never leave a bare copied source SID.
+    if sessions:
+        state_io.write_private_atomic(dst / ".fork-claude", json.dumps({"sids": sessions, "role": "fork"}))
+        _merge_source_fork_marker(src, sessions)
+    for name, sid in sessions.items():
+        state_io.write_private_atomic(dst / name, sid)
+    for name, owner in owners.items():
+        state_io.write_private_atomic(dst / name, owner)
+    sids = set(sessions.values())
+    for name, raw in continuations.items():
+        if clean := _sanitize_continuation(raw, sids):
+            state_io.write_private_atomic(dst / name, clean.decode("utf-8"))
     if phone and (tf := src / "thread.json").is_file():
-        with contextlib.suppress(OSError):
-            if clean_thread := _sanitize_phone_thread(tf.read_bytes()):
-                state_io.write_private_atomic(dst / "thread.json", clean_thread.decode("utf-8"))
+        try:
+            raw_thread = tf.read_bytes()
+        except FileNotFoundError:
+            raw_thread = b""
+        if raw_thread and (clean_thread := _sanitize_phone_thread(raw_thread)):
+            state_io.write_private_atomic(dst / "thread.json", clean_thread.decode("utf-8"))
+
+
+def _window_prefix(dir_name: str) -> str:
+    parts = dir_name.split("-")
+    return f"{parts[0]}-{parts[1]}" if len(parts) >= 2 else ""
 
 
 def fork_dir(src_name: str, dst_name: str) -> dict[str, Any]:
     """Fork a secondary Center window's chat directory (`chat-<n>` -> `chat-<n>-tab-<k>`) safely on this host."""
-    if not CHAT_DIR_NAME_RE.fullmatch(src_name) or not CHAT_DIR_NAME_RE.fullmatch(dst_name) or src_name == dst_name:
+    if (
+        not SECONDARY_DIR_NAME_RE.fullmatch(src_name)
+        or not SECONDARY_DIR_NAME_RE.fullmatch(dst_name)
+        or src_name == dst_name
+        or _window_prefix(src_name) != _window_prefix(dst_name)
+    ):
         return {"ok": False, "error": "Invalid chat directory name."}
-    _fork_chat_dir(paths.state_path(src_name), paths.state_path(dst_name), phone=False)
+    lock_dir = paths.state_path("chat-tab-locks")
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dst = paths.state_path(dst_name)
+    with state_io.file_lock(lock_dir / f"dir-{_window_prefix(src_name)}.lock"):
+        if dst.exists():
+            return {"ok": False, "error": "Destination directory already exists."}
+        try:
+            _fork_chat_dir(paths.state_path(src_name), dst, phone=False)
+        except OSError:
+            shutil.rmtree(dst, ignore_errors=True)
+            return {"ok": False, "error": "Couldn't copy tab context."}
     return {"ok": True}
 
 
@@ -531,32 +607,43 @@ def fork(source_id: str, title: str | None = None, *, select: bool = False) -> d
         return {"ok": False, "error": "Unknown tab id."}
     sweep_orphans()
     now = int(time.time())
-    with state_io.file_lock(tab_lock_path(source_id)), _store() as doc:
-        src_idx = next((i for i, t in enumerate(doc["tabs"]) if t["id"] == source_id), None)
-        if src_idx is None:
-            return {"ok": False, "error": "That tab does not exist.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
-        if len(doc["tabs"]) >= MAX_TABS:
-            return {"ok": False, "error": f"You can have up to {MAX_TABS} chat tabs."}
-        used = {t["id"] for t in doc["tabs"]}
-        disk = _disk_tab_numbers()
-        nxt = max(int(doc["next"]), (max(disk) + 1) if disk else 1)
-        while f"tab-{nxt}" in used or nxt in disk:
-            nxt += 1
-        tid = f"tab-{nxt}"
-        doc["next"] = nxt + 1
-        label = clean_title(title, "") or _fork_title(str(doc["tabs"][src_idx]["title"]))
-        _fork_chat_dir(mac_dir(source_id), mac_dir(tid), phone=False)
-        _fork_chat_dir(phone_dir(source_id), phone_dir(tid), phone=True)
-        tab: dict[str, Any] = {"id": tid, "title": label, "created": now, "updated": now}
-        doc["tabs"].insert(src_idx + 1, tab)
-        sel_event: tuple[str, int] | None = None
-        if select:
-            seq = int(doc.get("select_seq") or 0) + 1
-            doc["selected"], doc["select_seq"] = tid, seq
-            sel_event = (tid, seq)
-        out_tabs, cur_rev = _commit_and_notify(doc, selected=sel_event)
-        out_tab = _public_tabs([tab])[0]
-        cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
+    with state_io.file_lock(tab_lock_path(source_id)):
+        try:
+            _materialize_phone_thread(source_id)
+        except OSError:
+            return {"ok": False, "error": "Couldn't read tab history."}
+        with _store() as doc:
+            src_idx = next((i for i, t in enumerate(doc["tabs"]) if t["id"] == source_id), None)
+            if src_idx is None:
+                return {"ok": False, "error": "That tab does not exist.", "gone": True, "tabs": _public_tabs(doc["tabs"]), "rev": int(doc.get("rev") or 0)}
+            if len(doc["tabs"]) >= MAX_TABS:
+                return {"ok": False, "error": f"You can have up to {MAX_TABS} chat tabs."}
+            used = {t["id"] for t in doc["tabs"]}
+            disk = _disk_tab_numbers()
+            nxt = max(int(doc["next"]), (max(disk) + 1) if disk else 1)
+            while f"tab-{nxt}" in used or nxt in disk:
+                nxt += 1
+            tid = f"tab-{nxt}"
+            doc["next"] = nxt + 1
+            label = clean_title(title, "") or _fork_title(str(doc["tabs"][src_idx]["title"]))
+            mac_dst, phone_dst = mac_dir(tid), phone_dir(tid)
+            try:
+                _fork_chat_dir(mac_dir(source_id), mac_dst, phone=False)
+                _fork_chat_dir(phone_dir(source_id), phone_dst, phone=True)
+            except OSError:
+                shutil.rmtree(mac_dst, ignore_errors=True)
+                shutil.rmtree(phone_dst, ignore_errors=True)
+                return {"ok": False, "error": "Couldn't copy tab context."}
+            tab: dict[str, Any] = {"id": tid, "title": label, "created": now, "updated": now, "forked_from": source_id}
+            doc["tabs"].insert(src_idx + 1, tab)
+            sel_event: tuple[str, int] | None = None
+            if select:
+                seq = int(doc.get("select_seq") or 0) + 1
+                doc["selected"], doc["select_seq"] = tid, seq
+                sel_event = (tid, seq)
+            out_tabs, cur_rev = _commit_and_notify(doc, selected=sel_event)
+            out_tab = _public_tabs([tab])[0]
+            cur_sel, cur_seq = str(doc.get("selected") or out_tabs[0]["id"]), int(doc.get("select_seq") or 0)
     return {"ok": True, "tab": out_tab, "tabs": out_tabs, "rev": cur_rev, "selected": cur_sel, "select_seq": cur_seq}
 
 

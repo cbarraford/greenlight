@@ -30,6 +30,9 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
         var rev = 0
         var failClose = false
         var failReorder = false
+        var failForkDir = false
+        var deferReorders = false
+        var deferredReorderFinishes: [() -> Void] = []
         var hostTabList: [ChatTabInfo] = [ChatTabInfo.mainDefault()]
         var manualTitles: Set<String> = []
         var runCalls: [(cmd: String, host: String)] = []
@@ -71,26 +74,41 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
                 onFinish(RPCResult(stdout: String(decoding: data, as: UTF8.self), stderrTail: "", exitCode: 0))
                 return Process()
             }
+            if remote.contains("chat_tabs.py fork-dir ") {
+                if failForkDir {
+                    onFinish(RPCResult(stdout: "{\"ok\":false}", stderrTail: "offline", exitCode: 1))
+                } else {
+                    onFinish(RPCResult(stdout: "{\"ok\":true}", stderrTail: "", exitCode: 0))
+                }
+                return Process()
+            }
             if remote.contains("chat_tabs.py reorder") {
-                if failReorder {
-                    onFinish(RPCResult(stdout: "{\"ok\":false}", stderrTail: "offline", exitCode: 255))
-                    return Process()
+                let complete = {
+                    if self.failReorder {
+                        onFinish(RPCResult(stdout: "{\"ok\":false}", stderrTail: "offline", exitCode: 255))
+                        return
+                    }
+                    self.rev += 1
+                    let tokens = remote.split(whereSeparator: { $0.isWhitespace }).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) }
+                    if let idx = tokens.firstIndex(of: "reorder") {
+                        let wanted = Array(tokens[(idx + 1)...])
+                        let byId = Dictionary(uniqueKeysWithValues: self.hostTabList.map { ($0.id, $0) })
+                        let placed = wanted.compactMap { byId[$0] }
+                        let placedIDs = Set(placed.map(\.id))
+                        self.hostTabList = placed + self.hostTabList.filter { !placedIDs.contains($0.id) }
+                    }
+                    let obj: [String: Any] = [
+                        "ok": true, "rev": self.rev,
+                        "tabs": self.hostTabList.map { ["id": $0.id, "title": $0.title, "created": $0.created, "updated": $0.updated] },
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+                    onFinish(RPCResult(stdout: String(decoding: data, as: UTF8.self), stderrTail: "", exitCode: 0))
                 }
-                rev += 1
-                let tokens = remote.split(whereSeparator: { $0.isWhitespace }).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'\"")) }
-                if let idx = tokens.firstIndex(of: "reorder") {
-                    let wanted = Array(tokens[(idx + 1)...])
-                    let byId = Dictionary(uniqueKeysWithValues: hostTabList.map { ($0.id, $0) })
-                    let placed = wanted.compactMap { byId[$0] }
-                    let placedIDs = Set(placed.map(\.id))
-                    hostTabList = placed + hostTabList.filter { !placedIDs.contains($0.id) }
+                if deferReorders {
+                    deferredReorderFinishes.append(complete)
+                } else {
+                    complete()
                 }
-                let obj: [String: Any] = [
-                    "ok": true, "rev": rev,
-                    "tabs": hostTabList.map { ["id": $0.id, "title": $0.title, "created": $0.created, "updated": $0.updated] },
-                ]
-                let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
-                onFinish(RPCResult(stdout: String(decoding: data, as: UTF8.self), stderrTail: "", exitCode: 0))
                 return Process()
             }
             if remote.contains("chat_tabs.py close") {
@@ -839,6 +857,43 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
           && ChatTabDrag.clampedTranslation(for: "main", raw: -999, tabs: dragTabs, frames: dragFrames) == -12
           && ChatTabDrag.clampedTranslation(for: "tab-2", raw: 999, tabs: dragTabs, frames: dragFrames) == 12)
 
+    // Variable-width drag geometry: wide tab reaches narrow end tab, wellX aligns on rightward drag, cancel() sets latch
+    let varFrames: [String: CGRect] = [
+        "main": CGRect(x: 0, y: 0, width: 60, height: 24),
+        "tab-1": CGRect(x: 64, y: 0, width: 160, height: 24),
+    ]
+    let varTabs = Array(dragTabs.prefix(2))
+    let maxLeftDx = ChatTabDrag.clampedTranslation(for: "tab-1", raw: -999, tabs: varTabs, frames: varFrames)
+    let dragState = ChatTabDrag()
+    dragState.draggingID = "main"
+    dragState.cancel()
+    check("variable-width ChatTabDrag reaches narrow ends, aligns rightward wellX, and latches cancel()",
+          ChatTabDrag.targetIndex(for: "tab-1", translationX: maxLeftDx, tabs: varTabs, frames: varFrames) == 0
+          && ChatTabDrag.wellX(from: 0, target: 1, dragWidth: 60, targetFrame: varFrames["tab-1"]!) == 164
+          && ChatTabDrag.wellX(from: 1, target: 0, dragWidth: 160, targetFrame: varFrames["main"]!) == 0
+          && dragState.draggingID == nil && dragState.cancelled)
+
+    // Overlapping Mac reorders serialize per host so the latest user order always wins
+    let serExec = ChatTabsExec()
+    let serCore = Core(session: 0, executor: serExec)
+    serCore.chatHost = "local"
+    serCore.addTab(title: "One")
+    serCore.addTab(title: "Two")
+    serExec.deferReorders = true
+    let reorderCountBefore = serExec.runCalls.count
+    serCore.moveTab("tab-2", to: 0)
+    serCore.moveTab("tab-1", to: 0)
+    check("overlapping moveTab queues second reorder until first finishes",
+          serExec.runCalls.count == reorderCountBefore + 1
+          && serExec.deferredReorderFinishes.count == 1)
+    serExec.deferredReorderFinishes.removeFirst()()
+    check("second queued reorder dispatches after first completes and persists latest order",
+          serExec.runCalls.count == reorderCountBefore + 2
+          && serExec.deferredReorderFinishes.count == 1)
+    serExec.deferredReorderFinishes.removeFirst()()
+    check("serialized reorders settle on latest order",
+          serCore.tabs.map(\.id) == ["tab-1", "tab-2", "main"])
+
     // 7. Fork tab: copies visible history (sanitized) beside source tab and runs host fork / secondary fork-dir
     let fkExec = ChatTabsExec()
     let fkCore = Core(session: 0, executor: fkExec)
@@ -857,7 +912,7 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
           && fkCore.msgs.last?.asksPlainly == false && fkCore.msgs.last?.options.isEmpty == true
           && !fkCore.tabHasOpenQuestion("tab-1") && fkCore.tabHasOpenQuestion("main")
           && fkExec.runCalls.last?.cmd.contains("chat_tabs.py fork 'main'") == true)
-    // Secondary window forkTab copies history locally and invokes fork-dir for chat-<n>
+    // Secondary window forkTab waits for fork-dir, copies history locally, and refuses on failure
     var secForkSaved = 0
     let secFk = Core(session: 12, executor: fkExec)
     secFk.onSecondaryTabsChanged = { secForkSaved += 1 }
@@ -869,6 +924,24 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
           && secFk.msgs.map(\.text) == ["Secondary context", "Secondary reply"]
           && secForkSaved == 1
           && fkExec.runCalls.last?.cmd.contains("chat_tabs.py fork-dir 'chat-12' 'chat-12-tab-1'") == true)
+    fkExec.failForkDir = true
+    secFk.forkTab("main")
+    fkExec.failForkDir = false
+    check("secondary window forkTab does not create tab when fork-dir fails",
+          secFk.tabs.map(\.id) == ["main", "tab-1"] && secFk.msgs.last?.role == .note)
+
+    // Cross-device fork: meetTabs with forked_from copies local Mac transcript from source tab
+    let xdCore = Core(session: 0, executor: ChatTabsExec())
+    xdCore.chatHost = "local"
+    xdCore.msgs = [Msg(.you, "From Mac"), Msg(.greenlight, "Mac answer")]
+    xdCore.meetTabs([
+        ChatTabInfo.mainDefault(),
+        ChatTabInfo(id: "tab-7", title: "Main (fork)", created: 1, updated: 1, forked_from: "main"),
+    ], rev: 2, from: "local")
+    xdCore.switchTab(to: "tab-7")
+    check("meetTabs with forked_from copies local Mac transcript for cross-device fork",
+          xdCore.msgs.map(\.text) == ["From Mac", "Mac answer"])
+    try? FileManager.default.removeItem(at: xdCore.tabTranscriptFile(for: "tab-7", on: "local"))
 
     // 8. Background tab with unanswered plain question highlights immediately after relaunch / host switch (before opening it)
     let bgQExec = ChatTabsExec()
@@ -881,8 +954,12 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     bgQ.meetTabs([ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-9", title: "Saved Q", created: 1, updated: 1)], rev: 1, from: "local")
     check("background tab with saved plain question highlights immediately after meetTabs without opening it",
           bgQ.activeTabID == "main" && bgQ.tabHasOpenQuestion("tab-9"))
-    // Answering/clearing removes highlight
+    // Trailing informational note does NOT clear unanswered plain-question highlight
     bgQ.switchTab(to: "tab-9")
+    bgQ.msgs.append(Msg(.note, "Switched model"))
+    check("informational note does not clear unanswered plain-question highlight",
+          bgQ.tabHasOpenQuestion("tab-9"))
+    // Answering/clearing removes highlight
     bgQ.msgs.append(Msg(.you, "Yes, merge it"))
     check("answering plain question clears open-question highlight on tab",
           !bgQ.tabHasOpenQuestion("tab-9"))

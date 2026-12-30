@@ -495,8 +495,9 @@ private struct Talk: View {
     private func moveTab(_ id: String, to destinationIndex: Int) {
         guard !mutatingTab, let reordered = ChiefTabMetaSync.reordered(tabs, moving: id, to: destinationIndex) else { return }
         let previous = tabs
+        let revAtStart = lastTabsRev
         tabs = reordered
-        store.known.keep(reordered, "chief-tabs", host.host)
+        store.keep(reordered, "chief-tabs", host.host)
         mutatingTab = true
         Task {
             defer { mutatingTab = false }
@@ -505,8 +506,13 @@ private struct Talk: View {
                 guard store.paired(host.host) else { return }
                 applyTabMeta(mergeMutatedTabs(res.tabs), rev: res.rev, selected: nil, selectSeq: nil, activeTab: selectedTab)
             } catch {
-                tabs = previous
-                store.known.keep(previous, "chief-tabs", host.host)
+                guard store.paired(host.host) else { return }
+                if lastTabsRev == revAtStart {
+                    tabs = previous
+                    store.keep(previous, "chief-tabs", host.host)
+                    states[selectedTab]?.etag = nil
+                    beat += 1
+                }
                 states[selectedTab, default: TabState()].note = said(error, "couldn't reorder tabs.")
             }
         }

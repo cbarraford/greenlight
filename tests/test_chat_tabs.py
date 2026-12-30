@@ -798,7 +798,7 @@ def test_chat_tabs_reorder_cli_api_permissions_and_plain_asking(srv, home, capfd
 
 def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, monkeypatch, capfd):  # noqa: F811
     """Forking copies Claude session (marked for one-shot --fork-session), continuation, and sanitized phone thread beside source."""
-    import hashlib
+    import os
     import chat
     import harness
 
@@ -807,8 +807,11 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
     src_mac.mkdir(parents=True, exist_ok=True)
     src_sid = "11111111-2222-3333-4444-555555555555"
     (src_mac / "session").write_text(src_sid, encoding="utf-8")
+    (src_mac / "session_window").write_text("win-sid-1", encoding="utf-8")
+    (src_mac / "session_owner_claude_window").write_text("owner-win", encoding="utf-8")
     (src_mac / "session_codex").write_text("codex-sid-do-not-share", encoding="utf-8")
-    claude_h = hashlib.sha256((src_sid + "\0").encode()).hexdigest()[:16]
+    claude_h = chat._session_digest(src_sid, "")
+    win_h = chat._session_digest("win-sid-1", "")
     (src_mac / "continuation.json").write_text(
         json.dumps({
             "sessions": {"claude": {"instructions": "abc"}},
@@ -818,8 +821,23 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
         }),
         encoding="utf-8",
     )
+    (src_mac / "continuation_window.json").write_text(
+        json.dumps({
+            "sessions": {"claude": {"instructions": "win"}},
+            "scope": ["ws-a"],
+            "recent": [{"user": "Scoped Q?", "chief": "Scoped A.", "scope": ["ws-a"], "seen": {"claude": win_h, "codex": "other"}}],
+            "questions": [],
+        }),
+        encoding="utf-8",
+    )
     src_phone = chat_tabs.phone_dir("main")
-    src_phone.mkdir(parents=True, exist_ok=True)
+    (src_phone / "turns").mkdir(parents=True, exist_ok=True)
+    (src_phone / "turns" / "t2.json").write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    (src_phone / "turns" / "t2.jsonl").write_text(json.dumps({"e": "start"}) + "\n", encoding="utf-8")
+    (src_phone / "turns" / "t3.jsonl").write_text(
+        json.dumps({"e": "text", "delta": "Materialized reply"}) + "\n" + json.dumps({"e": "done", "ok": True}) + "\n",
+        encoding="utf-8",
+    )
     (src_phone / "thread.json").write_text(
         json.dumps({
             "messages": [
@@ -830,8 +848,9 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
                               "model": "claude", "accepted": False, "took": True, "asks": True},
                 },
                 {"id": "m2", "kind": "you", "text": "In flight", "at": 101.0, "denied": [], "turn": "t2"},
+                {"id": "m3", "kind": "you", "text": "Finished offline", "at": 102.0, "denied": [], "turn": "t3"},
             ],
-            "ids": ["m1", "m2"], "denied": ["x"], "stopped_untaken": ["m2"],
+            "ids": ["m1", "m2", "m3"], "denied": ["x"], "stopped_untaken": ["m2"],
         }),
         encoding="utf-8",
     )
@@ -844,52 +863,113 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
     assert forked["ok"] is True
     fid = forked["tab"]["id"]
     assert forked["tab"]["title"] == "Main (fork)"
+    assert forked["tab"]["forked_from"] == "main"
     assert [t["id"] for t in forked["tabs"]] == ["main", fid, t_other]
     assert forked["selected"] == fid
 
-    # Forked Mac dir has Claude session + .fork-claude marker, NO codex session, and sanitized continuation.json
+    # Forked Mac dir has Claude session + _window files + .fork-claude marker on BOTH dst and src, NO codex session, and sanitized continuation
     dst_mac = chat_tabs.mac_dir(fid)
     assert (dst_mac / "session").read_text(encoding="utf-8") == src_sid
+    assert (dst_mac / "session_window").read_text(encoding="utf-8") == "win-sid-1"
+    assert (dst_mac / "session_owner_claude_window").read_text(encoding="utf-8") == "owner-win"
     assert not (dst_mac / "session_codex").exists()
-    assert json.loads((dst_mac / ".fork-claude").read_text(encoding="utf-8")) == {"session": src_sid}
+    assert json.loads((dst_mac / ".fork-claude").read_text(encoding="utf-8")) == {
+        "sids": {"session": src_sid, "session_window": "win-sid-1"}, "role": "fork",
+    }
+    assert json.loads((src_mac / ".fork-claude").read_text(encoding="utf-8")) == {
+        "sids": {"session": src_sid, "session_window": "win-sid-1"}, "role": "source",
+    }
     cont = json.loads((dst_mac / "continuation.json").read_text(encoding="utf-8"))
     assert cont["sessions"] == {}
-    assert cont["recent"][0]["seen"] == {"claude": claude_h}  # codex cleared, claude preserved
+    assert cont["recent"][0]["seen"] == {"claude": claude_h}  # codex cleared, real claude digest preserved
+    cont_win = json.loads((dst_mac / "continuation_window.json").read_text(encoding="utf-8"))
+    assert cont_win["recent"][0]["seen"] == {"claude": win_h}
 
-    # Forked phone thread keeps completed history without stale approvals/options/asking or in-flight turns
+    # Forked phone thread keeps completed history (including materialized turn t3) without stale approvals/options/asking or in-flight turns
     dst_phone_thread = json.loads((chat_tabs.phone_dir(fid) / "thread.json").read_text(encoding="utf-8"))
-    assert len(dst_phone_thread["messages"]) == 1
-    assert dst_phone_thread["messages"][0]["text"] == "Status?"
+    assert [m["text"] for m in dst_phone_thread["messages"]] == ["Status?", "Finished offline"]
     assert dst_phone_thread["messages"][0]["reply"]["options"] == []
     assert dst_phone_thread["messages"][0]["reply"]["approvals"] == []
     assert dst_phone_thread["messages"][0]["reply"]["asks"] is False
+    assert dst_phone_thread["messages"][1]["reply"]["text"] == "Materialized reply"
     assert phone_chief._whole(dst_phone_thread) is True
 
-    # 4. chat.py fork marker lifecycle + harness.argv --fork-session flag
+    # 4. Real _run_chat_attempt execution path: fork-session flag, warm bypass, unsupported fallback rebuilds message, corrupt fails closed
     monkeypatch.setattr(chat, "DIR", str(dst_mac))
-    assert chat._should_fork_claude(src_sid) is True
+    assert chat._fork_claude_state(src_sid) == "fork"
+    seen_cmds: list[list[str]] = []
+    seen_msg_sids: list[str | None] = []
+    warm_called: list[bool] = []
+
+    class _FakeReq:
+        compact = False
+        verbose = False
+        stored: list[dict[str, str]] = []
+        prompt = "sys"
+        guard = None
+
+        def message(self, _engine, sid, _key, _seen, _handoff, _marker):
+            seen_msg_sids.append(sid)
+            return f"msg(sid={sid})"
+
+    def _fake_spawn(cmd, env=None):
+        seen_cmds.append(list(cmd))
+        return None, None, "model failed"
+
     with monkeypatch.context() as mc:
+        mc.setattr(chat, "emit", lambda **_: None)
+        mc.setattr(chat, "_spawn_run_proc", _fake_spawn)
+        mc.setattr(chat._cc_warm, "enabled", lambda: True)
+        mc.setattr(chat, "_run_warm", lambda *a, **kw: warm_called.append(True) or None)
         mc.setattr(harness, "_takes_flag", lambda _b, flag, _sub=None: flag == "--fork-session")
-        cmd_plain, _ = harness.argv("claude", "Normal resume", sid=src_sid)
-        assert "--resume" in cmd_plain and "--fork-session" not in cmd_plain
-        cmd_fork = harness.with_fork_session(cmd_plain)
-        assert "--resume" in cmd_fork and "--fork-session" in cmd_fork
-        assert cmd_fork[cmd_fork.index("--resume") + 2] == "--fork-session"
-    # Saving the new forked session id clears .fork-claude so future turns resume normally
+        # Forked tab passes --fork-session and bypasses warm runner
+        chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
+        assert "--fork-session" in seen_cmds[-1] and "--resume" in seen_cmds[-1]
+        assert not warm_called
+        assert seen_msg_sids[-1] == src_sid
+        # Source tab ALSO passes --fork-session so post-fork turns never mutate the frozen snapshot
+        mc.setattr(chat, "DIR", str(src_mac))
+        assert chat._fork_claude_state(src_sid) == "source"
+        chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
+        assert "--fork-session" in seen_cmds[-1] and "--resume" in seen_cmds[-1]
+        # Unsupported --fork-session on forked tab drops sid BEFORE building message (so continuation is injected)
+        mc.setattr(chat, "DIR", str(dst_mac))
+        mc.setattr(harness, "_takes_flag", lambda _b, _flag, _sub=None: False)
+        chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
+        assert "--resume" not in seen_cmds[-1] and "--fork-session" not in seen_cmds[-1]
+        assert seen_msg_sids[-1] is None
+        # Corrupt .fork-claude fails closed (drops sid instead of plain-resuming source)
+        (dst_mac / ".fork-claude").write_text("{corrupt", encoding="utf-8")
+        mc.setattr(harness, "_takes_flag", lambda _b, flag, _sub=None: flag == "--fork-session")
+        assert chat._fork_claude_state(src_sid) == "corrupt"
+        chat._run_chat_attempt("claude", None, None, src_sid, _FakeReq())
+        assert "--resume" not in seen_cmds[-1] and seen_msg_sids[-1] is None
+    # Saving a new session id clears .fork-claude (even if corrupt) so future turns resume normally
     chat.session("claude", "99999999-aaaa-bbbb-cccc-dddddddddddd")
     assert not (dst_mac / ".fork-claude").exists()
     assert chat._should_fork_claude("99999999-aaaa-bbbb-cccc-dddddddddddd") is False
     # Source tab's session was untouched
     assert (src_mac / "session").read_text(encoding="utf-8") == src_sid
 
-    # 5. fork-dir for secondary Center windows validates dir names and copies context
+    # 5. fork-dir for secondary Center windows validates dir names, rejects shared/existing/cross-window dirs, and copies context
     sec_src = home / "chat-5"
     sec_src.mkdir(parents=True, exist_ok=True)
     (sec_src / "session").write_text("sec-sid-1", encoding="utf-8")
     assert chat_tabs.fork_dir("../evil", "chat-5-tab-1")["ok"] is False
+    assert chat_tabs.fork_dir("chat", "chat-tab-1")["ok"] is False  # rejects shared dirs
+    assert chat_tabs.fork_dir("chat-5", "chat-6-tab-1")["ok"] is False  # rejects cross-window
     assert chat_tabs.fork_dir("chat-5", "chat-5-tab-1")["ok"] is True
+    assert chat_tabs.fork_dir("chat-5", "chat-5-tab-1")["ok"] is False  # rejects existing dst
     assert (home / "chat-5-tab-1" / "session").read_text(encoding="utf-8") == "sec-sid-1"
-    assert json.loads((home / "chat-5-tab-1" / ".fork-claude").read_text(encoding="utf-8")) == {"session": "sec-sid-1"}
+    assert json.loads((home / "chat-5-tab-1" / ".fork-claude").read_text(encoding="utf-8")) == {"sids": {"session": "sec-sid-1"}, "role": "fork"}
+    # Copy failure in fork_dir or fork cleans up dst and does not commit a half-copied tab
+    with monkeypatch.context() as mc:
+        mc.setattr(chat_tabs, "_fork_chat_dir", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+        tabs_before = [t["id"] for t in chat_tabs.load()]
+        assert chat_tabs.fork("main")["ok"] is False
+        assert [t["id"] for t in chat_tabs.load()] == tabs_before
+        assert chat_tabs.fork_dir("chat-5", "chat-5-tab-2")["ok"] is False
+        assert not (home / "chat-5-tab-2").exists()
 
     # 6. HTTP API POST /v1/chief/tabs/fork validates and forks beside source
     token = paired(srv)
@@ -901,4 +981,4 @@ def test_chat_tabs_fork_context_history_api_and_claude_fork_session(srv, home, m
     fid2 = r_ok.doc["tab"]["id"]
     assert [t["id"] for t in r_ok.doc["tabs"]] == ["main", fid, fid2, t_other]
     chief_doc = _chief_get(srv, token, tab=fid2).doc
-    assert len(chief_doc["messages"]) == 1 and chief_doc["messages"][0]["text"] == "Status?"
+    assert len(chief_doc["messages"]) == 2 and chief_doc["messages"][0]["text"] == "Status?"

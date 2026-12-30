@@ -1231,29 +1231,66 @@ def _fork_claude_path():
     return os.path.join(DIR, ".fork-claude")
 
 
-def _should_fork_claude(sid, subscription=None):
-    """True when this chat directory was forked from another tab and hasn't diverged its Claude session yet."""
+def _fork_claude_state(sid, subscription=None):
+    """Return 'fork', 'source', 'corrupt', or 'none' for `sid` in this chat directory."""
     if not sid:
-        return False
-    try:
-        with open(_fork_claude_path(), encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get(os.path.basename(session_path("claude", subscription))) == sid
-
-
-def _clear_fork_claude(path):
-    """Clear the one-shot Claude fork marker for `path` once the forked tab has saved its own session id."""
+        return "none"
     marker = _fork_claude_path()
     try:
         with open(marker, encoding="utf-8") as fh:
             data = json.load(fh)
+    except FileNotFoundError:
+        return "none"
     except (OSError, ValueError):
+        return "corrupt"
+    if not isinstance(data, dict):
+        return "corrupt"
+    key = os.path.basename(session_path("claude", subscription))
+    if "sids" in data:
+        sids = data.get("sids")
+        if not isinstance(sids, dict):
+            return "corrupt"
+        if sids.get(key) != sid:
+            return "none"
+        return "source" if data.get("role") == "source" else "fork"
+    return "fork" if data.get(key) == sid else "none"
+
+
+def _should_fork_claude(sid, subscription=None):
+    """True when this chat directory has a pending one-shot Claude fork marker for `sid`."""
+    return _fork_claude_state(sid, subscription) != "none"
+
+
+def _clear_fork_claude(path):
+    """Clear the one-shot Claude fork marker for `path` once the tab has saved its own session id."""
+    marker = _fork_claude_path()
+    try:
+        with open(marker, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
         return
-    if not isinstance(data, dict) or os.path.basename(path) not in data:
+    except (OSError, ValueError):
+        with contextlib.suppress(OSError):
+            os.remove(marker)
         return
-    data.pop(os.path.basename(path), None)
+    if not isinstance(data, dict):
+        with contextlib.suppress(OSError):
+            os.remove(marker)
+        return
+    key = os.path.basename(path)
+    if "sids" in data and isinstance(data.get("sids"), dict):
+        if key not in data["sids"]:
+            return
+        data["sids"].pop(key, None)
+        if data["sids"]:
+            _write_private(marker, json.dumps(data))
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(marker)
+        return
+    if key not in data:
+        return
+    data.pop(key, None)
     if data:
         _write_private(marker, json.dumps(data))
     else:
@@ -2813,6 +2850,15 @@ def _session_lost(result, sid):
 
 def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     """Run a provider, retrying once for an ignored message or a lost session."""
+    fork_state = _fork_claude_state(sid) if engine == "claude" and sid else "none"
+    fork_claude = False
+    if fork_state == "corrupt":
+        sid = None  # fail closed: corrupt .fork-claude must never plain-resume a potentially shared source SID
+    elif fork_state in ("fork", "source"):
+        if harness._takes_flag(harness.binary("claude"), "--fork-session"):
+            fork_claude = True
+        elif fork_state == "fork":
+            sid = None  # never resume & mutate the source tab's Claude session; build prompt with continuation
     key = f"{engine}:{sid or 'new'}"
     seen = None if request.compact else seen_load(key)
     emit(e="start", engine=engine, model=model or "default")
@@ -2831,14 +2877,12 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
             norm.image_refused, norm.image_partial, norm.text = False, "", ""
             norm.error = norm.pending_done = None
         # An approval belongs to the first invocation only. No retry may replay it.
-        fork = engine == "claude" and bool(session_id) and _should_fork_claude(session_id)
-        if fork and not harness._takes_flag(harness.binary("claude"), "--fork-session"):
-            session_id, fork = None, False  # never resume & mutate the source tab's Claude session
+        use_fork = fork_claude and engine == "claude" and bool(session_id) and session_id == sid
         try:
             cmd, payload = harness.argv(engine, message, model=model, effort=None if request.compact else effort,
                                         sid=session_id, system=request.prompt, stream=True, images=norm.images,
                                         allow=TURN.get("allow", ()) if first else (), settings=_chief_settings(engine))
-            if fork:
+            if use_fork:
                 cmd = harness.with_fork_session(cmd)
             new_sid, err = run(cmd, engine, payload, norm, check=first and not request.compact, guard=request.guard, defer_done=True)
         except (ValueError, OSError) as exc:
