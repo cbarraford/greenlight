@@ -1489,3 +1489,428 @@ def test_gh_branch_policy_single_flight_dedupes_and_isolates_copies(tmp_path: Pa
     assert results[0] is not results[1] and results[0]["methods"] is not results[1]["methods"]
     results[0]["methods"].append("merge")
     assert results[1]["methods"] == ["squash", "rebase"]
+
+
+def test_gh_branch_policy_fresh_scope_and_outage_preservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eval_gl = _fake_eval_gl(
+        lifecycle_opts=lambda _p: {},
+        repo_merge_method=lambda _p, o=None: lifecycle.repo_merge_method(o or {}, default_method="merge"),
+    )
+    ws = {"project": "acme/live", "forge": "github", "goal": "Ship it"}
+    live_rules: list[Any] | None = []
+    calls = [0]
+
+    gl_fake, _ = _gh_pr_fixture(tmp_path, "acme/live", [])
+
+    def dynamic_rules(_p: str, _b: str) -> list[Any] | None:
+        calls[0] += 1
+        return live_rules
+
+    gl_fake.gh_branch_rules = dynamic_rules
+    cache_path = tmp_path / "state" / "approval_rules.json"
+
+    # Initial fresh read allows all methods -> --merge
+    with forge.fresh_branch_policy():
+        pr1 = forge.gh_pr("acme/live", 42, gl=gl_fake)
+        # Second read inside the same fresh scope reuses the just-fetched policy
+        pr1_again = forge.gh_pr("acme/live", 42, gl=gl_fake)
+    assert calls[0] == 1 and pr1["_merge_methods"] == ["merge", "squash", "rebase"] and pr1_again["_merge_methods"] == pr1["_merge_methods"]
+    assert evaluator.check_merge(pr1, ws, gl=eval_gl)[2][-1] == "--merge"
+
+    # Tighten only allowed_merge_methods to [rebase]: non-fresh stays cached, fresh scope revalidates immediately
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    assert forge.gh_pr("acme/live", 42, gl=gl_fake)["_merge_methods"] == ["merge", "squash", "rebase"] and calls[0] == 1
+    with forge.fresh_branch_policy():
+        pr2 = forge.gh_pr("acme/live", 42, gl=gl_fake)
+    assert calls[0] == 2 and pr2["_merge_methods"] == ["rebase"] and pr2["_branch_rules_stale"] is False
+    assert evaluator.check_merge(pr2, ws, gl=eval_gl)[2][-1] == "--rebase"
+
+    # A nested fresh_branch_policy() starts a fresh scope and revalidates live
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]
+    with forge.fresh_branch_policy():
+        assert forge.gh_branch_policy("acme/live", "main", gl=gl_fake)["methods"] == ["squash"]  # type: ignore[index]
+        live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+        assert forge.gh_branch_policy("acme/live", "main", gl=gl_fake)["methods"] == ["squash"]  # type: ignore[index]
+        with forge.fresh_branch_policy():
+            assert forge.gh_branch_policy("acme/live", "main", gl=gl_fake)["methods"] == ["rebase"]  # type: ignore[index]
+    assert calls[0] == 4
+
+    # Expire cached rebase-only policy, then fail rules endpoint while GraphQL stays healthy:
+    # known restriction must be preserved (never downgraded to --merge) and flagged stale
+    cached = json.loads(cache_path.read_text())
+    cached["acme/live@main"]["at"] -= forge.APPROVAL_RULES_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    live_rules = None
+    with forge.fresh_branch_policy():
+        pr_outage = forge.gh_pr("acme/live", 42, gl=gl_fake)
+    assert calls[0] == 5 and pr_outage["_merge_methods"] == ["rebase"] and pr_outage["_branch_rules_stale"] is True
+    owner_o, act_o, cmd_o = evaluator.check_merge(pr_outage, ws, gl=eval_gl)
+    assert (owner_o, cmd_o[-1]) == ("me", "--rebase") and "using cached rules" in act_o
+    disk_outage = json.loads(cache_path.read_text())["acme/live@main"]
+    assert disk_outage["n"] == 0 and disk_outage["methods"] == ["rebase"] and disk_outage["stale"] is True
+
+    # Stale warning also appears on reviewers (cached approval count) and ci (pending semantic audit) verdicts
+    stale_rev_mr = {**pr_outage, "_approvals_required": 1, "_approved_by": []}
+    rev_gl = _fake_eval_gl(
+        lifecycle_opts=lambda _p: set(),
+        repo_merge_method=lambda _p, o=None: "merge",
+        repo_human_approval=lambda _o: True,
+        approvals_needed=forge.approvals_needed,
+    )
+    rev_owner, rev_act, rev_cmd = evaluator.check_merge(stale_rev_mr, ws, gl=rev_gl)
+    assert (rev_owner, rev_cmd) == ("reviewers", None) and "using cached rules" in rev_act
+    ci_gl = _fake_eval_gl(
+        lifecycle_opts=lambda _p: {"automerge"},
+        repo_merge_method=lambda _p, o=None: "merge",
+        repo_auto_merge=lambda _o: True,
+        _audit_merge_verdict=lambda _w, _m: {"ok": False, "pending": True, "failed": [], "target_oid": "base42"},
+    )
+    ci_owner, ci_act, ci_cmd = evaluator.check_merge(pr_outage, ws, gl=ci_gl)
+    assert ci_owner == "ci" and ci_cmd[-1] == "--rebase" and "using cached rules" in ci_act
+
+    # Repeated outage still preserves rebase-only; non-fresh hits 5-min stale TTL without spamming, retries after 5 min
+    with forge.fresh_branch_policy():
+        pr_outage2 = forge.gh_pr("acme/live", 42, gl=gl_fake)
+    assert calls[0] == 6 and pr_outage2["_merge_methods"] == ["rebase"] and pr_outage2["_branch_rules_stale"] is True
+    assert forge.gh_pr("acme/live", 42, gl=gl_fake)["_merge_methods"] == ["rebase"] and calls[0] == 6
+    cached = json.loads(cache_path.read_text())
+    cached["acme/live@main"]["at"] -= forge.APPROVAL_RULES_MISS_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    assert forge.gh_pr("acme/live", 42, gl=gl_fake)["_merge_methods"] == ["rebase"] and calls[0] == 7
+
+    # Restore endpoint immediately during the 5-min stale TTL: fresh scope recovers right away with no stale warning
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]
+    with forge.fresh_branch_policy():
+        pr_rec = forge.gh_pr("acme/live", 42, gl=gl_fake)
+    assert calls[0] == 8 and pr_rec["_merge_methods"] == ["squash"] and pr_rec["_branch_rules_stale"] is False
+    owner_r, act_r, cmd_r = evaluator.check_merge(pr_rec, ws, gl=eval_gl)
+    assert (owner_r, cmd_r[-1]) == ("me", "--squash") and "cached rules" not in act_r
+
+    # Transient OSError reading approval_rules.json never wipes cached restrictions for any branch
+    before_text = cache_path.read_text()
+    orig_read_text = Path.read_text
+
+    def failing_read(self: Path, *a: Any, **kw: Any) -> str:
+        if self == cache_path:
+            raise PermissionError("transient read error")
+        return orig_read_text(self, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_text", failing_read)
+        assert forge._save_failed_policy(cache_path, "acme/other@main", int(time.time()), state_dir_fn=gl_fake._ensure_state_dir) is None
+        forge.save_approval_rules(cache_path, "acme/other@main", {"n": 0, "linear": False, "methods": None, "at": 1}, state_dir_fn=gl_fake._ensure_state_dir)
+    assert cache_path.read_text() == before_text
+
+    # Corrupt non-UTF-8 bytes in approval_rules.json are treated as empty and cleanly replaced (never raise)
+    corrupt_path = tmp_path / "corrupt_state" / "approval_rules.json"
+    corrupt_path.parent.mkdir()
+    corrupt_path.write_bytes(b"\xff\xfe\x00invalid")
+    assert forge.load_approval_rules(corrupt_path) == {}
+    gl_corrupt = _rules_gl_fake(corrupt_path.parent, lambda *_a, **_kw: json.dumps([[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]]))
+    assert forge.gh_branch_policy("acme/corrupt-utf8", "main", gl=gl_corrupt)["methods"] == ["rebase"]  # type: ignore[index]
+
+    # Overlapping fresh scope does not coalesce onto an earlier in-flight gh_branch_rules() call
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    ov_calls = 0
+    ov_lock = threading.Lock()
+
+    def overlapping_run(_cmd: list[str], **_kw: Any) -> str:
+        nonlocal ov_calls
+        with ov_lock:
+            ov_calls += 1
+            n = ov_calls
+        if n == 1:
+            first_entered.set()
+            release_first.wait(timeout=5.0)
+            return json.dumps([[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "squash", "rebase"]}}]])
+        return json.dumps([[{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]])
+
+    gl_ov = _rules_gl_fake(tmp_path / "ov_state", overlapping_run)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fut_old = ex.submit(forge.gh_branch_policy, "acme/overlap", "main", gl=gl_ov)
+        assert first_entered.wait(timeout=2.0)
+
+        def run_fresh() -> dict[str, Any] | None:
+            with forge.fresh_branch_policy():
+                return forge.gh_branch_policy("acme/overlap", "main", gl=gl_ov)
+
+        fut_fresh = ex.submit(run_fresh)
+        fresh_pol = fut_fresh.result(timeout=5.0)
+        release_first.set()
+        old_pol = fut_old.result(timeout=5.0)
+    assert ov_calls == 2 and fresh_pol is not None and fresh_pol["methods"] == ["rebase"]
+    assert old_pol is not None and old_pol["methods"] == ["merge", "squash", "rebase"]
+    # Older in-flight request finishing late must NOT overwrite the newer fresh policy on disk,
+    # and a subsequent outage must preserve the newer rebase-only restriction.
+    ov_cache = tmp_path / "ov_state" / "approval_rules.json"
+    assert json.loads(ov_cache.read_text())["acme/overlap@main"]["methods"] == ["rebase"]
+    gl_ov_down = _rules_gl_fake(tmp_path / "ov_state", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("HTTP 502")))
+    with forge.fresh_branch_policy():
+        ov_stale = forge.gh_branch_policy("acme/overlap", "main", gl=gl_ov_down)
+    assert ov_stale is not None and ov_stale["methods"] == ["rebase"] and ov_stale["stale"] is True
+
+    # A newer failed read must NOT advance the written sequence and block an older authoritative success from persisting
+    fail_first_cache = tmp_path / "fail_first_state" / "approval_rules.json"
+    seq_ok = forge._next_policy_seq(fail_first_cache, "acme/fail-seq@main")
+    seq_fail = forge._next_policy_seq(fail_first_cache, "acme/fail-seq@main")
+    ensure_ff = lambda: fail_first_cache.parent.mkdir(parents=True, exist_ok=True)
+    assert forge._save_failed_policy(fail_first_cache, "acme/fail-seq@main", int(time.time()), state_dir_fn=ensure_ff, seq=seq_fail) is None
+    forge.save_approval_rules(
+        fail_first_cache, "acme/fail-seq@main",
+        {"n": 0, "linear": False, "methods": ["rebase"], "at": int(time.time())},
+        state_dir_fn=ensure_ff, seq=seq_ok,
+    )
+    assert json.loads(fail_first_cache.read_text())["acme/fail-seq@main"]["methods"] == ["rebase"]
+
+    # Cold-start outage caches n=None for non-fresh calls, but fresh scope recovers immediately once endpoint returns
+    gl_cold, _ = _gh_pr_fixture(tmp_path, "acme/cold", [])
+    cold_rules: list[Any] | None = None
+    cold_calls = [0]
+    gl_cold.gh_branch_rules = lambda _p, _b: (cold_calls.__setitem__(0, cold_calls[0] + 1), cold_rules)[1]
+    with forge.fresh_branch_policy():
+        assert forge.gh_branch_policy("acme/cold", "main", gl=gl_cold) is None
+    assert cold_calls[0] == 1 and forge.gh_branch_policy("acme/cold", "main", gl=gl_cold) is None and cold_calls[0] == 1
+    cold_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    with forge.fresh_branch_policy():
+        pr_cold_rec = forge.gh_pr("acme/cold", 42, gl=gl_cold)
+    assert cold_calls[0] == 2 and pr_cold_rec["_merge_methods"] == ["rebase"]
+
+    # Expired malformed ruleset followed by read failure keeps failing closed (never unblocks to --merge)
+    gl_mal, _ = _gh_pr_fixture(tmp_path, "acme/mal-outage", [])
+    mal_rules: list[Any] | None = [{"type": "pull_request", "parameters": {"allowed_merge_methods": "bad"}}]
+    gl_mal.gh_branch_rules = lambda _p, _b: mal_rules
+    assert forge.gh_pr("acme/mal-outage", 42, gl=gl_mal)["_merge_methods_blocked"] is True
+    cached = json.loads(cache_path.read_text())
+    cached["acme/mal-outage@main"]["at"] -= forge.APPROVAL_RULES_MISS_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    mal_rules = None
+    with forge.fresh_branch_policy():
+        pr_mal_stale = forge.gh_pr("acme/mal-outage", 42, gl=gl_mal)
+    assert pr_mal_stale["_merge_methods_blocked"] is True and pr_mal_stale["_branch_rules_stale"] is True
+    owner_m, act_m, cmd_m = evaluator.check_merge(pr_mal_stale, {"project": "acme/mal-outage", "forge": "github", "goal": "Ship"}, gl=eval_gl)
+    assert (owner_m, cmd_m) == ("me", None) and "no usable merge method" in act_m and "using cached rules" in act_m
+
+
+def test_scan_fresh_and_orchestrate_guard_revalidate_gh_branch_policy(gl_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import greenlight
+    import orchestrate
+
+    state = gl_home
+    monkeypatch.setattr(greenlight, "ME", "alice")
+    monkeypatch.setattr(greenlight, "CONFIG", {**greenlight.CONFIG, "merge_method": "merge", "require_human_approval": False})
+
+    live_rules: list[Any] | None = []
+    rules_calls = [0]
+    graphql_resp = {
+        "data": {
+            "viewer": {"login": "alice"},
+            "repository": {
+                "defaultBranchRef": {"name": "main"},
+                "viewerDefaultMergeMethod": "MERGE",
+                "mergeCommitAllowed": True,
+                "squashMergeAllowed": True,
+                "rebaseMergeAllowed": True,
+                "openPrs": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [{
+                        "number": 42, "headRefName": "feat", "baseRefName": "main",
+                        "updatedAt": "2026-01-02", "headRefOid": "sha42", "isDraft": False,
+                        "reviewDecision": "APPROVED", "isCrossRepository": False,
+                        "author": {"login": "alice"}, "headRepository": None,
+                        "headRepositoryOwner": {"login": "alice"},
+                        "closingIssuesReferences": {"nodes": []},
+                    }],
+                },
+                "pullRequest": {
+                    "number": 42, "url": "https://github.com/acme/scan/pull/42", "title": "PR 42", "body": "",
+                    "state": "OPEN", "isDraft": False, "createdAt": "2026-01-01", "updatedAt": "2026-01-02", "mergedAt": None,
+                    "author": {"login": "alice", "avatarUrl": None},
+                    "headRefName": "feat", "headRefOid": "sha42", "isCrossRepository": False,
+                    "baseRefName": "main",
+                    "baseRef": {
+                        "target": {"oid": "base42"},
+                        "branchProtectionRule": {"requiredApprovingReviewCount": 0, "requiresLinearHistory": False},
+                    },
+                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
+                    "labels": {"nodes": []}, "milestone": None, "assignees": {"nodes": []},
+                    "reviewRequests": {"nodes": []}, "latestOpinionatedReviews": {"nodes": []},
+                    "myReviews": {"totalCount": 0, "nodes": []},
+                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
+                },
+            },
+        }
+    }
+
+    def fake_run(cmd: list[str], **_kw: Any) -> str:
+        if "graphql" in cmd:
+            pr_num = next((int(str(a)[2:]) for a in cmd if str(a).startswith("n=")), 42)
+            resp = json.loads(json.dumps(graphql_resp))
+            resp["data"]["repository"]["pullRequest"]["number"] = pr_num
+            resp["data"]["repository"]["pullRequest"]["url"] = f"https://github.com/acme/scan/pull/{pr_num}"
+            resp["data"]["repository"]["pullRequest"]["headRefName"] = "feat" if pr_num == 42 else f"feat{pr_num}"
+            return json.dumps(resp)
+        if any("/rules/branches/" in str(a) for a in cmd):
+            rules_calls[0] += 1
+            if live_rules is None:
+                raise RuntimeError("HTTP 502")
+            return json.dumps([live_rules])
+        return "[]"
+
+    wt_path = str(tmp_path / "wt")
+    (tmp_path / "wt").mkdir()
+    wt = {
+        "worktreeId": "wt-1", "name": "feat", "path": wt_path, "branch": "feat",
+        "repoId": "github:acme/scan", "comment": "Merge #42", "pr": {"number": 42},
+    }
+    monkeypatch.setattr(greenlight, "run", fake_run)
+    monkeypatch.setattr(greenlight, "_scan_inputs", lambda _only: ([wt], {"github:acme/scan": ("github", "acme/scan")}, {}))
+    monkeypatch.setattr(greenlight, "_scan_rows", lambda *_a, **_kw: ([{
+        "id": "wt-1", "name": "feat", "path": wt_path, "branch": "feat", "project": "acme/scan", "forge": "github",
+        "goal": "Merge #42", "comment": "Merge #42", "linked_mr": 42, "agent": {"state": "none", "idle_h": None},
+    }], [], {}))
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda _p: {"name": "default.md", "opts": [], "stages": [{"key": "merge", "done": "merged"}]})
+    monkeypatch.setattr(greenlight, "lifecycle_opts", lambda _p: set())
+    monkeypatch.setattr(greenlight, "lifecycle", lambda _p: ("default.md", ["merge"]))
+    monkeypatch.setattr(greenlight, "holds_tip", lambda *_a, **_kw: True)
+    monkeypatch.setattr(greenlight, "born_after", lambda *_a, **_kw: False)
+    monkeypatch.setattr(greenlight, "lookup_branch", lambda r: (r["branch"], True))
+
+    # 1. Fresh workspace scan sees all methods -> --merge
+    r1 = greenlight.scan(save=True, workspace="feat")["rows"][0]
+    assert r1["next"]["step"] == "merge" and r1["next"]["cmd"][-1] == "--merge" and rules_calls[0] == 1, r1["next"]
+
+    # 2. Tighten ruleset to [rebase] without aging cache -> fresh workspace scan immediately emits --rebase
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    r2 = greenlight.scan(save=True, workspace="feat")["rows"][0]
+    assert r2["next"]["step"] == "merge" and r2["next"]["cmd"][-1] == "--rebase" and rules_calls[0] == 2
+
+    # 3. Expire rebase-only cache, fail rules endpoint once -> keeps --rebase + stale warning (never --merge)
+    cache_path = state / "approval_rules.json"
+    cached = json.loads(cache_path.read_text())
+    cached["acme/scan@main"]["at"] -= forge.APPROVAL_RULES_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    live_rules = None
+    r3 = greenlight.scan(save=True, workspace="feat")["rows"][0]
+    assert r3["next"]["cmd"][-1] == "--rebase" and "using cached rules" in r3["next"]["action"] and rules_calls[0] == 3
+
+    # 4. Restore endpoint to [squash] and scan --fresh immediately -> recovers --squash within 5-min miss TTL
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]
+    r4 = greenlight.scan(save=True, reuse=False)["rows"][0]
+    assert r4["next"]["cmd"][-1] == "--squash" and "cached rules" not in r4["next"]["action"] and rules_calls[0] == 4
+
+    # 5. Pre-action check: ruleset changes from [squash] to [rebase] right after scan (cache still fresh!) ->
+    #    orchestrate.current_mr_state revalidates live and disagrees with scanned_mr_state on merge_cmd
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    cur = orchestrate.current_mr_state(r4)
+    scn = orchestrate.scanned_mr_state(r4)
+    assert rules_calls[0] == 5
+    assert scn["merge_cmd"][-1] == "--squash" and cur["merge_cmd"][-1] == "--rebase" and cur != scn
+
+    # 6. Multi-workspace fresh scan propagates fresh_branch_policy across ThreadPoolExecutor workers
+    #    and dedupes two distinct PRs (#42 and #43) targeting the same (project, branch) to one live rules fetch
+    wt1b_path = str(tmp_path / "wt1b")
+    wt2_path = str(tmp_path / "wt2")
+    (tmp_path / "wt1b").mkdir()
+    (tmp_path / "wt2").mkdir()
+    wt1b = {
+        "worktreeId": "wt-1b", "name": "feat43", "path": wt1b_path, "branch": "feat43",
+        "repoId": "github:acme/scan", "comment": "Merge #43", "pr": {"number": 43},
+    }
+    wt2 = {
+        "worktreeId": "wt-2", "name": "feat2", "path": wt2_path, "branch": "feat2",
+        "repoId": "github:acme/scan2", "comment": "Merge #42", "pr": {"number": 42},
+    }
+    monkeypatch.setattr(
+        greenlight, "_scan_inputs",
+        lambda _only: ([wt, wt1b, wt2], {"github:acme/scan": ("github", "acme/scan"), "github:acme/scan2": ("github", "acme/scan2")}, {}),
+    )
+    monkeypatch.setattr(greenlight, "_scan_rows", lambda *_a, **_kw: ([
+        {
+            "id": "wt-1", "name": "feat", "path": wt_path, "branch": "feat", "project": "acme/scan", "forge": "github",
+            "goal": "Merge #42", "comment": "Merge #42", "linked_mr": 42, "agent": {"state": "none", "idle_h": None},
+        },
+        {
+            "id": "wt-1b", "name": "feat43", "path": wt1b_path, "branch": "feat43", "project": "acme/scan", "forge": "github",
+            "goal": "Merge #43", "comment": "Merge #43", "linked_mr": 43, "agent": {"state": "none", "idle_h": None},
+        },
+        {
+            "id": "wt-2", "name": "feat2", "path": wt2_path, "branch": "feat2", "project": "acme/scan2", "forge": "github",
+            "goal": "Merge #42", "comment": "Merge #42", "linked_mr": 42, "agent": {"state": "none", "idle_h": None},
+        },
+    ], [], {}))
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}]
+    multi = greenlight.scan(save=True, reuse=False)["rows"]
+    assert len(multi) == 3 and all(row["next"]["cmd"][-1] == "--squash" for row in multi)
+    assert {row["mr"]["iid"] for row in multi if row["project"] == "acme/scan"} == {42, 43}
+    assert rules_calls[0] == 7  # 2 distinct (project, branch) keys across 3 workspaces / 2 distinct PRs in acme/scan
+
+    # 7. MrCache(force_refresh=True) + cached_mr_details revalidates policy via its own FreshPolicyScope
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    mcache = forge.MrCache(state=state, config={}, full_scan=True, force_refresh=True)
+    listed = {"updatedAt": "2026-01-02", "headRefOid": "sha42", "isDraft": False, "baseRefName": "main", "reviewDecision": "APPROVED"}
+    mr_fresh = forge.cached_mr_details("acme/scan", 42, "github", listed, mcache, mr_details_fn=greenlight.mr_details)
+    assert mr_fresh["_merge_methods"] == ["rebase"] and rules_calls[0] == 8
+
+    # 8. Outage -> incremental gh_renew() after recovery clears _branch_rules_stale so current_mr_state matches scan
+    cached = json.loads(cache_path.read_text())
+    cached["acme/scan@main"]["at"] -= forge.APPROVAL_RULES_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    live_rules = None
+    stale_cache = forge.MrCache(state=state, config={}, full_scan=True, force_refresh=True)
+    stale_mr = forge.cached_mr_details("acme/scan", 42, "github", listed, stale_cache, mr_details_fn=greenlight.mr_details)
+    assert stale_mr["_branch_rules_stale"] is True and stale_mr["_merge_methods"] == ["rebase"]
+    stale_cache.save()
+    cached = json.loads(cache_path.read_text())
+    cached["acme/scan@main"]["at"] -= forge.APPROVAL_RULES_MISS_TTL + 1
+    cache_path.write_text(json.dumps(cached))
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    live_pr = {
+        **graphql_resp["data"]["repository"]["pullRequest"],
+        "reviews": {"totalCount": 0},
+        "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+    }
+    renew_resp = {"data": {"viewer": {"login": "alice"}, "repository": {
+        **{k: v for k, v in graphql_resp["data"]["repository"].items() if k not in ("openPrs", "pullRequest")},
+        "pr42": live_pr,
+    }}}
+    orig_fake_run = fake_run
+
+    def renew_run(cmd: list[str], **kw: Any) -> str:
+        if "graphql" in cmd and any("pr42:" in str(a) for a in cmd):
+            return json.dumps(renew_resp)
+        return orig_fake_run(cmd, **kw)
+
+    monkeypatch.setattr(greenlight, "run", renew_run)
+    renew_cache = forge.MrCache(state=state, config={}, full_scan=True, force_refresh=False)
+    forge.gh_renew(renew_cache, {("acme/scan", 42): listed}, gl=greenlight)
+    renewed = forge.cached_mr_details("acme/scan", 42, "github", listed, renew_cache, mr_details_fn=greenlight.mr_details)
+    assert renewed["_branch_rules_stale"] is False and renewed["_merge_methods"] == ["rebase"]
+    renewed_nxt = greenlight.evaluate(r4, renewed, None)
+    assert "cached rules" not in renewed_nxt["action"]
+    renewed_row = {**r4, "next": renewed_nxt, "_base_next": dict(renewed_nxt)}
+    assert orchestrate.current_mr_state(renewed_row) == orchestrate.scanned_mr_state(renewed_row)
+
+    # 9. Full send _merge_after_ready() revalidates branch policy when rules tighten after marking ready
+    import audit
+    import fullsend
+
+    live_rules = []
+    with forge.fresh_branch_policy():
+        assert forge.gh_branch_policy("acme/scan", "main", gl=greenlight)["methods"] is None  # type: ignore[index]
+    live_rules = [{"type": "pull_request", "parameters": {"allowed_merge_methods": ["rebase"]}}]
+    monkeypatch.setattr(greenlight, "lifecycle_opts", lambda _p: {"automerge"})
+    monkeypatch.setattr(greenlight, "lifecycle_doc", lambda _p: {
+        "name": "greenlight.md", "opts": ["automerge"],
+        "stages": [{"key": "ready", "done": "not_draft"}, {"key": "merge", "done": "merged"}],
+    })
+    monkeypatch.setattr(fullsend, "generation", lambda _r: "gen-1")
+    monkeypatch.setattr(fullsend, "peer_hold", lambda *_a, **_kw: None)
+    monkeypatch.setattr(audit, "merge_verdict", lambda *_a, **_kw: {"ok": True, "failed": [], "target_oid": "base42"})
+    captured_cmds: list[list[str]] = []
+    monkeypatch.setattr(orchestrate, "plan", lambda rows, *_a, **_kw: [{"do": "cmd", "cmd": rows[0]["next"]["cmd"], "generation": "gen-1"}])
+    monkeypatch.setattr(orchestrate, "act_one", lambda _r, _n, a, *_a, **_kw: captured_cmds.append(a["cmd"]) or ["ran merge"])
+    ready_row = {**r4, "mr": {**r4["mr"], "draft": True, "_branch_rules_stale": True}}
+    assert orchestrate._merge_after_ready(ready_row, "gen-1", []) == ["ran merge"]
+    assert len(captured_cmds) == 1 and captured_cmds[0][2] == "checked-merge" and captured_cmds[0][-1] == "--rebase"

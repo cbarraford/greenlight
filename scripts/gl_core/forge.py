@@ -7,6 +7,7 @@ injected via `gl` so `scripts/greenlight.py` monkeypatches intercept all calls.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import datetime
 import fcntl
@@ -18,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,8 @@ GH_ROLLUP: dict[str, str] = {"SUCCESS": "success", "PENDING": "running", "EXPECT
 APPROVAL_RULES_TTL = 3600
 APPROVAL_RULES_MISS_TTL = 300
 _APPROVAL_RULES_LOCK = threading.Lock()
+_APPROVAL_RULES_SEQ: dict[tuple[str, str], int] = {}
+_APPROVAL_RULES_WRITTEN_SEQ: dict[tuple[str, str], int] = {}
 
 
 class _InFlight[T]:
@@ -133,10 +136,45 @@ class _InFlight[T]:
         self.error: BaseException | None = None
 
 
+class FreshPolicyScope:
+    """Per-operation tracker ensuring each `(project, branch)` policy is fetched live at most once per fresh scope."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._results: dict[tuple[str, str], dict[str, Any] | None] = {}
+
+    def lookup(self, project: str, branch: str) -> tuple[bool, dict[str, Any] | None]:
+        with self._lock:
+            if (project, branch) in self._results:
+                val = self._results[(project, branch)]
+                return True, (copy.deepcopy(val) if isinstance(val, dict) else None)
+            return False, None
+
+    def record(self, project: str, branch: str, val: dict[str, Any] | None) -> None:
+        with self._lock:
+            self._results[(project, branch)] = copy.deepcopy(val) if isinstance(val, dict) else None
+
+
+_FRESH_POLICY_SCOPE: contextvars.ContextVar[FreshPolicyScope | None] = contextvars.ContextVar(
+    "gh_fresh_policy_scope", default=None,
+)
+
+
+@contextlib.contextmanager
+def fresh_branch_policy(scope: FreshPolicyScope | None = None) -> Iterator[FreshPolicyScope]:
+    """Revalidate GitHub branch rulesets live once per `(project, branch)` within this context."""
+    active = FreshPolicyScope() if scope is None else scope
+    tok = _FRESH_POLICY_SCOPE.set(active)
+    try:
+        yield active
+    finally:
+        _FRESH_POLICY_SCOPE.reset(tok)
+
+
 _APPROVAL_RULES_INFLIGHT_LOCK = threading.Lock()
-_APPROVAL_RULES_INFLIGHT: dict[tuple[str, str], _InFlight[dict[str, Any] | None]] = {}
+_APPROVAL_RULES_INFLIGHT: dict[tuple[Any, ...], _InFlight[dict[str, Any] | None]] = {}
 _BRANCH_RULES_INFLIGHT_LOCK = threading.Lock()
-_BRANCH_RULES_INFLIGHT: dict[tuple[int, str, str], _InFlight[list[Any] | None]] = {}
+_BRANCH_RULES_INFLIGHT: dict[tuple[Any, ...], _InFlight[list[Any] | None]] = {}
 GITLAB_CLONES: dict[str, set[str]] = {}  # adopt.repo_map()'s GitLab projects -> their servers ("" is gitlab.com)
 
 
@@ -653,6 +691,7 @@ class MrCache:
         self.entries: dict[str, Any] = mrs if isinstance(mrs, dict) else {}
         self.scans = _count(data.get("scans")) + (1 if full_scan else 0)
         self.force = bool(force_refresh) or self.ttl <= 0
+        self.policy_scope: FreshPolicyScope | None = FreshPolicyScope() if self.force else None
         self.live: set[str] = set()  # renewed by this scan: current whatever their age
         self.refresh = self.force or bool(full_scan and every_n > 0 and self.scans % every_n == 0)
         self.seen: set[str] = set()
@@ -781,7 +820,10 @@ def cached_mr_details(
     pre = listed_full or full
     if fp and (hit := cache.get(forge, project, iid, fp)) is not None:
         return hit
-    mr = pre or mr_details_fn(project, iid, forge)
+    scope = getattr(cache, "policy_scope", None) if cache is not None else None
+    cm = fresh_branch_policy(scope) if scope is not None and _FRESH_POLICY_SCOPE.get() is None else contextlib.nullcontext()
+    with cm:
+        mr = pre or mr_details_fn(project, iid, forge)
     if cache is not None and fp and (fp != MERGED_FP or mr.get("state") == "merged"):
         cache.put(forge, project, iid, fp, mr)
     return mr
@@ -944,21 +986,84 @@ def linked_number(v: Any) -> Any:
     return v.get("number") if isinstance(v, dict) else v
 
 
-def load_approval_rules(f: Path) -> dict[str, Any]:
+def _read_approval_rules(f: Path) -> dict[str, Any] | None:
+    """Read `approval_rules.json`: `{}` when missing or corrupt, or `None` on transient I/O read failure."""
     try:
-        return json.loads(f.read_text()) if f.exists() else {}
-    except (OSError, ValueError):
+        raw = f.read_text()
+    except (FileNotFoundError, UnicodeDecodeError):
+        return {}
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
         return {}
 
 
-def save_approval_rules(f: Path, key: str, entry: dict[str, Any], *, state_dir_fn: Any) -> None:
+def load_approval_rules(f: Path) -> dict[str, Any]:
+    data = _read_approval_rules(f)
+    return data if data is not None else {}
+
+
+def _write_approval_rules(f: Path, cache: dict[str, Any], *, state_dir_fn: Any) -> None:
+    with contextlib.suppress(OSError):
+        state_dir_fn()
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(cache))
+        os.replace(tmp, f)
+
+
+def _next_policy_seq(f: Path, key: str) -> int:
+    seq_key = (str(f), key)
     with _APPROVAL_RULES_LOCK:
-        cache = load_approval_rules(f) | {key: entry}
-        with contextlib.suppress(OSError):
-            state_dir_fn()
-            tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(cache))
-            os.replace(tmp, f)
+        seq = _APPROVAL_RULES_SEQ.get(seq_key, 0) + 1
+        _APPROVAL_RULES_SEQ[seq_key] = seq
+        return seq
+
+
+def save_approval_rules(
+    f: Path, key: str, entry: dict[str, Any], *, state_dir_fn: Any, seq: int | None = None,
+) -> None:
+    seq_key = (str(f), key)
+    with _APPROVAL_RULES_LOCK:
+        if seq is not None and seq < _APPROVAL_RULES_WRITTEN_SEQ.get(seq_key, 0):
+            return
+        cache = _read_approval_rules(f)
+        if cache is None:
+            return
+        _write_approval_rules(f, cache | {key: entry}, state_dir_fn=state_dir_fn)
+        if seq is not None:
+            _APPROVAL_RULES_WRITTEN_SEQ[seq_key] = seq
+
+
+def _preserved_on_failure(prev: Any, now: int) -> dict[str, Any] | None:
+    """Retain any previously known valid or invalid branch policy as stale instead of dropping restrictions on failure."""
+    if not isinstance(prev, dict):
+        return None
+    if _valid_policy_hit(prev):
+        methods = list(prev["methods"]) if isinstance(prev["methods"], list) else None
+        return {"n": prev["n"], "linear": prev["linear"], "methods": methods, "at": now, "stale": True}
+    if prev.get("valid") is False:
+        return {"n": None, "valid": False, "at": now, "stale": True}
+    return None
+
+
+def _save_failed_policy(
+    f: Path, key: str, now: int, *, state_dir_fn: Any, seq: int | None = None,
+) -> dict[str, Any] | None:
+    """Record a failed rules read without discarding prior known restrictions on disk."""
+    seq_key = (str(f), key)
+    with _APPROVAL_RULES_LOCK:
+        cache = _read_approval_rules(f)
+        if cache is None:
+            return None
+        preserved = _preserved_on_failure(cache.get(key), now)
+        if seq is not None and seq < _APPROVAL_RULES_WRITTEN_SEQ.get(seq_key, 0):
+            return preserved
+        entry: dict[str, Any] = preserved if preserved is not None else {"n": None, "at": now}
+        _write_approval_rules(f, cache | {key: entry}, state_dir_fn=state_dir_fn)
+        return preserved
 
 
 def _single_flight[T](
@@ -1011,7 +1116,12 @@ def _valid_policy_hit(hit: Any) -> bool:
 def _cached_approval_rules(f: Path, key: str) -> tuple[bool, dict[str, Any] | None]:
     raw = load_approval_rules(f).get(key)
     hit = raw if isinstance(raw, dict) else {}
-    age = time.time() - (hit.get("at") or 0)
+    at = hit.get("at")
+    age = time.time() - at if isinstance(at, int | float) and not isinstance(at, bool) else float("inf")
+    if hit.get("stale") is True:
+        if age < APPROVAL_RULES_MISS_TTL and (_valid_policy_hit(hit) or hit.get("valid") is False):
+            return True, hit
+        return False, None
     if _valid_policy_hit(hit) and age < APPROVAL_RULES_TTL:
         return True, hit
     if "n" in hit and hit["n"] is None and age < APPROVAL_RULES_MISS_TTL:
@@ -1030,36 +1140,58 @@ def gh_branch_rules(project: str, branch: str, *, gl: Any) -> list[Any] | None:
                 return [r for pg in pages for r in pg]
         return None
 
-    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, (id(gl), project, branch), _fetch)
+    scope = _FRESH_POLICY_SCOPE.get()
+    flight_key: tuple[Any, ...] = (id(gl), project, branch, id(scope)) if scope is not None else (id(gl), project, branch)
+    res = _single_flight(_BRANCH_RULES_INFLIGHT, _BRANCH_RULES_INFLIGHT_LOCK, flight_key, _fetch)
     return copy.deepcopy(res) if isinstance(res, list) else None
+
+
+def _policy_cache_hit(
+    f: Path,
+    key: str,
+    project: str,
+    branch: str,
+    *,
+    scope: FreshPolicyScope | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    if scope is not None:
+        return scope.lookup(project, branch)
+    found, cached = _cached_approval_rules(f, key)
+    return found, (copy.deepcopy(cached) if isinstance(cached, dict) else None)
 
 
 def gh_branch_policy(project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
     """Summary of GitHub branch rulesets on `branch`, cached in `approval_rules.json`:
-    valid `{"n", "linear", "methods", "at"}`, invalid `{"n": None, "valid": False, "at"}`, or `None` on fetch failure."""
+    valid `{"n", "linear", "methods", "at"}` (with `"stale": True` when refresh failed and prior rules were kept),
+    invalid `{"n": None, "valid": False, "at"}`, or `None` on cold fetch failure."""
     f, key = gl.STATE / "approval_rules.json", f"{project}@{branch}"
-    found, cached = _cached_approval_rules(f, key)
+    scope = _FRESH_POLICY_SCOPE.get()
+    found, cached = _policy_cache_hit(f, key, project, branch, scope=scope)
     if found:
         return cached
 
     def _fetch() -> dict[str, Any] | None:
-        hit_now, val = _cached_approval_rules(f, key)
+        hit_now, val = _policy_cache_hit(f, key, project, branch, scope=scope)
         if hit_now:
             return val
+        seq = _next_policy_seq(f, key)
         rules = gl.gh_branch_rules(project, branch)
+        now = int(time.time())
         if not isinstance(rules, list):
-            save_approval_rules(f, key, {"n": None, "at": int(time.time())}, state_dir_fn=gl._ensure_state_dir)
-            return None
-        pol = gh_rules_policy(rules)
-        if not pol["valid"]:
-            invalid_entry: dict[str, Any] = {"n": None, "valid": False, "at": int(time.time())}
-            save_approval_rules(f, key, invalid_entry, state_dir_fn=gl._ensure_state_dir)
-            return invalid_entry
-        entry = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": int(time.time())}
-        save_approval_rules(f, key, entry, state_dir_fn=gl._ensure_state_dir)
-        return entry
+            res = _save_failed_policy(f, key, now, state_dir_fn=gl._ensure_state_dir, seq=seq)
+        else:
+            pol = gh_rules_policy(rules)
+            if not pol["valid"]:
+                res = {"n": None, "valid": False, "at": now}
+            else:
+                res = {"n": pol["approvals"], "linear": pol["linear"], "methods": pol["methods"], "at": now}
+            save_approval_rules(f, key, res, state_dir_fn=gl._ensure_state_dir, seq=seq)
+        if scope is not None:
+            scope.record(project, branch, res)
+        return res
 
-    res = _single_flight(_APPROVAL_RULES_INFLIGHT, _APPROVAL_RULES_INFLIGHT_LOCK, (str(f), key), _fetch)
+    flight_key: tuple[Any, ...] = (str(f), key, id(scope)) if scope is not None else (str(f), key)
+    res = _single_flight(_APPROVAL_RULES_INFLIGHT, _APPROVAL_RULES_INFLIGHT_LOCK, flight_key, _fetch)
     return copy.deepcopy(res) if isinstance(res, dict) else None
 
 
@@ -1174,6 +1306,7 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
     rule_policy = gl.gh_branch_policy(project, p["baseRefName"]) if p["state"] == "OPEN" else None
     rule_approvals = rule_policy["n"] if isinstance(rule_policy, dict) and type(rule_policy.get("n")) is int else 0
     methods, methods_blocked = _gh_policy_methods(repo, protection, rule_policy)
+    rules_stale = isinstance(rule_policy, dict) and rule_policy.get("stale") is True
     return {
         "has_conflicts": conflicts, "detailed_merge_status": status,
         "reviewers": [{"username": n} for n in dict.fromkeys(requested + [u for _, u in reviews])],
@@ -1188,6 +1321,7 @@ def _gh_live_shape(project: str, p: dict[str, Any], repo: dict[str, Any], user: 
         "_default_branch": (repo["defaultBranchRef"] or {}).get("name"),
         "_merge_methods": methods,
         "_merge_methods_blocked": methods_blocked,
+        "_branch_rules_stale": rules_stale,
         "_checks": checks, "_failed_jobs": [c for c in checks if c["status"] == "failed"],
         "_ci_phase": "ci_running" if "IN_PROGRESS" in statuses else "ci_queued" if "QUEUED" in statuses else None,
     }
