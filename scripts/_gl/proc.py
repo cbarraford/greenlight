@@ -86,49 +86,6 @@ def classify_error(err: Any) -> str:
     return next((c for c, r in CLASS_RES if r.search(text)), "other")
 
 
-_HOST_TOKEN_RE = re.compile(r"^[a-z0-9\[][a-z0-9._:\[\]-]*$")
-
-
-def _normalize_host(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    h = re.sub(r"^https?://", "", raw.strip().lower()).rstrip("/")
-    return h if h and _HOST_TOKEN_RE.fullmatch(h) else ""
-
-
-def _flag_value(cmd: Sequence[str], *names: str) -> str:
-    for i, a in enumerate(cmd):
-        if a in names and i + 1 < len(cmd):
-            return str(cmd[i + 1])
-        for n in names:
-            if a.startswith(f"{n}="):
-                return str(a.split("=", 1)[1])
-    return ""
-
-
-def cmd_host(cmd: Sequence[str], tool: str, *, use_env: bool = False) -> str | None:
-    """Target forge hostname for a `gh`/`glab` command, or None when using the CLI's default server."""
-    if tool not in FORGE_TOOLS:
-        return None
-    if h := _normalize_host(_flag_value(cmd[1:], "--hostname")):
-        return h
-    repo = _flag_value(cmd[1:], "-R", "--repo")
-    if repo.count("/") >= 2:
-        first = _normalize_host(repo.split("/", 1)[0])
-        if first and (tool == "gh" or "." in first or ":" in first or first == "localhost"):
-            return first
-        if first and tool == "glab":
-            custom = config_store.config().get("forges")
-            if isinstance(custom, dict) and any(_normalize_host(k) == first for k in custom):
-                return first
-    if use_env:
-        env_vars = ("GH_HOST",) if tool == "gh" else ("GITLAB_HOST", "GITLAB_URI", "GL_HOST")
-        for var in env_vars:
-            if h := _normalize_host(os.environ.get(var, "")):
-                return h
-    return None
-
-
 def cmd_error(
     msg: str,
     tool: str = "",
@@ -303,9 +260,7 @@ def _raise_if_held(cmd: Sequence[str], tool: str, span_d: dict[str, Any]) -> Non
     if hold := forge_limit.held(host):
         err = f"API rate limit exceeded for this account until {forge_limit.clock(hold['reset'])} (not sent)"
         span_d.update(tries=0, held=True, msg_class="rate_limit")
-        failure = cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err)
-        failure._gl_host = host  # type: ignore[attr-defined]
-        raise failure
+        raise cmd_error(f"{' '.join(cmd)}: {err}", tool=tool, msg_class="rate_limit", rc=1, err=err, host=host)
 
 
 def run_with_retries(
@@ -320,6 +275,7 @@ def run_with_retries(
     slot_cm: Callable[..., Any] | None = None,
     retry_wait_fn: Callable[[int, str, bool], float] | None = None,
     classify_exc: Callable[[BaseException], str] | None = None,
+    host_fn: Callable[[Sequence[str], str], str | None] | None = None,
     limit_tries: int = RATE_LIMIT_TRIES,
 ) -> str:
     """Run one command with retries, rate-limit backoff, and forge concurrency slots."""
@@ -396,7 +352,7 @@ def run_with_retries(
             msg_class=cls,
             rc=p.returncode,
             err=err[:2000],
-            host=cmd_host(cmd, tool, use_env=True),
+            host=host_fn(cmd, tool) if host_fn is not None else None,
         )
         if tool in FORGE_TOOLS and is_rate_limited(err):
             limited += 1

@@ -896,12 +896,13 @@ def test_parse_quality():
 
 
 def test_self_hosted_whoami_cmds_and_auth_fixes(monkeypatch):
-    from _gl import proc
-
     assert forge.clean_host("https://Git.Example.COM/") == "git.example.com"
     assert forge.clean_host("git.example.com:8443") == "git.example.com:8443"
-    assert forge.clean_host("-evil") == ""
-    assert forge.clean_host("git.example.com; id") == ""
+    assert forge.clean_host("[::1]") == "[::1]"
+    assert forge.clean_host("https://[::1]:8443/") == "[::1]:8443"
+    assert forge.clean_host("localhost") == "localhost"
+    for bad in ("-evil", "git.example.com; id", "https:", "http:", "host:notaport", "host:0", "host:99999", "host:²", "[::1]:²", "[::1", "a[b]c", "u@" + "git.example.com", "git..example.com"):
+        assert forge.clean_host(bad) == "", bad
 
     assert forge.whoami_cmds({}) == [(["glab", "api", "user"], "username"), (["gh", "api", "user"], "login")]
     assert forge.whoami_cmds({
@@ -921,24 +922,50 @@ def test_self_hosted_whoami_cmds_and_auth_fixes(monkeypatch):
         (["gh", "api", "user"], "login"),
     ]
 
+    assert forge.auth_login_cmd("glab", "git.example.com") == "glab auth login --hostname git.example.com"
+    assert forge.auth_login_cmd("gh", "ghe.example.com") == "gh auth login --hostname ghe.example.com"
+    assert forge.auth_login_cmd("gh", "github.com") == "gh auth login"
+
     assert forge.auth_fix("glab", "git.example.com") == "run glab auth login --hostname git.example.com, then ↻"
     assert forge.auth_fix("glab", None) == "run glab auth login --hostname gitlab.com, then ↻"
+    assert forge.auth_fix("glab", hosts=["git-b.example.com", "git-a.example.com"]) == (
+        "run glab auth login --hostname <host> (git-a.example.com, git-b.example.com), then ↻"
+    )
     assert forge.auth_fix("gh", "ghe.example.com") == "run gh auth login --hostname ghe.example.com, then ↻"
     assert forge.auth_fix("gh", "github.com") == "run gh auth login, then ↻"
     assert forge.auth_fix("gh", None) == "run gh auth login, then ↻"
+    assert forge.auth_fix("gh", hosts=["ghe.example.com", "github.com"]) == (
+        "run gh auth login --hostname <host> (ghe.example.com, github.com), then ↻"
+    )
     assert forge.auth_fix("orca", "git.example.com") == ""
 
     assert forge.sso_fix("ghe.example.com") == (
         "open ghe.example.com/orgs/<your organization>/sso, run gh auth login --hostname ghe.example.com, then ↻"
     )
     assert forge.sso_fix("github.com") == "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻"
+    assert forge.sso_fix(hosts=["ghe-b.example.com", "ghe-a.example.com"]) == (
+        "complete SSO and run gh auth login --hostname <host> (ghe-a.example.com, ghe-b.example.com), then ↻"
+    )
 
-    assert proc.cmd_host(["glab", "api", "--hostname=git.example.com", "user"], "glab") == "git.example.com"
-    assert proc.cmd_host(["gh", "pr", "list", "-R", "ghe.example.com/org/repo"], "gh") == "ghe.example.com"
-    assert proc.cmd_host(["glab", "mr", "list", "-R", "git.example.com/group/sub/repo"], "glab") == "git.example.com"
-    assert proc.cmd_host(["glab", "mr", "list", "-R", "group/sub/repo"], "glab") is None
-    assert proc.cmd_host(["git", "status"], "git") is None
+    cfg = {"forges": {"git.example.com": "gitlab", "corp": "gitlab", "ghcorp": "github"}}
+    assert forge.cmd_host(["glab", "api", "--hostname=git.example.com", "user"], "glab") == "git.example.com"
+    assert forge.cmd_host(["glab", "auth", "status", "--hostname", "git.example.com"], "glab") == "git.example.com"
+    assert forge.cmd_host(["gh", "pr", "list", "-R", "ghe.example.com/org/repo"], "gh") == "ghe.example.com"
+    assert forge.cmd_host(["gh", "pr", "list", "-R", "https://ghe.example.com/org/repo"], "gh") == "ghe.example.com"
+    assert forge.cmd_host(["gh", "pr", "list", "-R", "https://ghe.example.com/org/"], "gh") is None
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "https://git.example.com/group/repo"], "glab") == "git.example.com"
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "ftp://evil.example/group/repo"], "glab") is None
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "git.example.com/group/sub/repo"], "glab", config=cfg) == "git.example.com"
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "corp/group/repo"], "glab", config=cfg) == "corp"
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "ghcorp/group/repo"], "glab", config=cfg) is None
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "acme.dev/team/repo"], "glab", config=cfg) is None
+    assert forge.cmd_host(["glab", "mr", "list", "-R", "group/sub/repo"], "glab", config=cfg) is None
+    assert forge.cmd_host(["gh", "pr", "create", "-R", "org/repo", "--body", "--hostname=evil.example"], "gh") is None
+    assert forge.cmd_host(["gh", "pr", "create", "--title", "-R", "evil.example/org/repo"], "gh") is None
+    assert forge.cmd_host(["gh", "api", "user", "--", "--hostname", "evil.example"], "gh") is None
+    assert forge.cmd_host(["gh", "api", "graphql", "-f", "--hostname=evil.example"], "gh") is None
+    assert forge.cmd_host(["git", "status"], "git") is None
     monkeypatch.setenv("GH_HOST", "ghe.env.example")
-    assert proc.cmd_host(["gh", "api", "user"], "gh", use_env=False) is None
-    assert proc.cmd_host(["gh", "api", "user"], "gh", use_env=True) == "ghe.env.example"
+    assert forge.cmd_host(["gh", "api", "user"], "gh", use_env=False) is None
+    assert forge.cmd_host(["gh", "api", "user"], "gh", use_env=True) == "ghe.env.example"
 

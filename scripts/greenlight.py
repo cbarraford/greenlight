@@ -188,10 +188,10 @@ def run(cmd, timeout=120, tries=1, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT
         return _run(cmd, timeout, tries, d, cwd=cwd, pass_fds=pass_fds, limit_tries=limit_tries)
 
 
-def _cmd_error(msg, tool="", msg_class=None, rc=None, err=""):
+def _cmd_error(msg, tool="", msg_class=None, rc=None, err="", host=None):
     """RuntimeError carrying the tool name and stderr class so callers never re-parse argv (keeps type name RuntimeError).
     `_gl_err` is the tool's own stderr (no argv), `_gl_rc` its exit code."""
-    return _proc.cmd_error(msg, tool=tool, msg_class=msg_class, rc=rc, err=err)
+    return _proc.cmd_error(msg, tool=tool, msg_class=msg_class, rc=rc, err=err, host=host)
 
 
 def retry_wait(i, err="", rate_limited=False):
@@ -255,6 +255,7 @@ def _run(cmd, timeout, tries, d, cwd=None, pass_fds=(), limit_tries=RATE_LIMIT_T
         slot_cm=forge_slot,
         retry_wait_fn=retry_wait,
         classify_exc=diag.classify,
+        host_fn=lambda c, t: _forge.cmd_host(c, t, config=CONFIG, use_env=True),
         limit_tries=limit_tries,
     )
 
@@ -2898,10 +2899,17 @@ def _sync_forge_outage_pings(pairs, failed):
             if how := _sync_open_outage(key, cls, open_pings):
                 why = SCAN_WHY.get(cls, "unreachable")
                 default_host = "gitlab.com" if forge == "gitlab" else "github.com"
-                hosts = {(gitlab_host(proj) if forge == "gitlab" else forge_host(proj)) or default_host
-                         for _, proj in fpairs if (forge, proj) in failed}
-                host = next(iter(hosts)) if len(hosts) == 1 else None
-                fix = _forge.auth_fix(tool, host) if cls == "auth" else _class_fix(cls, tool, host) or "check your connection, then ↻"
+                hosts = sorted({
+                    _forge.clean_host(gitlab_host(proj) if forge == "gitlab" else forge_host(proj)) or default_host
+                    for _, proj in fpairs if failed.get((forge, proj)) == cls
+                })
+                host = hosts[0] if len(hosts) == 1 else None
+                if cls == "auth":
+                    fix = _forge.auth_fix(tool, hosts=hosts)
+                elif cls == "sso":
+                    fix = _forge.sso_fix(hosts=hosts)
+                else:
+                    fix = _class_fix(cls, tool, host) or "check your connection, then ↻"
                 text = f"{label} {why}: {fix}.\nOptions: Fixed it — rescan | Ignore for now"
                 with contextlib.suppress(Exception):
                     ping(text, key=key, kind="forge-outage", ask=True, dedupe=False, meta={"outage_class": cls}, quiet=how == "quiet")
@@ -3031,9 +3039,9 @@ def stale_forge_row(r, prev, cls, roster=None, reason=None, since=None, down=Fal
         action = reason or f"greenlight couldn't list this repo's {what}" + (
             f" ({cls})" if cls not in STALE_CLOCK_CLASSES else "") + "; it tries again on the next scan"
         if cls == "sso" and not reason:
-            host, org = forge_host(r["project"]) or "github.com", r["project"].split("/")[0]
-            login = f"gh auth login --hostname {host}" if host != "github.com" else "gh auth login"
-            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run {login}"
+            host = _forge.clean_host(forge_host(r["project"])) or "github.com"
+            org = r["project"].split("/")[0]
+            action = f"{org} wants its single sign-on: open {host}/orgs/{org}/sso, then run {_forge.auth_login_cmd('gh', host)}"
         out["next"] = {"step": "error", "owner": "me", "action": action}
         ls = _mod("lifestage")
         out["life"] = ls.now(ls.place(out), r["agent"]["state"], False, ls.block_of(out, roster or {}),
@@ -5270,10 +5278,8 @@ SCAN_WHY = {"auth": "sign-in needed", "rate_limit": "rate limited", "timeout": "
             "sso": "wants your organization's single sign-on", "busy": "calls queued too long on this machine", "missing": "CLI isn't installed (or not on PATH)",
             "transient": "server error", "permission": "permission denied", "disk_full": "disk full",
             "ssh_mux": "shared SSH connection failed"}
-SCAN_FIX_AUTH = {"glab": "run glab auth login --hostname gitlab.com, then ↻", "gh": "run gh auth login, then ↻"}
 SCAN_FIX_LIMIT = {"gh": "its hourly limit can take up to an hour to reset, then ↻"}
-SCAN_FIX_CLASS = {"sso": "open github.com/orgs/<your organization>/sso, run gh auth login, then ↻",
-                  "rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
+SCAN_FIX_CLASS = {"rate_limit": "wait a few minutes, then ↻", "timeout": "try ↻ again", "busy": "try ↻ again",
                   "missing": "install it or put it on the scan's PATH, then ↻",
                   "transient": "try ↻ again", "network": "check your connection, then ↻",
                   "disk_full": "free up disk space, then ↻", "ssh_mux": "try ↻ again"}
@@ -5322,7 +5328,7 @@ def scan_failure(e):
         # classify stderr only when the message carries argv (same rule as _run): a repo named "token-*" isn't auth
         cls = diag.classify(err if tool and sep else text)
         if not host and tool in FORGE_TOOLS and sep:
-            host = _proc.cmd_host(head.split(), tool)
+            host = _forge.cmd_host(head.split(), tool, config=CONFIG)
     why = SCAN_WHY.get(cls, "failed")
     if cls == "auth":
         fix = _forge.auth_fix(tool, host)

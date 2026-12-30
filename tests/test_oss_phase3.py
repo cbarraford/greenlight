@@ -410,38 +410,79 @@ def test_whoami_uses_configured_self_hosted_forges_and_falls_back(tmp_path, monk
         ["glab", "api", "user"],
     ]
 
+    # 4. Malformed (non-dict) and blank/non-string username replies are skipped cleanly
+    (state / "me.json").unlink()
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"odd1.example.com": "gitlab", "odd2.example.com": "gitlab"})
+    replies = iter([
+        "[]",
+        json.dumps({"username": "   "}),
+        json.dumps({"username": 123}),
+        json.dumps({"login": " trimmed-gh "}),
+    ])
+    monkeypatch.setattr(greenlight, "run", lambda _cmd, **_kw: next(replies))
+    assert greenlight.whoami() == "trimmed-gh"
+    assert json.loads((state / "me.json").read_text()) == {"me": "trimmed-gh"}
+
+    # 5. Earlier rate-limit failure is preserved across subsequent non-429 failures so cache stays short-lived (`until`)
+    (state / "me.json").unlink()
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {"rl.example.com": "gitlab"})
+
+    def fake_rl_then_auth(cmd, **_kw):
+        if cmd == ["glab", "api", "--hostname", "rl.example.com", "user"]:
+            raise greenlight._cmd_error("rate limited", tool="glab", msg_class="rate_limit")
+        if cmd == ["glab", "api", "user"]:
+            raise greenlight._cmd_error("auth failed", tool="glab", msg_class="auth")
+        return json.dumps({"login": "fallback-gh"})
+
+    monkeypatch.setattr(greenlight, "run", fake_rl_then_auth)
+    assert greenlight.whoami() == "fallback-gh"
+    cached = json.loads((state / "me.json").read_text())
+    assert cached["me"] == "fallback-gh" and "until" in cached
+
 
 def test_scan_failure_and_outage_hints_use_self_hosted_hostname(monkeypatch):
     """Auth/SSO failure hints name the configured server host rather than hardcoded gitlab.com / github.com."""
     import greenlight
 
-    # Direct _gl_host on cmd_error
-    gl_err = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth")
-    gl_err._gl_host = "git.example.com"  # type: ignore[attr-defined]
+    # Direct host on _cmd_error
+    gl_err = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth", host="git.example.com")
     assert greenlight.scan_failure(gl_err)["fix"] == "run glab auth login --hostname git.example.com, then ↻"
 
-    gh_err = greenlight._cmd_error("gh api: not logged in", tool="gh", msg_class="auth")
-    gh_err._gl_host = "ghe.example.com"  # type: ignore[attr-defined]
+    gh_err = greenlight._cmd_error("gh api: not logged in", tool="gh", msg_class="auth", host="ghe.example.com")
     assert greenlight.scan_failure(gh_err)["fix"] == "run gh auth login --hostname ghe.example.com, then ↻"
 
-    gh_sso = greenlight._cmd_error("gh api: SAML enforcement", tool="gh", msg_class="sso")
-    gh_sso._gl_host = "ghe.example.com"  # type: ignore[attr-defined]
+    gh_sso = greenlight._cmd_error("gh api: SAML enforcement", tool="gh", msg_class="sso", host="ghe.example.com")
     assert greenlight.scan_failure(gh_sso)["fix"] == (
         "open ghe.example.com/orgs/<your organization>/sso, run gh auth login --hostname ghe.example.com, then ↻"
     )
 
+    # Plain RuntimeError fallback extracts self-hosted host from argv head and resists flag spoofing
+    raw_gl = RuntimeError("glab api --hostname git.example.com user: HTTP 401 Unauthorized")
+    assert greenlight.scan_failure(raw_gl)["fix"] == "run glab auth login --hostname git.example.com, then ↻"
+    raw_url = RuntimeError("gh pr list -R https://ghe.example.com/org/repo: not logged in")
+    assert greenlight.scan_failure(raw_url)["fix"] == "run gh auth login --hostname ghe.example.com, then ↻"
+    raw_spoof = RuntimeError("gh pr create -R org/repo --body --hostname evil.example: not logged in")
+    assert greenlight.scan_failure(raw_spoof)["fix"] == "run gh auth login, then ↻"
+
     # Default/public and untrusted hosts fall back to the safe defaults
-    gh_pub = greenlight._cmd_error("gh api: not logged in", tool="gh", msg_class="auth")
-    gh_pub._gl_host = "github.com"  # type: ignore[attr-defined]
+    gh_pub = greenlight._cmd_error("gh api: not logged in", tool="gh", msg_class="auth", host="github.com")
     assert greenlight.scan_failure(gh_pub)["fix"] == "run gh auth login, then ↻"
 
-    bad_host = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth")
-    bad_host._gl_host = "git.example.com; rm -rf /"  # type: ignore[attr-defined]
+    bad_host = greenlight._cmd_error("glab api: invalid_grant", tool="glab", msg_class="auth", host="git.example.com; rm -rf /")
     assert greenlight.scan_failure(bad_host)["fix"] == "run glab auth login --hostname gitlab.com, then ↻"
 
     # End-to-end greenlight.run() attaches _gl_host on auth failures for self-hosted GitLab & GHE
-    monkeypatch.setitem(greenlight.CONFIG, "forges", {"git.example.com": "gitlab", "ghe.example.com": "github"})
-    monkeypatch.setattr(greenlight, "PROJECT_HOST", {"team/app": "git.example.com", "org/svc": "ghe.example.com"})
+    monkeypatch.setitem(greenlight.CONFIG, "forges", {
+        "git.example.com": "gitlab",
+        "git2.example.com": "gitlab",
+        "ghe.example.com": "github",
+    })
+    monkeypatch.setattr(greenlight, "PROJECT_HOST", {
+        "team/app": "git.example.com",
+        "team2/app": "git2.example.com",
+        "pub/app": "",
+        "org/svc": "ghe.example.com",
+    })
     monkeypatch.setenv("GREENLIGHT_GLAB_HTTP", "0")
 
     monkeypatch.setattr(
@@ -454,6 +495,12 @@ def test_scan_failure_and_outage_hints_use_self_hosted_hostname(monkeypatch):
     assert getattr(gl_exc.value, "_gl_host", None) == "git.example.com"
     assert greenlight.scan_failure(gl_exc.value)["fix"] == "run glab auth login --hostname git.example.com, then ↻"
 
+    # Dotted GitLab namespace on gitlab.com is not mistaken for a self-hosted server
+    with pytest.raises(RuntimeError) as ns_exc:
+        greenlight.run(["glab", "mr", "list", "-R", "acme.dev/team/repo"])
+    assert getattr(ns_exc.value, "_gl_host", None) is None
+    assert greenlight.scan_failure(ns_exc.value)["fix"] == "run glab auth login --hostname gitlab.com, then ↻"
+
     monkeypatch.setattr(
         greenlight.subprocess,
         "run",
@@ -464,12 +511,16 @@ def test_scan_failure_and_outage_hints_use_self_hosted_hostname(monkeypatch):
     assert getattr(gh_exc.value, "_gl_host", None) == "ghe.example.com"
     assert greenlight.scan_failure(gh_exc.value)["fix"] == "run gh auth login --hostname ghe.example.com, then ↻"
 
-    # stale_forge_row SSO action includes --hostname for self-hosted GHE
+    # stale_forge_row SSO action includes --hostname for self-hosted GHE and rejects untrusted hosts
     row = {"id": "w1", "name": "feat", "project": "org/svc", "forge": "github", "agent": {"state": "none"}, "goal": ""}
     stale = greenlight.stale_forge_row(row, None, "sso")
     assert "open ghe.example.com/orgs/org/sso, then run gh auth login --hostname ghe.example.com" in stale["next"]["action"]
 
-    # _sync_forge_outage_pings uses self-hosted hostname when all failed repos share it
+    monkeypatch.setitem(greenlight.PROJECT_HOST, "org/bad", "bad;host")
+    bad_stale = greenlight.stale_forge_row({**row, "project": "org/bad"}, None, "sso")
+    assert "open github.com/orgs/org/sso, then run gh auth login" in bad_stale["next"]["action"]
+
+    # _sync_forge_outage_pings: single host, mixed-class (filters to cls), and multi-host self-hosted auth
     sent: list[str] = []
     monkeypatch.setattr(greenlight, "pinged", dict)
     monkeypatch.setattr(greenlight, "_sync_open_outage", lambda key, cls, open_pings: "ask")
@@ -480,4 +531,20 @@ def test_scan_failure_and_outage_hints_use_self_hosted_hostname(monkeypatch):
     )
     assert any("glab auth login --hostname git.example.com" in t for t in sent), sent
     assert any("gh auth login --hostname ghe.example.com" in t for t in sent), sent
+
+    # Mixed failure classes: auth on git.example.com + not_found on gitlab.com -> only git.example.com named
+    sent.clear()
+    greenlight._sync_forge_outage_pings(
+        [("gitlab", "team/app"), ("gitlab", "pub/app")],
+        {("gitlab", "team/app"): "auth", ("gitlab", "pub/app"): "not_found"},
+    )
+    assert any("glab auth login --hostname git.example.com" in t for t in sent), sent
+
+    # Multiple self-hosted GitLab hosts both failing with auth -> list both, never misdirect to gitlab.com
+    sent.clear()
+    greenlight._sync_forge_outage_pings(
+        [("gitlab", "team/app"), ("gitlab", "team2/app")],
+        {("gitlab", "team/app"): "auth", ("gitlab", "team2/app"): "auth"},
+    )
+    assert any("git.example.com, git2.example.com" in t and "gitlab.com" not in t for t in sent), sent
 
