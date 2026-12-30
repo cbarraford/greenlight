@@ -39,6 +39,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _gl import apple_common, repo_config, state_io  # noqa: E402
 import diag  # noqa: E402
+import trust  # noqa: E402
 
 DEFAULT_DEVICE = "iPhone 16"
 DEFAULT_MIN_IOS = "17.0"
@@ -186,11 +187,11 @@ def _read_greenlight_json(root: Path) -> dict[str, Any]:
     return repo_config.read_repo(root) or {}
 
 
-def load_ios_config(ws_path: str | Path) -> dict[str, Any]:
-    """The `ios` section as it applies (_gl/repo_config.py section): the main checkout's files, the worktree's, your
-    config.json `ios` (only what you set), your per-repo override, then GREENLIGHT_IOS_HOST."""
+def load_ios_config(ws_path: str | Path, *, warn_untrusted: bool = False) -> dict[str, Any]:
+    """The `ios` section as it applies (trust.repo_section): the main checkout's approved files (never a linked
+    worktree's branch), your config.json `ios` (only what you set), your per-repo override, then GREENLIGHT_IOS_HOST."""
     root = Path(ws_path).resolve()
-    merged = repo_config.section("ios", root, _git_main_checkout(root))
+    merged = trust.repo_section("ios", root, _git_main_checkout(root), warn_untrusted=warn_untrusted)
     if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
         merged["mac_host"] = env_host
     return merged
@@ -349,7 +350,8 @@ def is_ios_project(ws_path: str | Path) -> bool:
     root = Path(ws_path)
     if not root.is_dir():
         return False
-    gl_cfg = _read_greenlight_json(root)
+    main = _git_main_checkout(root)
+    gl_cfg = _read_greenlight_json(main if (main and main.resolve() != root.resolve()) else root)
     if isinstance(gl_cfg.get("ios"), dict):
         return True
     if isinstance(gl_cfg.get("macos"), dict) and not isinstance(gl_cfg.get("ios"), dict):
@@ -365,12 +367,12 @@ def is_ios_project(ws_path: str | Path) -> bool:
     return False
 
 
-def _is_ios_from_parts(root: Path, local_gl: dict[str, Any], main_gl: dict[str, Any], found: dict[str, Any], pkg: Path) -> bool:
+def _is_ios_from_parts(root: Path, gl_cfg: dict[str, Any], found: dict[str, Any], pkg: Path) -> bool:
     if not root.is_dir():
         return False
-    if isinstance(local_gl.get("ios"), dict) or isinstance(main_gl.get("ios"), dict):
+    if isinstance(gl_cfg.get("ios"), dict):
         return True
-    if isinstance(local_gl.get("macos"), dict) and not isinstance(local_gl.get("ios"), dict):
+    if isinstance(gl_cfg.get("macos"), dict) and not isinstance(gl_cfg.get("ios"), dict):
         return False
     if _is_macos_only_yml(root):
         return False
@@ -384,12 +386,9 @@ def _is_ios_from_parts(root: Path, local_gl: dict[str, Any], main_gl: dict[str, 
 def inspect_project(ws_path: str | Path = ".", *, include_all_schemes: bool = True) -> dict[str, Any]:
     """Discover native Swift iOS project structure, schemes, bundle ID, config overrides, and isolation state."""
     root = Path(canonical_ws_path(ws_path))
-    local_gl = _read_greenlight_json(root)
     main = _git_main_checkout(root)
-    main_gl = _read_greenlight_json(main) if main and main.resolve() != root else {}
-    cfg = repo_config.section("ios", root, main)
-    if env_host := os.environ.get("GREENLIGHT_IOS_HOST", "").strip():
-        cfg["mac_host"] = env_host
+    gl_cfg = _read_greenlight_json(main if (main and main.resolve() != root) else root)
+    cfg = load_ios_config(root)
     found = _find_xcode_containers(root)
     workspace = cfg.get("workspace") or (found["workspaces"][0] if found["workspaces"] else None)
     project = cfg.get("project") or (found["projects"][0] if found["projects"] else None)
@@ -410,7 +409,7 @@ def inspect_project(ws_path: str | Path = ".", *, include_all_schemes: bool = Tr
     return {
         "path": str(root),
         "slug": workspace_slug(root),
-        "is_ios": _is_ios_from_parts(root, local_gl, main_gl, found, pkg),
+        "is_ios": _is_ios_from_parts(root, gl_cfg, found, pkg),
         "workspace": workspace,
         "project": project,
         "package_swift": str(pkg.relative_to(root)) if has_spm else None,
@@ -1297,7 +1296,7 @@ def _xcodebuild_base_argv(info: dict[str, Any], scheme: str, udid: str, configur
 
 
 def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str], secs: int = 1200) -> dict[str, Any] | None:
-    cfg = load_ios_config(ws_path)
+    cfg = load_ios_config(ws_path, warn_untrusted=sys.platform != "darwin" and not mac_host.strip())
     host = mac_host.strip() or str(cfg.get("mac_host") or "").strip()
     if sys.platform == "darwin" and not mac_host.strip():
         return None

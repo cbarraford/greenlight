@@ -88,12 +88,14 @@ def _remote_shell_path(path_expr: str) -> str:
 
 
 def remote_code_dir(ws_path: str | Path = ".", script: str = "ios.py") -> str:
+    if env_code := os.environ.get("GREENLIGHT_IOS_MAC_CODE", "").strip():
+        return env_code
     cfg = ios.load_ios_config(ws_path)
     if script == "macos_app.py":
         import macos_app
 
         cfg = macos_app.load_macos_config(ws_path)
-    return str(cfg.get("mac_code") or os.environ.get("GREENLIGHT_IOS_MAC_CODE") or DEFAULT_REMOTE_CODE).strip()
+    return str(cfg.get("mac_code") or DEFAULT_REMOTE_CODE).strip()
 
 
 def mirror_path_expr(ws_path: str | Path) -> str:

@@ -32,9 +32,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _gl import apple_common, repo_config, ssh_util  # noqa: E402
+import _gl.apple_common as apple_common  # noqa: E402
+import _gl.ssh_util as ssh_util  # noqa: E402
 import diag  # noqa: E402
 import ios  # noqa: E402
+import trust  # noqa: E402
 
 LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 _SIGN_ID_RE = re.compile(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"')
@@ -103,11 +105,12 @@ def drop_workspace_record(ws_path: str | Path) -> dict[str, Any] | None:
     return _STORE.drop_record(ws_path)
 
 
-def load_macos_config(ws_path: str | Path) -> dict[str, Any]:
-    """The `ios` then `macos` sections as they apply (_gl/repo_config.py section): the main checkout's files, the
-    worktree's, your config.json (only what you set), your per-repo override, then GREENLIGHT_MACOS_HOST / _IOS_HOST."""
+def load_macos_config(ws_path: str | Path, *, warn_untrusted: bool = False) -> dict[str, Any]:
+    """The `ios` then `macos` sections as they apply (trust.repo_section): the main checkout's approved files
+    (never a linked worktree's branch), your config.json (only what you set), your per-repo override, then
+    GREENLIGHT_MACOS_HOST / _IOS_HOST."""
     root = Path(ws_path).resolve()
-    merged = repo_config.section("macos", root, ios._git_main_checkout(root), also=("ios",))
+    merged = trust.repo_section("macos", root, ios._git_main_checkout(root), also=("ios",), warn_untrusted=warn_untrusted)
     if env_host := (os.environ.get("GREENLIGHT_MACOS_HOST") or os.environ.get("GREENLIGHT_IOS_HOST") or "").strip():
         merged["mac_host"] = env_host
     return merged
@@ -117,7 +120,8 @@ def is_macos_project(ws_path: str | Path) -> bool:
     root = Path(ws_path)
     if not root.is_dir():
         return False
-    cfg = ios._read_greenlight_json(root)
+    main = ios._git_main_checkout(root)
+    cfg = ios._read_greenlight_json(main if (main and main.resolve() != root.resolve()) else root)
     if isinstance(cfg.get("macos"), dict):
         return True
     yml = root / "project.yml"
@@ -266,15 +270,15 @@ def is_this_machine(host: str) -> bool:
     return ssh_util.is_this_machine(host, names_fn=_names_this_machine, resolve_fn=_ssh_hostname)
 
 
-def _desktop_host_setting(ws_path: str | Path) -> str:
+def _desktop_host_setting(ws_path: str | Path, *, warn_untrusted: bool = False) -> str:
     """mac_host from `macos` sections and GREENLIGHT_MACOS_HOST only: an iOS-only Mac host doesn't take desktop work."""
     if env := (os.environ.get("GREENLIGHT_MACOS_HOST") or "").strip():
         return env
     root = Path(ws_path).resolve()
-    return str(repo_config.section("macos", root, ios._git_main_checkout(root)).get("mac_host") or "").strip()
+    return str(trust.repo_section("macos", root, ios._git_main_checkout(root), warn_untrusted=warn_untrusted).get("mac_host") or "").strip()
 
 
-def resolve_mac_host(ws_path: str | Path, mac_host: str = "") -> str:
+def resolve_mac_host(ws_path: str | Path, mac_host: str = "", *, warn_untrusted: bool = False) -> str:
     """The SSH host macOS work goes to, or "" to run here.
 
     `--mac` wins, then GREENLIGHT_MACOS_HOST, then config `macos.mac_host`. A configured host is used even on a
@@ -282,13 +286,17 @@ def resolve_mac_host(ws_path: str | Path, mac_host: str = "") -> str:
     only the `macos` setting counts (an `ios.mac_host` build box keeps desktop work here); elsewhere either does.
     """
     if not (host := mac_host.strip()):
-        host = _desktop_host_setting(ws_path) if sys.platform == "darwin" else str(load_macos_config(ws_path).get("mac_host") or "")
+        host = (
+            _desktop_host_setting(ws_path, warn_untrusted=warn_untrusted)
+            if sys.platform == "darwin"
+            else str(load_macos_config(ws_path, warn_untrusted=warn_untrusted).get("mac_host") or "")
+        )
     host = host.strip()
     return "" if is_this_machine(host) else host
 
 
 def _maybe_delegate_mac(cmd: str, ws_path: str | Path, mac_host: str, extra_args: list[str], sync: bool = True) -> dict[str, Any] | None:
-    host = resolve_mac_host(ws_path, mac_host)
+    host = resolve_mac_host(ws_path, mac_host, warn_untrusted=True)
     if not host:
         if sys.platform != "darwin":
             raise RuntimeError(

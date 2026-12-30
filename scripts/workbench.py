@@ -116,8 +116,8 @@ def profile_plan(root, name):
         raise ValueError("expected a host name")
     host = ssh_util.validate_host(p.get("host", "local"))
     health = p.get("health_url", "http://127.0.0.1:{port}/")
-    if not isinstance(health, str) or not health.startswith(("http://", "https://")):
-        raise ValueError("expected an HTTP readiness URL")
+    if not isinstance(health, str) or not web_env._is_loopback_http_url(web_env._PLACEHOLDER_RE.sub("80", health)):
+        raise ValueError("expected a loopback HTTP readiness URL")
     if not folder.is_relative_to(root) or not folder.is_dir():
         raise ValueError("profile folder must be inside this checkout")
     pair = greenlight.forge_project(info["projectId"])
