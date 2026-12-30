@@ -1532,16 +1532,21 @@ def _cleanup_run_proc(p, birth, old_handlers, kill_child):
     cleanup_run(p.pid, birth)
 
 
-def _start_stderr_drain(p, stderr_buf):
+def _start_stderr_drain(p, stderr_buf, *, abort_on_auth=None):
     def _drain_stderr():
         if not p.stderr:
             return
         total = 0
+        aborted = False
+        read = p.stderr.readline if abort_on_auth is not None else p.stderr.read
         try:
-            while chunk := p.stderr.read(4096):
+            while chunk := read(4096):
                 if total < 65536:
                     stderr_buf.append(chunk[:65536 - total])
                     total += len(chunk)
+                if abort_on_auth is not None and not aborted and harness.harness_limits.AGY_OAUTH_WAIT_RE.search("".join(stderr_buf)):
+                    aborted = True
+                    abort_on_auth()
         except (OSError, ValueError):
             pass
 
@@ -1661,11 +1666,16 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
         return None, spawn_err
     TURN.setdefault("spawned", time.monotonic())  # the turn's first model process (a retry or fallback runs another)
     stderr_buf: list[str] = []
-    err_thread = _start_stderr_drain(p, stderr_buf)
 
     def _kill_child():
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(p.pid, signal.SIGTERM)
+
+    def _abort_auth():
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(p.pid, signal.SIGKILL)  # distinct from SIGTERM (`chat.py stop`) so _finalize_run falls back
+
+    err_thread = _start_stderr_drain(p, stderr_buf, abort_on_auth=_abort_auth if engine == "agy" else None)
 
     old_handlers = _install_run_signals(_kill_child)
     assert p.stdin is not None and p.stdout is not None
@@ -2798,6 +2808,15 @@ def _run_chat_attempt(engine, model, effort, sid, request, handoff=""):
     return result
 
 
+def _skip_reason_for(skips, keyed, model):
+    target = f"{keyed}:{model}" if model else keyed
+    for skip in skips:
+        who, sep, reason = skip.rstrip(")").rpartition(" (")
+        if sep and who == target:
+            return reason
+    return None
+
+
 def _chat_candidates(model, effort, compact):
     primary_engine, primary_model = harness.route(model)
     if phone_origin.here() and primary_engine not in phone_origin.ENGINES:
@@ -2806,7 +2825,7 @@ def _chat_candidates(model, effort, compact):
         one = (primary_engine, primary_model, None if compact else effort)
         if owner := TURN.get("approval_login") or session_owner(primary_engine):
             return [(subscriptions.key(primary_engine, owner), *one[1:])], False
-        ready = harness.subscription_fallbacks([one])
+        ready, _ = harness.headless_eligible([one])
         listed = [(subscriptions.key(primary_engine, e["id"]), *one[1:]) for e in subscriptions.for_harness(primary_engine)]
         if compact and primary_engine == "claude":  # no owner (taken off the list, or none yet): a login with a session,
             held = (c for c in (*ready, *listed) if session(primary_engine, subscription=subscriptions.split(c[0])[1]))
@@ -2815,12 +2834,14 @@ def _chat_candidates(model, effort, compact):
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
     if phone_origin.here():
         chain = [c for c in chain if c[0] in phone_origin.ENGINES] or [("claude", None, effort)]
-    ordered = harness.subscription_fallbacks(chain)
+    ordered, skips = harness.headless_eligible(chain, record=True)
+    if not ordered:
+        TURN["skip_reasons"] = skips
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
     proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
     if proactive:
         to = subscriptions.split(ordered[0][0])[0]
-        why = harness.is_capped(first, chain[0][1]) or "unavailable"
+        why = _skip_reason_for(skips, first, chain[0][1]) or harness.is_capped(first, chain[0][1]) or "unavailable"
         emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
     return ordered, proactive
 
@@ -2897,6 +2918,8 @@ def _run_chat_candidates(ordered, proactive, request):
             _tidy_image_attempt(result)
         if not result.err:
             harness.clear_limit(keyed, model, started=started)
+            if engine == "agy":
+                harness.clear_auth_failure(keyed, started=started)
             return result
         if result.err == "another turn running":
             raise _TurnRejected("Another message is still running in this chat.")
@@ -2907,6 +2930,8 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(keyed, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
+        elif why == "auth" and engine == "agy":
+            harness.note_auth_failure(keyed, env=TURN.get("run_env"))
         if result.norm.images:
             _clean_image_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
@@ -3258,6 +3283,9 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     except subscriptions.ConfigError as exc:
         return _turn_failure(str(exc))
     if not ordered:
+        skips = TURN.pop("skip_reasons", ())
+        if skips and not all(s.endswith(("(cooldown)", "(usage_cap)")) for s in skips):
+            return _turn_failure(harness.none_ready(skips))
         return _turn_failure("All configured chat models are at their usage limits.")
     keyed, model, _ = ordered[0]
     engine, sub = subscriptions.split(keyed)

@@ -616,6 +616,37 @@ def agy_home(env=None) -> Path:
     return Path(src.get("AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
 
 
+def _agy_token_sig(env: Mapping[str, str] | None = None) -> tuple[int, ...] | None:
+    """Stat signature of Antigravity's OAuth token file (None when absent or unreadable)."""
+    path = agy_home(env) / "antigravity-oauth-token"
+    try:
+        return diag.stat_key(path, path.stat())
+    except OSError:
+        return None
+
+
+def _agy_auth_unavailable(env: Mapping[str, str] | None = None) -> str | None:
+    """Fast local check for Antigravity OAuth credentials and any active runtime auth outage."""
+    token = _credentials(agy_home(env) / "antigravity-oauth-token").get("token")
+    if not _has_token(token, "access_token", "refresh_token"):
+        return "auth"
+    return "auth" if harness_limits.has_auth_outage("agy", token_sig=_agy_token_sig(env)) else None
+
+
+def note_auth_failure(keyed: str, env: Mapping[str, str] | None = None) -> None:
+    """Record a runtime auth outage for a headless provider whose credential file cannot detect expiry offline."""
+    name, _ = subscriptions.split(keyed)
+    if canonical(name) == "agy":
+        harness_limits.record_auth_outage("agy", token_sig=_agy_token_sig(env))
+
+
+def clear_auth_failure(keyed: str, *, started: float | None = None) -> None:
+    """Clear a recorded runtime auth outage after a provider answers."""
+    name, _ = subscriptions.split(keyed)
+    if canonical(name) == "agy":
+        harness_limits.clear_auth_outage("agy", started=started)
+
+
 LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
 
 
@@ -639,9 +670,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
         if not (_has_token(auth, "OPENAI_API_KEY", "token") or _has_token(auth.get("tokens"), "access_token", "refresh_token")):
             return None if _probe_login(name, env) else "auth"  # Codex can keep credentials in the OS keyring
     elif name == "agy":
-        token = _credentials(agy_home() / "antigravity-oauth-token").get("token")
-        if not _has_token(token, "access_token", "refresh_token"):
-            return "auth"
+        return _agy_auth_unavailable()
     return None
 
 
@@ -987,6 +1016,40 @@ def available_fallbacks(chain: Sequence[Candidate]) -> list[Candidate]:
     return ready
 
 
+_HEADLESS_PREFLIGHT = frozenset({"agy"})  # local credential-file check only; avoids spawning slow CLI login probes
+
+
+def _headless_check(keyed: str, env: Mapping[str, str] | None = None) -> str | None:
+    """Fast local availability check for headless callers without spawning CLI login-probe subprocesses."""
+    name, _ = subscriptions.split(keyed)
+    if canonical(name) not in _HEADLESS_PREFLIGHT:
+        return None
+    if env is not None and env.get("AGY_HOME") != os.environ.get("AGY_HOME"):
+        return "missing" if not installed("agy") else _agy_auth_unavailable(env)
+    return _local_check(keyed)
+
+
+def headless_eligible(
+    chain: Sequence[Candidate], *, record: bool = False, env: Mapping[str, str] | None = None,
+) -> tuple[list[Candidate], list[str]]:
+    """Expand subscriptions, skip known caps, and preflight fast-checked providers (e.g. signed-out agy)."""
+    expanded = [(subscriptions.key(h, sub["id"]), model, effort)
+                for h, model, effort in chain for sub in subscriptions.for_harness(h)]
+    ready, skipped = order_by_availability(expanded)
+    checks = {h: _headless_check(h, env=env) for h in dict.fromkeys(entry[0] for entry in ready)}
+    reasons: list[str] = []
+    for entry in expanded:
+        h, model, _ = entry
+        if why := skipped.get(entry) or checks.get(h):
+            base = canonical(subscriptions.split(h)[0])
+            diag.event("candidate_skip", harness=base if base in H else "unknown", reason=why)
+            reasons.append(f"{h}:{model} ({why})" if model else f"{h} ({why})")
+    launch = [entry for entry in ready if not checks[entry[0]]]
+    if record and launch and expanded and launch[0] != expanded[0] and (why := skipped.get(expanded[0]) or checks.get(expanded[0][0])):
+        _emit_fallback(subscriptions.split(expanded[0][0])[0], subscriptions.split(launch[0][0])[0], launch[0][1], why)
+    return launch, reasons
+
+
 def subscription_fallbacks(chain):
     """Expand each provider's credentials before the next routed provider, skipping known caps."""
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
@@ -1103,17 +1166,46 @@ def complete_text_result(reply):
             and isinstance(reply.get("result"), str))
 
 
+def _timeout_text(exc: subprocess.TimeoutExpired) -> str:
+    """Decode captured stderr/stdout from a TimeoutExpired exception (bytes or str)."""
+    parts: list[str] = []
+    for raw in (exc.stderr, exc.stdout):
+        if isinstance(raw, bytes):
+            parts.append(raw.decode("utf-8", "replace"))
+        elif isinstance(raw, str):
+            parts.append(raw)
+    return "\n".join(parts)
+
+
+def _apply_ask_failure(
+    why: str | None, keyed: str, h: str, model: str | None, text: str,
+    ordered: list[Candidate], idx: int, timing: dict[str, Any] | None, run_env: Mapping[str, str],
+) -> bool:
+    """Record rate-limit/auth failure state and return True when ask() should continue to the next candidate."""
+    if why == "rate_limit":
+        record_limit(keyed, text, model=model)
+        ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
+        if idx + 1 == len(ordered) and timing is not None:
+            timing["quota_wait"] = True
+    elif why == "auth" and h == "agy":
+        note_auth_failure(keyed, env=run_env)
+    if why and idx + 1 < len(ordered):
+        _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], why)
+        return True
+    return False
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
-    Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
+    Proactively skips providers known to be at their 5h/weekly cap or in cooldown (and signed-out agy), and falls back across configured
     providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
     candidates = [entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None]
-    ordered = subscription_fallbacks(candidates)
-    if candidates and not ordered and timing is not None:
+    ordered, skips = headless_eligible(candidates, record=True, env=env)
+    if candidates and not ordered and timing is not None and all(s.endswith(("(cooldown)", "(usage_cap)")) for s in skips):
         timing["quota_wait"] = True
     for idx, (keyed, m, eff) in enumerate(ordered):
         h, sub = subscriptions.split(keyed)
@@ -1128,15 +1220,18 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
         remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
         if remaining <= 0:
             return ""
+        run_env = subscriptions.child_env(os.environ if env is None else env, h, sub)
         try:
-            run_env = subscriptions.child_env(os.environ if env is None else env, h, sub)
             if timing is not None:
                 timing["sub_h"] = diag.h(sub)
             with restricted_workspace("greenlight-llm-", run_env) as (empty, child):
                 p = _run_toolless(h, cmd, text, remaining, empty, timing, child)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             if timing is not None:
                 timing.pop("harness", None)
+            timeout_out = _timeout_text(exc)
+            if _apply_ask_failure(fallback_reason(timeout_out), keyed, h, m, timeout_out, ordered, idx, timing, run_env):
+                continue
             return ""
         except OSError as exc:
             if has_next:
@@ -1158,16 +1253,12 @@ def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None
             return ""
         if p.returncode == 0 and not incomplete and (ans := answer(h, p.stdout, timed=True)):
             clear_limit(keyed, m, started=started)
+            if h == "agy":
+                clear_auth_failure(keyed, started=started)
             return ans
         combined = failure_text(h, p, timed=True)
         why = fallback_reason(combined, returncode=p.returncode, stdout=p.stdout)
-        if why == "rate_limit":
-            record_limit(keyed, combined, model=m)
-            ordered[idx + 1:], _ = order_by_availability(ordered[idx + 1:])
-            if idx + 1 == len(ordered) and timing is not None:
-                timing["quota_wait"] = True
-        if why and idx + 1 < len(ordered):
-            _emit_fallback(h, subscriptions.split(ordered[idx + 1][0])[0], ordered[idx + 1][1], why)
+        if _apply_ask_failure(why, keyed, h, m, combined, ordered, idx, timing, run_env):
             continue
         return ""
     return ""

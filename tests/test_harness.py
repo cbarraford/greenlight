@@ -293,7 +293,7 @@ def _codex_events(text, *items):
     return "".join(json.dumps(e) + "\n" for e in events)
 
 
-def test_ask_runs_the_picked_harness_toolless(harness_env, monkeypatch):
+def test_ask_runs_the_picked_harness_toolless(signed_in_agents, harness_env, monkeypatch):
     seen = []
     def run(cmd, **kw):
         seen.append(cmd)
@@ -606,7 +606,7 @@ def test_subscription_limits_do_not_cap_sibling(harness_env, gl_home, monkeypatc
     assert harness.is_capped("claude#a", now=now) == "usage_cap"
 
 
-def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(synthetic_controls, gl_home, harness_env, monkeypatch):
+def test_ask_recognizes_model_specific_zero_exit_errors_and_keeps_other_models(synthetic_controls, signed_in_agents, gl_home, harness_env, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda _: True)
     primary = "agy:gemini-4-neon-high"
     other = "agy:gemini-3.8-flash-medium"
@@ -831,7 +831,7 @@ def test_auth_pattern_is_agys_sign_in_not_gits():
     assert harness.fallback_reason("test_login: asserts authentication required for /admin") is None
 
 
-def test_ask_reactive_multi_provider_and_proactive_fallback(harness_env, gl_home, monkeypatch):
+def test_ask_reactive_multi_provider_and_proactive_fallback(signed_in_agents, harness_env, gl_home, monkeypatch):
     monkeypatch.setattr(harness, "installed", lambda n: n in ("claude", "agy", "codex"))
     seen = []
 
@@ -1015,7 +1015,7 @@ def test_chat_and_decide_and_dash_fallback(signed_in_agents, harness_env, gl_hom
     assert harness.available_fallbacks([("claude", harness.HAIKU, "low")]) == []  # fallback cannot retry the capped account
 
 
-def test_review_edge_cases(harness_env, gl_home, monkeypatch):
+def test_review_edge_cases(signed_in_agents, harness_env, gl_home, monkeypatch):
     import chat
 
     # Multiline & JSON auth errors are detected; prose mentioning "429" or "rate limit" is not a false positive
@@ -1334,7 +1334,7 @@ def test_claude_hooks_work_with_minimal_system_path_and_fallback(harness_env, tm
             hook_relay.close(sock)
 
 
-def test_prompt_only_runners_in_scratch_worktree(gl_home, git_repo, monkeypatch):
+def test_prompt_only_runners_in_scratch_worktree(signed_in_agents, gl_home, git_repo, monkeypatch):
     import bughunt
 
     repo = git_repo()
@@ -1513,7 +1513,7 @@ def test_claude_offline_request_excludes_automatic_file_references(gl_home, git_
     assert {p.name for p in repo.iterdir()} == {".git", "private.txt", "untracked-sentinel-545"}
 
 
-def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(harness_env, tmp_path, monkeypatch):
+def test_sec3_toolless_gemini_skip_trust_and_isolated_cwd(signed_in_agents, harness_env, tmp_path, monkeypatch):
     # Approval defaults and a private cwd cannot disable tools. Reject runners without tool controls before spawning;
     # codex and agy run, isolated the same way, with theirs.
     repo = tmp_path / "real-repo"
@@ -1800,3 +1800,91 @@ def test_ask_falls_back_when_older_claude_fails_before_model(gl_home, tmp_path, 
     assert run_case("echo 'API Error: 500'; exit 1") == "" and reasons == []
     assert run_case("kill -TERM $$") == "" and reasons == []
     assert run_case("exit 0") == "" and reasons == []
+
+
+def test_agy_oauth_prompt_detected_and_signed_out_agy_preflighted(harness_env, gl_home, monkeypatch):
+    """Signed-out agy is skipped in harness.ask() without spawning, and AUTH_ERR_RE matches its browser OAuth prompt."""
+    oauth_prompt = (
+        "Authentication required. Please visit the URL to log in:\n"
+        "https://accounts.example.invalid/oauth\n"
+        "Waiting for authentication (timeout 60s)...\n"
+    )
+    assert harness.is_unavailable_error(oauth_prompt)
+    assert harness.fallback_reason(oauth_prompt) == "auth"
+    assert harness.fallback_reason("test_login: asserts authentication required for /admin") is None
+
+    empty_agy = gl_home / "agy-signed-out"
+    empty_agy.mkdir()
+    monkeypatch.setenv("AGY_HOME", str(empty_agy))
+    monkeypatch.setattr(harness, "installed", lambda n: n in ("agy", "claude"))
+    called, reasons = [], []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: reasons.append(a[-1]))
+
+    def run(cmd, **kw):
+        called.append(cmd[0])
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout="claude saved it", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    assert harness.unavailable("agy") == "auth"
+    assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8, slot="brief") == "claude saved it"
+    assert called == ["claude"]
+    assert reasons == ["auth"]
+
+    called.clear()
+    timing: dict = {}
+    assert harness.ask("hi", model="agy", fallbacks=[], timeout=8, timing=timing) == ""
+    assert called == [] and "quota_wait" not in timing
+
+
+def test_ask_expired_agy_oauth_timeout_falls_back_and_records_outage(harness_env, gl_home, monkeypatch):
+    """Expired agy token that stalls on browser OAuth until TimeoutExpired detects auth, records outage, and falls back."""
+    agy_dir = gl_home / "agy-expired"
+    agy_dir.mkdir()
+    tok = agy_dir / "antigravity-oauth-token"
+    tok.write_text(json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setattr(harness, "installed", lambda n: n in ("agy", "claude"))
+    called, reasons = [], []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: reasons.append(a[-1]))
+
+    oauth_stderr = (
+        b"Authentication required. Please visit the URL to log in:\n"
+        b"https://accounts.example.invalid/oauth\n"
+        b"Waiting for authentication (timeout 60s)...\n"
+    )
+
+    def run(cmd, **kw):
+        called.append(cmd[0])
+        if cmd[0] == "agy":
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=b"", stderr=oauth_stderr)
+        return harness.subprocess.CompletedProcess(cmd, 0, stdout="from claude", stderr="")
+
+    monkeypatch.setattr(harness.subprocess, "run", run)
+    assert harness.unavailable("agy") is None
+    assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8, slot="brief") == "from claude"
+    assert called == ["agy", "claude"]
+    assert reasons == ["auth"]
+    assert harness.unavailable("agy") == "auth"
+    assert harness.is_capped("agy") is None  # auth outage is never misclassified as quota
+
+    # Second call skips agy immediately while the same expired token file sits untouched on disk
+    called.clear()
+    reasons.clear()
+    assert harness.ask("hi again", model="agy", fallbacks=["claude"], timeout=8, slot="brief") == "from claude"
+    assert called == ["claude"] and reasons == ["auth"]
+
+    # Re-login rewrites the token file: outage clears immediately without waiting for TTL
+    tok.write_text(json.dumps({"token": {"access_token": "fresh-access-token", "refresh_token": "fresh-refresh-token"}}))
+    assert harness.unavailable("agy") is None
+
+    # A genuine slow timeout with no auth/limit text does NOT fall back or record an outage
+    called.clear()
+    reasons.clear()
+
+    def slow_timeout(cmd, **kw):
+        called.append(cmd[0])
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 8), output=b"", stderr=b"")
+
+    monkeypatch.setattr(harness.subprocess, "run", slow_timeout)
+    assert harness.ask("hi", model="agy", fallbacks=["claude"], timeout=8) == ""
+    assert called == ["agy"] and reasons == [] and harness.unavailable("agy") is None

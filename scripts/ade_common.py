@@ -22,9 +22,11 @@ from harnesses.agy import (
     AGY_FOOT_RE as AGY_FOOT_RE,
     AGY_HEAD_RE as AGY_HEAD_RE,
     AGY_OPTION_RE as AGY_OPTION_RE,
+    AGY_SETUP_TEXT as AGY_SETUP_TEXT,
     TRAY_RE as TRAY_RE,
     agy_question as agy_question,
     agy_scan as agy_scan,
+    agy_setup as agy_setup,
     agy_turns as _agy_turns,
     agy_task_entries as _agy_task_entries,
 )
@@ -374,7 +376,7 @@ def flags(args):
     return out
 
 
-SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT)
+SETUP_TEXTS = (SETUP_TEXT, CODEX_SETUP_TEXT, GEMINI_SETUP_TEXT, AGY_SETUP_TEXT)
 
 
 def first_run(lines):
@@ -383,6 +385,8 @@ def first_run(lines):
         return "claude", SETUP_TEXT
     if codex_setup(lines):
         return "codex", CODEX_SETUP_TEXT
+    if agy_setup(lines):
+        return "agy", AGY_SETUP_TEXT
     return ("gemini", GEMINI_SETUP_TEXT) if gemini_setup(lines) else None
 
 

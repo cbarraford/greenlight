@@ -23,6 +23,16 @@ AGY_PROMPTS: tuple[tuple[str, str, str], ...] = (
     ("agy", "command", r"Run this command\?"),
 )
 
+# Antigravity's own sign-in menu (1.6.5/1.6.6). Enter picks "Continue with Google", which opens a browser.
+AGY_SETUP_TEXT = "Antigravity isn't signed in: choose how to sign in in the terminal, then the agent starts on its task"
+_AGY_SETUP_BANNER_RE = re.compile(r"^ ?Welcome to the Antigravity\b")
+_AGY_SETUP_BODY_RE = re.compile(
+    r"Welcome to the Antigravity CLI\.\s+You are currently not signed in\."
+    r".*(?:Select login method:|Continue with Google|Use enterprise SSO)",
+    re.I,
+)
+_AGY_SETUP_OPTION_RE = re.compile(r"^\s*>\s*\d+\.\s+\S")
+
 AGY_HEAD_RE = re.compile(r"Question (\d+)/(\d+):(?: (\S.*))?")
 AGY_OPTION_RE = re.compile(r"([> ]) (\d+)\.(?: \[([ x])\])?(?: (.*))?")
 AGY_FOOT_RE = re.compile(r"\s+(?:↑/↓ Nav|enter Submit)")
@@ -30,6 +40,28 @@ TRAY_RE = re.compile(
     r"^[●◯]\s+(?:\[\d{2}:\d{2}:\d{2}\]|Agent\s*\(|\d+\s+(?:background\s+)?(?:tasks?|subagents?|agents?)\b)"
 )
 _AGY_CMD_HEAD_RE = re.compile(r"\s*(?:Command|Requesting permission for:?)\s*", re.I)
+
+
+def agy_setup(lines: Sequence[object]) -> bool:
+    """Whether the screen is Antigravity's sign-in menu: its welcome banner at the left edge (0–1 space, so indented
+    quotes in replies or tool output don't match), the signed-out + login-method text (allowing narrow-pane wraps),
+    and no composer prompt, horizontal rule, box border, status bar, or agent output beneath it."""
+    rows = [t for x in lines if (t := plain(str(x)).rstrip())]
+    top = max((i for i, x in enumerate(rows) if _AGY_SETUP_BANNER_RE.match(x)), default=-1)
+    if top < 0:
+        return False
+    under = rows[top + 1 :]
+    if any(
+        STATUS_BAR_RE.match(x)
+        or RULE_RE.fullmatch(x)
+        or x[0] in "❯›⏺●•─╭│┃▄▀└⎿"
+        or x.lstrip()[:1] in "❯›─╭│┃▄▀"
+        or (x.lstrip().startswith(">") and not _AGY_SETUP_OPTION_RE.match(x))
+        for x in under
+    ):
+        return False
+    joined = " ".join(x.strip() for x in rows[top:])
+    return bool(_AGY_SETUP_BODY_RE.search(joined))
 
 
 def agy_question(lines: Sequence[object]) -> dict[str, Any] | None:

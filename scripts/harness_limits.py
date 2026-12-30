@@ -34,11 +34,13 @@ EXTRA_LIMIT_RE = re.compile(
     re.I,
 )
 MODEL_LIMIT_RE = re.compile(r"\bon this model\b|\bmodel_capacity_exhausted\b|\bcapacity exhausted\b", re.I)
+AGY_OAUTH_WAIT_RE = re.compile(r"Authentication required\.\s+Please visit the URL to log in\b", re.I)
 AUTH_ERR_RE = re.compile(
     r"(?:OAuth access token has been revoked|Please run /login|not logged in|"
     r"Run `?(?:codex|claude|agy|gemini|opencode|pi) login`?|login expired|"
     r"API key (?:has expired|is invalid|not valid|expired)|Invalid API key|authentication_error|"
-    r"Error: authentication required\. Run 'agy'|authentication failed or timed out)",  # agy signed out: its exact lines, not git's
+    r"Error: authentication required\. Run 'agy'|authentication failed or timed out|"
+    r"Authentication required\.\s+Please visit the URL to log in\b)",  # agy signed out: its exact lines, not git's
     re.I | re.M,
 )
 SPEC_RE = re.compile(r"[A-Za-z0-9_][\w.:/-]{0,79}(?:@[A-Za-z0-9_][\w.-]{0,39})?\Z")
@@ -92,17 +94,97 @@ def _limits_lock():
     return state_io.file_lock(_limits_path().with_suffix(".lock"))
 
 
+def _auth_path() -> Path:
+    return _gl_paths.state_path("provider-auth.json")
+
+
+def _auth_lock():
+    return state_io.file_lock(_auth_path().with_suffix(".lock"))
+
+
+AUTH_COOLDOWN = LIMIT_COOLDOWN  # 5m runtime auth outage cooldown unless credential file changes on disk
 _CACHE_LOCK = threading.Lock()
 _LIMITS_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, dict[str, Any]]] = (None, {})
+_AUTH_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, dict[str, Any]]] = (None, {})
 _USAGE_CACHE: tuple[tuple[str, int, int, int, int] | None, dict[str, Any] | None] = (None, None)
 
 
 def clear_caches() -> None:
-    """Reset stat-keyed limits/usage caches (for tests)."""
-    global _LIMITS_CACHE, _USAGE_CACHE
+    """Reset stat-keyed limits/auth/usage caches (for tests)."""
+    global _LIMITS_CACHE, _AUTH_CACHE, _USAGE_CACHE
     with _CACHE_LOCK:
         _LIMITS_CACHE = (None, {})
+        _AUTH_CACHE = (None, {})
         _USAGE_CACHE = (None, None)
+
+
+def _load_auth(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:
+    global _AUTH_CACHE
+    path = _auth_path()
+    key: tuple[str, int, int, int, int] | None = None
+    if use_cache:
+        try:
+            st = path.stat()
+            key = (str(path), *diag.stat_key(path, st))
+        except OSError:
+            return {}
+        with _CACHE_LOCK:
+            if _AUTH_CACHE[0] == key:
+                return {k: dict(v) for k, v in _AUTH_CACHE[1].items()}
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    parsed = {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(data, dict) else {}
+    if use_cache and key is not None:
+        with _CACHE_LOCK:
+            _AUTH_CACHE = (key, {k: dict(v) for k, v in parsed.items()})
+    return parsed
+
+
+def _save_auth(data: dict[str, dict[str, Any]]) -> None:
+    global _AUTH_CACHE
+    with contextlib.suppress(OSError):
+        state_io.write_json_atomic(_auth_path(), data)
+    with _CACHE_LOCK:
+        _AUTH_CACHE = (None, {})
+
+
+def record_auth_outage(name: str, *, token_sig: Sequence[int] | None = None, now: float | None = None) -> float:
+    """Record a runtime auth outage for `name`, invalidated early if the tracked credential file changes on disk."""
+    t = time.time() if now is None else now
+    until = int(t + AUTH_COOLDOWN)
+    entry: dict[str, Any] = {"until": until, "at": t, "token": list(token_sig) if token_sig is not None else None}
+    with contextlib.suppress(OSError), _auth_lock():
+        auth = _load_auth(use_cache=False)
+        auth[name] = entry
+        _save_auth(auth)
+    return float(until)
+
+
+def has_auth_outage(name: str, *, token_sig: Sequence[int] | None = None, now: float | None = None) -> bool:
+    """True when `name` has a live runtime auth outage for the same credential file (if tracked)."""
+    t = time.time() if now is None else now
+    rec = _load_auth().get(name)
+    if not isinstance(rec, dict) or _until_of(rec, t) <= t:
+        return False
+    return not ("token" in rec and rec.get("token") != (list(token_sig) if token_sig is not None else None))
+
+
+def clear_auth_outage(name: str, *, started: float | None = None) -> None:
+    """Clear a recorded runtime auth outage for `name` (respecting `started` for concurrent updates)."""
+    if name not in _load_auth():
+        return
+    with contextlib.suppress(OSError), _auth_lock():
+        auth = _load_auth(use_cache=False)
+        rec = auth.get(name)
+        if not isinstance(rec, dict):
+            return
+        if started is not None and isinstance(at := rec.get("at"), int | float) and at > started:
+            return
+        del auth[name]
+        _save_auth(auth)
 
 
 def _load_limits(*, use_cache: bool = True) -> dict[str, dict[str, Any]]:

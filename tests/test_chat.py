@@ -8,6 +8,15 @@ import pytest
 from chat import Norm, step_title
 
 
+@pytest.fixture(autouse=True)
+def _isolated_agy_home(tmp_path, monkeypatch):
+    """Give chat tests an isolated signed-in AGY_HOME so simulated agy turns never depend on the host's real credentials."""
+    agy_home = tmp_path / "_agy_default"
+    agy_home.mkdir()
+    (agy_home / "antigravity-oauth-token").write_text(json.dumps({"token": {"access_token": "fixture", "refresh_token": "fixture"}}))
+    monkeypatch.setenv("AGY_HOME", str(agy_home))
+
+
 def test_board_name_with_parenthesized_path():
     assert chat.board_name("- QA (#12, octo/repo, /work/Project (QA)/fix): review") == "QA"
     assert chat.board_name("- qa (#7, octo/app): Coordinate with release (#42, octo/api): wait") == "qa"
@@ -5996,6 +6005,65 @@ def test_chat_falls_back_when_claude_never_ran(gl_home, tmp_path, monkeypatch):
     for body in ("echo 'API Error: 500'; exit 1", "kill -TERM $$", "kill -KILL $$"):
         evs = run_case(body)
         assert evs[-1]["ok"] is False and not any(e.get("e") == "fallback" for e in evs), (body, evs)
+
+
+def test_chat_skips_signed_out_agy_and_aborts_expired_agy_oauth_stall(gl_home, tmp_path, monkeypatch):
+    """Chief skips signed-out agy proactively and aborts/fails over an expired-token agy OAuth stall quickly."""
+    agy_bin = tmp_path / "agy"
+    codex_bin = tmp_path / "codex"
+    agy_bin.write_text(
+        "#!/bin/sh\n"
+        "echo 'Authentication required. Please visit the URL to log in:' >&2\n"
+        "echo 'https://accounts.example.invalid/oauth' >&2\n"
+        "echo 'Waiting for authentication (timeout 60s)...' >&2\n"
+        "sleep 30\n"
+    )
+    agy_bin.chmod(0o755)
+    codex_bin.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'codex reply'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n"
+    )
+    codex_bin.chmod(0o755)
+    agy_dir = gl_home / "agy-home"
+    agy_dir.mkdir()
+    monkeypatch.setenv("AGY_HOME", str(agy_dir))
+    monkeypatch.setenv("GREENLIGHT_WARM_CHIEF", "0")
+    monkeypatch.setattr(chat, "DIR", str(tmp_path))
+    monkeypatch.setattr(chat, "PIDFILE", str(tmp_path / "pid"))
+    monkeypatch.setattr(chat, "BGFILE", str(tmp_path / "bg.json"))
+    monkeypatch.setattr(chat, "TURN", {})
+    monkeypatch.setitem(chat.harness.CONFIG, "agents", ["agy", "codex"])
+    monkeypatch.setitem(chat.harness.CONFIG, "harnesses", {
+        "agy": {"bin": str(agy_bin), "bypass": True},
+        "codex": {"bin": str(codex_bin), "bypass": True},
+    })
+
+    # 1. Signed-out agy (no token file): skipped proactively with reason "auth"
+    events = []
+    monkeypatch.setattr(chat, "emit", lambda **e: events.append(e))
+    ordered, proactive = chat._chat_candidates("agy", None, False)
+    assert proactive and ordered and ordered[0][0] == "codex"
+    assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
+
+    # Signed-out agy with no fallbacks fails with a sign-in message, not "usage limits"
+    events.clear()
+    chat.turn("hello", "agy", None, fallbacks=[])
+    assert events[-1]["ok"] is False and "not signed in" in events[-1]["text"], events
+
+    # 2. Expired agy token on disk: stalls on OAuth prompt -> Chief aborts quickly (<5s) and falls back to codex
+    (agy_dir / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "expired", "refresh_token": "bad"}})
+    )
+    events.clear()
+    t0 = time.monotonic()
+    chat.turn("hello", "agy", None, fallbacks=["codex"])
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"expected fast OAuth-stall abort, took {elapsed:.2f}s"
+    assert events[-1]["ok"] is True and events[-1]["text"] == "codex reply", events
+    assert any(e.get("e") == "fallback" and e.get("reason") == "auth" and e.get("engine") == "codex" for e in events), events
+    assert chat.harness.unavailable("agy") == "auth"
 
 
 @contextlib.contextmanager
