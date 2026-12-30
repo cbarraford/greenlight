@@ -41,6 +41,7 @@ import audit  # noqa: E402
 import checklist  # noqa: E402
 import diag  # noqa: E402
 import harness  # noqa: E402
+from _gl.diff_paths import parse_diff_path  # noqa: E402
 from greenlight import DEFAULT_AGENTS  # noqa: E402
 import tryout  # noqa: E402
 import verify_grade  # noqa: E402
@@ -464,9 +465,9 @@ def _find_strict_test_skips(diff_text: str) -> list[str]:
             continue
         if hdr:
             if line.startswith("--- "):
-                old = line[6:] if line.startswith("--- a/") else None
+                old = parse_diff_path(line, "a/")
             elif line.startswith("+++ "):
-                f = line[6:] if line.startswith("+++ b/") else old
+                f = parse_diff_path(line, "b/") or old
             elif line.startswith("@@"):
                 hdr = False
             continue

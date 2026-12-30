@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diag  # noqa: E402
 import stacks  # noqa: E402
 import ws_state  # noqa: E402
+from _gl.diff_paths import parse_diff_path, unquote_git_path  # noqa: E402
 
 DEFAULT_IGNORE = ("*.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock",
                   "go.sum", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock", "Pipfile.lock", "CHANGELOG.md")
@@ -87,16 +88,8 @@ def work_key(row):
     return (repo_key(row), f"mr:{mr['iid']}" if mr.get("iid") else f"branch:{row.get('branch') or row.get('id')}")
 
 
-def _unquote(p):
-    if len(p) > 1 and p[0] == p[-1] == '"':
-        p = p[1:-1].encode().decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
-    return p
-
-
-def _file_path(line):
-    """`--- a/x` / `+++ b/x` → x; /dev/null → None."""
-    p = _unquote(line[4:].rstrip("\t").strip())
-    return None if p == "/dev/null" else p[2:] if p[:2] in ("a/", "b/") else p
+_unquote = unquote_git_path
+_file_path = parse_diff_path
 
 
 def _binary_path(line):

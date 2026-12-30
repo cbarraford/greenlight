@@ -20,6 +20,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gl.diff_paths import parse_diff_path  # noqa: E402
 STRICT_RUFF_SELECT = "UP,SIM,PERF,PIE,T10,C901,PLR0912"
 STRICT_RUFF_IGNORE = "SIM108,SIM102"  # allow concise ternaries / readable nested ifs
 MYPY_VERSION = "1.20.2"  # CI installs the same (.github/workflows/tests.yml)
@@ -72,12 +75,10 @@ def parse_added_lines(diff_text):
             if row.startswith("diff --git "):
                 cur_file, in_hunk, hunk_rem = None, False, 0
                 continue
-            if not in_hunk and row.startswith("+++ b/"):
-                cur_file = row[6:]
-                added.setdefault(cur_file, {})
-                continue
-            if not in_hunk and row.startswith("+++ /dev/null"):
-                cur_file = None
+            if not in_hunk and row.startswith("+++ "):
+                cur_file = parse_diff_path(row, "b/")
+                if cur_file is not None:
+                    added.setdefault(cur_file, {})
                 continue
             if row.startswith("@@ ") and cur_file is not None:
                 m = re.search(r"\+(\d+)(?:,(\d+))?", row)
