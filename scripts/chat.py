@@ -1333,12 +1333,15 @@ def _clean_error_event(norm, engine, event):
 def _image_events(norm, engine, event, unread, *, check=False):
     """Only accept an agy answer after a successful image read for each path in this attempt."""
     if unread:
-        step = event.get("step_update") or {}
-        info = step.get("tool_info") or {}
+        raw_step = event.get("step_update")
+        step = raw_step if isinstance(raw_step, dict) else {}
+        raw_info = step.get("tool_info")
+        info = raw_info if isinstance(raw_info, dict) else {}
         # agy reports the path on DONE, not the pixels. Corrupt files produce ERROR even on a SUCCESS turn.
         if (event.get("event") == "step_update" and step.get("step_type") == "tool" and step.get("state") == "DONE"
                 and (step.get("tool_name") or info.get("name")) in ("read_file", "view_file") and not info.get("error")):
-            args = info.get("parameters") or {}
+            raw_args = info.get("parameters")
+            args = raw_args if isinstance(raw_args, dict) else {}
             path = args.get("Path") or args.get("AbsolutePath")
             if isinstance(path, str):
                 with contextlib.suppress(ValueError):  # no file has such a path
@@ -1435,7 +1438,11 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         state["heard"] = True
         sid = _extract_sid(d, sid)
-        raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
+        try:
+            raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
+        except Exception as exc:  # a future CLI schema quirk must never abort the turn or skip fallbacks
+            diag.event("dash_error", phase="norm", engine=engine, **diag.failure(exc))
+            continue
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
         if check and not norm.denials and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
