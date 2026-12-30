@@ -201,8 +201,11 @@ yourself. Messages to an agent or to Chief don't wait: the app says one didn't a
 ## The widget
 
 **Answers needed** goes on the Lock Screen or the Home Screen, and shows how many questions are waiting and what the oldest one holds up. It
-updates with each push and each time you use the app, and otherwise about every 15 minutes. When a host doesn't answer it shows the last count and when
-that was. iOS hides what it holds up while the phone is locked if you turn that off in Settings › Face ID & Passcode.
+updates with each push and each time you use the app, and otherwise about every 15 minutes. With nothing waiting it says **Nothing needs you**
+and when it last checked. When a host doesn't answer it shows the last count and when that was. If that count was none, it says **Can't promise
+quiet** and names the host, or says how many aren't answering, because a question there wouldn't reach you. No notification comes with it. The
+smallest sizes show only the count or an icon, or only the first line. iOS hides what it holds up while the phone is locked if you turn that off
+in Settings › Face ID & Passcode.
 
 ## Take a phone off
 

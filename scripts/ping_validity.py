@@ -131,6 +131,24 @@ def _automation_succeeded_after(name: str, since: float) -> bool:
     return False
 
 
+def _automation_inactive(name: str) -> tuple[str, str]:
+    path = diag.home() / "automations.json"
+    if not path.exists():
+        return "", ""
+    try:
+        autos = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", ""
+    if not isinstance(autos, dict):
+        return "", ""
+    if name not in autos:
+        return f"automation {name} removed", "auto_removed"
+    entry = autos[name]
+    if isinstance(entry, dict) and not diag.automation_on(entry):
+        return f"automation {name} disabled", "auto_disabled"
+    return "", ""
+
+
 def _playbook_resolved(repo: str, sha: str) -> str:
     try:
         import trust  # noqa: PLC0415
@@ -213,10 +231,11 @@ def evaluate(
         return "", ""
     ping_ts = effective_ping_ts(rec)
     if pred.get("automation"):
+        auto_name = str(pred["automation"])
         since = float(pred["failed_ts"]) if is_num(pred.get("failed_ts")) else ping_ts
-        if _automation_succeeded_after(str(pred["automation"]), since):
-            return f"automation {pred['automation']} succeeded", "auto_ok"
-        return "", ""
+        if _automation_succeeded_after(auto_name, since):
+            return f"automation {auto_name} succeeded", "auto_ok"
+        return _automation_inactive(auto_name)
     if pred.get("playbook_repo"):
         repo, bad = str(pred["playbook_repo"]), pred.get("playbook_rejected")
         why = _playbook_rejection_moved(repo, bad) if bad else _playbook_resolved(repo, str(pred.get("playbook_sha") or ""))
