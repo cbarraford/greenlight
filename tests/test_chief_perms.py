@@ -271,15 +271,27 @@ def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monk
     assert all(os.path.exists(p) for p in fresh_burst)
 
     # Publish and eviction serialize under settings_dir/.lock so a concurrent launch cannot race and delete a rewritten policy.
-    in_evict, allow_evict = threading.Event(), threading.Event()
-    real_evict = cp._evict_agy_settings
+    in_evict, allow_evict, t2_wrote = threading.Event(), threading.Event(), threading.Event()
+    real_write, real_evict = cp.state_io.write_private_atomic, cp._evict_agy_settings
+    writes, evicts = 0, 0
 
-    def slow_evict(d, keep):
-        in_evict.set()
-        allow_evict.wait(timeout=5)
+    def tracked_write(path, text, **kw):
+        nonlocal writes
+        writes += 1
+        if writes >= 2:
+            t2_wrote.set()
+        return real_write(path, text, **kw)
+
+    def slow_first_evict(d, keep):
+        nonlocal evicts
+        evicts += 1
+        if evicts == 1:
+            in_evict.set()
+            allow_evict.wait(timeout=5)
         real_evict(d, keep)
 
-    monkeypatch.setattr(cp, "_evict_agy_settings", slow_evict)
+    monkeypatch.setattr(cp.state_io, "write_private_atomic", tracked_write)
+    monkeypatch.setattr(cp, "_evict_agy_settings", slow_first_evict)
     results: list[str] = []
     prof = cp.profile()
     t1 = threading.Thread(target=lambda: results.append(cp.chief_args("agy", prof)[agy_flags.index("--settings") + 1]))
@@ -287,9 +299,9 @@ def test_agy_chief_args_spills_large_policy_to_private_file(home, tmp_path, monk
     t1.start()
     assert in_evict.wait(timeout=5)
     t2.start()
-    time.sleep(0.05)
-    assert not results  # t2 is serialized behind t1's lock until eviction finishes
+    # Without a lock covering both publish and eviction, t2 enters write_private_atomic and finishes immediately.
+    assert not t2_wrote.wait(timeout=0.05) and evicts == 1 and not results
     allow_evict.set()
     t1.join(timeout=5)
     t2.join(timeout=5)
-    assert results == [settings_arg, settings_arg] and os.path.isfile(settings_arg)
+    assert t2_wrote.is_set() and evicts == 2 and results == [settings_arg, settings_arg] and os.path.isfile(settings_arg)
