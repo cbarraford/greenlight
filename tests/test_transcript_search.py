@@ -922,7 +922,7 @@ def test_harness_bins_respects_shared_config_tilde_and_rejects_bad_paths(tmp_pat
     )
     assert ts._harness_bins({"claude", "codex", "agy", "gemini"}) == {"claude": "/opt/bin/claude"}
 
-    # Fallback to config.json expands ~ in GREENLIGHT_HOME
+    # Fallback to config.json expands ~ in GREENLIGHT_HOME and tolerates unresolvable ~user
     monkeypatch.setattr(config_store, "_SHARED_CONFIG", None)
     fake_home = tmp_path / "home"
     gl_dir = fake_home / ".gl-custom"
@@ -931,6 +931,35 @@ def test_harness_bins_respects_shared_config_tilde_and_rejects_bad_paths(tmp_pat
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("GREENLIGHT_HOME", "~/.gl-custom")
     assert ts._harness_bins({"codex"}) == {"codex": "/usr/bin/codex"}
+    assert ts._harness_bins(set()) == {}
+    monkeypatch.setenv("GREENLIGHT_HOME", "~nonexistent_greenlight_user_xyz/.gl")
+    assert ts._harness_bins({"codex"}) == {}
+
+
+def test_lazy_module_getattr_and_unknown_attr() -> None:
+    probe = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import transcript_search as ts\n"
+        "before = [m for m in ('agent_sessions', 'subscriptions') if m in sys.modules]\n"
+        "a = ts.agent_sessions\n"
+        "s = ts.subscriptions\n"
+        "same = (a is sys.modules['agent_sessions']) and (s is sys.modules['subscriptions']) and (ts.agent_sessions is a)\n"
+        "try:\n"
+        "    _ = ts.nonexistent_lazy_attr_xyz\n"
+        "    err = ''\n"
+        "except AttributeError as e:\n"
+        "    err = str(e)\n"
+        "print(json.dumps({'before': before, 'same': same, 'err': err}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(ROOT / "scripts")],
+        capture_output=True, text=True, check=True,
+    )
+    res = json.loads(proc.stdout)
+    assert res["before"] == []
+    assert res["same"] is True
+    assert "nonexistent_lazy_attr_xyz" in res["err"]
 
 
 def test_fast_parse_args_matches_argparse_and_falls_back() -> None:

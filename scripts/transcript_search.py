@@ -1296,13 +1296,15 @@ def _active_harnesses_cfg() -> dict[str, Any]:
             return hs if isinstance(hs, dict) else {}
     try:
         raw = json.loads((diag.home().expanduser() / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return {}
     hs = raw.get("harnesses") if isinstance(raw, dict) else None
     return hs if isinstance(hs, dict) else {}
 
 
 def _harness_bins(harnesses: set[str] | None = None) -> dict[str, str]:
+    if harnesses is not None and not harnesses:
+        return {}
     hs = _active_harnesses_cfg()
     if not hs:
         return {}
