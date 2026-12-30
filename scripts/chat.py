@@ -1564,20 +1564,14 @@ def _cleanup_run_proc(p, birth, old_handlers, kill_child):
     cleanup_run(p.pid, birth)
 
 
-def _start_stderr_drain(p, stderr_buf):
-    def _drain_stderr():
-        if not p.stderr:
-            return
-        total = 0
-        try:
-            while chunk := p.stderr.read(4096):
-                if total < 65536:
-                    stderr_buf.append(chunk[:65536 - total])
-                    total += len(chunk)
-        except (OSError, ValueError):
-            pass
-
-    t = threading.Thread(target=_drain_stderr, daemon=True)
+def _start_stderr_drain(p, stderr_buf, *, abort_on_auth=None):
+    abort_re = harness.AGY_OAUTH_WAIT_RE if abort_on_auth is not None else None
+    t = threading.Thread(
+        target=_cc_warm.drain_stderr,
+        args=(p.stderr, stderr_buf),
+        kwargs={"limit": 65536, "abort_re": abort_re, "on_abort": abort_on_auth},
+        daemon=True,
+    )
     t.start()
     return t
 
@@ -1624,6 +1618,7 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
     wp = _cc_warm.start_warm_turn(
         DIR, os.path.realpath(__file__), engine, cmd, text,
         sid=_cmd_resume_sid(cmd), env=TURN.get("run_env"), emit_pid=True,
+        abort_stderr_pattern=harness.AGY_OAUTH_WAIT_RE.pattern if engine == "agy" else None,
     )
     if wp is None:
         return None
@@ -1667,6 +1662,10 @@ def _run_warm(cmd, engine, text, norm, *, check=False, guard=None, defer_done=Fa
                 return sid, "Stopped"
             if not (stderr_buf and stderr_buf[-1] in ("busy", "request_too_large")):
                 _cc_warm.reset(DIR)
+                if stderr_buf and harness.fallback_reason("".join(stderr_buf)):
+                    if wp.returncode is None:
+                        wp.returncode = 1
+                    return _finalize_run(wp, sid, state, engine, norm, defer_done, stderr_buf)
             return None  # warm child failed before output: fall back cleanly to cold Popen
         if wp.returncode is None:
             wp.returncode = 0 if state["done"] else 1
@@ -1693,11 +1692,17 @@ def run(cmd, engine, text, norm, check=False, guard=None, defer_done=False):
         return None, spawn_err
     TURN.setdefault("spawned", time.monotonic())  # the turn's first model process (a retry or fallback runs another)
     stderr_buf: list[str] = []
-    err_thread = _start_stderr_drain(p, stderr_buf)
 
     def _kill_child():
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(p.pid, signal.SIGTERM)
+
+    def _abort_auth():
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(p.pid, signal.SIGKILL)  # distinct from SIGTERM (`chat.py stop`) so _finalize_run falls back
+
+    err_thread = _start_stderr_drain(p, stderr_buf, abort_on_auth=_abort_auth if engine == "agy" else None)
 
     old_handlers = _install_run_signals(_kill_child)
     assert p.stdin is not None and p.stdout is not None
@@ -2188,6 +2193,7 @@ def turn(text, model, effort, compact=False, name=None, verbose=False, files=Non
             TURN.pop("approval_login", None)
             TURN.pop("done", None)
             TURN.pop("fallbacks", None)
+            TURN.pop("skip_reasons", None)
             pending_denials = TURN.pop("pending_denials", None)
             _finalize_turn_unlocked(terminal, owned, had_stale, reserved_gen, delivery, token, pending_denials, stale_reason,
                                     text=text)
@@ -2841,7 +2847,7 @@ def _chat_candidates(model, effort, compact):
         one = (primary_engine, primary_model, None if compact else effort)
         if owner := TURN.get("approval_login") or session_owner(primary_engine):
             return [(subscriptions.key(primary_engine, owner), *one[1:])], False
-        ready = harness.subscription_fallbacks([one])
+        ready, _ = harness.headless_eligible([one])
         listed = [(subscriptions.key(primary_engine, e["id"]), *one[1:]) for e in subscriptions.for_harness(primary_engine)]
         if compact and primary_engine == "claude":  # no owner (taken off the list, or none yet): a login with a session,
             held = (c for c in (*ready, *listed) if session(primary_engine, subscription=subscriptions.split(c[0])[1]))
@@ -2850,12 +2856,16 @@ def _chat_candidates(model, effort, compact):
     chain = harness.fallback_chain(model, effort, fallbacks=TURN.get("fallbacks"), slot="chat")
     if phone_origin.here():
         chain = [c for c in chain if c[0] in phone_origin.ENGINES] or [("claude", None, effort)]
-    ordered = harness.subscription_fallbacks(chain)
+    ordered, skips = harness.headless_eligible(chain, record=True)
+    if ordered:
+        TURN.pop("skip_reasons", None)
+    else:
+        TURN["skip_reasons"] = skips
     first = subscriptions.key(chain[0][0], subscriptions.for_harness(chain[0][0])[0]["id"])
     proactive = bool(ordered and ordered[0] != (first, *chain[0][1:]))
     if proactive:
         to = subscriptions.split(ordered[0][0])[0]
-        why = harness.is_capped(first, chain[0][1]) or "unavailable"
+        why = harness.skip_reason(skips, first, chain[0][1]) or harness.is_capped(first, chain[0][1]) or "unavailable"
         emit(e="fallback", **{"from": chain[0][0]}, engine=to, model=ordered[0][1] or "default", reason=why)
     return ordered, proactive
 
@@ -2873,17 +2883,13 @@ def _reset_stream_for_fallback(norm):
 def _clean_image_error(result, err_text, why):
     """Say an image was rejected in our words, then the provider's: they can name a limit to stay under. No error keeps the attachments' paths."""
     norm = result.norm
-    done = norm.pending_done if result.err == "model failed" else None
-    said = _said(done["text"] if done else result.err)
+    said = _shown_error(result)
     text = attach.without_paths(DIR, said, norm.stored)
     if text != said and text in [n for f in norm.stored for n in (f["name"], os.path.basename(f["path"]))]:  # only a path
         text = attach.IMAGE_ERROR
     elif not why and text != attach.IMAGE_ERROR and IMAGE_REJECTION.search(err_text):
         text = f"{attach.IMAGE_ERROR} {text}".strip()
-    if done:
-        done["text"] = text
-    else:
-        result.err = text
+    _set_shown_error(result, text)
 
 
 def _tidy_image_attempt(result):
@@ -2901,18 +2907,33 @@ def _tidy_image_attempt(result):
             d["tool_name"] = "run_command"
 
 
+_AGY_AUTH_ERR = "Antigravity isn't signed in or its login expired. Run `agy` once in a terminal on that machine to sign in."
+
+
 def _shown_error(result):
     done = result.norm.pending_done if result.err == "model failed" else None
     return _said(done["text"] if done else result.err)
 
 
-def _name_both_failures(result, first):
-    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
-    text = f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}"
+def _set_shown_error(result, text):
     if result.err == "model failed" and result.norm.pending_done:
         result.norm.pending_done["text"] = text
     else:
         result.err = text
+
+
+def _clean_auth_error(result, err_text, why):
+    """Replace a stale/killed agy OAuth browser-login prompt (and its query URL) with a clean sign-in instruction."""
+    if result.engine != "agy":
+        return
+    if not (harness.AGY_OAUTH_WAIT_RE.search(err_text) or (why == "auth" and ("http://" in err_text or "https://" in err_text))):
+        return
+    _set_shown_error(result, _AGY_AUTH_ERR)
+
+
+def _name_both_failures(result, first):
+    """The pick failed and so did its fallback: say both, or a signed-out Claude reads as a problem with Codex."""
+    _set_shown_error(result, f"{first[0]}: {first[1]}\n\n{result.engine}: {_shown_error(result)}")
 
 
 def _run_chat_candidates(ordered, proactive, request):
@@ -2925,6 +2946,7 @@ def _run_chat_candidates(ordered, proactive, request):
                     t=time.monotonic())
         _require_reservation(request.reservation)
         started = time.time()
+        agy_sig = harness._agy_token_sig(TURN.get("run_env")) if engine == "agy" else None
         handoff = ("(You are continuing this turn as the configured fallback. Check current workspace state "
                    "before repeating any actions from an earlier attempt.)\n\n") if idx > 0 or proactive else ""
         result = _run_chat_attempt(engine, model, effort, session(engine), request, handoff)
@@ -2932,6 +2954,7 @@ def _run_chat_candidates(ordered, proactive, request):
             _tidy_image_attempt(result)
         if not result.err:
             harness.clear_limit(keyed, model, started=started)
+            harness.clear_auth_failure(keyed, started=started)
             return result
         if result.err == "another turn running":
             raise _TurnRejected("Another message is still running in this chat.")
@@ -2942,8 +2965,13 @@ def _run_chat_candidates(ordered, proactive, request):
         if why == "rate_limit":
             harness.record_limit(keyed, err_text, model=model)
             ordered[idx + 1:], _ = harness.order_by_availability(ordered[idx + 1:])
+        elif why == "auth":
+            harness.note_auth_failure(keyed, env=TURN.get("run_env"), token_sig=agy_sig)
+            if engine == "agy":
+                ordered[idx + 1:] = [c for c in ordered[idx + 1:] if harness.canonical(subscriptions.split(c[0])[0]) != "agy"]
         if result.norm.images:
             _clean_image_error(result, err_text, why)
+        _clean_auth_error(result, err_text, why)
         if not why or result.norm.denials or result.norm.shells or idx + 1 == len(ordered):
             if first and first[0] != engine:
                 _name_both_failures(result, first)
@@ -3293,6 +3321,9 @@ def _turn_owned(text, model, effort, compact=False, name=None, verbose=False, fi
     except subscriptions.ConfigError as exc:
         return _turn_failure(str(exc))
     if not ordered:
+        skips = TURN.pop("skip_reasons", ())
+        if skips and not harness.all_quota_skips(skips):
+            return _turn_failure(harness.none_ready(skips))
         return _turn_failure("All configured chat models are at their usage limits.")
     keyed, model, _ = ordered[0]
     engine, sub = subscriptions.split(keyed)
