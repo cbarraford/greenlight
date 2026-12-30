@@ -984,3 +984,113 @@ def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
     git("add", ".")
     d = trees_mod.tree_diff(str(tmp_path), "head")
     assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]
+
+
+def test_settings_dot_prefixed_repo_rejected_on_import_and_removable_if_legacy(gl_home, tmp_path, monkeypatch):
+    """Dot-prefixed repos (e.g. ~/.dotfiles) are rejected cleanly on import instead of being trapped, and legacy entries can still be removed."""
+    import ade_basement
+    import greenlight
+    import importers
+    from dash_rpc import admin
+
+    dotrepo = tmp_path / ".dotfiles"
+    dotrepo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=dotrepo, check=True)
+    monkeypatch.setattr(ade_basement, "HOME", gl_home)
+    monkeypatch.setattr(ade_basement, "REPOS", gl_home / "repos.json")
+    monkeypatch.setattr(greenlight, "orca", lambda *a: {"repos": []})
+
+    # Folder import refuses dot-prefixed repo names with an explicit error and never writes repos.json
+    imp = admin.settings("import-apply", "-", json.dumps({"from": ["folder"], "paths": [str(dotrepo)]}))
+    assert imp["repos"] == [] and imp["invalid_repos"] == [], imp
+    assert ".dotfiles" in (imp["sources"]["folder"].get("error") or ""), imp
+    assert ade_basement.saved() == []
+
+    # Backend/ADE import plan also rejects dot-prefixed repos via invalid_repos
+    planned = importers.plan({"orca": {"repos": [str(dotrepo)], "goals": {}}})
+    assert planned["repos"] == [] and planned["invalid_repos"] == [str(dotrepo.resolve())], planned
+
+    # Unregistered dot-prefixed names and traversal segments remain rejected across every Settings RPC
+    for bad in (".dotfiles", ".hidden", ".", "..", "./x", "../x", "a/..", "a/.", "a/../b"):
+        assert "error" in admin.settings("lifecycle-get", bad, ""), bad
+        assert "error" in admin.settings("host-get", bad, ""), bad
+        assert "error" in admin.settings("repo-config-get", bad, ""), bad
+        assert "error" in admin.settings("autorun-get", bad, ""), bad
+        assert "error" in admin.settings("prompt-get", f"{bad}/review", ""), bad
+        assert "error" in admin.settings("repo-remove", bad, ""), bad
+
+    # A legacy dot-prefixed repo already in repos.json can still be removed via Settings instead of being trapped
+    ade_basement.register(str(dotrepo))
+    assert ade_basement.saved() == [str(dotrepo.resolve())]
+    rm = admin.settings("repo-remove", ".dotfiles", "")
+    assert rm.get("ok") is True and rm["unregistered"] == [str(dotrepo.resolve())], rm
+    assert ade_basement.saved() == []
+
+
+def test_settings_qualified_org_repo_prompts_and_autorun(gl_home):
+    """Settings prompt-* and autorun-* accept qualified org/repo and subgroup paths and resolve them at runtime."""
+    import prompt_store
+    from dash_rpc import admin
+
+    for slug in ("acme/app", "group/sub/app"):
+        pg = admin.settings("prompt-get", f"{slug}/review", "")
+        assert pg.get("kind") == "review" and pg.get("own") is False, (slug, pg)
+        ps = admin.settings("prompt-set", f"{slug}/review", f"Review {slug}")
+        assert ps.get("own") is True and f"Review {slug}" in ps["text"], (slug, ps)
+        pa = admin.settings("prompt-agent-set", f"{slug}/review", json.dumps({"model": "codex:gpt-5.5", "effort": "high"}))
+        assert pa.get("model") == "codex:gpt-5.5" and pa.get("effort") == "high", (slug, pa)
+
+        short = slug.rsplit("/", 1)[-1]
+        text, is_own = prompt_store.prompt_of(short, "review", slug)
+        assert is_own is True and text == f"Review {slug}", (slug, text)
+        assert prompt_store.prompt_agent(short, "review", slug) == ("codex", "gpt-5.5", "high")
+        assert prompt_store.prompt_agent(short, "review", f"other/{short}") is None
+
+        ag = admin.settings("autorun-get", slug, "")
+        assert "error" not in ag and ag["on"] == {}, (slug, ag)
+        aset = admin.settings("autorun-set", slug, json.dumps({"ci": 1}))
+        assert aset.get("on") == {"ci": 1}, (slug, aset)
+        assert prompt_store.autorun_for(prompt_store.autorun(), short, slug) == {"ci": 1}
+        assert prompt_store.autorun_for(prompt_store.autorun(), short, f"other/{short}") == {}
+
+        cleared = admin.settings("prompt-set", f"{slug}/review", "")
+        assert cleared.get("own") is False, (slug, cleared)
+
+    # repo-remove on a qualified org/repo purges its qualified prompts and autorun without affecting other orgs
+    admin.settings("prompt-set", "acme/app/ci", "Acme CI")
+    admin.settings("prompt-set", "other/app/ci", "Other CI")
+    admin.settings("autorun-set", "other/app", json.dumps({"ci": 0}))
+    rm = admin.settings("repo-remove", "acme/app", "")
+    assert rm.get("ok") is True and set(rm["removed_config"]) >= {"autorun", "prompts"}, rm
+    assert not prompt_store.own_prompt("acme/app", "ci").exists()
+    assert prompt_store.own_prompt("other/app", "ci").exists()
+    assert "acme/app" not in prompt_store.autorun() and "other/app" in prompt_store.autorun()
+
+    for bad_prompt in ("review", "acme/app/nope", "acme/../app/review", "../app/review", "./review", ".hidden/review"):
+        assert "error" in admin.settings("prompt-get", bad_prompt, ""), bad_prompt
+
+
+def test_settings_memory_rejects_case_insensitive_index_name(gl_home):
+    """memory-set and memory-delete reject any case variant of MEMORY so case-insensitive filesystems cannot clobber MEMORY.md."""
+    from dash_rpc import admin
+
+    mem = gl_home / "memory"
+    mem.mkdir()
+    index = mem / "MEMORY.md"
+    index_body = "- [alpha](alpha.md) — Alpha note\n"
+    index.write_text(index_body)
+    (mem / "alpha.md").write_text("---\ndescription: Alpha note\n---\nKeep me\n")
+    src = DashDataSource(MEMORY=mem)
+
+    for variant in ("MEMORY", "memory", "Memory", "mEmOrY"):
+        res_set = admin.settings("memory-set", variant, "---\ndescription: Boom\n---\nWipe", source=src)
+        assert res_set == {"error": "bad note name"}, (variant, res_set)
+        res_del = admin.settings("memory-delete", variant, "", source=src)
+        assert res_del == {"error": "bad note name"}, (variant, res_del)
+
+    assert index.read_text() == index_body
+    listed = admin.settings("memory-list", "-", "", source=src)
+    assert [n["name"] for n in listed["notes"]] == ["alpha"]
+
+    ok = admin.settings("memory-set", "my-memory", "---\ndescription: Valid note\n---\nHello", source=src)
+    assert "error" not in ok and sorted(n["name"] for n in ok["notes"]) == ["alpha", "my-memory"]

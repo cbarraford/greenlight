@@ -104,6 +104,14 @@ def _lifecycle_key(arg: str) -> str | None:
     return "__".join(parts)
 
 
+def _legacy_dot_repo(arg: str) -> bool:
+    """True for a non-traversal dot-prefixed repo name (e.g. '.dotfiles') that may already be in repos.json."""
+    if not arg or len(arg) > 100 or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)*", arg):
+        return False
+    parts = arg.split("/")
+    return any(p.startswith(".") for p in parts) and all(p not in (".", "..") for p in parts)
+
+
 def _repo_main_paths(tree_rows: list[dict[str, Any]] | None = None) -> dict[str, str]:
     """``{repo_name: main_checkout_path}`` from live worktree rows (or Orca repo list when omitted)."""
     import greenlight  # noqa: PLC0415
@@ -337,15 +345,15 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
     removed: list[str] = []
     same_short = bool(forge_path and forge_path.rsplit("/", 1)[-1] == arg.rsplit("/", 1)[-1])
     forge_stem = _lifecycle_key(forge_path) if same_short and forge_path else None
-    for s in {s for s in (stem, forge_stem) if s}:
+    stems = {s for s in (stem, forge_stem) if s}
+    for s in stems:
         lf = greenlight.STATE / "lifecycles" / f"{s}.md"
         if lf.exists():
             lf.unlink(missing_ok=True)
             if "lifecycle" not in removed:
                 removed.append("lifecycle")
-    short = arg.rsplit("/", 1)[-1]
-    if re.fullmatch(r"[\w.-]{1,100}", short) and not short.startswith("."):
-        pdir = greenlight.STATE / "prompts" / short
+    for s in stems:
+        pdir = greenlight.STATE / "prompts" / s
         if pdir.is_dir():
             for kind in KINDS:
                 pf = pdir / f"{kind}.md"
@@ -353,7 +361,7 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
                     pf.unlink(missing_ok=True)
                     if "prompts" not in removed:
                         removed.append("prompts")
-            if (af := _agents_file(short)).exists():
+            if (af := _agents_file(s)).exists():
                 af.unlink(missing_ok=True)
                 if "prompts" not in removed:
                     removed.append("prompts")
@@ -366,8 +374,7 @@ def _purge_repo_config(arg: str, stem: str, forge_path: str | None, *, source: D
             a.pop(k, None)
         _atomic_write(greenlight.STATE / "autorun.json", json.dumps(a, indent=1))
         removed.append("autorun")
-    removed.extend(_purge_repo_overrides(arg, {s for s in (stem, forge_stem) if s},
-                                         forge_path if same_short else None, main))
+    removed.extend(_purge_repo_overrides(arg, stems, forge_path if same_short else None, main))
     return sorted(removed)
 
 
@@ -399,7 +406,7 @@ def _repo_still_in_ade(arg: str, forge_path: str | None, checkouts: list[str]) -
 def _parse_remove_request(arg: str, stdin: str) -> str | tuple[str, str, str]:
     """Validate repo-remove inputs; return ``(stem, forge_path, checkout)`` or an error string."""
     stem = _lifecycle_key(arg)
-    if not stem:
+    if not stem and not _legacy_dot_repo(arg):
         return "bad repo"
     try:
         o = json.loads(stdin or "{}")
@@ -408,12 +415,12 @@ def _parse_remove_request(arg: str, stdin: str) -> str | tuple[str, str, str]:
     if not isinstance(o, dict):
         return "bad request"
     forge_path = str(o.get("path") or "").strip()
-    if forge_path and not _lifecycle_key(forge_path):
+    if forge_path and not (_lifecycle_key(forge_path) or (not stem and _legacy_dot_repo(forge_path))):
         return "bad repo path"
     checkout = str(o.get("checkout") or "").strip()
     if checkout and (not checkout.startswith(("/", "~/")) or ".." in checkout.split("/")):
         return "bad checkout path"
-    return stem, forge_path, checkout
+    return stem or "", forge_path, checkout
 
 
 def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) -> dict[str, Any]:
@@ -433,6 +440,8 @@ def _remove_repo(arg: str, stdin: str, *, source: DashDataSource | None = None) 
         )
     except RuntimeError as e:
         return {"error": str(e)}
+    if not stem and not match:
+        return {"error": "bad repo"}
     if not forge_path and match:
         forge_path = ade_basement._forge_path(match)
     unregistered = []

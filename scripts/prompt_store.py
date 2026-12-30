@@ -24,8 +24,30 @@ KINDS = {"review": ("last_review_sha", "last_review_base"), "threads": ("threads
          "verify": ("goal", "project", "iid")}  # card order is MOVES
 
 
+def _prompt_stem(repo):
+    return str(repo or "").strip("/").replace("/", "__")
+
+
+def _repo_lookup_keys(repo, project=None):
+    """Lookup keys for per-repo settings, most specific first: org/repo (when not a fs path), then bare repo."""
+    keys = []
+    for raw in (project, repo):
+        raw_s = str(raw or "")
+        if not raw_s or raw_s.startswith(("/", "~")):
+            continue
+        s = raw_s.strip("/")
+        if not s or any(p.startswith(".") for p in s.split("/")):
+            continue
+        if s not in keys:
+            keys.append(s)
+        short = s.rsplit("/", 1)[-1]
+        if short and short not in keys:
+            keys.append(short)
+    return keys
+
+
 def own_prompt(repo, kind):
-    return greenlight.STATE / "prompts" / repo / f"{kind}.md"  # yours, private to this host
+    return greenlight.STATE / "prompts" / _prompt_stem(repo) / f"{kind}.md"  # yours, private to this host
 
 
 def prompt_of(repo, kind, project=None):
@@ -36,9 +58,10 @@ def prompt_of(repo, kind, project=None):
 
     proj = project or repo
     d = greenlight.repo_prompt(proj, kind) or (PROMPTS / f"{kind}.md").read_text().strip()
-    f = own_prompt(repo, kind)
-    if f.exists():
-        return f.read_text().strip().replace("{default}", d), True
+    for key in _repo_lookup_keys(repo, project):
+        f = own_prompt(key, kind)
+        if f.exists():
+            return f.read_text().strip().replace("{default}", d), True
     own_p = (repo_config.override_for(greenlight.repo_main(proj), proj).get("prompts") or {}).get(kind)
     if isinstance(own_p, str) and own_p.strip():
         return own_p.strip().replace("{default}", d), True
@@ -46,7 +69,7 @@ def prompt_of(repo, kind, project=None):
 
 
 def _agents_file(repo):
-    return greenlight.STATE / "prompts" / repo / "agents.json"  # {kind: {model, effort}}: the agent each button's prompt runs on
+    return greenlight.STATE / "prompts" / _prompt_stem(repo) / "agents.json"  # {kind: {model, effort}}: the agent each button's prompt runs on
 
 
 def prompt_agents(repo):
@@ -72,8 +95,11 @@ def pick_of(c):
     return harness.canonical(h), m, c.get("effort") if c.get("effort") in harness.EFFORTS else None
 
 
-def prompt_agent(repo, kind):
-    return pick_of(prompt_agents(repo).get(kind))
+def prompt_agent(repo, kind, project=None):
+    for key in _repo_lookup_keys(repo, project):
+        if pick := pick_of(prompt_agents(key).get(kind)):
+            return pick
+    return None
 
 
 def workspace_chain(pick=None):
@@ -122,9 +148,10 @@ def _set_prompt_agent(repo, kind, raw):
         return "bad agent pick"
     if not isinstance(o, dict):
         return "bad agent pick"
-    f = _agents_file(repo)
-    with state_io.file_lock(f.parent.parent / f".{repo}.agents.lock"):
-        d = prompt_agents(repo)
+    stem = _prompt_stem(repo)
+    f = _agents_file(stem)
+    with state_io.file_lock(f.parent.parent / f".{stem}.agents.lock"):
+        d = prompt_agents(stem)
         state_io.set_aside(f)  # damaged, it read as empty
         if o.get("model"):
             if not pick_of(o):
@@ -182,8 +209,9 @@ def autorun():
 def autorun_for(config, repo, project=None):
     """repo's Auto-run gates: yours from autorun.json (Settings › Repositories › Auto-run, even all off) when you saved
     some, else the repo config's approved automation.autorun (greenlight.repo_autorun), kinds Auto-run knows only."""
-    if repo in config:
-        return config[repo]
+    for key in _repo_lookup_keys(repo, project):
+        if key in config:
+            return config[key]
     if not repo and not project:
         return {}
     try:
@@ -341,13 +369,13 @@ def _agent_moves(r, mr, repo, on, card, attempts):
     out = []
     vals = prompt_vals(r, ci=on["ci"])
     retry_note = ws_state.retry_context(card or {}, attempts) if attempts else ""
-    picks = prompt_agents(repo)
+    proj = r.get("project")
     for kind in ("conflicts", "ci", "threads", "verify", "review"):
         if on[kind]:
             text, own = filled_prompt(r, kind, vals)
             if retry_note and "Prior attempt failed" not in text:
                 text = f"{text}\n\n{retry_note}"
-            pick = pick_of(picks.get(kind))
+            pick = prompt_agent(repo, kind, proj)
             order = None
             if kind == "verify":
                 import orchestrate  # noqa: PLC0415

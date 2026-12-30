@@ -104,7 +104,16 @@ def from_folder(root, skipped=None):
             continue
         dirs[:] = [] if depth >= MAX_DEPTH else [d for d in dirs if not d.startswith(".")  # never ~/.nvm, ~/.oh-my-zsh
                                                  and (d not in SKIP_DIRS or (Path(here) / d / ".git").is_dir())]  # a repo named build
-    return out or _named_checkout(root)
+    found = out or _named_checkout(root)
+    kept = []
+    for p in found:
+        name = repo_config.repo_name(p)
+        if name.startswith("."):
+            if skipped is not None:
+                skipped.append(f"repository folder names cannot start with '.': {name}")
+            continue
+        kept.append(p)
+    return kept
 
 
 def _named_checkout(root):
@@ -149,7 +158,7 @@ def gather(sources, paths=()):
     return out
 
 
-_REPO_NAME_RE = re.compile(r"[\w.-]{1,100}")
+_REPO_NAME_RE = re.compile(r"[\w-][\w.-]{0,99}")
 
 
 def plan(found):
