@@ -74,8 +74,7 @@ final class Voice: NSObject, ObservableObject {
     var pause: Double { ud.object(forKey: "voicePause") as? Double ?? 0.75 }  // seconds of quiet that end your turn; hardware and rooms differ
     var engine = AVAudioEngine()  // replaced by freshEngine() after a start that failed
     let player = AVAudioPlayerNode()
-    lazy var appleSpeech = AppleSpeech(format: speechFormat, voice: Voice.best) { [weak self] buf, end, g in self?.deliverApple(buf, end: end, g) }
-    var appleSink: ((AVAudioPCMBuffer?, Bool, Int) -> Void)?
+    lazy var appleSpeech = AppleSpeech(format: speechFormat, voice: Voice.best) { [weak self] buf, end, g in self?.play(buf, end: end, g) }
     let speechFormat = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!, micFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
     let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     let audioTap = VoiceAudioTapState()

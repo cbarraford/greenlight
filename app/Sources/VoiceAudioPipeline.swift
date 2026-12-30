@@ -117,16 +117,16 @@ struct VoiceAudioPinState {
 final class AppleSpeech: NSObject, AVSpeechSynthesizerDelegate {
     private var synth: AVSpeechSynthesizer?
     private let format: AVAudioFormat
-    private let voice: AVSpeechSynthesisVoice?
-    private let onOut: (AVAudioPCMBuffer?, Bool, Int) -> Void
+    private let voice: () -> AVSpeechSynthesisVoice?
+    var onOut: (AVAudioPCMBuffer?, Bool, Int) -> Void
     private let epoch = OSAllocatedUnfairLock(initialState: 0)
     private var queue = [(text: String, gen: Int)]()
-    private var active: (utterance: AVSpeechUtterance, text: String, gen: Int, epoch: Int)?
+    private(set) var active: (utterance: AVSpeechUtterance, gen: Int)?
 
-    var activeText: String? { active?.text }
     var isIdle: Bool { active == nil && queue.isEmpty }
 
-    init(format: AVAudioFormat, voice: AVSpeechSynthesisVoice? = Voice.best, onOut: @escaping (AVAudioPCMBuffer?, Bool, Int) -> Void) {
+    /// `voice` is looked up when a line starts: listing the installed voices takes about 75 ms, and `stop()` runs for every engine.
+    init(format: AVAudioFormat, voice: @autoclosure @escaping () -> AVSpeechSynthesisVoice?, onOut: @escaping (AVAudioPCMBuffer?, Bool, Int) -> Void) {
         self.format = format
         self.voice = voice
         self.onOut = onOut
@@ -152,7 +152,7 @@ final class AppleSpeech: NSObject, AVSpeechSynthesizerDelegate {
         if wasActive, let old = synth {
             old.delegate = nil
             old.stopSpeaking(at: .immediate)
-            synth = nil
+            synth = nil  // never reused: one stopped right after `write` can finish the next line with no audio (macOS 27.3.1)
         }
     }
 
@@ -161,8 +161,8 @@ final class AppleSpeech: NSObject, AVSpeechSynthesizerDelegate {
         let next = queue.removeFirst()
         let ep = epoch.withLock { $0 }
         let u = AVSpeechUtterance(string: next.text)
-        u.voice = voice
-        active = (u, next.text, next.gen, ep)
+        u.voice = voice()
+        active = (u, next.gen)
         let s = synth ?? {
             let created = AVSpeechSynthesizer()
             created.delegate = self
@@ -396,10 +396,6 @@ extension Voice {
     func apple(_ t: String, _ g: Int) {
         guard g == gen else { return }
         appleSpeech.speak(t, gen: g)
-    }
-
-    func deliverApple(_ buf: AVAudioPCMBuffer?, end: Bool, _ g: Int) {
-        if let sink = appleSink { sink(buf, end, g) } else { play(buf, end: end, g) }
     }
 
     /// end: marks the line's end in the player (allocates a 1-frame sentinel only when buf is nil). Always touches AVAudioEngine/player on the main thread.
