@@ -1251,25 +1251,26 @@ def send_keys(handle, keys):
 def send(handle, text, enter):
     _leave_copy_mode(handle)
     if enter:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
-        buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
-        try:
+        if text:
+            buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
             try:
-                subprocess.run([exe, "-L", TMUX_SOCKET, "load-buffer", "-b", buf, "-"],
-                               input=text, capture_output=True, text=True, timeout=20, check=True)
-            except FileNotFoundError:
-                msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if override
-                       else "tmux isn't installed: the native engine runs agents in `tmux -L greenlight`")
-                raise RuntimeError(msg) from None
-            except OSError as e:
-                detail = f": {e.strerror}" if e.strerror else ""
-                raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
-            tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", handle)
-        finally:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                subprocess.run([exe, "-L", TMUX_SOCKET, "delete-buffer", "-b", buf], capture_output=True, timeout=10)
-        time.sleep(0.2)
+                try:
+                    subprocess.run([exe, "-L", TMUX_SOCKET, "load-buffer", "-b", buf, "-"],
+                                   input=text, capture_output=True, text=True, timeout=20, check=True)
+                except FileNotFoundError:
+                    msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if override
+                           else "tmux isn't installed: the native engine runs agents in `tmux -L greenlight`")
+                    raise RuntimeError(msg) from None
+                except OSError as e:
+                    detail = f": {e.strerror}" if e.strerror else ""
+                    raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
+                tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", handle)
+            finally:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run([exe, "-L", TMUX_SOCKET, "delete-buffer", "-b", buf], capture_output=True, timeout=10)
+            time.sleep(0.2)
         tmux("send-keys", "-t", handle, "Enter")
-    else:  # a menu pick
+    elif text:  # a menu pick
         tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
 
 
@@ -1308,7 +1309,10 @@ def _pane_child_agent(p, rec=None):
     title_low = (p.get("title") or "").strip().lower()
     if rec is None and not (title_low in ("agy", "antigravity") or title_low.startswith(("agy ", "agy\t", "antigravity "))):
         return None
-    kids = _kids()
+    try:
+        kids = _kids()
+    except (OSError, subprocess.SubprocessError):
+        return None
     seen: set[int] = set()
     stack = [int(pid_s)]
     while stack:
@@ -1908,8 +1912,12 @@ def _file_sid(f, kind):
 
 def _updating_sid(pids):
     """Codex can stop for an update before opening its rollout. Only trust resume argv at that gate."""
+    try:
+        kids = _kids()
+    except (OSError, subprocess.SubprocessError):
+        return None
     pattern = r"^(?:\S*/)?codex(?: --no-daemon)? resume (\S+)(?: |$)"
-    ids = {m[1] for children in _kids().values() for pid, _, args in children
+    ids = {m[1] for children in kids.values() for pid, _, args in children
            if pid in pids and (m := re.match(pattern, args))}
     sid = ids.pop() if len(ids) == 1 else None
     return sid if _valid_sid(sid) else None

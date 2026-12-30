@@ -1145,6 +1145,25 @@ def test_agy_pane_child_fallback_prevents_none_flicker(home, monkeypatch):
     assert (kind2, st2, gone2) == (None, None, False)
 
 
+@pytest.mark.parametrize(
+    "exc",
+    [subprocess.TimeoutExpired(["ps"], 10), OSError("ps exited 1")],
+    ids=["timeout", "oserror"],
+)
+def test_kids_failure_degrades_cleanly_in_child_agent_and_updating_sid(home, monkeypatch, exc):
+    """When ps times out or fails, _pane_child_agent and _updating_sid return None instead of aborting scans."""
+    pane = {
+        "handle": "%31", "session": "mc-agy2", "title": "agy",
+        "cmd": "zsh", "cwd": str(home), "pid": "1000",
+    }
+    monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+    monkeypatch.setattr(ade_basement.external, "ps_kids", mock.Mock(side_effect=exc))
+    assert ade_basement._pane_child_agent(pane) is None
+    assert ade_basement._pane_child_agent(pane, rec={"session": "mc-agy2", "harness": "codex"}) is None
+    assert ade_basement._pane_agent_status(pane, owner=str(home), recs={}, now_ms=10_000) == (None, None, None, False, False)
+    assert ade_basement._updating_sid({2001}) is None
+
+
 def test_ade_terminal_read_names_its_session(monkeypatch, capsys):
     """Chief's `ade terminal read` says which session the pane is in, and still prints its rows once the pane is gone."""
     monkeypatch.setattr(greenlight, "orca", lambda *a, **k: {"terminal": {"handle": "%7", "tail": ["hi"], "draft": ""}})
