@@ -85,6 +85,7 @@ SCHEMA: dict[str, tuple[type[Any], ...]] = {
     "context_k": (int,),
     "finish_first": (bool, dict),
     "full_send": (dict,),
+    "hook_relay": (dict,),
     "host_metrics": (dict,),
     "hosts": (dict, list),
     "ios": (dict,),
