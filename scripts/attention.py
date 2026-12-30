@@ -16,6 +16,7 @@ bumped when its record is reopened, or asked again under another kind or with a 
 The outbox gets {"interrupt": record id, "why", "stuck": how many}; the phone's push (phone_push.py) reads the record."""
 from __future__ import annotations
 
+import fcntl
 import json
 import time
 from typing import Any
@@ -180,7 +181,7 @@ def sent(rec: Row, recs: list[Row], idx: int) -> Row | None:
         prev = recs[i]
         if prev.get("key") != rec["key"]:
             continue
-        if prev.get("closed") != "superseded" or not _same_question(prev, rec):
+        if prev.get("closed") != "superseded" or prev.get("deadline") or not _same_question(prev, rec):  # the app dropped it for a deadline
             return None
         if "attention" in prev:
             att = prev["attention"]
@@ -243,12 +244,14 @@ def check(now: float | None = None, worked: bool = False) -> list[str]:
         return []
     rows, members, elsewhere = decisions.rows(), fullsend.members(), _peer_owners()
     whys: list[str] = []
-    with decisions.book() as recs:
-        due = _due(recs, rows, members, elsewhere, now)
-        for rec in due:
-            sent = rec["attention"]
-            why = "reminder" if sent.get("reminded") else sent["why"]
-            greenlight.outbox({"interrupt": rec["id"], "why": why, "stuck": len(sent["stuck"])})
-            whys.append(why)
-            diag.event("attention", why=why, ping_kind=rec["kind"], n=len(sent["stuck"]))
+    # ping.lock: a question's record and its outbox line are written under it, so the app hears the question before its interrupt
+    with (greenlight.STATE / "ping.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with decisions.book() as recs:
+            for rec in _due(recs, rows, members, elsewhere, now):
+                sent = rec["attention"]
+                why = "reminder" if sent.get("reminded") else sent["why"]
+                greenlight.outbox({"interrupt": rec["id"], "why": why, "stuck": len(sent["stuck"])})
+                whys.append(why)
+                diag.event("attention", why=why, ping_kind=rec["kind"], n=len(sent["stuck"]))
     return whys

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 
 import pytest
 
 import attention
+import autonomy
 import away
 import dash
 import decisions
@@ -336,30 +338,101 @@ def test_in_place_reopen_clears_stale_attention_and_versions_origin(host):
         assert next(r for r in decisions.load() if r["id"] == q3)["attention_gen"] == 1
 
 
-@pytest.mark.parametrize("change", ["kind", "deadline"])
-def test_the_same_open_question_under_a_new_kind_or_deadline_is_weighed_afresh(host, tmp_path, monkeypatch, change):
-    """The host keeps the record, and the app drops its interrupt with the old kind (or for a deadline): it has to be sent again."""
-    q = "Agent stuck?\nOptions: Retry | Park"
+def _asked_lines(tmp_path):
+    """What the app is sent, in order: each question's kind and whether it has a deadline, or "interrupt"."""
+    return ["interrupt" if "interrupt" in e else (e["ping_kind"], bool(e.get("deadline")))
+            for e in map(json.loads, (tmp_path / "outbox.jsonl").read_text().splitlines())]
+
+
+def test_the_same_open_question_under_a_new_kind_is_weighed_afresh(host, tmp_path):
+    """The host keeps the record, and the app drops its interrupt with the old kind: it has to hear the new kind, then the interrupt."""
     host.scan(row(1), row(2, "me", on=1))
 
     def ask(kind):
-        return greenlight.ping(q, key="w1", kind=kind, ask=True, dedupe=False)["asked"]
+        return greenlight.ping("Agent stuck?\nOptions: Retry | Park", key="w1", kind=kind, dedupe=False)["asked"]
     rid = ask("agent-stalled")
     assert attention.check(NOW) == ["blocking"]
     assert ask("agent-stalled") == rid and attention.check(NOW + 30) == []  # only asked again: told once
-    if change == "kind":
-        assert ask("agent-stuck") == rid
-    else:
-        with monkeypatch.context() as m:
-            m.setattr(greenlight, "_deadline_for_ping", lambda *_a, **_k: {"at": NOW + 600, "label": "16:30", "choice": "Retry"})
-            assert ask("agent-stalled") == rid and attention.check(NOW + 45) == []  # a deadline answers itself
-        assert ask("agent-stalled") == rid
+    assert ask("ci-outage") == rid and attention.check(NOW + 60) == ["blocking"]
     assert len(decisions.load()) == 1
-    assert attention.check(NOW + 60) == ["blocking"]
     assert decisions.load()[0]["attention"]["origin"] == f"{rid}#1"  # a new one for the phone too
     assert attention.check(NOW + 90) == []
-    sent = [json.loads(x) for x in (tmp_path / "outbox.jsonl").read_text().splitlines()]
-    assert [e.get("record") or "interrupt" for e in sent][-2:] == [rid, "interrupt"], "the app hears the new kind first"
+    assert ask("agent-stalled") == rid and attention.check(NOW + 120) == ["blocking"]  # and back again
+    assert _asked_lines(tmp_path) == [("agent-stalled", False), "interrupt", ("ci-outage", False), "interrupt", ("agent-stalled", False), "interrupt"]
+
+
+def test_the_same_open_question_with_a_deadline_is_weighed_afresh_once_it_goes(host, tmp_path, monkeypatch):
+    monkeypatch.setattr(autonomy, "decide", None)
+    first = row(1)
+    first["next"] |= {"step": "ready", "action": "mark ready"}
+    first["mr"]["draft"] = True
+    host.scan(first, row(2, "me", on=1))
+
+    def ask(*deadline_kinds):
+        autonomy.save_settings({"deadline": list(deadline_kinds), "round_times": ["16:00"], "round_tz": "UTC"})
+        return greenlight.ping("ws1: PR #1 is ready.\nOptions: mark ready | keep draft", key="w1", kind="keep-draft", dedupe=False)["asked"]
+    rid = ask()
+    assert attention.check(NOW) == ["blocking"]
+    assert ask("keep-draft") == rid and attention.check(NOW + 30) == []  # it answers itself at the round
+    assert ask() == rid and attention.check(NOW + 60) == ["blocking"]
+    assert decisions.load()[0]["attention"]["origin"] == f"{rid}#1"
+    assert _asked_lines(tmp_path) == [("keep-draft", False), "interrupt", ("keep-draft", True), ("keep-draft", False), "interrupt"]
+
+
+@pytest.mark.parametrize("last", ["reworded", "reworded again"])
+def test_a_question_reworded_with_a_deadline_ends_the_old_interrupt(host, monkeypatch, last):
+    """The app dropped it when the deadline came: whatever is asked once the deadline goes can interrupt again."""
+    monkeypatch.setattr(autonomy, "decide", None)
+    first = row(1)
+    first["next"] |= {"step": "ready", "action": "mark ready"}
+    first["mr"]["draft"] = True
+    host.scan(first, row(2, "me", on=1))
+
+    def ask(words, *deadline_kinds):
+        autonomy.save_settings({"deadline": list(deadline_kinds), "round_times": ["16:00"], "round_tz": "UTC"})
+        greenlight.ping(f"ws1: PR #1 is {words}.\nOptions: mark ready | keep draft", key="w1", kind="keep-draft", dedupe=False)
+    ask("ready")
+    assert attention.check(NOW) == ["blocking"]
+    ask("reworded", "keep-draft")
+    assert decisions.load()[-1]["deadline"] and attention.check(NOW + 30) == []
+    ask(last)
+    assert attention.check(NOW + 60) == ["blocking"]
+
+
+def test_the_app_hears_a_kind_that_comes_back_even_when_the_options_were_spaced_otherwise(host, tmp_path):
+    for options, kind in (("Yes | No", "agent-stalled"), ("Yes|No", "ci-outage"), ("Yes | No", "agent-stalled")):
+        greenlight.ping(f"Retry?\nOptions: {options}", key="w1", kind=kind, dedupe=False)
+    assert len(decisions.load()) == 1
+    assert _asked_lines(tmp_path) == [("agent-stalled", False), ("ci-outage", False), ("agent-stalled", False)]
+
+
+def test_a_reworded_question_that_changes_kind_and_back_does_not_inherit_the_old_interrupt(host):
+    host.scan(row(1), row(2, "me", on=1))
+
+    def ask(text, kind="agent-stalled"):
+        return greenlight.ping(f"{text}\nOptions: Retry | Park", key="w1", kind=kind, dedupe=False)["asked"]
+    ask("Agent stuck?")
+    assert attention.check(NOW) == ["blocking"]
+    new = ask("Agent still stuck?")  # the app moves the interrupt to it, and no check has run yet
+    assert ask("Agent still stuck?", "ci-outage") == new and ask("Agent still stuck?") == new  # the app drops it here
+    assert attention.check(NOW + 60) == ["blocking"]
+
+
+def test_a_check_waits_until_the_app_has_been_sent_the_question(host, tmp_path, monkeypatch):
+    """A check between a question's record and its outbox line would interrupt for something the app hasn't heard yet."""
+    host.scan(row(1), row(2, "me", on=1))
+    real, checks = greenlight.outbox, []
+
+    def slow_outbox(ev):
+        if "text" in ev:
+            checks.append(threading.Thread(target=attention.check, args=(NOW,)))
+            checks[0].start()
+            checks[0].join(0.5)
+        real(ev)
+    monkeypatch.setattr(greenlight, "outbox", slow_outbox)
+    greenlight.ping("Agent stuck?\nOptions: Retry | Park", key="w1", kind="agent-stalled")
+    checks[0].join(10)
+    assert _asked_lines(tmp_path) == [("agent-stalled", False), "interrupt"]
 
 
 def _setup_gitlab_scan(tmp_path, monkeypatch, mrs_by_iid, *, blocks_by_iid=None, fail_class=None):
