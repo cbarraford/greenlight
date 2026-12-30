@@ -216,7 +216,10 @@ def wake(row, at=None, *, joined=False):
 
 
 def _branch(row):
-    return ((row.get("mr") or {}).get("source_branch") or row.get("branch") or "").removeprefix("refs/heads/")
+    mr = row.get("mr")
+    sb = mr.get("source_branch") if isinstance(mr, dict) else None
+    b = sb if isinstance(sb, str) and sb else (row.get("branch") if isinstance(row.get("branch"), str) else "")
+    return b.removeprefix("refs/heads/")
 
 
 def set_member(path, name, card, on, prev_steward=False, wid="", branch="", *, joining=False):

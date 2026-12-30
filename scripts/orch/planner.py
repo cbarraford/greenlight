@@ -75,16 +75,20 @@ def as_tryout_builder_fix(r: dict[str, Any], bundle: dict[str, Any]) -> tuple[di
 
 def fresh_verifier(r: dict[str, Any]) -> bool:
     """True when the row is a fresh verifier's turn (not the builder fixing a verdict)."""
-    return (r.get("next") or {}).get("step") == "verified" and ((r.get("mr") or {}).get("verify") or {}).get("phase") != "fix"
+    mr = r["mr"] if isinstance(r.get("mr"), dict) else {}
+    v = mr["verify"] if isinstance(mr.get("verify"), dict) else {}
+    return (r.get("next") or {}).get("step") == "verified" and v.get("phase") != "fix"
 
 
 def as_fresh_verifier(r: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of `r` shaped as a fresh verifier turn."""
-    mr = r.get("mr") or {}
+    mr = r["mr"] if isinstance(r.get("mr"), dict) else {}
+    v = mr["verify"] if isinstance(mr.get("verify"), dict) else {}
+    nxt = r["next"] if isinstance(r.get("next"), dict) else {}
     return {
         **r,
-        "next": {**(r.get("next") or {}), "step": "verified"},
-        "mr": {**mr, "verify": {**(mr.get("verify") or {}), "phase": "verify"}},
+        "next": {**nxt, "step": "verified"},
+        "mr": {**mr, "verify": {**v, "phase": "verify"}},
     }
 
 
@@ -92,7 +96,8 @@ def dispatch_role(r: dict[str, Any]) -> str:
     """Classify a dispatch role on the card: `verify`, `push`, or `build`."""
     if fresh_verifier(r):
         return "verify"
-    if ((r.get("mr") or {}).get("verify") or {}).get("push"):
+    mr = r["mr"] if isinstance(r.get("mr"), dict) else {}
+    if isinstance(v := mr.get("verify"), dict) and v.get("push"):
         return "push"
     return "build"
 
