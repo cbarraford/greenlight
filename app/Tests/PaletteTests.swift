@@ -727,4 +727,127 @@ func runPaletteOfflineUnitTests(check: (String, Bool) -> Void) {
           && factVal("tab:dt-mac-home", "Host") == "Studio Mac"
           && factVal("tab:dt-srv-tree", "Host") == "devbox"
           && factVal("tab:dt-srv-home", "Host") == "devbox")
+
+    // 13. Single-host Mac & unmerged remote server (no `_runHost`, raw machine hostname in puck `host`):
+    // Open tabs in puck-backed workspaces must stay counted under the primary host rather than disappearing,
+    // including when a single-host Mac's OS hostname also appears in ~/.ssh/config (`sshHosts`).
+    let soloMacItems = PaletteBuilder.buildItems(
+        pucks: [
+            ["name": "mac-solo", "path": "/w/mac/solo", "repo": "acme/mac", "branch": "main", "state": "working",
+             "host": "MacBook-Pro.local"],
+            ["name": "mini-solo", "path": "/w/mac/mini-ws", "repo": "acme/mac", "branch": "dev", "state": "working",
+             "host": "mini"],
+        ],
+        treesObj: ["trees": [
+            ["name": "mac-solo", "path": "/w/mac/solo", "project": "acme/mac", "branch": "main"],
+            ["name": "mini-solo", "path": "/w/mac/mini-ws", "project": "acme/mac", "branch": "dev"],
+        ]],
+        termSnap: ["tabs": [
+            ["key": "sm-1", "name": "solo shell", "ws": "/w/mac/solo", "wsName": "mac-solo", "used": 300],
+            ["key": "sm-2", "name": "mini shell", "ws": "/w/mac/mini-ws", "wsName": "mini-solo", "used": 250],
+            ["key": "sm-home-empty", "name": "home", "ws": "", "wsName": "Studio Mac", "used": 200],
+            ["key": "sm-home-tag", "name": "local tag", "ws": "@local", "wsName": "Studio Mac", "used": 150],
+        ]],
+        sshHosts: ["devbox", "mini"],
+        primaryHost: "local",
+        localHostLabel: "Studio Mac",
+        savedProjects: [],
+        forwardedPorts: [],
+        currentFloor: "center",
+        settingsMac: [],
+        settingsGl: []
+    )
+    func factIn(_ items: [PaletteItem], _ id: String, _ label: String) -> String? {
+        items.first { $0.id == id }?.facts.first { $0.label == label }?.value
+    }
+    check("palette single-host Mac: raw machine hostnames in puck host keep tabs counted on @local and display localHostLabel",
+          factIn(soloMacItems, "host:@local", "Workspaces") == "2"
+          && factIn(soloMacItems, "host:@local", "Tabs") == "4 open"
+          && factIn(soloMacItems, "host:@mini", "Workspaces") == "0"
+          && factIn(soloMacItems, "host:@mini", "Tabs") == "0 open"
+          && factIn(soloMacItems, "ws:/w/mac/solo", "Host") == "Studio Mac"
+          && factIn(soloMacItems, "ws:/w/mac/mini-ws", "Host") == "Studio Mac"
+          && factIn(soloMacItems, "tab:sm-1", "Host") == "Studio Mac"
+          && factIn(soloMacItems, "tab:sm-2", "Host") == "Studio Mac")
+
+    let unmergedSrvItems = PaletteBuilder.buildItems(
+        pucks: [
+            ["name": "srv-solo", "path": "/w/srv/solo", "repo": "acme/srv", "branch": "main", "state": "working",
+             "host": "devbox-01"],
+        ],
+        treesObj: ["trees": [
+            ["name": "srv-solo", "path": "/w/srv/solo", "project": "acme/srv", "branch": "main"],
+        ]],
+        termSnap: ["tabs": [
+            ["key": "ss-1", "name": "srv shell", "ws": "/w/srv/solo", "wsName": "srv-solo", "used": 300],
+        ]],
+        sshHosts: ["devbox"],
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        savedProjects: [],
+        forwardedPorts: [],
+        currentFloor: "center",
+        settingsMac: [],
+        settingsGl: []
+    )
+    check("palette unmerged server: OS hostname different from SSH alias stays counted on primary host",
+          factIn(unmergedSrvItems, "host:@devbox", "Workspaces") == "1"
+          && factIn(unmergedSrvItems, "host:@devbox", "Tabs") == "1 open"
+          && factIn(unmergedSrvItems, "ws:/w/srv/solo", "Host") == "devbox"
+          && factIn(unmergedSrvItems, "tab:ss-1", "Host") == "devbox")
+
+    // 14. Non-native (`nativeHost: false`) rows via real mergeSnapshots + mergeTreesPayload:
+    // `_runHost` on a non-native row identifies the reporter, never the checkout's host.
+    let nnSnap = mergeSnapshots(
+        ["pucks": [
+            ["name": "mac-via-srv", "path": "/w/mac/from-tree", "repo": "acme/mac", "branch": "feat", "state": "working",
+             "host": "MacBook-Pro.local", "nativeHost": false],
+            ["name": "foreign-gpu", "path": "/w/gpu/exp", "repo": "acme/gpu", "branch": "exp", "state": "working",
+             "host": "gpu-box", "nativeHost": false],
+        ], "trees": []],
+        ["pucks": [], "trees": []],
+        primaryHost: "devbox",
+        secondaryHost: "local"
+    )
+    let nnTrees = mergeTreesPayload(
+        ["trees": [
+            ["name": "foreign-gpu", "path": "/w/gpu/exp", "project": "acme/gpu", "branch": "exp", "nativeHost": false],
+            ["name": "hostless-foreign", "path": "/w/other/mystery", "project": "acme/other", "branch": "x", "nativeHost": false],
+        ]],
+        ["trees": [
+            ["name": "mac-via-srv", "path": "/w/mac/from-tree", "project": "acme/mac", "branch": "feat"],
+        ]],
+        primaryHost: "devbox",
+        secondaryHost: "local"
+    )
+    let nnItems = PaletteBuilder.buildItems(
+        pucks: (nnSnap?["pucks"] as? [[String: Any]]) ?? [],
+        treesObj: nnTrees,
+        termSnap: ["tabs": [
+            ["key": "nn-mac", "name": "mac tab", "ws": "/w/mac/from-tree", "wsName": "mac-via-srv", "used": 300],
+            ["key": "nn-gpu", "name": "gpu tab", "ws": "/w/gpu/exp", "wsName": "foreign-gpu", "used": 250],
+            ["key": "nn-mystery", "name": "mystery tab", "ws": "/w/other/mystery", "wsName": "hostless-foreign", "used": 200],
+        ]],
+        sshHosts: ["devbox", "gpu-box"],
+        primaryHost: "devbox",
+        localHostLabel: "Studio Mac",
+        savedProjects: [],
+        forwardedPorts: [],
+        currentFloor: "center",
+        settingsMac: [],
+        settingsGl: []
+    )
+    check("palette non-native rows: ignore reporter _runHost in favor of native counterpart or explicit foreign host, and skip hostless non-native counts",
+          factIn(nnItems, "ws:/w/mac/from-tree", "Host") == "Studio Mac"
+          && factIn(nnItems, "tab:nn-mac", "Host") == "Studio Mac"
+          && factIn(nnItems, "ws:/w/gpu/exp", "Host") == "gpu-box"
+          && factIn(nnItems, "tab:nn-gpu", "Host") == "gpu-box"
+          && factIn(nnItems, "ws:/w/other/mystery", "Host") == nil
+          && factIn(nnItems, "tab:nn-mystery", "Host") == nil
+          && factIn(nnItems, "host:@local", "Workspaces") == "1"
+          && factIn(nnItems, "host:@local", "Tabs") == "1 open"
+          && factIn(nnItems, "host:@gpu-box", "Workspaces") == "1"
+          && factIn(nnItems, "host:@gpu-box", "Tabs") == "1 open"
+          && factIn(nnItems, "host:@devbox", "Workspaces") == "0"
+          && factIn(nnItems, "host:@devbox", "Tabs") == "0 open")
 }
