@@ -574,7 +574,9 @@ def test_run_py_tests_affected_fallback_and_unqueued_lock(sample_repo: Path, tmp
 
     assert run_py_tests.main(["--affected", "--jobs", "1", "--tests-dir", tests_dir]) == 1
     captured = capsys.readouterr()
-    assert "falling back to full suite" in captured.err and "test_unrelated.py" in captured.err
+    assert "falling back to full suite" in captured.err
+    assert "FAILED 1 test suite(s)" in captured.err
+    assert "test_unrelated.py" in captured.out
 
 
 # ---- end-to-end run_js_tests.py --affected / --base / --files / --list
