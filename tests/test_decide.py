@@ -1497,6 +1497,11 @@ def test_a_pinned_model_never_takes_another_harness_answer(decide_env, monkeypat
     seen = [json.loads(ln)["cfg"] for ln in calls_file.read_text().splitlines()]
     assert seen == [str(work_dir), str(home_dir)], seen
 
+    # 4. Missing claude binary on a pinned call fails closed with a clear diagnostic and never calls harness.ask.
+    monkeypatch.setitem(greenlight.CONFIG["harnesses"]["claude"], "bin", str(tmp_path / "no-such-claude"))
+    pinned_missing = decide.batch("rejudge missing bin", q, model="claude-opus-5-5", pinned=True)["q"]
+    assert pinned_missing["provider"] == "local" and "claude CLI not found" in pinned_missing.get("error", "") and not asked, pinned_missing
+
 
 def test_a_pinned_model_on_another_harness_asks_it_alone(decide_env, monkeypatch):
     decide_env.configure(provider="haiku")
