@@ -476,8 +476,8 @@ enum DashboardCommand {
 enum TerminalCommand {
     case ready
     case painted
-    case open(tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String, checkFresh: Bool)
-    case focusWs(ws: String, session: String?)
+    case open(tid: Int, session: String, ws: String, cols: Int, rows: Int, run: String, from: String, checkFresh: Bool, nextSession: String? = nil)
+    case focusWs(ws: String, session: String?, nextSession: String? = nil)
     case `in`(tid: Int, text: String, reply: Bool)
     case size(tid: Int, cols: Int, rows: Int)
     case close(tid: Int, session: String?, ws: String, raw: [String: Any])
@@ -549,10 +549,11 @@ enum TerminalCommand {
                 rows: rows,
                 run: d.string("run") ?? "",
                 from: d.string("from") ?? "",
-                checkFresh: d.bool("checkFresh")
+                checkFresh: d.bool("checkFresh"),
+                nextSession: d.sessionName("nextSession")
             )
         case "focusWs":
-            return .focusWs(ws: d.string("ws") ?? "", session: session)
+            return .focusWs(ws: d.string("ws") ?? "", session: session, nextSession: d.sessionName("nextSession"))
         case "in":
             return .in(tid: tid, text: d.string("d") ?? "", reply: d.bool("reply"))
         case "size":

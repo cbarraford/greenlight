@@ -153,9 +153,8 @@ def _clone_last_json(data: dict[str, Any]) -> dict[str, Any]:
             **({"agent": dict(r["agent"])} if isinstance(r.get("agent"), dict) else {}),
             **({"next": dict(r["next"])} if isinstance(r.get("next"), dict) else {}),
         }
-        if isinstance(r, dict)
-        else r
         for r in raw_rows
+        if isinstance(r, dict)
     ]
     return {**data, "rows": rows}
 
@@ -179,11 +178,24 @@ def _load_last_json(*, copy_data: bool = True) -> dict[str, Any]:
         data = None
     if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
         raise FileNotFoundError(f"{p} is damaged; the next scan writes it again")  # as if no scan had run yet
+    data = {**data, "rows": [r for r in data["rows"] if isinstance(r, dict)]}
     with _CACHE_LOCK:
         if len(_LAST_JSON_CACHE) >= 8:
             _LAST_JSON_CACHE.clear()
         _LAST_JSON_CACHE[pk] = (skey, data)
     return _clone_last_json(data) if copy_data else data
+
+
+def _last_rows() -> list[dict[str, Any]]:
+    """Read valid dict rows from ``$GREENLIGHT_HOME/last.json``, or [] when missing or damaged."""
+    import greenlight  # noqa: PLC0415
+
+    try:
+        snap = json.loads((greenlight.STATE / "last.json").read_text())
+    except (OSError, ValueError):
+        return []
+    rows = snap.get("rows") if isinstance(snap, dict) else None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 
 def _read_cached_json_file(
@@ -216,16 +228,16 @@ def _read_cached_json_file(
     return raw
 
 
+def _is_keyable_row(r: Any) -> bool:
+    """True when ``r`` has the string id/name and optional string card needed by ``ws_state.keyed``."""
+    return isinstance(r, dict) and isinstance(r.get("id"), str) and bool(r["id"]) and isinstance(r.get("name"), str) and bool(r["name"]) and (r.get("card") is None or isinstance(r.get("card"), str))
+
+
 def _scanned_row_for(*, worktree_id: str | None = None, path: str | None = None) -> dict[str, Any]:
     """Look up a keyed row from last.json by worktree id or path (empty dict if unavailable)."""
-    import greenlight  # noqa: PLC0415
     import ws_state  # noqa: PLC0415
 
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text()).get("rows") or []
-    except (OSError, ValueError):
-        return {}
-    valid = [r for r in rows if isinstance(r, dict) and r.get("id") and r.get("name")]
+    valid = [r for r in _last_rows() if _is_keyable_row(r)]
     keyed = ws_state.keyed(valid, migrate=False) if valid else []
     if worktree_id:
         return next((r for r in keyed if r.get("id") == worktree_id), {})

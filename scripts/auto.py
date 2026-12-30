@@ -361,22 +361,27 @@ def agent(a, engine, log):
     except (ValueError, OSError) as e:  # an unusable harness: unknown, pi without bypass, binary missing
         out, err, code = str(e), "", 127
         a["_never_ran_rc"] = 127 if isinstance(e, FileNotFoundError) else 1
-    out, tokens, failed = reply(engine, out)
-    code, err = code or int(failed), reply(engine, err)[0]  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
+    out, tokens, failed, out_detail = _reply_detail(engine, out)
+    err, _, _, err_detail = _reply_detail(engine, err)  # stderr's JSON log lines aren't errors: "HTTP 429" in one is no limit
+    code = code or int(failed)
+    if code:
+        detail = "\n".join(x for x in (out_detail, err_detail) if x)
+        if detail:
+            a["_error_detail"] = detail
     # the summary, ping and error class come from the end of the text: a failed run's error goes there, else its reply
     out = "\n".join(x.strip() for x in ((out, err) if code else (err, out)) if x.strip())
     log.write(f"$ {engine}\n{out}\n[exit {code}]\n")
     return out, code, tokens
 
 
-def reply(engine, raw):
-    """A stream-JSON run's output → (readable text, token fields). Non-JSON lines (stderr: auth, limits) stay as they are.
+def _reply_detail(engine, raw):
+    """A stream-JSON run's output → (readable text, token fields, failed, structured failure detail).
     Never raises: a parser that chokes leaves the raw output and no tokens."""
     try:
         import chat  # here, not at the top: chat imports auto
-        norm, lines, final = chat.Norm(), [], None
+        norm, lines, final, details = chat.Norm(), [], None, []
     except Exception:
-        return raw, {}, False
+        return raw, {}, False, ""
     failed = False
     for line in raw.splitlines():
         try:
@@ -390,12 +395,20 @@ def reply(engine, raw):
             for e in getattr(norm, engine)(d):
                 if e.get("e") == "step":
                     lines.append(f"› {e.get('title', '')}")
-                elif e.get("e") == "done" and final is None:  # the first, as chat.run(): codex's turn.failed repeats an error as a dict
-                    final, failed = e.get("text") or "", not e["ok"]
+                elif e.get("e") == "done":
+                    if not e["ok"] and norm.last_error and norm.last_error not in details:
+                        details.append(norm.last_error)
+                    if final is None:  # the first, as chat.run(): codex's turn.failed repeats an error as a dict
+                        final, failed = e.get("text") or "", not e["ok"]
         except Exception:
             continue
     return ("\n".join([*lines, final or norm.text or ""]).strip(),
-            {k: v for k, v in chat.tokens(norm).items() if v is not None}, failed)
+            {k: v for k, v in chat.tokens(norm).items() if v is not None}, failed, "\n".join(details))
+
+
+def reply(engine, raw):
+    """A stream-JSON run's output → (readable text, token fields, failed). Non-JSON lines (stderr: auth, limits) stay as they are."""
+    return _reply_detail(engine, raw)[:3]
 
 
 def orchestrator(a, log):
@@ -498,7 +511,7 @@ def _run_candidates(a, log):
     import subscriptions  # noqa: PLC0415 - fallback stays on the provider while another plan has quota
 
     chain = _auto_chain(a)
-    candidates, skips = harness.subscription_eligible(chain, record=True)
+    candidates, skips = harness.subscription_eligible(chain, record=True, headless=True)
     for reason in skips:
         print(f"Skipping {reason}", file=log)
     rec = {"status": "failed", "engine": chain[0][0], "summary": harness.none_ready(skips)}
@@ -515,9 +528,10 @@ def _run_candidates(a, log):
         if code == 0:
             harness.clear_limit(keyed, model, started=started)
             break
-        why = harness.fallback_reason(out, returncode=args.get("_never_ran_rc"), stdout="")
+        err_text = "\n".join(x for x in (out, args.get("_error_detail") or "") if x)
+        why = harness.fallback_reason(err_text, returncode=args.get("_never_ran_rc"), stdout="")
         if why == "rate_limit":
-            harness.record_limit(keyed, out, model=model)
+            harness.record_limit(keyed, err_text, model=model)
             candidates[idx + 1:], _ = harness.order_by_availability(candidates[idx + 1:])
         if not why or idx + 1 == len(candidates):
             break

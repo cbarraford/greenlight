@@ -79,15 +79,15 @@ extension App {
         case .painted:
             discardPreopen(wid: wid)  // any unclaimed cold pre-open for this window detaches cleanly once restored layout paints
             dashStream.syncWebVisibility()
-        case .open(let tid, let session, let ws, let cols, let rows, let run, let from, let checkFresh):
+        case .open(let tid, let session, let ws, let cols, let rows, let run, let from, let checkFresh, let nextSession):
             if !run.isEmpty { greenlight.active() }  // as a typed command ("in") counts
             openPane(wid: wid, tid: tid, session: session, ws: ws, cols: cols, rows: rows, run: run,
-                     from: from, web: web, checkFresh: checkFresh)  // inheritCd and term_bridge.py check the name
+                     from: from, nextSession: nextSession ?? "", web: web, checkFresh: checkFresh)  // inheritCd and term_bridge.py check the name
 
-        case .focusWs(let ws, let session):
+        case .focusWs(let ws, let session, let nextSession):
             if !ws.isEmpty { greenlight.retractPaneBanners(ws: ws) }
             if let w = web?.window, w.isKeyWindow { noteFocus(w) }  // another tab or pane in the window you're in: Chief hears which
-            if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "") }
+            if runsScripts(ws), let at = paneTarget(ws) { termBridge.warm(host: at.host, cwd: at.cwd, from: session ?? "", nextSession: nextSession ?? "") }
 
         case .in(let tid, let text, let reply):
             let id = "\(wid):\(tid)"
@@ -247,11 +247,10 @@ extension App {
             guard let (bid, app, _) = editorApp() else { return toastTerm(web, "No Zed, Cursor or VS Code installed") }
             var rawPath = initialPath
             if rawPath.lowercased().hasPrefix("file://") {
-                guard let u = URL(string: rawPath) ?? rawPath.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
-                      u.scheme?.lowercased() == "file", (u.host ?? "").isEmpty || u.host?.lowercased() == "localhost" else {
+                guard let parsed = parseOpenFileURI(rawPath, paneHost: at.host) else {
                     return toastTerm(web, "Couldn't open \(rawPath.prefix(200))")
                 }
-                rawPath = u.path
+                rawPath = parsed
             }
             let liveCwd = cwd.flatMap { normalizePosixPath($0) } ?? ""
             let baseCwd = !liveCwd.isEmpty ? liveCwd : at.cwd
