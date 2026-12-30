@@ -5707,11 +5707,17 @@ addEventListener("keydown", e => {
   e.preventDefault(); e.stopPropagation();
 }, true);
 // ⌘V: ghostty-web's container pastes raw, its textarea bracketed; one bracketed paste, so a shell or Claude Code takes it as one block
+const BRACKETED_PASTE_RE = /(?:\x1b\[|\x9b)20[01]~/g;
+function stripBracketedPaste(s){
+  let out = String(s), prev;
+  do { prev = out; out = out.replace(BRACKETED_PASTE_RE, ""); } while (out !== prev);
+  return out;
+}
 addEventListener("paste", e => {
   const s = e.clipboardData?.getData("text/plain"), img = [...e.clipboardData?.files || []].filter(f => f.type.startsWith("image/"));
   if (cur && !s && img.length && e.target.closest?.(".t")) { e.preventDefault(); e.stopImmediatePropagation(); return img.slice(0, 5).forEach(f => sendFile(cur.focus, f, pastedName(f))) }  // a screenshot: saved where the shell runs, its path pasted
   if (!cur || !s || !e.target.closest?.(".t")) return;
-  const safePaste = s.replace(/\x1b\[20[01]~/g, "").replace(/\r?\n/g, "\r");
+  const safePaste = stripBracketedPaste(s).replace(/\r?\n/g, "\r");
   e.preventDefault(); e.stopImmediatePropagation(); cur.focus.t.scrollToBottom(); cur.focus.t.paste(safePaste);  // newlines as ↵, like xterm.js and Ghostty
 }, true);
 function paneToward(d){  // ⌘⌥← / →: the nearest pane that side
@@ -6008,7 +6014,7 @@ const openAgent = ws => wsTabs(ws).flatMap(paneOf).find(p => isAgent(p) && !p.de
 function toAgent(ws, text){
   const p = openAgent(ws);
   if (!p) { post({cmd: "copy", text}); return toast(`No ${agentLabel(defAgent)} open in ${wsName(ws)}: copied it instead`) }
-  const clean = String(text).replace(/\x1b\[20[01]~/g, "").replace(/\r?\n/g, "\r").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+  const clean = stripBracketedPaste(text).replace(/\r?\n/g, "\r").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
   show(p.tab); focusPane(p); p.t.scrollToBottom(); p.t.paste(clean);
 }
 // a branch name from the goal: its first five words, lowercase, dashed
@@ -7077,7 +7083,7 @@ window.term = {
   usageResetResult: r => { if (r && Array.isArray(r.usage)) basementFoot(r.usage); umResetResult(r) },
   turn: o => turnRead(o),
   history: (id, text) => showHistory(id, text),
-  filed: (id, path) => { const p = panes.get(id); if (!p) return; if (!path) return toast("Couldn't copy the file over"); p.t.paste(shq(path) + " ");
+  filed: (id, path) => { const p = panes.get(id); if (!p) return; if (!path) return toast("Couldn't copy the file over"); p.t.paste(stripBracketedPaste(shq(path)) + " ");
     const tag = path.match(/-pasted-(\w+)\.\w+$/)?.[1];
     toast(`${tag && pasteTags.delete(tag) ? "Screenshot" : "File"} sent to ${hostOf(p.tab.ws) === "local" ? "this Mac" : hostOf(p.tab.ws)}`, {sub: path, act: ["Copy path", () => post({cmd: "copy", text: path})]}) },
   tunnel: (key, st) => { tun.set(key, st); const c = $("card"), pr = !c.hidden && c.querySelector(".ports"); if (pr && facts.get(cardWs)) portsFill(pr, cardWs, facts.get(cardWs)) },

@@ -5031,6 +5031,43 @@ test("⌘V of text: one block, newlines as ↵, a stray end-of-paste stripped; t
   assert.equal((await ins(page, id)).length, 2);
 });
 
+test("bracketed paste: nested ESC[200~/201~ and C1 0x9b 200~/201~ escapes are stripped to fixed point", async page => {
+  const id = await page.evaluate(() => {
+    cur.focus.t.write("\x1b[?2004h");
+    return cur.focus.id;
+  });
+  await page.waitForFunction(() => cur.focus.t.wasmTerm.hasBracketedPaste());
+  const rawPaste = async text => {
+    await page.evaluate(() => { window.__posts = []; });
+    assert.equal(await paste(page, {text}), true);
+    const msgs = (await posts(page, "in")).filter(m => m.id === id).map(m => m.d);
+    assert.equal(msgs.length, 1, "one bracketed paste payload");
+    const raw = msgs[0];
+    assert.ok(raw.startsWith("\x1b[200~") && raw.endsWith("\x1b[201~"), `outer bracketed paste wrapper intact: ${JSON.stringify(raw)}`);
+    const inner = raw.slice("\x1b[200~".length, -"\x1b[201~".length);
+    assert.doesNotMatch(inner, /(?:\x1b\[|\x9b)20[01]~/, `inner payload must contain zero bracketed-paste escapes: ${JSON.stringify(inner)}`);
+    return raw;
+  };
+  assert.equal(await rawPaste("a\x1b[201~b\x1b[200~c"), "\x1b[200~abc\x1b[201~", "single 7-bit CSI 201~/200~ stripped");
+  assert.equal(await rawPaste("safe\x1b[\x1b[201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested ESC[ESC[201~201~ stripped to fixed point");
+  assert.equal(await rawPaste("pre\x1b[\x1b[\x1b[201~201~201~post"), "\x1b[200~prepost\x1b[201~", "doubly-nested ESC[201~ stripped to fixed point");
+  assert.equal(await rawPaste("x\x1b[20\x1b[200~1~y"), "\x1b[200~xy\x1b[201~", "mixed 200~/201~ nesting stripped to fixed point");
+  assert.equal(await rawPaste("a\x9b201~b\x9b200~c"), "\x1b[200~abc\x1b[201~", "C1 CSI 0x9b 201~/200~ stripped");
+  assert.equal(await rawPaste("safe\x9b\x9b201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested C1 CSI 0x9b stripped to fixed point");
+  assert.equal(await rawPaste("cross\x1b[\x9b201~201~\x9b\x1b[200~201~end"), "\x1b[200~crossend\x1b[201~", "cross-nested 7-bit/C1 CSI stripped to fixed point");
+  assert.equal(await rawPaste("line1\nline2\r\nline3"), "\x1b[200~line1\rline2\rline3\x1b[201~", "normal multi-line paste wrapped cleanly");
+
+  // Agent-targeted paste (toAgent) and dropped-file path paste (term.filed) also strip to fixed point
+  await page.evaluate(([id, d]) => term.feed(id, d), [id, Buffer.from("\x1b]0;✳ Claude Code\x07").toString("base64")]);
+  const ws = await page.evaluate(() => cur.focus.tab.ws);
+  await page.evaluate(() => { window.__posts = []; });
+  await page.evaluate(([ws]) => toAgent(ws, "review\x1b[\x1b[201~201~ \x9b\x9b201~201~this\nplease"), [ws]);
+  assert.deepEqual((await posts(page, "in")).filter(m => m.id === id).map(m => m.d), ["\x1b[200~review this\rplease\x1b[201~"], "toAgent strips nested 7-bit and C1 bracketed-paste escapes cleanly");
+  await page.evaluate(() => { window.__posts = []; });
+  await page.evaluate(([id]) => term.filed(id, "/tmp/a\x1b[\x1b[201~201~b\x9b201~c"), [id]);
+  assert.deepEqual((await posts(page, "in")).filter(m => m.id === id).map(m => m.d), ["\x1b[200~'/tmp/abc' \x1b[201~"], "filed strips nested bracketed-paste escapes from pasted path");
+});
+
 test("drop: files over a pane show where they'll land; dropped, each goes for the pane under the pointer (issue 128)", async page => {
   const first = await page.evaluate(() => cur.focus.id); await page.evaluate(() => split(cur.focus));
   const second = await page.evaluate(() => cur.focus.id); assert.notEqual(first, second);
