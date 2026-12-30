@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
@@ -11,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import check_safety  # noqa: E402
 import js_lint  # noqa: E402
 
 
@@ -271,3 +273,100 @@ def test_js207_blocks_inner_html_in_hardened_pages_and_shared_js(tmp_path: Path)
         ("app/terminal.html", 7, "JS207"),
         ("app/web/shared/mod.js", 1, "JS207"),
     ], [f.format() for f in findings]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node binary required")
+def test_syntax_check_batches_node_processes_and_preserves_lines(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    (repo / "app" / "web" / "shared").mkdir(parents=True)
+    (repo / "app" / "web" / "shared" / "util.js").write_text("function ok() { return 1; }\n", encoding="utf-8")
+    (repo / "app" / "stage.html").write_text(
+        '<!doctype html><html><body><div id="root"></div>\n'
+        '<script type="module">\n'
+        'export const val = 1;\n'
+        'await Promise.resolve(val);\n'
+        '</script></body></html>\n',
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_shebang.cjs").write_text(
+        "#!/usr/bin/env node\nconst x = 1;\nreturn x;\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_extra.js").write_text("const y = 2;\n", encoding="utf-8")
+
+    node_calls: list[object] = []
+    orig_run = subprocess.run
+
+    def _count_node(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmd = args[0] if args else kwargs.get("args", [])
+        if isinstance(cmd, list | tuple) and cmd and "node" in Path(str(cmd[0])).name:
+            node_calls.append(cmd)
+        return orig_run(*args, **kwargs)  # type: ignore[call-overload]
+
+    with mock.patch("subprocess.run", side_effect=_count_node):
+        assert js_lint.lint_repo(repo) == []
+    assert len(node_calls) == 1, f"expected 1 batched node process, got {len(node_calls)}"
+
+    # Combined check_safety + js_lint on real ROOT must stay <= 2 node spawns total
+    node_calls.clear()
+    with mock.patch("subprocess.run", side_effect=_count_node):
+        assert check_safety.check_js_syntax(ROOT) == []
+        errors = [f for f in js_lint.lint_repo(ROOT) if f.severity == "error"]
+        assert errors == [], [f.format() for f in errors]
+    assert len(node_calls) <= 2, f"expected <= 2 node processes across check_safety + js_lint, got {len(node_calls)}"
+
+    # Syntax errors in .js, .cjs, inline classic <script>, and inline <script type="module"> report exact lines
+    (repo / "app" / "dashboard.html").write_text(
+        '<!doctype html><script>\nconst ok = 1;\nconst bad = ;\n</script>\n',
+        encoding="utf-8",
+    )
+    (repo / "app" / "web" / "shared" / "util.js").write_text("const a = 1;\nconst = ;\n", encoding="utf-8")
+    (repo / "tests" / "test_shebang.cjs").write_text("#!/usr/bin/env node\nconst a = 1;\nconst = ;\n", encoding="utf-8")
+    (repo / "app" / "stage.html").write_text(
+        '<!doctype html><script type="module">\nexport const a = 1;\nconst bad = ;\n</script>\n',
+        encoding="utf-8",
+    )
+    js001 = [(f.path, f.line) for f in js_lint.lint_repo(repo) if f.code == "JS001"]
+    assert js001 == [
+        ("app/dashboard.html", 3),
+        ("app/stage.html", 3),
+        ("app/web/shared/util.js", 2),
+        ("tests/test_shebang.cjs", 3),
+    ], js001
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node binary required")
+def test_batch_check_handles_mjs_esm_js_empty_and_fail_closed(tmp_path: Path) -> None:
+    node = shutil.which("node")
+    assert node is not None
+    # Empty list makes zero subprocess calls
+    with mock.patch("subprocess.run", side_effect=AssertionError("should not spawn")):
+        assert js_lint.batch_check_js_syntax([], node) == []
+
+    # Valid .mjs, valid ESM .js, and broken .mjs standalone files
+    ok_mjs = tmp_path / "ok.mjs"
+    ok_mjs.write_text("export const x = 1;\nawait Promise.resolve(x);\n", encoding="utf-8")
+    ok_esm_js = tmp_path / "esm.js"
+    ok_esm_js.write_text("export function f() { return 1; }\n", encoding="utf-8")
+    bad_mjs = tmp_path / "bad.mjs"
+    bad_mjs.write_text("export const a = 1;\nconst = ;\n", encoding="utf-8")
+    assert js_lint.lint_repo(tmp_path, [ok_mjs, ok_esm_js]) == []
+    bad_findings = js_lint.lint_repo(tmp_path, [bad_mjs])
+    assert [(f.path, f.line, f.code) for f in bad_findings] == [("bad.mjs", 2, "JS001")], bad_findings
+
+    # Fail closed if node exits non-zero or returns malformed JSON
+    sample = [js_lint.SyntaxItem("ok.mjs", ok_mjs, is_module=True)]
+    fail_proc = subprocess.CompletedProcess([node], 1, stdout="", stderr="node crashed")
+    with mock.patch("subprocess.run", return_value=fail_proc):
+        errs = js_lint.batch_check_js_syntax(sample, node)
+    assert len(errs) == 1 and "node crashed" in errs[0][1], errs
+
+    bad_json_proc = subprocess.CompletedProcess([node], 0, stdout="not-json", stderr="")
+    with mock.patch("subprocess.run", return_value=bad_json_proc):
+        errs = js_lint.batch_check_js_syntax(sample, node)
+    assert len(errs) == 1 and "invalid JSON" in errs[0][1], errs
+
+    non_list_proc = subprocess.CompletedProcess([node], 0, stdout="{}", stderr="")
+    with mock.patch("subprocess.run", return_value=non_list_proc):
+        errs = js_lint.batch_check_js_syntax(sample, node)
+    assert len(errs) == 1 and "unexpected output" in errs[0][1], errs
