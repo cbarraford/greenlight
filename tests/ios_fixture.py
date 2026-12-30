@@ -23,6 +23,7 @@ from typing import ClassVar
 ROOT = Path(__file__).resolve().parent.parent
 OWNED_MARKER = ".gl-ios-fixture-owned"
 SUITE_SECS = 12600  # the ~122 UI tests need headroom on a small Mac; .greenlight-tryout.json gives the gate 5 minutes more
+SHOW_SECS = (15, 30)  # how long a screen may take: normally, and at most. The phone waits 40 for more of a reply, so one that needed a second ask still fails
 EACH_TEST_SECS = 1200  # for one stuck test; the slowest that ever passed on an overloaded Mac took 848
 
 ACTS = [{"id": "tell", "label": "Retry it", "say": "Run the job again.", "does": "The agent runs the same job once more"},
@@ -295,10 +296,8 @@ class Control:
         self.phone_api = phone_api_mod
         self.handler_cls = _make_handler(phone_api_mod)
         self.srv, self.port, self.pushed, self.pucks, self.tail, self.typed = None, 0, [], "", WORKING, []
-        import phone_live  # noqa: PLC0415
         import voice_standin  # noqa: PLC0415
         self.voice = voice_standin.Voice()
-        phone_live.connect = self.voice.connect
         self.began = int(time.time() - 720) * 1000
         self.somebody_here = True  # to click Allow
         self.start()
@@ -587,10 +586,12 @@ def _run_host_worker(host_label: str, home: Path) -> int:
     import chief_standin  # noqa: PLC0415
     import greenlight  # noqa: PLC0415
     import phone_center  # noqa: PLC0415
+    import phone_live  # noqa: PLC0415
     import phone_loft  # noqa: PLC0415
     import phone_push  # noqa: PLC0415
     from dash_rpc import pane_ask  # noqa: PLC0415
     os.environ |= {"PATH": chief_standin.install(ctrl.claude), "GREENLIGHT_WARM_CHIEF": "0"}
+    phone_live.connect = ctrl.voice.connect  # only override the real connector in this disposable host process
     phone_api_mod.PUSH_SECS, phone_push.settings, phone_push.send = 0.5, dict, ctrl.push
     phone_loft.snapshot, phone_loft.FRESH_SECS = ctrl.snapshot, 0
     greenlight.orca, pane_ask.waiting_term = ctrl.orca, ctrl.term  # no Orca and no tmux: the agents here are lists of lines
@@ -692,6 +693,20 @@ def ios(env, *args):
         return {"ok": False, "error": (err or out)[-2000:]}
 
 
+def wait_for_push(udid, secs=240):
+    """Whether the simulator's push service has its tokens, which takes a minute or more after a boot. iOS 27.3 never gives one to an app
+    if SpringBoard last started before that, so the tests must not restart it any sooner."""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            log = subprocess.run(["xcrun", "simctl", "spawn", udid, "log", "show", "--last", "1h", "--style", "compact", "--predicate",
+                                  'process == "apsd" AND eventMessage CONTAINS "Token acknowledged by"'], capture_output=True, text=True, timeout=60, check=False)
+            if "Token acknowledged by com." in log.stdout:  # the first line repeats the predicate
+                return True
+        time.sleep(2)
+    return False
+
+
 def export_shots(bundle, out):
     """The screenshots the tests attached, by name."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -708,7 +723,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--shots", type=Path)
+    ap.add_argument("--preboot", action="store_true", help="wait for a cold simulator and its push service before xcodebuild starts its launch timer")
     ap.add_argument("--only", default="")
+    ap.add_argument("--skip", default="")
+    ap.add_argument("--show-secs", type=int, default=SHOW_SECS[0], help="seconds a test may wait for something to show; more only for a Mac known to be slow")
     ap.add_argument("--device", default="")
     # One by default: a clone starts cold, and for its first minute or so a cold simulator gives out no push token, which fails the first push tests.
     ap.add_argument("--workers", type=int, default=1, help="simulators to spread the tests over")
@@ -717,6 +735,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.workers < 1:
         ap.error("--workers must be at least 1")
+    if not SHOW_SECS[0] <= a.show_secs <= SHOW_SECS[1]:
+        ap.error("--show-secs must be from {} to {}".format(*SHOW_SECS))
     if a.host_worker:
         return _run_host_worker(a.host_worker[0], Path(a.host_worker[1]))
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -728,7 +748,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run(a: argparse.Namespace) -> int:
-    real_env = dict(os.environ)  # what ios.py runs with: its simulators and builds live in the real home
+    real_env = os.environ | {"TEST_RUNNER_GL_SHOW_SECS": str(a.show_secs)}  # what ios.py runs with: its simulators and builds live in the real home
     workers: list[subprocess.Popen[str]] = []
     project, t0 = str(ROOT / "ios"), time.monotonic()
     janitor, owned_root, alive = _start_janitor(project, a.keep)
@@ -744,7 +764,17 @@ def _run(a: argparse.Namespace) -> int:
                 urls.append(url)
             real_env[env] = ",".join(urls)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=project, check=True)  # project.yml may have changed since the last one
-        r = ios(real_env, "test", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS), "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--device", a.device] if a.device else []))
+        device = ["--device", a.device] if a.device else []
+        if a.preboot:
+            r = ios(real_env, "sim", "boot", "--cold", "--cwd", project, *device)
+            if r.get("ok") and r.get("udid") and not wait_for_push(r["udid"]):
+                print("the simulator's push service never got a token; the push tests may fail", file=sys.stderr)
+        if not a.preboot or r.get("ok"):
+            r = ios(real_env, "test", "--cold", "--cwd", project, "--workers", str(a.workers), "--each-test-secs", str(EACH_TEST_SECS),
+                    "--suite-secs", str(SUITE_SECS), *(["--only", a.only] if a.only else []), *(["--skip", a.skip] if a.skip else []), *device)
+        counts = r.get("tests") or {}
+        if (a.only or a.skip) and r.get("ok") and (not counts.get("passed") or counts.get("skipped")):
+            r.update(ok=False, error="Selected iPhone tests did not all run")
         if a.shots and r.get("result_bundle"):
             try:
                 export_shots(r["result_bundle"], a.shots)

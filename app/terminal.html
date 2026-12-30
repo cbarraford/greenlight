@@ -2102,7 +2102,7 @@ function show(tab, fitted = false, navigate = !hist.nav){
   cur = tab; curWs = tab.ws; tab.used = Date.now();
   if (pvOpen && curWs !== prevWs) previewAction("status");
   showOnly(tab);
-  paneOf(tab).forEach(p => { p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // after the fit: the first frame is at its final size
+  paneOf(tab).forEach(p => { if (navigate || document.hasFocus()) p.bell = false; if (!fitted) p.fit.fit() }); inSight(tab);  // a restore behind another floor is no visit: the bell stays. After the fit: the first frame is at its final size
   render({foot: false}); tab.focus.t.focus();
   warmFocused();
 }
@@ -3158,6 +3158,8 @@ function wsMenu(e, ws, w, into){
   }
   let g = goal(); c.append(g);
   if (tags.length) c.append(el("div", "tags", tags));
+  const noMerge = mergeFail(w);
+  if (noMerge) c.append(h("div", {class: "cskip"}, h("div", {class: "csh"}, g16("alert"), h("span", null, "Didn't merge")), h("div", {class: "cswhy"}, noMerge)));
   if (w.cleanup_skip?.reason) {
     const cs = w.cleanup_skip, box = el("div", "cskip");
     box.append(h("div", {class: "csh"}, g16("alert"), h("span", null, "Cleanup skipped")), h("div", {class: "cswhy"}, cs.reason));
@@ -3425,7 +3427,14 @@ function readyDone(o){
   else box.replaceChildren(I.check(), h("span", null, h("b", null, `${o.ref} is ready for review`), h("small", null, "Out of draft")));
 }
 function mergeDone(o){
-  if (autoMerge.delete(o.path)) return o.error && post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: `Didn't merge ${wsName(o.path)}`, body: o.error});  // merged: the board says so
+  if (o.op === "auto-merge") {
+    merging.delete(o.path);  // merged: the board says so. Not merged: its row and card say so until its MR moves on, over nothing you're typing in
+    if (!o.error) return;
+    const k = autoDone.findLast(k => String(k).startsWith(`${o.path}|merge|`));  // the head it tried: a scan may have moved the row on since
+    if (k) mergeNo = Object.fromEntries([...Object.entries(mergeNo).filter(([x]) => autoDone.includes(x)), [k, String(o.error).slice(0, 300)]]);  // as long as its try is remembered
+    save(); render(); cardSync(o.path);
+    return post({cmd: "notify", kind: "auto-merge", ws: o.path || "", title: `Didn't merge ${wsName(o.path)}`, body: o.error});
+  }
   const box = cardWs === o.path && !$("card").hidden && $("card").querySelector(".mg.st");
   if (!box) return o.error ? askLater({icon: "warn", title: `Didn't merge ${wsName(o.path)}`, text: o.error, cancel: false}) : toast(`Merged ${o.ref} into ${o.target}`);
   box.className = "mg " + (o.error ? "no" : "ok");
@@ -4406,7 +4415,7 @@ function renderSide(){
   };
   const prior = new Map([...$("tree").querySelectorAll(".ws")].map(r => [r.dataset.k, r]));
   const wsRow = (ws, w) => {
-    const bd = w && badge(w), bell = wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell));
+    const bd = w && badge(w), noMerge = mergeFail(w), bell = !!noMerge || wsTabsFast(ws).some(x => x !== cur && paneOf(x).some(p => p.bell));
     const menuForRow = e => { e.preventDefault(); wsMenu(e, ws, w) };
     // Host rows get extra controls below. For workspace rows, only rebuild when
     // visible data changes, but always give the menu the latest action targets.
@@ -5139,12 +5148,12 @@ $("sdv").onpointerdown = e => {
 // the layout, saved through the app so restarts (and reboots) bring it back: each pane by its tmux session
 const normSavedTitle = t => t.replace(/^[⠀-⣿]/, "⠋");
 const ser = n => n.classList.contains("pane")
-  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
+  ? {s: n._p.session, ...(n._p.keep ? {keep: true} : {}), ...(n._p.st === "work" ? {st: "work"} : {}), ...(n._p.bell && n._p.tab.auto?.told ? {stopped: true} : {}), ...(n._p.title && isAgent(n._p) ? {title: normSavedTitle(n._p.title)} : {}), ...(n._p.resume ? {resume: n._p.resume} : {}), ...(agentOf(n._p) ? {agent: agentOf(n._p)} : {})}
   : {col: n.classList.contains("col"), flex: [n.children[0].style.flex, n.children[2].style.flex], kids: [ser(n.children[0]), ser(n.children[2])]};
 let saveT, lastSaved = "";
 const snapObj = () => ({cur: tabs.indexOf(cur), side: sideW, shut: [...shut].filter(k => !k.startsWith("win:") || tabs.some(t => "win:" + t.set === k)), noAskDel, uses, hostOrder, lights, skin, skinLight, lookBase, skinHist, acct: acctCfg,
   tabs: tabs.map(x => ({ws: x.ws, set: x.set, name: x.name, manual: x.manual, sig: x.sig, auto: x.auto, job: x.job, listed: listed(x) || undefined,
-    ...(x.focus ? {focus: x.focus.session} : {}), ...(x.r.classList.contains("zoom") ? {zoom: true} : {}), tree: ser(x.r.firstElementChild)})), autoDone});  // shut: a closed window's fold goes with it
+    ...(x.focus ? {focus: x.focus.session} : {}), ...(x.r.classList.contains("zoom") ? {zoom: true} : {}), tree: ser(x.r.firstElementChild)})), autoDone, mergeNo});  // shut: a closed window's fold goes with it
 const snap = () => JSON.stringify(snapObj());
 function flushSave(){
   clearTimeout(saveT); saveT = 0;
@@ -5163,6 +5172,7 @@ function build(tab, n, mounts){
     const {p, mount} = newPane(tab, undefined, n.s);
     if (n.keep === true) p.keep = true;
     if (n.st === "work") { p.st = "work"; p.workAt = Date.now(); p.workShow = true }
+    if (n.stopped === true) { p.bell = true; p.why = "Stopped" }  // an auto-run you haven't looked at yet: nothing else marks it again
     if (typeof n.title === "string") p.title = n.title;
     if (n.resume && typeof n.resume === "object" && Array.isArray(n.resume.argv)) {
       const clean = validResumeArgv(n.resume.argv);
@@ -5188,7 +5198,7 @@ function restore(st){
   try {
     if (st?.side && st.side !== 240) { sideW = st.side;  // ponytail: 240 was the old default; drop this once saved layouts have moved on
       $("side").style.width = sideW + "px" }
-    (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; hostOrder = Array.isArray(st?.hostOrder) ? st.hostOrder.filter(h => typeof h === "string") : []; autoDone = st?.autoDone || [];
+    (st?.shut || []).forEach(x => shut.add(x)); noAskDel = !!st?.noAskDel; uses = st?.uses || {}; hostOrder = Array.isArray(st?.hostOrder) ? st.hostOrder.filter(h => typeof h === "string") : []; autoDone = st?.autoDone || []; mergeNo = st?.mergeNo && typeof st.mergeNo === "object" ? st.mergeNo : {};
     if (!treesIn && ONLY?.length === 1 && st?.acct && typeof st.acct === "object") acctCfg = st.acct;  // its look and host before the trees come
     // yours as {lights, skin, skinLight, lookBase}; o: a saved layout or one of its Undo steps. Older ones kept the whole look (worn, not saved), the oldest only your edits over the repo's
     const pair = o => ({dark: skinOk(o?.dark), light: skinOk(o?.light)});
@@ -6126,8 +6136,8 @@ function portsFill(box, ws, o){
     r.append(el("i", st), c, sp, b); box.append(r);
   }
 }
-// an agent that finished, wants you, or says so (OSC 9/777): each marks its tab, and only one that can't go on without you notifies,
-// once per change; a finish is a toast while the window has focus. None for the pane you're looking at or auto-run's tabs. p.told: this idle stop already notified (cleared on visit or a new working turn).
+// an agent that finished, wants you, or says so (OSC 9/777): each marks its tab, and one that can't go on without you is a toast too
+// while the window has focus, once per change, as a finish is. In the background only the mark: the Mac app logs the post and shows nothing. None for the pane you're looking at or auto-run's tabs. p.told: this idle stop was already told (cleared on visit or a new working turn).
 // p.toasted: the working turn whose finish had its toast, so a later bell in the same idle pane doesn't repeat it
 var pinged = new Map();
 function ping(p, what, text, why){
@@ -6145,7 +6155,7 @@ function ping(p, what, text, why){
   p.told = true;
   pinged.set(p.id, Date.now());
   if (document.hasFocus()) return pop(why && why !== "Asking" ? `${ws} ${what}` : `${ws} is asking a question`, true);
-  post({cmd: "notify", kind: "agent-waiting", title: `${ws}: ${what}`, body: String(text).slice(0, 300), pane: p.id, session: p.session, ws: p.tab.ws || ""});  // its banner, clicked: this pane (term.showPane)
+  post({cmd: "notify", kind: "agent-waiting", title: `${ws}: ${what}`, body: String(text).slice(0, 300), pane: p.id, session: p.session, ws: p.tab.ws || ""});
 }
 function badgeSync(){ const n = [...panes.values()].filter(p => p.bell && tabInView(p.tab) && hasStatus(p)).length, w = $("shead")?.querySelector(".wait");
   if (w) { w.hidden = !n; w.replaceChildren(g16("bell"), String(n)); w.title = `${n} waiting on you: go to the first`; w.ariaLabel = w.title }  // ponytail: bell + count; the header has no room for "N waiting" beside the title
@@ -7128,8 +7138,11 @@ window.term = {
 // none beside a tab already on that job. The tab closes once its job is gone from the moves and Claude is idle; idle with nothing pushed: it needs you.
 // Never in a dev copy (?dev=<workspace>): it's a branch's page and Python under test, and Greenlight is already running these.
 let MAIN = q.get("main") === "1";
-const DEV = q.get("dev") || "", autoMerge = new Set();
+const DEV = q.get("dev") || "";
 let autoDone = [];  // "path|kind|sha" tried; saved with the layout
+let mergeNo = {};  // autoDone's key → why: an auto-run's merge that failed, on the head it tried; saved with the layout, since no head is tried twice (one that comes back still has it)
+const mergeFail = w => { const k = `${w?.path}|merge|${w?.mr?.sha}`, f = w?.mr?.state === "opened" && Object.hasOwn(mergeNo, k) && mergeNo[k]; return typeof f === "string" ? f : "" };
+const merging = new Map();  // path → when: its auto-merge still out. One at a time, so an answer is always the last head's; 5 min covers dash.py's own limits
 const AUTO_NAME = {ci: () => "Fix CI", conflicts: () => "Fix conflicts", review: () => "Review", threads: x => `Resolve ${x.n} thread${x.n > 1 ? "s" : ""}`};
 const tabBusy = t => paneOf(t).some(p => Date.now() - (p.out || 0) < 5000);  // output in the last 5s: Claude Code's TUI animates its spinner while it works, tool calls included, and goes quiet when idle (its title doesn't change). ponytail: a pane tailing a log reads busy
 function autoRun(){
@@ -7144,13 +7157,15 @@ function autoRun(){
         if (t.auto.kind === "ci" && /^(created|waiting|preparing|pending|running|scheduled)/.test(w.mr?.pipeline || "")) continue;  // done when it passes, not while it runs
         closeTab(t);
       } else if (!t.auto.told && (!w.pushed || w.pushed === w.mr?.sha)) {  // still there once greenlight has seen what's pushed: it stopped at its gate, or couldn't fix it
+        if (t !== cur || !document.hasFocus()) { paneOf(t).forEach(p => { p.bell = true; p.why = "Stopped" }); render() }  // cleared on visit, as any bell
         t.auto.told = true; save(); post({cmd: "notify", kind: "auto-run-stuck", ws: w.path || "", title: `${tabName(t)} needs you`, body: `Auto-run on ${wsName(w.path)} stopped; its tab is waiting in the Basement`});
       }
     }
     const key = x => `${w.path}|${x.kind}|${x.sha}`, x = mv.find(x => x.auto && !(w.attempts?.stuck && x.kind !== "merge") && !autoDone.includes(key(x)));  // the most urgent not yet tried on this head
     if (!x || here.some(t => t.auto || t.job === x.kind || tabBusy(t)) || w.agent === "working" || w.external) continue;
+    if (x.kind === "merge" && Date.now() - (merging.get(w.path) || 0) < 300e3) continue;  // the next look starts it
     autoDone = [...autoDone, key(x)].slice(-300); save();
-    if (x.kind === "merge") { autoMerge.add(w.path); post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
+    if (x.kind === "merge") { merging.set(w.path, Date.now()); post({cmd: "tree", op: "auto-merge", path: w.path}); continue }
     post({cmd: "tree", op: "attempt", path: w.path, text: JSON.stringify({kind: x.kind, agent: x.agent || defAgent, source: "autorun"})});
     hist.nav = true;  // a tab that doesn't take focus is no visit: Back and Forward stay as you left them
     try {

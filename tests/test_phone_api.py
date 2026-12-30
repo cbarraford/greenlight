@@ -984,6 +984,7 @@ if __name__ == "__main__":
     if not os.environ.get("RUN_ENDS"):
         SIM.with_name("pids").write_text(f"{subprocess.Popen(['sleep', '120']).pid} {os.getpid()}")
     SIM.with_name("argv").write_text(" ".join(sys.argv[1:]))
+    SIM.with_name("show_secs").write_text(os.environ["TEST_RUNNER_GL_SHOW_SECS"])
     if where := os.environ.get("GL_ENV"):
         Path(where).write_text(json.dumps([sys.argv, os.environ["TEST_RUNNER_GL_CONTROL"], os.environ["TEST_RUNNER_GL_CONTROL2"]]))
     SIM.write_text("booted")
@@ -1183,6 +1184,53 @@ def test_ios_fixture_keeps_the_simulator_when_asked(tmp_path):
     co, env = _fixture_checkout(tmp_path, RUN_ENDS="1")
     subprocess.run([sys.executable, "tests/ios_fixture.py", "--keep"], cwd=co, env=env, capture_output=True, check=False)
     assert (tmp_path / "simulator").exists() and not list((tmp_path / "temp").glob("gl-phone-*"))
+
+
+@pytest.mark.parametrize("counts", [{"passed": 0}, {"passed": 1, "skipped": 1}])
+def test_a_filtered_iphone_run_needs_evidence(tmp_path, counts):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": counts}))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--only", "GreenlightUITests/Notifications"], cwd=co, env=env, capture_output=True, text=True)
+    assert p.returncode == 1 and "Selected iPhone tests did not all run" in p.stderr
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_iphone_preboot_must_succeed_before_launch(tmp_path, ready):
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1" if ready else "", RESULT=json.dumps({"tests": {"passed": 1}}))
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications", "--device", "phone"],
+                       cwd=co, env=env, capture_output=True, text=True)
+    last = (tmp_path / "argv").read_text()
+    assert (p.returncode == 0) is ready and "--device phone" in last
+    assert "--cold" in last.split()
+    assert last.startswith("test ") if ready else last.startswith("sim boot ")
+
+
+@pytest.mark.parametrize("asked,given", [([], "15"), (["--show-secs", "30"], "30"), (["--show-secs", "14"], ""), (["--show-secs", "31"], "")])
+def test_iphone_screens_get_fifteen_seconds_unless_the_run_asks_for_more(tmp_path, asked, given):
+    """A slow hosted Mac once raised the limit for every run. Only a run that asks gets more, and never as much as a second ask for a reply takes."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"tests": {"passed": 1}}))
+    env |= {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "TEST_RUNNER_GL_SHOW_SECS": "99"}
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", *asked], cwd=co, env=env, capture_output=True, text=True, check=False)
+    assert (p.returncode == 0) is bool(given), p.stderr
+    if given:
+        assert (tmp_path / "show_secs").read_text() == given and "--cold" in (tmp_path / "argv").read_text().split()
+    else:
+        assert "--show-secs must be from 15 to 30" in p.stderr
+
+
+def test_iphone_preboot_waits_for_the_push_service(tmp_path):
+    """The first push test got no token when it restarted SpringBoard before the push service had connected."""
+    co, env = _fixture_checkout(tmp_path, RUN_ENDS="1", PASSES="1", RESULT=json.dumps({"udid": "phone", "tests": {"passed": 1}}))
+    looks = tmp_path / "looks"
+    (co / "bin/xcrun").write_text(f"""#!/bin/sh
+echo "$@" >> {looks}
+echo 'Filtering the log data using "eventMessage CONTAINS "Token acknowledged by""'
+[ "$(wc -l < {looks})" -lt 2 ] || echo 'apsd[1:2] <APSConnectionServer>: Token acknowledged by com.apple.aps.routined'
+""")
+    p = subprocess.run([sys.executable, "tests/ios_fixture.py", "--preboot", "--only", "GreenlightUITests/Notifications"],
+                       cwd=co, env=env, capture_output=True, text=True)
+    asked = looks.read_text().splitlines()
+    assert p.returncode == 0 and len(asked) == 2 and asked[0].startswith("simctl spawn phone log show ")
+    assert (tmp_path / "argv").read_text().startswith("test ")
 
 
 def test_questions_carry_single_multi_and_absent_project_names():

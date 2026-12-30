@@ -1160,7 +1160,7 @@ def test_summary_keeps_unversioned_app_builds_out_of_the_span_timings(diag_env, 
 
 def test_attention_summary_and_privacy(diag_env, monkeypatch):
     # notify & ping_open token fields survive diag.clean() with zero dropped; free text is dropped
-    for why in ("shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget"):
+    for why in ("shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget", "silent"):
         rec = {"kind": "notify", "ping_kind": "agent-stuck", "shown": why == "shown", "why": why, "reply": True}
         assert diag.clean(rec) == rec, why
     for via in ("banner", "glance", "queue", "inbox", "board"):

@@ -34,8 +34,15 @@ import XCTest
         app.buttons["Leave it"].tap()
         see(text("You: Leave it"))
         try until("Chief heard the choice") { try host.heard == 2 }
-        app.buttons["Start over"].tap()
-        app.buttons.matching(NSPredicate(format: "label == 'Start over'")).element(boundBy: 1).tap()
+        // The host sees the choice before its answer finishes. The toolbar action stays disabled until then.
+        let start = app.buttons["Start over"]
+        try until("the conversation can be cleared") { start.isEnabled && start.isHittable }
+        start.tap()
+        see(text("Start over with Chief?"))
+        // The confirmation can hide the toolbar from accessibility, leaving only one matching button.
+        let buttons = app.buttons.matching(NSPredicate(format: "label == 'Start over'"))
+        try until("the confirmation is ready") { buttons.allElementsBoundByIndex.contains { $0.isHittable } }
+        try XCTUnwrap(buttons.allElementsBoundByIndex.last { $0.isHittable }).tap()
         see(text("Ask about your goals"))
     }
 
@@ -164,7 +171,7 @@ import XCTest
         see(text("this may not have arrived"))
         see(app.buttons["Yes"])
         app.buttons["Send"].tap()
-        XCTAssertTrue(text("this may not have arrived").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(text("this may not have arrived").waitForNonExistence(timeout: Self.showSecs))
         XCTAssertEqual(try host.heard, 1)
     }
 
@@ -216,7 +223,7 @@ import XCTest
         see(text("You allowed echo hello-from-run"))
         see(text("Looking at it."))
         XCTAssertFalse(app.buttons["Allow once"].exists)
-        XCTAssertTrue(text("may not have arrived").waitForNonExistence(timeout: 15))
+        XCTAssertTrue(text("may not have arrived").waitForNonExistence(timeout: Self.showSecs))
         XCTAssertEqual(try host.heard, 2)
     }
 
@@ -286,18 +293,45 @@ import XCTest
         XCTAssertEqual(try host.answers, ["Only the lint job, phone"])
     }
 
+    private func turn(_ from: String, to: String) throws {
+        app.buttons["Host: \(from)"].tap()
+        let choice = app.buttons[to]
+        // Tap the row's frame, once it is still: an open menu's row can have no hit point for a while. A menu that keeps being drawn again never gets that far.
+        var spot = CGRect.null
+        try until("the host menu is open and still") {
+            let last = spot
+            spot = choice.exists ? choice.frame : .null
+            return !spot.isEmpty && spot == last
+        }
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: spot.midX, dy: spot.midY)).tap()
+        see(app.buttons["Host: \(to)"])
+    }
+
+    /// A refresh used to draw the open menu again, and could take the tap that chose a host. Refreshing ten times a second makes that likely.
+    func testEveryChoiceOfHostTakesWhileThePageRefreshes() throws {
+        try chief()
+        try pair(host2)
+        title("Nothing needs you")
+        launch(poll: 0.1)
+        app.tabBars.buttons["Chief"].tap()
+        see(app.buttons["Host: studio"])
+        for _ in 0..<5 {
+            try turn("studio", to: "mini")
+            try turn("mini", to: "studio")
+        }
+    }
+
     func testWhatYouWriteStaysWithItsHost() throws {
         try chief()
         try pair(host2)
         app.tabBars.buttons["Chief"].tap()
         func field() -> XCUIElement { app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch }
-        func turn(_ from: String, to: String) { app.buttons["Host: \(from)"].tap(); app.buttons[to].tap(); see(app.buttons["Host: \(to)"]) }
         see(app.buttons["Host: studio"])
         field().tap()
         field().typeText("Only for studio")
-        turn("studio", to: "mini")
+        try turn("studio", to: "mini")
         XCTAssertFalse((field().value as? String ?? "").contains("Only for studio"))
-        turn("mini", to: "studio")
+        try turn("mini", to: "studio")
         XCTAssertTrue((field().value as? String ?? "").contains("Only for studio"))
     }
 

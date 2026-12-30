@@ -59,7 +59,7 @@ enum TelemetryGen {
         "demotion": "desk",
     ]
 
-    static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget", "project"]
+    static let notifyWhyTokens: Set<String> = ["shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget", "project", "silent"]
     static let pingOpenViaTokens: Set<String> = ["banner", "glance", "queue", "inbox", "board"]
     static let defaultAlwaysInterrupt: [String] = ["ci-outage", "forge-outage", "automation-failed"]
     static let awayDefaultInterruptKinds: [String] = ["automation-failed"]

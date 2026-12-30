@@ -1177,7 +1177,7 @@ def project_notifications(ui):
                            env=env, capture_output=True, text=True, timeout=15)
         assert p.returncode == 0, (args, p.stdout, p.stderr)
 
-    def send_ping(key, text, ws=None, kind="agent-stuck"):
+    def send_ping(key, text, ws=None, kind="agent-stuck", interrupt=True):
         box = ui.home / "outbox.jsonl"
         before = box.stat().st_size if box.exists() else 0
         args = ["ping", "--key", key, "--kind", kind]
@@ -1189,6 +1189,13 @@ def project_notifications(ui):
             f.seek(before)
             new = [json.loads(b) for b in f.read().splitlines() if b.strip()]
         assert any(e.get("key") == key for e in new), (key, new)
+        if interrupt:  # what attention.py adds once other work is stuck behind it
+            wait(lambda: any(q["key"] == key for q in ui.state()["inbox"]), what=f"{key} in the inbox")
+            time.sleep(0.3)
+            assert ui.action("lastBanner")["info"] is None, "a question notified before its host said it can't wait"
+            rec = next(e["record"] for e in new if e.get("key") == key)
+            with open(box, "a") as f:
+                f.write(json.dumps({"ts": time.time(), "interrupt": rec, "why": "blocking", "stuck": 2}) + "\n")
         raw_out = str(next(e for e in new if e.get("key") == key).get("text") or "")
         # Core.swift strips the trailing "Options: ..." line before setting UNNotification body / lastBanner.text.
         return re.sub(r"\nOptions:[^\n]*\Z", "", raw_out)

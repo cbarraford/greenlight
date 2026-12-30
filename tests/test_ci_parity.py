@@ -166,6 +166,7 @@ def test_gate_requires_both_jobs():
     gate = job("ci-gate")
     needs = re.search(r"^    needs: \[(.+)\]$", gate, re.M)
     assert needs and {"python-and-lint", "macos-native-ui"} <= set(needs.group(1).split(", "))
+    assert "iphone" in needs.group(1).split(", ")
     assert "continue-on-error" not in WORKFLOW
 
 
@@ -201,6 +202,7 @@ def _gate_env(api_url="", **overrides):
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_REPOSITORY": "cbarraford/greenlight",
+        "IPHONE": "false", "IPHONE_UI": "skipped",
         "GITHUB_RUN_ID": "1001",
         "GITHUB_RUN_NUMBER": "101",
         "GITHUB_REF_NAME": "main",
@@ -340,6 +342,7 @@ def test_changes_filter_skips_a_late_main_push_only_when_newer_runs_scheduled_th
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
     every = {"app": "true", "native": "true", "page": "true", "perf": "true"}
+    every["iphone"] = "false"  # for PRs only
     no_mac = {**every, "app": "false", "native": "false"}
     swift, (floors, settings, multi) = "macos-swift (swift)", NATIVE_SHARDS
     ok = {"changes": "success"}
@@ -493,3 +496,21 @@ def test_setup_py_ci_uv_python_cache_isolation_reuse_and_cleanup(tmp_path):
                                path_override=str(no_flock_bin))
     assert venv_no_flock == tmp_path / "temp/venv/bin"
     assert not (tmp_path / "temp/venv.uv").exists()
+
+
+def test_only_the_chat_shards_wait_longer_for_a_screen():
+    shards = re.split(r"- shard: ", job("iphone").split("    needs:", 1)[0])[1:]
+    longer = {s.split()[0]: m[1] for s in shards if (m := re.search(r"show_secs: (\d+)", s))}
+    assert longer == {"chief": "30", "live": "30"}
+    assert "SHOW_SECS: ${{ matrix.show_secs || 15 }}" in job("iphone") and '--show-secs "$SHOW_SECS"' in job("iphone")
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "skipped", "cancelled", ""])
+def test_required_iphone_matrix_must_pass(result):
+    gate = job("ci-gate")
+    assert "IPHONE_UI: ${{ needs.iphone.result }}" in gate
+    assert "if: needs.changes.outputs.iphone == 'true'" in job("iphone")
+    script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+    env = _gate_env(GITHUB_EVENT_NAME="pull_request", IPHONE="true", IPHONE_UI=result)
+    p = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    assert (p.returncode == 0) is (result == "success"), p.stdout + p.stderr

@@ -64,6 +64,7 @@ DELIVERY_DEFAULTS: dict[str, str] = {
 
 NOTIFY_WHY_TOKENS: frozenset[str] = frozenset({
     "shown", "quiet", "policy_desk", "policy_board", "replaced", "away", "budget", "project",
+    "silent",
 })
 PING_OPEN_VIA_TOKENS: frozenset[str] = frozenset({
     "banner", "glance", "queue", "inbox", "board",

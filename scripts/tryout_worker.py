@@ -84,8 +84,8 @@ WAKE_CHECK_CMD = "pmset -g sched"
 # - test-ui: launches --uitest app windows and calls focus/bringForward/activateApp
 # - bughunt-fuzz, macos-test, macos-snap: launch macOS app windows
 # - screenshots (--screenshots): launches --uitest app windows via uitest.py start
-WINDOWLESS_GATES = frozenset({"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios"})
-INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-webkit"})
+WINDOWLESS_GATES = frozenset({"lint", "test-py", "test-js", "typecheck", "test-webkit", "test-ios", "test-ios-push"})
+INDEPENDENT_WINDOWLESS_MAC_GATES = frozenset({"test-ios", "test-ios-push", "test-webkit"})
 
 
 # ---- Validation & pure policy helpers ----
@@ -1130,6 +1130,7 @@ def execute_worker_job(
     common = {
         "cwd": cwd, "out_dir": out_dir, "tier": tier, "slot_dir": locks,
         "max_slots": max(1, safe_int(job.get("max_slots"), 1)),
+        "heavy_slots": max(0, safe_int(job.get("heavy_slots"))),
         "min_free_gb": safe_float(job.get("min_free_gb"), 5.0) or 5.0,
         "gc_hours": safe_float(job.get("gc_hours"), 24.0) or 24.0,
         "runner_label": runner_label,

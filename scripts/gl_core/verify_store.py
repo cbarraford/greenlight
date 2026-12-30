@@ -26,7 +26,7 @@ _GRADE_LISTS: tuple[str, ...] = (
 )
 _GRADE_COPY_KEYS: tuple[str, ...] = (
     "average", "min_score", "lowest_dim", "computed_verdict",
-    "failed_gates", "below_floor", "missing_dims", "missing_gates",
+    "failed_gates", "infrastructure_gates", "below_floor", "missing_dims", "missing_gates",
     "thresholds", "reason", "required_scenarios", "failed_scenarios",
     "missing_scenarios",
 )
@@ -174,6 +174,8 @@ def verify_triage(
         rec = vs.get(key)
         if not rec or rec.get("verdict") != "uncertain" or rec.get("sha") != sha or rec.get("fs_triage") or rec.get("fs_sent_back"):
             return None
+        if (rec.get("grade") or {}).get("infrastructure_gates"):
+            return None
         rec["fs_triage"] = {"sha": sha, "provable": [u for u in provable if isinstance(u, str) and u.strip()], "ts": int(time.time())}
         gaps = {u for u in rec.get("unproven") or () if isinstance(u, str) and u.strip()}
         if not rec["fs_triage"]["provable"] and gaps <= set(rig_only or ()) and fs_acceptable(rec):
@@ -200,6 +202,8 @@ def verify_answer(
         vs = verifications_fn()
         rec = vs.get(key)
         if not rec or rec.get("sha") != sha or rec.get("verdict") not in ("fail", "uncertain"):
+            return False
+        if (act == "accept" or act == "fix" and rec["verdict"] == "uncertain") and (rec.get("grade") or {}).get("infrastructure_gates"):
             return False
         if act == "accept":
             rec["accepted"] = {"by": by, "ts": int(time.time()), "was": rec["verdict"], "gaps": list(rec.get("unproven") or [])}
