@@ -71,6 +71,12 @@ def test_propcheck_shrinks_integers_strings_lists_and_dicts() -> None:
     assert rep_int.failure.shrink_steps > 0
     assert pc.decode_replay(rep_int.failure.replay_token)["v"] == 10
 
+    # Explicit inputs run before the random ones, on every seed, and shrink like them
+    rep_explicit = pc.check_property("lt10", pc.integers(0, 200), lambda x: x < 10, examples=0, explicit=[3, 150])
+    assert rep_explicit.failure is not None and rep_explicit.failure.example_index == 1
+    assert rep_explicit.failure.minimal == 10
+    assert pc.check_property("ok", pc.booleans(), lambda _: True, examples=4, explicit=[True]).examples_run == 5
+
     # String shrinks to minimal failing substring containing two 'z's
     rep_str = pc.check_property(
         "no_two_z",
@@ -171,6 +177,55 @@ def test_evaluator_lifecycle_and_goal_safety_invariants() -> None:
     reports = prop_suites.check_evaluator_invariants(seed=0, scale="fast")
     for rep in reports:
         assert rep.passed, f"{rep.name} failed: {rep.failure}"
+
+
+def test_every_merge_gate_closes_every_unattended_route_alone() -> None:
+    gen = prop_suites._evaluator_case_gen()
+    assert gen.contains is not None and all(gen.contains(c) for c in prop_suites._merge_gate_cases())  # else no shrinking
+    for opens, closes in prop_suites._MERGE_ROUTES:
+        control = prop_suites._ELIGIBLE | opens
+        for fault in ({}, *prop_suites._GATE_FAULTS, *closes):
+            ws, mr, gl = prop_suites._build_eval_inputs(control | fault)
+            res = evaluator.evaluate(ws, mr, None, gl=gl)
+            merges = (res["step"], res["owner"]) == ("merge", "greenlight")
+            assert merges is (not fault), (opens, fault, res)
+
+
+@pytest.mark.parametrize("scale", ["fast", "deep"])
+@pytest.mark.parametrize("seed", range(fuzz_backend.SMOKE_SEEDS))
+def test_merge_audit_bypass_is_caught_on_every_smoke_seed(monkeypatch: pytest.MonkeyPatch, seed: int, scale: str) -> None:
+    orig = evaluator.audited_merge
+
+    def _failure(fault: Any) -> pc.PropertyFailure:
+        monkeypatch.setattr(evaluator, "audited_merge", fault)
+        rep = prop_suites.check_evaluator_invariants(seed=seed, scale=scale)[0]
+        assert rep.failure is not None, "a merge without its audit passed"
+        return rep.failure
+
+    # Every merge goes ahead, whatever the audit said
+    failure = _failure(lambda _ws, _mr, merge, **_kw: ("greenlight", "merge without audit", merge))
+    assert failure.minimal["audit_ok"] is False and "unsafe merge bypassed gate" in failure.error
+
+    # The audit is asked and passes, but the command isn't pinned to what it read
+    def _unpinned(ws: Any, mr: Any, merge: Any, **kw: Any) -> Any:
+        owner, action, cmd = orig(ws, mr, merge, **kw)
+        return owner, action, merge if owner == "greenlight" else cmd
+
+    assert "not pinned to its audit" in _failure(_unpinned).error
+
+
+@pytest.mark.parametrize("route", range(len(prop_suites._MERGE_ROUTES)))
+def test_a_single_route_skipping_the_audit_is_caught(monkeypatch: pytest.MonkeyPatch, route: int) -> None:
+    control = prop_suites._ELIGIBLE | prop_suites._MERGE_ROUTES[route][0]
+    orig = evaluator.merge_approval
+
+    def _buggy(ws: Any, mr: Any, opts: Any, merge: Any, *, gl: Any) -> Any:
+        if all(gl.cfg[k] == control[k] for k in ("human_approval", "auto_merge", "automerge", "full_send", "approved_by")):
+            return "greenlight", "merge without audit", merge
+        return orig(ws, mr, opts, merge, gl=gl)
+
+    monkeypatch.setattr(evaluator, "merge_approval", _buggy)
+    assert not prop_suites.check_evaluator_invariants(seed=0, scale="fast")[0].passed
 
 
 def test_orchestrator_fullsend_parking_state_machine_invariants() -> None:

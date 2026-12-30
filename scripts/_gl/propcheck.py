@@ -426,11 +426,16 @@ def check_property[T](
     seed: int = 0,
     examples: int = 60,
     max_shrink_steps: int = 200,
+    explicit: Sequence[T] = (),
 ) -> PropertyReport:
-    """Run `examples` seeded inputs against `prop`, shrinking any first failure."""
+    """Run every `explicit` input, then `examples` seeded ones, against `prop`, shrinking any first failure.
+
+    `explicit` is for states random sampling is unlikely to reach. They must lie in `gen`'s domain to shrink.
+    """
     rng = random.Random(seed)
-    for idx in range(examples):
-        sample = gen.sample(rng)
+    total = len(explicit) + examples
+    for idx in range(total):
+        sample = explicit[idx] if idx < len(explicit) else gen.sample(rng)
         err = _eval_prop(prop, sample)
         if err is not None:
             minimal, min_err, shrink_steps = _shrink_value(sample, err, gen, prop, max_shrink_steps)
@@ -451,7 +456,7 @@ def check_property[T](
                     replay_token=token,
                 ),
             )
-    return PropertyReport(name=name, seed=seed, examples_run=examples, passed=True)
+    return PropertyReport(name=name, seed=seed, examples_run=total, passed=True)
 
 
 # ---------------------------------------------------------------------------
