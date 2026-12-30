@@ -28,7 +28,10 @@ from dash_rpc.source import (
     resolve,
 )
 
-_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple[Any, ...], str]] = {}
+_UPSTREAM_SHA_CACHE: dict[str, tuple[str, tuple[Path, ...], tuple[Any, ...], str]] = {}
+_GIT_ENV_NOCACHE = ("GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+_GIT_SYS_CFG_CACHE: dict[tuple[str, str | None, str | None], tuple[Path, ...]] = {}
+_INCLUDE_SECTION_RE = re.compile(r"(?i)\[\s*include(?:if)?\b")
 _LAST_PANE_STATES: tuple[float, dict[str, dict[str, str]]] | None = None
 CFG = ".greenlight.json"
 BRANCH_RE = re.compile(r"\w[\w./-]{0,99}")
@@ -437,26 +440,132 @@ def _git_dirs(ws_path: str) -> tuple[Path, Path] | None:
         return None
 
 
-def _git_refs_stamp(ws_path: str, symref: str = "", dirs: tuple[Path, Path] | None = None) -> tuple[Any, ...]:
+def _git_system_config_paths(ws_path: str) -> tuple[Path, ...]:
+    if os.environ.get("GIT_CONFIG_NOSYSTEM", "").strip().lower() in ("1", "true", "yes", "on"):
+        return ()
+    if "GIT_CONFIG_SYSTEM" in os.environ:
+        val = os.environ["GIT_CONFIG_SYSTEM"]
+        if not val:
+            return ()
+        p = Path(val)
+        return (p if p.is_absolute() else (Path(ws_path) / p),)
+    import shutil  # noqa: PLC0415
+
+    git_bin = shutil.which("git") or "git"
+    ckey = (git_bin, os.environ.get("GIT_CONFIG_SYSTEM"), os.environ.get("GIT_CONFIG_NOSYSTEM"))
+    if (cached := _GIT_SYS_CFG_CACHE.get(ckey)) is not None:
+        return cached
+    try:
+        h = subprocess.run(
+            [git_bin, "var", "GIT_CONFIG_SYSTEM"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (Path("/etc/gitconfig"),)
+    res: tuple[Path, ...] | None = None
+    if h.returncode == 0:
+        lines = [ln.strip() for ln in h.stdout.splitlines() if ln.strip()]
+        if lines and all(os.path.isabs(ln) for ln in lines):
+            res = tuple(Path(ln) for ln in dict.fromkeys(lines))
+    elif h.returncode == 129:  # git < 2.42 lacks `git var GIT_CONFIG_SYSTEM`; cache fallback to avoid per-hit spawns
+        res = (Path("/etc/gitconfig"),)
+    elif h.returncode == 1 and os.environ.get("GIT_CONFIG_NOSYSTEM"):
+        res = ()
+    if res is not None:
+        if len(_GIT_SYS_CFG_CACHE) >= 32:
+            _GIT_SYS_CFG_CACHE.clear()
+        _GIT_SYS_CFG_CACHE[ckey] = res
+        return res
+    return (Path("/etc/gitconfig"),)
+
+
+def _git_config_paths(ws_path: str) -> tuple[Path, ...]:
+    paths: list[Path] = []
+    if "GIT_CONFIG_GLOBAL" in os.environ:
+        if val := os.environ["GIT_CONFIG_GLOBAL"]:
+            p = Path(val)
+            paths.append(p if p.is_absolute() else (Path(ws_path) / p))
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        paths.append((Path(xdg) if xdg else Path.home() / ".config") / "git" / "config")
+        paths.append(Path.home() / ".gitconfig")
+    paths.extend(_git_system_config_paths(ws_path))
+    return tuple(paths)
+
+
+def _stat_stamp_path(p: Path, *, allow_devnull: bool = False) -> tuple[Any, ...] | None:
+    if allow_devnull and str(p) == os.devnull:
+        return (str(p), "devnull")
+    try:
+        st = p.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return (str(p), None)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return (str(p), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _stat_paths(paths: tuple[Path, ...], *, allow_devnull: bool = False) -> tuple[Any, ...] | None:
+    parts: list[Any] = []
+    for p in paths:
+        token = _stat_stamp_path(p, allow_devnull=allow_devnull)
+        if token is None:
+            return None
+        parts.append(token)
+    return tuple(parts)
+
+
+def _git_refs_stamp(
+    ws_path: str,
+    symref: str = "",
+    dirs: tuple[Path, Path] | None = None,
+    extra_paths: tuple[Path, ...] = (),
+) -> tuple[Any, ...]:
+    if any(k in os.environ for k in _GIT_ENV_NOCACHE):
+        return ()
     resolved = dirs if dirs is not None else _git_dirs(ws_path)
     if resolved is None:
         return ()
     gp, common = resolved
     if (common / "reftable").exists():
         return ()
-    targets = [gp / "HEAD", common / "config", gp / "config.worktree", common / "packed-refs"]
-    if symref:
-        targets.append(common / symref)  # must stay last: _cache_upstream_sha compares stamp[:len(pre_stamp)]
-    parts: list[Any] = []
-    for p in targets:
+    head_tok = _stat_stamp_path(gp / "HEAD")
+    if head_tok is None or head_tok[1] is None:
+        return ()
+    repo_part = _stat_paths((common / "config", gp / "config.worktree", common / "packed-refs"))
+    cfg_part = _stat_paths(_git_config_paths(ws_path), allow_devnull=True)
+    extra_part = _stat_paths(extra_paths, allow_devnull=True)  # precedes symref for pre_stamp prefix check
+    sym_part = _stat_paths((common / symref,)) if symref else ()  # must stay last
+    if repo_part is None or cfg_part is None or extra_part is None or sym_part is None:
+        return ()
+    return (head_tok, *repo_part, *cfg_part, *extra_part, *sym_part)
+
+
+def _config_has_includes(ws_path: str, dirs: tuple[Path, Path]) -> bool:
+    gp, common = dirs
+    for p in (common / "config", gp / "config.worktree", *_git_config_paths(ws_path)):
+        if str(p) == os.devnull:
+            continue
         try:
             st = p.stat()
-            parts.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError:
-            parts.append(None)
-    if parts[0] is None:
-        return ()
-    return tuple(parts)
+            return True
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+            return True
+        try:
+            if _INCLUDE_SECTION_RE.search(p.read_text(encoding="utf-8", errors="replace")):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 _UPSTREAM_CACHE_MISS = object()
@@ -464,8 +573,8 @@ _UPSTREAM_CACHE_MISS = object()
 
 def _cached_upstream_sha(ws_path: str, dirs: tuple[Path, Path] | None = None) -> Any:
     if (hit := _UPSTREAM_SHA_CACHE.get(ws_path)) is not None:
-        symref, prev_stamp, prev_sha = hit
-        if prev_stamp and _git_refs_stamp(ws_path, symref, dirs=dirs) == prev_stamp:
+        symref, extra_paths, prev_stamp, prev_sha = hit
+        if prev_stamp and _git_refs_stamp(ws_path, symref, dirs=dirs, extra_paths=extra_paths) == prev_stamp:
             return prev_sha or None
     return _UPSTREAM_CACHE_MISS
 
@@ -476,22 +585,25 @@ def _cache_upstream_sha(
     sha: str | None,
     dirs: tuple[Path, Path] | None = None,
     pre_stamp: tuple[Any, ...] | None = None,
+    extra_paths: tuple[Path, ...] = (),
 ) -> None:
     if symref and not sha:
         _UPSTREAM_SHA_CACHE.pop(ws_path, None)
         return
-    stamp = _git_refs_stamp(ws_path, symref, dirs=dirs)
+    stamp = _git_refs_stamp(ws_path, symref, dirs=dirs, extra_paths=extra_paths)
     if stamp and (pre_stamp is None or (bool(pre_stamp) and stamp[:len(pre_stamp)] == pre_stamp)):
         if len(_UPSTREAM_SHA_CACHE) >= 256:
             _UPSTREAM_SHA_CACHE.clear()
-        _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha or "")
+        _UPSTREAM_SHA_CACHE[ws_path] = (symref, extra_paths, stamp, sha or "")
     else:
         _UPSTREAM_SHA_CACHE.pop(ws_path, None)
 
 
 def _git_upstream_sha(ws_path: str) -> str | None:
-    if (cached := _cached_upstream_sha(ws_path)) is not _UPSTREAM_CACHE_MISS:
+    dirs = _git_dirs(ws_path)
+    if (cached := _cached_upstream_sha(ws_path, dirs=dirs)) is not _UPSTREAM_CACHE_MISS:
         return cached
+    pre_stamp = _git_refs_stamp(ws_path, "", dirs=dirs) if dirs is not None else ()
     try:
         h = subprocess.run(
             ["git", "-C", ws_path, "rev-parse", "@{u}", "--symbolic-full-name", "@{u}"],
@@ -504,8 +616,8 @@ def _git_upstream_sha(ws_path: str) -> str | None:
         symref = lines[1].strip() if len(lines) > 1 and lines[1].strip().startswith("refs/") else ""
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if sha and symref:
-        _cache_upstream_sha(ws_path, symref, sha)
+    if sha and symref and dirs is not None and not _config_has_includes(ws_path, dirs):
+        _cache_upstream_sha(ws_path, symref, sha, dirs=dirs, pre_stamp=pre_stamp)
     else:
         _UPSTREAM_SHA_CACHE.pop(ws_path, None)
     return sha
@@ -522,30 +634,80 @@ def _git_head_branch(git_dir: Path) -> tuple[bool, str | None]:
     return True, (head[5:] if head.startswith("ref: refs/heads/") else None)
 
 
-def _has_per_worktree_git_config(sample_ws: str) -> bool:
-    if "GIT_CONFIG" in os.environ:
-        return True
+def _resolve_include_path(raw_val: str, origin_path: Path) -> Path | None:
+    if not raw_val:
+        return None
+    if raw_val.startswith("~") and "/" in raw_val:
+        return Path(os.path.expanduser(raw_val))
+    inc = Path(raw_val)
+    return inc if inc.is_absolute() else (origin_path.parent / inc)
+
+
+def _parse_config_extra_paths(raw: bytes, sample_ws: str, base: set[str]) -> tuple[Path, ...] | None:
+    parts = raw.split(b"\x00")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    if len(parts) % 2 != 0:
+        return None
+    extra: list[Path] = []
+    for i in range(0, len(parts), 2):
+        origin = parts[i].decode("utf-8", "surrogateescape")
+        if not origin.startswith("file:"):
+            return None
+        key_b, sep, val_b = parts[i + 1].partition(b"\n")
+        key = key_b.decode("utf-8", "surrogateescape")
+        if key.startswith("includeif.") and key.endswith(".path"):
+            return None
+        orig_p = Path(origin[5:])
+        if not orig_p.is_absolute():
+            orig_p = Path(sample_ws) / orig_p
+        if os.path.normpath(orig_p) not in base:
+            extra.append(orig_p)
+        if key == "include.path":
+            raw_val = val_b.decode("utf-8", "surrogateescape")
+            if not sep or raw_val.startswith("%(prefix)/"):
+                return None
+            inc_p = _resolve_include_path(raw_val, orig_p)
+            if inc_p is not None and os.path.normpath(inc_p) not in base:
+                extra.append(inc_p)
+    return tuple(dict.fromkeys(extra))
+
+
+def _repo_config_extra_paths(sample_ws: str, dirs: tuple[Path, Path]) -> tuple[Path, ...] | None:
+    if any(k in os.environ for k in _GIT_ENV_NOCACHE) or any(
+        (v := os.environ.get(k)) and not Path(v).is_absolute()
+        for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM")
+    ):
+        return None
     try:
         h = subprocess.run(
-            ["git", "-C", sample_ws, "config", "-z", "--includes", "--name-only", "--list"],
+            ["git", "-C", sample_ws, "config", "-z", "--show-origin", "--includes", "--list"],
             capture_output=True,
             timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return True
+        return None
     if h.returncode != 0:
-        return True
-    for raw_key in h.stdout.split(b"\x00"):
-        if not raw_key:
-            continue
-        key = raw_key.decode("utf-8", "surrogateescape")
-        if key.startswith("includeif.") and key.endswith(".path"):
-            return True
-    return False
+        return None
+    gp, common = dirs
+    base = {os.path.normpath(p) for p in (common / "config", gp / "config.worktree", *_git_config_paths(sample_ws))}
+    return _parse_config_extra_paths(h.stdout, sample_ws, base)
 
 
-def _repo_upstreams(sample_ws: str) -> tuple[dict[str, str], dict[str, str]] | None:
-    if _has_per_worktree_git_config(sample_ws):
+def _repo_upstreams(
+    sample_ws: str,
+    dirs: tuple[Path, Path] | None = None,
+) -> tuple[dict[str, str], dict[str, str], tuple[Path, ...], tuple[Any, ...]] | None:
+    resolved = dirs if dirs is not None else _git_dirs(sample_ws)
+    if resolved is None:
+        return None
+    extra_paths = _repo_config_extra_paths(sample_ws, resolved)
+    if extra_paths is None:
+        return None
+    pre_extra = _stat_paths(extra_paths, allow_devnull=True)
+    if pre_extra is None:
+        return None
+    if extra_paths and _repo_config_extra_paths(sample_ws, resolved) != extra_paths:
         return None
     try:
         h = subprocess.run(
@@ -571,18 +733,18 @@ def _repo_upstreams(sample_ws: str) -> tuple[dict[str, str], dict[str, str]] | N
             oids[ref] = oid
         if ref.startswith("refs/heads/") and up:
             upstreams[ref] = up
-    return oids, upstreams
+    return oids, upstreams, extra_paths, pre_extra
 
 
 def _apply_repo_upstreams(
     entries: list[tuple[dict[str, Any], str, str, tuple[Path, Path], tuple[Any, ...]]],
     fallback: list[tuple[dict[str, Any], str]],
 ) -> None:
-    res = _repo_upstreams(entries[0][1]) if len(entries) >= 2 else None
+    res = _repo_upstreams(entries[0][1], entries[0][3]) if len(entries) >= 2 else None
     if res is None:
         fallback.extend((item, ws_path) for item, ws_path, _, _, _ in entries)
         return
-    oids, upstreams = res
+    oids, upstreams, extra_paths, pre_extra = res
     for item, ws_path, head_ref, dirs, pre_stamp in entries:
         symref = upstreams.get(head_ref, "")
         if symref and symref not in oids and not symref.startswith(("refs/heads/", "refs/remotes/")):
@@ -590,7 +752,14 @@ def _apply_repo_upstreams(
             continue
         sha = oids.get(symref) if symref else None
         item["pushed"] = sha
-        _cache_upstream_sha(ws_path, symref, sha, dirs=dirs, pre_stamp=pre_stamp)
+        _cache_upstream_sha(
+            ws_path,
+            symref,
+            sha,
+            dirs=dirs,
+            pre_stamp=pre_stamp + pre_extra if pre_stamp else (),
+            extra_paths=extra_paths,
+        )
 
 
 def _populate_pushed_shas(pending: list[tuple[dict[str, Any], str]], *, source: DashDataSource | None = None) -> None:

@@ -6,6 +6,8 @@ manager's folder (`npm i -g @openai/codex` under nvm) on PATH.
 ensure_path() appends those folders to os.environ's PATH, so every subprocess finds them; find() resolves one tool to
 an absolute path, config.json's "bins" ({"wt": "/path/to/wt"}) first.
 """
+from __future__ import annotations
+
 import glob
 import json
 import os

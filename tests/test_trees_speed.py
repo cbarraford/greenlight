@@ -672,7 +672,7 @@ def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.Mon
         assert f2["pushed"] == sha_w
 
     trees_mod._UPSTREAM_SHA_CACHE.clear()
-    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/custom/w1"})) as mock_ru2:
+    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/custom/w1"}, (), ())) as mock_ru2:
         c1, c2 = {}, {}
         trees_mod._populate_pushed_shas([(c1, str(wt_w1)), (c2, str(repo_w))])
         mock_ru2.assert_called_once()
@@ -681,7 +681,7 @@ def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.Mon
 
     # 5b. Mid-scan mutation (first-push race where symref exists with sha=None, or HEAD switch mid-read) must not poison cache
     trees_mod._UPSTREAM_SHA_CACHE.clear()
-    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/remotes/origin/w1"})):
+    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/remotes/origin/w1"}, (), ())):
         r1, r2 = {}, {}
         trees_mod._populate_pushed_shas([(r1, str(wt_w1)), (r2, str(repo_w))])
         assert r1["pushed"] is None
@@ -690,8 +690,8 @@ def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.Mon
     trees_mod._UPSTREAM_SHA_CACHE.clear()
     orig_ru = trees_mod._repo_upstreams
 
-    def switch_head_mid_read(sample_ws: str) -> tuple[dict[str, str], dict[str, str]] | None:
-        res = orig_ru(sample_ws)
+    def switch_head_mid_read(sample_ws: str, dirs: tuple[Path, Path] | None = None) -> tuple[dict[str, str], dict[str, str], tuple[Path, ...], tuple[object, ...]] | None:
+        res = orig_ru(sample_ws, dirs)
         subprocess.run(["git", "-C", str(wt_w1), "checkout", "-q", "-b", "w1-switched"], check=True)
         return res
 
@@ -721,3 +721,318 @@ def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.Mon
         rt1b, rt2b = {}, {}
         trees_mod._populate_pushed_shas([(rt1b, str(repo_rt)), (rt2b, str(wt_rt))])
         assert rt2b["pushed"] == sha_rt2
+
+
+def test_bins_and_doctor_import_path_python39_compat(tmp_path: Path) -> None:
+    """scripts/bins.py is imported by diag.py/update.py/hook_setup.py/greenlight.py before Python 3.12 enforcement."""
+    import ast
+    import glob as _glob
+
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    for name in ("bins.py", "diag.py", "update.py", "hook_setup.py"):
+        src = (scripts_dir / name).read_text(encoding="utf-8")
+        # Python 3.9 grammar check in stdlib (catches match/case, except*, type aliases, etc.).
+        tree = ast.parse(src, filename=name, feature_version=(3, 9))
+        has_future_annotations = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "__future__"
+            and any(alias.name == "annotations" for alias in node.names)
+            for node in tree.body
+        )
+        # Runtime isinstance/issubclass(..., A | B) fails on Python 3.9 even with future annotations (strict on bins.py).
+        if name == "bins.py":
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in ("isinstance", "issubclass")
+                    and len(node.args) >= 2
+                ):
+                    for sub in ast.walk(node.args[1]):
+                        assert not (isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)), (
+                            f"{name}:{getattr(sub, 'lineno', '?')} uses PEP 604 '|' inside {node.func.id}()"
+                        )
+        if not has_future_annotations:
+            # Without future annotations, PEP 604 `X | Y` in module/class AnnAssign or any function signature crashes at import on 3.9.
+            def _collect_eval_anns(body: list[ast.stmt], *, in_scope: bool) -> list[ast.AST]:
+                anns: list[ast.AST] = []
+                for stmt in body:
+                    if in_scope and isinstance(stmt, ast.AnnAssign):
+                        anns.append(stmt.annotation)
+                    elif isinstance(stmt, ast.ClassDef):
+                        anns.extend(_collect_eval_anns(stmt.body, in_scope=True))
+                    elif isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+                        if stmt.returns is not None:
+                            anns.append(stmt.returns)
+                        anns.extend(
+                            arg.annotation
+                            for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs, stmt.args.vararg, stmt.args.kwarg)
+                            if arg is not None and arg.annotation is not None
+                        )
+                        anns.extend(_collect_eval_anns(stmt.body, in_scope=False))
+                    else:
+                        for attr in ("body", "orelse", "finalbody"):
+                            sub_body = getattr(stmt, attr, None)
+                            if isinstance(sub_body, list):
+                                anns.extend(_collect_eval_anns(sub_body, in_scope=in_scope))
+                        for handler in getattr(stmt, "handlers", ()):
+                            anns.extend(_collect_eval_anns(handler.body, in_scope=in_scope))
+                return anns
+
+            for ann in _collect_eval_anns(tree.body, in_scope=True):
+                for sub in ast.walk(ann):
+                    assert not (isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)), (
+                        f"{name}:{getattr(sub, 'lineno', '?')} uses PEP 604 '|' annotation without from __future__ import annotations"
+                    )
+
+    # Also exercise the real Python 3.9 interpreter when installed (e.g. uv python or macOS system python3.9).
+    py39 = shutil.which("python3.9")
+    if not py39:
+        uv_matches = sorted(_glob.glob(os.path.expanduser("~/.local/share/uv/python/cpython-3.9*/bin/python3.9")))
+        py39 = uv_matches[-1] if uv_matches else None
+    if py39:
+        gl = tmp_path / "gl39"
+        gl.mkdir()
+        (gl / "config.json").write_text(json.dumps({"bins": {"tmux": "/opt/bin/tmux"}}))
+        env = {**os.environ, "GREENLIGHT_HOME": str(gl)}
+
+        # bins.py imports and runs cleanly on Python 3.9
+        r_bins = subprocess.run(
+            [py39, "-c", f"import sys; sys.path.insert(0, {str(scripts_dir)!r}); import bins; assert bins.configured('tmux') == '/opt/bin/tmux'"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        assert r_bins.returncode == 0, r_bins.stderr
+
+        # diag.py doctor --quick reports python ok:false (rc=1, clean stderr) rather than crashing with TypeError
+        r_doc = subprocess.run(
+            [py39, str(scripts_dir / "diag.py"), "doctor", "--quick"],
+            capture_output=True, text=True, env=env, timeout=20,
+        )
+        assert r_doc.returncode == 1 and "Traceback" not in r_doc.stderr, r_doc.stderr
+        doc = json.loads(r_doc.stdout)
+        py_chk = next((c for c in doc.get("checks", []) if c.get("check") == "python"), None)
+        assert py_chk is not None and py_chk.get("ok") is False, doc
+
+        # update.py --help and hook_setup.py --help exit 0; greenlight.py --help prints Python 3.12 message
+        for helper in ("update.py", "hook_setup.py"):
+            r_help = subprocess.run([py39, str(scripts_dir / helper), "--help"], capture_output=True, text=True, env=env, timeout=15)
+            assert r_help.returncode == 0, f"{helper}: {r_help.stderr}"
+        r_gl = subprocess.run([py39, str(scripts_dir / "greenlight.py"), "--help"], capture_output=True, text=True, env=env, timeout=15)
+        assert r_gl.returncode != 0
+        assert "needs Python 3.12" in (r_gl.stderr + r_gl.stdout)
+        assert "TypeError" not in (r_gl.stderr + r_gl.stdout)
+
+
+def test_upstream_cache_invalidates_on_included_and_global_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Negative-cached 'no upstream' must invalidate when include.path or global/system git config sets branch.<name>.remote/merge."""
+    from dash_rpc import trees as trees_mod
+
+    root = tmp_path.resolve()
+    global_cfg = root / "global.gitconfig"
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    trees_mod._UPSTREAM_SHA_CACHE.clear()
+    trees_mod._GIT_SYS_CFG_CACHE.clear()
+
+    _remote, main_repo, head_sha = _init_repo_with_remote(root, "inc")
+    wt1 = root / "inc-wt1"
+    wt2 = root / "inc-wt2"
+    wt3 = root / "inc-wt3"
+    for wt, br in ((wt1, "b-inc"), (wt2, "b-rel"), (wt3, "b-glob")):
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-q", "-b", br, str(wt)], check=True)
+        # Push to remote WITHOUT -u so no upstream is configured yet.
+        subprocess.run(["git", "-C", str(wt), "push", "-q", "origin", br], check=True)
+        subprocess.run(["git", "-C", str(wt), "fetch", "-q", "origin"], check=True)
+
+    # Declare absolute (existing empty) and relative (initially missing) include.path files in .git/config.
+    abs_inc = root / "extra.gitconfig"
+    abs_inc.write_text("# initially empty\n")
+    rel_inc = main_repo / ".git" / "nested.gitconfig"
+    with (main_repo / ".git" / "config").open("a") as fh:
+        fh.write(f"\n[include]\n\tpath = {abs_inc}\n\tpath = nested.gitconfig\n")
+
+    # Cold run: all 3 branches have no upstream (batched and negatively cached with include/global config paths in stamp).
+    i1, i2, i3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(i1, str(wt1)), (i2, str(wt2)), (i3, str(wt3))])
+    assert i1["pushed"] is None and i2["pushed"] is None and i3["pushed"] is None
+
+    # Warm run with no changes serves from cache with zero git calls.
+    with mock.patch.object(subprocess, "run", side_effect=AssertionError("expected cache hit")):
+        w1, w2, w3 = {}, {}, {}
+        trees_mod._populate_pushed_shas([(w1, str(wt1)), (w2, str(wt2)), (w3, str(wt3))])
+        assert w1["pushed"] is None and w2["pushed"] is None and w3["pushed"] is None
+
+    # 1. Edit existing include.path file to configure b-inc's upstream -> invalidates immediately.
+    abs_inc.write_text('[branch "b-inc"]\n\tremote = origin\n\tmerge = refs/heads/b-inc\n')
+    a1, a2, a3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(a1, str(wt1)), (a2, str(wt2)), (a3, str(wt3))])
+    assert a1["pushed"] == head_sha
+    assert a2["pushed"] is None
+    assert a3["pushed"] is None
+
+    # 2. Create previously-missing relative include.path file (with nested include) -> invalidates immediately.
+    leaf_inc = root / "leaf.gitconfig"
+    rel_inc.write_text(f"[include]\n\tpath = {leaf_inc}\n")
+    b1, b2, b3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(b1, str(wt1)), (b2, str(wt2)), (b3, str(wt3))])
+    assert b2["pushed"] is None
+    leaf_inc.write_text('[branch "b-rel"]\n\tremote = origin\n\tmerge = refs/heads/b-rel\n')
+    c1, c2, c3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(c1, str(wt1)), (c2, str(wt2)), (c3, str(wt3))])
+    assert c1["pushed"] == head_sha
+    assert c2["pushed"] == head_sha
+    assert c3["pushed"] is None
+
+    # 3. Single-worktree push (falls back to _git_upstream_sha) must not cache without includes and go stale on include edit.
+    (wt1 / "f.txt").write_text("push-1\n")
+    subprocess.run(["git", "-C", str(wt1), "commit", "-q", "-am", "p1"], check=True)
+    subprocess.run(["git", "-C", str(wt1), "push", "-q"], check=True)
+    sha_p1 = subprocess.run(["git", "-C", str(wt1), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    p1, p2, p3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(p1, str(wt1)), (p2, str(wt2)), (p3, str(wt3))])
+    assert p1["pushed"] == sha_p1
+    # Repoint b-inc's upstream in the included file to main -> wt1 must reflect the new upstream immediately.
+    abs_inc.write_text('[branch "b-inc"]\n\tremote = origin\n\tmerge = refs/heads/main\n')
+    p1b, p2b, p3b = {}, {}, {}
+    trees_mod._populate_pushed_shas([(p1b, str(wt1)), (p2b, str(wt2)), (p3b, str(wt3))])
+    assert p1b["pushed"] == head_sha
+
+    # 4. Create/update global git config to configure b-glob's upstream -> invalidates immediately.
+    global_cfg.write_text('[branch "b-glob"]\n\tremote = origin\n\tmerge = refs/heads/b-glob\n')
+    d1, d2, d3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(d1, str(wt1)), (d2, str(wt2)), (d3, str(wt3))])
+    assert d1["pushed"] == head_sha
+    assert d2["pushed"] == head_sha
+    assert d3["pushed"] == head_sha
+
+    # 5. GIT_CONFIG_PARAMETERS disables cache cleanly rather than serving stale entries.
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'branch.b-glob.remote=nonexistent'")
+    e3: dict[str, object] = {}
+    trees_mod._populate_pushed_shas([(e3, str(wt3))])
+    assert e3["pushed"] is None
+
+
+def test_upstream_cache_default_global_xdg_system_prefix_and_include_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover default ~/.gitconfig, $XDG_CONFIG_HOME/git/config, GIT_CONFIG_SYSTEM, %(prefix)/, and include-discovery race."""
+    from dash_rpc import trees as trees_mod
+
+    root = tmp_path.resolve()
+    fake_home = root / "home"
+    fake_xdg = root / "xdg"
+    fake_home.mkdir()
+    fake_xdg.mkdir()
+    sys_cfg = root / "system.gitconfig"
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_xdg))
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(sys_cfg))
+    trees_mod._UPSTREAM_SHA_CACHE.clear()
+    trees_mod._GIT_SYS_CFG_CACHE.clear()
+
+    _remote, main_repo, head_sha = _init_repo_with_remote(root, "defcfg")
+    wt_home, wt_xdg, wt_sys = root / "wt-home", root / "wt-xdg", root / "wt-sys"
+    for wt, br in ((wt_home, "b-home"), (wt_xdg, "b-xdg"), (wt_sys, "b-sys")):
+        subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-q", "-b", br, str(wt)], check=True)
+        subprocess.run(["git", "-C", str(wt), "push", "-q", "origin", br], check=True)
+        subprocess.run(["git", "-C", str(wt), "fetch", "-q", "origin"], check=True)
+
+    # Cold run: all 3 negatively cached; default ~/.gitconfig, XDG config, and GIT_CONFIG_SYSTEM are stamped.
+    h1, x1, s1 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(h1, str(wt_home)), (x1, str(wt_xdg)), (s1, str(wt_sys))])
+    assert h1["pushed"] is None and x1["pushed"] is None and s1["pushed"] is None
+
+    # 1. Default ~/.gitconfig creation invalidates cache.
+    (fake_home / ".gitconfig").write_text('[branch "b-home"]\n\tremote = origin\n\tmerge = refs/heads/b-home\n')
+    h2, x2, s2 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(h2, str(wt_home)), (x2, str(wt_xdg)), (s2, str(wt_sys))])
+    assert h2["pushed"] == head_sha and x2["pushed"] is None and s2["pushed"] is None
+
+    # 2. Default $XDG_CONFIG_HOME/git/config creation invalidates cache.
+    (fake_xdg / "git").mkdir(parents=True)
+    (fake_xdg / "git" / "config").write_text('[branch "b-xdg"]\n\tremote = origin\n\tmerge = refs/heads/b-xdg\n')
+    h3, x3, s3 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(h3, str(wt_home)), (x3, str(wt_xdg)), (s3, str(wt_sys))])
+    assert h3["pushed"] == head_sha and x3["pushed"] == head_sha and s3["pushed"] is None
+
+    # 3. GIT_CONFIG_SYSTEM creation invalidates cache.
+    sys_cfg.write_text('[branch "b-sys"]\n\tremote = origin\n\tmerge = refs/heads/b-sys\n')
+    h4, x4, s4 = {}, {}, {}
+    trees_mod._populate_pushed_shas([(h4, str(wt_home)), (x4, str(wt_xdg)), (s4, str(wt_sys))])
+    assert h4["pushed"] == head_sha and x4["pushed"] == head_sha and s4["pushed"] == head_sha
+
+    # 4. %(prefix)/ include.path fails closed (returns None from _parse_config_extra_paths) rather than watching wrong path.
+    raw_prefix = b"file:.git/config\x00include.path\n%(prefix)/etc/missing.cfg\x00"
+    assert trees_mod._parse_config_extra_paths(raw_prefix, str(main_repo), set()) is None
+
+    # 5. Discovery-to-stat race: included file A mutates to add nested include B between discovery and _stat_paths -> no stale cache.
+    inc_a = root / "race-a.cfg"
+    inc_b = root / "race-b.cfg"
+    inc_a.write_text("# empty\n")
+    with (main_repo / ".git" / "config").open("a") as fh:
+        fh.write(f"\n[include]\n\tpath = {inc_a}\n")
+    trees_mod._UPSTREAM_SHA_CACHE.clear()
+    orig_stat_paths = trees_mod._stat_paths
+    mutated = False
+
+    def mutate_before_stat(paths: tuple[Path, ...], *, allow_devnull: bool = False) -> tuple[object, ...] | None:
+        nonlocal mutated
+        if not mutated and inc_a in paths:
+            mutated = True
+            inc_a.write_text(f"[include]\n\tpath = {inc_b}\n")
+        return orig_stat_paths(paths, allow_devnull=allow_devnull)
+
+    with mock.patch.object(trees_mod, "_stat_paths", side_effect=mutate_before_stat):
+        res = trees_mod._repo_upstreams(str(wt_home))
+    assert mutated and res is None
+
+    # 6. `git var GIT_CONFIG_SYSTEM` discovery caches both rc=0 and older-git rc=129 (no per-hit spawns), not timeouts.
+    monkeypatch.delenv("GIT_CONFIG_SYSTEM", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+    trees_mod._GIT_SYS_CFG_CACHE.clear()
+    calls = 0
+
+    def fake_var_ok(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 0, "/opt/homebrew/etc/gitconfig\n", "")
+
+    with mock.patch.object(subprocess, "run", side_effect=fake_var_ok):
+        assert trees_mod._git_system_config_paths(str(main_repo)) == (Path("/opt/homebrew/etc/gitconfig"),)
+        assert trees_mod._git_system_config_paths(str(main_repo)) == (Path("/opt/homebrew/etc/gitconfig"),)
+    assert calls == 1
+
+    trees_mod._GIT_SYS_CFG_CACHE.clear()
+    calls = 0
+
+    def fake_var_129(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(cmd, 129, "", "usage: git var (-l | <variable>)\n")
+
+    with mock.patch.object(subprocess, "run", side_effect=fake_var_129):
+        assert trees_mod._git_system_config_paths(str(main_repo)) == (Path("/etc/gitconfig"),)
+        assert trees_mod._git_system_config_paths(str(main_repo)) == (Path("/etc/gitconfig"),)
+    assert calls == 1
+
+    trees_mod._GIT_SYS_CFG_CACHE.clear()
+    calls = 0
+
+    def fake_var_timeout(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+
+    with mock.patch.object(subprocess, "run", side_effect=fake_var_timeout):
+        assert trees_mod._git_system_config_paths(str(main_repo)) == (Path("/etc/gitconfig"),)
+        assert trees_mod._git_system_config_paths(str(main_repo)) == (Path("/etc/gitconfig"),)
+    assert calls == 2
