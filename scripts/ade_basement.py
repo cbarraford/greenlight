@@ -944,10 +944,7 @@ def _scan_repo_paths(cwds):
         seen_roots = set(roots) | {os.path.realpath(r) for r in roots} | {
             info["repoId"] for _, infos in listings for info in infos.values() if info.get("repoId")
         }
-        extra = dict.fromkeys(
-            r for info in cwd_infos.values()
-            if (r := info.get("repoId")) and r not in seen_roots and os.path.realpath(r) not in seen_roots
-        )
+        extra = dict.fromkeys(r for info in cwd_infos.values() if (r := info.get("repoId")) and r not in seen_roots)
         if extra:
             listings.extend(_map_bounded(_display_listing, extra))
     paths = list(dict.fromkeys(p for group, _ in listings for p in group))

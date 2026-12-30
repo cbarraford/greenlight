@@ -1211,10 +1211,16 @@ def test_batch_session_subscriptions_fallback_and_edge_cases(gl_home, tmp_path, 
         ], check=True, capture_output=True)
 
         # Live batch succeeds in one call, resists all multiline/Unicode/CR spoofing, and honors -r CODEX_HOME
-        res = ab._batch_session_subscriptions([
-            ("mc-11111111", "claude"), ("mc-11111111", "codex"),
-            ("mc-22222222", "codex"), ("mc-33333333", "claude"), ("mc-44444444", "claude"),
-        ])
+        with (
+            mock.patch.object(ab, "tmux", wraps=ab.tmux) as m_tmux,
+            mock.patch.object(ab, "session_subscription", wraps=ab.session_subscription) as m_sub,
+        ):
+            res = ab._batch_session_subscriptions([
+                ("mc-11111111", "claude"), ("mc-11111111", "codex"),
+                ("mc-22222222", "codex"), ("mc-33333333", "claude"), ("mc-44444444", "claude"),
+            ])
+        assert m_tmux.call_count == 1
+        m_sub.assert_not_called()
         assert res == {
             ("mc-11111111", "claude"): "work",
             ("mc-11111111", "codex"): None,
