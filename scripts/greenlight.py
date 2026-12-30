@@ -56,7 +56,7 @@ import uuid
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bins  # noqa: E402
@@ -74,7 +74,10 @@ from gl_core import (  # noqa: E402
     verify_store as _verify_store,
 )
 
-_SELF = sys.modules[__name__]
+if TYPE_CHECKING:
+    import greenlight as _SELF  # mypy checks this module against each capability Protocol it's passed as
+else:
+    _SELF = sys.modules[__name__]
 
 _LAZY_MODS = frozenset({"decide", "autonomy", "decisions", "lifestage", "trust", "stacks"})
 
@@ -4366,7 +4369,7 @@ def _apply_late_auto_block(q, rid, saved, decisions_mod):
     return q | {"auto": None}, False
 
 
-def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None, prop=None):
+def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta=None, prop=None, ask=False):
     """Record and deliver asks.compose's question, or the answer it gives itself. An answer that is the caller's own option comes
     back as {"auto": option}, for the caller to act on; any other is carried out by asks.run_answers. Never one for a kind its
     record holds back (_outcome_held): that's asked."""
@@ -4408,7 +4411,7 @@ def _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, *, meta
         _log_full_send_call(_full_send_of(decision_ws), {"choice": act["label"]}, resolved_kind, a["id"])
         if act["id"].startswith("o"):
             return {"auto": act["label"], "id": a["id"]}
-    else:
+    elif q.get("full_send") is not False or not _already_sent(rid, ev, ask):  # outside Full send: as _deliver sends it
         outbox({"record": rid} | ev)
     if key:
         pinged(pinged() | {key: int(time.time())})
@@ -4506,15 +4509,21 @@ def _answer_for_you(ev, prop, fs, slug, kind, decision_ws):
     return {"auto": prop["choice"], "id": a["id"]}
 
 
+def _already_sent(rid, ev, ask):
+    """Whether the app was just sent this record as it stands (a crash after that left only its key missing, or it's asked again
+    unchanged). Under another kind or deadline the app has to hear it."""
+    key = ev.get("key")
+    last: dict = {} if ask or not key or key.startswith("@") else next(
+        (e for e in reversed(outbox_events()) if e.get("record") == rid and e.get("key") == key and ("text" in e or "reopen" in e)), {})
+    return last.get("ts", 0) > time.time() - FLAP and all(last.get(f) == ev.get(f) for f in ("text", "kind", "ping_kind", "deadline"))
+
+
 def _deliver(ev, decision_ws, kind, prop, ask, *, meta=None, infer_ws=True):
     """Record the question and send it to the app."""
     key, text = ev.get("key"), ev["text"]
     # Undo must be able to link the user's eventual answer before the app sees this re-ask.
     rid = _mod("decisions").asked(text, "ping", key, decision_ws, kind, proposal=prop, infer_ws=infer_ws, extra=meta)
-    # a crash after this exact decision was already delivered: only its key is missing
-    sent = not ask and key and not key.startswith("@") and any(
-        e.get("record") == rid and e.get("key") == key and e.get("text") == text and e.get("ts", 0) > time.time() - FLAP for e in outbox_events())
-    if not sent:
+    if not _already_sent(rid, ev, ask):
         outbox({"record": rid} | ev)
     if key:
         pinged(pinged() | {key: int(time.time())})
@@ -4661,7 +4670,7 @@ def _ping_dedupe_and_send(ev, q, prop, auto_failed, dedupe, text, key, display_w
             | ({"repeat": match["repeat"]} if match and match["repeat"] else {})
             | ({"deadline": deadline} if deadline else {})) or None
     if q:  # no tier-1 answer for the caller's own options: the question asks.py wrote (or its plain one)
-        res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta, prop=prop)
+        res = _send_composed(q, key, display_ws, decision_ws, kind, delivery_meta, meta=meta, prop=prop, ask=ask)
     else:
         if prop and prop["tier"] == 2:
             ev["suggest"] = {f: prop[f] for f in ("choice", "index", "prob", "count", "agree")}
