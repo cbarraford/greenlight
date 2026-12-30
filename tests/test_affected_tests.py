@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -427,10 +428,10 @@ def test_ast_cache_hit_invalidation_and_corrupt_recovery(sample_repo: Path) -> N
         sel3 = affected_tests.select_affected_tests(sample_repo, changed=["scripts/a.py"], use_cache=True)
         assert "tests/test_orphan_named.py" in sel3.tests
 
-        # Malformed list element (unhashable dict) matching file mtime/size is reparsed instead of crashing
-        st = (sample_repo / "scripts/b.py").stat()
+        # Malformed list element (unhashable dict) matching file digest is reparsed instead of crashing
+        digest = hashlib.blake2b((sample_repo / "scripts/b.py").read_bytes(), digest_size=16).hexdigest()
         cpath.write_text(
-            json.dumps({"v": affected_tests.CACHE_VERSION, "files": {"scripts/b.py": [st.st_mtime_ns, st.st_size, [{}], [{}], []]}}),
+            json.dumps({"v": affected_tests.CACHE_VERSION, "files": {"scripts/b.py": [digest, [{}], [{}], []]}}),
             encoding="utf-8",
         )
         sel_bad_elem = affected_tests.select_affected_tests(sample_repo, changed=["scripts/a.py"], use_cache=True)
@@ -462,6 +463,70 @@ def test_ast_cache_hit_invalidation_and_corrupt_recovery(sample_repo: Path) -> N
             check=False,
         )
         assert probe.returncode == 0
+    finally:
+        with contextlib.suppress(OSError):
+            cpath.unlink()
+
+
+def test_ast_cache_same_size_preserved_mtime_and_unwritable_tempdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    repo = tmp_path / "warm_repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _write(
+        repo,
+        "tests/conftest.py",
+        "import pathlib, sys\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'scripts'))\n",
+    )
+    _write(repo, "scripts/leaf.py", "VALUE = 1\n")
+    _write(repo, "scripts/leef.py", "VALUE = 1\n")
+    consumer = _write(repo, "tests/test_consumer.py", "import leef\ndef test_v():\n    assert leef.VALUE == 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "init")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    cpath = affected_tests._cache_path(repo)
+    with contextlib.suppress(OSError):
+        cpath.unlink()
+    try:
+        # Warm cache while test_consumer imports leef (not leaf)
+        warm0 = affected_tests.select_affected_tests(repo, changed=["scripts/leaf.py"], use_cache=True)
+        assert warm0.tests == {} and cpath.is_file()
+
+        # Same-size replacement preserving exact mtime/atime, then commit as main
+        st_before = consumer.stat()
+        consumer.write_text("import leaf\ndef test_v():\n    assert leaf.VALUE == 1\n", encoding="utf-8")
+        os.utime(consumer, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+        st_after = consumer.stat()
+        assert st_after.st_size == st_before.st_size and st_after.st_mtime_ns == st_before.st_mtime_ns
+        _git(repo, "add", "tests/test_consumer.py")
+        _git(repo, "commit", "-qm", "switch to leaf")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        # Now change only scripts/leaf.py so test_consumer fails on the assertion
+        _write(repo, "scripts/leaf.py", "VALUE = 2\n")
+        warm = affected_tests.select_affected_tests(repo, use_cache=True)
+        cold = affected_tests.select_affected_tests(repo, use_cache=False)
+        assert warm.tests == cold.tests
+        assert list(warm.tests) == ["tests/test_consumer.py"]
+
+        # Real run_py_tests --affected with the warm cache must run and fail test_consumer.py's assertion
+        monkeypatch.setattr(run_py_tests, "ROOT", repo)
+        monkeypatch.setenv(run_py_tests.LOCK_ENV, "held")
+        assert run_py_tests.main(["--affected", "--jobs", "1", "--tests-dir", str(repo / "tests")]) == 1
+        cap = capsys.readouterr()
+        combined = cap.out + cap.err
+        assert "AssertionError" in combined or "assert 2 == 1" in combined
+        assert "ModuleNotFoundError" not in combined
+
+        # All tempfile probes failing (e.g. ENOSPC) must proceed without the optional cache instead of raising
+        def _no_tempdir() -> str:
+            raise FileNotFoundError(2, "No usable temporary directory found")
+
+        monkeypatch.setattr(affected_tests.tempfile, "gettempdir", _no_tempdir)
+        no_tmp = affected_tests.select_affected_tests(repo, changed=["scripts/leaf.py"], use_cache=True)
+        assert not no_tmp.fallback and list(no_tmp.tests) == ["tests/test_consumer.py"]
     finally:
         with contextlib.suppress(OSError):
             cpath.unlink()

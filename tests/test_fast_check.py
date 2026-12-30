@@ -193,6 +193,35 @@ def test_fast_check_fails_fast_on_safety_violation_and_runs_js_when_html_changes
     assert fast_check.main(["--root", str(fast_repo), "--files", "app/stage.html"]) == 1
 
 
+def test_fast_check_diag_span_records_failure_on_lint_and_test_errors(fast_repo: Path, gl_home: Path) -> None:
+    def _fc_events() -> list[dict[str, object]]:
+        p = gl_home / "diag" / "events.jsonl"
+        return [
+            ev
+            for line in p.read_text(encoding="utf-8").splitlines()
+            if line.strip() and (ev := json.loads(line)).get("kind") == "fast_check"
+        ]
+
+    # Lint/safety failure records ok=False and rc=1
+    _write(fast_repo, "scripts/mod.py", "import subprocess\nsubprocess.run('ls', shell=True)\n")
+    assert fast_check.main(["--root", str(fast_repo)]) == 1
+    evs = _fc_events()
+    assert len(evs) == 1 and evs[-1]["ok"] is False and evs[-1]["rc"] == 1
+
+    # Test phase failure records ok=False and the exact non-zero rc
+    _write(fast_repo, "scripts/mod.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
+    _write(fast_repo, "scripts/run_py_tests.py", "import sys\nsys.exit(7)\n")
+    assert fast_check.main(["--root", str(fast_repo), "--files", "scripts/mod.py"]) == 7
+    evs = _fc_events()
+    assert len(evs) == 2 and evs[-1]["ok"] is False and evs[-1]["rc"] == 7
+
+    # Passing run records ok=True
+    _write(fast_repo, "scripts/run_py_tests.py", "import sys\nsys.exit(0)\n")
+    assert fast_check.main(["--root", str(fast_repo), "--files", "scripts/mod.py"]) == 0
+    evs = _fc_events()
+    assert len(evs) == 3 and evs[-1]["ok"] is True
+
+
 def test_fast_check_real_delegated_scripts_smoke(capsys) -> None:
     """Exercise fast_check's planned lint commands against the real repo scripts (not stubs)."""
     assert fast_check.main(["--root", str(ROOT), "--lint-only", "--files", "scripts/fast_check.py", "--no-mypy"]) == 0

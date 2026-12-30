@@ -46,7 +46,7 @@ import diag  # noqa: E402
 import web_build  # noqa: E402
 
 ROOT = HERE.parent
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 # Shared runner / pytest / Python config files that invalidate selective Python test runs.
 TEST_FALLBACK_FILES: frozenset[str] = frozenset({
@@ -418,11 +418,16 @@ def _scan_cli_node(node: ast.AST, docs: set[int], cli_refs: set[str]) -> None:
         _extract_cli_tokens(node.value, cli_refs)
 
 
-def extract_file_refs(path: Path, rel: str) -> tuple[list[str], list[str], list[str]] | None:
+def extract_file_refs(
+    path: Path,
+    rel: str,
+    *,
+    src: str | None = None,
+) -> tuple[list[str], list[str], list[str]] | None:
     """Return `(top_imports, all_imports, cli_py_candidates)` parsed from `path`'s AST, or None on parse/read failure."""
     try:
-        src = path.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(src, filename=rel)
+        text = path.read_text(encoding="utf-8", errors="replace") if src is None else src
+        tree = ast.parse(text, filename=rel)
     except (OSError, SyntaxError, ValueError):
         return None
     pkg = _package_parts(rel)
@@ -430,7 +435,7 @@ def extract_file_refs(path: Path, rel: str) -> tuple[list[str], list[str], list[
     _collect_top_level_imports(tree.body, pkg, top_imports)
     all_imports: set[str] = set(top_imports)
     cli_refs: set[str] = set()
-    scan_cli = ".py" in src
+    scan_cli = ".py" in text
     docs: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -516,8 +521,11 @@ def _parse_files_cached(
     *,
     use_cache: bool,
 ) -> tuple[dict[str, tuple[list[str], list[str], list[str]]], list[str]]:
-    cpath = _cache_path(root)
-    cached = _load_cache(cpath) if use_cache else {}
+    cpath: Path | None = None
+    if use_cache:
+        with contextlib.suppress(OSError):
+            cpath = _cache_path(root)
+    cached = _load_cache(cpath) if cpath is not None else {}
     parsed: dict[str, tuple[list[str], list[str], list[str]]] = {}
     unparsed: list[str] = []
     new_cache: dict[str, list[object]] = dict(cached)
@@ -525,30 +533,36 @@ def _parse_files_cached(
     for rel in files:
         fpath = root / rel
         try:
-            st = fpath.stat()
+            raw = fpath.read_bytes()
+        except FileNotFoundError:
+            continue
         except OSError:
+            unparsed.append(rel)
             continue
-        entry = cached.get(rel)
-        if (
-            isinstance(entry, list)
-            and len(entry) == 5
-            and entry[0] == st.st_mtime_ns
-            and entry[1] == st.st_size
-            and _is_str_list(entry[2])
-            and _is_str_list(entry[3])
-            and _is_str_list(entry[4])
-        ):
-            parsed[rel] = (entry[2], entry[3], entry[4])
-            continue
-        refs = extract_file_refs(fpath, rel)
+        digest: str | None = None
+        if cpath is not None:
+            digest = hashlib.blake2b(raw, digest_size=16).hexdigest()
+            entry = cached.get(rel)
+            if (
+                isinstance(entry, list)
+                and len(entry) == 4
+                and entry[0] == digest
+                and _is_str_list(entry[1])
+                and _is_str_list(entry[2])
+                and _is_str_list(entry[3])
+            ):
+                parsed[rel] = (entry[1], entry[2], entry[3])
+                continue
+        refs = extract_file_refs(fpath, rel, src=raw.decode("utf-8", errors="replace"))
         if refs is None:
             unparsed.append(rel)
             continue
         top_imps, all_imps, clis = refs
         parsed[rel] = (top_imps, all_imps, clis)
-        new_cache[rel] = [st.st_mtime_ns, st.st_size, top_imps, all_imps, clis]
-        dirty = True
-    if use_cache and dirty:
+        if digest is not None:
+            new_cache[rel] = [digest, top_imps, all_imps, clis]
+            dirty = True
+    if cpath is not None and dirty:
         _save_cache(cpath, new_cache)
     return parsed, unparsed
 

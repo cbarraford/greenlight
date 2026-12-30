@@ -385,8 +385,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"ok  {name} ({secs:.1f}s)", flush=True)
         if failed:
+            sp["ok"] = False
+            sp["rc"] = 1
             return 1
         if py_sel is not None and (test_rc := _run_test_phase(root, args, files, py_sel, js_sel)) != 0:
+            sp["ok"] = False
+            sp["rc"] = test_rc
             return test_rc
     print(f"ok  fast-check passed in {time.monotonic() - t_all:.1f}s")
     return 0
