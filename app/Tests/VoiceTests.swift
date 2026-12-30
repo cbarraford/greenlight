@@ -2011,6 +2011,7 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         defer {
             finishTurn?(0)
             sshOverride = savedSSH
+            v4.awaitTimeout = 8.0
             v4.stopAll(); v4.freshEngine()
             geminiEnv.lock.lock()
             geminiEnv.read = savedGeminiEnvRead; geminiEnv.unanswered = savedGeminiEnvUnanswered
@@ -2030,6 +2031,9 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
         var spokeAfterInterrupted = false
         var postTurnDoneTypedPlaysNext = false
         var saidBeforeAudioStopped = false
+        var multiBatchPendingKept = false
+        var cancelledWhileOpenClean = false
+        var timeoutCleanupWorks = false
         var clearedOnHandedSay = false
         if v4.engine.isRunning {
             // 4a: Mid-turn quick-type (before .turnDone) drops old speech and keeps liveDrop true across a typed say() (readCall == nil)
@@ -2058,10 +2062,10 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             c4.run = tailRun; v4.calls.insert("call_tail_4"); v4.muted = false
             v4.say("Build is green.")
             v4.flushLive()
-            let pendingQueued = v4.awaiting != nil && v4.livePendingRead
+            let pendingQueued = v4.awaiting != nil && v4.livePendingReads.count == 1
             v4.liveAudio(tone)
             v4.onLive(.turnDone)  // transcript hasn't arrived yet, so awaiting stays non-nil during playback tail
-            let stillDrainingWithAwaiting = pendingQueued && v4.awaiting != nil && v4.speaking == 1 && !v4.liveTurnOpen && !v4.livePendingRead
+            let stillDrainingWithAwaiting = pendingQueued && v4.awaiting != nil && v4.speaking == 1 && !v4.liveTurnOpen && v4.livePendingReads.isEmpty
             c4.run = nil; v4.calls.remove("call_tail_4")
             v4.typed("follow up during tail")
             let tailClearedCleanly = v4.speaking == 0 && !v4.liveDrop && v4.awaiting == nil
@@ -2071,22 +2075,100 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             postTurnDoneTypedPlaysNext = stillDrainingWithAwaiting && tailClearedCleanly && !v4.liveDrop && v4.speaking == 1
             v4.onLive(.turnDone)
             v4.silence()
-            // 4d: .said arriving before the first audible chunk clears awaiting while livePendingRead stays true, so hush() still drops the cancelled reply's audio until .turnDone
+            // 4d: .said arriving before the first audible chunk clears awaiting while livePendingReads stays non-empty, so hush() still drops the cancelled reply's audio until .turnDone
             let preRun = Run("pre-audio?"); preRun.handOff = "call_pre_4"
             c4.run = preRun; v4.calls.insert("call_pre_4"); v4.muted = false
             v4.say("Deploy finished.")
             v4.flushLive()
             v4.onLive(.said("Deploy finished."))
-            let cueClearedBeforeAudio = v4.awaiting == nil && !v4.liveTurnOpen && v4.livePendingRead
+            let cueClearedBeforeAudio = v4.awaiting == nil && !v4.liveTurnOpen && v4.livePendingReads.count == 1
             v4.hush()
-            let hushedPreAudio = v4.liveDrop && !v4.livePendingRead
+            let hushedPreAudio = v4.liveDrop && v4.livePendingReads.isEmpty
             v4.liveAudio(tone)
             let droppedCancelledAudio = v4.speaking == 0 && v4.liveDrop
             v4.onLive(.turnDone)
             v4.liveAudio(tone)
             saidBeforeAudioStopped = cueClearedBeforeAudio && hushedPreAudio && droppedCancelledAudio && !v4.liveDrop && v4.speaking == 1
             c4.run = nil; v4.calls.remove("call_pre_4")
-            // 4e: say() WITH an active readCall clears liveDrop when handing a spoken reply to Live
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4e: Multi-batch: A's .said before A's audio flushes B (2 pending); A's first audio pops only A so B remains hushable after A's .turnDone
+            let runA = Run("first?"); runA.handOff = "call_A4"
+            c4.run = runA; v4.calls.insert("call_A4"); v4.calls.insert("call_B4"); v4.muted = false
+            v4.say("Alpha done.")
+            v4.flushLive()
+            v4.queueRead("call_B4", ["Beta done."])
+            v4.onLive(.said("Alpha done."))  // flushes B before A's audio arrives
+            let twoPending = v4.livePendingReads.count == 2
+            v4.liveAudio(tone)  // opens A, pops only A
+            let oneLeftAfterA = v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.onLive(.turnDone)  // closes A, keeps B pending
+            v4.silence()
+            let bStillPending = !v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.hush()
+            let hushedB = v4.liveDrop && v4.livePendingReads.isEmpty
+            v4.liveAudio(tone)  // B's audio must be dropped
+            let droppedB = v4.speaking == 0 && v4.liveDrop
+            v4.onLive(.turnDone)
+            v4.liveAudio(tone)
+            multiBatchPendingKept = twoPending && oneLeftAfterA && bStillPending && hushedB && droppedB && !v4.liveDrop && v4.speaking == 1
+            c4.run = nil; v4.calls.remove("call_A4"); v4.calls.remove("call_B4")
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4f: Cancelling queued batch B while batch A is speaking removes B's pending entry so A's tail quick-type does not strand liveDrop
+            let runC1 = Run("one?"); runC1.handOff = "call_C1"
+            c4.run = runC1; v4.calls.insert("call_C1"); v4.calls.insert("call_C2"); v4.muted = false
+            v4.say("One ready.")
+            v4.flushLive()
+            v4.liveAudio(tone)  // A speaking (liveTurnOpen == true, pending empty)
+            v4.queueRead("call_C2", ["Two ready."])
+            v4.onLive(.said("One ready."))  // flushes B while A is speaking
+            let bQueuedWhileOpen = v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.onLive(.cancelled("call_C2"))  // cancels B while A is still open
+            let bRemovedWhileOpen = v4.liveTurnOpen && v4.livePendingReads.isEmpty
+            v4.onLive(.turnDone)  // A finishes, draining tail with speaking == 1
+            c4.run = nil; v4.calls.remove("call_C1"); v4.calls.remove("call_C2")
+            v4.typed("follow up after cancel")
+            let cancelTailClean = v4.speaking == 0 && !v4.liveDrop
+            v4.say("Typed reply after cancel.")
+            v4.liveAudio(tone)
+            cancelledWhileOpenClean = bQueuedWhileOpen && bRemovedWhileOpen && cancelTailClean && !v4.liveDrop && v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // 4g: awaitTimeout clears stale pending reads when idle (!liveTurnOpen) and preserves them when another turn is open (liveTurnOpen)
+            v4.awaitTimeout = 0.05
+            let runT1 = Run("t1?"); runT1.handOff = "call_T1"
+            c4.run = runT1; v4.calls.insert("call_T1"); v4.muted = false
+            v4.say("Idle timeout batch.")
+            v4.flushLive()
+            spin(0.25) { v4.awaiting == nil }
+            let idleTimeoutCleared = v4.awaiting == nil && v4.livePendingReads.isEmpty
+            v4.hush()
+            let idleHushClean = !v4.liveDrop
+            v4.liveAudio(tone)
+            let idlePlaysAfter = v4.speaking == 1
+            v4.onLive(.turnDone)
+            v4.silence()
+            // Timeout while another turn is open must preserve pending B until B starts or is hushed
+            v4.liveAudio(tone)  // open turn A
+            let runT2 = Run("t2?"); runT2.handOff = "call_T2"
+            c4.run = runT2; v4.calls.insert("call_T2"); v4.muted = false
+            v4.say("Open timeout batch.")
+            v4.flushLive()
+            spin(0.25) { v4.awaiting == nil }
+            let openTimeoutPreserved = v4.awaiting == nil && v4.liveTurnOpen && v4.livePendingReads.count == 1
+            v4.onLive(.turnDone)  // close turn A
+            v4.silence()
+            v4.hush()
+            let openHushDropped = v4.liveDrop && v4.livePendingReads.isEmpty
+            v4.liveAudio(tone)
+            let openDroppedB = v4.speaking == 0
+            v4.onLive(.turnDone)
+            v4.liveAudio(tone)
+            timeoutCleanupWorks = idleTimeoutCleared && idleHushClean && idlePlaysAfter && openTimeoutPreserved && openHushDropped && openDroppedB && !v4.liveDrop && v4.speaking == 1
+            c4.run = nil; v4.calls.remove("call_T1"); v4.calls.remove("call_T2")
+            v4.awaitTimeout = 8.0
+            // 4h: say() WITH an active readCall clears liveDrop when handing a spoken reply to Live
             v4.hush()
             let droppedBeforeHanded = v4.liveDrop
             let spokenRun = Run("spoken question"); spokenRun.handOff = "call_live_4"
@@ -2095,14 +2177,14 @@ func runVoicePipelineReliabilityTests(check: (String, Bool) -> Void) {
             clearedOnHandedSay = droppedBeforeHanded && !v4.liveDrop
             c4.run = nil; v4.calls.remove("call_live_4")
         }
-        // 4f: stopAll() + openLive() starts with liveDrop == false, liveTurnOpen == false, and livePendingRead == false
-        v4.liveTurnOpen = true; v4.livePendingRead = true
+        // 4i: stopAll() + openLive() starts with liveDrop == false, liveTurnOpen == false, and livePendingReads empty
+        v4.liveTurnOpen = true; v4.livePendingReads = [(1, "stale")]
         v4.stopAll()
         v4.on = true; v4.isLive = true; v4.openLive()
-        let clearedOnReopen = !v4.liveDrop && !v4.liveTurnOpen && !v4.livePendingRead
+        let clearedOnReopen = !v4.liveDrop && !v4.liveTurnOpen && v4.livePendingReads.isEmpty
         spin(0.5) { !v4.on }  // wait for stubbed openLive() key lookup to finish before restoring geminiEnv
-        check("voice: quick-type in Gemini Live drops mid-turn/pre-audio speech until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), preAudioStop \(saidBeforeAudioStopped), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
-              droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && saidBeforeAudioStopped && clearedOnHandedSay && clearedOnReopen)
+        check("voice: quick-type in Gemini Live drops mid-turn/pre-audio speech until boundary without stranding liveDrop after turnDone (running \(v4.engine.isRunning), droppedOld \(droppedOld), stayedDropped \(stayedDroppedOnTypedSay), turnDone \(spokeAfterTurnDone), interrupted \(spokeAfterInterrupted), postTurnDone \(postTurnDoneTypedPlaysNext), preAudioStop \(saidBeforeAudioStopped), multiBatch \(multiBatchPendingKept), cancelWhileOpen \(cancelledWhileOpenClean), timeout \(timeoutCleanupWorks), handedSay \(clearedOnHandedSay), reopen \(clearedOnReopen))",
+              droppedOld && stayedDroppedOnTypedSay && spokeAfterTurnDone && spokeAfterInterrupted && postTurnDoneTypedPlaysNext && saidBeforeAudioStopped && multiBatchPendingKept && cancelledWhileOpenClean && timeoutCleanupWorks && clearedOnHandedSay && clearedOnReopen)
     }
 }
 

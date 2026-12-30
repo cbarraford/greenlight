@@ -423,7 +423,7 @@ extension Voice {
     func hush() {
         muted = true
         if isLive {
-            if !live.api.holdsCalls || liveTurnOpen || livePendingRead { liveDrop = true }
+            if !live.api.holdsCalls || liveTurnOpen || !livePendingReads.isEmpty { liveDrop = true }
             dropReads()
         }
         silence()
@@ -451,7 +451,10 @@ extension Voice {
             return
         }
         if live.api.holdsCalls && isAudible {
-            if !liveTurnOpen { liveTurnOpen = true; livePendingRead = false }
+            if !liveTurnOpen {
+                liveTurnOpen = true
+                if !livePendingReads.isEmpty { livePendingReads.removeFirst() }
+            }
         }
         if speaking == 0 {
             guard quietFor == 0 else { return }
@@ -476,7 +479,7 @@ extension Voice {
     /// has played when echo cancellation is off (to cover room echo for the mic gate), unless more came meanwhile.
     func liveTurnDone() {
         liveDrop = false
-        if liveTurnOpen { liveTurnOpen = false } else { livePendingRead = false }
+        if liveTurnOpen { liveTurnOpen = false } else if !livePendingReads.isEmpty { livePendingReads.removeFirst() }
         guard speaking > 0 else { return moveIfIdle() }
         guard engine.attachedNodes.contains(player), engine.isRunning, player.isPlaying else {
             if engine.attachedNodes.contains(player) { player.stop() }
