@@ -5314,12 +5314,21 @@ test("the standby follows the focused session within a workspace, including spli
   };
   await page.evaluate(() => newTab("@local"));
   const first = await hint();
+  assert.match(first.nextSession || "", /^mc-/, "focusWs carries pre-assigned nextSession");
   await page.click("#newtab");
   const second = await hint();
   assert.equal(second.ws, first.ws);
+  assert.equal(second.session, first.nextSession, "new plain tab claims the pre-announced nextSession");
   assert.notEqual(second.session, first.session);
+  assert.match(second.nextSession || "", /^mc-/);
+  assert.notEqual(second.nextSession, first.nextSession, "nextSession rotates after being claimed");
+  const openMsgs = await posts(page, "open");
+  const secondOpen = openMsgs.find(m => m.session === second.session);
+  assert.equal(secondOpen?.nextSession, second.nextSession, "open message carries rotated nextSession for replenishment");
   await page.evaluate(() => split(cur.focus, false));
-  assert.notEqual((await hint()).session, second.session);
+  const splitHint = await hint();
+  assert.equal(splitHint.session, second.nextSession, "split pane claims the pre-announced nextSession");
+  assert.notEqual(splitHint.session, second.session);
   await page.evaluate(() => focusPane(cur._panes[0]));
   assert.equal((await hint()).session, second.session);
   await page.evaluate(() => { __posts.length = 0; cur.focus.t.input("cd ..\r", true) });
@@ -5331,6 +5340,11 @@ test("the standby follows the focused session within a workspace, including spli
   const moved = await hint();
   assert.equal(moved.ws, "@local");
   assert.ok(!JSON.stringify(moved).includes("/untrusted"), "tmux resolves the folder from the session");
+  await page.evaluate(() => newTab("@local", "echo " + "x".repeat(1020)));
+  const runOpen = (await posts(page, "open")).at(-1);
+  assert.ok(runOpen?.run && runOpen.run.length > 1000, "long command sets open.run");
+  assert.notEqual(runOpen?.session, splitHint.nextSession, "run command does not consume nextSession");
+  assert.equal(runOpen?.nextSession, splitHint.nextSession, "run command preserves nextSession for next plain tab");
 });
 
 test("show() debounces focusWs hints and avoids standby thrash on synchronous background tab bounce", async page => {

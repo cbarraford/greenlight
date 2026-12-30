@@ -420,7 +420,9 @@ def interactive_flags(name, cwd=None, model=None, effort=None, trust_cwd=None):
 
 def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
-    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
+    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt;
+    dash-prefixed prompts attach with =form to avoid option parsing while other prompts stay separate so yargs preserves outer quotes,
+    and agy gets a leading space because its post-parse guard rejects any dash-prefixed value matching a flag name even with =).
     It carries the same permission args as a headless run, and trust(name, cwd, trusted=trust_cwd). model (a routed one,
     e.g. config `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
@@ -428,9 +430,12 @@ def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None)
     base = [binary(name), *flags]
     if not prompt:
         return base
-    flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)
+    flag = {"opencode": ("--prompt", "--prompt"), "gemini": ("-i", "--prompt-interactive"), "agy": ("-i", "--prompt-interactive")}.get(name)
     if flag:
-        return [*base, *flag, prompt]
+        plain_flag, eq_flag = flag
+        if prompt.startswith("-"):
+            return [*base, f"{eq_flag}={' ' if name == 'agy' else ''}{prompt}"]
+        return [*base, plain_flag, prompt]
     return [*base, "--", prompt]
 
 
@@ -619,9 +624,10 @@ def agy_home(env=None) -> Path:
 LOGIN_CHECKED = ("claude", "codex", "agy")  # the agents whose sign-in unavailable() looks at; any other passes once installed
 
 
-def unavailable(name: str, sub: str = "default") -> str | None:
+def unavailable(name: str, sub: str = "default", *, headless: bool = False) -> str | None:
     """Local preflight, independent of model quota. Never start a paid turn to probe login.
-    `sub`: a configured subscription, checked in its own credential directory."""
+    `sub`: a configured subscription, checked in its own credential directory.
+    `headless`: True for `codex exec`, which accepts `CODEX_API_KEY` (interactive Codex TUI ignores it)."""
     name = canonical(name)
     if name not in H or not installed(name):
         return "missing"
@@ -632,7 +638,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
     if name == "claude":
         if not (claude_enterprise_auth() or _probe_login(name, env)):
             return "auth"
-    elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
+    elif name == "codex" and not (headless and os.environ.get("CODEX_API_KEY", "").strip()):
         # A subscription at the CLI's own default directory runs with CODEX_HOME unset (subscriptions.child_env): ~/.codex.
         home = (os.environ if env is None else env).get("CODEX_HOME")
         auth = _credentials(Path(home or Path.home() / ".codex") / "auth.json")
@@ -931,13 +937,13 @@ def order_by_availability(
 
 
 def eligible(
-    chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True,
+    chain: Sequence[Candidate], *, quota_checked: bool = False, record: bool = False, local: bool = True, headless: bool = False,
 ) -> tuple[list[Candidate], list[str]]:
     """Filter a launch plan without losing model pins or probing a harness twice.
     `record`: the caller launches the result, so a skipped first choice is a `model_fallback`.
     `local=False`: the agent runs on another host, so this machine's binaries and logins say nothing about it (quota still does)."""
     ready, skipped = (list(chain), {}) if quota_checked else order_by_availability(chain)
-    checks = {h: _local_check(h) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
+    checks = {h: _local_check(h, headless=headless) if local else None for h in dict.fromkeys(entry[0] for entry in ready)}
     reasons = []
     for entry in chain:
         h, model, _ = entry
@@ -951,19 +957,21 @@ def eligible(
     return launch, reasons
 
 
-def _local_check(keyed: str) -> str | None:
+def _local_check(keyed: str, *, headless: bool = False) -> str | None:
     """unavailable() for a plain harness name or a `harness#subscription` key."""
     name, sub = subscriptions.split(keyed)
+    if headless:
+        return unavailable(name, headless=True) if sub == "default" else unavailable(name, sub, headless=True)
     return unavailable(name) if sub == "default" else unavailable(name, sub)
 
 
 def subscription_eligible(
-    chain: Sequence[Candidate], *, record: bool = False, local: bool = True,
+    chain: Sequence[Candidate], *, record: bool = False, local: bool = True, headless: bool = False,
 ) -> tuple[list[Candidate], list[str]]:
     """eligible() over each provider's subscriptions, in order, before the next routed provider."""
     expanded = [(subscriptions.key(h, sub["id"]), model, effort)
                 for h, model, effort in chain for sub in subscriptions.for_harness(h)]
-    return eligible(expanded, record=record, local=local)
+    return eligible(expanded, record=record, local=local, headless=headless)
 
 
 def none_ready(skips: Sequence[str]) -> str:
@@ -1103,18 +1111,36 @@ def complete_text_result(reply):
             and isinstance(reply.get("result"), str))
 
 
+def _ask_order(candidates, exclude, timing):
+    """Expand candidates across subscriptions, filtering excluded login keys before cap/fallback checks."""
+    if not exclude:
+        avail = subscription_fallbacks(candidates)
+        if candidates and not avail and timing is not None:
+            timing["quota_wait"] = True
+        return avail
+    expanded = [(keyed, model, effort)
+                for h, model, effort in candidates for sub in subscriptions.for_harness(h)
+                if (keyed := subscriptions.key(h, sub["id"])) not in exclude]
+    ready, skipped = order_by_availability(expanded)
+    if expanded and not ready and timing is not None:
+        timing["quota_wait"] = True
+    if ready and expanded and expanded[0] in skipped:
+        source, target = subscriptions.split(expanded[0][0])[0], subscriptions.split(ready[0][0])[0]
+        _emit_fallback(source, target, ready[0][1], skipped[expanded[0]])
+    return ready
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown, and falls back across configured
     providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
+    exclude: bare harness names (e.g. 'claude') or keyed subscription IDs (e.g. 'claude#home') to skip.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
     candidates = [entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None]
-    ordered = subscription_fallbacks(candidates)
-    if candidates and not ordered and timing is not None:
-        timing["quota_wait"] = True
+    ordered = _ask_order(candidates, exclude, timing)
     for idx, (keyed, m, eff) in enumerate(ordered):
         h, sub = subscriptions.split(keyed)
         started = time.time()
