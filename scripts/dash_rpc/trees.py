@@ -748,12 +748,27 @@ _PackedCache = list[tuple[tuple[int, int, int] | None, dict[str, str]]]
 
 def _read_packed_refs(common_dir: Path) -> tuple[tuple[int, int, int] | None, dict[str, str]] | None:
     pf = common_dir / "packed-refs"
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with pf.open(encoding="utf-8", errors="replace") as fh:
-            st = os.fstat(fh.fileno())
-            text = fh.read()
+        fd = os.open(pf, flags)
     except FileNotFoundError:
         return None, {}
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        fh = os.fdopen(fd, encoding="utf-8", errors="replace")
+        fd = -1
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        with fh:
+            text = fh.read()
     except OSError:
         return None
     packed: dict[str, str] = {}
@@ -786,7 +801,10 @@ def _read_loose_ref(git_dir: Path, common_dir: Path, cur: str) -> str | None | o
         if not target.is_file():
             return None
         with target.open(encoding="utf-8", errors="replace") as fh:
-            return fh.read(512).strip()
+            raw = fh.read(4097)
+        if len(raw) > 4096:
+            return _REF_FALLBACK
+        return raw.strip()
     except FileNotFoundError:
         return None
     except OSError:
@@ -796,7 +814,9 @@ def _read_loose_ref(git_dir: Path, common_dir: Path, cur: str) -> str | None | o
 def _lookup_packed_ref(common_dir: Path, cur: str, cache: _PackedCache) -> str | None | object:
     pf = common_dir / "packed-refs"
     try:
-        st = pf.stat()
+        st = pf.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return _REF_FALLBACK
         stamp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
     except FileNotFoundError:
         stamp = None

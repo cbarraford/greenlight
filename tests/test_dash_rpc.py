@@ -1163,6 +1163,32 @@ def test_branch_base_packed_refs_and_fallbacks(tmp_path, monkeypatch):
     assert (base2, ref2) == (head_sha, "origin/HEAD")
     assert len(git_calls) == 1 and git_calls[0][0] == "merge-base"
 
+    # Loose-only lookup never opens packed-refs
+    loose_repo = tmp_path / "loose_repo"
+    subprocess.run(["git", "init", "-q", str(loose_repo)], check=True)
+    git(loose_repo, "config", "user.email", "test")
+    git(loose_repo, "config", "user.name", "T")
+    git(loose_repo, "remote", "add", "origin", str(origin))
+    git(loose_repo, "fetch", "-q", "origin")
+    git(loose_repo, "remote", "set-head", "origin", "main")
+    git(loose_repo, "checkout", "-q", "-B", "main", "origin/main")
+    orig_read_packed = trees_mod._read_packed_refs
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", lambda _c: (_ for _ in ()).throw(AssertionError("should not read packed-refs")))
+    assert trees_mod._branch_base_fast(os.path.realpath(str(loose_repo)), ("origin/HEAD",), fake_git) == (head_sha, "origin/HEAD")
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", orig_read_packed)
+
+    # Reusing one cache across a real ref update + git pack-refs --all invalidates by stamp and returns the new OID
+    shared_cache: list = []
+    common_dir = repo / ".git"
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", shared_cache) == head_sha
+    (repo / "c.txt").write_text("three\n")
+    git(repo, "add", "c.txt")
+    git(repo, "commit", "-q", "-m", "second")
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    new_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "pack-refs", "--all")
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", shared_cache) == new_sha
+
     # Unreadable packed-refs -> _branch_base_fast returns None so _branch_base falls back to git merge-base
     monkeypatch.setattr(trees_mod, "_read_packed_refs", lambda _common: None)
     git_calls.clear()
@@ -1170,13 +1196,25 @@ def test_branch_base_packed_refs_and_fallbacks(tmp_path, monkeypatch):
     base3, ref3 = trees_mod._branch_base(wt_real, fake_git)
     assert (base3, ref3) == (head_sha, "origin/HEAD") and len(git_calls) >= 1
 
+    # Non-regular packed-refs (FIFO and symlink) fall back immediately without blocking or following symlinks
+    monkeypatch.setattr(trees_mod, "_read_packed_refs", orig_read_packed)
+    pf = common_dir / "packed-refs"
+    pf.unlink()
+    os.mkfifo(pf)
+    assert trees_mod._read_packed_refs(common_dir) is None
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", []) is trees_mod._REF_FALLBACK
+    pf.unlink()
+    pf.symlink_to("/dev/null")
+    assert trees_mod._read_packed_refs(common_dir) is None
+    assert trees_mod._lookup_packed_ref(common_dir, "refs/remotes/origin/main", []) is trees_mod._REF_FALLBACK
+
     # reftable directory -> _branch_base_fast returns None
     (repo / ".git" / "reftable").mkdir()
     assert trees_mod._branch_base_fast(wt_real, ("origin/HEAD",), fake_git) is None
 
 
 def test_resolve_git_ref_rejects_traversal_and_symlinks(tmp_path):
-    """_resolve_git_ref rejects path traversal, absolute symrefs, and symlinks escaping common_dir."""
+    """_resolve_git_ref rejects path traversal, absolute symrefs, symlinks, and oversized loose refs."""
     from dash_rpc import trees as trees_mod
 
     repo = tmp_path / "repo"
@@ -1197,6 +1235,10 @@ def test_resolve_git_ref_rejects_traversal_and_symlinks(tmp_path):
 
     (rem / "link_ref").symlink_to(outside)
     assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/remotes/origin/link_ref", cache) is trees_mod._REF_FALLBACK
+
+    # Oversized symbolic ref (>4096 bytes) falls back instead of silently truncating
+    (rem / "huge_sym").write_text("ref: refs/remotes/origin/" + "a" * 4100 + "\n")
+    assert trees_mod._resolve_git_ref(git_dir, git_dir, "refs/remotes/origin/huge_sym", cache) is trees_mod._REF_FALLBACK
 
 
 def test_git_dirs_rejects_malformed_checkouts_and_env_overrides(tmp_path, monkeypatch):
