@@ -217,11 +217,15 @@ def test_transitive_imports_subpackages_direct_mode_and_chain_formatting(sample_
     assert "tests/test_uitest_l1.py" in sel_ui.tests
 
     sel_gl = affected_tests.select_affected_tests(sample_repo, changed=["scripts/_gl/paths.py"], use_cache=False)
-    assert list(sel_gl.tests) == ["tests/test_gl.py"]
+    assert set(sel_gl.tests) == {"tests/test_check_safety.py", "tests/test_gl.py"}
     assert "scripts/gl_core/forge.py" in sel_gl.tests["tests/test_gl.py"]
 
     sel_init = affected_tests.select_affected_tests(sample_repo, changed=["scripts/_gl/__init__.py"], use_cache=False)
-    assert list(sel_init.tests) == ["tests/test_gl.py"]
+    assert set(sel_init.tests) == {"tests/test_check_safety.py", "tests/test_gl.py"}
+
+    _write(sample_repo, "tests/test_gl_core.py", "def test_pure():\n    assert True\n")
+    sel_gl_core = affected_tests.select_affected_tests(sample_repo, changed=["scripts/gl_core/new_mod.py"], use_cache=False)
+    assert set(sel_gl_core.tests) == {"tests/test_check_safety.py", "tests/test_gl_core.py"}
 
     sel_rel = affected_tests.select_affected_tests(sample_repo, changed=["scripts/dash_rpc/leaf.py"], use_cache=False)
     assert list(sel_rel.tests) == ["tests/test_deep.py"]

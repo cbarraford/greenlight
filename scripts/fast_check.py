@@ -141,6 +141,12 @@ def _plan_safety_step(root: Path, files: list[str], steps: list[CheckStep]) -> N
         kinds.append("py")
     if any(f.startswith("scripts/_gl/") and f.endswith(".py") for f in files):
         kinds.append("gl_layering")
+    pure_prefixes = tuple(f"scripts/{pkg}/" for pkg in check_safety.PURE_CORE_PACKAGES)
+    if any(
+        f.endswith(".py") and (f.startswith(pure_prefixes) or (f.startswith("scripts/") and f.count("/") == 1))
+        for f in files
+    ):
+        kinds.append("pure_core")
     if any(f.startswith("app/") and f.endswith(".html") for f in files):
         kinds.append("html")
     if any(f.startswith(("app/Sources/", "ios/")) and f.endswith(".swift") for f in files):
@@ -194,6 +200,8 @@ def _run_safety_kinds(root: Path, kinds: tuple[str, ...]) -> tuple[int, str]:
         errs.extend(check_safety.check_python_shell_true(root))
     if "gl_layering" in kinds:
         errs.extend(check_safety.check_gl_layering(root))
+    if "pure_core" in kinds:
+        errs.extend(check_safety.check_pure_core_effects(root))
     if "html" in kinds:
         errs.extend(check_safety.check_html_csp_and_handlers(root))
         errs.extend(check_safety.check_js_unsafe_patterns(root))

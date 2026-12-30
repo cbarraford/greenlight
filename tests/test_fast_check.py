@@ -106,6 +106,11 @@ def test_plan_lint_steps_scopes_to_changed_file_categories(fast_repo: Path) -> N
     sw_steps = fast_check.plan_lint_steps(fast_repo, ["app/Sources/App.swift"])
     assert len(sw_steps) == 1 and sw_steps[0].safety_kinds == ("swift",)
 
+    # Pure-core package edits schedule pure_core safety checks
+    orch_steps = fast_check.plan_lint_steps(fast_repo, ["scripts/orch/policy.py"])
+    orch_safety = next(s for s in orch_steps if s.name == "safety")
+    assert "pure_core" in orch_safety.safety_kinds
+
     # scripts/check_safety.py triggers full check_safety subprocess
     cs_steps = fast_check.plan_lint_steps(fast_repo, ["scripts/check_safety.py"])
     cs_safety = next(s for s in cs_steps if s.name == "safety")
@@ -151,6 +156,14 @@ def test_fast_check_fails_fast_on_safety_violation_and_runs_js_when_html_changes
     captured = capsys.readouterr()
     assert "FAIL safety" in captured.err and "shell=True" in captured.err
     assert "test-py-affected" not in captured.out
+
+    # Pure-core boundary violation in scripts/orch/ fails fast under fast_check
+    _write(fast_repo, "scripts/mod.py", "def add(x: int, y: int) -> int:\n    return x + y\n")
+    _write(fast_repo, "scripts/orch/pure.py", "import subprocess\n")
+    assert fast_check.main(["--root", str(fast_repo), "--lint-only", "--files", "scripts/orch/pure.py", "--no-mypy"]) == 1
+    pure_err = capsys.readouterr().err
+    assert "FAIL safety" in pure_err and "pure-core module" in pure_err
+    (fast_repo / "scripts/orch/pure.py").unlink()
 
     # Leading-dash filenames are prefixed with `./` so downstream argparse never treats `--list` as a flag
     _write(fast_repo, "--list", "decoy\n")
