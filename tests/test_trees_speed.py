@@ -222,6 +222,9 @@ def test_ade_basement_batches_show_environment_and_capture_pane(
     import greenlight
     from _gl import state_io
 
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     root = tmp_path.resolve()
     gl = root / "gl"
     gl.mkdir()
@@ -286,7 +289,15 @@ def test_ade_basement_batches_show_environment_and_capture_pane(
             )
             if i == 4:
                 subprocess.run(["tmux", "-u", "-L", sock, "set-environment", "-t", sess, "-r", "CLAUDE_CONFIG_DIR"], check=True)
-        time.sleep(0.3)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cap = subprocess.run(
+                ["tmux", "-u", "-L", sock, "capture-pane", "-p", "-t", f"={sessions[0]}"],
+                capture_output=True, text=True,
+            ).stdout
+            if "Do you want to proceed?" in cap:
+                break
+            time.sleep(0.05)
 
         recs = {str(wt): {"harness": "claude", "session": sess, "used": int(time.time() * 1000) - 3600_000}
                 for wt, sess in zip(wts, sessions, strict=True)}
@@ -437,6 +448,9 @@ def test_trees_batches_git_upstream_sha_per_repo(tmp_path: Path, monkeypatch: py
     import dash
     from dash_rpc import trees as trees_mod
 
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     root = tmp_path.resolve()
     gl = root / "gl"
     gl.mkdir()
@@ -544,6 +558,9 @@ def test_trees_batches_git_upstream_sha_per_repo(tmp_path: Path, monkeypatch: py
 def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dash_rpc import trees as trees_mod
 
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     root = tmp_path.resolve()
     trees_mod._UPSTREAM_SHA_CACHE.clear()
 
@@ -572,18 +589,19 @@ def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.Mon
     assert item_sub["pushed"] == sha_s
     assert trees_mod._git_upstream_sha(str(sub)) == sha_s
 
-    head_file = repo_s / ".git" / "HEAD"
-    trees_mod._UPSTREAM_SHA_CACHE.clear()
-    head_file.chmod(0o000)
-    try:
-        item_unreadable: dict[str, object] = {}
-        trees_mod._populate_pushed_shas([(item_unreadable, str(repo_s))])
-        assert item_unreadable["pushed"] is None
-    finally:
-        head_file.chmod(0o644)
-    item_recovered: dict[str, object] = {}
-    trees_mod._populate_pushed_shas([(item_recovered, str(repo_s))])
-    assert item_recovered["pushed"] == sha_s
+    if os.geteuid() != 0:
+        head_file = repo_s / ".git" / "HEAD"
+        trees_mod._UPSTREAM_SHA_CACHE.clear()
+        head_file.chmod(0o000)
+        try:
+            item_unreadable: dict[str, object] = {}
+            trees_mod._populate_pushed_shas([(item_unreadable, str(repo_s))])
+            assert item_unreadable["pushed"] is None
+        finally:
+            head_file.chmod(0o644)
+        item_recovered: dict[str, object] = {}
+        trees_mod._populate_pushed_shas([(item_recovered, str(repo_s))])
+        assert item_recovered["pushed"] == sha_s
 
     # 3. Conditional includeIf "onbranch:release/**" resolves each linked worktree's own upstream accurately
     _rem_c, repo_c, sha_c = _init_repo_with_remote(root, "cond")
@@ -638,23 +656,48 @@ def test_populate_pushed_shas_edge_cases(tmp_path: Path, monkeypatch: pytest.Mon
     assert iw2b["pushed"] == sha_w
 
     # 5. _repo_upstreams failure and custom non-heads/remotes symref both fall back to _git_upstream_sha
+    # Use wt_w1 and repo_w (neither has config.worktree) so both enter the batch group and invoke _repo_upstreams.
     trees_mod._UPSTREAM_SHA_CACHE.clear()
-    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=None):
+    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=None) as mock_ru:
         f1, f2 = {}, {}
-        trees_mod._populate_pushed_shas([(f1, str(wt_w1)), (f2, str(wt_w2))])
+        trees_mod._populate_pushed_shas([(f1, str(wt_w1)), (f2, str(repo_w))])
+        mock_ru.assert_called_once()
         assert f1["pushed"] == sha_w
         assert f2["pushed"] == sha_w
 
     trees_mod._UPSTREAM_SHA_CACHE.clear()
-    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/custom/w1"})):
+    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/custom/w1"})) as mock_ru2:
         c1, c2 = {}, {}
         trees_mod._populate_pushed_shas([(c1, str(wt_w1)), (c2, str(repo_w))])
+        mock_ru2.assert_called_once()
         assert c1["pushed"] == sha_w
         assert c2["pushed"] is None
 
+    # 5b. Mid-scan mutation (first-push race where symref exists with sha=None, or HEAD switch mid-read) must not poison cache
+    trees_mod._UPSTREAM_SHA_CACHE.clear()
+    with mock.patch.object(trees_mod, "_repo_upstreams", return_value=({}, {"refs/heads/w1": "refs/remotes/origin/w1"})):
+        r1, r2 = {}, {}
+        trees_mod._populate_pushed_shas([(r1, str(wt_w1)), (r2, str(repo_w))])
+        assert r1["pushed"] is None
+        assert str(wt_w1) not in trees_mod._UPSTREAM_SHA_CACHE
+
+    trees_mod._UPSTREAM_SHA_CACHE.clear()
+    orig_ru = trees_mod._repo_upstreams
+
+    def switch_head_mid_read(sample_ws: str) -> tuple[dict[str, str], dict[str, str]] | None:
+        res = orig_ru(sample_ws)
+        subprocess.run(["git", "-C", str(wt_w1), "checkout", "-q", "-b", "w1-switched"], check=True)
+        return res
+
+    with mock.patch.object(trees_mod, "_repo_upstreams", side_effect=switch_head_mid_read):
+        s1, s2 = {}, {}
+        trees_mod._populate_pushed_shas([(s1, str(wt_w1)), (s2, str(repo_w))])
+        assert str(wt_w1) not in trees_mod._UPSTREAM_SHA_CACHE
+    subprocess.run(["git", "-C", str(wt_w1), "checkout", "-q", "w1"], check=True)
+
     # 6. Git reftable repository works on cold start AND after pushing a new commit
-    chk = subprocess.run(["git", "init", "--help"], capture_output=True, text=True)
-    if "--ref-format" in chk.stdout:
+    chk = subprocess.run(["git", "init", "-h"], capture_output=True, text=True)
+    if "--ref-format" in (chk.stdout + chk.stderr):
         _rem_rt, repo_rt, sha_rt = _init_repo_with_remote(root, "reftable", ref_format="reftable")
         wt_rt = root / "rt-wt"
         subprocess.run(["git", "-C", str(repo_rt), "worktree", "add", "-q", "-b", "rt-feat", str(wt_rt)], check=True)

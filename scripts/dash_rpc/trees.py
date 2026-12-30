@@ -426,13 +426,12 @@ def _git_dirs(ws_path: str) -> tuple[Path, Path] | None:
         elif not stat.S_ISDIR(mode):
             return None
         common = gp
-        try:
-            cd_str = (gp / "commondir").read_text(errors="replace").strip()
+        commondir = gp / "commondir"
+        if commondir.is_file():
+            cd_str = commondir.read_text(errors="replace").strip()
             if cd_str:
                 cd = Path(cd_str)
                 common = cd if cd.is_absolute() else (gp / cd)
-        except OSError:
-            pass
         return gp, common
     except OSError:
         return None
@@ -471,9 +470,18 @@ def _cached_upstream_sha(ws_path: str, dirs: tuple[Path, Path] | None = None) ->
     return _UPSTREAM_CACHE_MISS
 
 
-def _cache_upstream_sha(ws_path: str, symref: str, sha: str | None, dirs: tuple[Path, Path] | None = None) -> None:
+def _cache_upstream_sha(
+    ws_path: str,
+    symref: str,
+    sha: str | None,
+    dirs: tuple[Path, Path] | None = None,
+    pre_stamp: tuple[Any, ...] | None = None,
+) -> None:
+    if symref and not sha:
+        _UPSTREAM_SHA_CACHE.pop(ws_path, None)
+        return
     stamp = _git_refs_stamp(ws_path, symref, dirs=dirs)
-    if stamp:
+    if stamp and (pre_stamp is None or stamp[:len(pre_stamp)] == pre_stamp):
         if len(_UPSTREAM_SHA_CACHE) >= 256:
             _UPSTREAM_SHA_CACHE.clear()
         _UPSTREAM_SHA_CACHE[ws_path] = (symref, stamp, sha or "")
@@ -567,22 +575,22 @@ def _repo_upstreams(sample_ws: str) -> tuple[dict[str, str], dict[str, str]] | N
 
 
 def _apply_repo_upstreams(
-    entries: list[tuple[dict[str, Any], str, str, tuple[Path, Path]]],
+    entries: list[tuple[dict[str, Any], str, str, tuple[Path, Path], tuple[Any, ...]]],
     fallback: list[tuple[dict[str, Any], str]],
 ) -> None:
     res = _repo_upstreams(entries[0][1]) if len(entries) >= 2 else None
     if res is None:
-        fallback.extend((item, ws_path) for item, ws_path, _, _ in entries)
+        fallback.extend((item, ws_path) for item, ws_path, _, _, _ in entries)
         return
     oids, upstreams = res
-    for item, ws_path, head_ref, dirs in entries:
+    for item, ws_path, head_ref, dirs, pre_stamp in entries:
         symref = upstreams.get(head_ref, "")
         if symref and symref not in oids and not symref.startswith(("refs/heads/", "refs/remotes/")):
             fallback.append((item, ws_path))
             continue
         sha = oids.get(symref) if symref else None
         item["pushed"] = sha
-        _cache_upstream_sha(ws_path, symref, sha, dirs=dirs)
+        _cache_upstream_sha(ws_path, symref, sha, dirs=dirs, pre_stamp=pre_stamp)
 
 
 def _populate_pushed_shas(pending: list[tuple[dict[str, Any], str]], *, source: DashDataSource | None = None) -> None:
@@ -591,7 +599,7 @@ def _populate_pushed_shas(pending: list[tuple[dict[str, Any], str]], *, source: 
         for item, ws_path in pending:
             item["pushed"] = upstream_fn(ws_path)
         return
-    grouped: dict[str, list[tuple[dict[str, Any], str, str, tuple[Path, Path]]]] = {}
+    grouped: dict[str, list[tuple[dict[str, Any], str, str, tuple[Path, Path], tuple[Any, ...]]]] = {}
     fallback: list[tuple[dict[str, Any], str]] = []
     for item, ws_path in pending:
         dirs = _git_dirs(ws_path)
@@ -601,15 +609,16 @@ def _populate_pushed_shas(pending: list[tuple[dict[str, Any], str]], *, source: 
         if dirs is None or (dirs[1] / "reftable").exists() or (dirs[0] / "config.worktree").exists():
             fallback.append((item, ws_path))
             continue
+        pre_stamp = _git_refs_stamp(ws_path, "", dirs=dirs)
         ok, head_ref = _git_head_branch(dirs[0])
         if not ok:
             fallback.append((item, ws_path))
             continue
         if head_ref is None:
             item["pushed"] = None
-            _cache_upstream_sha(ws_path, "", None, dirs=dirs)
+            _cache_upstream_sha(ws_path, "", None, dirs=dirs, pre_stamp=pre_stamp)
             continue
-        grouped.setdefault(os.path.realpath(dirs[1]), []).append((item, ws_path, head_ref, dirs))
+        grouped.setdefault(os.path.realpath(dirs[1]), []).append((item, ws_path, head_ref, dirs, pre_stamp))
     for entries in grouped.values():
         _apply_repo_upstreams(entries, fallback)
     for item, ws_path in fallback:
