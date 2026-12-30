@@ -797,8 +797,36 @@ def test_basement_detects_gemini_node_panes_and_ignores_plain_node(tmp_path):
     assert ade_basement.state("⏲  Working… (repo)", [], "node") == "working"
     assert ade_basement.state("✋  Action Required (repo)", [], "node") == "waiting"
     assert ade_basement.state("Gemini CLI (repo)", trust_screen.splitlines(), "node") == "waiting"
+
+    # Precedence: screen-detected rate_limited / logged_out / waiting_for_user override working/action titles,
+    # while Action Required (✋) overrides a stale working screen.
+    rate_limited_screen = [
+        "✕ [API Error: You have exhausted your daily quota on this model.]",
+        "│ > Type your message │",
+    ]
+    logged_out_screen = [
+        "API Error: 401 OAuth access token has been revoked",
+        "│ > Type your message │",
+    ]
+    question_screen = [
+        "Should I proceed with the migration?",
+        "│ > Type your message │",
+    ]
+    working_screen = ["⠋ Analyzing files (esc to cancel)"]
+    for title in ("✦  Working… (repo)", "⏲  Working… (repo)", "✋  Action Required (repo)"):
+        assert ade_basement.state(title, rate_limited_screen, "node") == "done", title
+        assert ade_basement.state(title, logged_out_screen, "node") == "done", title
+    for title in ("✦  Working… (repo)", "⏲  Working… (repo)"):
+        assert ade_basement.state(title, question_screen, "node") == "waiting", title
+    assert ade_basement.state("✋  Action Required (repo)", working_screen, "node") == "waiting"
+
+    # Non-agent node panes, unrelated glyph titles, and exited bare shells with stale Gemini titles
     assert ade_basement.state("node", ["listening on :3000"], "node") is None
     assert ade_basement.state("vite", ["VITE v5 ready"], "node") is None
+    assert ade_basement.state("◇ Dashboard", ["listening on :3000"], "node") is None
+    assert ade_basement.state("✦ Build", ["compiling..."], "node") is None
+    assert ade_basement.state("✦  Working… (repo)", ["user@host repo % "], "zsh") is None
+    assert ade_basement.state("✋  Action Required (repo)", ["user@host repo % "], "-bash") is None
 
     rows = "\n".join([
         "\t".join(["%1", "mc-gem-trust", "/w/feat-1", "◇  Ready (feat-1)", "1700001", "node"]),

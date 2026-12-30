@@ -635,6 +635,8 @@ def test_gemini_node_panes_list_and_wait():
             {"handle": "%3", "session": "mc-gidle", "cwd": "/w/repo", "title": "◇  Ready (repo)", "at": "1700000002", "cmd": "node"},
             {"handle": "%4", "session": "mc-gwork", "cwd": "/w/repo", "title": "✦  Working… (repo)", "at": "1700000003", "cmd": "node"},
             {"handle": "%5", "session": "mc-vite", "cwd": "/w/repo", "title": "vite", "at": "1700000004", "cmd": "node"},
+            {"handle": "%6", "session": "mc-gexited", "cwd": "/w/repo", "title": "✦  Working… (repo)", "at": "1700000005", "cmd": "zsh"},
+            {"handle": "%7", "session": "mc-glyph", "cwd": "/w/repo", "title": "◇ Dashboard", "at": "1700000006", "cmd": "node"},
         ]
         screens = {"%1": trust_screen, "%2": signin_screen, "%3": idle_screen, "%4": ""}
 
@@ -654,6 +656,8 @@ def test_gemini_node_panes_list_and_wait():
                 "mc-gidle": ("gemini", "done"),
                 "mc-gwork": ("gemini", "working"),
                 "mc-vite": ("", "working"),
+                "mc-gexited": ("", "shell"),
+                "mc-glyph": ("", "working"),
             }
             wtrust = pane.wait_pane("mc-gtrust", want="waiting", timeout=0.3, interval=0.05, home=home)
             assert wtrust["matched"] is True and wtrust["state"] == "waiting"
@@ -661,3 +665,5 @@ def test_gemini_node_panes_list_and_wait():
             assert wauth["matched"] is True and wauth["state"] == "waiting"
             widle = pane.wait_pane("mc-gidle", want="done", timeout=0.3, interval=0.05, home=home)
             assert widle["matched"] is True and widle["state"] == "done"
+            wexited = pane.wait_pane("mc-gexited", want="idle", timeout=0.3, interval=0.05, home=home)
+            assert wexited["matched"] is True and wexited["state"] == "idle"

@@ -5,15 +5,15 @@ import os
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
+import osc
 from _gl import harnesses_gen
 
 
 @runtime_checkable
 class HarnessAdapter(Protocol):
-    """Per-harness behavioral adapter for matching commands and extracting prompts."""
+    """Per-harness behavioral adapter for matching commands, titles, and extracting prompts."""
 
     name: str
-    title_glyphs: tuple[str, ...]
     prompts: tuple[tuple[str, str, str], ...]
 
     def match_command(self, cmd_base: str) -> bool:
@@ -36,7 +36,6 @@ class BaseAdapter:
 
     name: str = "generic"
     title_glyphs: tuple[str, ...] = ()
-    title_prefixes: tuple[str, ...] = ()
     command_names: tuple[str, ...] = ()
     command_prefixes: tuple[str, ...] = ()
     prompts: tuple[tuple[str, str, str], ...] = ()
@@ -47,11 +46,7 @@ class BaseAdapter:
         return any(cmd_base.startswith(p) for p in self.command_prefixes)
 
     def match_title(self, title: str) -> bool:
-        if not title:
-            return False
-        if title[:1] in self.title_glyphs:
-            return True
-        return any(title.startswith(p) for p in self.title_prefixes)
+        return bool(title) and title[:1] in self.title_glyphs
 
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str
@@ -97,12 +92,14 @@ def identify_agent(title: str, cmd: str = "") -> str | None:
         for adapter in _REGISTRY.values():
             if adapter.match_command(low):
                 return adapter.name
-    if title:
-        for adapter in _REGISTRY.values():
-            if adapter.match_title(title):
-                return adapter.name
+        if osc.is_bare_shell(low):
+            return None
+    if not title:
+        return None
+    for adapter in _REGISTRY.values():
+        if adapter.match_title(title):
+            return adapter.name
     # Codex also spins a braille title. Only infer Claude when the command is inconclusive.
-    glyph = (title or "")[:1]
-    if glyph and "⠀" <= glyph <= "⣿":
+    if "⠀" <= title[:1] <= "⣿":
         return "claude"
     return None

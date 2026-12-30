@@ -42,17 +42,48 @@ def gemini_setup(lines: Sequence[object]) -> bool:
     return bool(re.fullmatch(r"[\w./-]+", url)) and (cut or words.endswith(_SETUP_END))
 
 
+_GEMINI_STATIC_PREFIX = "Gemini CLI ("
+_GEMINI_STATUS_PREFIXES: dict[str, tuple[str, ...]] = {
+    "◇": ("Ready",),
+    "✋": ("Action Required",),
+    "✦": ("Working…", "Working...", "Working"),
+    "⏲": ("Working…", "Working...", "Working"),
+}
+
+
 class GeminiAdapter(BaseAdapter):
     """Behavioral adapter for Gemini CLI."""
 
     name: str = "gemini"
-    # Gemini CLI sets dynamic status titles (Ready: ◇, Working: ✦, Action Required: ✋, Silent Working: ⏲)
+    # Gemini CLI sets dynamic status titles (`◇  Ready (<dir>)`, `✦  Working… (<dir>)` /
+    # `✦  <thought> (<dir>)`, `✋  Action Required (<dir>)`, `⏲  Working… (<dir>)`)
     # or static `Gemini CLI (<dir>)` while running under `node` on macOS/npm installs.
-    title_glyphs: tuple[str, ...] = ("◇", "✦", "✋", "⏲")
-    title_prefixes: tuple[str, ...] = ("Gemini CLI (",)
     command_names: tuple[str, ...] = ("gemini",)
     command_prefixes: tuple[str, ...] = ("gemini-",)
     prompts: tuple[tuple[str, str, str], ...] = GEMINI_PROMPTS
+
+    def match_title(self, title: str) -> bool:
+        t = (title or "").rstrip()
+        if not t:
+            return False
+        if t.startswith(_GEMINI_STATIC_PREFIX):
+            return len(t) > len(_GEMINI_STATIC_PREFIX) and t[len(_GEMINI_STATIC_PREFIX)] not in (")", " ")
+        g = t[:1]
+        statuses = _GEMINI_STATUS_PREFIXES.get(g)
+        if not statuses or len(t) < 3 or t[1] != " ":
+            return False
+        body = t[1:].lstrip(" ")
+        for status in statuses:
+            if body == status:
+                return True
+            prefix = f"{status} ("
+            if body.startswith(prefix) and len(body) > len(prefix) and body[len(prefix)] not in (")", " "):
+                return True
+        # Dynamic thought summaries use two spaces after ✦/⏲ and a trailing ` (<folder>)`.
+        if g in ("✦", "⏲") and t.startswith(f"{g}  ") and t.endswith(")"):
+            head, sep, folder = body[:-1].rpartition(" (")
+            return bool(sep and head.strip() and folder.strip() and ")" not in folder)
+        return False
 
     def extract_prompt_cmd(
         self, rows: Sequence[str], top: int, idx: int, last: int, kind: str, text: str

@@ -345,7 +345,7 @@ def _gemini_title_state(title, seen):
     g = (title or "")[:1]
     if g == "✋":
         return "waiting"
-    if g in ("✦", "⏲") and seen != "waiting_for_user":
+    if g in ("✦", "⏲"):
         return "working"
     return None
 
@@ -370,10 +370,10 @@ def _state(title, tail=None, cmd="", _ask_checked=False, live_shells=None):
                 return "waiting", False
             return ("working", True) if _claude_shells(raw_lines, live_shells) else ("done", False)  # an ended turn whose background shells still run
     seen = screen_state(tail or [], _ask_checked=True)["state"]
-    if kind == "gemini" and (gst := _gemini_title_state(title, seen)):
-        return gst, False
     if seen == "waiting_for_user":
         return "waiting", False
+    if kind == "gemini" and (gst := _gemini_title_state(title, seen)):
+        return gst, False
     if seen == "working":
         return "working", False
     if kind == "claude" and seen == "finished" and _claude_shells(tail or [], live_shells):

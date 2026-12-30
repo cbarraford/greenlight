@@ -137,19 +137,59 @@ def test_adapter_protocol_registry_and_identify_agent() -> None:
     # Gemini CLI 0.74.1 runs under `node` and communicates state via its title glyph or static prefix
     for title in (
         "◇  Ready (repo)",
+        "◇ Ready (repo)",
+        "◇  Ready",
+        "◇  Ready (very-long-workspace-name…",
         "✦  Working… (repo)",
+        "✦  Working... (repo)",
+        "✦  Working… (repo)   ",
         "✦  Analyzing tests (repo)",
+        "✦  Analyzing (foo) tests (repo)",
         "✋  Action Required (repo)",
+        "✋  Action Required",
         "⏲  Working… (repo)",
+        "⏲  Thinking deeply (repo)",
         "Gemini CLI (repo)",
+        "Gemini CLI (very-long-workspace…",
     ):
         assert harnesses.identify_agent(title, "node") == "gemini", title
         assert harnesses.identify_agent(title) == "gemini", title
     # Explicit harness command wins over a stale title from another harness
     assert harnesses.identify_agent("◇  Ready (repo)", "codex") == "codex"
-    # Plain node processes must never be misidentified as Gemini
-    for title in ("", "node", "vite", "npm run dev", "host.local", "Gemini notes"):
+    # Exited panes sitting at a bare shell must never match a stale agent title
+    for title, cmd in (
+        ("✦  Working… (repo)", "zsh"),
+        ("✋  Action Required (repo)", "-bash"),
+        ("◇  Ready (repo)", "/bin/zsh"),
+        ("Gemini CLI (repo)", "fish"),
+        ("✳ Working", "zsh"),
+        ("⠋ Spinning", "-zsh"),
+    ):
+        assert harnesses.identify_agent(title, cmd) is None, (title, cmd)
+    # Plain node processes and unrelated glyph-prefixed titles must never be misidentified as Gemini
+    for title in (
+        "",
+        "   ",
+        "node",
+        "vite",
+        "npm run dev",
+        "host.local",
+        "Gemini notes",
+        "Gemini CLI ()",
+        "Gemini CLI (",
+        "◇",
+        "◇ Dashboard",
+        "◇  Dashboard (repo)",
+        "◇  Ready ()",
+        "✦ Build",
+        "✦  Build",
+        "✦ Build (dev)",
+        "✦  (repo)",
+        "✋ Stop",
+        "⏲ 05:00",
+    ):
         assert harnesses.identify_agent(title, "node") is None, title
+        assert harnesses.identify_agent(title) is None, title
 
     # All prompts aggregated
     prompts = harnesses.all_prompts()
