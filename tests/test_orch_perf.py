@@ -374,12 +374,15 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     target = wts[1]
     sibling = wts[2]
 
-    # Nested unrelated git repo inside target (must NOT be hijacked by target)
+    # Unregistered nested git repo inside target (live pane + deleted-subdir pane must NOT be hijacked by target)
     nested_other = _init_repo(target / "vendor" / "nested-other").resolve()
     nested_sub = nested_other / "src"
     nested_sub.mkdir()
 
-    # Second registered repo in the fleet with an active pane clock
+    # Registered nested git repo inside target with NO tmux pane, only an external agent
+    nested_saved = _init_repo(target / "vendor" / "nested-saved").resolve()
+
+    # Second registered repo in the fleet with active panes (live dir + deleted subdir)
     other_repo = _init_repo(tmp_path / "other-repo").resolve()
     _git(other_repo, "remote", "add", "origin", "https://github.com/acme/other.git")
     other_wt = (tmp_path / "other-wt").resolve()
@@ -394,40 +397,50 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
          "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": str(500 + i)}
         for i, p in enumerate(wts)
     ]
-    pane_list.append(
+    pane_list.extend([
         {"handle": "%90", "session": "mc-10000090", "cwd": str(nested_sub), "at": now,
-         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "590"}
-    )
-    pane_list.append(
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "590"},
+        {"handle": "%94", "session": "mc-10000094", "cwd": f"{nested_other / 'gone-sub'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "594"},
         {"handle": "%91", "session": "mc-10000091", "cwd": str(other_wt), "at": now,
-         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "591"}
-    )
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "591"},
+        {"handle": "%92", "session": "mc-10000092", "cwd": f"{other_wt / 'gone-sub'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "592"},
+        {"handle": "%93", "session": "mc-10000093", "cwd": str(tmp_path), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "593"},
+    ])
 
-    monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(other_repo)])
+    def fake_external(paths):
+        # Mirror external.by_worktree_safe deepest-prefix ownership over `paths`.
+        owner = ab._owner_of(str(nested_saved), paths)
+        return {owner: [{"agent": "claude", "pid": 9999, "start": now - 10}]} if owner else {}
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(other_repo), str(nested_saved)])
     monkeypatch.setattr(ab, "revive", lambda: 100)
-    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ab.external, "by_worktree_safe", fake_external)
     monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
 
-    # Seed clocks for sibling (same repo), other_wt (different repo), and a vanished pane
+    # Seed clocks for sibling, other_wt, deleted-subdir pane in other_wt, non-git pane, and vanished pane
     sib_key = "mc-10000002:%3"
     other_key = "mc-10000091:%91"
+    other_del_key = "mc-10000092:%92"
+    left_wt_key = "mc-10000093:%93"
     gone_key = "mc-10000099:%99"
     run = {"start": (now - 30) * 1000, "active": now * 1000, "state": "working"}
-    ab._save_starts({sib_key: run["start"], other_key: run["start"], gone_key: run["start"]})
-    ab._save_json_0600(ab.RUN_STARTS, {sib_key: run, other_key: run, gone_key: run})
+    seed_starts = dict.fromkeys((sib_key, other_key, other_del_key, left_wt_key, gone_key), run["start"])
+    seed_runs = dict.fromkeys((sib_key, other_key, other_del_key, left_wt_key, gone_key), run)
 
-    # Seed revive file with full fleet so scoped scan must preserve sibling entries
+    # Seed revive file with target (stale sid), an exited target session, sibling, and other-repo entries
     revive_seed = {
         "server": 100,
         "agents": {
-            "mc-10000001": {"path": str(target), "cwd": str(target), "harness": "claude", "sid": "sid-target"},
+            "mc-10000001": {"path": str(target), "cwd": str(target), "harness": "claude", "sid": "sid-old"},
+            "mc-100000dd": {"path": str(target), "cwd": str(target), "harness": "claude", "sid": "sid-exited"},
             "mc-10000002": {"path": str(sibling), "cwd": str(sibling), "harness": "claude", "sid": "sid-sib"},
             "mc-10000091": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other"},
         },
     }
-    ab._write_json_0600(ab._revive_file(), revive_seed)
 
-    # First capture full-fleet baseline output for comparison
     def fake_live(ps, pm, recs):
         return {
             p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude",
@@ -441,14 +454,17 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     monkeypatch.setattr(ab, "_live", fake_live)
     monkeypatch.setattr(ab, "_server_start", lambda: 100)
 
+    ab._save_starts(seed_starts)
+    ab._save_json_0600(ab.RUN_STARTS, seed_runs)
+    ab._write_json_0600(ab._revive_file(), revive_seed)
     full_wts = ab.worktrees()
     full_terms = ab.terminals()
     expected_wts = [w for w in full_wts if w["path"] in (str(repo), str(target))]
     expected_terms = [t for t in full_terms if t["worktreeId"] == str(target)]
 
     # Reset clocks & revive file, then instrument scoped scan_worktrees(target)
-    ab._save_starts({sib_key: run["start"], other_key: run["start"], gone_key: run["start"]})
-    ab._save_json_0600(ab.RUN_STARTS, {sib_key: run, other_key: run, gone_key: run})
+    ab._save_starts(seed_starts)
+    ab._save_json_0600(ab.RUN_STARTS, seed_runs)
     ab._write_json_0600(ab._revive_file(), revive_seed)
 
     git_info_calls: list[str] = []
@@ -482,7 +498,7 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
 
     got_wts, got_terms = ab.scan_worktrees(str(target))
 
-    # 1. Output parity with full fleet scan (same rows, live sessionId/sessionCwd, terminals; nested repo not hijacked)
+    # 1. Output parity with full fleet scan (same rows, live sessionId/sessionCwd, terminals; nested repos/external not hijacked)
     assert got_wts == expected_wts
     assert got_terms == expected_terms
     target_row = next(w for w in got_wts if w["path"] == str(target))
@@ -497,14 +513,27 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     assert len(live_pane_sessions) == 1
     assert set(live_pane_sessions[0]) <= {"mc-10000000", "mc-10000001"}, live_pane_sessions
 
-    # 3. Revive file untouched (sibling & other-repo revive records preserved!)
-    assert json.loads(ab._revive_file().read_text()) == revive_seed
+    # 3. Revive file merges scoped target/root sessions (updating live, pruning exited) while preserving sibling & other-repo entries
+    revive_after = json.loads(ab._revive_file().read_text())
+    assert revive_after["server"] == 100
+    assert revive_after["agents"]["mc-10000001"]["sid"] == "sid-mc-10000001"
+    assert revive_after["agents"]["mc-10000000"]["sid"] == "sid-mc-10000000"
+    assert "mc-100000dd" not in revive_after["agents"]
+    assert revive_after["agents"]["mc-10000002"] == revive_seed["agents"]["mc-10000002"]
+    assert revive_after["agents"]["mc-10000091"] == revive_seed["agents"]["mc-10000091"]
 
-    # 4. Clocks for live sibling AND live other-repo pane preserved; vanished pane pruned
+    # After a server restart clears revive.json, scoped scan still records target's live agent
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    ab.scan_worktrees(str(target))
+    restarted = json.loads(ab._revive_file().read_text())["agents"]
+    assert restarted["mc-10000001"]["sid"] == "sid-mc-10000001"
+
+    # 4. Clocks for live sibling, other-repo pane, AND deleted-subdir other-repo pane preserved; non-git & vanished pruned
     starts, runs = ab._load_starts(), ab._load_run_starts()
-    assert starts[sib_key] == run["start"] and runs[sib_key] == run
-    assert starts[other_key] == run["start"] and runs[other_key] == run
-    assert gone_key not in starts and gone_key not in runs
+    for keep_key in (sib_key, other_key, other_del_key):
+        assert starts[keep_key] == run["start"] and runs[keep_key] == run
+    for drop_key in (left_wt_key, gone_key):
+        assert drop_key not in starts and drop_key not in runs
 
     # 5. Symlink alias resolves identically without fleet scan
     git_info_calls.clear()
@@ -514,21 +543,32 @@ def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_
     assert alias_terms == expected_terms
     assert len(git_info_calls) <= 2
 
-    # 6. Missing / non-git target and None fall back cleanly to full fleet scan
+    # 6. Missing / non-git / empty / bare-name targets and None fall back cleanly to full fleet scan (never resolve against CWD)
     plain_dir = tmp_path / "plain-dir"
     plain_dir.mkdir()
-    for fallback_target in (None, str(plain_dir), str(tmp_path / "does-not-exist")):
+    monkeypatch.chdir(tmp_path)  # ./wt-1 exists as a git worktree in CWD; bare name must still fall back!
+    for fallback_target in (None, "", "wt-1", str(plain_dir), str(tmp_path / "does-not-exist")):
         fb_wts, fb_terms = ab.scan_worktrees(fallback_target)
         assert len(fb_wts) == len(full_wts)
         assert len(fb_terms) == len(full_terms)
+    monkeypatch.chdir(target)  # even when CWD itself is a worktree, "" must fall back to full fleet
+    fb_empty_wts, fb_empty_terms = ab.scan_worktrees("")
+    assert len(fb_empty_wts) == len(full_wts)
+    assert len(fb_empty_terms) == len(full_terms)
 
 
 def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypatch):
     import secrets
+    import shutil
     import ade_basement as ab
 
     tmux_exe = ab.tmux_bin()
-    if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+    if not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
         pytest.skip("tmux not available")
 
     monkeypatch.delenv("GIT_CONFIG", raising=False)
@@ -544,9 +584,18 @@ def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypat
         _git(repo, "worktree", "add", "-qb", f"feat-{i}", str(wt))
         wts.append(wt)
 
+    # Also add 6 unrelated repos with active panes and seeded clocks to verify multi-repo O(1) subprocesses
+    other_repos = []
+    for j in range(6):
+        or_path = _init_repo(tmp_path / f"other-repo-{j}").resolve()
+        _git(or_path, "remote", "add", "origin", f"https://github.com/acme/other-{j}.git")
+        other_repos.append(or_path)
+
     sock = f"gl-test-speed6-{os.getpid()}-{secrets.token_hex(4)}"
     monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
-    ab.remember(str(repo))
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    for r in (repo, *other_repos):
+        ab.remember(str(r))
 
     real_run = subprocess.run
     try:
@@ -561,9 +610,28 @@ def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypat
                 [tmux_exe, "-L", sock, "select-pane", "-t", f"={sess}:", "-T", "✳ Claude Code"],
                 check=True, capture_output=True,
             )
+        for j, or_path in enumerate(other_repos):
+            sess = f"mc-300000{j:02x}"
+            real_run(
+                [tmux_exe, "-L", sock, "new-session", "-d", "-s", sess, "-c", str(or_path),
+                 "-e", "GREENLIGHT_SUBSCRIPTION=work", "/bin/sleep", "120"],
+                check=True, capture_output=True,
+            )
+            real_run(
+                [tmux_exe, "-L", sock, "select-pane", "-t", f"={sess}:", "-T", "✳ Claude Code"],
+                check=True, capture_output=True,
+            )
 
         target = os.path.realpath(str(wts[1]))
         ab.scan_worktrees(target)  # warmup (first_run + external cache)
+
+        # Seed active clocks for every other-repo pane so _partition_panes checks all of them
+        now_ms = int(time.time() * 1000)
+        other_keys = [f"{p['session']}:{p['handle']}" for p in ab.panes() if p["session"].startswith("mc-300000")]
+        assert len(other_keys) == 6
+        run = {"start": now_ms - 30_000, "active": now_ms, "state": "working"}
+        ab._save_starts(dict.fromkeys(other_keys, run["start"]))
+        ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys(other_keys, run))
 
         calls: list[list[str]] = []
 
@@ -575,7 +643,11 @@ def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypat
         got_wts, got_terms = ab.scan_worktrees(target)
         assert {w["path"] for w in got_wts} == {str(repo), target}
         assert [t["worktreeId"] for t in got_terms] == [target]
-        assert len(calls) <= 20, f"expected <= 20 subprocesses on 15 worktrees, got {len(calls)}"
+        assert len(calls) <= 20, f"expected <= 20 subprocesses on 15 siblings + 6 other repos, got {len(calls)}: {calls}"
+        # All 6 other-repo clocks must survive the scoped scan
+        starts, runs = ab._load_starts(), ab._load_run_starts()
+        for k in other_keys:
+            assert starts[k] == run["start"] and runs[k] == run
     finally:
         real_run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
 
