@@ -152,11 +152,13 @@ def _saved_fix_peers() -> list[dict[str, Any]] | None:
     if not isinstance(rows, list):
         return None
     for r in rows:
+        nxt = r.get("next") if isinstance(r, dict) else None
         if (
             not isinstance(r, dict)
             or not (isinstance(r.get("id"), str) and r["id"])
             or not isinstance(r.get("mr"), dict | None)
             or not isinstance(r.get("card"), str | None)
+            or (nxt is not None and not (isinstance(nxt, dict) and isinstance(nxt.get("step"), str)))
         ):
             return None
     return rows
@@ -185,7 +187,11 @@ def _check_saved_fix(row: dict[str, Any], w: dict[str, Any]) -> str:
     peers = _saved_fix_peers()
     if peers is None:
         return "Could not confirm peer workspaces. Refresh before starting a fix."
-    if orchestrate.peer_left_push(row, peers):
+    try:
+        peer_left = orchestrate.peer_left_push(row, peers)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "Could not confirm peer workspaces. Refresh before starting a fix."
+    if peer_left:
         return "Another workspace has your decision about this request. Answer it there first."
     try:
         if orchestrate.current_mr_state(row) != orchestrate.scanned_mr_state(row):

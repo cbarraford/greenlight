@@ -1103,6 +1103,10 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
         {"worktreeId": "w-partial", "displayName": "partial", "path": "/srv/w/partial", "repo": "widgets", "branch": "feat2"},
         {"state": "idle"},
     )
+    live_bad_card = (
+        {"worktreeId": "w-bad-card", "displayName": "bad-card", "path": "/srv/w/bad-card", "repo": "widgets", "branch": "feat3"},
+        {"state": "idle"},
+    )
 
     last_file = tmp_path / "last.json"
     last_file.write_text(json.dumps({
@@ -1122,7 +1126,7 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
     src_mod.clear_caches()
 
     hooks = DashDataSource(
-        live_agents=lambda **kw: {"w-good": live_good, "w-partial": live_partial},
+        live_agents=lambda **kw: {"w-good": live_good, "w-partial": live_partial, "w-bad-card": live_bad_card},
         usage_now=lambda since=0: [],
         host_metrics_now=lambda: None,
         add_resume=lambda *a, **kw: True,
@@ -1130,7 +1134,11 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
         scan_error=lambda *a, **kw: None,
     )
     snap = snap_mod.snapshot(source=hooks)
-    assert sorted(p["name"] for p in snap["pucks"]) == ["good", "partial"]
+    assert sorted(p["name"] for p in snap["pucks"]) == ["bad-card", "good", "partial"]
+    live_board_rows = snap_mod._read_board_rows(source=hooks)[0]
+    assert {r["name"]: isinstance(r.get("card"), str) and bool(r["card"]) for r in live_board_rows} == {
+        "bad-card": True, "good": True, "partial": True,
+    }
 
     empty_hooks = hooks.with_overrides(live_agents=lambda **kw: {})
     snap_empty = snap_mod.snapshot(source=empty_hooks)
@@ -1138,7 +1146,7 @@ def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_pa
 
     # board() with live listing and with scan-only fallback (live_agents raising)
     board_live = snap_mod.board(source=hooks)
-    assert "good" in board_live and "partial" in board_live
+    assert "good" in board_live and "partial" in board_live and "bad-card" in board_live
     scan_only_hooks = hooks.with_overrides(live_agents=lambda **kw: (_ for _ in ()).throw(RuntimeError("no ADE")))
     board_scan = snap_mod.board(source=scan_only_hooks)
     assert "good" in board_scan
@@ -1184,9 +1192,16 @@ def test_branch_base_prefers_non_origin_target_and_ignores_non_string_target(tmp
     monkeypatch.setattr(greenlight, "STATE", state_dir)
     src_mod.clear_caches()
 
-    # Repo with origin/main and upstream/release (diverged from main); MR targets release.
+    # Repo with origin/main, corp/release (sorts before upstream), and upstream/release; MR targets release.
     origin_src = tmp_path / "origin-src"
     _init_committed_repo(origin_src, "main")
+    corp_src = tmp_path / "corp-src"
+    subprocess.run(["git", "clone", "-q", str(origin_src), str(corp_src)], check=True, capture_output=True)
+    _git_run(corp_src, "checkout", "-q", "-b", "release")
+    (corp_src / "corp-only.txt").write_text("corp\n")
+    _git_run(corp_src, "add", "corp-only.txt")
+    _git_run(corp_src, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "corp rel")
+
     upstream_src = tmp_path / "upstream-src"
     subprocess.run(["git", "clone", "-q", str(origin_src), str(upstream_src)], check=True, capture_output=True)
     _git_run(upstream_src, "checkout", "-q", "-b", "release")
@@ -1196,7 +1211,9 @@ def test_branch_base_prefers_non_origin_target_and_ignores_non_string_target(tmp
 
     work = tmp_path / "work"
     subprocess.run(["git", "clone", "-q", str(origin_src), str(work)], check=True, capture_output=True)
+    _git_run(work, "remote", "add", "corp", str(corp_src))
     _git_run(work, "remote", "add", "upstream", str(upstream_src))
+    _git_run(work, "fetch", "-q", "corp")
     _git_run(work, "fetch", "-q", "upstream")
     _git_run(work, "checkout", "-q", "-b", "feat-rel", "upstream/release")
     (work / "feat.txt").write_text("feat\n")
@@ -1258,7 +1275,23 @@ def test_saved_fix_and_merge_snapshot_tolerate_damaged_peer_rows(tmp_path, monke
     live = {"branch": "feat", "comment": "ship"}
     last_file = tmp_path / "last.json"
 
-    for bad_rows in ([{}], [{"id": "w-2", "mr": "broken"}], [123]):
+    peer_card = ws_state.load("peer-ws")
+    peer_card["forks"] = {"k": {"answer": "Leave it"}}
+    ws_state.save(peer_card)
+    broken_next_peer = {
+        "id": "w-2",
+        "card": "peer-ws",
+        "forge": "github",
+        "project": "acme/widgets",
+        "mr": {"iid": 7, "sha": "abc123", "state": "open"},
+        "next": "broken",
+    }
+    broken_verify_peer = {
+        **broken_next_peer,
+        "mr": {"iid": 7, "sha": "abc123", "state": "open", "verify": "broken"},
+        "next": {"step": "verified"},
+    }
+    for bad_rows in ([{}], [{"id": "w-2", "mr": "broken"}], [123], [row, broken_next_peer], [row, broken_verify_peer]):
         last_file.write_text(json.dumps({"ts": 1700, "rows": bad_rows}))
         err = run_ops._check_saved_fix(row, live)
         assert "Refresh before starting a fix." in err, (bad_rows, err)
