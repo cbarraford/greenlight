@@ -421,7 +421,8 @@ def interactive_flags(name, cwd=None, model=None, effort=None, trust_cwd=None):
 def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
     gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt;
-    dash-prefixed prompts attach with =form to avoid option parsing while other prompts stay separate so yargs preserves outer quotes).
+    dash-prefixed prompts attach with =form to avoid option parsing while other prompts stay separate so yargs preserves outer quotes,
+    and agy gets a leading space because its post-parse guard rejects any dash-prefixed value matching a flag name even with =).
     It carries the same permission args as a headless run, and trust(name, cwd, trusted=trust_cwd). model (a routed one,
     e.g. config `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
@@ -431,7 +432,10 @@ def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None)
         return base
     flag = {"opencode": ("--prompt", "--prompt"), "gemini": ("-i", "--prompt-interactive"), "agy": ("-i", "--prompt-interactive")}.get(name)
     if flag:
-        return [*base, f"{flag[1]}={prompt}"] if prompt.startswith("-") else [*base, flag[0], prompt]
+        plain_flag, eq_flag = flag
+        if prompt.startswith("-"):
+            return [*base, f"{eq_flag}={' ' if name == 'agy' else ''}{prompt}"]
+        return [*base, plain_flag, prompt]
     return [*base, "--", prompt]
 
 

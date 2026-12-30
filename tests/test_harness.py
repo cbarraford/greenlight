@@ -1855,11 +1855,27 @@ def test_codex_unavailable_checks_codex_api_key_not_openai_api_key(harness_env, 
 
 
 def test_interactive_protects_dash_prefixed_and_quoted_prompts(harness_env):
-    for prompt in ("- Fix bug", "--help", "--dangerously-skip-permissions", "- item 1\n- a=b", '-"foo"', "-'foo'"):
+    dash_prompts = (
+        "- Fix bug",
+        "--help",
+        "-h",
+        "--dangerously-skip-permissions",
+        "--model",
+        "--model=foo",
+        "-model",
+        "-i",
+        "-p",
+        "-v",
+        "--version",
+        "- item 1\n- a=b",
+        '-"foo"',
+        "-'foo'",
+    )
+    for prompt in dash_prompts:
         assert harness.interactive("opencode", prompt)[-1] == f"--prompt={prompt}"
         assert harness.interactive("gemini", prompt)[-1] == f"--prompt-interactive={prompt}"
-        assert harness.interactive("agy", prompt)[-1] == f"--prompt-interactive={prompt}"
-        assert harness.interactive("antigravity", prompt)[-1] == f"--prompt-interactive={prompt}"
+        assert harness.interactive("agy", prompt)[-1] == f"--prompt-interactive= {prompt}"
+        assert harness.interactive("antigravity", prompt)[-1] == f"--prompt-interactive= {prompt}"
         for name in ("opencode", "gemini", "agy", "antigravity"):
             cmd = harness.interactive(name, prompt)
             assert prompt not in cmd, (name, cmd)
@@ -1867,10 +1883,62 @@ def test_interactive_protects_dash_prefixed_and_quoted_prompts(harness_env):
             assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
 
     # Non-dash prompts stay separate tokens so yargs-based CLIs (opencode, gemini) preserve matching outer quotes
-    for prompt in ('"go"', "'go'", '""', "''", '"-foo"', "'--help'", '"a" "b"'):
+    for prompt in ('"go"', "'go'", '""', "''", '"-foo"', "'--help'", '"a" "b"', " --model", " -i"):
         assert harness.interactive("opencode", prompt)[-2:] == ["--prompt", prompt]
         assert harness.interactive("gemini", prompt)[-2:] == ["-i", prompt]
         assert harness.interactive("agy", prompt)[-2:] == ["-i", prompt]
         assert harness.interactive("antigravity", prompt)[-2:] == ["-i", prompt]
         for name in ("claude", "codex", "pi"):
             assert harness.interactive(name, prompt)[-2:] == ["--", prompt]
+
+
+def test_interactive_agy_real_parser_accepts_recognized_flags(gl_home, tmp_path):
+    """Exercise harness.interactive('agy', ...) through the real agy parser when installed."""
+    import shutil
+
+    agy_bin = harness.binary("agy")
+    resolved = agy_bin if os.path.isabs(agy_bin) else shutil.which(agy_bin)
+    if not resolved or not os.access(resolved, os.X_OK):
+        return
+    iso = tmp_path / "agy-iso"
+    iso.mkdir()
+    env = {**os.environ, "HOME": str(iso), "XDG_CONFIG_HOME": str(iso), "XDG_DATA_HOME": str(iso), "AGY_HOME": str(iso)}
+
+    # Control: bare --prompt-interactive=<recognized flag> still triggers agy's exit-2 guard
+    control = subprocess.run(
+        [resolved, "--mode", "accept-edits", "--prompt-interactive=--dangerously-skip-permissions"],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+        start_new_session=True, check=False,
+    )
+    assert control.returncode == 2 and "took" in (control.stderr or ""), (control.returncode, control.stderr)
+
+    # Every recognized flag name, =form, single-dash Go flag, help flag, and non-dash variant must pass CLI parsing
+    # and reach interactive TUI startup (bubbletea opening /dev/tty, which fails fast in a detached session).
+    prompts = (
+        "--dangerously-skip-permissions",
+        "--model",
+        "--model=foo",
+        "-model",
+        "-i",
+        "-p",
+        "-c",
+        "-r",
+        "-v",
+        "--version",
+        "-h",
+        "--help",
+        "- Fix bug",
+        " --model",
+    )
+    for prompt in prompts:
+        cmd = harness.interactive("agy", prompt)
+        assert cmd[0] == resolved
+        res = subprocess.run(
+            cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+            start_new_session=True, check=False,
+        )
+        assert res.returncode == 0, (prompt, cmd, res.returncode, res.stdout, res.stderr)
+        assert "Usage of agy" not in (res.stderr or "") and "Error:" not in (res.stderr or ""), (
+            prompt, cmd, res.stdout, res.stderr,
+        )
+        assert "TTY" in (res.stdout or "") or "tty" in (res.stdout or ""), (prompt, cmd, res.stdout, res.stderr)
