@@ -139,6 +139,7 @@ def test_pre_commit_hook_blocks_bad_staged_python(tmp_path):
     (repo / "scripts").mkdir()
     (repo / "scripts" / "check_safety.py").write_text("print('ok')\n")
     shutil.copy2(ROOT / "scripts" / "check_diff_quality.py", repo / "scripts" / "check_diff_quality.py")
+    shutil.copytree(ROOT / "scripts" / "_gl", repo / "scripts" / "_gl", ignore=shutil.ignore_patterns("__pycache__"))
     (repo / "good.py").write_text("x = 1\n")
     git("add", ".")
     git("commit", "-m", "init")
