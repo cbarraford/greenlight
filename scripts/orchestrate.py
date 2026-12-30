@@ -249,7 +249,8 @@ def current_mr_state(r):
     mr = r.get("mr") or {}
     if not mr.get("iid"):
         return None
-    live = greenlight.mr_details(r["project"], mr["iid"], r["forge"])
+    live = dict(greenlight.mr_details(r["project"], mr["iid"], r["forge"]))
+    greenlight.live_cascade(r, live)
     candidate = greenlight.release_milestone(r["project"], r["forge"]) if not live.get("milestone") and "milestone" in greenlight.lifecycle(r["project"])[1] else None
     nxt = greenlight.evaluate(r, live, candidate)
     threads = (hashlib.sha1(json.dumps(sorted(greenlight.thread_line(d) for d in greenlight.unresolved(live))).encode()).hexdigest()[:12]
