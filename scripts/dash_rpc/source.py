@@ -228,16 +228,21 @@ def _read_cached_json_file(
     return raw
 
 
+def _is_keyable_row(r: Any) -> bool:
+    """True when ``r`` has the string id/name and optional string card needed by ``ws_state.keyed``."""
+    return (
+        isinstance(r, dict)
+        and isinstance(r.get("id"), str) and bool(r["id"])
+        and isinstance(r.get("name"), str) and bool(r["name"])
+        and isinstance(r.get("card"), str | None)
+    )
+
+
 def _scanned_row_for(*, worktree_id: str | None = None, path: str | None = None) -> dict[str, Any]:
     """Look up a keyed row from last.json by worktree id or path (empty dict if unavailable)."""
     import ws_state  # noqa: PLC0415
 
-    valid = [
-        r for r in _last_rows()
-        if isinstance(r.get("id"), str) and r["id"]
-        and isinstance(r.get("name"), str) and r["name"]
-        and isinstance(r.get("card"), str | None)
-    ]
+    valid = [r for r in _last_rows() if _is_keyable_row(r)]
     keyed = ws_state.keyed(valid, migrate=False) if valid else []
     if worktree_id:
         return next((r for r in keyed if r.get("id") == worktree_id), {})

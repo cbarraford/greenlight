@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from agent_sessions import add_sessions, agent_sessions, created, harness_bin
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
+    _is_keyable_row,
     _last_rows,
     _scanned_row_for,
     bind_source,
@@ -321,7 +323,10 @@ def _validate_expected_merge(r: dict[str, Any], m: dict[str, Any], expected: dic
 
 
 def _last_row_at(path: str) -> dict[str, Any]:
-    return {r["path"]: r for r in _last_rows() if isinstance(r.get("path"), str)}.get(path) or {}
+    from dashboard_rows import _normalize_row  # noqa: PLC0415
+
+    row = {r["path"]: r for r in _last_rows() if isinstance(r.get("path"), str)}.get(path)
+    return _normalize_row(dict(row)) if isinstance(row, dict) else {}
 
 
 def tree_merge(
@@ -339,7 +344,7 @@ def tree_merge(
         return {"error": phone_origin.WHY}
     r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
+    m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r and not r.get("_mr_inconclusive") else None
     if not m or not r["mr"].get("sha") or automatic and not m.get("auto"):
         return {"error": "greenlight doesn't say this can merge now"}
     if expected is not None and (drift := _validate_expected_merge(r, m, expected)):
@@ -369,7 +374,7 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
 
     r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    if not r or not any(x["kind"] == "ready" for x in moves_fn(r)):
+    if not r or r.get("_mr_inconclusive") or not any(x["kind"] == "ready" for x in moves_fn(r)):
         return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
     greenlight.run(r["next"]["cmd"], timeout=90)
     return {"op": "ready", "path": path, "ok": True, "ref": r["mr"].get("ref"), "sha": r["mr"].get("sha")}
@@ -384,7 +389,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
 
     r = _last_row_at(path)
     moves_fn = resolve("moves", _default_moves, source=source)
-    m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r else None
+    m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r and not r.get("_mr_inconclusive") else None
     base = {
         "op": "signoff",
         "path": path,
@@ -534,9 +539,11 @@ def _sidebar_scan(frame: Any) -> tuple[dict[str, Any], Any]:
         valid_rows = [
             r for r in (raw_rows if isinstance(raw_rows, list) else []) if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"]
         ]
-        keyed_rows = frame.cards.keyed(valid_rows) if all("id" in r and "name" in r for r in valid_rows) else valid_rows
-        scan = {r["path"]: r for r in keyed_rows}
-        _default_seed_display_mains(keyed_rows, frame.checklists, frame.remotes)
+        keyable = [r for r in valid_rows if _is_keyable_row(r)]
+        if keyable:
+            frame.cards.keyed(keyable)
+        scan = {r["path"]: r for r in valid_rows}
+        _default_seed_display_mains(valid_rows, frame.checklists, frame.remotes)
         return scan, frame.blocks
     except (OSError, ValueError, KeyError, AttributeError):
         return {}, None
@@ -794,50 +801,115 @@ def _non_origin_remotes(path: str, git_fn: Any, *, exclude: set[str] | frozenset
     return ordered
 
 
-def _first_merge_base(git_fn: Any, refs: list[str] | tuple[str, ...]) -> tuple[str, str]:
+_BAD_BRANCH_CHARS = frozenset(" ~^:?*[\\")
+
+
+def _valid_branch_name(name: Any) -> str | None:
+    if not isinstance(name, str) or not name or name.startswith(("-", "/")) or name.endswith(("/", ".")):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in _BAD_BRANCH_CHARS for ch in name):
+        return None
+    if "//" in name or ".." in name or "@{" in name:
+        return None
+    if any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")):
+        return None
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return name
+
+
+def _qualify_remote_refs(refs: Iterable[str], remotes: Iterable[str]) -> list[tuple[str, str]]:
+    """Qualify abbreviated ``<remote>/<branch>`` refs unconditionally as ``refs/remotes/...``."""
+    ordered_rems = sorted(dict.fromkeys(r for r in remotes if r), key=len, reverse=True)
+    out: list[tuple[str, str]] = []
     for ref in refs:
+        if "\x00" in ref:
+            continue
+        rem = next((r for r in ordered_rems if ref.startswith(f"{r}/")), ref.partition("/")[0])
+        out.append((f"refs/remotes/{ref}", rem))
+    return out
+
+
+def _first_merge_base(git_fn: Any, refs: Iterable[tuple[str, str]]) -> tuple[str, str, str]:
+    for ref, remote in refs:
+        if "\x00" in ref:
+            continue
+        try:
+            ref.encode("utf-8")
+        except UnicodeEncodeError:
+            continue
         r = git_fn("merge-base", "HEAD", ref)
         if r.returncode == 0 and (base := r.stdout.strip()):
-            return base, ref
-    return "", ""
+            return base, ref, remote
+    return "", "", ""
 
 
-def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
-    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
-    remote's default branch (origin, then another remote like upstream), else a local default branch when HEAD is on
-    another branch. ("", "") when there's no such ref here."""
+def _branch_base_label(ref: str, remote: str, git_fn: Any) -> str:
+    if ref.startswith("refs/heads/"):
+        return ref.removeprefix("refs/heads/")
+    if remote:
+        prefix = f"refs/remotes/{remote}/"
+        target = ref
+        if ref == f"{prefix}HEAD":
+            sym = git_fn("symbolic-ref", "--quiet", ref)
+            if sym.returncode == 0 and (resolved := sym.stdout.strip()):
+                target = resolved
+        if target.startswith(prefix):
+            return target.removeprefix(prefix)
+        for pfx in ("refs/remotes/", "refs/heads/"):
+            if target.startswith(pfx):
+                return target.removeprefix(pfx)
+        return target
+    return git_fn("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
+
+
+def _branch_base(path: str, git_fn: Any) -> tuple[str, str, str]:
+    """(commit, ref, remote) a branch's own changes start from: its open MR's target (a stacked MR, a release branch),
+    else the remote's default branch (origin, then another remote like upstream), else a local default branch when HEAD
+    is on another branch. ("", "", "") when there's no such ref here."""
     import ade_common  # noqa: PLC0415
 
     mr = _scanned_row_for(path=path).get("mr")
     raw_target = mr.get("target_branch") if isinstance(mr, dict) else None
-    target_branch = raw_target if isinstance(raw_target, str) and raw_target else None
-    tried = {"origin", ade_common.base_remote_name(path)}
+    target_branch = _valid_branch_name(raw_target)
+    base_rem = ade_common.base_remote_name(path)
+    tried = {"origin", base_rem}
     other_remotes: list[str] | None = None
 
     if target_branch:
-        base, ref = _first_merge_base(git_fn, ade_common.target_refs(path, target_branch))
+        base, ref, remote = _first_merge_base(
+            git_fn, _qualify_remote_refs(ade_common.target_refs(path, target_branch), tried),
+        )
         if base:
-            return base, ref
+            return base, ref, remote
         other_remotes = _non_origin_remotes(path, git_fn, exclude=tried)
-        base, ref = _first_merge_base(git_fn, [f"{rem}/{target_branch}" for rem in other_remotes])
+        base, ref, remote = _first_merge_base(
+            git_fn, [(f"refs/remotes/{rem}/{target_branch}", rem) for rem in other_remotes],
+        )
         if base:
-            return base, ref
+            return base, ref, remote
 
-    base, ref = _first_merge_base(git_fn, (*ade_common.default_branch_refs(path), "origin/develop"))
+    base, ref, remote = _first_merge_base(
+        git_fn, _qualify_remote_refs((*ade_common.default_branch_refs(path), "origin/develop"), tried),
+    )
     if base:
-        return base, ref
+        return base, ref, remote
 
     if other_remotes is None:
         other_remotes = _non_origin_remotes(path, git_fn, exclude=tried)
     for rem in other_remotes:
-        base, ref = _first_merge_base(git_fn, (f"{rem}/HEAD", f"{rem}/main", f"{rem}/master", f"{rem}/develop"))
+        base, ref, remote = _first_merge_base(
+            git_fn, [(f"refs/remotes/{rem}/{b}", rem) for b in ("HEAD", "main", "master", "develop")],
+        )
         if base:
-            return base, ref
+            return base, ref, remote
 
     cur_res = git_fn("symbolic-ref", "--quiet", "--short", "HEAD")
     cur = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
     local_cands = dict.fromkeys(([target_branch] if target_branch else []) + ["main", "master", "develop"])
-    return _first_merge_base(git_fn, [f"refs/heads/{b}" for b in local_cands if b != cur])
+    return _first_merge_base(git_fn, [(f"refs/heads/{b}", "") for b in local_cands if b != cur])
 
 
 def _tree_info_shortstat(path: str, git_fn: Any) -> str:
@@ -1486,15 +1558,12 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     git = lambda *a: subprocess.run(["git", "-C", path, "-c", "core.quotepath=false", *a], capture_output=True, text=True, errors="replace", timeout=30)
     base, label = "HEAD", "HEAD"
     if mode == "branch":
-        base, ref = _branch_base(path, git)
+        base, ref, remote = _branch_base(path, git)
         if not base:
             if _is_bare_repo(path, git):
                 return {"error": _BARE_DIFF_ERROR}
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
-        if ref.startswith("refs/heads/"):
-            label = ref.removeprefix("refs/heads/")
-        else:
-            label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
+        label = _branch_base_label(ref, remote, git)
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)

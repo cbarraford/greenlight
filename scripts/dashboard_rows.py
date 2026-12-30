@@ -230,9 +230,11 @@ def hidden_tree(w, row=None):
     shown nowhere (ade_common.hidden_scratch). row: its scan row, whose MR or goal (a backfill) keeps it. The comment counts
     as the scan reads it: an old "dispatched <date>" status line is no goal (greenlight.goal_with_backfill)."""
     c = (w.get("comment") or "").strip()
-    goal = (row or {}).get("goal") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
+    raw_goal = (row or {}).get("goal")
+    goal = (raw_goal if isinstance(raw_goal, str) else "") or ("" if greenlight.STATUS_LINE_RE.search(c) else c)
+    raw_mr = (row or {}).get("mr")
     return ade_common.hidden_scratch(w.get("path"), goal=goal, agents=w.get("agents"),
-                                     mr=(row or {}).get("mr"), main=bool(w.get("isMainWorktree")))
+                                     mr=raw_mr if isinstance(raw_mr, dict) else None, main=bool(w.get("isMainWorktree")))
 
 
 def live_rows(rows, live, *, bases=None):
@@ -270,19 +272,35 @@ def live_rows(rows, live, *, bases=None):
 
 
 def _normalize_row(r):
-    """Ensure a scan row's agent/next dicts exist with safe defaults (handles corrupt/partial last.json rows)."""
+    """Ensure a scan row's nested fields have safe shapes (handles corrupt/partial last.json rows)."""
     if not isinstance(r.get("project"), str):
         r["project"] = ""  # progress(), moves() and the sign-off move read r["project"] once a row has a forge or an MR
+    if not isinstance(r.get("path"), str):
+        r["path"] = ""
+    if not isinstance(r.get("goal"), str):
+        r["goal"] = ""
+    if not isinstance(r.get("card"), str | None):
+        r.pop("card", None)
+    mr = r.get("mr")
+    if mr is not None and not isinstance(mr, dict):
+        r["mr"] = None
+        r["_mr_inconclusive"] = True
+    for key in ("life", "rebase", "local"):
+        if r.get(key) is not None and not isinstance(r.get(key), dict):
+            r.pop(key, None)
     ag = r.get("agent")
     r["agent"] = ag if isinstance(ag, dict) else {"state": "none", "type": None, "last": ""}
-    r["agent"].setdefault("state", "none")
+    if not isinstance(r["agent"].get("state"), str) or not r["agent"]["state"]:
+        r["agent"]["state"] = "none"
     r["agent"].setdefault("type", None)
     last = r["agent"].get("last")
     r["agent"]["last"] = last if isinstance(last, str) else ""
     nx = r.get("next")
     r["next"] = nx if isinstance(nx, dict) else {"step": "freeform", "owner": "parked", "action": ""}
-    r["next"].setdefault("step", "freeform")
-    r["next"].setdefault("owner", "parked")
+    if not isinstance(r["next"].get("step"), str) or not r["next"]["step"]:
+        r["next"]["step"] = "freeform"
+    if not isinstance(r["next"].get("owner"), str) or not r["next"]["owner"]:
+        r["next"]["owner"] = "parked"
     action = r["next"].get("action")
     r["next"]["action"] = action if isinstance(action, str) else ""
     return r

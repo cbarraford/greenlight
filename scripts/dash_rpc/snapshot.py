@@ -22,6 +22,7 @@ from dash_rpc.page_design import STATES, cached_page, page_change, page_sigs, su
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
+    _is_keyable_row,
     _last_rows,
     _load_last_json,
     _read_cached_json_file,
@@ -304,12 +305,7 @@ def _read_board_rows(
                     and parking.says_parked(r.get("comment")) and not parking.says_parked(w.get("comment"))):
                 r["next"] = {"step": "freeform", "owner": "greenlight", "action": NEXT_SCAN}  # unparked since that scan: it's worked on again
     else:
-        rows = [
-            _normalize_row(r) for r in rows
-            if isinstance(r.get("id"), str) and r["id"]
-            and isinstance(r.get("name"), str) and r["name"]
-            and isinstance(r.get("card"), str | None)
-        ]
+        rows = [_normalize_row(r) for r in rows if _is_keyable_row(r)]
     if any(not r.get("card") for r in rows):
         import ws_state  # noqa: PLC0415
 
@@ -887,6 +883,9 @@ def quick_puck_snapshot(
     matches, idx, ws_path = found
 
     cloned = [_clone_row(m) for m in matches]
+    for m in cloned:
+        if not isinstance(m.get("card"), str | None):
+            m.pop("card", None)
     r = frame.cards.keyed(cloned)[idx]
     _normalize_row(r)
     r.setdefault("goal", "")

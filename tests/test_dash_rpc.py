@@ -1314,3 +1314,253 @@ def test_saved_fix_and_merge_snapshot_tolerate_damaged_peer_rows(tmp_path, monke
     assert saved["scan_id"] != "old-scan"
     assert saved["rows"][0]["mr"]["state"] == "merged"
     assert (tmp_path / "scan_id").read_text().startswith(saved["scan_id"] + " ")
+
+
+def test_branch_base_qualifies_remote_refs_slash_remotes_and_nul_target(tmp_path, monkeypatch):
+    """Remote refs stay unambiguous when shadowed locally, slash remotes strip cleanly, and NUL targets fall back."""
+    import greenlight
+    from dash_rpc import source as src_mod
+    from dash_rpc import trees as trees_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(greenlight, "STATE", state_dir)
+    src_mod.clear_caches()
+
+    src = tmp_path / "src"
+    _init_committed_repo(src, "main")
+    (src / "base2.txt").write_text("base2\n")
+    _git_run(src, "add", "base2.txt")
+    _git_run(src, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "base2")
+
+    # 1. Ambiguous remote ref: upstream without HEAD + local branch `upstream/main` at HEAD must still diff against refs/remotes/upstream/main.
+    clone = tmp_path / "upstream-shadow"
+    subprocess.run(["git", "clone", "-q", "-o", "upstream", str(src), str(clone)], check=True, capture_output=True)
+    _git_run(clone, "checkout", "-q", "-b", "feat")
+    (clone / "feature.txt").write_text("feature\n")
+    _git_run(clone, "add", "feature.txt")
+    _git_run(clone, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "feature")
+    _git_run(clone, "remote", "set-head", "upstream", "-d")
+    _git_run(clone, "branch", "upstream/main", "HEAD")
+
+    d_shadow = trees_mod.tree_diff(str(clone), "branch")
+    assert "error" not in d_shadow, d_shadow
+    assert d_shadow["base"] == "main"
+    assert d_shadow["files"] == [["feature.txt", "1", "0"]]
+    assert "+feature" in d_shadow["patch"]
+
+    # 2. Malformed saved mr.target_branch (NUL, lone surrogate, revision expressions like main~1) falls back cleanly.
+    src_hooks = DashDataSource(outside_agent=lambda _p: None, repo_cfg=lambda _p: None, main_of=lambda _p: None)
+    for raw_target_json in (r'"main\u0000evil"', r'"main\ud800"', r'"main~1"', r'"main^"'):
+        (state_dir / "last.json").write_text(
+            f'{{"ts": 1700, "rows": [{{"id": {json.dumps(str(clone))}, "name": "upstream-shadow", '
+            f'"path": {json.dumps(str(clone))}, "mr": {{"target_branch": {raw_target_json}}}}}]}}'
+        )
+        d_bad = trees_mod.tree_diff(str(clone), "branch")
+        assert "error" not in d_bad, (raw_target_json, d_bad)
+        assert d_bad["base"] == "main", (raw_target_json, d_bad)
+        assert d_bad["files"] == [["feature.txt", "1", "0"]], (raw_target_json, d_bad)
+        info_bad = trees_mod.tree_info(str(clone), source=src_hooks)
+        assert "error" not in info_bad, (raw_target_json, info_bad)
+        assert info_bad["added"] == 1, (raw_target_json, info_bad)
+    assert trees_mod._valid_branch_name("@") == "@"
+
+    # 3. Shadowed MR target branch on upstream still resolves refs/remotes/upstream/release.
+    _git_run(src, "checkout", "-q", "-b", "release")
+    (src / "rel.txt").write_text("rel\n")
+    _git_run(src, "add", "rel.txt")
+    _git_run(src, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "rel")
+    _git_run(clone, "fetch", "-q", "upstream")
+    _git_run(clone, "checkout", "-q", "-b", "feat-rel", "refs/remotes/upstream/release")
+    (clone / "rel-feat.txt").write_text("rf\n")
+    _git_run(clone, "add", "rel-feat.txt")
+    _git_run(clone, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "rf")
+    _git_run(clone, "branch", "upstream/release", "HEAD")
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [{"id": str(clone), "name": "upstream-shadow", "path": str(clone), "mr": {"target_branch": "release"}}],
+    }))
+    d_rel_shadow = trees_mod.tree_diff(str(clone), "branch")
+    assert "error" not in d_rel_shadow, d_rel_shadow
+    assert d_rel_shadow["base"] == "release"
+    assert d_rel_shadow["files"] == [["rel-feat.txt", "1", "0"]]
+
+    # 4. Slash-containing remote `team/core` labels base `main` (not `core/main`), with and without remote HEAD, and with slash branch.
+    _git_run(src, "checkout", "-q", "main")
+    slash_clone = tmp_path / "slash-remote"
+    subprocess.run(["git", "clone", "-q", "-o", "team/core", str(src), str(slash_clone)], check=True, capture_output=True)
+    _git_run(slash_clone, "checkout", "-q", "-b", "feat-slash")
+    (slash_clone / "slash.txt").write_text("slash\n")
+    _git_run(slash_clone, "add", "slash.txt")
+    _git_run(slash_clone, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "slash")
+    d_slash_head = trees_mod.tree_diff(str(slash_clone), "branch")
+    assert "error" not in d_slash_head, d_slash_head
+    assert d_slash_head["base"] == "main"
+    assert d_slash_head["files"] == [["slash.txt", "1", "0"]]
+
+    _git_run(slash_clone, "remote", "set-head", "team/core", "-d")
+    d_slash_no_head = trees_mod.tree_diff(str(slash_clone), "branch")
+    assert "error" not in d_slash_no_head, d_slash_no_head
+    assert d_slash_no_head["base"] == "main"
+    assert d_slash_no_head["files"] == [["slash.txt", "1", "0"]]
+
+    # Slash remote + slash default branch (`rel/v2`) strips only `team/core/`.
+    _git_run(src, "checkout", "-q", "-b", "rel/v2")
+    _git_run(slash_clone, "fetch", "-q", "team/core")
+    _git_run(slash_clone, "remote", "set-head", "team/core", "rel/v2")
+    d_slash_branch = trees_mod.tree_diff(str(slash_clone), "branch")
+    assert "error" not in d_slash_branch, d_slash_branch
+    assert d_slash_branch["base"] == "rel/v2"
+
+    # 5. Remote named `refs/heads` with `gh-resolved = base` must still qualify as `refs/remotes/refs/heads/main`,
+    #    not resolve the divergent local `refs/heads/main` branch.
+    _git_run(src, "checkout", "-q", "main")
+    refs_clone = tmp_path / "refs-heads-remote"
+    subprocess.run(["git", "clone", "-q", "-o", "refs/heads", str(src), str(refs_clone)], check=True, capture_output=True)
+    _git_run(refs_clone, "config", "remote.refs/heads.gh-resolved", "base")
+    _git_run(refs_clone, "remote", "set-head", "refs/heads", "-d")
+    _git_run(refs_clone, "checkout", "-q", "-b", "feat-refs")
+    (refs_clone / "refs-feat.txt").write_text("remote-diff\n")
+    _git_run(refs_clone, "add", "refs-feat.txt")
+    _git_run(refs_clone, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "feat")
+    _git_run(refs_clone, "branch", "-f", "main", "HEAD")  # local `refs/heads/main` now matches HEAD
+    d_refs = trees_mod.tree_diff(str(refs_clone), "branch")
+    assert "error" not in d_refs, d_refs
+    assert d_refs["base"] == "main"
+    assert d_refs["files"] == [["refs-feat.txt", "1", "0"]]
+
+
+def test_damaged_mr_string_on_live_row_does_not_crash_board_snapshot_or_trees(tmp_path, monkeypatch):
+    """A live feature worktree row with non-dict mr/life/rebase/local in last.json renders cleanly across board/snapshot/trees."""
+    import fullsend
+    import greenlight
+    import lifestage
+    import ws_state
+    from dash_rpc import snapshot as snap_mod
+    from dash_rpc import source as src_mod
+    from dash_rpc import trees as trees_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(greenlight, "STATE", state_dir)
+    monkeypatch.setattr(ws_state, "STATE", state_dir)
+    src_mod.clear_caches()
+
+    wt_path = str(tmp_path / "wt")
+    (tmp_path / "wt").mkdir()
+    live_wt = (
+        {"worktreeId": wt_path, "displayName": "wt", "path": wt_path, "repo": "widgets", "branch": "feat", "comment": "ship"},
+        {"state": "idle"},
+    )
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [
+            {"id": wt_path, "path": wt_path, "name": "wt", "mr": "broken"},
+        ],
+    }))
+    src_mod.clear_caches()
+
+    hooks = DashDataSource(
+        live_agents=lambda **kw: {wt_path: live_wt},
+        usage_now=lambda since=0: [],
+        host_metrics_now=lambda: None,
+        add_resume=lambda *a, **kw: True,
+        add_sessions=lambda *a, **kw: None,
+        scan_error=lambda *a, **kw: None,
+    )
+    assert lifestage.block_of({"project": "acme/widgets", "mr": "broken"}, {"acme/widgets!1": {"reason": "approval", "why": "wait"}}) is None
+
+    board_txt = snap_mod.board(source=hooks)
+    assert "wt" in board_txt and "no MR" in board_txt
+
+    snap = snap_mod.snapshot(source=hooks)
+    assert [p["name"] for p in snap["pucks"]] == ["wt"]
+    assert not snap["pucks"][0]["mr"]
+
+    # Enrolling the damaged-MR row in Full send must keep full_send_incomplete True (via _mr_inconclusive).
+    monkeypatch.setattr(
+        fullsend,
+        "members",
+        lambda strict=False: {wt_path: {"path": wt_path, "card": "wt", "id": wt_path, "since": 1000, "local": True}},
+    )
+    bj = snap_mod.board_json(source=hooks)
+    assert [r["name"] for r in bj["rows"]] == ["wt"]
+    assert bj["rows"][0]["ref"] is None
+    assert bj["full_send_incomplete"] is True
+
+    # Scan-only fallback also handles mr="broken" plus non-dict life/rebase/local.
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [
+            {"id": wt_path, "path": wt_path, "name": "wt", "mr": "broken", "life": "broken", "rebase": "broken", "local": "broken"},
+        ],
+    }))
+    src_mod.clear_caches()
+    scan_only_hooks = hooks.with_overrides(live_agents=lambda **kw: (_ for _ in ()).throw(RuntimeError("no ADE")))
+    assert "wt" in snap_mod.board(source=scan_only_hooks)
+    assert [p["name"] for p in snap_mod.snapshot(source=hooks)["pucks"]] == ["wt"]
+
+    # Sidebar trees and tree_merge/ready/signoff tolerate damaged mr/card rows without AttributeError/TypeError.
+    frame = snap_mod.DisplayFrame(source=hooks)
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [
+            {"id": wt_path, "path": wt_path, "name": "wt", "mr": "broken", "card": ["bad"]},
+        ],
+    }))
+    src_mod.clear_caches()
+    scan_map, _ = trees_mod._sidebar_scan(frame)
+    assert wt_path in scan_map
+    assert "error" in trees_mod.tree_merge(wt_path)
+    assert "error" in trees_mod.tree_ready(wt_path)
+    assert "error" in trees_mod.tree_signoff(wt_path)
+
+    # Damaged MR must never authorize an actionable signoff command even when `next` carries a signoff step.
+    import prompt_store
+
+    ran_cmd = []
+    monkeypatch.setattr(greenlight, "run", lambda *a, **kw: ran_cmd.append(a))
+    monkeypatch.setattr(
+        greenlight,
+        "lifecycle_doc",
+        lambda _proj: {"stages": [{"key": "deploy", "done": "signoff", "run": "echo should-not-run"}], "options": {}},
+    )
+    signoff_row = {
+        "id": wt_path,
+        "path": wt_path,
+        "name": "wt",
+        "project": "acme/widgets",
+        "mr": "broken",
+        "next": {"step": "deploy", "owner": "me", "action": "Sign it off?", "cmd": ["greenlight.py", "signoff", "deploy"]},
+    }
+    (state_dir / "last.json").write_text(json.dumps({"ts": 1700, "rows": [signoff_row]}))
+    src_mod.clear_caches()
+    res_signoff = trees_mod.tree_signoff(wt_path)
+    assert "error" in res_signoff and not ran_cmd
+    assert prompt_store.moves(trees_mod._last_row_at(wt_path)) == []
+    # Even with an injected moves hook returning a signoff move, tree_signoff refuses `_mr_inconclusive` rows.
+    fake_signoff_hooks = DashDataSource(moves=lambda _r: [{"kind": "signoff", "step": "deploy", "run": "echo boom"}])
+    res_forced = trees_mod.tree_signoff(wt_path, source=fake_signoff_hooks)
+    assert "error" in res_forced and not ran_cmd
+
+    # Duplicate workspace names where one has a malformed card: quick_puck_snapshot keeps ambiguity & page_id separation.
+    wt_a = tmp_path / "repo-a" / "wt"
+    wt_b = tmp_path / "repo-b" / "wt"
+    wt_a.mkdir(parents=True)
+    wt_b.mkdir(parents=True)
+    (state_dir / "last.json").write_text(json.dumps({
+        "ts": 1700,
+        "rows": [
+            {"id": str(wt_a), "path": str(wt_a), "name": "wt", "project": "acme/a", "card": ["bad"], "mr": "broken"},
+            {"id": str(wt_b), "path": str(wt_b), "name": "wt", "project": "acme/b", "mr": None},
+        ],
+    }))
+    src_mod.clear_caches()
+    quick_hooks = DashDataSource(usage_now=lambda since=0: [], host_metrics_now=lambda: None, scan_error=lambda *a, **kw: None)
+    assert snap_mod.quick_puck_snapshot("wt", source=quick_hooks) is None
+    q_b = snap_mod.quick_puck_snapshot("wt", path=str(wt_b), source=quick_hooks)
+    assert q_b is not None and q_b["pucks"][0]["path"] == str(wt_b)
+    assert q_b["pucks"][0].get("page_id", "").startswith("wt@")
+    q_a = snap_mod.quick_puck_snapshot("wt", path=str(wt_a), source=quick_hooks)
+    assert q_a is not None and q_a["pucks"][0]["path"] == str(wt_a)
+    assert q_a["pucks"][0].get("page_id", "").startswith("wt@")

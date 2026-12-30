@@ -213,7 +213,7 @@ def _step_owner(r):
 def _signoff_move(r):
     """Sign-off move for a custom stage waiting on `me` (pre-MR, pre-merge, or post-merge), or None."""
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    if _step_owner(r) != "me" or "signoff" not in (nxt.get("cmd") or []):
+    if r.get("_mr_inconclusive") or _step_owner(r) != "me" or "signoff" not in (nxt.get("cmd") or []):
         return None
     greenlight.seed_row_main(r)
     step = nxt.get("step")
