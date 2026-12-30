@@ -151,7 +151,7 @@ hosts:
         api_host: gitlab.com
         subfolder: /apps/gitlab/
         custom_headers: []
-        token: "glpat-main-tok" # inline
+        token: "example-tok-main" # inline
     corp.example.com:
         api_host: "api.corp.example.com:8443"
         token: 'oauth-tok-1'
@@ -185,8 +185,8 @@ hosts:
     # Main host with subfolder; repr never exposes token
     a = glab_http.resolve_host_auth("")
     assert a is not None and a.host == "gitlab.com" and a.api_host == "gitlab.com" and a.port == 443
-    assert a.subfolder == "apps/gitlab" and a.token == "glpat-main-tok" and a.is_oauth2 is False
-    assert "glpat-main-tok" not in repr(a)
+    assert a.subfolder == "apps/gitlab" and a.token == "example-tok-main" and a.is_oauth2 is False
+    assert "example-tok-main" not in repr(a)
     # Cached hit returns same auth
     assert glab_http.resolve_host_auth("gitlab.com") == a
 
@@ -225,9 +225,9 @@ hosts:
     # Same token string, but config is OAuth2 (Bearer) while GITLAB_TOKEN is PAT (PRIVATE-TOKEN) -> fall back
     assert glab_http.resolve_host_auth("corp.example.com") is None
     monkeypatch.setenv("GITLAB_HOST", "corp.example.com")
-    monkeypatch.setenv("GITLAB_TOKEN", "glpat-main-tok")
+    monkeypatch.setenv("GITLAB_TOKEN", "example-tok-main")
     same_pat = glab_http.resolve_host_auth("gitlab.com")
-    assert same_pat is not None and same_pat.token == "glpat-main-tok" and same_pat.is_oauth2 is False
+    assert same_pat is not None and same_pat.token == "example-tok-main" and same_pat.is_oauth2 is False
     monkeypatch.delenv("GITLAB_HOST")
 
     # Proxy env vars fall back unless NO_PROXY matches
@@ -292,7 +292,7 @@ hosts:
     assert b is not None and b.token == "tok-b"
     assert glab_http.resolve_host_auth("mapcustom.example.com") is None
     # Unsupported top-level host: must never fall back to gitlab.com or leak GITLAB_TOKEN to gitlab.com
-    with mock.patch.dict("os.environ", {"GITLAB_TOKEN": "env-secret-tok"}):
+    with mock.patch.dict("os.environ", {"GITLAB_TOKEN": "example-env-tok"}):
         assert glab_http.resolve_host_auth("") is None
         assert glab_http.resolve_host_auth("gitlab.com") is None
 
@@ -389,7 +389,7 @@ hosts:
     gitlab.local:
         api_host: 127.0.0.1:{port}
         subfolder: sub
-        token: secret-pat-123
+        token: example-tok-123
 """)
         pool = glab_http.GlabHttpPool(
             max_idle=2,
@@ -409,8 +409,8 @@ hosts:
             assert p3 is not None and json.loads(p3.stdout) == {"data": {"ok": True}}
             assert p4 is not None and json.loads(p4.stdout) == {"path": "/sub/api/v4/projects/1/merge_requests"}
             assert srv.accepted_sockets == 1, f"expected 1 keep-alive TCP socket, got {srv.accepted_sockets}"
-            assert seen_reqs[0][:3] == ("GET", "/sub/api/v4/user", "secret-pat-123")
-            assert seen_reqs[2][:3] == ("POST", "/sub/api/graphql", "secret-pat-123")
+            assert seen_reqs[0][:3] == ("GET", "/sub/api/v4/user", "example-tok-123")
+            assert seen_reqs[2][:3] == ("POST", "/sub/api/graphql", "example-tok-123")
             assert json.loads(seen_reqs[2][3])["variables"] == {"path": "a/b"}
 
             # Stale pooled socket drops mid-request -> transparent 1-shot reconnect succeeds
@@ -428,7 +428,7 @@ hosts:
 
 def test_http_status_mapping_privacy_fallback_and_proc_retries(tmp_path):
     counts = {"429": 0, "502": 0}
-    token = "tok-super-secret-xyz"
+    token = "example-tok-redact-xyz"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -660,7 +660,7 @@ def test_real_loopback_tls_verification_rejects_untrusted_cert(tmp_path):
 
 def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_path, monkeypatch):
     """Covers token boundary/reason redaction, gzip bomb cap, truncated body/gzip, 401 memoization, and overall deadline."""
-    token = "tok-boundary-secret-value-987654321"
+    token = "example-tok-boundary-987654321"
     unauth_hits = 0
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -864,11 +864,10 @@ def test_proc_end_to_end_native_glab_uses_http_with_zero_subprocesses(tmp_path, 
         srv.server_close()
 
 
-def test_proc_respects_mocked_subprocess_run(tmp_path):
-    """Tests patching subprocess.run must never be bypassed by glab_http."""
-    _write_cfg(tmp_path, "hosts:\n    gitlab.com:\n        token: tok\n")
-    with mock.patch.object(glab_http, "try_request", side_effect=AssertionError("must not bypass mocked subprocess.run")), \
-            mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["glab"], 0, "[]", "")):
+def test_proc_falls_back_to_subprocess_when_glab_config_missing(tmp_path, monkeypatch):
+    """When no glab config or token is available, proc.run_with_retries falls back to subprocess.run."""
+    monkeypatch.setenv("GLAB_CONFIG_DIR", str(tmp_path / "empty-cfg"))
+    with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["glab"], 0, "[]", "")):
         out = proc.run_with_retries(
             ["glab", "api", "user"], timeout=5, tries=1,
             slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
@@ -886,7 +885,6 @@ def test_proc_fallback_timeout_budget_and_non_glab_untouched(monkeypatch):
         return subprocess.CompletedProcess(argv, 0, "ok", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(proc, "_ORIG_SUBPROCESS_RUN", fake_run)
     monkeypatch.setattr(proc.time, "monotonic", lambda: now[0])
 
     # 1. Partial budget spent in try_request -> subprocess.run receives exact remaining timeout
@@ -944,7 +942,7 @@ def test_pool_eviction_ttl_oauth_bearer_connection_close_and_body_cap(tmp_path, 
 hosts:
     oauth.local:
         api_host: 127.0.0.1:{port}
-        token: oauth-secret
+        token: example-oauth-tok
         is_oauth2: true
 """)
         pool = glab_http.GlabHttpPool(
@@ -956,7 +954,7 @@ hosts:
             # OAuth2 sends Authorization: Bearer
             res = glab_http.try_request(["glab", "api", "--hostname", "oauth.local", "user"], pool=pool, require_native_binary=False)
             assert res is not None and res.returncode == 0
-            assert seen_auth[-1] == "Bearer oauth-secret"
+            assert seen_auth[-1] == "Bearer example-oauth-tok"
 
             # Idle TTL expiry evicts stale connection and opens a new one
             time.sleep(0.08)
@@ -1121,7 +1119,7 @@ def test_happy_eyeballs_dead_first_addr_and_connect_timeout_fallback(tmp_path, m
                 side_effect=lambda argv, **kw: (
                     seen_cli_timeouts.append(kw.get("timeout")) or subprocess.CompletedProcess(argv, 0, '{"from":"glab"}', "")
                 ),
-            ), mock.patch.object(proc, "_ORIG_SUBPROCESS_RUN", proc.subprocess.run):
+            ):
                 out = proc.run_with_retries(
                     ["glab", "api", "--hostname", "gl.local", "user"],
                     timeout=10.0, tries=1, slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),

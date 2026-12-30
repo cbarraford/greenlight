@@ -22,8 +22,6 @@ from . import forge_limit
 from . import glab_http
 from .telemetry_gen import ERROR_CLASSES
 
-_ORIG_SUBPROCESS_RUN = subprocess.run
-
 TRANSIENT_RE = re.compile(
     r"\b50[0234]\b|bad gateway|service unavailable|gateway time-?out|timed? ?out|"
     r"connection (?:reset|refused)|unexpected EOF|TLS handshake",
@@ -299,7 +297,7 @@ def run_with_retries(
             with acquire_slot(tool, wait=slot_wait):
                 _raise_if_held(cmd, tool, span_d)  # another worker may have been refused while this one waited
                 p = None
-                attempted_http = tool == "glab" and cwd is None and not pass_fds and subprocess.run is _ORIG_SUBPROCESS_RUN
+                attempted_http = tool == "glab" and cwd is None and not pass_fds
                 try_t0 = time.monotonic() if attempted_http else 0.0
                 if attempted_http:
                     p = glab_http.try_request(cmd, timeout=timeout, resolve_argv=resolve_argv)
