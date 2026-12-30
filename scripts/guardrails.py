@@ -564,7 +564,7 @@ def _question(key):
     import decisions  # noqa: PLC0415
     rec = next((d for d in reversed(decisions.load()) if d.get("key") == key), None)
     if rec is None:
-        return "open" if key in greenlight.pinged() else ""
+        return ""
     if decisions.is_open(rec):
         return "open"
     closed = str(rec.get("closed") or "")
@@ -577,7 +577,9 @@ def _escalate(r, rec, term, opts, mins, card=None):
     card = card or {}
     member = fullsend.is_member(r)
     if rec.get("pinged") and (asked := _question(rec["pinged"])) != "open":
-        del rec["pinged"]
+        stale_key = rec.pop("pinged")
+        if asked == "":
+            greenlight.release_closed_key(stale_key)
         if asked != "closed":  # answered, or no way to tell: never end the session by itself
             rec["answered"] = True
         if asked == "answered":  # you saw it: ask again only after another full stall
@@ -733,14 +735,28 @@ def watchdog(rows, cards, opts, now=None, *, full=True, skip=()):
 
 def _hold_killed(rows, state, seen):
     """A workspace whose agent the watchdog killed stays the user's while its question is open: nothing re-dispatches."""
+    import fullsend  # noqa: PLC0415
     killed = {r["id"]: r for r in rows if r["id"] not in seen and (state.get(r["id"]) or {}).get("killed")}
-    open_keys = greenlight.pinged() if killed else set()
     for wid, r in killed.items():
-        if state[wid].get("pinged") in open_keys:
-            r["next"] = {**r["next"], "owner": "me", "action": "greenlight ended a stalled agent's session here: "
-                                                               "look at it, then answer to let greenlight re-dispatch"}
-            r["_watchdog"] = True
-            seen.add(wid)
+        key = state[wid].get("pinged") or f"{WATCH_PREFIX}{r.get('card') or r['id']}"
+        try:
+            asked = _question(key)
+        except OSError:
+            asked, unreadable = "", True
+        else:
+            unreadable = False
+        if asked in ("answered", "closed") and greenlight.release_closed_key(key):
+            continue
+        action = "greenlight ended a stalled agent's session here: look at it, then answer to let greenlight re-dispatch"
+        r["next"] = {**r["next"], "owner": "me", "action": action}
+        r["_watchdog"] = True
+        seen.add(wid)
+        if asked == "" and not unreadable:
+            greenlight.release_closed_key(key)
+            member = fullsend.is_member(r)
+            sent = greenlight.ping(f"{r['name']}: {action}", key, [r["id"]], "agent-stalled", ask=True, never_auto=member, verbatim=member)
+            if (now_asked := _question(key)) == "open" or (not now_asked and isinstance(sent, dict) and sent.get("asked")):
+                state[wid]["pinged"] = key
 
 
 def main(argv):

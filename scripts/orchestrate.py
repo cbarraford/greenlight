@@ -853,19 +853,20 @@ def _prebake_retry_path(path):
     return _prebake_path(path).with_suffix(".retry.json")
 
 
-def _prebake_retry_key(job):
-    """What the one iPhone retry belongs to. A Full send turned off and on again gets a new one."""
-    return {"sha": job["mr"]["sha"], "base_sha": job["base_sha"], "generation": job["_fs_generation"]}
-
-
-def _load_prebake_retry(job):
-    """The first failed iPhone run on this commit and merge-base, or {} before one: {"first": evidence, "avoid_host",
+def _load_prebake_retry(job, *, prune=False):
+    """The first failed iPhone run on this job, or {} before one: {"job", "first", "avoid_host",
     "final": evidence once the retry is judged}."""
+    p = _prebake_retry_path(job["path"])
     try:
-        rec = json.loads(_prebake_retry_path(job["path"]).read_text())
+        rec = json.loads(p.read_text())
     except (OSError, ValueError):
         return {}
-    return rec if isinstance(rec, dict) and rec.get("key") == _prebake_retry_key(job) else {}
+    if isinstance(rec, dict) and rec.get("job") == job:
+        return rec
+    if prune:
+        p.unlink(missing_ok=True)
+        diag.event("prebake", did="voided", reason=_prebake_mismatch_reason(rec.get("job") if isinstance(rec, dict) else None, job))
+    return {}
 
 
 def _save_prebake_retry(path, rec):
@@ -942,7 +943,7 @@ def _consume_prebake_evidence(lock, job, evidence, retry):
     if not retry:
         if not _failed_ios_gates(evidence):
             return evidence
-        _save_prebake_retry(job["path"], {"key": _prebake_retry_key(job), "first": evidence,
+        _save_prebake_retry(job["path"], {"job": job, "first": evidence,
                                           "avoid_host": _ios_runner_host(evidence["bundle"])})
         diag.event("prebake", did="retry", reason="ios_failed")
         _start_worker(lock, job, "prebake")
@@ -998,7 +999,7 @@ def _queue_prebake(job):
         except BlockingIOError:
             fullsend.wake(job, time.time() + 60)
             return {"pending": True}
-        retry = _load_prebake_retry(job)
+        retry = _load_prebake_retry(job, prune=True)
         if retry.get("final"):
             return retry["final"]
         result = path.with_suffix(".json")

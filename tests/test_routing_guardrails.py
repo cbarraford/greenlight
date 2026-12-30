@@ -509,12 +509,15 @@ class Pane:
 
 @pytest.fixture()
 def watch(gl_home, monkeypatch):
+    import decisions
+
     pane, pings, resolved, git = Pane(), [], [], {"HEAD": "a" * 40, "diff": ""}
     monkeypatch.setattr(greenlight, "orca", pane.orca)
-    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **k: pings.append((text, key, kind)) or {})
+    monkeypatch.setattr(greenlight, "ping", lambda text, key=None, ws=(), kind=None, **k: pings.append((text, key, kind)) or {"asked": key})
     monkeypatch.setattr(greenlight, "resolve", lambda key, why: resolved.append(key))
     monkeypatch.setattr(greenlight, "note", lambda *a, **k: None)
-    monkeypatch.setattr(greenlight, "pinged", lambda: {key for _, key, _ in pings} - set(resolved))
+    monkeypatch.setattr(greenlight, "pinged", lambda update=None: {key: 1 for _, key, _ in pings if key not in resolved} if update is None else None)
+    monkeypatch.setattr(decisions, "load", lambda: [{"key": key, "answer": None, "closed": "resolved: test" if key in resolved else None} for _, key, _ in pings])
     monkeypatch.setattr(guardrails.diag, "event", lambda *a, **k: None)
     monkeypatch.setattr(ade_common, "git", lambda path, *a: git["HEAD"] if a[0] == "rev-parse" else git["diff"] if a[0] == "diff" else "")
     return pane, pings, resolved, git
@@ -1551,9 +1554,12 @@ def test_fullsend_stall_retries_once_then_asks_in_yolo(watch, cfg, monkeypatch):
     monkeypatch.setattr(orchestrate, "LAST_LAUNCH", {"session": term["session"], "handle": term["handle"]})
     monkeypatch.setattr(orchestrate, "brief", lambda *_: "brief")
     monkeypatch.setattr(orchestrate, "launch", lambda _agent, _id, prompt, **kw: prompts.append(prompt) or {"terminal": term})
+    import decisions
+
     ping = mock.Mock(return_value={"asked": "1"})
     monkeypatch.setattr(greenlight, "ping", ping)
-    monkeypatch.setattr(greenlight, "pinged", lambda: {"@watchdog:ws": 1} if ping.called else {})
+    monkeypatch.setattr(greenlight, "pinged", lambda update=None: {"@watchdog:ws": 1} if (update is None and ping.called) else {})
+    monkeypatch.setattr(decisions, "load", lambda: [{"key": "@watchdog:ws", "answer": None, "closed": None}] if ping.called else [])
     start = int(time.time()) - 20000
     sig = orchestrate.sig(idle)
     assignment = orchestrate.record_dispatch(idle, sig)
@@ -1616,8 +1622,11 @@ def test_watchdog_retries_untracked_yolo_stall_when_ping_returns_none_and_marks_
         attempts.append((key, kind, kw))
         return None
 
+    import decisions
+
     monkeypatch.setattr(greenlight, "ping", fake_ping)
-    monkeypatch.setattr(greenlight, "pinged", lambda: set(open_keys))
+    monkeypatch.setattr(greenlight, "pinged", lambda update=None: {k: 1 for k in open_keys} if update is None else None)
+    monkeypatch.setattr(decisions, "load", lambda: [{"key": k, "answer": None, "closed": None} for k in open_keys])
 
     assert guardrails.watchdog([r], {}, OPTS_W, now=t0) == []
     r1 = _working()
@@ -1731,6 +1740,84 @@ def test_an_unreadable_question_never_ends_the_session(gl_home, monkeypatch):
     for mins in (33, 34):
         guardrails.watchdog([_working()], {}, kill, now=t0 + mins * 60)
     assert killed == []
+
+
+def test_watchdog_reconciles_orphan_pinged_marker_without_killing_session(gl_home, monkeypatch):
+    """Losing the decisions.jsonl record while pinged.json and watchdog.json keep the key must ask a replacement and never kill."""
+    import decisions
+
+    t0, key = time.time(), "@watchdog:ws"
+    killed = []
+    monkeypatch.setattr(greenlight, "orca", Pane().orca)
+    monkeypatch.setattr(ade_common, "git", lambda path, *a: "a" * 40 if a[0] == "rev-parse" else "")
+    monkeypatch.setattr(guardrails, "_kill", lambda term: killed.append(term) or True)
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0) == []
+    assert guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 31 * 60) == ["escalated stalled agent on ws"]
+    assert key in greenlight.pinged() and guardrails._load_watch()[_working()["id"]].get("pinged") == key
+    assert [d["key"] for d in decisions.load() if decisions.is_open(d)] == [key]
+
+    # Lose decisions.jsonl while keeping pinged.json and watchdog.json, then run close_stale and watchdog 3 times.
+    (gl_home / "decisions.jsonl").unlink()
+    assert decisions.load() == [] and key in greenlight.pinged()
+    for step in range(1, 4):
+        r = _working()
+        greenlight.close_stale([r])
+        guardrails.watchdog([r], {}, OPTS_W | {"watchdog_action": "kill"}, now=t0 + (31 + step) * 60)
+        assert r["_watchdog"] and r["next"]["owner"] == "me"
+    open_decs = [d for d in decisions.load() if decisions.is_open(d) and d.get("key") == key]
+    assert len(open_decs) == 1 and key in greenlight.pinged()
+    assert guardrails._load_watch()[_working()["id"]].get("pinged") == key
+    assert killed == []
+
+    # If the replacement ping fails to open a decision, the orphan marker is cleared from both pinged.json and watchdog.json.
+    (gl_home / "decisions.jsonl").unlink()
+    with monkeypatch.context() as m:
+        m.setattr(greenlight, "ping", lambda *_a, **_kw: None)
+        guardrails.watchdog([_working()], {}, OPTS_W, now=t0 + 35 * 60)
+    assert key not in greenlight.pinged()
+    assert not guardrails._load_watch()[_working()["id"]].get("pinged")
+
+    # _hold_killed keeps a killed workspace held when decisions.jsonl loses its record, returns [], or raises OSError.
+    greenlight.pinged({key: int(t0)})
+    guardrails._save_watch({_working()["id"]: {"since": t0, "changed": t0, "killed": True, "pinged": key}})
+    (gl_home / "decisions.jsonl").unlink(missing_ok=True)
+    after = row("ws", owner="agent")
+    guardrails.watchdog([after], {}, OPTS_W, now=t0 + 36 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+    assert len([d for d in decisions.load() if decisions.is_open(d) and d.get("key") == key]) == 1
+    assert guardrails._load_watch()[_working()["id"]].get("killed") is True
+
+    # Transient load() returning [] or raising OSError keeps the hold and watch record intact.
+    for fake_load in (list, mock.Mock(side_effect=OSError("io blip"))):
+        after = row("ws", owner="agent")
+        with monkeypatch.context() as m:
+            m.setattr(decisions, "load", fake_load)
+            guardrails.watchdog([after], {}, OPTS_W, now=t0 + 37 * 60)
+        assert after["next"]["owner"] == "me" and after["_watchdog"]
+        assert guardrails._load_watch()[_working()["id"]].get("killed") is True
+
+    # Once the store is healthy and the question is answered, the hold releases cleanly (unless a concurrent question reopened).
+    with decisions.book() as recs:
+        for rec in recs:
+            if rec.get("key") == key and decisions.is_open(rec):
+                decisions.settle(rec, "looked", "inbox", enqueue=False)
+    after = row("ws", owner="agent")
+    with monkeypatch.context() as m:
+        m.setattr(greenlight, "release_closed_key", lambda _k: False)
+        guardrails.watchdog([after], {}, OPTS_W, now=t0 + 38 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+    after = row("ws", owner="agent")
+    guardrails.watchdog([after], {}, OPTS_W, now=t0 + 39 * 60)
+    assert after["next"]["owner"] == "agent" and key not in greenlight.pinged() and guardrails._load_watch() == {}
+
+    # If the initial kill succeeds but opening its question fails, _hold_killed still holds and retries asking.
+    (gl_home / "decisions.jsonl").unlink(missing_ok=True)
+    guardrails._save_watch({_working()["id"]: {"since": t0, "changed": t0, "killed": True}})
+    after = row("ws", owner="agent") | {"card": "ws"}
+    guardrails.watchdog([after], {}, OPTS_W, now=t0 + 40 * 60)
+    assert after["next"]["owner"] == "me" and after["_watchdog"]
+    assert guardrails._load_watch()[_working()["id"]].get("pinged") == key
+    assert len([d for d in decisions.load() if decisions.is_open(d) and d.get("key") == key]) == 1
 
 
 @pytest.mark.parametrize(("step", "cmd", "kind"), [("legal", ["greenlight.py", "signoff", "you/x", "7", "legal"], "signoff"), ("review", [], "review")])

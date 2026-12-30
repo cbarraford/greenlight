@@ -1199,6 +1199,82 @@ def test_prebake_ios_retry_that_passes_or_says_nothing(gl_home, tmp_path, monkey
             assert not orchestrate._prebake_retry_path(tmp_path).exists()
 
 
+def test_prebake_retry_invalidates_on_retarget_goal_or_title_at_same_merge_base(gl_home, git_repo, monkeypatch):
+    import diag
+    import tryout
+
+    repo = git_repo()
+    git = ["git", "-C", str(repo)]
+    (repo / ".greenlight-tryout.json").write_text("{}")
+    (repo / "Makefile").write_text("lint:\n\ttrue\ntest-ios:\n\ttrue\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    merge_base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/main", merge_base], check=True)
+    subprocess.run([*git, "update-ref", "refs/remotes/origin/release", merge_base], check=True)
+    (repo / "ios").mkdir()
+    (repo / "ios" / "App.swift").write_text("// change\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-qm", "ios"], check=True)
+    sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    row = {"path": str(repo), "id": "ws", "project": "owner/repo", "goal": "fix ios",
+           "mr": {"iid": 7, "sha": sha, "source_branch": "feat", "target_branch": "main", "title": "Fix iOS"}}
+    main_job = orchestrate._prebake_job(row, tryout.make_plan(repo, base="origin/main"))
+    release_row = {**row, "mr": {**row["mr"], "target_branch": "release"}}
+    release_job = orchestrate._prebake_job(release_row, tryout.make_plan(repo, base="origin/release"))
+    assert main_job["base_sha"] == release_job["base_sha"] == merge_base
+    first = _ios_evidence({"name": "test-ios", "ok": False, "rc": 1, "test_failed": True,
+                           "failed_tests": ["BoardTests/testAlpha"]})
+    second = _ios_evidence({"name": "test-ios", "ok": False, "rc": 1, "test_failed": True,
+                            "failed_tests": ["BoardTests/testBeta"]}, runner="mini")
+    result = orchestrate._prebake_path(repo).with_suffix(".json")
+    events: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(diag, "event", lambda *a, **kw: events.append((a, kw)))
+    monkeypatch.setattr(orchestrate.fullsend, "wake", lambda *_a, **_k: None)
+
+    def finish(job, evidence):
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(json.dumps({"job": job, "ts": time.time(), "evidence": evidence}))
+        return orchestrate._queue_prebake(job)
+
+    with mock.patch.object(orchestrate, "_start_worker") as spawn:
+        # First failure on main: retargeting before the retry finishes voids main's first evidence.
+        assert finish(main_job, first) == {"pending": True} and spawn.call_count == 1
+        assert orchestrate._load_prebake_retry(main_job)["avoid_host"] == "studio"
+        assert orchestrate._load_prebake_retry(release_job) == {}
+        assert orchestrate._queue_prebake(release_job) == {"pending": True} and spawn.call_count == 2
+        assert not orchestrate._prebake_retry_path(repo).exists()
+        assert any(a == ("prebake",) and kw.get("did") == "voided" and kw.get("reason") == "target_changed" for a, kw in events)
+
+        # Fail twice on main to store final evidence, then advance origin/main with an unrelated commit.
+        assert finish(main_job, first) == {"pending": True} and spawn.call_count == 3
+        final = finish(main_job, second)
+        assert not final["bundle"]["ok"] and spawn.call_count == 3
+        blob = subprocess.check_output([*git, "hash-object", "-w", "--stdin"], input="moved\n", text=True).strip()
+        tree = subprocess.check_output([*git, "mktree"], input=f"100644 blob {blob}\tother.txt\n", text=True).strip()
+        new_tip = subprocess.check_output([*git, "commit-tree", tree, "-p", merge_base, "-m", "main moved"], text=True).strip()
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/main", new_tip], check=True)
+        moved_main_job = orchestrate._prebake_job(row, tryout.make_plan(repo, base="origin/main"))
+        assert moved_main_job == main_job
+        assert orchestrate._queue_prebake(moved_main_job) == final and spawn.call_count == 3
+
+        # Retarget to release at the same merge-base, or change only goal or title: never reuse main's final failure.
+        for mutated, expected_reason in (
+            (release_job, "target_changed"),
+            ({**main_job, "goal": "new goal"}, "inputs_changed"),
+            ({**main_job, "mr": {**main_job["mr"], "title": "Renamed"}}, "inputs_changed"),
+        ):
+            if not orchestrate._prebake_retry_path(repo).exists():
+                assert finish(main_job, first) == {"pending": True}
+                assert finish(main_job, second) == final
+            events.clear()
+            before = spawn.call_count
+            assert orchestrate._queue_prebake(mutated) == {"pending": True}
+            assert spawn.call_count == before + 1
+            assert not orchestrate._prebake_retry_path(repo).exists()
+            assert any(a == ("prebake",) and kw.get("did") == "voided" and kw.get("reason") == expected_reason for a, kw in events)
+
+
 def test_prebake_real_worker_releases_tick_and_wakes(gl_home, git_repo, monkeypatch):
     repo = git_repo()
     git = ["git", "-C", str(repo)]
