@@ -30,6 +30,29 @@ TURN_GRACE = 10
 GENERATION = "conversation.gen"
 END = {"e": "end"}
 QUICK = frozenset({"new", "stop", "bg", "bgstop", "allow", "_run", "_check_merge", "_warm"})
+HELP_FLAGS = frozenset({"-h", "--help"})
+VALUE_FLAGS = frozenset({"--model", "--effort", "--name", "--only", "--done", "--approve", "--fallback"})
+_COMPACT_VALUE_FLAGS = frozenset({"--model", "--only"})
+_NO_VALUE_COMMANDS = frozenset({"new", "stop", "bg", "bgstop", "allow", "follow"})
+_INTERNAL_COMMANDS = frozenset({"_run", "_check_merge", "_warm"})
+
+
+def wants_help(argv: list[str]) -> bool:
+    """True when a public chat CLI invocation asks for usage."""
+    if not argv or argv[0] in _INTERNAL_COMMANDS:
+        return False
+    if argv[0] in _NO_VALUE_COMMANDS:
+        return any(arg in HELP_FLAGS for arg in argv)
+    value_flags = _COMPACT_VALUE_FLAGS if argv[0] == "compact" else VALUE_FLAGS
+    it = iter(argv)
+    for arg in it:
+        if arg in value_flags:
+            next(it, None)
+        elif arg in HELP_FLAGS:
+            return True
+    return False
+
+
 DISK_FULL_RC = 74  # runner exit code when ENOSPC/EDQUOT escaped and stderr could not be written to disk
 DISK_FULL_TEXT = "The disk is full where Greenlight runs. Free some space and send again."
 ENDED_TEXT = "This reply stopped before it finished."
@@ -254,6 +277,8 @@ def _emit_ended(chat_dir: str, tid: str, child: Any = None) -> int:
 
 def maybe_run_fast(chat_script: str, argv: list[str]) -> int | None:
     """Handle `_warm`, `send`, `compact`, and `follow` without importing full `chat.py`."""
+    if wants_help(argv):
+        return None
     cmd = argv[0] if argv else "send"
     # No stamp means the first layout, which every version reads, so diag's import is only paid once there is one.
     if os.path.exists(os.path.join(os.environ.get("GREENLIGHT_HOME") or os.path.expanduser("~/.greenlight"), "schema.json")):

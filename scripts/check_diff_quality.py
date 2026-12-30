@@ -20,6 +20,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _gl.diff_paths import parse_diff_path, split_diff_lines  # noqa: E402
 STRICT_RUFF_SELECT = "UP,SIM,PERF,PIE,T10,C901,PLR0912"
 STRICT_RUFF_IGNORE = "SIM108,SIM102"  # allow concise ternaries / readable nested ifs
 MYPY_VERSION = "1.20.2"  # CI installs the same (.github/workflows/tests.yml)
@@ -41,8 +44,9 @@ def _resolve_base_ref(root, base=None):
 
 
 def git_diff(root, base=None, staged=False):
-    cmd = ["git", "-C", str(root), "-c", "diff.noprefix=false", "-c", "core.quotepath=false",
-           "diff", "--unified=0", "--no-color"]
+    cmd = ["git", "-C", str(root), "-c", "diff.external=", "-c", "core.quotepath=false",
+           "diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff",
+           "--unified=0", "--no-color"]
     resolved_base = "HEAD"
     if staged:
         # Committing a merge: what the target brings in is its own, so only the branch and the resolution are judged.
@@ -67,17 +71,15 @@ def parse_added_lines(diff_text):
     in_hunk = False
     cur_line = 0
     hunk_rem = 0
-    for row in (diff_text or "").splitlines():
+    for row in split_diff_lines(diff_text):
         if not in_hunk or hunk_rem == 0:
             if row.startswith("diff --git "):
                 cur_file, in_hunk, hunk_rem = None, False, 0
                 continue
-            if not in_hunk and row.startswith("+++ b/"):
-                cur_file = row[6:]
-                added.setdefault(cur_file, {})
-                continue
-            if not in_hunk and row.startswith("+++ /dev/null"):
-                cur_file = None
+            if not in_hunk and row.startswith("+++ "):
+                cur_file = parse_diff_path(row, "b/")
+                if cur_file is not None:
+                    added.setdefault(cur_file, {})
                 continue
             if row.startswith("@@ ") and cur_file is not None:
                 m = re.search(r"\+(\d+)(?:,(\d+))?", row)
@@ -224,8 +226,8 @@ def check_mypy_on_added(root, added):
         return [f"mypy execution failed (exit {p.returncode}): {(p.stderr or p.stdout).strip()[:400]}"]
     err_re = re.compile(r"^([^:]+):(\d+):(?:\d+:)? error: (.+)$")
     errs = []
-    for row in (p.stdout or "").splitlines():
-        m = err_re.match(row.strip())
+    for row in split_diff_lines(p.stdout):
+        m = err_re.match(row.strip(" \t\r"))
         if not m:
             continue
         rel, lineno, msg = m.group(1), int(m.group(2)), m.group(3)
@@ -247,7 +249,7 @@ def check_changed_shell(root, added):
     p = subprocess.run([sc, "-S", "warning", "-f", "gcc", *sh_files], cwd=root, capture_output=True, text=True, timeout=30)
     if p.returncode == 0:
         return []
-    return [line for line in (p.stdout or p.stderr).splitlines() if line.strip()]
+    return [line for line in split_diff_lines(p.stdout or p.stderr) if line.strip()]
 
 
 def main(argv=None):
