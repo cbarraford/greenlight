@@ -323,7 +323,7 @@ def test_gl_branch_mrs_batches_and_falls_back_on_truncation():
         )
         assert forge.gl_branch_mrs("acme/app", ["feat-a", "feat-b"], gl=gl_bad) == {}
 
-    # gl_live ignores non-ASCII and oversized digit IIDs without raising ValueError
+    # gl_live ignores non-ASCII and oversized digit IIDs without raising ValueError; _gl_gid_int same
     gl_live_bad = types.SimpleNamespace(
         run=lambda cmd, **_kw: json.dumps({"data": {"project": {"mergeRequests": {"nodes": [
             {"iid": "²"}, {"iid": "9" * 5000}, {"iid": "7"},
@@ -331,6 +331,8 @@ def test_gl_branch_mrs_batches_and_falls_back_on_truncation():
         forge_host=lambda p: "", forge_for_host=lambda h: "gitlab", CONFIG={}, repo_main=lambda p: None,
     )
     assert list(forge.gl_live("acme/app", [7], gl=gl_live_bad)) == [7]
+    assert forge._gl_gid_int("gid://gitlab/Ci::Pipeline/²") is None
+    assert forge._gl_gid_int("gid://gitlab/Ci::Pipeline/" + "9" * 5000) is None
 
 
 def test_gl_host_flags_and_rowscanner_gitlab_branch_wiring(gl_home, monkeypatch):
@@ -524,6 +526,7 @@ def test_cleanup_gitlab_seeding_blocking_skip_not_found_cache_and_merged_reuse(g
     assert cleanup._cached_merged_gitlab_mr("git.corp.local:8443", "acme/widgets", 81) is not None
     assert cleanup._cached_merged_gitlab_mr("git.corp.local:9443", "acme/widgets", 81) is None
     assert cleanup._cached_merged_gitlab_mr("git.corp.local", "acme/widgets", 81) is None
+    assert cleanup._gl_endpoint("git.corp.local:0") == ""
     port_repo = cleanup.Repo.__new__(cleanup.Repo)
     port_repo.path, port_repo.error, port_repo.host, port_repo.project, port_repo.base, port_repo.default = (
         "/r", None, "git.corp.local:9443", "acme/widgets", "origin/main", "main"
@@ -725,17 +728,19 @@ def test_cleanup_edge_cases_503_on_404_malformed_prefetch_fresh_paths_and_prefet
     assert verdict == "keep" and "!123" in reason and any("/merge_requests/123" in c for c in live_calls)
     assert not cleanup._is_not_found("gitlab.com", "acme/widgets", 123)
 
-    # 4. Module-level cleanup._prefetch passes unseeded branches and non-cached iids to GitLab Repo.prefetch
-    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS", raising=False)
+    # 4. Module-level cleanup._prefetch passes unseeded branches and non-cached iids to GitLab Repo.prefetch, skipping fresh paths
+    monkeypatch.setenv("GREENLIGHT_CLEANUP_FRESH_PATHS", json.dumps(["/w/skip-fresh"]))
     cleanup._record_not_found("gitlab.com", "acme/widgets", 888)
     prefetched: list[tuple[list[str], list[int]]] = []
     monkeypatch.setattr(repo, "prefetch", lambda names, iids=(): prefetched.append((list(names), list(iids))))
     wts = [
+        {"id": "w0", "repoId": "r1", "path": "/w/skip-fresh", "branch": "refs/heads/feat-fresh", "linkedGitLabMR": 666},
         {"id": "w1", "repoId": "r1", "path": "/w/a", "branch": "refs/heads/feat-a", "linkedGitLabMR": 888},
         {"id": "w2", "repoId": "r1", "path": "/w/b", "branch": "refs/heads/feat-b", "linkedGitLabMR": 777},
     ]
     cleanup._prefetch(wts, {"r1": repo})
     assert prefetched == [(["feat-a", "feat-b"], [777])]
+    monkeypatch.delenv("GREENLIGHT_CLEANUP_FRESH_PATHS", raising=False)
 
     # 5. Repo._glab_host_flags emits --hostname gitlab.com when GITLAB_HOST points elsewhere
     monkeypatch.setenv("GITLAB_HOST", "git.corp.local")

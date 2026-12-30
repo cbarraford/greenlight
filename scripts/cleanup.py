@@ -950,9 +950,10 @@ def _gl_endpoint(host):
         port = p.port
     except ValueError:
         return ""
-    if not p.hostname:
+    if not p.hostname or port == 0:
         return ""
-    return f"{p.hostname.lower()}:{port or (80 if p.scheme == 'http' else 443)}"
+    eff_port = port if port is not None else (80 if p.scheme == "http" else 443)
+    return f"{p.hostname}:{eff_port}"
 
 
 def _gl_url_endpoint(url):
@@ -1040,13 +1041,15 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
         return None
     mrs_map = cache.get("mrs") or {}
     want_ep = _gl_endpoint(repo.host) if repo.forge == "gitlab" else ""
+    if repo.forge == "gitlab" and not want_ep:
+        return None
     if iids:
         top_iid = max(iids)
         ent = mrs_map.get(f"{repo.forge}:{repo.project}#{top_iid}")
         if isinstance(ent, dict) and 0 <= now - float(ent.get("at") or 0) <= SEED_MAX_AGE:
             mr = ent.get("mr")
             if (isinstance(mr, dict) and mr.get("state") == "opened"
-                    and (repo.forge != "gitlab" or (want_ep and _gl_url_endpoint(mr.get("web_url")) == want_ep))
+                    and (repo.forge != "gitlab" or _gl_url_endpoint(mr.get("web_url")) == want_ep)
                     and (not lookup or mr.get("source_branch") == lookup)
                     and _mr_cache_open_keep(repo, mr, branch)):
                 label = f"#{top_iid}" if repo.forge == "github" else f"!{top_iid}"
@@ -1054,7 +1057,7 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                          "merged_at": None, "target": mr.get("target_branch")}]
         return None
     if lookup and branch:
-        if repo.forge == "gitlab" and want_ep:
+        if repo.forge == "gitlab":
             prefix = f"gitlab:{repo.project}#"
             newest_mr = None
             newest_fresh = False
@@ -1066,8 +1069,7 @@ def _seed_from_mr_cache(repo, path, branch, lookup, iids, tip, now):
                     continue
                 if greenlight.strangers_fork(mr):
                     continue
-                mr_ep = _gl_url_endpoint(mr.get("web_url"))
-                if not mr_ep or mr_ep != want_ep:
+                if _gl_url_endpoint(mr.get("web_url")) != want_ep:
                     continue
                 if newest_mr is None or mr["iid"] > newest_mr["iid"]:
                     newest_mr = mr
@@ -1274,6 +1276,8 @@ def _prefetch(wts, repos):
             path, branch = w["path"], (w.get("branch") or "").removeprefix("refs/heads/")
             if w.get("repoId") != rid:
                 continue
+            if repo.forge == "gitlab" and os.path.normpath(path) in fresh_paths:
+                continue  # evaluate() calls mrs(..., allow_seed=False), ignoring prefetched data
             if repo.forge == "github" and not branch:
                 continue
             with contextlib.suppress(Exception):  # one sick worktree: evaluate() says so
@@ -1282,8 +1286,6 @@ def _prefetch(wts, repos):
                 lookup = _lookup_branch(path, branch, repo)[0]
                 tip = git(path, "rev-parse", "HEAD")
                 iids = mr_numbers(w, branch, repo)
-                if repo.forge == "gitlab" and os.path.normpath(path) in fresh_paths:
-                    continue  # evaluate() calls mrs(..., allow_seed=False), ignoring prefetched data
                 if _seeded_mrs(repo, path, branch, lookup, iids, tip) is not None:
                     continue
                 if lookup:

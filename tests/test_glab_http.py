@@ -700,6 +700,13 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
                 self.send_header("Content-Length", str(len(gz)))
                 self.end_headers()
                 self.wfile.write(gz)
+            elif self.path.endswith("/manygzip"):
+                gz = gzip.compress(b"") * 200
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz)))
+                self.end_headers()
+                self.wfile.write(gz)
             elif self.path.endswith("/chunked"):
                 self.send_response(200)
                 self.send_header("Transfer-Encoding", "chunked")
@@ -707,6 +714,17 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
                 for part in (b'{"chunk":', b"true}"):
                     self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
                 self.wfile.write(b"0\r\n\r\n")
+            elif self.path.endswith("/chunked-slow"):
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"2\r\n{}\r\n")
+                self.wfile.flush()
+                for piece in (b"0\r\n", b"X-T1: a\r\n", b"X-T2: b\r\n", b"\r\n"):
+                    time.sleep(0.05)
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        self.wfile.write(piece)
+                        self.wfile.flush()
             elif self.path.endswith("/trunc"):
                 self.send_response(200)
                 self.send_header("Content-Length", "100")
@@ -745,14 +763,21 @@ def test_security_redaction_gzip_bomb_truncated_body_401_memo_and_deadline(tmp_p
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzipbomb"], pool=pool, require_native_binary=False) is None
             monkeypatch.setattr(glab_http, "_MAX_BODY_BYTES", 50 * 1024 * 1024)
 
-            # 2b. Valid multi-member gzip decodes completely; trailing garbage fails closed; chunked encoding works & reuses pool
+            # 2b. Valid multi-member gzip decodes; trailing garbage & excessive members fail closed; chunked reuses pooled socket
             mg = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzip"], pool=pool, require_native_binary=False)
             assert mg is not None and json.loads(mg.stdout) == {"a": 1}
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzipjunk"], pool=pool, require_native_binary=False) is None
+            assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "manygzip"], pool=pool, require_native_binary=False) is None
             ch = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "chunked"], pool=pool, require_native_binary=False)
             assert ch is not None and json.loads(ch.stdout) == {"chunk": True}
+            socks_after_chunked = srv.accepted_sockets
             ch2 = glab_http.try_request(["glab", "api", "--hostname", "sec.local", "multigzip"], pool=pool, require_native_binary=False)
             assert ch2 is not None and json.loads(ch2.stdout) == {"a": 1}
+            assert srv.accepted_sockets == socks_after_chunked
+
+            # 2c. Trickling chunked terminal chunk + trailers cannot escape the monotonic deadline
+            with pytest.raises(subprocess.TimeoutExpired):
+                glab_http.try_request(["glab", "api", "--hostname", "sec.local", "chunked-slow"], timeout=0.08, pool=pool, require_native_binary=False)
 
             # 3. Malformed/truncated gzip falls back cleanly without releasing/closing another worker's socket
             assert glab_http.try_request(["glab", "api", "--hostname", "sec.local", "badgzip"], pool=pool, require_native_binary=False) is None
@@ -839,18 +864,19 @@ def test_proc_respects_mocked_subprocess_run(tmp_path):
 def test_proc_fallback_timeout_budget_and_non_glab_untouched(monkeypatch):
     """HTTP fallback deducts elapsed HTTP time from CLI timeout, expires before spawning if exhausted, and leaves non-glab untouched."""
     seen_timeouts: list[float | None] = []
+    now = [100.0]
 
     def fake_run(argv, **kw):
         seen_timeouts.append(kw.get("timeout"))
         return subprocess.CompletedProcess(argv, 0, "ok", "")
 
-    # Sync _ORIG_SUBPROCESS_RUN with fake_run so attempted_http is True for glab while still capturing subprocess.run kwargs
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(proc, "_ORIG_SUBPROCESS_RUN", fake_run)
+    monkeypatch.setattr(proc.time, "monotonic", lambda: now[0])
 
-    # 1. Partial budget spent in try_request -> subprocess.run receives reduced remaining timeout
+    # 1. Partial budget spent in try_request -> subprocess.run receives exact remaining timeout
     def slow_fallback(*_a, **_kw):
-        time.sleep(0.08)
+        now[0] += 0.2
         return None
 
     with mock.patch.object(glab_http, "try_request", side_effect=slow_fallback):
@@ -858,15 +884,14 @@ def test_proc_fallback_timeout_budget_and_non_glab_untouched(monkeypatch):
             ["glab", "api", "user"], timeout=0.5, tries=1,
             slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
         )
-    assert out == "ok" and len(seen_timeouts) == 1
-    assert seen_timeouts[0] is not None and 0 < seen_timeouts[0] < 0.45
+    assert out == "ok" and seen_timeouts == [pytest.approx(0.3)]
 
     # 2. Exhausted budget in try_request -> TimeoutExpired raised without calling subprocess.run
     seen_timeouts.clear()
     with mock.patch.object(glab_http, "try_request", side_effect=slow_fallback), \
             pytest.raises(subprocess.TimeoutExpired):
         proc.run_with_retries(
-            ["glab", "api", "user"], timeout=0.05, tries=1,
+            ["glab", "api", "user"], timeout=0.1, tries=1,
             slot_cm=lambda *_a, **_kw: contextlib.nullcontext(),
         )
     assert seen_timeouts == []

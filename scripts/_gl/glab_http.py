@@ -30,6 +30,7 @@ _MAX_IDLE_PER_HOST = 8
 _IDLE_TTL_S = 60.0
 _MAX_BODY_BYTES = 50 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+_MAX_GZIP_MEMBERS = 64
 _NATIVE_MAGICS = (
     b"\x7fELF",
     b"\xfe\xed\xfa\xce",
@@ -517,12 +518,45 @@ def _set_conn_timeout(conn: http.client.HTTPConnection, timeout: float) -> None:
             conn.sock.settimeout(timeout)
 
 
+class _DeadlineReader:
+    """Proxy around HTTPResponse.fp that refreshes the socket timeout before every read/readline."""
+
+    def __init__(self, fp: Any, conn: http.client.HTTPConnection, deadline: float) -> None:
+        self._fp = fp
+        self._conn = conn
+        self._deadline = deadline
+
+    def _arm(self) -> None:
+        _set_conn_timeout(self._conn, _remaining(self._deadline))
+
+    def read(self, amt: int | None = None) -> bytes:
+        self._arm()
+        return self._fp.read() if amt is None else self._fp.read(amt)
+
+    def read1(self, amt: int = -1) -> bytes:
+        self._arm()
+        return self._fp.read1(amt)
+
+    def readline(self, limit: int = -1) -> bytes:
+        self._arm()
+        return self._fp.readline(limit)
+
+    def flush(self) -> None:
+        self._fp.flush()
+
+    def close(self) -> None:
+        self._fp.close()
+
+
 def _read_bounded(conn: http.client.HTTPConnection, resp: http.client.HTTPResponse, deadline: float) -> bytes:
+    if getattr(resp, "fp", None) is not None:
+        resp.fp = _DeadlineReader(resp.fp, conn, deadline)  # type: ignore[assignment]
     chunks: list[bytes] = []
     total = 0
     while True:
         _set_conn_timeout(conn, _remaining(deadline))
         chunk = resp.read1(_READ_CHUNK_BYTES)
+        _remaining(deadline)
         if not chunk:
             break
         total += len(chunk)
@@ -534,26 +568,35 @@ def _read_bounded(conn: http.client.HTTPConnection, resp: http.client.HTTPRespon
     return b"".join(chunks)
 
 
-def _decompress_gzip_bounded(raw: bytes) -> bytes:
+def _decompress_gzip_bounded(raw: bytes, deadline: float) -> bytes:
     parts: list[bytes] = []
-    total = 0
-    buf = raw
-    while buf:
+    total = members = 0
+    mv = memoryview(raw)
+    pos = 0
+    while pos < len(mv):
+        _remaining(deadline)
+        members += 1
+        if members > _MAX_GZIP_MEMBERS:
+            raise ValueError("too many gzip members")
         decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        out = decomp.decompress(buf, _MAX_BODY_BYTES - total + 1)
-        if len(out) > _MAX_BODY_BYTES - total or decomp.unconsumed_tail:
-            raise ValueError("decompressed response exceeds safety limit")
-        total += len(out)
+        while not decomp.eof:
+            _remaining(deadline)
+            if pos >= len(mv):
+                raise EOFError("truncated gzip stream")
+            step = min(_READ_CHUNK_BYTES, len(mv) - pos)
+            out = decomp.decompress(mv[pos : pos + step], _MAX_BODY_BYTES - total + 1)
+            if len(out) > _MAX_BODY_BYTES - total or decomp.unconsumed_tail:
+                raise ValueError("decompressed response exceeds safety limit")
+            total += len(out)
+            if out:
+                parts.append(out)
+            pos += step - len(decomp.unused_data)
         tail = decomp.flush()
         if len(tail) > _MAX_BODY_BYTES - total:
             raise ValueError("decompressed response exceeds safety limit")
         total += len(tail)
-        if not decomp.eof:
-            raise EOFError("truncated gzip stream")
-        parts.append(out)
         if tail:
             parts.append(tail)
-        buf = decomp.unused_data
     return b"".join(parts)
 
 
@@ -658,8 +701,10 @@ class GlabHttpPool:
                 raw = _read_bounded(conn, resp, deadline)
                 status, reason = resp.status, resp.reason or ""
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                if hasattr(resp, "close"):
+                    resp.close()
                 if resp_headers.get("content-encoding", "").lower() == "gzip" and raw:
-                    raw = _decompress_gzip_bounded(raw)
+                    raw = _decompress_gzip_bounded(raw, deadline)
                 if not resp.will_close and status < 500:
                     self._release(host, port, conn)
                     released = True
