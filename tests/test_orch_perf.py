@@ -11,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 
 def _git(repo: Path, *args: str) -> str:
     env = os.environ | {
@@ -353,21 +355,1056 @@ def test_workspace_scan_preserves_project_with_conditional_git_config(gl_home, t
     monkeypatch.delenv("GIT_CONFIG")
     broken = repo.parent / "broken.gitconfig"
     broken.write_text("[\n")
-    list_repo = ab._display_listing
+    list_repo = ab._worktree_listing
     hook_calls = 0
 
-    def break_config_after_discovery(path):
+    def break_config_after_discovery(path, *a, **kw):
         nonlocal hook_calls
         hook_calls += 1
-        result = list_repo(path)
+        result = list_repo(path, *a, **kw)
         _git(repo, "config", "includeIf.onbranch:main.path", str(broken))
         return result
 
-    monkeypatch.setattr(ab, "_display_listing", break_config_after_discovery)
+    monkeypatch.setattr(ab, "_worktree_listing", break_config_after_discovery)
     assert greenlight._scan_inputs(str(target))[1] == full
     assert hook_calls == 1
     assert ab.git(str(repo), "config", "--includes", "--name-only", "--list") == ""
     assert not ab._shared_remote_config(str(repo))
+
+
+def test_scan_worktrees_target_is_bounded_o1_and_matches_full_scan(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wts = [repo]
+    for i in range(1, 15):
+        wt = (tmp_path / f"wt-{i}").resolve()
+        _git(repo, "worktree", "add", "-qb", f"feat-{i}", str(wt))
+        wts.append(wt)
+    target = wts[1]
+    sibling = wts[2]
+
+    # Unregistered nested git repo inside target (live pane must NOT be hijacked by target)
+    nested_other = _init_repo(target / "vendor" / "nested-other").resolve()
+    nested_sub = nested_other / "src"
+    nested_sub.mkdir()
+
+    # Second unregistered nested git repo whose ONLY pane has a deleted subdir (no live pane, not in saved())
+    nested_deleted_only = _init_repo(target / "vendor" / "nested-deleted-only").resolve()
+
+    # Registered nested git repo inside target with NO tmux pane, only an external agent
+    nested_saved = _init_repo(target / "vendor" / "nested-saved").resolve()
+
+    # Second registered repo in the fleet with active panes (live dir + deleted subdir)
+    other_repo = _init_repo(tmp_path / "other-repo").resolve()
+    _git(other_repo, "remote", "add", "origin", "https://github.com/acme/other.git")
+    other_wt = (tmp_path / "other-wt").resolve()
+    _git(other_repo, "worktree", "add", "-qb", "other-feat", str(other_wt))
+
+    alias = tmp_path / "wt1-alias"
+    alias.symlink_to(target, target_is_directory=True)
+
+    now = int(time.time())
+    pane_list = [
+        {"handle": f"%{i + 1}", "session": f"mc-100000{i:02x}", "cwd": str(p), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": str(500 + i)}
+        for i, p in enumerate(wts)
+    ]
+    pane_list.extend([
+        {"handle": "%90", "session": "mc-10000090", "cwd": str(nested_sub), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "590"},
+        {"handle": "%91", "session": "mc-10000091", "cwd": str(other_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "591"},
+        {"handle": "%92", "session": "mc-10000092", "cwd": f"{other_wt / 'gone-sub'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "592"},
+        {"handle": "%93", "session": "mc-10000093", "cwd": str(tmp_path), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "593"},
+    ])
+
+    def fake_external(paths):
+        # Mirror external.by_worktree_safe deepest-prefix ownership over `paths`.
+        owner = ab._owner_of(str(nested_saved), paths)
+        return {owner: [{"agent": "claude", "pid": 9999, "start": now - 10}]} if owner else {}
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(other_repo), str(nested_saved)])
+    monkeypatch.setattr(ab, "revive", lambda: 100)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", fake_external)
+    monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
+
+    # Seed clocks for sibling, other_wt, deleted-subdir pane in other_wt, non-git pane, and vanished pane
+    sib_key = "mc-10000002:%3"
+    other_key = "mc-10000091:%91"
+    other_del_key = "mc-10000092:%92"
+    left_wt_key = "mc-10000093:%93"
+    gone_key = "mc-10000099:%99"
+    run = {"start": (now - 30) * 1000, "active": now * 1000, "state": "working"}
+    seed_starts = dict.fromkeys((sib_key, other_key, other_del_key, left_wt_key, gone_key), run["start"])
+    seed_runs = dict.fromkeys((sib_key, other_key, other_del_key, left_wt_key, gone_key), run)
+
+    # Seed revive file with target (stale sid), an exited target session, sibling, and other-repo entries
+    revive_seed = {
+        "server": 100,
+        "agents": {
+            "mc-10000001": {"path": str(target), "cwd": str(target), "harness": "claude", "sid": "sid-old"},
+            "mc-100000dd": {"path": str(target), "cwd": str(target), "harness": "claude", "sid": "sid-exited"},
+            "mc-10000002": {"path": str(sibling), "cwd": str(sibling), "harness": "claude", "sid": "sid-sib"},
+            "mc-10000091": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other"},
+        },
+    }
+
+    def fake_live(ps, pm, recs):
+        return {
+            p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude",
+                           "sid": f"sid-{p['session']}"}
+            for p in ps
+            if ab._owner_of(p["cwd"], pm)
+        }
+
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in pane_list])
+    monkeypatch.setattr(ab, "session_subscription", lambda sess, name=None, *, strict=False: "work")
+    monkeypatch.setattr(ab, "_live", fake_live)
+    monkeypatch.setattr(ab, "_server_start", lambda: 100)
+
+    ab._save_starts(seed_starts)
+    ab._save_json_0600(ab.RUN_STARTS, seed_runs)
+    ab._write_json_0600(ab._revive_file(), revive_seed)
+    full_wts = ab.worktrees()
+    full_terms = ab.terminals()
+    expected_wts = [w for w in full_wts if w["path"] in (str(repo), str(target))]
+    expected_terms = [t for t in full_terms if t["worktreeId"] == str(target)]
+
+    # Reset clocks & revive file, then instrument scoped scan_worktrees(target)
+    ab._save_starts(seed_starts)
+    ab._save_json_0600(ab.RUN_STARTS, seed_runs)
+    ab._write_json_0600(ab._revive_file(), revive_seed)
+
+    git_info_calls: list[str] = []
+    batch_sub_calls: list[list[tuple[str, str | None]]] = []
+    linked_checkout_calls: list[tuple[str, str]] = []
+    live_pane_sessions: list[list[str]] = []
+    panes_calls = 0
+
+    real_git_info = ab.git_info
+    real_linked_checkout = ab._linked_checkout
+
+    def track_git_info(p):
+        git_info_calls.append(p)
+        return real_git_info(p)
+
+    def track_linked_checkout(p, r):
+        linked_checkout_calls.append((p, r))
+        return real_linked_checkout(p, r)
+
+    def track_panes():
+        nonlocal panes_calls
+        panes_calls += 1
+        return [dict(p) for p in pane_list]
+
+    def track_batch_subs(pairs):
+        batch_sub_calls.append(list(pairs))
+        return {pair: "work" for pair in pairs}
+
+    def track_live(ps, pm, recs):
+        live_pane_sessions.append([p["session"] for p in ps])
+        return fake_live(ps, pm, recs)
+
+    monkeypatch.setattr(ab, "git_info", track_git_info)
+    monkeypatch.setattr(ab, "_linked_checkout", track_linked_checkout)
+    monkeypatch.setattr(ab, "panes", track_panes)
+    monkeypatch.setattr(ab, "_batch_session_subscriptions", track_batch_subs)
+    monkeypatch.setattr(ab, "_live", track_live)
+
+    got_wts, got_terms = ab.scan_worktrees(str(target))
+
+    # 1. Output parity with full fleet scan (same rows, live sessionId/sessionCwd, terminals; nested repos/external not hijacked)
+    assert got_wts == expected_wts
+    assert got_terms == expected_terms
+    target_row = next(w for w in got_wts if w["path"] == str(target))
+    assert [a["handle"] for a in target_row["agents"]] == ["%2"]
+    assert target_row["agents"][0]["sessionId"] == "sid-mc-10000001"
+    assert target_row["agents"][0]["sessionCwd"] == str(target)
+
+    # 2. Strictly O(1) work independent of 15+ fleet worktrees (no sibling git_info, pointer checks, or subscription lookups)
+    assert len(git_info_calls) <= 2, f"expected <= 2 git_info calls, got {len(git_info_calls)}: {git_info_calls}"
+    assert linked_checkout_calls == [], f"expected 0 _linked_checkout calls on scoped scan, got {linked_checkout_calls}"
+    assert panes_calls == 1, f"expected 1 panes() call, got {panes_calls}"
+    assert batch_sub_calls == [[("mc-10000001", "claude")]], f"expected only target subscription batch, got {batch_sub_calls}"
+    assert len(live_pane_sessions) == 1
+    assert set(live_pane_sessions[0]) <= {"mc-10000000", "mc-10000001"}, live_pane_sessions
+
+    # 3. Revive file merges scoped target/root sessions (updating live, pruning exited) while preserving sibling & other-repo entries
+    revive_after = json.loads(ab._revive_file().read_text())
+    assert revive_after["server"] == 100
+    assert revive_after["agents"]["mc-10000001"]["sid"] == "sid-mc-10000001"
+    assert revive_after["agents"]["mc-10000000"]["sid"] == "sid-mc-10000000"
+    assert "mc-100000dd" not in revive_after["agents"]
+    assert revive_after["agents"]["mc-10000002"] == revive_seed["agents"]["mc-10000002"]
+    assert revive_after["agents"]["mc-10000091"] == revive_seed["agents"]["mc-10000091"]
+
+    # After a server restart clears revive.json, scoped scan still records target's live agent
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    ab.scan_worktrees(str(target))
+    restarted = json.loads(ab._revive_file().read_text())["agents"]
+    assert restarted["mc-10000001"]["sid"] == "sid-mc-10000001"
+
+    # 4. Clocks for live sibling, other-repo pane, AND deleted-subdir other-repo pane preserved; non-git & vanished pruned
+    starts, runs = ab._load_starts(), ab._load_run_starts()
+    for keep_key in (sib_key, other_key, other_del_key):
+        assert starts[keep_key] == run["start"] and runs[keep_key] == run
+    for drop_key in (left_wt_key, gone_key):
+        assert drop_key not in starts and drop_key not in runs
+
+    # 5. Symlink alias and pathlib.Path targets resolve identically without fleet scan
+    for alt_target in (str(alias), Path(target)):
+        git_info_calls.clear()
+        alt_wts, alt_terms = ab.scan_worktrees(alt_target)
+        assert alt_wts == expected_wts
+        assert alt_terms == expected_terms
+        assert len(git_info_calls) <= 2
+
+    # 5b. Unregistered nested repo whose ONLY pane has a deleted subdir is still excluded from target
+    pane_list_with_del_only = [
+        *pane_list,
+        {"handle": "%94", "session": "mc-10000094", "cwd": f"{nested_deleted_only / 'gone-sub'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "594"},
+    ]
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in pane_list_with_del_only])
+    del_wts, del_terms = ab.scan_worktrees(str(target))
+    del_target_row = next(w for w in del_wts if w["path"] == str(target))
+    assert [a["handle"] for a in del_target_row["agents"]] == ["%2"]
+    assert [t["handle"] for t in del_terms] == ["%2"]
+    monkeypatch.setattr(ab, "panes", track_panes)
+
+    # 6. Missing / non-git / empty / bare-name targets and None fall back cleanly to full fleet scan (never resolve against CWD)
+    plain_dir = tmp_path / "plain-dir"
+    plain_dir.mkdir()
+    monkeypatch.chdir(tmp_path)  # ./wt-1 exists as a git worktree in CWD; bare name must still fall back!
+    for fallback_target in (None, "", "wt-1", str(plain_dir), str(tmp_path / "does-not-exist")):
+        fb_wts, fb_terms = ab.scan_worktrees(fallback_target)
+        assert len(fb_wts) == len(full_wts)
+        assert len(fb_terms) == len(full_terms)
+    monkeypatch.chdir(target)  # even when CWD itself is a worktree, "" must fall back to full fleet
+    fb_empty_wts, fb_empty_terms = ab.scan_worktrees("")
+    assert len(fb_empty_wts) == len(full_wts)
+    assert len(fb_empty_terms) == len(full_terms)
+
+
+def test_scan_worktrees_real_tmux_subprocess_budget(gl_home, tmp_path, monkeypatch):
+    import secrets
+    import shutil
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    if not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wts = [repo]
+    for i in range(1, 15):
+        wt = (tmp_path / f"wt-{i}").resolve()
+        _git(repo, "worktree", "add", "-qb", f"feat-{i}", str(wt))
+        wts.append(wt)
+
+    # Also add 6 unrelated repos with active panes and seeded clocks to verify multi-repo O(1) subprocesses
+    other_repos = []
+    for j in range(6):
+        or_path = _init_repo(tmp_path / f"other-repo-{j}").resolve()
+        _git(or_path, "remote", "add", "origin", f"https://github.com/acme/other-{j}.git")
+        other_repos.append(or_path)
+
+    sock = f"gl-test-speed6-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    for r in (repo, *other_repos):
+        ab.remember(str(r))
+
+    real_run = subprocess.run
+    try:
+        for i, wt in enumerate(wts):
+            sess = f"mc-200000{i:02x}"
+            real_run(
+                [tmux_exe, "-L", sock, "new-session", "-d", "-s", sess, "-c", str(wt),
+                 "-e", "GREENLIGHT_SUBSCRIPTION=work", "/bin/sleep", "120"],
+                check=True, capture_output=True,
+            )
+            real_run(
+                [tmux_exe, "-L", sock, "select-pane", "-t", f"={sess}:", "-T", "✳ Claude Code"],
+                check=True, capture_output=True,
+            )
+        for j, or_path in enumerate(other_repos):
+            sess = f"mc-300000{j:02x}"
+            real_run(
+                [tmux_exe, "-L", sock, "new-session", "-d", "-s", sess, "-c", str(or_path),
+                 "-e", "GREENLIGHT_SUBSCRIPTION=work", "/bin/sleep", "120"],
+                check=True, capture_output=True,
+            )
+            real_run(
+                [tmux_exe, "-L", sock, "select-pane", "-t", f"={sess}:", "-T", "✳ Claude Code"],
+                check=True, capture_output=True,
+            )
+
+        target = os.path.realpath(str(wts[1]))
+        ab.scan_worktrees(target)  # warmup (first_run + external cache)
+
+        # Seed active clocks for every other-repo pane so _partition_panes checks all of them
+        now_ms = int(time.time() * 1000)
+        other_keys = [f"{p['session']}:{p['handle']}" for p in ab.panes() if p["session"].startswith("mc-300000")]
+        assert len(other_keys) == 6
+        run = {"start": now_ms - 30_000, "active": now_ms, "state": "working"}
+        ab._save_starts(dict.fromkeys(other_keys, run["start"]))
+        ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys(other_keys, run))
+
+        calls: list[list[str]] = []
+
+        def count_run(cmd, *args, **kwargs):
+            calls.append(list(cmd) if isinstance(cmd, list | tuple) else [str(cmd)])
+            return real_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", count_run)
+        got_wts, got_terms = ab.scan_worktrees(target)
+        assert {w["path"] for w in got_wts} == {str(repo), target}
+        assert [t["worktreeId"] for t in got_terms] == [target]
+        assert len(calls) <= 20, f"expected <= 20 subprocesses on 15 siblings + 6 other repos, got {len(calls)}: {calls}"
+        # All 6 other-repo clocks must survive the scoped scan
+        starts, runs = ab._load_starts(), ab._load_run_starts()
+        for k in other_keys:
+            assert starts[k] == run["start"] and runs[k] == run
+    finally:
+        real_run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+
+def test_scan_worktrees_clock_pruning_git_markers_ceilings_and_env_overrides(gl_home, tmp_path, monkeypatch):
+    import ade_basement as ab
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    target = (tmp_path / "wt-1").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat-1", str(target))
+
+    # Invalid .git markers: empty .git dir, dangling gitdir: file, overlong gitdir: (>255B component), and FIFO at .git
+    empty_git = (tmp_path / "empty-git").resolve()
+    (empty_git / ".git").mkdir(parents=True)
+    dangling_git = (tmp_path / "dangling-git").resolve()
+    dangling_git.mkdir()
+    (dangling_git / ".git").write_text("gitdir: /nonexistent/worktree/gitdir\n")
+    overlong_git = (tmp_path / "overlong-git").resolve()
+    overlong_git.mkdir()
+    (overlong_git / ".git").write_text("gitdir: " + ("a" * 300) + "\n")
+    fifo_git = (tmp_path / "fifo-git").resolve()
+    fifo_git.mkdir()
+    os.mkfifo(fifo_git / ".git")
+
+    # Valid alternative .git layouts: symlinked .git metadata dir and relative gitdir: pointer
+    sym_meta = _init_repo(tmp_path / "sym-meta").resolve()
+    sym_wt = (tmp_path / "sym-wt").resolve()
+    sym_wt.mkdir()
+    (sym_wt / ".git").symlink_to(sym_meta / ".git", target_is_directory=True)
+    rel_wt = (tmp_path / "rel-wt").resolve()
+    rel_wt.mkdir()
+    (rel_wt / ".git").write_text(f"gitdir: ../{sym_meta.name}/.git\n")
+
+    # Ceiling boundary placed BETWEEN an enclosing repo and a nested subdir (both existing & deleted)
+    outer_repo = _init_repo(tmp_path / "outer-repo").resolve()
+    ceiling_dir = (outer_repo / "sandbox").resolve()
+    under_ceiling = ceiling_dir / "work"
+    under_ceiling.mkdir(parents=True)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(ceiling_dir))
+
+    now = int(time.time())
+    panes_bad = [
+        {"handle": "%1", "session": "mc-40000001", "cwd": str(target), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "601"},
+        {"handle": "%2", "session": "mc-40000002", "cwd": str(empty_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "602"},
+        {"handle": "%3", "session": "mc-40000003", "cwd": str(dangling_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "603"},
+        {"handle": "%4", "session": "mc-40000004", "cwd": str(fifo_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "604"},
+        {"handle": "%5", "session": "mc-40000005", "cwd": str(under_ceiling), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "605"},
+        {"handle": "%6", "session": "mc-40000006", "cwd": f"{under_ceiling / 'gone'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "606"},
+        {"handle": "%8", "session": "mc-40000008", "cwd": str(overlong_git), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "608"},
+        {"handle": "%9", "session": "mc-40000009", "cwd": str(sym_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "609"},
+        {"handle": "%10", "session": "mc-40000010", "cwd": str(rel_wt), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "610"},
+    ]
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo)])
+    monkeypatch.setattr(ab, "revive", lambda: None)
+    monkeypatch.setattr(ab, "panes", lambda: [dict(p) for p in panes_bad])
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
+
+    run = {"start": (now - 30) * 1000, "active": now * 1000, "state": "working"}
+    bad_keys = [f"mc-4000000{i}:%{i}" for i in (2, 3, 4, 5, 6, 8)]
+    good_keys = ["mc-40000009:%9", "mc-40000010:%10"]
+    all_keys = [*bad_keys, *good_keys]
+    ab._save_starts(dict.fromkeys(all_keys, run["start"]))
+    ab._save_json_0600(ab.RUN_STARTS, dict.fromkeys(all_keys, run))
+
+    ab.scan_worktrees(str(target))
+    starts, runs = ab._load_starts(), ab._load_run_starts()
+    for k in bad_keys:
+        assert k not in starts and k not in runs, f"expected stale clock {k} to be pruned"
+    for k in good_keys:
+        assert starts[k] == run["start"] and runs[k] == run, f"expected valid checkout clock {k} to survive"
+
+    # Explicit GIT_DIR / GIT_WORK_TREE override bypasses GIT_CEILING_DIRECTORIES even when ascending from a deleted child
+    ext_git = (tmp_path / "ext-meta.git").resolve()
+    ext_wt = (tmp_path / "ext-wt").resolve()
+    ext_wt.mkdir()
+    _git(ext_wt, "init", "--separate-git-dir", str(ext_git))
+    (ext_wt / ".git").unlink()  # only discoverable via GIT_DIR + GIT_WORK_TREE
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(ext_wt))
+    monkeypatch.setenv("GIT_DIR", str(ext_git))
+    monkeypatch.setenv("GIT_WORK_TREE", str(ext_wt))
+    override_key = "mc-40000007:%7"
+    panes_override = [
+        panes_bad[0],
+        {"handle": "%7", "session": "mc-40000007", "cwd": f"{ext_wt / 'gone'} (deleted)", "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "607"},
+    ]
+    pm = ab._path_map([str(repo), str(target)])
+    _, _, skipped = ab._partition_panes(panes_override, pm, {str(repo), str(target)}, {override_key}, scoped=True)
+    assert override_key in skipped
+
+
+def test_scan_worktrees_real_tmux_restart_prunes_closed_and_preserves_live_siblings(gl_home, tmp_path, monkeypatch):
+    """Real isolated tmux server: closing a sibling or quitting its agent to a shell before a targeted scan prunes it
+    from revive.<socket>.json so a tmux restart relaunches only the target and still-live siblings."""
+    import secrets
+    import shutil
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    if not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wt1, wt2, wt3, wt4 = ((tmp_path / name).resolve() for name in ("wt-1", "wt-2", "wt-3", "wt-4"))
+    for i, wt in enumerate((wt1, wt2, wt3, wt4), 1):
+        _git(repo, "worktree", "add", "-qb", f"feat-{i}", str(wt))
+
+    sock = f"gl-test-revive-prune-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab.harness, "revive", lambda name, cwd, sid=None, launched=True: ["sleep", "301"])
+    ab.remember(str(repo))
+
+    def _wait_cmd(session: str, want: str, secs: float = 15.0) -> None:
+        end = time.time() + secs
+        got: list[str] = []
+        while time.time() < end:
+            got = [p["cmd"] for p in ab.panes() if p["session"] == session]
+            if got == [want]:
+                return
+            time.sleep(0.1)
+        pytest.fail(f"{session} runs {got}, not {want}")
+
+    def _kill_server() -> None:
+        subprocess.run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+    s1, s2, s3, s4 = "mc-50000001", "mc-50000002", "mc-50000003", "mc-50000004"
+    try:
+        now_ms = int(time.time() * 1000)
+        for sess, wt in ((s1, wt1), (s2, wt2), (s3, wt3), (s4, wt4)):
+            ab.tmux("new-session", "-d", "-s", sess, "-c", str(wt), "exec sleep 300")
+            _wait_cmd(sess, "sleep")
+            ab.last_agent.note({str(wt): ("claude", sess, now_ms)}, force=True)
+
+        # Full scan records all four running agents in revive.<socket>.json
+        ab.worktrees()
+        recorded = json.loads(ab._revive_file().read_text())
+        assert set(recorded["agents"]) == {s1, s2, s3, s4}
+
+        # Close wt2 completely, and quit wt4's agent back to a bare shell while keeping wt1 and wt3 live
+        ab.tmux("kill-session", "-t", f"={s2}")
+        ab.tmux("respawn-pane", "-k", "-t", f"={s4}:", "-c", str(wt4), "/bin/sh")
+        _wait_cmd(s4, "sh")
+
+        # Targeted scan on wt1 must prune closed wt2 and quit-to-shell wt4 while preserving live wt3
+        got_wts, _ = ab.scan_worktrees(str(wt1))
+        assert {w["path"] for w in got_wts} == {str(repo), str(wt1)}
+        after_scoped = json.loads(ab._revive_file().read_text())
+        assert set(after_scoped["agents"]) == {s1, s3}
+        assert after_scoped["agents"][s3] == recorded["agents"][s3]
+
+        # Restart the isolated tmux server and scan again: only wt1 and live sibling wt3 may relaunch
+        _kill_server()
+        time.sleep(1.1)
+        ab.worktrees()
+        _wait_cmd(s1, "sleep")
+        _wait_cmd(s3, "sleep")
+        assert {p["session"] for p in ab.panes()} == {s1, s3}
+    finally:
+        _kill_server()
+
+
+def test_scan_worktrees_real_tmux_prunes_replaced_node_codex_sibling(gl_home, tmp_path, monkeypatch):
+    """Real isolated tmux server: replacing a Codex sibling in the same session and directory with an unidentified
+    `node --interactive` titled `terminal` before a targeted scan prunes it from revive.<socket>.json so a tmux
+    restart does not relaunch Codex."""
+    import secrets
+    import shutil
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    node_exe = shutil.which("node")
+    if not node_exe or not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux or node not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wt1, wt2 = (tmp_path / "wt-1").resolve(), (tmp_path / "wt-2").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat-1", str(wt1))
+    _git(repo, "worktree", "add", "-qb", "feat-2", str(wt2))
+
+    # Harmless stand-in Codex script run under real `node`
+    fake_codex = tmp_path / "codex.js"
+    fake_codex.write_text("process.stdout.write('\\x1b]2;⌬ Codex\\x07'); setInterval(() => {}, 60000);\n")
+
+    sock = f"gl-test-revive-node-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab.harness, "revive", lambda name, cwd, sid=None, launched=True: ["sleep", "301"])
+    ab.remember(str(repo))
+
+    def _wait_pane(session: str, pred, desc: str, secs: float = 15.0) -> dict:
+        end = time.time() + secs
+        last = None
+        while time.time() < end:
+            mine = [p for p in ab.panes() if p["session"] == session]
+            last = mine
+            if len(mine) == 1 and pred(mine[0]):
+                return mine[0]
+            time.sleep(0.1)
+        pytest.fail(f"{session} never reached {desc}: {last}")
+
+    def _kill_server() -> None:
+        subprocess.run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+    s1, s2 = "mc-51000001", "mc-51000002"
+    try:
+        now_ms = int(time.time() * 1000)
+        ab.tmux("new-session", "-d", "-s", s1, "-c", str(wt1), "exec sleep 300")
+        _wait_pane(s1, lambda p: p["cmd"] == "sleep", "sleep")
+        ab.last_agent.note({str(wt1): ("claude", s1, now_ms)}, force=True)
+
+        ab.tmux("new-session", "-d", "-s", s2, "-c", str(wt2), node_exe, str(fake_codex))
+        _wait_pane(s2, lambda p: p["cmd"] == "node" and "⌬" in p["title"], "codex node")
+
+        # Full scan records both Claude (wt1) and Codex (wt2) in revive.<socket>.json
+        ab.worktrees()
+        recorded = json.loads(ab._revive_file().read_text())
+        assert set(recorded["agents"]) == {s1, s2}
+        assert recorded["agents"][s2]["harness"] == "codex"
+        assert recorded["agents"][s2].get("pids")
+
+        # Replace s2 in the same session and directory with `node --interactive` titled `terminal`
+        ab.tmux("respawn-pane", "-k", "-t", f"={s2}:", "-c", str(wt2), node_exe, "--interactive")
+        ab.tmux("select-pane", "-t", f"={s2}:", "-T", "terminal")
+        _wait_pane(s2, lambda p: p["cmd"] == "node" and p["title"] == "terminal", "node terminal")
+
+        # Targeted scan on wt1 must prune the replaced Codex sibling
+        ab.scan_worktrees(str(wt1))
+        after_scoped = json.loads(ab._revive_file().read_text())
+        assert set(after_scoped["agents"]) == {s1}, after_scoped["agents"]
+
+        # Restart tmux and scan again: only wt1 revives; replaced Codex sibling never relaunches
+        _kill_server()
+        time.sleep(1.1)
+        ab.scan_worktrees(str(wt1))
+        _wait_pane(s1, lambda p: p["cmd"] == "sleep", "revived s1")
+        assert {p["session"] for p in ab.panes()} == {s1}
+    finally:
+        _kill_server()
+
+
+def test_scan_worktrees_real_tmux_repeated_restarts_preserve_restored_siblings(gl_home, tmp_path, monkeypatch):
+    """Real isolated tmux server: full scan with Claude in wt1, wt3, and another repo, restart tmux, run targeted
+    scan on wt1 twice, verify all restored siblings are rebuilt in revive.<socket>.json, then restart tmux again
+    and scan wt1 — every restored sibling must return on the second restart too."""
+    import secrets
+    import shutil
+    import ade_basement as ab
+
+    tmux_exe = ab.tmux_bin()
+    if not (os.path.isabs(tmux_exe) or shutil.which(tmux_exe)):
+        pytest.skip("tmux not available")
+    try:
+        if subprocess.run([tmux_exe, "-V"], capture_output=True).returncode != 0:
+            pytest.skip("tmux not available")
+    except OSError:
+        pytest.skip("tmux not available")
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+    monkeypatch.setenv("SHELL", "/bin/sh")
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wt1, wt3 = (tmp_path / "wt-1").resolve(), (tmp_path / "wt-3").resolve()
+    _git(repo, "worktree", "add", "-qb", "feat-1", str(wt1))
+    _git(repo, "worktree", "add", "-qb", "feat-3", str(wt3))
+    other_repo = _init_repo(tmp_path / "other-repo").resolve()
+    _git(other_repo, "remote", "add", "origin", "https://github.com/acme/other.git")
+    other_wt = (tmp_path / "other-wt").resolve()
+    _git(other_repo, "worktree", "add", "-qb", "other-1", str(other_wt))
+
+    sock = f"gl-test-revive-repeat-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ab, "TMUX_SOCKET", sock)
+    monkeypatch.setenv("GREENLIGHT_TMUX_SOCKET", sock)
+    monkeypatch.setattr(ab, "outside", lambda path, paths=None, idle_ok=False: None)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setitem(ab.last_agent.CMDS, "claude", {"sleep"})
+    monkeypatch.setattr(ab.harness, "revive", lambda name, cwd, sid=None, launched=True: ["sleep", "301"])
+    ab.remember(str(repo))
+    ab.remember(str(other_repo))
+
+    def _wait_cmd(session: str, want: str, secs: float = 15.0) -> None:
+        end = time.time() + secs
+        got: list[str] = []
+        while time.time() < end:
+            got = [p["cmd"] for p in ab.panes() if p["session"] == session]
+            if got == [want]:
+                return
+            time.sleep(0.1)
+        pytest.fail(f"{session} runs {got}, not {want}")
+
+    def _kill_server() -> None:
+        subprocess.run([tmux_exe, "-L", sock, "kill-server"], capture_output=True, check=False)
+
+    s1, s3, s_other = "mc-52000001", "mc-52000003", "mc-52000009"
+    try:
+        now_ms = int(time.time() * 1000)
+        for sess, wt in ((s1, wt1), (s3, wt3), (s_other, other_wt)):
+            ab.tmux("new-session", "-d", "-s", sess, "-c", str(wt), "exec sleep 300")
+            _wait_cmd(sess, "sleep")
+            ab.last_agent.note({str(wt): ("claude", sess, now_ms)}, force=True)
+
+        # Full scan records wt1, wt3, and other_wt
+        ab.worktrees()
+        recorded = json.loads(ab._revive_file().read_text())
+        assert set(recorded["agents"]) == {s1, s3, s_other}
+
+        # Restart 1: run targeted scan on wt1 twice (waiting for restored agents between scans)
+        _kill_server()
+        time.sleep(1.1)
+        got1, _ = ab.scan_worktrees(str(wt1))
+        assert {w["path"] for w in got1} == {str(repo), str(wt1)}
+        for sess in (s1, s3, s_other):
+            _wait_cmd(sess, "sleep")
+        got2, _ = ab.scan_worktrees(str(wt1))
+        assert {w["path"] for w in got2} == {str(repo), str(wt1)}
+        after_two = json.loads(ab._revive_file().read_text())
+        assert set(after_two["agents"]) == {s1, s3, s_other}, after_two["agents"]
+        assert not ab._revive_pending_file().exists()
+
+        # Restart 2: targeted scan on wt1 must still revive wt1, wt3, and other_wt
+        _kill_server()
+        time.sleep(1.1)
+        ab.scan_worktrees(str(wt1))
+        for sess in (s1, s3, s_other):
+            _wait_cmd(sess, "sleep")
+        assert {p["session"] for p in ab.panes()} == {s1, s3, s_other}
+    finally:
+        _kill_server()
+
+
+def test_scan_worktrees_revive_pruning_edge_cases(gl_home, tmp_path, monkeypatch):
+    """Scoped revive merge prunes absent, quit, moved, and switched siblings while keeping live and concurrently added ones."""
+    import ade_basement as ab
+
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve().parent))
+
+    repo = _init_repo(tmp_path / "repo").resolve()
+    _git(repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
+    wt1 = (tmp_path / "wt-1").resolve()
+    wt2 = (tmp_path / "wt-2").resolve()
+    wt_nested_parent = (tmp_path / "wt-parent").resolve()
+    wt_nested_target = (wt_nested_parent / "nested-target").resolve()
+    for name, wt in (("feat-1", wt1), ("feat-2", wt2), ("feat-parent", wt_nested_parent), ("feat-nested", wt_nested_target)):
+        _git(repo, "worktree", "add", "-qb", name, str(wt))
+
+    other_repo = _init_repo(tmp_path / "other-repo").resolve()
+    other_wt = (tmp_path / "other-wt").resolve()
+    _git(other_repo, "worktree", "add", "-qb", "other", str(other_wt))
+    wt2_nested = _init_repo(wt2 / "vendor" / "nested-repo").resolve()
+    (wt2_nested / "src").mkdir()
+    (wt2_nested / ".git" / "hooks").mkdir(exist_ok=True)
+    other_nested = _init_repo(other_wt / "vendor" / "other-nested").resolve()
+    (other_nested / "src").mkdir()
+
+    now = int(time.time())
+    revive_seed = {
+        "server": 100,
+        "agents": {
+            "mc-60000001": {"path": str(wt1), "cwd": str(wt1), "harness": "claude", "sid": "sid-t"},
+            "mc-60000002": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-gone"},
+            "mc-60000003": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-quit"},
+            "mc-60000004": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-moved"},
+            "mc-60000005": {"path": str(wt2), "cwd": str(wt2), "harness": "codex", "sid": "sid-braille"},
+            "mc-60000006": {"path": str(wt2), "cwd": str(wt2), "harness": "gemini", "sid": "sid-switched"},
+            "mc-60000007": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other-gone"},
+            "mc-60000008": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other-live"},
+            "mc-60000009": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-old-same-sess"},
+            "mc-60000012": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-wt2-nested"},
+            "mc-60000013": {"path": str(other_wt), "cwd": str(other_wt), "harness": "claude", "sid": "sid-other-nested"},
+            "mc-60000014": {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-wt2-nested-git"},
+            "mc-60000015": {"path": str(wt1), "cwd": str(wt1), "harness": "claude", "sid": "sid-moved-concurrent"},
+            "mc-60000018": {"path": str(wt2), "cwd": str(wt2), "harness": "codex", "sid": "sid-node-repl"},
+            "mc-60000019": {"path": str(wt2), "cwd": str(wt2), "harness": "opencode", "sid": "sid-bun-repl"},
+            "mc-60000020": {"path": str(wt2), "cwd": str(wt2), "harness": "opencode", "sid": "sid-bun-opencode"},
+            "mc-60000021": {"path": str(wt2), "cwd": str(wt2), "harness": "codex", "sid": "sid-codex-glyph"},
+        },
+    }
+    concurrent_entry = {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-concurrent"}
+    replaced_entry = {"path": str(wt2), "cwd": str(wt2), "harness": "codex", "sid": "sid-new-codex"}
+    moved_to_sibling_entry = {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-now-in-wt2"}
+
+    pane_list = [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        # mc-60000002 vanished completely
+        # mc-60000003 quit claude to zsh (stale Claude title remains)
+        {"handle": "%3", "session": "mc-60000003", "cwd": str(wt2), "at": now, "cmd": "zsh", "title": "✳ Claude Code", "created": str(now - 60), "pid": "703"},
+        # mc-60000004 left wt2 to tmp_path while running claude
+        {"handle": "%4", "session": "mc-60000004", "cwd": str(tmp_path), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "704"},
+        # mc-60000005 codex running under node with a braille spinner title AND codex process evidence stays kept
+        {"handle": "%5", "session": "mc-60000005", "cwd": str(wt2), "at": now, "cmd": "node", "title": "⠋ Codex", "created": str(now - 60), "pid": "705"},
+        # mc-60000006 gemini under node switched to codex (codex title glyph + node cmd)
+        {"handle": "%6", "session": "mc-60000006", "cwd": str(wt2), "at": now, "cmd": "node", "title": "⌬ Codex", "created": str(now - 60), "pid": "706"},
+        # mc-60000007 vanished other-repo session; mc-60000008 still live in other-repo
+        {"handle": "%8", "session": "mc-60000008", "cwd": str(other_wt), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "708"},
+        # mc-60000009 still shows old claude pane in our snapshot while a concurrent scan replaced it with codex
+        {"handle": "%9", "session": "mc-60000009", "cwd": str(wt2), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "709"},
+        # mc-60000012 / mc-60000013 / mc-60000014 moved into unrelated nested git repos (including inside .git/hooks)
+        {"handle": "%12", "session": "mc-60000012", "cwd": str(wt2_nested / "src"), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "712"},
+        {"handle": "%13", "session": "mc-60000013", "cwd": str(other_nested / "src"), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "713"},
+        {"handle": "%14", "session": "mc-60000014", "cwd": str(wt2_nested / ".git" / "hooks"), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "714"},
+        # mc-60000015 was in wt1 during our snapshot, then moved to wt2 and a concurrent scan recorded wt2
+        {"handle": "%15", "session": "mc-60000015", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "715"},
+        # mc-60000018 codex replaced by unidentified `node --interactive` titled `terminal` -> must be pruned
+        {"handle": "%18", "session": "mc-60000018", "cwd": str(wt2), "at": now, "cmd": "node", "title": "terminal", "created": str(now - 60), "pid": "718"},
+        # mc-60000019 opencode replaced by unidentified `bun repl` titled `terminal` -> must be pruned
+        {"handle": "%19", "session": "mc-60000019", "cwd": str(wt2), "at": now, "cmd": "bun", "title": "terminal", "created": str(now - 60), "pid": "719"},
+        # mc-60000020 opencode running under bun with positive process evidence -> must be kept
+        {"handle": "%20", "session": "mc-60000020", "cwd": str(wt2), "at": now, "cmd": "bun", "title": "terminal", "created": str(now - 60), "pid": "720"},
+        # mc-60000021 codex running under node with positive `⌬` title glyph -> must be kept
+        {"handle": "%21", "session": "mc-60000021", "cwd": str(wt2), "at": now, "cmd": "node", "title": "⌬ Codex", "created": str(now - 60), "pid": "721"},
+    ]
+    fake_kids = {
+        1: [
+            (705, "00:10", "zsh"),
+            (718, "00:05", "node --interactive"),
+            (719, "00:05", "bun repl"),
+            (720, "00:10", "bun /usr/local/bin/opencode"),
+        ],
+        705: [(7050, "00:09", "node /usr/local/lib/node_modules/@openai/codex/bin/codex.js")],
+    }
+
+    def panes_with_concurrent_writer():
+        # Simulate another scan adding mc-60000099, replacing mc-60000009, and moving mc-60000015 to wt2
+        disk = json.loads(ab._revive_file().read_text())
+        disk["agents"]["mc-60000099"] = concurrent_entry
+        disk["agents"]["mc-60000009"] = replaced_entry
+        disk["agents"]["mc-60000015"] = moved_to_sibling_entry
+        ab._write_json_0600(ab._revive_file(), disk)
+        return [dict(p) for p in pane_list]
+
+    monkeypatch.setattr(ab, "saved", lambda: [str(repo), str(other_repo)])
+    monkeypatch.setattr(ab, "revive", lambda: 100)
+    monkeypatch.setattr(ab, "_server_start", lambda: 100)
+    monkeypatch.setattr(ab, "_kids", lambda fresh=False: fake_kids)
+    monkeypatch.setattr(ab.external, "by_worktree_safe", lambda paths: {})
+    monkeypatch.setattr(ab, "_pane_agent_status", lambda p, *a: ("claude", "working", False, False, False))
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
+        p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude", "sid": "sid-fresh"}
+        for p in ps if ab._owner_of(p["cwd"], pm)
+    })
+    monkeypatch.setattr(ab, "panes", panes_with_concurrent_writer)
+    ab._write_json_0600(ab._revive_file(), revive_seed)
+
+    ab.scan_worktrees(str(wt1))
+    after = json.loads(ab._revive_file().read_text())["agents"]
+    assert set(after) == {
+        "mc-60000001", "mc-60000005", "mc-60000008", "mc-60000009", "mc-60000015",
+        "mc-60000020", "mc-60000021", "mc-60000099",
+    }
+    assert after["mc-60000001"]["sid"] == "sid-fresh"
+    assert after["mc-60000005"] == revive_seed["agents"]["mc-60000005"]
+    assert after["mc-60000008"] == revive_seed["agents"]["mc-60000008"]
+    assert after["mc-60000009"] == replaced_entry
+    assert after["mc-60000015"] == moved_to_sibling_entry
+    assert after["mc-60000020"] == revive_seed["agents"]["mc-60000020"]
+    assert after["mc-60000021"] == revive_seed["agents"]["mc-60000021"]
+    assert after["mc-60000099"] == concurrent_entry
+
+    # Transient _kids() failure fails safe for shared-command entries rather than falsely pruning live agents
+    monkeypatch.setattr(ab, "_kids", lambda fresh=False: (_ for _ in ()).throw(OSError("ps unavailable")))
+    assert ab._revive_entry_live(
+        "mc-60000018",
+        revive_seed["agents"]["mc-60000018"],
+        {"mc-60000018": [{"handle": "%18", "session": "mc-60000018", "cwd": str(wt2), "cmd": "node", "title": "terminal", "pid": "718"}]},
+        ab._path_map([str(repo), str(wt1)]),
+        set(),
+    )
+    monkeypatch.setattr(ab, "_kids", lambda fresh=False: fake_kids)
+
+    # Slow-booting revived sibling: Scan 1 sees server change while wt2 is still running /bin/sh, keeps wt2 in
+    # .revive-pending.<socket>.json without time expiry, then a delayed Scan 2 (>5 min later) picks up wt2 once it
+    # starts Claude and cleans up pending state.
+    ab._write_json_0600(ab._revive_file(), {"server": 99, "agents": {"mc-60000001": revive_seed["agents"]["mc-60000001"]}})
+    ab._save_revive_pending(100, {"mc-60000001": str(wt1), "mc-60000022": str(wt2), "mc-60000023": str(other_wt)}, rebuild=True)
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
+        p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude", "sid": f"sid-{p['session']}"}
+        for p in ps if p["cmd"] == "claude" and ab._owner_of(p["cwd"], pm)
+    })
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "sh", "title": "sh", "created": str(now - 60), "pid": "722"},
+        # mc-60000023 already closed before Scan 1
+    ])
+    ab.scan_worktrees(str(wt1))
+    after_s1 = json.loads(ab._revive_file().read_text())["agents"]
+    assert set(after_s1) == {"mc-60000001"}
+    pend1 = json.loads(ab._revive_pending_file().read_text())
+    assert pend1["rebuild"] is False and pend1["sessions"] == {"mc-60000022": str(wt2)}
+    # Advance wall clock well past 2 minutes: pending sibling must NOT expire before being scanned
+    real_time = ab.time.time
+    monkeypatch.setattr(ab.time, "time", lambda: real_time() + 600)
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "722"},
+    ])
+    ab.scan_worktrees(str(wt1))
+    after_s2 = json.loads(ab._revive_file().read_text())["agents"]
+    assert set(after_s2) == {"mc-60000001", "mc-60000022"}
+    assert not ab._revive_pending_file().exists()
+    monkeypatch.setattr(ab.time, "time", real_time)
+
+    # Overlapping rebuild scans: slow Scan A snapshots panes() while mc-60000022 is still booting; fast Scan B finishes
+    # first and writes both wt1 + wt2 and clears pending; Scan A finishing afterward preserves Scan B's concurrent wt2.
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    ab._save_revive_pending(100, {"mc-60000001": str(wt1), "mc-60000022": str(wt2)}, rebuild=True)
+    concurrent_wt2 = {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-from-scan-b"}
+
+    def panes_overlapping_rebuild():
+        # Fast Scan B finishes after Scan A captured revive_before={} and pending=(True, ...)
+        ab._write_json_0600(
+            ab._revive_file(),
+            {"server": 100, "agents": {"mc-60000001": revive_seed["agents"]["mc-60000001"], "mc-60000022": concurrent_wt2}},
+        )
+        ab._revive_pending_file().unlink(missing_ok=True)
+        return [
+            {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+            {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "sh", "title": "sh", "created": str(now - 60), "pid": "722"},
+        ]
+
+    monkeypatch.setattr(ab, "panes", panes_overlapping_rebuild)
+    ab.scan_worktrees(str(wt1))
+    after_overlap = json.loads(ab._revive_file().read_text())["agents"]
+    assert after_overlap["mc-60000022"] == concurrent_wt2
+    assert after_overlap["mc-60000001"]["sid"] == "sid-mc-60000001"
+
+    # Transient OSError reading .revive-pending.<socket>.json must NOT unlink it; once readable, Scan recovers wt2.
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {"mc-60000001": revive_seed["agents"]["mc-60000001"]}})
+    ab._save_revive_pending(100, {"mc-60000022": str(wt2)}, rebuild=False)
+    real_read_text = Path.read_text
+    pending_path = ab._revive_pending_file()
+
+    def flaky_read_text(self, *args, **kwargs):
+        if self == pending_path:
+            raise OSError("EMFILE")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        {"handle": "%22", "session": "mc-60000022", "cwd": str(wt2), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "722"},
+    ])
+    ab.scan_worktrees(str(wt1))
+    assert pending_path.exists()
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    ab.scan_worktrees(str(wt1))
+    assert set(json.loads(ab._revive_file().read_text())["agents"]) == {"mc-60000001", "mc-60000022"}
+    assert not pending_path.exists()
+
+    # Scan B overlapping with Scan A's revive(): Scan B captures panes() before Scan A finishes spawning mc-60000022 and
+    # writes .revive-pending.<socket>.json; Scan B finishing must NOT prune mc-60000022 or clear rebuild from pending.
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    pending_path.unlink(missing_ok=True)
+
+    def panes_predating_revive_pending():
+        # Scan A finishes spawning mc-60000022 and publishes .revive-pending after Scan B read pending_before=None
+        ab._save_revive_pending(100, {"mc-60000001": str(wt1), "mc-60000022": str(wt2)}, rebuild=True)
+        return [
+            {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        ]
+
+    monkeypatch.setattr(ab, "panes", panes_predating_revive_pending)
+    ab.scan_worktrees(str(wt1))
+    kept_pending = json.loads(pending_path.read_text())
+    assert kept_pending["rebuild"] is True
+    assert kept_pending["sessions"] == {"mc-60000001": str(wt1), "mc-60000022": str(wt2)}
+
+    # Also verify replacing an EXISTING pending file with a new token during panes() preserves the replacement
+    ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {}})
+    ab._save_revive_pending(100, {"mc-60000001": str(wt1)}, rebuild=False, token="old-token")
+
+    def panes_replacing_revive_pending():
+        ab._save_revive_pending(100, {"mc-60000022": str(wt2)}, rebuild=True, token="new-token")
+        return [
+            {"handle": "%1", "session": "mc-60000001", "cwd": str(wt1), "at": now, "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "701"},
+        ]
+
+    monkeypatch.setattr(ab, "panes", panes_replacing_revive_pending)
+    ab.scan_worktrees(str(wt1))
+    replaced_pending = json.loads(pending_path.read_text())
+    assert replaced_pending == {"server": 100, "rebuild": True, "sessions": {"mc-60000022": str(wt2)}, "token": "new-token"}
+    pending_path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
+        p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude", "sid": "sid-fresh"}
+        for p in ps if ab._owner_of(p["cwd"], pm)
+    })
+
+    # If the pre-panes revive snapshot fails to read (e.g. transient corrupt/unreadable file) and a concurrent scan
+    # repairs it before _revive_lock(), newly recorded out-of-scope siblings are preserved fail-safe.
+    ab._revive_file().write_text("{corrupt")
+    repaired_entry = {"path": str(wt2), "cwd": str(wt2), "harness": "claude", "sid": "sid-repaired"}
+
+    def panes_after_repair():
+        ab._write_json_0600(ab._revive_file(), {"server": 100, "agents": {"mc-60000077": repaired_entry}})
+        return [pane_list[0]]
+
+    monkeypatch.setattr(ab, "panes", panes_after_repair)
+    ab.scan_worktrees(str(wt1))
+    repaired_after = json.loads(ab._revive_file().read_text())["agents"]
+    assert repaired_after["mc-60000077"] == repaired_entry
+    assert repaired_after["mc-60000001"]["sid"] == "sid-fresh"
+
+    # Moving a session from enclosing wt_nested_parent into in-scope wt_nested_target does not keep the stale parent entry,
+    # even when the pane runs a shared command (`node`) that `_live` does not attribute to an agent in wt_nested_target.
+    ab._write_json_0600(ab._revive_file(), {
+        "server": 100,
+        "agents": {
+            "mc-60000010": {"path": str(wt_nested_parent), "cwd": str(wt_nested_parent), "harness": "claude", "sid": "sid-p"},
+            "mc-60000011": {"path": str(wt_nested_parent), "cwd": str(wt_nested_parent), "harness": "codex", "sid": "sid-p2"},
+        },
+    })
+    monkeypatch.setattr(ab, "_live", lambda ps, pm, recs: {
+        p["session"]: {"path": ab._owner_of(p["cwd"], pm), "cwd": p["cwd"], "harness": "claude", "sid": "sid-fresh"}
+        for p in ps if p["cmd"] == "claude" and ab._owner_of(p["cwd"], pm)
+    })
+    monkeypatch.setattr(ab, "panes", lambda: [
+        {"handle": "%10", "session": "mc-60000010", "cwd": str(wt_nested_target), "at": now,
+         "cmd": "claude", "title": "✳ Claude Code", "created": str(now - 60), "pid": "710"},
+        {"handle": "%11", "session": "mc-60000011", "cwd": str(wt_nested_target), "at": now,
+         "cmd": "node", "title": "node", "created": str(now - 60), "pid": "711"},
+    ])
+    ab.scan_worktrees(str(wt_nested_target))
+    moved_after = json.loads(ab._revive_file().read_text())["agents"]
+    assert moved_after == {
+        "mc-60000010": {"path": str(wt_nested_target), "cwd": str(wt_nested_target), "harness": "claude", "sid": "sid-fresh"},
+    }
+
+    # Under explicit GIT_DIR / GIT_WORK_TREE (and GIT_DIR alone, which exercises the git_roots() fallback),
+    # a live out-of-scope main checkout (including subdirectories) stays preserved while a nested checkout is pruned.
+    env_pm = ab._path_map([str(repo), str(wt1)])
+    other_sub = other_repo / "src"
+    other_sub.mkdir(exist_ok=True)
+    monkeypatch.setenv("GIT_DIR", str(other_repo / ".git"))
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    assert ab._revive_entry_live(
+        "mc-60000016",
+        {"path": str(other_repo), "cwd": str(other_repo), "harness": "claude"},
+        {"mc-60000016": [{"handle": "%16", "session": "mc-60000016", "cwd": str(other_sub), "cmd": "claude", "title": "✳ Claude Code"}]},
+        env_pm,
+        set(),
+    )
+    monkeypatch.setenv("GIT_WORK_TREE", str(other_repo))
+    assert ab._revive_entry_live(
+        "mc-60000016",
+        {"path": str(other_repo), "cwd": str(other_repo), "harness": "claude"},
+        {"mc-60000016": [{"handle": "%16", "session": "mc-60000016", "cwd": str(other_sub), "cmd": "claude", "title": "✳ Claude Code"}]},
+        env_pm,
+        set(),
+    )
+    monkeypatch.setenv("GIT_DIR", str(wt2_nested / ".git"))
+    monkeypatch.delenv("GIT_WORK_TREE", raising=False)
+    assert not ab._revive_entry_live(
+        "mc-60000017",
+        {"path": str(wt2), "cwd": str(wt2), "harness": "claude"},
+        {"mc-60000017": [{"handle": "%17", "session": "mc-60000017", "cwd": str(wt2_nested / "src"), "cmd": "claude", "title": "✳ Claude Code"}]},
+        env_pm,
+        set(),
+    )
+    monkeypatch.setenv("GIT_WORK_TREE", str(wt2_nested))
+    assert not ab._revive_entry_live(
+        "mc-60000017",
+        {"path": str(wt2), "cwd": str(wt2), "harness": "claude"},
+        {"mc-60000017": [{"handle": "%17", "session": "mc-60000017", "cwd": str(wt2_nested / "src"), "cmd": "claude", "title": "✳ Claude Code"}]},
+        env_pm,
+        set(),
+    )
 
 
 def test_decisions_cache_invalidation_isolation_and_thread_safety(gl_home, monkeypatch):

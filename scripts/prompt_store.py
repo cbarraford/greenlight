@@ -13,6 +13,7 @@ import harness
 import lifestage
 import ws_state
 from _gl import state_io
+from dashboard_rows import valid_cmd
 
 # Kept as a public name for dashboard callers.
 block_of = lifestage.block_of
@@ -248,9 +249,10 @@ def _step_owner(r):
 
 def _signoff_move(r):
     """Sign-off move for a custom stage waiting on `me` (pre-MR, pre-merge, or post-merge), or None."""
-    mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    if _step_owner(r) != "me" or "signoff" not in (nxt.get("cmd") or []):
+    raw_mr, nxt = r.get("mr"), r["next"] if isinstance(r.get("next"), dict) else {}
+    if r.get("_mr_inconclusive") or (raw_mr is not None and not isinstance(raw_mr, dict)) or _step_owner(r) != "me" or not valid_cmd(cmd := nxt.get("cmd")) or "signoff" not in cmd:
         return None
+    mr = raw_mr or {}
     greenlight.seed_row_main(r)
     step = nxt.get("step")
     if mr.get("state") == "merged" and step not in greenlight.post_merge(r["project"]):
@@ -320,14 +322,16 @@ def _failed_job_line(j):
 
 def prompt_vals(r, ci=False):
     """The {vars} a row's move prompts fill in (COMMON + KINDS). ci: read the CI notes ledger too."""
-    mr = r.get("mr") or {}
+    mr = r["mr"] if isinstance(r.get("mr"), dict) else {}
     lines = lambda xs: "\n".join(f"- {x}" for x in xs) or None
     greenlight.seed_row_main(r)
     doc = greenlight.lifecycle_doc(r["project"])
+    threads = mr["todo_threads"] if isinstance(mr.get("todo_threads"), list) else []
+    jobs = mr["failed_jobs"] if isinstance(mr.get("failed_jobs"), list) else []
     return dict(zip(COMMON, (mr.get("ref"), mr.get("web_url"), mr.get("title"), mr.get("source_branch") or r.get("branch"), mr.get("target_branch"), mr.get("sha"),
                              doc["rules"] or None, doc["checklist"] or None, str(greenlight.HERE))),
-                last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(mr.get("todo_threads") or []), pipeline_url=mr.get("pipeline_url"),
-                failed_jobs=lines(s for j in mr.get("failed_jobs") or [] if (s := _failed_job_line(j))),
+                last_review_sha=mr.get("reviewed_sha"), last_review_base=mr.get("reviewed_base"), threads=lines(threads), pipeline_url=mr.get("pipeline_url"),
+                failed_jobs=lines(s for j in jobs if isinstance(j, dict) and (s := _failed_job_line(j))),
                 goal=r.get("goal") or None, project=r["project"], iid=mr.get("iid"), ci_notes=lines(_ci_notes(r)) if ci else None)
 
 
@@ -348,19 +352,21 @@ def filled_prompt(r, kind, vals=None):
     return _strip_ctrl(text), own
 
 
-def _auto_gates(r, nxt, repo, on, full_send, autorun_config):
+def _auto_gates(r, nxt, repo, on, full_send, autorun_config, *, inconclusive=False):
     goal = r.get("goal") or ""
     says_stop = lambda text: any(rx.search(text) for rx in (greenlight.HOLD_RE, greenlight.PARKED_RE, greenlight.AUTOMATION_RE))  # noqa: E731
     stop_words = says_stop(goal)
-    intents = r.get("_intents") or {}
+    bad_intents = "_intents" in r and not isinstance(r["_intents"], dict)
+    intents = r["_intents"] if isinstance(r.get("_intents"), dict) else {}
     held_or_parked = (
+        bad_intents
         # full send fixes a PR titled "Hold the connection open": a title the goal copies in is a name, not a hold
-        (greenlight.publish_stop(r, r.get("mr") or {}) if full_send else stop_words)
+        or (greenlight.publish_stop(r, r.get("mr") or {}) if full_send else stop_words)
         or intents.get("is_held") or intents.get("is_parked")
         or nxt.get("owner") == "parked" or "goal says hold" in (nxt.get("action") or "").lower()
     )
     on_auto = {}
-    if not held_or_parked and not r.get("_stale_forge"):
+    if not held_or_parked and not r.get("_stale_forge") and not inconclusive:
         # Display readers can share preferences for one refresh. Dispatch and membership checks read live state.
         config = _effective_autorun() if autorun_config is None else autorun_config
         # but such a title still keeps Auto-run's own moves, like merge, off
@@ -395,7 +401,7 @@ def _agent_moves(r, mr, repo, on, card, attempts):
             if not agent:  # An empty agent would make Basement fall back to the default model.
                 continue
             out.append({"kind": kind, "prompt": text, "own": own, "agent": agent, "flags": flags,
-                        "repo": repo, "n": len(mr.get("todo_threads") or []), "jobs": lifestage.failed_job_names(mr)})
+                        "repo": repo, "n": len(mr["todo_threads"]) if isinstance(mr.get("todo_threads"), list) else 0, "jobs": lifestage.failed_job_names(mr)})
             if not available:
                 out[-1]["quota"] = True
     return out
@@ -407,34 +413,38 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
     draft, when that waits on you) › signoff (a custom sign-off stage). None → the card
     shows greenlight's generated next step instead. Each prompt's {vars} filled in. full_send selects FULL_SEND_AUTO for
     the orchestrator and saved CI, conflict and thread fixes launched from Center. Display-only calls leave it off."""
-    mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    stale_forge = bool(r.get("_stale_forge"))
+    raw_mr, nxt = r.get("mr"), r["next"] if isinstance(r.get("next"), dict) else {}
+    if raw_mr is not None and not isinstance(raw_mr, dict):
+        return []
+    mr, stale_forge = raw_mr or {}, bool(r.get("_stale_forge"))
+    inconclusive = bool(r.get("_mr_inconclusive")) or ("todo_threads" in mr and not isinstance(mr["todo_threads"], list))
     if not mr or mr.get("state") == "merged":
-        sm = None if stale_forge else _signoff_move(r)
+        sm = None if stale_forge or inconclusive else _signoff_move(r)
         return [sm] if sm else []
     if mr.get("state") != "opened":
         return []
-    mine = mr.get("role") == "author"
-    sm = None if stale_forge else _signoff_move(r)
+    mine, sm = mr.get("role") == "author", None if stale_forge or inconclusive else _signoff_move(r)
     review = _step_owner(r) == "me" and not sm and (nxt.get("step") == "review" or "review it" in nxt.get("action", ""))
-    v, base = mr.get("verify") or {}, r.get("_base_next") or nxt  # the verified step: a fresh verifier's turn (not while the builder fixes its defects);
-    # base: the step's own owner, before the scan's agent overlay says "working" (the card disables the button while one works)
-    on = {"conflicts": mr.get("conflicts"), "ci": mr.get("pipeline") == "failed", "threads": mr.get("todo_threads"),  # the fixes: on any MR, yours or a review
-          "verify": mine and base.get("step") == "verified" and base.get("owner") == "agent" and v.get("phase") != "fix",
+    raw_v, base = mr.get("verify"), (r["_base_next"] if isinstance(r.get("_base_next"), dict) else nxt)
+    bad_v = bool(r.get("_bad_verify")) or (raw_v is not None and not isinstance(raw_v, dict))
+    # verified: a fresh verifier's turn (not while the builder fixes defects); base: step owner before live agent overlay
+    on = {"conflicts": mr.get("conflicts"), "ci": mr.get("pipeline") == "failed",
+          "threads": mr["todo_threads"] if isinstance(mr.get("todo_threads"), list) else [],  # the fixes: on any MR, yours or a review
+          "verify": mine and not bad_v and base.get("step") == "verified" and base.get("owner") == "agent" and (raw_v or {}).get("phase") != "fix",
           "review": review or (block_of(r, blk) or {}).get("reason") == "approval"}
-    cmd = nxt.get("cmd") or []
+    cmd = raw_cmd if valid_cmd(raw_cmd := nxt.get("cmd"), allow_empty=True) else []
     repo = r["project"].rsplit("/", 1)[-1]
     out = _agent_moves(r, mr, repo, on, card, attempts)
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
-    if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
+    if not fix and not stale_forge and not inconclusive and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})
-    if not fix and not stale_forge and nxt.get("step") == "ready" and _step_owner(r) == "me" and cmd[:1] in (["gh"], ["glab"]):
+    if not fix and not stale_forge and not inconclusive and nxt.get("step") == "ready" and _step_owner(r) == "me" and cmd[:1] in (["gh"], ["glab"]):
         out.append({"kind": "ready"})
-    if not fix and not stale_forge and sm:
+    if not fix and not stale_forge and not inconclusive and sm:
         out.append(sm)
     if out:  # most rows have no button to mark, and a repo's Auto-run default costs stats, plus git for an unknown checkout
         greenlight.seed_row_main(r)
-        on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config)
+        on_auto = _auto_gates(r, nxt, repo, on, full_send, autorun_config, inconclusive=inconclusive)
         _attach_auto(out, r, mr, mine, on_auto, bool(attempts and attempts.get("stuck")))
     if full_send:
         remote = greenlight.ade_common.base_remote_name(r.get("path"))
