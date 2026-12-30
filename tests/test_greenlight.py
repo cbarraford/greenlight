@@ -709,9 +709,9 @@ with mock.patch.object(greenlight, "run", return_value="[]") as _r:
     greenlight.gh_required_approvals("octo/slash", "rel/1#x")
 assert _r.call_args.args[0][2:] == ["--paginate", "--slurp", "repos/octo/slash/rules/branches/rel%2F1%23x?per_page=100"]  # the branch is one path segment
 assert gh_pr()["_approvals_required"] == 0  # the PR query's JSON isn't a rule list: unknown counts as 0, the decision still rules
-with mock.patch.object(greenlight, "gh_required_approvals", return_value=1):
+with mock.patch.object(greenlight, "gh_branch_policy", return_value={"n": 1, "linear": False, "methods": None}):
     assert gh_pr()["_approvals_required"] == 1
-with mock.patch.object(greenlight, "gh_required_approvals", return_value=None):  # count unreadable, GitHub still says required
+with mock.patch.object(greenlight, "gh_branch_policy", return_value=None):  # count unreadable, GitHub still says required
     assert gh_pr(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED")["_approvals_required"] == 1  # the rail says "0 of 1"
 # 8 scan threads saving at once lose no entry
 import threading as _th
@@ -850,7 +850,7 @@ need = gh_pr(reviewDecision="REVIEW_REQUIRED", mergeStateStatus="BLOCKED")
 assert greenlight.approvals_needed(need) and ev(need, gws(project="someone/tool"))["step"] == "approved"
 assert ev(need, gws(project="someone/tool"))["owner"] == "reviewers"
 # one required (a ruleset), met only by a bot: still a human approval to wait for, with an empty decision
-with mock.patch.object(greenlight, "gh_required_approvals", return_value=1):
+with mock.patch.object(greenlight, "gh_branch_policy", return_value={"n": 1, "linear": False, "methods": None}):
     botted = gh_pr(latestOpinionatedReviews={"nodes": [{"state": "APPROVED", "author": {"login": greenlight.BOT or "bot"}}]})
 assert botted["_approvals_required"] == 1 and greenlight.approvals_needed(botted)
 with mock.patch.object(greenlight, "repo_bot", return_value=greenlight.BOT or "bot"):
