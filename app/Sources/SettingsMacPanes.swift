@@ -32,11 +32,9 @@ extension SettingsView {
         }
         box("Editor") {
             SettingsEditorsLoader(peek: actions.peekEditors) { editors, loaded in
-                let hint = !loaded
-                    ? "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code."
-                    : editors.isEmpty
-                        ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
-                        : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code."
+                let hint = loaded && editors.isEmpty
+                    ? "Install Zed, Cursor or VS Code to open files and workspaces from Greenlight."
+                    : "For file links and every Open in… button, on remote hosts too. Automatic uses the first installed of Zed, Cursor and VS Code."
                 row("Open files and workspaces in", hint) {
                     Picker("Editor", selection: Binding(get: { editors.contains { $0.bid == c.editor } ? c.editor : "" }, set: { c.editor = $0; actions.tick() })) {
                         Text("Automatic").tag("")
@@ -268,7 +266,7 @@ extension SettingsView {
             toggleRow("Live activity", "Under the reply as \(c.name) works: the running tool call, time, tokens and speed, like Claude Code.", $c.liveLine)
             toggleRow("Verbose activity", "A live log above the message box: \(c.name)'s every command with its output, what your agents are doing, and each move Greenlight makes.", $c.verbose)
         }
-        SettingsAudioObserver { audio in
+        ScopedObserver(AudioDevices.shared) { audio in
             box("Microphone & speakers") {
                 devicePicker("Microphone", .input, "What dictation and voice mode hear.", audio: audio)
                 devicePicker("Speakers", .output, "Where voice mode and voice previews play.", audio: audio)
@@ -285,7 +283,7 @@ extension SettingsView {
         }
         box("Voice mode") {
             row("Speaking voice", Speech.shared.status.isEmpty ? speakingHint : Speech.shared.status) {
-                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); LivePreview.stopIfInitialized(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
+                Picker("Speaking voice", selection: Binding(get: { Speech.shared.kind }, set: { ud.set($0, forKey: "speech"); LivePreview.existing?.stop(); Speech.shared.stop(); Speech.shared.warm(); c.voiceTest = ""; c.objectWillChange.send() })) {
                     ForEach(Speech.kinds, id: \.0) { Text($0.1).tag($0.0) }
                 }.labelsHidden().fixedSize().background(UITestTag(id: "speakingVoicePicker"))
             }
@@ -297,7 +295,7 @@ extension SettingsView {
             if let api = LiveAPI.of(Speech.shared.kind) { dependent(off: false) {
                 if api.kind == "live" { row("OpenAI key", openAIKeySource() + " The same key as the OpenAI Whisper engine.") { Button("Set key…") { actions.setKey() } } }
                 else { row("Gemini key", geminiKeySource()) { Button("Set key…") { actions.askKey("gemini", "Gemini API key", "Gemini Live voice mode") } } }
-                SettingsLivePreviewObserver { preview in
+                ScopedObserver(LivePreview.shared) { preview in
                     row("\(api.name) voice", preview.hint ?? "Picking one says “\(livePreviewLine)” in it. Fixed for each session: a new one takes effect next time voice mode starts.") {
                         if case .loading = preview.phase { ProgressView().controlSize(.small).accessibilityLabel("Getting the voice") }
                         Button { preview.busy ? preview.stop() : preview.play(api.voice, voiceOn: c.voice.on, api: api) } label: {
@@ -358,8 +356,9 @@ extension SettingsView {
     /// A device picker: System default, the connected devices, and a pick that's unplugged (kept, named, not connected). Saved at once;
     /// dictation uses it from its next recording, voice mode from its next start.
     func devicePicker(_ label: String, _ p: AudioPick, _ hint: String, audio: AudioDevices) -> some View {
-        let list = audio.currentList(p), uid = p.uid, route = audioRoute(uid, list)
-        return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on)) {
+        let list = audio.currentList(p), uid = p.uid, loaded = audio.loaded
+        let route = loaded ? audioRoute(uid, list) : (uid.isEmpty ? .system : .picked)
+        return row(label, Self.pickHint(p, list, hint, voiceOn: c.voice.on, loaded: loaded)) {
             if route == .missing {  // the state in a shape too, not only the words (§13)
                 Image(ds: "alert", size: iconSize(DS.TypeRole.body.size)).foregroundColor(dim).help("Not connected").accessibilityLabel("Not connected")
             }
@@ -368,9 +367,10 @@ extension SettingsView {
                 p.set(list.first { $0.uid == u }); c.objectWillChange.send()  // redraws the picker; engines read the pick as they start
             })) {
                 Text("System default").tag("")
+                if !loaded, !uid.isEmpty { Text(Self.pickName(p.name.isEmpty ? uid : p.name)).tag(uid) }
                 if route == .missing { Text("\(Self.pickName(p.name, max: 20)) (not connected)").tag(uid) }  // the suffix counts toward the width too
                 ForEach(list, id: \.uid) { Text(Self.pickName($0.name)).tag($0.uid) }
-            }.labelsHidden().fixedSize()
+            }.labelsHidden().fixedSize().disabled(!loaded)
         }
     }
 
@@ -405,8 +405,8 @@ extension SettingsView {
     }
 
     /// Under a device picker: what it's for, and when the pick is unplugged, that the default stands in.
-    static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool) -> String {
-        let why = audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
+    static func pickHint(_ p: AudioPick, _ list: [AudioDevice], _ hint: String, voiceOn: Bool, loaded: Bool = true) -> String {
+        let why = loaded && audioRoute(p.uid, list) == .missing ? hint + " “\(p.name)” isn't connected: the system default stands in until it's back." : hint
         return voiceOn ? why + " Voice mode switches when it next starts." : why
     }
 
@@ -522,7 +522,7 @@ extension SettingsView {
                 if c.hostPending { Button("Relaunch") { c.relaunch() } }
             }.padding(.top, -DS.Space.s16)
         }
-        SettingsTestHostObserver { testHost in
+        ScopedObserver(TestHostWorker.shared) { testHost in
             testHostBox(testHost)
         }
         box("The Basement's hosts", aside: "From ~/.ssh/config") {
@@ -588,26 +588,16 @@ extension SettingsView {
 
 }
 
-/// Subscribes to `AudioDevices.shared` only when the Chat & voice pane is actually rendered,
-/// avoiding eager CoreAudio HAL initialization when opening Settings on General or other tabs.
-private struct SettingsAudioObserver<Content: View>: View {
-    @ObservedObject private var audio = AudioDevices.shared
-    @ViewBuilder let content: (AudioDevices) -> Content
-    var body: some View { content(audio) }
-}
-
-/// Subscribes to `LivePreview.shared` only when a Live API voice row is actually rendered.
-private struct SettingsLivePreviewObserver<Content: View>: View {
-    @ObservedObject private var preview = LivePreview.shared
-    @ViewBuilder let content: (LivePreview) -> Content
-    var body: some View { content(preview) }
-}
-
-/// Subscribes to `TestHostWorker.shared` only while the Hosts pane is rendered.
-private struct SettingsTestHostObserver<Content: View>: View {
-    @ObservedObject private var testHost = TestHostWorker.shared
-    @ViewBuilder let content: (TestHostWorker) -> Content
-    var body: some View { content(testHost) }
+/// Subscribes to a shared `ObservableObject` only while the pane or row that renders it is active,
+/// avoiding eager singleton initialization and unrelated Settings re-renders on other tabs.
+private struct ScopedObserver<Object: ObservableObject, Content: View>: View {
+    @ObservedObject private var object: Object
+    @ViewBuilder let content: (Object) -> Content
+    init(_ object: Object, @ViewBuilder content: @escaping (Object) -> Content) {
+        self._object = ObservedObject(wrappedValue: object)
+        self.content = content
+    }
+    var body: some View { content(object) }
 }
 
 /// Holds non-blocking editor discovery state for Settings › General › Editor.
@@ -615,7 +605,7 @@ private final class SettingsEditorsStore: ObservableObject, @unchecked Sendable 
     @Published var editors: [TermMetadataCache.EditorInfo] = []
     @Published var loaded = false
 
-    init(peek: (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool)) {
+    init(peek: SettingsActions.EditorPeek) {
         let initial = peek { [weak self] found in
             guard let target = self else { return }
             DispatchQueue.main.async {
@@ -632,7 +622,7 @@ private struct SettingsEditorsLoader<Content: View>: View {
     @StateObject private var store: SettingsEditorsStore
     @ViewBuilder let content: ([TermMetadataCache.EditorInfo], Bool) -> Content
 
-    init(peek: @escaping (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool),
+    init(peek: @escaping SettingsActions.EditorPeek,
          @ViewBuilder content: @escaping ([TermMetadataCache.EditorInfo], Bool) -> Content) {
         _store = StateObject(wrappedValue: SettingsEditorsStore(peek: peek))
         self.content = content

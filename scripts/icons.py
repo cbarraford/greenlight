@@ -144,11 +144,16 @@ enum DSIcon {
 
     /// Strokes stay 1.5pt on screen at 16pt and up (1.75pt when `medium`) and scale down below it, as on the web.
     static func image(_ name: String, size: CGFloat = 16, medium: Bool = false) -> NSImage {
+        guard size > 0, size.isFinite else {
+            let empty = NSImage(size: .zero)
+            empty.isTemplate = true
+            return empty
+        }
         let key = "\\(name)@\\(size)\\(medium ? "m" : "")" as NSString
         if let hit = cache.object(forKey: key) { return hit }
         let (grid, rawPaths) = DSIcons.paths[name] ?? DSIcons.paths["question"] ?? (16, [])
         let compiled: [(String, CGPath, [CGFloat])] = rawPaths.map { ($0.0, path($0.1), $0.2) }
-        let lineWidth = (medium ? 1.75 : 1.5) * min(1, size / 16) / (size / grid)
+        let lineWidth = (medium ? 1.75 : 1.5) * grid / max(size, 16)
         let img = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             guard let g = NSGraphicsContext.current?.cgContext, rect.width > 0, rect.height > 0 else { return false }
             g.saveGState()
@@ -189,7 +194,8 @@ enum DSIcon {
             case ("M", 2): p.move(to: CGPoint(x: n[0], y: n[1]))
             case ("L", 2): p.addLine(to: CGPoint(x: n[0], y: n[1]))
             case ("C", 6): p.addCurve(to: CGPoint(x: n[4], y: n[5]), control1: CGPoint(x: n[0], y: n[1]), control2: CGPoint(x: n[2], y: n[3]))
-            default: p.closeSubpath()
+            case ("Z", 0): p.closeSubpath()
+            default: break
             }
         }
         let immutable = p.copy() ?? p

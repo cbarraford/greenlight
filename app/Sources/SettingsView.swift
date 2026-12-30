@@ -123,7 +123,8 @@ struct SettingsActions {
     var refreshTrees: () -> Void = { delegate.wantTrees(.action) }
     var rescan: () -> Void = { delegate.rescan() }
     var reportBug: () -> Void = { delegate.appReportBug() }
-    var peekEditors: (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool) = { onUpdate in
+    typealias EditorPeek = (@escaping @Sendable ([TermMetadataCache.EditorInfo]) -> Void) -> (editors: [TermMetadataCache.EditorInfo], loaded: Bool)
+    var peekEditors: EditorPeek = { onUpdate in
         delegate.termMetadata.peekEditors(onUpdate: onUpdate)
     }
     var bugModeChanged: () -> Void = { delegate.bugModeChanged() }
@@ -174,12 +175,8 @@ struct SettingsView: View {
         .tint(accent)
         .onAppear {
             rs.projs = actions.savedProjects()
-            // Defer RulesStore RPCs off the initial window presentation pass so opening Settings stays responsive.
-            let store = rs
             let s = settings
-            DispatchQueue.main.async {
-                if s.settingsOpen { store.load() }
-            }
+            rs.scheduleLoad { s.settingsOpen }
         }
         .onDisappear { rs.closed() }
         .onChange(of: settings.settingsTab) {
@@ -187,7 +184,7 @@ struct SettingsView: View {
             rs.q = ""
             searching = false
         }
-        .onChange(of: settings.settingsOpen) { rs.projs = actions.savedProjects(); if !settings.settingsOpen { LivePreview.stopIfInitialized() } }
+        .onChange(of: settings.settingsOpen) { rs.projs = actions.savedProjects(); if !settings.settingsOpen { LivePreview.existing?.stop() } }
     }
 
     /// Keep the title clear of scrolling controls, including while a long pane loads.

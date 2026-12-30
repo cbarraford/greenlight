@@ -112,7 +112,23 @@ final class RulesStore: ObservableObject {
         defer { kept = nil }
         return kept.flatMap { $0.targetHost == host ? $0 : nil } ?? RulesStore()
     }
-    func closed() { Self.kept = !repoEdits.isEmpty || noteEdited || instructionsEdited ? self : nil }
+    private var pendingLoad: DispatchWorkItem?
+    func closed() {
+        pendingLoad?.cancel()
+        pendingLoad = nil
+        Self.kept = !repoEdits.isEmpty || noteEdited || instructionsEdited ? self : nil
+    }
+    /// Defer initial RPC spawns off the first Settings layout pass, cancelling cleanly if Settings closes before it runs.
+    func scheduleLoad(if shouldLoad: @escaping () -> Bool) {
+        pendingLoad?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingLoad = nil
+            if shouldLoad() { self.load() }
+        }
+        pendingLoad = work
+        DispatchQueue.main.async(execute: work)
+    }
     var askDrop: (String) -> Bool = { what in
         if uitest || selftest { return true }
         let a = NSAlert(); a.messageText = "Discard your unsaved changes?"

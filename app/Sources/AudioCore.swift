@@ -85,7 +85,7 @@ func outputMuted() -> Bool {
 // MARK: Audio devices (Settings › Chat & voice › Microphone & speakers)
 
 /// A Core Audio device the voice can use: its UID (stable across unplugging; what's saved) and its name.
-struct AudioDevice: Hashable { let uid: String, name: String }
+struct AudioDevice: Hashable, Sendable { let uid: String, name: String }
 
 /// The mic and the speakers picked in Settings: `ud` holds the device's UID ("" or unset: the system default) and the name it had,
 /// so a pick that's unplugged still reads as itself. Never the Mac's own default: that's left alone.
@@ -197,64 +197,191 @@ func audioChannels(_ id: AudioObjectID, _ scope: AudioObjectPropertyScope) -> In
 }
 
 /// The connected mics and outputs for Settings' pickers, kept current as devices come and go.
-final class AudioDevices: ObservableObject, @unchecked Sendable {  // inputs/outputs are mutated on the main queue only
-    private nonisolated(unsafe) static var _shared: AudioDevices?
+final class AudioDevices: ObservableObject, @unchecked Sendable {  // inputs/outputs/loaded are mutated on the main queue only
+    private static let sharedLock = OSAllocatedUnfairLock<AudioDevices?>(initialState: nil)
+    private static let fakeLock = OSAllocatedUnfairLock<([AudioDevice], [AudioDevice])?>(
+        initialState: unittest || uitest
+            ? ([AudioDevice(uid: "test-mic", name: "Built-in Microphone"), AudioDevice(uid: "test-usb", name: "USB Headset")],
+               [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")])
+            : nil
+    )
     /// Whether the singleton has been initialized (used by tests to verify lazy Settings tabs).
-    static var isInitialized: Bool { _shared != nil }
-    static func resetForTesting() { _shared = nil }
+    static var isInitialized: Bool { sharedLock.withLock { $0 != nil } }
+    static func resetForTesting() {
+        let old = sharedLock.withLock { s -> AudioDevices? in
+            let prev = s
+            s = nil
+            return prev
+        }
+        old?.invalidate()
+    }
     static var shared: AudioDevices {
-        if let existing = _shared { return existing }
-        let created = AudioDevices()
-        _shared = created
-        return created
+        sharedLock.withLock { s in
+            if let existing = s { return existing }
+            let created = AudioDevices()
+            s = created
+            return created
+        }
     }
     /// (inputs, outputs) under --unittest and --uitest, in place of the real ones.
-    static var fake: ([AudioDevice], [AudioDevice])? = unittest || uitest
-        ? ([AudioDevice(uid: "test-mic", name: "Built-in Microphone"), AudioDevice(uid: "test-usb", name: "USB Headset")],
-           [AudioDevice(uid: "test-spk", name: "Built-in Speakers"), AudioDevice(uid: "test-usb", name: "USB Headset")]) : nil
+    static var fake: ([AudioDevice], [AudioDevice])? {
+        get { fakeLock.withLock { $0 } }
+        set { fakeLock.withLock { $0 = newValue } }
+    }
     @Published private(set) var inputs = [AudioDevice]()
     @Published private(set) var outputs = [AudioDevice]()
-    private var loaded = false
+    @Published private(set) var loaded = false
     /// Posted (on the main queue) when the Mac's default input or output changes; userInfo["input"] says which.
     static let defaultsChanged = Notification.Name("greenlightAudioDefaultsChanged")
     /// Posted (on the main queue, after the lists are current) when a device comes or goes.
     static let listChanged = Notification.Name("greenlightAudioDevicesChanged")
     private let halQueue = DispatchQueue(label: "greenlight.audio.devices", qos: .userInitiated)
-    private init() {
+    struct HALListenerToken: @unchecked Sendable {
+        let addr: AudioObjectPropertyAddress
+        let block: AudioObjectPropertyListenerBlock
+    }
+    /// Injectable CoreAudio HAL seam so unit tests can exercise listener registration, ordering,
+    /// callback delivery, and invalidation deterministically without touching host audio hardware.
+    struct HALOps: @unchecked Sendable {
+        let enumerate: @Sendable (AudioObjectPropertyScope) -> [AudioDevice]
+        let addListener: @Sendable (AudioObjectPropertyAddress, DispatchQueue, @escaping AudioObjectPropertyListenerBlock) -> Bool
+        let removeListener: @Sendable (AudioObjectPropertyAddress, DispatchQueue, @escaping AudioObjectPropertyListenerBlock) -> Void
+        let listen: @Sendable () -> Bool
+
+        static let live = HALOps(
+            enumerate: { scope in coreAudioDevices(scope).map(\.1) },
+            addListener: { addr, queue, block in
+                var a = addr
+                return AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, queue, block) == noErr
+            },
+            removeListener: { addr, queue, block in
+                var a = addr
+                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, queue, block)
+            },
+            listen: { AudioDevices.fake == nil }
+        )
+    }
+    private struct LifecycleState: Sendable {
+        var invalidated = false
+        var generation: UInt64 = 0
+        var publishedGeneration: UInt64 = 0
+        var listeners: [HALListenerToken] = []
+    }
+    private let hal: HALOps
+    private let lifecycle = OSAllocatedUnfairLock(initialState: LifecycleState())
+
+    init(hal: HALOps = .live) {
+        self.hal = hal
         // Keep initial CoreAudio HAL device enumeration and property listener registration off the main thread.
         let q = halQueue
+        let ops = hal
+        let startGen = lifecycle.withLock { $0.generation }
         q.async { [weak self] in
-            let ins = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1)
-            let outs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1)
+            guard let self else { return }
+            if ops.listen() && !self.lifecycle.withLock({ $0.invalidated }) {
+                var registered: [HALListenerToken] = []
+                // Register HAL listeners before initial enumeration on serial halQueue so hot-plugs during init aren't missed.
+                // Deliver CoreAudio callbacks on halQueue (never .main) to avoid HAL-to-main lock inversion.
+                let devAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    guard let self, !self.lifecycle.withLock({ $0.invalidated }) else { return }
+                    let gen = self.lifecycle.withLock { s -> UInt64 in s.generation &+= 1; return s.generation }
+                    let nextIns = ops.enumerate(kAudioDevicePropertyScopeInput)
+                    let nextOuts = ops.enumerate(kAudioDevicePropertyScopeOutput)
+                    DispatchQueue.main.async {
+                        let action: (apply: Bool, notify: Bool) = self.lifecycle.withLock { s in
+                            guard !s.invalidated else { return (false, false) }
+                            if s.generation == gen {
+                                s.publishedGeneration = gen
+                                return (true, true)
+                            }
+                            // Only notify when the latest generation is already published (e.g. via refresh()),
+                            // never when a newer HAL callback is still in flight (it will publish and notify).
+                            return (false, s.publishedGeneration == s.generation)
+                        }
+                        if action.apply {
+                            self.inputs = nextIns
+                            self.outputs = nextOuts
+                            self.loaded = true
+                        }
+                        if action.notify {
+                            NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
+                        }
+                    }
+                }
+                if ops.addListener(devAddr, q, devBlock) {
+                    registered.append(HALListenerToken(addr: devAddr, block: devBlock))
+                }
+                for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
+                    let defAddr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                    let input = sel == kAudioHardwarePropertyDefaultInputDevice
+                    let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                        guard let self, !self.lifecycle.withLock({ $0.invalidated }) else { return }
+                        DispatchQueue.main.async {
+                            guard !self.lifecycle.withLock({ $0.invalidated }) else { return }
+                            NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil, userInfo: ["input": input])
+                        }
+                    }
+                    if ops.addListener(defAddr, q, defBlock) {
+                        registered.append(HALListenerToken(addr: defAddr, block: defBlock))
+                    }
+                }
+                let registeredListeners = registered
+                let removeNow = self.lifecycle.withLock { s -> Bool in
+                    if s.invalidated { return true }
+                    s.listeners.append(contentsOf: registeredListeners)
+                    return false
+                }
+                if removeNow {
+                    for listener in registeredListeners {
+                        ops.removeListener(listener.addr, q, listener.block)
+                    }
+                    return
+                }
+            }
+            guard !self.lifecycle.withLock({ $0.invalidated }) else { return }
+            let ins = ops.enumerate(kAudioDevicePropertyScopeInput)
+            let outs = ops.enumerate(kAudioDevicePropertyScopeOutput)
             DispatchQueue.main.async {
-                guard let self else { return }
+                let shouldApply = self.lifecycle.withLock { s -> Bool in
+                    guard !s.invalidated && s.generation == startGen else { return false }
+                    s.publishedGeneration = startGen
+                    return true
+                }
+                guard shouldApply else { return }
                 self.inputs = ins
                 self.outputs = outs
                 self.loaded = true
             }
-            let sys = AudioObjectID(kAudioObjectSystemObject)
-            var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            AudioObjectAddPropertyListenerBlock(sys, &a, q) { [weak self] _, _ in
-                let nextIns = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1)
-                let nextOuts = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1)
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.inputs = nextIns
-                    self.outputs = nextOuts
-                    self.loaded = true
-                    NotificationCenter.default.post(name: AudioDevices.listChanged, object: nil)
-                }
-            }
-            for sel in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
-                var d = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-                let input = sel == kAudioHardwarePropertyDefaultInputDevice
-                AudioObjectAddPropertyListenerBlock(sys, &d, .main) { _, _ in NotificationCenter.default.post(name: AudioDevices.defaultsChanged, object: nil, userInfo: ["input": input]) }
-            }
         }
     }
+
+    deinit { invalidate() }
+
+    func invalidate() {
+        let toRemove = lifecycle.withLock { s -> [HALListenerToken] in
+            s.invalidated = true
+            let list = s.listeners
+            s.listeners.removeAll(keepingCapacity: false)
+            return list
+        }
+        guard !toRemove.isEmpty else { return }
+        let q = halQueue
+        for listener in toRemove {
+            hal.removeListener(listener.addr, q, listener.block)
+        }
+    }
+
+    /// Synchronize with pending background HAL work (for deterministic unit tests).
+    func drainHALForTesting() { halQueue.sync {} }
+
     func refresh() {
-        inputs = coreAudioDevices(kAudioDevicePropertyScopeInput).map(\.1)
-        outputs = coreAudioDevices(kAudioDevicePropertyScopeOutput).map(\.1)
+        lifecycle.withLock { s in
+            s.generation &+= 1
+            s.publishedGeneration = s.generation
+        }
+        inputs = hal.enumerate(kAudioDevicePropertyScopeInput)
+        outputs = hal.enumerate(kAudioDevicePropertyScopeOutput)
         loaded = true
     }
     /// Non-blocking snapshot of the published device list for UI pickers.
