@@ -1407,18 +1407,41 @@ def _apply_ask_failure(
     return False
 
 
+def _ask_order(
+    candidates: Sequence[Candidate],
+    exclude: Collection[str],
+    timing: dict[str, Any] | None,
+    env: Mapping[str, str] | None = None,
+) -> list[Candidate]:
+    """Expand candidates across subscriptions, filtering excluded login keys before cap/auth/fallback checks."""
+    if not exclude:
+        ordered, skips = headless_eligible(candidates, record=True, env=env)
+    else:
+        excluded = set(exclude)
+        expanded = [
+            (keyed, model, effort)
+            for h, model, effort in candidates
+            if h not in excluded
+            for sub in subscriptions.for_harness(h)
+            if (keyed := subscriptions.key(h, sub["id"])) not in excluded
+        ]
+        ordered, skips = eligible(expanded, record=True, check=lambda h: _headless_check(h, env=env))
+    if not ordered and timing is not None and all_quota_skips(skips):
+        timing["quota_wait"] = True
+    return ordered
+
+
 def ask(prompt, model=None, effort=None, default="claude", timeout=180, cwd=None, fallbacks=None, slot=None, exclude=(),
         timing=None, deadline=None, env=None):
     """One toolless headless answer from whichever harness runs `model` (no model: `default` with its cheap default).
     Proactively skips providers known to be at their 5h/weekly cap or in cooldown (and signed-out agy), and falls back across configured
     providers on usage/rate limits, auth errors, or a CLI that's missing or fails before it reaches a model. "" when it fails.
+    exclude: bare harness names (e.g. 'claude') or keyed subscription IDs (e.g. 'claude#home') to skip.
     timing: a dict to fill with the run's stages (record_timing), for the caller's diag span."""
     chain = fallback_chain(model, effort, fallbacks=fallbacks, default=default, slot=slot, exclude=exclude)
     # cwd is retained for caller compatibility. Never load the caller's project.
     candidates = [entry for entry in chain if TEXT_CONTROLS.get(entry[0]) is not None]
-    ordered, skips = headless_eligible(candidates, record=True, env=env)
-    if candidates and not ordered and timing is not None and all_quota_skips(skips):
-        timing["quota_wait"] = True
+    ordered = _ask_order(candidates, exclude, timing, env=env)
     for idx, (keyed, m, eff) in enumerate(ordered):
         h, sub = subscriptions.split(keyed)
         started = time.time()

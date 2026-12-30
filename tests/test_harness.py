@@ -1952,6 +1952,67 @@ def test_interactive_agy_real_parser_accepts_recognized_flags(gl_home, tmp_path)
         assert "TTY" in (res.stdout or "") or "tty" in (res.stdout or ""), (prompt, cmd, res.stdout, res.stderr)
 
 
+def test_ask_keyed_exclude_sets_quota_wait_and_skips_excluded_in_fallback_event(gl_home, tmp_path, monkeypatch):
+    """_ask_order filters keyed exclusions before cap checks so quota_wait and _emit_fallback ignore excluded logins."""
+    work_dir, home_dir = tmp_path / "sub-work", tmp_path / "sub-home"
+    work_dir.mkdir()
+    home_dir.mkdir()
+    log_file = tmp_path / "ask-calls.jsonl"
+    fake_claude = tmp_path / "fake-claude"
+    fake_claude.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "sys.stdin.read()\n"
+        "cfg = os.environ.get('CLAUDE_CONFIG_DIR')\n"
+        "model = sys.argv[sys.argv.index('--model') + 1]\n"
+        f"with pathlib.Path({str(log_file)!r}).open('a') as f:\n"
+        "    f.write(json.dumps({'cfg': cfg, 'model': model}) + '\\n')\n"
+        "print(json.dumps({'type': 'result', 'is_error': False, 'subtype': 'success', 'result': f'from {model}'}))\n"
+    )
+    fake_claude.chmod(0o755)
+    monkeypatch.setattr(harness, "installed", lambda name: name == "claude")
+    monkeypatch.setattr(harness, "binary", lambda name: str(fake_claude))
+    monkeypatch.setitem(
+        harness.CONFIG,
+        "harnesses",
+        {
+            "claude": {
+                "bin": str(fake_claude),
+                "subscriptions": [{"id": "work", "config_dir": str(work_dir)}, {"id": "home", "config_dir": str(home_dir)}],
+            },
+        },
+    )
+    emitted = []
+    monkeypatch.setattr(harness, "_emit_fallback", lambda *a: emitted.append(a))
+
+    # Cap work on haiku only; home remains uncapped.
+    harness.record_limit("claude#work", "model_capacity_exhausted", model="claude-haiku-5-5")
+
+    # 1. Excluding uncapped home leaves only capped work -> quota_wait=True, no subprocess, no fallback event.
+    t1: dict[str, object] = {}
+    assert harness.ask("hi", model="claude-haiku-5-5", fallbacks=[], exclude=("claude#home",), timing=t1) == ""
+    assert t1.get("quota_wait") is True and not log_file.exists() and emitted == [], (t1, emitted)
+
+    # 2. Excluding every login leaves nothing to check for caps -> quota_wait stays unset.
+    t2: dict[str, object] = {}
+    assert harness.ask("hi", model="claude-haiku-5-5", fallbacks=[], exclude=("claude#work", "claude#home"), timing=t2) == ""
+    assert "quota_wait" not in t2 and not log_file.exists() and emitted == [], (t2, emitted)
+
+    # 3. With a Sonnet fallback and home excluded, emitted fallback targets claude-sonnet-4-6 on work (not excluded home on haiku).
+    t3: dict[str, object] = {}
+    out = harness.ask(
+        "hi",
+        model="claude-haiku-5-5",
+        fallbacks=["claude:claude-sonnet-4-6"],
+        exclude=("claude#home",),
+        timing=t3,
+    )
+    assert out == "from claude-sonnet-4-6" and "quota_wait" not in t3, (out, t3)
+    assert emitted == [("claude", "claude", "claude-sonnet-4-6", "cooldown")], emitted
+    calls = [(c["cfg"], c["model"]) for c in (json.loads(ln) for ln in log_file.read_text().splitlines())]
+    assert calls == [(str(work_dir), "claude-sonnet-4-6")], calls
+
+
 def test_agy_oauth_prompt_detected_and_signed_out_agy_preflighted(harness_env, gl_home, monkeypatch):
     """Signed-out agy is skipped in harness.ask() without spawning, and AUTH_ERR_RE matches its browser OAuth prompt."""
     oauth_prompt = (
@@ -1984,6 +2045,16 @@ def test_agy_oauth_prompt_detected_and_signed_out_agy_preflighted(harness_env, g
     timing: dict = {}
     assert harness.ask("hi", model="agy", fallbacks=[], timeout=8, timing=timing) == ""
     assert called == [] and "quota_wait" not in timing
+
+    # Non-empty keyed exclude still preflights signed-out agy and keeps quota_wait unset on auth skip.
+    called.clear()
+    reasons.clear()
+    assert harness.ask("hi", model="agy", fallbacks=["claude"], exclude=("claude#home",), timeout=8, slot="brief") == "claude saved it"
+    assert called == ["claude"] and reasons == ["auth"]
+    called.clear()
+    timing_excl: dict = {}
+    assert harness.ask("hi", model="agy", fallbacks=[], exclude=("claude#home",), timeout=8, timing=timing_excl) == ""
+    assert called == [] and "quota_wait" not in timing_excl
 
 
 def test_ask_expired_agy_oauth_timeout_falls_back_and_records_outage(harness_env, gl_home, monkeypatch):
