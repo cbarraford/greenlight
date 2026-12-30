@@ -1058,10 +1058,14 @@ def test_gh_pr_merge_methods_and_blocked_policies(tmp_path: Path) -> None:
         assert stacks.needs_rebase(pr_blk, lifecycle.mr_merge_method("merge", pr_blk)) is True
         assert (owner_blk, cmd_blk) == ("me", None) and "no usable merge method" in act_blk
 
-    # Stacked PR waiting on its parent stays a dependency even when branch merge methods are blocked
+    # Stacked PR waiting on its parent stays a dependency even when branch merge methods are blocked;
+    # a non-stacked PR targeting a non-default branch still reports the blocked merge-method error.
     stacked_blk = {**pr_blk, "target_branch": "parent-feat", "_base_mr": 13}
     owner_st, act_st, cmd_st = evaluator.check_merge(stacked_blk, {"project": "acme/s", "forge": "github", "goal": "Ship"}, gl=eval_gl)
     assert (owner_st, cmd_st) == ("dependency", None) and "waiting on #13" in act_st
+    non_default_blk = {**pr_blk, "target_branch": "release/1.0"}
+    owner_nd, act_nd, cmd_nd = evaluator.check_merge(non_default_blk, {"project": "acme/s", "forge": "github", "goal": "Ship"}, gl=eval_gl)
+    assert (owner_nd, cmd_nd) == ("me", None) and "no usable merge method" in act_nd
 
     # Empty configured merge_method reports config error instead of blaming branch rulesets
     empty_gl = _fake_eval_gl(lifecycle_opts=lambda _p: {}, repo_merge_method=lambda _p, o=None: "")
