@@ -1249,29 +1249,31 @@ def send_keys(handle, keys):
 
 
 def send(handle, text, enter):
+    if not text and not enter:
+        return
     _leave_copy_mode(handle)
-    if enter:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
-        if text:
-            buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
-            try:
-                try:
-                    subprocess.run([exe, "-L", TMUX_SOCKET, "load-buffer", "-b", buf, "-"],
-                                   input=text, capture_output=True, text=True, timeout=20, check=True)
-                except FileNotFoundError:
-                    msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if override
-                           else "tmux isn't installed: the native engine runs agents in `tmux -L greenlight`")
-                    raise RuntimeError(msg) from None
-                except OSError as e:
-                    detail = f": {e.strerror}" if e.strerror else ""
-                    raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
-                tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", handle)
-            finally:
-                with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    subprocess.run([exe, "-L", TMUX_SOCKET, "delete-buffer", "-b", buf], capture_output=True, timeout=10)
-            time.sleep(0.2)
-        tmux("send-keys", "-t", handle, "Enter")
-    elif text:  # a menu pick
+    if not enter:  # a menu pick
         tmux("send-keys", "-t", handle, "-l", "--", _typed(text))
+        return
+    if text:  # a bracketed paste keeps a multi-line brief one message; then Enter submits it
+        buf, exe, override = f"gl-{secrets.token_hex(4)}", tmux_bin(), bins.configured("tmux")
+        try:
+            try:
+                subprocess.run([exe, "-L", TMUX_SOCKET, "load-buffer", "-b", buf, "-"],
+                               input=text, capture_output=True, text=True, timeout=20, check=True)
+            except FileNotFoundError:
+                msg = (f"tmux not found at {exe} (bins.tmux in config.json)" if override
+                       else "tmux isn't installed: the native engine runs agents in `tmux -L greenlight`")
+                raise RuntimeError(msg) from None
+            except OSError as e:
+                detail = f": {e.strerror}" if e.strerror else ""
+                raise RuntimeError(f"tmux at {exe} can't run ({type(e).__name__}){detail}: check bins.tmux in config.json") from None
+            tmux("paste-buffer", "-p", "-d", "-b", buf, "-t", handle)
+        finally:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([exe, "-L", TMUX_SOCKET, "delete-buffer", "-b", buf], capture_output=True, timeout=10)
+        time.sleep(0.2)
+    tmux("send-keys", "-t", handle, "Enter")
 
 
 def _load_recs():
@@ -1329,15 +1331,18 @@ def _pane_child_agent(p, rec=None):
     return None
 
 
-def _pane_kind(p, owner=None, recs=None, now_ms=None):
-    """Identify a Basement pane's harness without capturing its screen (handles wrapped and freshly launched panes)."""
-    kind = agent_type(p["title"], p.get("cmd", ""))
-    if kind:
-        return kind
-    rec = _pane_rec(p, owner, recs)
+def _pane_rec_kind(p, rec, now_ms=None):
     if rec is not None and (last_agent.cmd(p) in last_agent.CMDS.get(rec["harness"], ()) or _is_fresh_rec(rec, now_ms)):
         return rec["harness"]
-    return _pane_child_agent(p, rec)
+    return None
+
+
+def _pane_kind(p, owner=None, recs=None, now_ms=None):
+    """Identify a Basement pane's harness without capturing its screen (handles wrapped and freshly launched panes)."""
+    if kind := agent_type(p["title"], p.get("cmd", "")):
+        return kind
+    rec = _pane_rec(p, owner, recs)
+    return _pane_rec_kind(p, rec, now_ms) or _pane_child_agent(p, rec)
 
 
 def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
@@ -1347,7 +1352,7 @@ def _pane_agent_status(p, owner=None, recs=None, now_ms=None):
     rec = _pane_rec(p, owner, recs)
     fresh_rec = _is_fresh_rec(rec, now_ms)
     child = None if direct else _pane_child_agent(p, rec)
-    kind = direct or child or _pane_kind(p, owner, recs, now_ms)
+    kind = direct or child or _pane_rec_kind(p, rec, now_ms)
     if not kind:
         return None, None, None, False, False
     if not direct and not child and rec is not None and last_agent.cmd(p) not in last_agent.CMDS.get(rec["harness"], ()):
@@ -1910,12 +1915,10 @@ def _file_sid(f, kind):
     return None
 
 
-def _updating_sid(pids):
+def _updating_sid(pids, kids=None):
     """Codex can stop for an update before opening its rollout. Only trust resume argv at that gate."""
-    try:
+    if kids is None:
         kids = _kids()
-    except (OSError, subprocess.SubprocessError):
-        return None
     pattern = r"^(?:\S*/)?codex(?: --no-daemon)? resume (\S+)(?: |$)"
     ids = {m[1] for children in kids.values() for pid, _, args in children
            if pid in pids and (m := re.match(pattern, args))}
@@ -1939,6 +1942,7 @@ def _writer_match(a, f):
 
 def _identify_writers(agents, roots):
     """One process snapshot and one descriptor listing for the whole scan."""
+    kids = None
     try:
         kids = _kids()
         owners = {}
@@ -1957,6 +1961,7 @@ def _identify_writers(agents, roots):
     except (OSError, subprocess.SubprocessError):
         for s in roots:
             agents[s]["lookup_failed"] = True
+    return kids
 
 
 def _retain_sids(agents, previous):
@@ -2003,11 +2008,14 @@ def _live(ps, pm, recs):
         for s in claude.keys() & sids.keys():
             out[s]["sid"] = sids[s]
     if roots:
-        _identify_writers(out, roots)
+        kids = _identify_writers(out, roots)
         for p in ps:
             a = out.get(p.get("session"), {})
             if p.get("updating") and a.get("harness") == "codex" and "sid" not in a and a.get("pids"):
-                a["sid"] = _updating_sid(a["pids"])
+                try:
+                    a["sid"] = _updating_sid(a["pids"], kids)
+                except (OSError, subprocess.SubprocessError):
+                    a["lookup_failed"] = True
     return out
 
 

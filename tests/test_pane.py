@@ -584,7 +584,7 @@ def test_empty_text_enter_send_skips_paste_buffer_and_presses_enter(monkeypatch)
     tmux_calls.clear()
     ade_basement.send("%1", "", False)
     assert run_mock.call_count == 0
-    assert not any(c[0] == "send-keys" for c in tmux_calls)
+    assert tmux_calls == []
 
 
 @pytest.mark.parametrize(

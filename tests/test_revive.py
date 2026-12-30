@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -802,6 +803,49 @@ def test_restore_paused_at_codex_update_before_writer_opens(home, monkeypatch):
     assert ab._live([p], pm, {})["mc-one"]["sid"] == "original"
     kids[99999997] = [(99999998, "00:01", "/bin/codex resume --last")]
     assert ab._live([p], pm, {})["mc-one"]["sid"] is None
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [subprocess.TimeoutExpired(["ps"], 10), OSError("ps exited 1")],
+    ids=["timeout", "oserror"],
+)
+def test_updating_codex_reuses_kids_snapshot_and_retains_sid_on_failure(home, monkeypatch, exc):
+    """_live reuses _identify_writers' ps snapshot for _updating_sid and retains prior sid on transient failures."""
+    monkeypatch.setattr(ab, "_server_start", lambda: 10)
+    monkeypatch.setattr(ab, "_KIDS", ab._KIDS_INIT)
+    monkeypatch.setattr(ab.external, "TTL", 0)
+    p = {**pane("mc-one", str(home), "codex"), "pid": "99999997", "updating": True}
+    pm = ab._path_map([str(home)])
+    kids = {99999997: [(99999998, "00:01", "/bin/codex --no-daemon resume original --model demo")]}
+    ps_mock = mock.Mock(return_value=kids)
+    monkeypatch.setattr(ab.external, "ps_kids", ps_mock)
+    monkeypatch.setattr(ab, "_writers", lambda owners: [])
+
+    # Single ps snapshot per scan even when external.TTL == 0
+    saved = ab._note_live(10, [p], pm, {})
+    assert saved["mc-one"]["sid"] == "original"
+    assert ps_mock.call_count == 1
+
+    # If _writers fails during an update scan, _live still reuses the kids snapshot without a second ps call
+    monkeypatch.setattr(ab, "_writers", mock.Mock(side_effect=exc))
+    after_writers_err = ab._note_live(10, [p], pm, {})
+    assert after_writers_err["mc-one"]["sid"] == "original"
+    assert ps_mock.call_count == 2
+
+    # If _updating_sid itself has to query _kids() and hits TimeoutExpired/OSError, prior retained sid is preserved
+    def fake_identify(agents, roots):
+        for s in roots:
+            agents[s]["pids"] = list(saved[s]["pids"])
+        return None
+
+    monkeypatch.setattr(ab, "_identify_writers", fake_identify)
+    monkeypatch.setattr(ab.external, "ps_kids", mock.Mock(side_effect=exc))
+    retained_after_ps = ab._note_live(10, [p], pm, {})
+    assert retained_after_ps["mc-one"]["sid"] == "original"
+    assert retained_after_ps["mc-one"].get("lookup_failed") is True
+    on_disk = json.loads(ab._revive_file().read_text())
+    assert on_disk["agents"]["mc-one"]["sid"] == "original"
 
 
 @pytest.mark.parametrize("both", [True, False])
