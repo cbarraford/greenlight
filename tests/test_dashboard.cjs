@@ -13405,6 +13405,193 @@ test("Runway signature rebuilds when workspace host swaps with identical text an
   } finally { await p.close() }
 });
 
+test("dashboard polish: narrow seg/dock, List copy, centred top bar + kbd + scroll edge, empty Agents caption, and Increase Contrast legibility", async page => {
+  const {execFileSync} = require("child_process");
+  const shotContrastJs = (theme, on) => execFileSync("python3", ["-c",
+    "import sys; sys.path.insert(0, sys.argv[1]); import tryout; print(tryout._shot_state_js(sys.argv[2], sys.argv[3] == '1'))",
+    path.join(__dirname, "../scripts"), theme, on ? "1" : "0"], {encoding: "utf8"});
+  const qPuck = (name, goal, step = "goal", extra = {}) => ({
+    ...puck(name, goal, "idle"),
+    state: "queued", step, owner: "greenlight",
+    why: `work toward goal: ${goal}`,
+    agent: {state: "idle", type: "", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: null, ...extra,
+  });
+  const snap = {
+    ts: 10, scanned: 10,
+    pucks: [
+      qPuck("add-metrics", "Add Prometheus counters for queue depth and latency", "goal"),
+      qPuck("fix-auth", "Fix OAuth token refresh and merge race", "ci_green"),
+    ],
+  };
+
+  // Wide (1280px) and medium (900px): polish-4 (centred seg, search kbd chip, scroll-edge hairline) & polish-5 (empty Agents caption)
+  for (const width of [1280, 900]) {
+    await page.setViewportSize({width, height: 820});
+    await page.evaluate(s => { window.mc.update(s); render() }, snap);
+    const topGeom = await page.evaluate(() => {
+      const bar = document.getElementById("bar"), seg = bar.querySelector(".seg");
+      const br = bar.getBoundingClientRect(), sr = seg.getBoundingClientRect();
+      const qkbd = bar.querySelector(".qwrap .qkbd");
+      return {
+        barMid: (br.left + br.right) / 2,
+        segMid: (sr.left + sr.right) / 2,
+        kbdText: qkbd ? qkbd.textContent : null,
+        kbdVisible: qkbd ? getComputedStyle(qkbd).display !== "none" : false,
+        scrolled: bar.classList.contains("scrolled"),
+        barBorder: getComputedStyle(bar).borderBottomColor,
+      };
+    });
+    assert.ok(Math.abs(topGeom.segMid - topGeom.barMid) <= 2, `Overview|List must be centred at ${width}px: ${JSON.stringify(topGeom)}`);
+    assert.equal(topGeom.kbdText, "/", `empty Search shows / shortcut hint chip at ${width}px`);
+    assert.equal(topGeom.kbdVisible, true, `Search shortcut hint chip visible when empty at ${width}px`);
+    assert.equal(topGeom.scrolled, false, `top bar unscrolled at scrollTop=0 (${width}px)`);
+    assert.equal(topGeom.barBorder, "rgba(0, 0, 0, 0)", `top bar bottom hairline transparent at scrollTop=0 (${width}px)`);
+  }
+
+  // Search hint chip hides while Search has text and returns when cleared
+  await page.fill("#q", "metrics");
+  assert.equal(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint hides while Search has text");
+  await page.fill("#q", "");
+  assert.notEqual(await page.$eval(".qwrap .qkbd", el => getComputedStyle(el).display), "none", "kbd hint returns when Search cleared");
+
+  // Scroll-edge hairline appears when #main scrolls and clears back at top
+  await page.setViewportSize({width: 1280, height: 420});
+  await page.evaluate(s => {
+    const many = Array.from({length: 20}, (_, i) => ({
+      ...s.pucks[0], name: `q-${i}`, path: `/w/q-${i}`, goal: `Goal item ${i}`, sig: `q-${i}`,
+    }));
+    ui.view = "list";
+    window.mc.update({...s, pucks: many});
+    const m = document.getElementById("main");
+    m.scrollTop = 80;
+    m.dispatchEvent(new Event("scroll"));
+  }, snap);
+  assert.equal(await page.$eval("#bar", el => el.classList.contains("scrolled")), true, "top bar gains .scrolled when #main scrolls");
+  assert.notEqual(await page.$eval("#bar", el => getComputedStyle(el).borderBottomColor), "rgba(0, 0, 0, 0)", "top bar hairline visible when scrolled");
+  await page.evaluate(() => {
+    const m = document.getElementById("main");
+    m.scrollTop = 0;
+    m.dispatchEvent(new Event("scroll"));
+    ui.view = "overview";
+  });
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.evaluate(s => { window.mc.update(s); render() }, snap);
+  assert.equal(await page.$eval("#bar", el => el.classList.contains("scrolled")), false, "top bar clears .scrolled back at top");
+
+  // polish-5: 0 running agents collapses Agents strip to a single caption line
+  const agInfo = await page.evaluate(() => {
+    const sec = document.querySelector("#main > section.agents");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      text: sec?.textContent.trim(),
+      hasHead: !!sec?.querySelector(".shead"),
+      hasPop: !!sec?.querySelector(".pop"),
+      borderBottom: sec ? getComputedStyle(sec).borderBottomWidth : "",
+    };
+  });
+  assert.deepEqual(agInfo, {quiet: true, text: "No agents running", hasHead: false, hasPop: false, borderBottom: "0px"},
+    "0 running agents collapses Agents strip to a single caption line");
+
+  // polish-6 & polish-7: Queued icon, Context dashed hex, and Search icon/placeholder in Dark & Increase Contrast
+  for (const theme of ["light", "dark"]) {
+    await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+    await page.evaluate(t => { document.documentElement.dataset.appearance = t }, theme);
+    const std = await page.evaluate(() => {
+      const qsvg = document.querySelector(".whead .lg .sg svg[data-icon='queued']");
+      const sock = document.querySelector("#dock .dslot .sock polygon");
+      const qic = document.querySelector("#bar .qwrap .ic");
+      return {
+        qStrokeW: qsvg ? parseFloat(getComputedStyle(qsvg).strokeWidth) : 0,
+        sockStroke: sock ? getComputedStyle(sock).stroke : "",
+        qicColor: qic ? getComputedStyle(qic).color : "",
+      };
+    });
+    assert.ok(std.qStrokeW >= 1.9, `Queued 12px dotted icon uses 2 viewBox stroke (=1.5px on screen) in ${theme}: ${std.qStrokeW}`);
+
+    // Test both real prefers-contrast: more and tryout's _shot_state_js copy path
+    for (const via of ["media", "shot"]) {
+      if (via === "media") await page.emulateMedia({colorScheme: theme, contrast: "more"});
+      else {
+        await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
+        await page.evaluate(shotContrastJs(theme, true));
+      }
+      const hi = await page.evaluate(() => {
+        const root = getComputedStyle(document.documentElement);
+        const probe = document.createElement("span");
+        probe.style.color = "var(--ds-fg-muted)";
+        document.body.append(probe);
+        const muted = getComputedStyle(probe).color;
+        probe.remove();
+        const qsg = document.querySelector(".whead .lg .sg");
+        const sock = document.querySelector("#dock .dslot .sock polygon");
+        const qic = document.querySelector("#bar .qwrap .ic");
+        const ph = getComputedStyle(document.querySelector("#bar .search"), "::placeholder").color;
+        return {
+          muted,
+          qsgColor: qsg ? getComputedStyle(qsg).color : "",
+          sockStroke: sock ? getComputedStyle(sock).stroke : "",
+          qicColor: qic ? getComputedStyle(qic).color : "",
+          phColor: ph,
+          mutedVar: root.getPropertyValue("--ds-fg-muted").trim(),
+        };
+      });
+      assert.equal(hi.qsgColor, hi.muted, `${theme} (${via}): Queued glyph steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.sockStroke, hi.muted, `${theme} (${via}): Context dashed hex steps up to fg.muted in Increase Contrast`);
+      assert.notEqual(hi.sockStroke, std.sockStroke, `${theme} (${via}): Context dashed hex changes in Increase Contrast`);
+      assert.equal(hi.qicColor, hi.muted, `${theme} (${via}): Search icon steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.phColor, hi.muted, `${theme} (${via}): Search placeholder steps up to fg.muted in Increase Contrast`);
+      if (via === "shot") await page.evaluate(shotContrastJs(theme, false));
+    }
+  }
+  await page.emulateMedia({colorScheme: "light", contrast: "no-preference"});
+  await page.evaluate(() => { delete document.documentElement.dataset.appearance });
+
+  // polish-1, polish-2, polish-3 at narrow width (480x760)
+  await page.setViewportSize({width: 480, height: 760});
+  await page.waitForTimeout(100);
+  const narrow = await page.evaluate(() => ({
+    listCount: document.querySelectorAll("#main .list .lrow[data-name]").length,
+    ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+    ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+    listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+    dockHidden: document.getElementById("dock").hidden,
+    hasdock: document.body.classList.contains("hasdock"),
+    rowRight: document.querySelector("#main .lrow[data-name='add-metrics']").getBoundingClientRect().right,
+    goalLag: document.querySelector("#main .lrow[data-name='add-metrics'] .lag").textContent.trim(),
+    ciLag: document.querySelector("#main .lrow[data-name='fix-auth'] .lag").textContent.trim(),
+  }));
+  assert.equal(narrow.listCount, 2, "narrow width renders List rows");
+  assert.equal(narrow.ovPressed, "false", "polish-1: Overview is not highlighted when narrow forces List");
+  assert.equal(narrow.ovDisabled, true, "polish-1: Overview is disabled when narrow forces List");
+  assert.equal(narrow.listPressed, "true", "polish-1: List is highlighted when narrow forces List");
+  assert.equal(narrow.dockHidden, true, "polish-2: empty Context dock auto-hides at narrow width");
+  assert.equal(narrow.hasdock, false, "polish-2: body.hasdock clears when narrow dock hides");
+  assert.ok(narrow.rowRight > 440, `polish-2: List row uses full width without dock gutter: ${narrow.rowRight}`);
+  assert.equal(narrow.goalLag, "", "polish-3: Goal row omits redundant 'Next: Goal'");
+  assert.equal(narrow.ciLag, "CI pending", "polish-3: queued step drops 'Next:' prefix while keeping extra detail");
+
+  // polish-2: docking an item reveals #dock even at narrow width; removing it auto-hides again
+  await page.evaluate(() => mc.dock("add-metrics"));
+  assert.equal(await page.$eval("#dock", el => el.hidden), false, "polish-2: #dock shows at narrow width when an item is docked");
+  assert.equal(await page.evaluate(() => document.body.classList.contains("hasdock")), true, "polish-2: body.hasdock restores for docked item");
+  await page.evaluate(() => { ui.dock = []; dockSync() });
+  assert.equal(await page.$eval("#dock", el => el.hidden), true, "polish-2: #dock auto-hides again once emptied at narrow width");
+
+  // polish-1 & polish-2: widening back to 1280 restores Overview and #dock
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.waitForTimeout(100);
+  const wideAgain = await page.evaluate(() => ({
+    ovPressed: document.querySelector("#bar .seg button[data-view=overview]").getAttribute("aria-pressed"),
+    ovDisabled: document.querySelector("#bar .seg button[data-view=overview]").disabled,
+    listPressed: document.querySelector("#bar .seg button[data-view=list]").getAttribute("aria-pressed"),
+    dockHidden: document.getElementById("dock").hidden,
+    cells: document.querySelectorAll("#main .cell").length,
+  }));
+  assert.deepEqual(wideAgain, {ovPressed: "true", ovDisabled: false, listPressed: "false", dockHidden: false, cells: 2},
+    "widening back restores Overview active/enabled and #dock visible");
+});
+
 (async () => {
   const browser = await launchBrowser();
   let failed = 0;

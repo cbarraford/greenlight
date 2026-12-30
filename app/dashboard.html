@@ -51,7 +51,7 @@
   --orange:var(--ds-status-needs-solid); --yellow:var(--ds-status-your-move-solid); --blue:var(--ds-status-working-solid); --red:var(--ds-status-crashed-solid);
   --green:var(--ds-status-done-solid); --gray:var(--ds-status-queued-solid); --purple:var(--ds-status-waiting-solid); --teal:var(--ds-status-ci-solid);
   --orange-ink:var(--ds-status-needs-fg); --yellow-ink:var(--ds-status-your-move-fg); --blue-ink:var(--ds-status-working-fg); --red-ink:var(--ds-status-crashed-fg);
-  --green-ink:var(--ds-status-done-fg); --gray-ink:var(--ds-status-queued-fg); --purple-ink:var(--ds-status-waiting-fg); --teal-ink:var(--ds-status-ci-fg);
+  --green-ink:var(--ds-fg-muted); --gray-ink:var(--ds-fg-muted); --purple-ink:var(--ds-fg-muted); --teal-ink:var(--ds-status-ci-fg);
   --orange-tint:var(--ds-status-needs-bg); --yellow-tint:var(--ds-status-your-move-bg); --blue-tint:var(--ds-status-working-bg); --red-tint:var(--ds-status-crashed-bg);
   --green-tint:var(--ds-status-done-bg); --gray-tint:var(--ds-status-queued-bg); --purple-tint:var(--ds-status-waiting-bg); --teal-tint:var(--ds-status-ci-bg);
   --red-edge:var(--ds-status-crashed-border); --blue-edge:var(--ds-status-working-border); --yellow-edge:var(--ds-status-your-move-border); --teal-edge:var(--ds-status-ci-border);
@@ -105,7 +105,13 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .whead h2.sect,.shead h2.sect,h2.sect{margin:0 0 var(--sp-2);font-size:var(--fs-2);line-height:var(--lh-2);font-weight:500;color:var(--text3)}
 
 /* top bar */
-.bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid var(--hair);z-index:5}
+.bar{height:var(--bar-h);flex-shrink:0;display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4);background:var(--bar);border-bottom:1px solid transparent;z-index:5}
+.bar.scrolled{border-bottom-color:var(--hair)}
+.bar.board:not(.runway){display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:var(--sp-3)}
+.bar-l{display:flex;align-items:center;gap:var(--sp-3);min-width:0}
+.bar-r{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-3);min-width:0}
+.bar.runway .bar-l,.bar.runway .bar-r{display:contents}
+@media (max-width:759px){.bar.board:not(.runway){display:flex} .bar-l,.bar-r{display:contents}}
 .title{display:flex;align-items:center;gap:var(--ds-space-8);min-width:max-content;flex-shrink:0}  /* the count never truncates; desk status and search give way */
 .deskwrap{flex:1 1 160px;min-width:0;display:flex;align-items:center}
 .deskwrap:empty{flex-basis:0}
@@ -135,7 +141,14 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .seg button:focus-visible{position:relative;z-index:1;box-shadow:var(--ring)}  /* over its neighbour, and after the pressed one's shadow: both hid it */
 .search{height:28px;width:180px;border-radius:var(--r-1);border:1px solid var(--line);background:light-dark(var(--ds-bg-surface),var(--ds-element-rest));color:var(--text);padding:0 var(--sp-2);font:inherit;font-size:var(--fs-3)}
 .search:hover{border-color:var(--line-hover)} .search:focus{border-color:var(--accent)} .search::placeholder{color:var(--faint)}
-.qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px}
+.qwrap{position:relative;display:flex;flex:0 4 200px;min-width:110px}.qwrap .search{width:100%;min-width:0}.qwrap .ic{position:absolute;left:var(--sp-2);top:6px;color:var(--faint);pointer-events:none}.qwrap .search{padding-left:28px;padding-right:26px}
+.qwrap .qkbd{position:absolute;right:6px;top:50%;transform:translateY(-50%);display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 var(--ds-space-4);border:1px solid var(--ds-border-default);border-radius:var(--ds-radius-xs);font:var(--ds-type-caption);color:var(--ds-fg-muted);pointer-events:none}
+.qwrap .search:not(:placeholder-shown)+.qkbd{display:none}
+.qwrap.wait .qkbd{color:var(--faint);border-color:var(--hair)}
+@media (prefers-contrast: more){
+  #bar .search::placeholder,#bar .qwrap .ic{color:var(--ds-fg-muted)}
+  #dock .dslot .sock polygon,#park .dslot .sock polygon{stroke:var(--ds-fg-muted)}
+}
 .seg.wait button,.seg.wait button[aria-pressed=true]{background:none;box-shadow:none;color:var(--faint);cursor:default}
 @media (max-width:760px){.qwrap{min-width:60px}}
 @media (max-width:640px){.bar{gap:var(--sp-2);padding:0 var(--sp-3)} .seg button{padding:0 var(--sp-2)} .qwrap{min-width:40px}}
@@ -247,6 +260,8 @@ body.hasdock main{padding-right:var(--dock-w)}
 main.ov{background:var(--canvas)}
 body.nohex main{display:flex;flex-direction:column;overflow:hidden;background:var(--canvas)}
 .agents{padding:var(--sp-3) var(--sp-4);min-height:40px;justify-content:center;background:var(--strip);border-bottom:1px solid var(--hair);display:flex;flex-direction:column;gap:var(--sp-2)}
+.agents.quiet{min-height:0;padding:var(--sp-2) var(--sp-4) 0;background:none;border-bottom:0;gap:0}
+.aquiet{font:var(--ds-type-caption);letter-spacing:var(--ds-type-caption-track);color:var(--text3)}
 .agents.detached{flex:1;min-height:0;padding:0;gap:0;background:var(--canvas);border-bottom:0;justify-content:flex-start}
 .agents h2.sect{margin:0}
 .shead{display:flex;align-items:center;gap:var(--sp-2);min-height:24px;flex-wrap:wrap}
@@ -566,7 +581,8 @@ button.dslot{border:0;padding:0;background:none;color:inherit;font:inherit;borde
 #dock .dslot.full:hover::after,#park .dslot.full:hover::after,#dock .dslot.full:focus-within::after,#park .dslot.full:focus-within::after{content:attr(data-name);position:fixed;z-index:30;max-width:220px;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-1);background:var(--sheet);box-shadow:var(--elev);font-size:var(--fs-1);line-height:var(--lh-1);color:var(--text);white-space:normal;overflow-wrap:anywhere;pointer-events:none}
 #dock .dslot.full:hover::after,#dock .dslot.full:focus-within::after{right:calc(var(--dock-w) + 4px)} #park .dslot.full:hover::after,#park .dslot.full:focus-within::after{left:calc(var(--park-w) + 4px)}
 .dslot.full:hover .dx,.dslot.full:focus-within .dx,.dx:focus-visible{opacity:1}.dx:hover{color:var(--text);background:var(--fill)}
-.dslot .sock polygon{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4;transition:stroke var(--t-fast) ease,fill var(--t-fast) ease}
+.dslot .sock polygon{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:5 4}
+body.dragging .dslot .sock polygon{transition:stroke var(--t-fast) ease,fill var(--t-fast) ease}
 body.dockhot #dock .dslot .sock polygon{stroke:var(--accent)}
 body.dockhot #dock .dslot.target .sock polygon{fill:var(--accent-subtle)}
 .dlab{position:absolute;left:0;right:0;top:0;display:flex;align-items:center;justify-content:center;font-size:var(--fs-1);font-weight:600;color:var(--text);pointer-events:none}
@@ -589,6 +605,7 @@ body.parkhot #park .dslot .sock polygon{stroke:var(--text2)}
 #fsbox{position:fixed;right:calc(var(--dock-w) + var(--sp-4));bottom:calc(var(--foot-h) + var(--sp-4));z-index:18;display:flex;align-items:center;gap:var(--sp-2);
   max-width:280px;height:var(--ds-layout-control-height-lg);padding:0 var(--sp-3);border:1px solid var(--ds-border-subtle);border-radius:var(--ds-radius-md);background:var(--ds-bg-surface);color:var(--ds-fg-default);text-align:left}  /* flat at rest (§5: content has no elevation) */
 #fsbox[hidden]{display:none} .fsgap{height:calc(2 * var(--sp-6))}
+body:not(.hasdock):not(.dragging) #fsbox{right:var(--sp-4)}
 #fsbox:hover{border-color:var(--ds-border-hover)}
 #fsbox .fsbi{color:var(--ds-fg-muted)}
 #fsbox .fsbt{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
@@ -1082,7 +1099,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .lchip{flex:none;display:flex;align-items:center;gap:6px;height:24px;padding:0 var(--sp-2);border:0;border-radius:var(--r-1);background:var(--fill);color:var(--text2);font:inherit;font-size:var(--fs-2);font-weight:500}
 .lchip:hover{background:var(--fill-hover)}
 .lchip[aria-pressed=true]{background:var(--accent-subtle);color:var(--accent-fg)} .lchip b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums} .lchip[aria-pressed=true] b{color:inherit}
-.sg{display:inline-flex;flex-shrink:0}.lsec b{font-weight:600}
+.sg{display:inline-flex;flex-shrink:0}.sg svg[data-icon="queued"]{stroke-width:2}.lsec b{font-weight:600}
 .lsec{margin:var(--sp-4) var(--sp-3) var(--sp-1);display:flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-2);font-weight:500;color:var(--text3)}
 .lsec .rule{flex-grow:1}
 .lmore{border:0;background:none;color:var(--accent-fg);font:inherit;font-size:var(--fs-2);font-weight:500}
@@ -1124,6 +1141,7 @@ body.gl-hidden *,body.gl-hidden *::before,body.gl-hidden *::after,body.paused *,
 .list.narrow .lmain{grid-area:main;display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px var(--ds-space-8)}.list.narrow .lmain .t{grid-column:1/-1}  /* the title, then the name and what it says on one line */
 .list.narrow .lsig{grid-area:sig;display:flex;gap:var(--sp-1) var(--sp-3);flex-wrap:wrap}
 .list.narrow .lag{grid-area:ag;align-self:center}
+.list.narrow .lag:empty{display:none}
 
 .sub{color:var(--text2);font-size:var(--fs-2);line-height:var(--lh-2);margin:0;-webkit-user-select:text;user-select:text}
 
@@ -3217,10 +3235,11 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
   const waiting = live.filter(asking).length;
   const crashFilter = ui.q.trim().toLowerCase() === "crashed";
   const showCrash = crashed && !(detached && !live.length && hid);
+  const quietEmpty = !detached && !live.length && !showCrash && !hid;
   const showCards = !!(live.length && !(ui.agentsFolded && !ui.only));
-  const headSig = JSON.stringify([detached, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
+  const headSig = JSON.stringify([detached, quietEmpty, working, waiting, crashed, idle, !!showCrash, crashFilter, live.length, hid, cand.length, !!ui.agentsFolded, ui.only || "", ui.away.includes("agents")]);
   const cardEntries = showCards ? live.map(p => [hexKey(p), agentCardSig(p), p]) : [];
-  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${hid}:${cand.length}:${idle}`;
+  const bodySig = showCards ? cardEntries.map(([k, s]) => `${k}\u0001${s.full}`).join("\u0002") : `empty:${detached}:${quietEmpty}:${hid}:${cand.length}:${idle}`;
   const stripSig = `${headSig}\u0000${bodySig}`;
   if (prevStrip && prevStrip._stripSig === stripSig) {
     if (showCards) {
@@ -3246,9 +3265,17 @@ function agentsStrip(docked, prevStrip){  // docked: the overview's strip, where
     h("p", {}, hid ? `Clear the filter to see all ${cand.length} agent${cand.length === 1 ? "" : "s"}.`
       : idle ? `${idle} idle workspace${idle === 1 ? "" : "s"} in Greenlight Center.` : "Start a task in Greenlight Center to see live agents here."),
     hid ? h("button", {type:"button", id:"ag-clear", class:"btn", onclick: () => { ui.q = ""; renderMain() }}, "Clear filter") : null) : null;
-  const cls = "agents" + (detached ? " detached" : "");
+  const cls = "agents" + (detached ? " detached" : "") + (quietEmpty ? " quiet" : "");
   const sec = prevStrip && prevStrip.classList.contains("agents") ? prevStrip : h("section", {class: cls});
   if (sec.className !== cls) sec.className = cls;
+  if (quietEmpty) {
+    sec.replaceChildren(h("div", {class:"aquiet"}, "No agents running"));
+    sec._headSig = headSig;
+    sec._stripSig = stripSig;
+    return sec;
+  }
+  const oldQuiet = sec.querySelector(":scope > .aquiet");
+  if (oldQuiet) oldQuiet.remove();
   const oldHead = sec.querySelector(":scope > .shead");
   if (!oldHead || sec._headSig !== headSig) {
     const nextHead = makeHead();
@@ -3310,6 +3337,10 @@ function syncTimers(){
 function counts(rows = shown()){
   const n = {}; for (const p of rows) { const k = faceOf(p); n[k] = (n[k] || 0) + 1 } return n;
 }
+const narrowBoard = () => { const m = document.getElementById("main"); return (m ? m.clientWidth : innerWidth) < 560 };
+function syncBarEdge(main = document.getElementById("main")){
+  document.getElementById("bar")?.classList.toggle("scrolled", !!(main && main.scrollTop > 0));
+}
 function topBar(fsAll){
   const bar = document.getElementById("bar");
   bar.style.display = !ui.page && !shows("hex") ? "none" : "";
@@ -3317,6 +3348,7 @@ function topBar(fsAll){
     const page = ui.page;
     const had = bar._mode === "page" && samePage(bar._page, page) && bar.contains(document.activeElement) && document.activeElement.id;
     bar._mode = "page"; bar._page = page; bar._board = null;
+    bar.classList.remove("board", "runway");
     bar.replaceChildren();
     const p = pagePuck(), mr = p && p.mr || {};
     bar.append(h("button", {class:"btn back", id:"pb-back", onclick: closePage}, icon("chevron-left"), ui.view !== "runway" ? "Workspaces" : "Runway"),
@@ -3354,12 +3386,16 @@ function topBar(fsAll){
     }));
     const qInp = h("input", {class:"search", id:"q", type:"search", placeholder:"Search", "aria-label":"Search workspaces",
       oninput: e => { ui.q = e.target.value; renderMain(); renderPark(true) }, onkeydown: searchKey});
-    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp);
+    const qKbd = h("kbd", {class:"qkbd", "aria-hidden":"true"}, "/");
+    const qWrap = h("span", {class:"qwrap"}, icon("search"), qInp, qKbd);
     const tailEl = h("span", {class:"bartail", style:"display:contents"});
-    bar.append(titleEl, deskEl, segEl, qWrap, tailEl);
+    const leftEl = h("div", {class:"bar-l"}, titleEl, deskEl);
+    const rightEl = h("div", {class:"bar-r"}, qWrap, tailEl);
+    bar.append(leftEl, segEl, rightEl);
     bar._mode = "board"; bar._page = null;
     bar._board = {titleEl, deskEl, segEl, segBtns, qWrap, qInp, tailEl, tailSig: "", attSig: "", deskSig: ""};
   }
+  bar.classList.add("board");
   const B = bar._board;
   const deskSig = deskSt ? `${deskSt.state}|${deskSt.line}|${deskSt.detail}|${deskSt.topKey || ""}|${deskSt.round?.slot || ""}|${deskSt.round?.settled ?? ""}` : "";
   if (B.deskSig !== deskSig) {
@@ -3381,10 +3417,13 @@ function topBar(fsAll){
   }
   bar.classList.toggle("runway", ui.view === "runway");
   B.segEl.className = "seg" + (live ? "" : " wait");
+  const narrow = narrowBoard(), narrowOv = onBoard() && narrow, effView = ui.view === "overview" && narrow ? "list" : ui.view;
   for (const v of SEGS) {
     const b = B.segBtns.get(v);
-    b.setAttribute("aria-pressed", String(ui.view === v));
-    b.disabled = !live;
+    b.setAttribute("aria-pressed", String(effView === v));
+    b.disabled = !live || (v === "overview" && narrowOv);
+    if (live && v === "overview" && narrowOv) b.title = "Widen window for Overview";
+    else b.removeAttribute("title");
   }
   const onRunway = ui.view === "runway", mergedOnly = onRunway && !live && !!ui.snap && runwayMerged().length > 0;
   const canSearch = live || !!ui.snap && onRunway && (runwayMerged().length > 0 || searching());
@@ -4355,7 +4394,14 @@ function listSignals(p){
     need ? sig("pips", [pips(appr, need), `${appr}/${need} approvals`], appr >= need ? "--green" : null) : null);
 }
 const stepTag = p => p.state === "crashed" ? "Crashed" : faceOf(p) === "ci" ? STATE.ci.label : showFixCI(p) ? "Fix CI" : HEXSUB[p.step] || forgeSay(p, STEP_NAMES[p.step] || p.step || "");
-const listPlainSay = p => p.state === "queued" ? `Next: ${forgeSay(p, STEP_NAMES[p.step] || p.step)}` : p.state === "done" ? "Done" : short(p.why || "Waiting on others", 60);
+const listPlainSay = p => {
+  if (p.state === "queued") {
+    const step = forgeSay(p, STEP_NAMES[p.step] || p.step || "");
+    return step && step !== stepTag(p) ? step : "";
+  }
+  if (p.state === "done") return stepTag(p) === "Done" ? "" : "Done";
+  return short(p.why || "Waiting on others", 60);
+};
 const listRowOpenClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openPuck(r._p) };
 const listRowAnswerClick = e => { e.stopPropagation(); const r = e.currentTarget.closest("article.lrow"); if (r?._p) openAnswer(r._p) };
 const toggleShowDone = () => { ui.showDone = !ui.showDone; renderMain() };
@@ -4370,7 +4416,8 @@ function listAgent(p){
   if (["needs", "raised", "crashed"].includes(p.state)) return h("div", {class:"lag"},
     avType ? h("span", {class:"lsub"}, av(), p.state === "crashed" ? "crashed" : `idle ${ago(a.idle_h)}`) : h("span", {class:"lsub"}, p.mr && p.mr.role === "review" ? "no agent · review request" : "no agent"),
     h("button", {id: bid, class:"lbtn" + (p.state === "crashed" ? " bad" : p.state === "raised" ? " raised" : ""), onclick: listRowOpenClick}, askLabel(p)));
-  return h("div", {class:"lag"}, h("span", {class:"lsub"}, listPlainSay(p)));
+  const plain = listPlainSay(p);
+  return h("div", {class:"lag"}, plain ? h("span", {class:"lsub"}, plain) : null);
 }
 // Delegate shared interactions once per list. Action buttons handle their own click
 // and stop propagation. Only the row itself handles Space and Enter.
@@ -8763,7 +8810,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   const board = ui.snap && !ui.page && shows("hex") && onBoard() ? shown() : [];
   const wasOv = main.classList.contains("ov"), wasFs = main.classList.contains("fsmode");
   main.style.overflowY = "";
-  const narrowList = ui.view === "list" || main.clientWidth < 560;
+  const narrowList = ui.view === "list" || narrowBoard();
   const liveList = board.length && main.firstElementChild?.classList.contains("list") && narrowList ? main.firstElementChild : null;
   const liveOv = board.length && wasOv && !narrowList && main.querySelector(":scope > .whead") ? main : null;
   const liveAgentsOnly = ui.snap && !ui.page && !shows("hex") && shows("agents")
@@ -8813,7 +8860,7 @@ function renderMain(hasFullSend = fsPucks().length > 0){
   if (ui.fsDrag && !fsDragOn(ui.fsDrag)) ui.fsDrag.cancel();
   if (ui.fsConfPop && (ui.view !== "fullsend" || ui.page)) fsConfPopClose();
   if (hasFullSend && !ui.page && shows("hex") && onBoard() && main.scrollHeight > main.clientHeight) main.append(prevGap || h("div", {class: "fsgap", "aria-hidden": "true"}));  // scrolled to the end, nothing stays under the Full send box
-  main.scrollTop = top; rwyKeepPlace(main, top);
+  main.scrollTop = top; rwyKeepPlace(main, top); syncBarEdge(main);
   hexAfter(main, was);
   const newAcards = main.querySelector(".acards");
   if (newAcards && keepAgents) newAcards.scrollTop = keepAgents;
@@ -9023,6 +9070,7 @@ function applyPendingRestore(){
 }
 document.addEventListener("scroll", e => {
   const t = e.target;
+  if (t?.id === "main") syncBarEdge(t);
   if (t?.id === "main" && ui.rwyTop) {
     const end = scrollEnd(t), y = clampScroll(t, end);
     if (!rwyHeld(t)) ui.rwyTop = null;
@@ -9107,7 +9155,7 @@ function render(){
   const driving = ui.page ? [] : fsPucks(), at = ui.view === "runway" ? "runway" : "greenlight";
   if (at === "greenlight" && (ui.seg !== ui.view || ui.floorSaid !== at)) localSet("seg", ui.seg = ui.view);
   if (ui.floorSaid !== at) post({cmd: "floor", at: ui.floorSaid = at});  // the floor bar lights what the page shows
-  topBar(driving); renderDock(true); renderPark(true); renderMain(driving.length > 0); footer(); renderFsBox(driving);
+  renderPark(true); renderDock(true); topBar(driving); renderMain(driving.length > 0); footer(); renderFsBox(driving);
   syncToast();
   syncSheet();
   syncQueue();
@@ -9787,7 +9835,8 @@ function dockSync(){
 function renderDock(fromRender){
   let d = document.getElementById("dock");
   if (!d) { d = h("aside", {id: "dock", "aria-label": "Context dock"}); document.body.append(h("div", {class: "dedge"}), d) }
-  const R = DOCK_R, dr = ui.drag, on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0);  // always drawn, as on main: an empty dock still shows where to drop
+  const R = DOCK_R, dr = ui.drag, narrowListDock = !!ui.snap && !ui.page && onBoard() && shown().length > 0 && narrowBoard();
+  const on = !!ui.snap && (ui.view !== "runway" || !!ui.page || ui.dock.length > 0) && (!narrowListDock || ui.dock.length > 0 || !!dr);  // wide: always drawn so drops have a target; narrow list: auto-hide when empty to preserve row width
   const gut = dr ? document.body.classList.contains("hasdock") : on, flip = gut !== document.body.classList.contains("hasdock");  // mid-drag the map holds still: the rail floats over it
   document.body.classList.toggle("hasdock", gut);
   d.hidden = !on;
@@ -11293,8 +11342,11 @@ document.addEventListener("pointerdown", e => {
 });
 let rt; addEventListener("resize", () => {
   clearTimeout(rt); rt = setTimeout(() => afterPress(() => {  // a press right after a resize keeps its click too
+    const driving = ui.page ? [] : fsPucks();
+    renderPark(true); renderDock(true);
+    if (!ui.page) topBar(driving);
     if (document.querySelector("main.fsmode")) { fsGripAria(); if (ui.fsConfPop) fsConfPopPosition(document.getElementById("fs-conf-pop")) }  // Full send reflows in CSS. Replacing a pressed button loses its click.
-    else renderMain();
+    else renderMain(driving.length > 0);
     footer();
   }), 60);
 });
