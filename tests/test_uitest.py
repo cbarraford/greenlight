@@ -3449,11 +3449,15 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
                              env={**os.environ, "GREENLIGHT_HOME": str(ui1.home)}, capture_output=True, text=True, timeout=60)
         assert out.returncode == 0, out.stderr
 
-    def ask(key: str, text: str, options: str = "") -> dict:
+    def ask(key: str, text: str, options: str = "", ws: str = "", prev_qid: str = "") -> dict:
         """A question whose host says it can't wait: its notification."""
         ui1.action("lastBanner", clear=True)
         if options:
-            cli("ping", "--key", key, "--kind", "goal", f"{text}\nOptions: {options}")
+            args = ["ping", "--key", key, "--kind", "goal"]
+            if ws:
+                args += ["--ws", ws]
+            args.append(f"{text}\nOptions: {options}")
+            cli(*args)
             rec = [e for e in map(json.loads, box.read_text().splitlines()) if e.get("key") == key and e.get("record")][-1]["record"]
         else:
             rec = f"free-{uuid.uuid4().hex[:8]}"
@@ -3464,8 +3468,9 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         got: dict = {}
 
         def shown(_s: dict) -> bool:
+            got.clear()
             got.update(ui1.action("lastBanner")["info"] or {})
-            return text in got.get("text", "")
+            return text in got.get("text", "") and (not prev_qid or got.get("questionID") != prev_qid)
         wait_state(ui1, shown, f"the notification of {text!r}", timeout=20)
         return got
 
@@ -3501,6 +3506,24 @@ def verify_silence_promise(ui1: uitest.UITestSession, shot_dir: Path) -> None:
         r = ui1.action("bannerClick", info=b, action="answer.0", glance=True)  # its other button, pressed after: nothing left to answer
         assert r["answered"] is False and r["glance"] == "", r
         ui1.action("closeInbox")
+
+        # Same key, text, and options moving to a new record & workspace must get a new questionID so an old banner cannot answer the replacement
+        shared_ws = [r["name"] for r in o["rows"] if (r.get("next") or {}).get("owner") != "me" and r.get("name")]
+        assert len(shared_ws) >= 2, shared_ws
+        shared_key = f"@shared-{run}"
+        keys.append(shared_key)
+        b_old = ask(shared_key, "Proceed with shared rollout?", "Yes | No", ws=shared_ws[0])
+        assert b_old["answers"] == ["Yes", "No"], b_old
+        b_new = ask(shared_key, "Proceed with shared rollout?", "Yes | No", ws=shared_ws[1], prev_qid=b_old["questionID"])
+        assert b_new["questionID"] != b_old["questionID"], (b_old, b_new)
+        r_stale = ui1.action("bannerClick", info=b_old, action="answer.0", glance=True)
+        assert r_stale["answered"] is False, r_stale
+        st_untouched = ui1.state()
+        assert st_untouched["waitingCount"] == 1 and [q["answer"] for q in st_untouched["inbox"] if q["key"] == shared_key][-1] == "", st_untouched["inbox"]
+        ui1.action("closeInbox")
+        assert ui1.action("bannerClick", info=b_new, action="answer.1")["answered"] is True
+        st_new = wait_state(ui1, lambda s: s["waitingCount"] == 0 and s["menuBarMark"] == before["menuBarMark"], "replacement answered", timeout=20)
+        assert [q["answer"] for q in st_new["inbox"] if q["key"] == shared_key][-1] == "No", st_new["inbox"]
 
         b = ask(keys[1], "Which export format should it use?", "CSV | JSON | Parquet | Excel")
         assert "answers" not in b, "three or more answers don't fit a notification"

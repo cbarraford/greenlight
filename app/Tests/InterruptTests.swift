@@ -460,4 +460,67 @@ func runInterruptUnitTests(check: (String, Bool) -> Void) {
         check("interrupt: ping answer carries @record to decisions.py answer and chat.py, and stale/malformed IDs stop before chat",
               answerStdins == [expected1, expected2] && chatStdins == [expected1] && q2Stale && qBadStale)
     }
+
+    // Same key, text, and options moving to a new record/workspace must supersede the old Question UUID so an old banner cannot answer the replacement
+    do {
+        reset()
+        c.deliverInTests = true
+        defer { c.deliverInTests = false }
+        var deliveredStdins: [String] = []
+        sshOverride = { remote, _, stdin, onLine, onExit in
+            if remote.contains("decisions.py answer") {
+                deliveredStdins.append(stdin)
+                onLine(#"{"did":"chief","id":"r-shared-2"}"#)
+            } else if remote.contains("chat.py send") {
+                onLine(#"{"e":"done","ok":true,"text":"ok"}"#)
+            }
+            onExit(0)
+            return Process()
+        }
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared", "record": "r-shared-1", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        interrupt("r-shared-1", "blocking", 2)
+        let firstQ = open("@shared").first
+        let firstBannerID = c.lastBanner?["questionID"] as? String
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared", "record": "r-shared-2", "ws": ["add-metrics"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let replacementQ = open("@shared").first
+        let secondBannerID = c.lastBanner?["questionID"] as? String
+        let oldSuperseded = firstQ.flatMap { fq in c.questions.first { $0.id == fq.id }?.answer } == "(superseded)"
+        let newUUID = firstQ != nil && replacementQ != nil && firstQ?.id != replacementQ?.id
+            && firstBannerID == firstQ?.id.uuidString && secondBannerID == replacementQ?.id.uuidString
+            && (c.lastBanner?["ws"] as? [String]) == ["add-metrics"]
+        if let fq = firstQ {
+            c.reply(to: fq.text, "Yes", questionID: fq.id, freeform: false)
+        }
+        let replacementUntouched = open("@shared").count == 1 && open("@shared").first?.id == replacementQ?.id
+            && open("@shared").first?.record == "r-shared-2" && open("@shared").first?.answer == nil
+            && deliveredStdins.isEmpty
+        if let rq = replacementQ { c.answer(rq, "No") }
+        _ = spin { c.run == nil && !deliveredStdins.isEmpty }
+        let settledReplacement = open("@shared").isEmpty && deliveredStdins == ["(Replying to your question@r-shared-2: \"Proceed now?\")\nNo"]
+
+        // Same workspace, different record also supersedes the old UUID and rejects stale banner replies
+        reset(); deliveredStdins = []
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-samews", "record": "r-sw-1", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        interrupt("r-sw-1", "blocking", 2)
+        let sameWsFirst = open("@shared-samews").first
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-samews", "record": "r-sw-2", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let sameWsSecond = open("@shared-samews").first
+        if let fq = sameWsFirst { c.reply(to: fq.text, "Yes", questionID: fq.id, freeform: false) }
+        let sameWsFresh = sameWsFirst != nil && sameWsSecond != nil && sameWsFirst?.id != sameWsSecond?.id
+            && c.questions.first { $0.id == sameWsFirst?.id }?.answer == "(superseded)"
+            && open("@shared-samews").count == 1 && open("@shared-samews").first?.record == "r-sw-2"
+            && open("@shared-samews").first?.answer == nil && deliveredStdins.isEmpty
+
+        // Recordless same-key workspace move also gets a fresh UUID
+        reset()
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-norec", "ws": ["fix-auth"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let noRecFirst = open("@shared-norec").first
+        c.ping(#"{"text": "Proceed now?\nOptions: Yes | No", "key": "@shared-norec", "ws": ["add-metrics"], "ping_kind": "agent-waiting", "delivery": "banner"}"#)
+        let noRecSecond = open("@shared-norec").first
+        let noRecFresh = noRecFirst != nil && noRecSecond != nil && noRecFirst?.id != noRecSecond?.id
+            && c.questions.first { $0.id == noRecFirst?.id }?.answer == "(superseded)"
+
+        check("interrupt: same-key repeat on a new record or workspace supersedes the old UUID and blocks stale banner answers",
+              oldSuperseded && newUUID && replacementUntouched && settledReplacement && sameWsFresh && noRecFresh)
+    }
 }

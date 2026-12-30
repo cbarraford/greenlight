@@ -2719,18 +2719,15 @@ final class Core: ObservableObject {
         let deadline = Self.parseDeadline(j["deadline"])
         let auto = j["auto"] as? [String: Any], aid = auto?["id"] as? String, chose = auto?["choice"] as? String
         let exempt = (j["kind"] as? String).map { alwaysInterruptSet.contains(Self.normalizePingKind($0)) } == true  // a custom kind's ping_kind is "custom"
-        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && normalizeDelivery($0.delivery) == delivery }) {
-            let nextWs = ws?.isEmpty == false ? ws : nil
+        let nextWs = ws?.isEmpty == false ? ws : nil
+        if aid == nil, let i = questions.firstIndex(where: { mine($0) && $0.answer == nil && $0.text == text && $0.options == options && $0.key == key && normalizeDelivery($0.delivery) == delivery && (recId == nil || $0.record == recId) && $0.ws == nextWs }) {
             let kindChanged = questions[i].kind != pk
             let exemptChanged = (questions[i].budgetExempt == true) != exempt
-            let wsChanged = questions[i].ws != nextWs
-            if let r = recId, questions[i].record != r { questions[i].record = r }  // asked again under a new record (its head moved): answer that one
-            if wsChanged { questions[i].ws = nextWs }
             if questions[i].deadline != deadline { questions[i].deadline = deadline }
             if kindChanged || exemptChanged {
                 questions[i].kind = pk; questions[i].budgetExempt = exempt ? true : nil
             }
-            if kindChanged || exemptChanged || wsChanged {  // re-classified or moved projects: drop cached banner so flushAwayHeld rebuilds from the question
+            if kindChanged || exemptChanged {  // re-classified: drop cached banner so flushAwayHeld rebuilds from the question
                 heldBanners.removeAll { $0.questionID == questions[i].id }
             }
             if kindChanged || deadline != nil {  // another kind of question, or has a deadline: its host weighs it afresh
