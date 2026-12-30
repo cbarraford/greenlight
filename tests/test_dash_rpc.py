@@ -1303,3 +1303,157 @@ def test_ports_batches_over_256_pids(monkeypatch):
     res = trees_mod.ports("/srv/wt")
     assert len(batches) == 2 and len(batches[0]) == 256 and len(batches[1]) == 44
     assert res == [(3000, "python"), (8080, "node")]
+
+
+def _make_two_commit_dirty_repo(repo):
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+    git("config", "user.email", "test")
+    git("config", "user.name", "T")
+    (repo / "a.txt").write_text("base\n")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "c1")
+    prev_sha = git("rev-parse", "HEAD").stdout.strip()
+    (repo / "a.txt").write_text("base\ncommit2\n")
+    git("add", "a.txt")
+    git("commit", "-q", "-m", "c2")
+    head_sha = git("rev-parse", "HEAD").stdout.strip()
+    (repo / "a.txt").write_text("base\ncommit2\ndirty\n")
+    return git, prev_sha, head_sha
+
+
+def test_branch_base_packed_refs_unicode_and_raw_bytes(tmp_path, monkeypatch):
+    """packed-refs and loose symrefs preserve raw byte identity and split only at LF."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    git, prev_sha, head_sha = _make_two_commit_dirty_repo(repo)
+
+    # 1) Packed ref with U+2028 LINE SEPARATOR must not be split by splitlines()
+    git("update-ref", "refs/remotes/origin/main", prev_sha)
+    git("update-ref", "refs/remotes/origin/release\u2028next", head_sha)
+    git("pack-refs", "--all")
+    assert not (repo / ".git" / "refs" / "remotes" / "origin" / "release\u2028next").exists()
+
+    repo_real = os.path.realpath(str(repo))
+    monkeypatch.setattr(trees_mod, "_scanned_row_for", lambda path="": {"mr": {"target_branch": "release\u2028next"}})
+    info = trees_mod.tree_info(repo_real)
+    diff = trees_mod.tree_diff(repo_real, "branch")
+    assert info["added"] == 1
+    assert diff["base"] == "release\u2028next"
+
+    # 2) Packed U+FFFD ref must not collide with raw non-UTF-8 \xfe / \xff refs
+    head_ref = git("symbolic-ref", "HEAD").stdout.strip().encode()
+    pf = repo / ".git" / "packed-refs"
+    pf.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + head_sha.encode() + b" " + head_ref + b"\n"
+        + head_sha.encode() + b" refs/remotes/origin/main\n"
+        + prev_sha.encode() + b" refs/remotes/origin/release\xef\xbf\xbd\n"
+        + head_sha.encode() + b" refs/remotes/origin/release\xfe\n"
+        + head_sha.encode() + b" refs/remotes/origin/release\xff\n"
+    )
+    monkeypatch.setattr(trees_mod, "_scanned_row_for", lambda path="": {"mr": {"target_branch": "release\ufffd"}})
+    assert trees_mod.tree_info(repo_real)["added"] == 2
+    assert trees_mod.tree_diff(repo_real, "branch")["base"] == "release\ufffd"
+
+    # 3) Loose symref preserves trailing U+2028 and raw \xff bytes without replacement or Unicode whitespace stripping
+    monkeypatch.setattr(trees_mod, "_scanned_row_for", lambda path="": {})
+    rem = repo / ".git" / "refs" / "remotes" / "origin"
+    rem.mkdir(parents=True, exist_ok=True)
+    pf.write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \n"
+        + head_sha.encode() + b" " + head_ref + b"\n"
+        + head_sha.encode() + b" refs/remotes/origin/foo\n"
+        + prev_sha.encode() + b" refs/remotes/origin/foo\xe2\x80\xa8\n"
+        + head_sha.encode() + b" refs/remotes/origin/raw\xef\xbf\xbd\n"
+        + prev_sha.encode() + b" refs/remotes/origin/raw\xff\n"
+    )
+    (rem / "HEAD").write_bytes(b"ref: refs/remotes/origin/foo\xe2\x80\xa8\n")
+    assert trees_mod.tree_info(repo_real)["added"] == 2
+    (rem / "HEAD").write_bytes(b"ref: refs/remotes/origin/raw\xff\n")
+    assert trees_mod.tree_info(repo_real)["added"] == 2
+
+
+def test_branch_base_dwim_local_branch_and_precedence(tmp_path):
+    """_branch_base matches Git 6-step DWIM precedence and per-worktree ref routing."""
+    from dash_rpc import trees as trees_mod
+
+    repo = tmp_path / "repo"
+    git, prev_sha, head_sha = _make_two_commit_dirty_repo(repo)
+    repo_real = os.path.realpath(str(repo))
+    gd = repo / ".git"
+
+    def assert_matches_git(path_str: str, expected_added: int, expected_oid: str) -> None:
+        git_mb = subprocess.run(["git", "-C", path_str, "merge-base", "HEAD", "origin/main"], capture_output=True, text=True).stdout.strip()
+        assert git_mb == expected_oid
+        assert trees_mod._resolve_dwim_ref(gd, gd, "origin/main", []) == expected_oid
+        calls: list[tuple[str, ...]] = []
+
+        def traced_git(*a: str) -> subprocess.CompletedProcess[str]:
+            calls.append(a)
+            return subprocess.run(["git", "-C", path_str, *a], capture_output=True, text=True)
+
+        base, ref = trees_mod._branch_base(path_str, traced_git)
+        assert (base, ref) == (git_mb, "origin/main")
+        if expected_oid == head_sha:
+            assert calls == []
+        assert trees_mod.tree_info(path_str)["added"] == expected_added
+
+    # 1) Local branch named origin/main with no remote -> matches git merge-base
+    git("branch", "origin/main", prev_sha)
+    assert_matches_git(repo_real, 2, prev_sha)
+    diff = trees_mod.tree_diff(repo_real, "branch")
+    assert "error" not in diff and diff["base"] == "main"
+
+    # 2) Full 6-step DWIM precedence with conflicting refs at lower levels:
+    #    step 6 (refs/remotes/origin/main/HEAD) < step 5 (refs/remotes/origin/main)
+    #    < step 4 (packed refs/heads/origin/main) < step 3 (refs/tags/origin/main)
+    #    < step 2 (refs/origin/main) < step 1 ($GIT_COMMON_DIR/origin/main)
+    git("pack-refs", "--all")
+    git("update-ref", "refs/remotes/origin/main", head_sha)
+    assert_matches_git(repo_real, 2, prev_sha)  # step 4 (prev) beats step 5 (head)
+
+    git("update-ref", "refs/tags/origin/main", head_sha)
+    assert_matches_git(repo_real, 1, head_sha)  # step 3 (head) beats step 4 (prev)
+
+    (gd / "refs" / "origin").mkdir(parents=True, exist_ok=True)
+    (gd / "refs" / "origin" / "main").write_text(prev_sha + "\n")
+    assert_matches_git(repo_real, 2, prev_sha)  # step 2 (prev) beats step 3 (head)
+
+    (gd / "origin").mkdir(parents=True, exist_ok=True)
+    (gd / "origin" / "main").write_text(head_sha + "\n")
+    assert_matches_git(repo_real, 1, head_sha)  # step 1 (head) beats step 2 (prev)
+
+    # Clean up steps 1-4 and check dangling symref fallthrough + step 6
+    (gd / "origin" / "main").unlink()
+    (gd / "refs" / "origin" / "main").unlink()
+    git("update-ref", "-d", "refs/tags/origin/main")
+    git("update-ref", "-d", "refs/heads/origin/main")
+    (gd / "refs" / "heads" / "origin").mkdir(parents=True, exist_ok=True)
+    (gd / "refs" / "heads" / "origin" / "main").write_text("ref: refs/heads/missing\n")
+    assert_matches_git(repo_real, 1, head_sha)  # dangling step 4 falls through to step 5 (head)
+    (gd / "refs" / "heads" / "origin" / "main").unlink()
+
+    git("update-ref", "-d", "refs/remotes/origin/main")
+    git("update-ref", "refs/remotes/origin/main/HEAD", prev_sha)
+    assert_matches_git(repo_real, 2, prev_sha)  # step 6 (prev)
+
+    # 3) Linked worktree routes per-worktree refs/worktree/* to git_dir over conflicting common_dir
+    wt = tmp_path / "wt"
+    git("worktree", "add", "-q", "-b", "wt-branch", str(wt))
+    (wt / "a.txt").write_text("base\ncommit2\ndirty\n")
+    wt_real = os.path.realpath(str(wt))
+    wt_gd = Path(subprocess.run(["git", "-C", wt_real, "rev-parse", "--path-format=absolute", "--git-dir"],
+                                check=True, capture_output=True, text=True).stdout.strip())
+    (gd / "refs" / "worktree").mkdir(parents=True, exist_ok=True)
+    (gd / "refs" / "worktree" / "target").write_text(head_sha + "\n")
+    (wt_gd / "refs" / "worktree").mkdir(parents=True, exist_ok=True)
+    (wt_gd / "refs" / "worktree" / "target").write_text(prev_sha + "\n")
+    (gd / "refs" / "remotes" / "origin" / "HEAD").write_text("ref: refs/worktree/target\n")
+    wt_mb = subprocess.run(["git", "-C", wt_real, "merge-base", "HEAD", "origin/HEAD"], capture_output=True, text=True).stdout.strip()
+    assert wt_mb == prev_sha
+    wt_base, wt_ref = trees_mod._branch_base(wt_real, lambda *a: subprocess.run(["git", "-C", wt_real, *a], capture_output=True, text=True))
+    assert (wt_base, wt_ref) == (prev_sha, "origin/HEAD")
+    assert trees_mod.tree_info(wt_real)["added"] == 2
+    assert trees_mod.tree_info(repo_real)["added"] == 1

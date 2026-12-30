@@ -205,6 +205,7 @@ _CTL_KERN = 1
 _KERN_ARGMAX = 8
 _KERN_PROCARGS2 = 49
 _PROC_PIDVNODEPATHINFO = 9
+_PROC_PIDT_SHORTBSDINFO = 13
 _VNODE_PATH_SIZE = 2352
 _VNODE_CWD_OFF = 152
 _MAXPATHLEN = 1024
@@ -214,6 +215,26 @@ _SZOMB = 5
 _NATIVE_FAIL = object()
 _MAC_NATIVE: tuple | None = None
 _MAC_NATIVE_LOCK = threading.Lock()
+
+
+class _ProcBsdShortInfo(ctypes.Structure):
+    """XNU struct proc_bsdshortinfo (64 bytes, NO_CHECK_SAME_USER in proc_pidinfo)."""
+
+    _fields_ = [
+        ("pbsi_pid", ctypes.c_uint32),
+        ("pbsi_ppid", ctypes.c_uint32),
+        ("pbsi_pgid", ctypes.c_uint32),
+        ("pbsi_status", ctypes.c_uint32),
+        ("pbsi_comm", ctypes.c_char * 16),
+        ("pbsi_flags", ctypes.c_uint32),
+        ("pbsi_uid", ctypes.c_uint32),
+        ("pbsi_gid", ctypes.c_uint32),
+        ("pbsi_ruid", ctypes.c_uint32),
+        ("pbsi_rgid", ctypes.c_uint32),
+        ("pbsi_svuid", ctypes.c_uint32),
+        ("pbsi_svgid", ctypes.c_uint32),
+        ("pbsi_rfu", ctypes.c_uint32),
+    ]
 
 
 def _init_mac_native():
@@ -336,6 +357,16 @@ def _mac_proc_argv(lib, mib, argbuf, buf_size: int, pid: int, info, me: int) -> 
     return argv, " ".join(argv)
 
 
+def _mac_proc_short(lib, pid: int, short, short_sz: int, me: int) -> tuple[int, str] | None | object:
+    """Classify a live PID whose PROC_PIDTBSDINFO failed: None if gone, (ppid, comm) if other-UID, else _NATIVE_FAIL."""
+    ctypes.set_errno(0)
+    if lib.proc_pidinfo(pid, _PROC_PIDT_SHORTBSDINFO, 0, ctypes.byref(short), short_sz) != short_sz:
+        return None if (ctypes.get_errno() == errno.ESRCH or not _alive(pid)) else _NATIVE_FAIL
+    if int(short.pbsi_uid) == me:
+        return _NATIVE_FAIL
+    return int(short.pbsi_ppid), short.pbsi_comm.decode("utf-8", errors="replace")
+
+
 def _read_mac_native():
     """Fast macOS process snapshot via libproc + sysctl(KERN_PROCARGS2) (~11 ms, zero `ps` forks)."""
     try:
@@ -347,8 +378,8 @@ def _read_mac_native():
         if not all_pids:
             return None
         ttys = _tty_names()
-        info = bsd_cls()
-        sz = ctypes.sizeof(info)
+        info, short = bsd_cls(), _ProcBsdShortInfo()
+        sz, short_sz = ctypes.sizeof(info), ctypes.sizeof(short)
         argbuf = ctypes.create_string_buffer(buf_size)
         mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, 0)
         me, now = os.getuid(), int(time.time())
@@ -356,7 +387,18 @@ def _read_mac_native():
         kids: dict[int, list[tuple[int, str, str]]] = {}
         pairs: list[tuple[int, int]] = []
         for pid in all_pids:
+            ctypes.set_errno(0)
             if lib.proc_pidinfo(pid, bsd_flavor, 0, ctypes.byref(info), sz) != sz:
+                if ctypes.get_errno() == errno.ESRCH or not _alive(pid):
+                    continue
+                other = _mac_proc_short(lib, pid, short, short_sz, me)
+                if other is _NATIVE_FAIL:
+                    return None
+                if isinstance(other, tuple):
+                    ppid, name = other
+                    procs[pid] = {"ppid": ppid, "argv": [f"({name})"] if name else [], "start": None, "other": True, "tty": None}
+                    kids.setdefault(ppid, []).append((pid, _fmt_etime(0), name))
+                    pairs.append((pid, ppid))
                 continue
             res = _mac_proc_argv(lib, mib, argbuf, buf_size, pid, info, me)
             if res is _NATIVE_FAIL:
