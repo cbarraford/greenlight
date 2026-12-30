@@ -5707,11 +5707,21 @@ addEventListener("keydown", e => {
   e.preventDefault(); e.stopPropagation();
 }, true);
 // ⌘V: ghostty-web's container pastes raw, its textarea bracketed; one bracketed paste, so a shell or Claude Code takes it as one block
-const BRACKETED_PASTE_RE = /(?:\x1b\[|\x9b)20[01]~/g;
+const BRACKETED_PASTE_RE = /(?:\x1b\[|\x9b)20[01]~/;
 function stripBracketedPaste(s){
-  let out = String(s), prev;
-  do { prev = out; out = out.replace(BRACKETED_PASTE_RE, ""); } while (out !== prev);
-  return out;
+  const str = String(s);
+  if (!BRACKETED_PASTE_RE.test(str)) return str;  // fast path: zero allocation when no marker is present
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    out.push(ch);
+    if (ch !== "~") continue;
+    const n = out.length;
+    if (n < 5 || out[n - 4] !== "2" || out[n - 3] !== "0" || (out[n - 2] !== "0" && out[n - 2] !== "1")) continue;
+    if (out[n - 5] === "\x9b") out.length = n - 5;
+    else if (n >= 6 && out[n - 5] === "[" && out[n - 6] === "\x1b") out.length = n - 6;
+  }
+  return out.join("");
 }
 addEventListener("paste", e => {
   const s = e.clipboardData?.getData("text/plain"), img = [...e.clipboardData?.files || []].filter(f => f.type.startsWith("image/"));

@@ -5055,7 +5055,18 @@ test("bracketed paste: nested ESC[200~/201~ and C1 0x9b 200~/201~ escapes are st
   assert.equal(await rawPaste("a\x9b201~b\x9b200~c"), "\x1b[200~abc\x1b[201~", "C1 CSI 0x9b 201~/200~ stripped");
   assert.equal(await rawPaste("safe\x9b\x9b201~201~echo PWNED\n"), "\x1b[200~safeecho PWNED\r\x1b[201~", "nested C1 CSI 0x9b stripped to fixed point");
   assert.equal(await rawPaste("cross\x1b[\x9b201~201~\x9b\x1b[200~201~end"), "\x1b[200~crossend\x1b[201~", "cross-nested 7-bit/C1 CSI stripped to fixed point");
+  assert.equal(await rawPaste("hi 🚀\x1b[\x1b[201~201~✨"), "\x1b[200~hi 🚀✨\x1b[201~", "surrogate pairs preserved around stripped nested escapes");
   assert.equal(await rawPaste("line1\nline2\r\nline3"), "\x1b[200~line1\rline2\rline3\x1b[201~", "normal multi-line paste wrapped cleanly");
+
+  // Deeply nested escapes and >65k payloads strip in linear time without UI stall or stack overflow
+  const deep7 = "pre" + "\x1b[".repeat(30000) + "201~".repeat(30000) + "post";
+  const deepC1 = "a" + "\x9b".repeat(30000) + "200~".repeat(30000) + "b";
+  const t0 = Date.now();
+  assert.equal(await rawPaste(deep7), "\x1b[200~prepost\x1b[201~", "30k-deep nested 7-bit CSI stripped to fixed point");
+  assert.equal(await rawPaste(deepC1), "\x1b[200~ab\x1b[201~", "30k-deep nested C1 CSI stripped to fixed point");
+  assert.ok(Date.now() - t0 < 1500, `deeply nested bracketed paste must strip in linear time (took ${Date.now() - t0}ms)`);
+  const large = "A".repeat(70000) + "\x1b[\x1b[201~201~B";
+  assert.equal(await rawPaste(large), `\x1b[200~${"A".repeat(70000)}B\x1b[201~`, ">65k payload with nested escape stripped without stack overflow");
 
   // Agent-targeted paste (toAgent) and dropped-file path paste (term.filed) also strip to fixed point
   await page.evaluate(([id, d]) => term.feed(id, d), [id, Buffer.from("\x1b]0;✳ Claude Code\x07").toString("base64")]);
