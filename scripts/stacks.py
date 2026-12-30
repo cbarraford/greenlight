@@ -57,13 +57,18 @@ def key(forge, project, iid):
 
 def parse_key(k):
     """Parse `forge:project#iid` -> `(forge, project, iid)`, or None if malformed."""
-    if not isinstance(k, str) or ":" not in k or "#" not in k:
+    if not isinstance(k, str) or ":" not in k:
         return None
     forge, rest = k.split(":", 1)
+    if "#" not in rest:
+        return None
     project, iid_s = rest.rsplit("#", 1)
     if not forge or not project or not (iid_s.isascii() and iid_s.isdigit()):
         return None
-    return forge, project, int(iid_s)
+    try:
+        return forge, project, int(iid_s)
+    except ValueError:
+        return None
 
 
 def load():
@@ -150,58 +155,42 @@ def cycle_of(graph, start):
     return seen[seen.index(k):] if k in seen else seen
 
 
-def _verify_cycle_members(forge, project, members, edges):
-    """Validate that `members` is a >=2-node directed cycle in `edges` for `(forge, project)`; return [(key, iid, edge)] or None."""
-    if not isinstance(members, list) or len(members) < 2 or len(set(members)) != len(members):
-        return None
-    out = []
-    n = len(members)
-    for i, m_key in enumerate(members):
-        parsed = parse_key(m_key)
-        if not parsed or parsed[:2] != (forge, project):
-            return None
-        m_edge = edges.get(m_key)
-        if not m_edge or not m_edge.get("parent_branch") or not m_edge.get("parent"):
-            return None
-        if key(forge, project, m_edge["parent"]) != members[(i + 1) % n]:
-            return None
-        out.append((m_key, parsed[2], m_edge))
-    return out
+def _cycle_loop_matches(loop, members):
+    """Whether `members` is the same >=2-node directed cycle as `loop` (in any rotation)."""
+    if len(loop) < 2 or len(members) != len(loop) or loop[0] not in members:
+        return False
+    i = members.index(loop[0])
+    return members[i:] + members[:i] == loop
 
 
 def verify_cycle(k, target_branch, default, edges, members, lookup):
     """Verify a scanned stack cycle (including MRs hanging off the cycle) against live forge state; fail closed."""
     parsed_k = parse_key(k)
-    if not parsed_k or (default and target_branch == default):
+    if not parsed_k or (default and target_branch == default) or not isinstance(members, list) or len(members) < 2:
+        return None
+    if not all(isinstance(m, str) for m in members):
         return None
     forge, project, _ = parsed_k
-    loop = _verify_cycle_members(forge, project, members, edges)
-    if not loop:
-        return None
-    edge = edges.get(k)
-    if not edge or not edge.get("parent_branch") or not edge.get("parent") or target_branch != edge["parent_branch"]:
-        return None
-    member_set = set(members)
-    if k not in member_set:
+    seen: list[str] = []
+    chain: list[tuple[str, int, str]] = []
+    cur = k
+    while cur not in seen:
+        if len(seen) >= MAX_DEPTH:
+            return None
+        parsed = parse_key(cur)
+        edge = edges.get(cur)
+        if not parsed or parsed[:2] != (forge, project) or not edge or not edge.get("parent_branch") or not edge.get("parent"):
+            return None
+        if cur == k and target_branch != edge["parent_branch"]:
+            return None
+        seen.append(cur)
+        chain.append((cur, parsed[2], edge["parent_branch"]))
         cur = key(forge, project, edge["parent"])
-        visited = {k}
-        while cur not in member_set:
-            if cur in visited or len(visited) > MAX_DEPTH:
-                return None
-            visited.add(cur)
-            cur_parsed = parse_key(cur)
-            cur_edge = edges.get(cur)
-            if not cur_parsed or not cur_edge or not cur_edge.get("parent_branch") or not cur_edge.get("parent"):
-                return None
-            hit = lookup(cur_parsed[2]) or {}
-            if hit.get("state") != "opened" or hit.get("target") != cur_edge["parent_branch"]:
-                return None
-            cur = key(forge, project, cur_edge["parent"])
-    for m_key, m_iid, m_edge in loop:
-        if m_key == k:
-            continue
+    if not _cycle_loop_matches(seen[seen.index(cur):], members):
+        return None
+    for _, m_iid, parent_branch in chain[1:]:
         hit = lookup(m_iid) or {}
-        if hit.get("state") != "opened" or hit.get("target") != m_edge["parent_branch"]:
+        if hit.get("state") != "opened" or hit.get("target") != parent_branch:
             return None
     return {"phase": "cycle", "members": list(members)}
 
@@ -245,13 +234,11 @@ def observe(data, listing, scanned_projects, now=None):
 
 def _fill_meta(edge, k):
     """Ensure a cascade-only edge still carries forge/project/iid so observe() can prune it once the child closes."""
-    if "project" not in edge and ":" in k and "#" in k:
-        forge, rest = k.split(":", 1)
-        project, iid_s = rest.rsplit("#", 1)
+    if "project" not in edge and (parsed := parse_key(k)):
+        forge, project, iid = parsed
         edge.setdefault("forge", forge)
         edge.setdefault("project", project)
-        if iid_s.isdigit():
-            edge.setdefault("iid", int(iid_s))
+        edge.setdefault("iid", iid)
 
 
 def apply(data, changes, now=None):

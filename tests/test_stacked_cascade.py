@@ -614,6 +614,22 @@ def test_guard_merge_allows_live_retarget_cascade_and_rejects_stale_states(home,
                 got_cmd, err = orchestrate.guard_merge(gp_row, gp_next["cmd"])
                 assert got_cmd is None and err == "MR head or lifecycle step changed since scan", bad_gp
 
+        # 9) 3-level stack where gp already merged into main (planned == "main"):
+        # allows when gp still resolves to main, fails closed on lookup error or malformed forge response
+        main_mr = mr(iid=5, target_branch="parent", _cascade=casc("retarget", target="main", branch_alive=False))
+        main_next = greenlight.evaluate(ws(), main_mr, None)
+        main_row = scanned | {"next": main_next, "_base_next": dict(main_next), "mr": greenlight.mr_summary(ws(), main_mr)}
+        with mock.patch.object(greenlight, "branch_exists", return_value=False), \
+                mock.patch.object(greenlight, "branch_mr_state", return_value={"state": "merged", "target": "main", "sha": "gp3"}):
+            got_cmd, err = orchestrate.guard_merge(main_row, main_next["cmd"])
+            assert err is None and got_cmd == main_next["cmd"]
+        for bad_payload in (None, [{}], [{"state": "MERGED", "baseRefName": ["main"]}]):
+            patcher = (mock.patch.object(greenlight, "branch_mr_state", return_value=None) if bad_payload is None
+                       else mock.patch.object(greenlight, "gh", return_value=bad_payload))
+            with mock.patch.object(greenlight, "branch_exists", return_value=False), patcher:
+                got_cmd, err = orchestrate.guard_merge(main_row, main_next["cmd"])
+                assert got_cmd is None and err == "MR head or lifecycle step changed since scan", bad_payload
+
 
 def test_preflight_dispatch_allows_live_rebase_cascade_and_rejects_stale_states(home, monkeypatch):
     auto(monkeypatch)
@@ -803,34 +819,52 @@ def test_current_mr_state_matches_scan_on_gitlab_without_default_branch(home, mo
             assert orchestrate.current_mr_state(r) == orchestrate.scanned_mr_state(r), parent_st
 
 
-def test_branch_mr_state_prefers_open_and_handles_gitlab_and_errors():
-    with mock.patch.object(greenlight, "gh", return_value=[
-        {"state": "MERGED", "baseRefName": "main", "headRefOid": "old"},
+def test_branch_mr_state_queries_open_first_and_validates_payloads():
+    # Open query succeeds in 1 call (never truncated by newer closed/merged PRs on the same branch)
+    seen_gh: list[tuple] = []
+    with mock.patch.object(greenlight, "gh", side_effect=lambda *a: seen_gh.append(a) or [
         {"state": "OPEN", "baseRefName": "main", "headRefOid": "cur"},
     ]):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "opened", "target": "main", "sha": "cur"}
-    with mock.patch.object(greenlight, "gh", return_value=[{"state": "MERGED", "baseRefName": "main", "headRefOid": "m1"}]):
+    assert len(seen_gh) == 1 and "--state" in seen_gh[0] and "open" in seen_gh[0]
+
+    # Empty open query falls back to state=all for merged/closed ancestor
+    with mock.patch.object(greenlight, "gh", side_effect=[[], [{"state": "MERGED", "baseRefName": "main", "headRefOid": "m1"}]]):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "merged", "target": "main", "sha": "m1"}
-    with mock.patch.object(greenlight, "gh", return_value=[]):
+    with mock.patch.object(greenlight, "gh", side_effect=[[], []]):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "none"}
     with mock.patch.object(greenlight, "gh", side_effect=RuntimeError("boom")):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") is None
-    with mock.patch.object(greenlight, "gl", return_value=[{"state": "merged", "target_branch": "develop", "sha": "g1"}]):
+    # Malformed payloads fail closed (return None, never collide with "none" or raise TypeError)
+    for bad in ([{}], [{"state": "MERGED", "baseRefName": ["main"]}], [{"state": "MERGED", "baseRefName": ""}], "not-a-list"):
+        with mock.patch.object(greenlight, "gh", return_value=bad):
+            assert greenlight.branch_mr_state("github", "octo/app", "gp") is None, bad
+
+    # GitLab: open-first, merged fallback, empty, and error
+    with mock.patch.object(greenlight, "gl", return_value=[{"state": "opened", "target_branch": "main", "sha": "o1"}]):
+        assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "opened", "target": "main", "sha": "o1"}
+    with mock.patch.object(greenlight, "gl", side_effect=[[], [{"state": "merged", "target_branch": "develop", "sha": "g1"}]]):
         assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "merged", "target": "develop", "sha": "g1"}
-    with mock.patch.object(greenlight, "gl", return_value=[]):
+    with mock.patch.object(greenlight, "gl", side_effect=[[], []]):
         assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "none"}
+    with mock.patch.object(greenlight, "gl", side_effect=RuntimeError("boom")):
+        assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") is None
 
 
 def test_stacks_parse_key_and_verify_cycle_fail_closed():
     assert stacks.parse_key("github:octo/app#5") == ("github", "octo/app", 5)
     assert stacks.parse_key("github:octo/app#²") is None
+    assert stacks.parse_key("x#:y") is None
+    assert stacks.parse_key("github:octo/app#" + "9" * 5000) is None
     assert stacks.parse_key("bad") is None
     k5, k6 = stacks.key("github", "octo/app", 5), stacks.key("github", "octo/app", 6)
     other = stacks.key("github", "other/app", 6)
     edges = {k5: edge(iid=5, parent=6, parent_branch="other"), k6: edge(iid=6, parent=5, parent_branch="child")}
     ok_lookup = lambda n: {"state": "opened", "target": "child" if n == 6 else "other"}  # noqa: E731
     assert stacks.verify_cycle(k5, "other", "main", edges, [k5, k6], ok_lookup) == {"phase": "cycle", "members": [k5, k6]}
-    # Fail closed on 1-node list, cross-project member, broken loop edges, or target == default
+    assert stacks.verify_cycle(k5, "other", "main", edges, [k6, k5], ok_lookup) == {"phase": "cycle", "members": [k6, k5]}
+    # Fail closed on unhashable members, 1-node list, cross-project member, broken loop edges, or target == default
+    assert stacks.verify_cycle(k5, "other", "main", edges, [{}, {}], ok_lookup) is None
     assert stacks.verify_cycle(k5, "other", "main", edges, [k5], ok_lookup) is None
     assert stacks.verify_cycle(k5, "other", "main", edges | {other: edge(iid=6, parent=5, parent_branch="child")}, [k5, other], ok_lookup) is None
     assert stacks.verify_cycle(k5, "other", "main", edges | {k6: edge(iid=6, parent=9, parent_branch="child")}, [k5, k6], ok_lookup) is None

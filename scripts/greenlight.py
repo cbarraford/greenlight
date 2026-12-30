@@ -1331,8 +1331,6 @@ def cascade_of(r, mr, ctx):
 def _live_retarget_target(forge, proj, default, hit, edge):
     """Resolve a retarget cascade's destination branch live via stacks.resolve_target(); fail closed on forge error."""
     start = hit.get("target") or (edge or {}).get("parent_target") or default
-    if start == default:
-        return default
     memo: dict[str, dict | None] = {}
     failed = False
 
@@ -1358,12 +1356,10 @@ def _live_stranded(r, live, iid, default, base, edge, scanned, lookup):
     c = (edge or {}).get("cascade") or scanned or {}
     mr_row = r.get("mr") or {}
     forge, proj = r["forge"], r["project"]
-    alive = None
     if known:
         parent = edge.get("parent")
     elif c.get("parent") and c.get("sha") is None and base != c.get("target") and base == mr_row.get("target_branch"):
-        alive = branch_exists(forge, proj, base)
-        if alive is not False:
+        if branch_exists(forge, proj, base) is not False:
             return None
         parent = c["parent"]
     else:
@@ -1374,14 +1370,12 @@ def _live_stranded(r, live, iid, default, base, edge, scanned, lookup):
         return None
     if not hit or hit.get("state") not in ("merged", "closed"):
         return None
-    if known:
-        alive = branch_exists(forge, proj, base)
     target = _live_retarget_target(forge, proj, default, hit, edge) if hit["state"] == "merged" else default
     if target is None:
         return None
     got, _ = _mod("stacks").stranded(live, edge, parent, hit, target)
     if got:
-        got["branch_alive"] = alive is not False
+        got["branch_alive"] = known and branch_exists(forge, proj, base) is not False
     return got
 
 

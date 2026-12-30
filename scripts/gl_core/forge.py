@@ -675,43 +675,68 @@ def gh_open_prs_with(project: str, number: Any, *, gl: Any) -> tuple[list[dict[s
         return None, None
 
 
+_KNOWN_MR_STATES = frozenset({"opened", "merged", "closed"})
+
+
+def _norm_mr_state(forge: Any, item: Any, *, strict: bool = False) -> dict[str, Any] | None:
+    """Normalize one forge MR/PR payload to `{state, target, sha}`; `strict=True` rejects unknown or malformed fields."""
+    if not isinstance(item, dict):
+        return None
+    raw_state = item.get("state")
+    if forge == "github":
+        state = GH_STATE.get(raw_state) if raw_state in GH_STATE else (raw_state.lower() if isinstance(raw_state, str) else None)
+        target, sha = item.get("baseRefName"), item.get("headRefOid")
+    else:
+        state = raw_state if isinstance(raw_state, str) else None
+        target, sha = item.get("target_branch"), item.get("sha")
+    if strict:
+        if state not in _KNOWN_MR_STATES:
+            return None
+        if (target is not None and not isinstance(target, str)) or (state == "merged" and not target):
+            return None
+        if sha is not None and not isinstance(sha, str):
+            return None
+    return {"state": state, "target": target, "sha": sha}
+
+
 def mr_state(forge: Any, project: str, iid: Any, *, gl: Any) -> dict[str, Any] | None:
     """`{state, target, sha}` of one MR/PR by number, or None when the forge cannot say."""
     try:
         if forge == "github":
             p = gl.gh("pr", "view", str(iid), "-R", gl.forge_repo(project), "--json", "state,baseRefName,headRefOid")
-            return {"state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()), "target": p.get("baseRefName"), "sha": p.get("headRefOid")}
+            return _norm_mr_state(forge, p)
         m = gl.gl(f"projects/{gl.pid(project)}/merge_requests/{iid}")
-        return {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")}
+        return _norm_mr_state(forge, m)
     except (RuntimeError, ValueError, TypeError, AttributeError):
         return None
 
 
-def _pick_branch_mr(hits: Any, norm: Any) -> dict[str, Any] | None:
-    """Prefer an open MR/PR on a branch, else the newest one; `{"state": "none"}` when empty, None on bad payload."""
+def _pick_branch_mr(forge: Any, hits: Any) -> dict[str, Any] | None:
+    """Validate a single-branch listing: normalized first entry, `{"state": "none"}` when empty, or None on bad payload."""
     if not isinstance(hits, list):
         return None
     if not hits:
         return {"state": "none"}
-    for item in hits:
-        if isinstance(item, dict) and (got := norm(item)).get("state") == "opened":
-            return got
-    return norm(hits[0]) if isinstance(hits[0], dict) else None
+    return _norm_mr_state(forge, hits[0], strict=True)
 
 
 def branch_mr_state(forge: Any, project: str, branch: str, *, gl: Any) -> dict[str, Any] | None:
     """`{state, target, sha}` of an open (else newest) MR/PR from `branch`, `{state: 'none'}` when none, or None on error."""
     try:
         if forge == "github":
-            hits = gl.gh("pr", "list", "-R", gl.forge_repo(project), "--head", branch,
-                         "--state", "all", "--limit", "20", "--json", "state,baseRefName,headRefOid")
-            return _pick_branch_mr(hits, lambda p: {
-                "state": GH_STATE.get(p.get("state"), str(p.get("state")).lower()),
-                "target": p.get("baseRefName"), "sha": p.get("headRefOid"),
-            })
-        q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at", "per_page": "20"})
-        hits = gl.gl(f"projects/{gl.pid(project)}/merge_requests?{q}")
-        return _pick_branch_mr(hits, lambda m: {"state": m.get("state"), "target": m.get("target_branch"), "sha": m.get("sha")})
+            base = ("pr", "list", "-R", gl.forge_repo(project), "--head", branch,
+                    "--limit", "1", "--json", "state,baseRefName,headRefOid")
+            opened = _pick_branch_mr(forge, gl.gh(*base, "--state", "open"))
+            if opened is None or opened["state"] != "none":
+                return opened
+            return _pick_branch_mr(forge, gl.gh(*base, "--state", "all"))
+        pid = gl.pid(project)
+        q_open = urllib.parse.urlencode({"source_branch": branch, "state": "opened", "per_page": "1"})
+        opened = _pick_branch_mr(forge, gl.gl(f"projects/{pid}/merge_requests?{q_open}"))
+        if opened is None or opened["state"] != "none":
+            return opened
+        q_all = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at", "per_page": "1"})
+        return _pick_branch_mr(forge, gl.gl(f"projects/{pid}/merge_requests?{q_all}"))
     except (RuntimeError, ValueError, TypeError, AttributeError):
         return None
 
