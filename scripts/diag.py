@@ -874,9 +874,17 @@ _FIX = {  # what to run or do about a failed setup check; fixed text only, never
     "home_writable": "make ~/.greenlight (or $GREENLIGHT_HOME) writable by you",
     "auto_timer": "python3 scripts/auto.py install (on Linux also loginctl enable-linger, or the timer stops when you log out)",
     "automations_json": "fix automations.json in ~/.greenlight (or $GREENLIGHT_HOME), or move it aside and add your automations again: none run until then",
-    "tick_driver": "run python3 scripts/microtick.py watch; or turn on (or add) an automation and run python3 scripts/auto.py install",
+    "tick_driver": "run python3 scripts/auto.py watch (or python3 scripts/microtick.py watch); or turn on (or add) an automation and run python3 scripts/auto.py install",
     "microticks_overdue": "python3 scripts/auto.py install, so the timer runs them; python3 scripts/microtick.py drain runs them now",
     "stray_uitest_apps": "quit the test copies of Greenlight that an earlier test run left open",
+    "stale_pids": "run python3 scripts/auto.py tick (or remove dead *.pid files in ~/.greenlight/auto and ~/.greenlight/orchestrator-phase-*.pid)",
+    "ade": "unset GREENLIGHT_ADE (or set GREENLIGHT_ADE=native); live ADE backends are retired — use python3 scripts/greenlight.py import for legacy sources",
+    "ade_config": 'set "ade": "native" or remove "ade" from ~/.greenlight/config.json',
+    "playbook_files": "run python3 scripts/trust.py status <repo> to see which committed .greenlight/ files were rejected (too big, invalid JSON, bad name, or symlink outside the repo) and fix them",
+    "tmux_server": "the greenlight tmux server is running outside launchd (a Force Quit of the app would end its agents): when agents are idle, run tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_fds": "the greenlight tmux server is near its open-file limit: close idle panes/sessions, or when safe restart it under launchd with tmux -L greenlight kill-server && python3 scripts/tmux_server.py ensure",
+    "tmux_servers": "multiple or unresponsive tmux servers hold the greenlight socket: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, stop the unresponsive/duplicate server, then run python3 scripts/tmux_server.py ensure",
+    "ios_mac_bridge": "check SSH access to ios.mac_host in ~/.greenlight/config.json with python3 scripts/ios_bridge.py status <mac_host> (or remove ios.mac_host if you don't use the remote Mac bridge)",
     "tmux": "install tmux (macOS: brew install tmux)",
     "git": "install git (macOS: xcode-select --install)",
     "worktrunk": "install Worktrunk (macOS: brew install worktrunk; others: https://worktrunk.dev)",
@@ -933,10 +941,18 @@ _SELF_UPDATE_FIX = {  # fixed text per self_update state; never anything read fr
 }
 
 
+_TMUX_CUSTOM_FIX = {  # fixed text when GREENLIGHT_TMUX_SOCKET overrides the default socket (launchd only manages "greenlight")
+    "tmux_server": "the tmux server on $GREENLIGHT_TMUX_SOCKET is running outside launchd (only the default greenlight socket uses launchd): unset GREENLIGHT_TMUX_SOCKET to use the launchd-managed server",
+    "tmux_fds": 'the tmux server on $GREENLIGHT_TMUX_SOCKET is near its open-file limit: close idle panes/sessions, or when agents are idle stop it with tmux -L "$GREENLIGHT_TMUX_SOCKET" kill-server (ends all sessions on that socket; a fresh server starts on next use)',
+    "tmux_servers": "multiple or unresponsive tmux servers hold $GREENLIGHT_TMUX_SOCKET: run python3 scripts/tmux_server.py status and lsof -U -c tmux to inspect them, then stop the unresponsive/duplicate server",
+}
+
+
 def with_fixes(d):
     """doctor()'s result for a person: `fixes` says what to do about each failed check. Only the command prints it: a
     bundle carries doctor()'s tokens and nothing else."""
     fixes = {}
+    custom_tmux = (os.environ.get("GREENLIGHT_TMUX_SOCKET") or "greenlight") != "greenlight"
     for c in d["checks"]:
         if c.get("ok") is not False:  # a note has no ok: clean() drops a None
             continue
@@ -948,6 +964,10 @@ def with_fixes(d):
             fix = _agent_fix(name, state, d["checks"])
         elif name == "self_update":
             fix = _SELF_UPDATE_FIX.get(state)
+        elif name == "tick_driver" and state == "timer":
+            fix = _FIX["auto_timer"]
+        elif custom_tmux and name in _TMUX_CUSTOM_FIX:
+            fix = _TMUX_CUSTOM_FIX[name]
         else:
             fix = _FIX.get(name)
         if fix:
@@ -1147,6 +1167,15 @@ def _doctor_self_update(add):
         add("self_update", None, err=type(e).__name__)
 
 
+def _existing_ancestor(p):
+    """Nearest existing path at or above `p` (without lexically collapsing `..` or following a broken leaf symlink)."""
+    raw = Path(os.path.expanduser(str(p)))
+    cur = raw if raw.is_absolute() else Path(os.getcwd()) / raw
+    while not os.path.lexists(cur) and cur.parent != cur:
+        cur = cur.parent
+    return cur if os.path.lexists(cur) else None
+
+
 def doctor(quick=False):
     """Setup checks an AI can read: each {check, ok, ...}, numbers and enums only.
     quick: no network (skips glab/gh auth), for update.py's smoke test of a new version."""
@@ -1192,10 +1221,11 @@ def doctor(quick=False):
     aud = aud_raw if isinstance(aud_raw, dict) else {}
     if s1_prov == "local" and aud.get("require_model", True):
         add("system_one", None, state="local")
+    anc = _existing_ancestor(home())
     with contextlib.suppress(OSError):
-        free = _mod("shutil").disk_usage(home() if home().exists() else Path.home()).free / 1e9
+        free = _mod("shutil").disk_usage(anc if anc and anc.exists() else Path.home()).free / 1e9
         add("disk", free > 1, free_gb=round(free, 1))
-    add("home_writable", os.access(home(), os.W_OK) if home().exists() else os.access(home().parent, os.W_OK))
+    add("home_writable", bool(anc and anc.is_dir() and os.access(anc, os.W_OK | os.X_OK)))
     autos = _doctor_timer(add, cfg_raw.get("self_update"))
     if not quick:
         _doctor_self_update(add)
@@ -1217,9 +1247,40 @@ def _etime_secs(t):
     return secs + int(days or 0) * 86400
 
 
+_PY_BIN_RE = re.compile(r"(?:\S*/)?python[\w.]*", re.I)
+
+
+def _is_watch_cmd(cmd):
+    """True when `ps` command string `cmd` is a Python process running `auto.py watch` or `microtick.py watch`."""
+    low = cmd.lower()
+    if "auto.py" not in low and "microtick.py" not in low:
+        return False
+    toks = cmd.split()
+    if len(toks) < 3:
+        return False
+    if _PY_BIN_RE.fullmatch(toks[0]):
+        k = 0
+    elif toks[0].startswith(("/", "./", "../", "~/")) and toks[0].rsplit("/", 2)[-2] not in ("bin", "sbin"):
+        k = -1
+        for j in range(1, len(toks) - 2):
+            if toks[j].startswith(("-", "/", "./", "../", "~/")):
+                return False
+            if "/" in toks[j] and _PY_BIN_RE.fullmatch(toks[j]):
+                k = j
+                break
+        if k < 0:
+            return False
+    else:
+        return False
+    i = k + 1
+    while i < len(toks) - 2 and toks[i].startswith("-") and not toks[i].startswith(("-c", "-m")):
+        i += 1
+    return toks[i].rsplit("/", 1)[-1].lower() in ("auto.py", "microtick.py") and toks[i + 1].lower() == "watch"
+
+
 def _doctor_driver(add, autos, now=None, quick=False):
     """What moves work along with nobody at the keyboard, and what can stop it: a tick driver (an automation's timer
-    or `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
+    or `auto.py watch` / `microtick.py watch`), queued micro-ticks nothing drained, the Mac's tmux server inside an app's coalition (a
     Force Quit of that app ends every agent: tmux_server.py) and --uitest apps left running (each a Dock icon to quit)."""
     now = time.time() if now is None else now
     ps = ""
@@ -1228,7 +1289,12 @@ def _doctor_driver(add, autos, now=None, quick=False):
         with contextlib.suppress(OSError, sub.SubprocessError):
             if exe := _mod("shutil").which("ps"):  # quick: no commands at all (update.py's smoke test)
                 ps = sub.run([exe, "-axo", "pid=,etime=,command="], capture_output=True, text=True, timeout=10).stdout
-    watch = bool(re.search(r"python[\w.]*\s+\S*microtick\.py watch", ps, re.I))  # the watcher (Homebrew's is .../Python), not a grep for it
+    watch, stray = False, 0
+    for ln in ps.splitlines():
+        with contextlib.suppress(ValueError):
+            _pid, etime, cmd = ln.split(None, 2)
+            watch = watch or _is_watch_cmd(cmd)
+            stray += "--uitest" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600  # uitest.py's or macos_app's
     timed = any(automation_on(a) for a in autos.values())  # ponytail: any automation
     late, pending = 0, 0
     for f in (home() / "microticks").glob("*.json"):
@@ -1238,18 +1304,13 @@ def _doctor_driver(add, autos, now=None, quick=False):
                 pending += 1
                 late += bool(now - float(rec.get("due") or now) > 300)
     if timed or ps:  # no process list (quick, or ps failed): a watcher can't be ruled out
-        need_driver = bool(autos) or pending > 0
-        ok_driver: bool | None = True if watch else (False if need_driver else None)
         if timed:  # as auto_timer has it: an automation that's on drives nothing while its timer is dead
             beat = home() / "auto" / "last_tick"
-            ok_driver = beat.exists() and time.time() - beat.stat().st_mtime < 600
+            ok_driver: bool | None = beat.exists() and time.time() - beat.stat().st_mtime < 600
+        else:
+            ok_driver = True if watch else (False if pending > 0 else None)
         add("tick_driver", ok_driver, state="timer" if timed else "watch" if watch else "none")
     add("microticks_overdue", late == 0, n=late)
-    stray = 0
-    for ln in ps.splitlines():
-        with contextlib.suppress(ValueError):
-            _pid, etime, cmd = ln.split(None, 2)
-            stray += "--uitest" in cmd and "/Greenlight" in cmd and _etime_secs(etime) > 3600  # uitest.py's or macos_app's
     if ps:
         add("stray_uitest_apps", stray == 0, n=stray)
     if sys.platform == "darwin" and not quick:

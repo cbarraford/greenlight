@@ -50,7 +50,7 @@ def _set(wid: str, rec: dict[str, Any] | None, *was: dict[str, Any] | None) -> N
 
 
 def says_parked(goal: Any) -> bool:
-    return bool(PARKED_RE.search(goal or ""))
+    return isinstance(goal, str) and bool(PARKED_RE.search(goal))
 
 
 def open_questions() -> dict[str, dict[str, bool]]:
