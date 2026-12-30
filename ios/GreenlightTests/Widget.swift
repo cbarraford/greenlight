@@ -1574,7 +1574,7 @@ private extension Glance.Box {
     @Test func centerLinksOrderCountsAndMore() async throws {
         #expect(AppLink(AppLink.center.url) == .center)
         let (a, b) = (try host("a"), try host("b"))
-        let store = Store(vault: FakeVault(result: .success([a])), known: Known(name: "test-\(UUID().uuidString)"))
+        let store = Store(vault: StubVault(.success([a])), known: Known(name: "test-\(UUID().uuidString)"))
         defer { store.known.forgetAll() }
         #expect(store.open(.center) == nil)
         #expect(store.route == .center)
