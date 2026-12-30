@@ -30,6 +30,7 @@ the host: the checkout is `~/.claude/skills/greenlight`.
   `ping_open {ping_kind, via, age_s}` (first open of a ping from a `banner`, `glance`, `queue`, `inbox` or `board`),
   `round {n, settled, answered, secs}` (a Desk decision round finished or closed),
   `canvas_reset {page, reason, scale}` (a terminal pane repaired its canvas: `restored` after WebKit's GPU process restarted, `scale` when only its transform was lost),
+  `page_hang {page, secs}` (a terminal page answered nothing for that long with the app in front, so its process was ended and WebKit reloaded it),
   `hang {secs, wall_secs, slept, active, visible, screen_on, op, op_secs, last, last2, last3, last_ago}` (the main thread didn't
   answer for over 2 s: `secs` is awake time, `op` the handler it was in, from `Diag.enter`/`leave`, and `op_secs` its time in it;
   no `op`: stuck outside every wrapped handler; `last`… the last actions/RPC exits/floor moves before it), every 5 min `sample {rss_mb, footprint_mb, cpu_pct, up_mins,

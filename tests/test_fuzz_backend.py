@@ -408,5 +408,5 @@ def test_smoke_runs_the_fast_suites_on_each_seed(gl_home: Path, monkeypatch: pyt
     ran: list[tuple[int, list[str] | None]] = []
     monkeypatch.setattr(fuzz_backend, "run_all", lambda seed, suites: ran.append((seed, suites)) or [])
     assert fuzz_backend.main(["--smoke", "--seed", "5"]) == 0
-    assert ran == [(s, ["state_locks", "parsers", "agent_state"]) for s in (5, 6, 7)]
+    assert ran == [(s, ["state_locks", "parsers", "agent_state", "invariants"]) for s in (5, 6, 7)]
     assert "findings=0" in capsys.readouterr().out
