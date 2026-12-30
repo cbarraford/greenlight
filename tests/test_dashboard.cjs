@@ -13453,7 +13453,7 @@ test("same-named workspaces in two repos show each hex's own hover card, keyboar
 
   // 2. Move off (cell 0's card opens to its right, over cell 1), hover cell 1 -> shows cell 1's PR and repo,
   //    then hover cell 0 directly while cell 1's card is open -> card swaps live across same-named hexes.
-  await page.mouse.move(0, 0);
+  await page.mouse.click(1, 1);
   await page.waitForSelector("#hcard", {state: "detached"});
   await cells.nth(1).hover();
   await page.waitForFunction(iid => {
@@ -13468,7 +13468,7 @@ test("same-named workspaces in two repos show each hex's own hover card, keyboar
     const c = document.getElementById("hcard");
     return c && c.textContent.includes(`#${iid}`);
   }, order[0].iid, {timeout: 3000});
-  await page.mouse.move(0, 0);
+  await page.mouse.click(1, 1);
   await page.waitForSelector("#hcard", {state: "detached"});
   await cells.nth(1).hover();
   await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
@@ -13519,14 +13519,14 @@ test("same-named workspaces in two repos show each hex's own hover card, keyboar
   await page.evaluate(s => mc.update(s), {ts: now + 12, scanned: now + 12, pucks: onlyFirst});
   assert.equal(await page.$("#hcard"), null, "removing the hovered repo's workspace hides #hcard instead of jumping to the other repo");
 
-  // 7. Keyboard focus: Tab onto each cell opens its own card, Tab enters the card, Escape returns focus to that same cell.
+  // 7. Keyboard focus: focusing each cell opens its own card, Tab enters the card, Escape returns focus to that same cell.
   await page.evaluate(s => mc.update(s), {ts: now + 13, scanned: now + 13, pucks: [repoA, repoB]});
   await page.mouse.move(0, 0);
   await page.evaluate(() => hideCard());
   for (const idx of [0, 1]) {
     // Establish keyboard modality before focusing so :focus-visible matches in Chromium.
     await page.keyboard.press("Tab");
-    await page.evaluate(i => { document.querySelectorAll(".cell[data-name='fix-ci']")[i].focus() }, idx);
+    await cells.nth(idx).focus();
     await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[idx].iid, {timeout: 3000});
     await page.keyboard.press("Tab");
     const inCard = await page.evaluate(() => !!document.activeElement?.closest("#hcard"));
@@ -13539,6 +13539,174 @@ test("same-named workspaces in two repos show each hex's own hover card, keyboar
   // 8. dkAt(el) picks each hex's own puck even on the same host (used when opening hover cards).
   const dkPaths = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => dkAt(e)?.path));
   assert.deepEqual(dkPaths, [order[0].path, order[1].path], "dkAt(el) returns each hex's own puck across repos");
+});
+
+test("same-named workspaces isolate Next Step, live terminal resume, reset attempts, hover thumbs, pick, and steward", async page => {
+  const now = Math.floor(Date.now() / 1000);
+  const mkNoMoves = (repo, pathStr, iid, title, state, pipeline, extra = {}) => ({
+    ...puck("fix-ci", title, "idle"),
+    path: pathStr,
+    project: repo,
+    state,
+    step: state === "ci" ? "ci_green" : "reviewed",
+    steps: ["mr_open", "reviewed", "ci_green", "merge"],
+    step_index: state === "ci" ? 2 : 1,
+    why: `${repo} needs action`,
+    action: `${repo} needs action`,
+    agent: {state: "idle", type: "claude", last: "", since: 1700000000000, task: "", tool: "", input: ""},
+    mr: {
+      iid, ref: `#${iid}`, forge: "github", state: "opened", title,
+      pipeline, target_branch: "main", sha: `sha${iid}`,
+      mergeable: false, conflicts: false,
+      pipeline_url: `https://ci.example/${repo}/${iid}`,
+      web_url: `https://github.com/${repo}/pull/${iid}`,
+    },
+    moves: [],
+    sig: `${repo}-${iid}`,
+    suggest_key: `key-${repo}`,
+    ...extra,
+  });
+
+  // 1. Direct hover & live card swap across same-named workspaces with moves: [] requests each repo's own suggestion and runs its own prompt/path.
+  const repoA = mkNoMoves("org/repoA", "/w/repoA/fix-ci", 101, "Repo A fix", "ci", "failed", {resume: {harness: "claude", session: "old-sess-A"}});
+  const repoB = mkNoMoves("org/repoB", "/w/repoB/fix-ci", 202, "Repo B fix", "needs", "success");
+  await page.evaluate(s => { window.__posts = []; mc.update(s) }, {ts: now, scanned: now, pucks: [repoA, repoB]});
+  const cells = page.locator(".cell[data-name='fix-ci']");
+  const order = await page.$$eval(".cell[data-name='fix-ci']", es => es.map(e => ({project: e._p.project, path: e._p.path, iid: e._p.mr.iid})));
+  const idxA = order.findIndex(o => o.project === "org/repoA");
+  const idxB = order.findIndex(o => o.project === "org/repoB");
+
+  // Hover Repo A (cell 1) first — its card opens to the right, leaving Repo B (cell 0) unobstructed for a live swap.
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  await page.evaluate(() => mc.suggest({name: "fix-ci", key: "key-org/repoA", label: "Fix CI Repo A", prompt: "Fix A prompt"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Fix CI Repo A", "relabelCard updates the open card for Repo A");
+
+  // Swap directly to Repo B (cell 0) while Repo A's card is open and cached: suggestCon must ask for Repo B, not stick on Repo A.
+  await page.evaluate(() => { window.__posts = [] });
+  await cells.nth(idxB).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  const sugPostSwap = (await posts(page, "suggest")).pop();
+  assert.equal(sugPostSwap?.path, "/w/repoB/fix-ci", "live swap from Repo A's card to Repo B requests Repo B's suggestion");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", key: "key-org/repoB", label: "Review Repo B", prompt: "Review B prompt"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Review Repo B", "relabelCard updates the swapped card for Repo B");
+
+  // Also verify cold hover (no open card) on Repo A (cell 1) requests Repo A's suggestion, relabels, and runs Repo A.
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(() => { ui.sug = {}; window.__posts = [] });
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  const sugPostA = (await posts(page, "suggest")).pop();
+  assert.equal(sugPostA?.path, "/w/repoA/fix-ci", "cold hover on second repo requests its own suggestion");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", key: "key-org/repoA", label: "Fix CI Repo A", prompt: "Fix A prompt"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Fix CI Repo A", "relabelCard updates the open card for Repo A");
+  await page.click("#hcard .btn.nx");
+  const runA = (await posts(page, "run")).pop();
+  assert.equal(runA?.path, "/w/repoA/fix-ci", "Next step targets Repo A's path");
+  assert.equal(runA?.prompt, "Fix A prompt", "Next step sends Repo A's prompt");
+
+  // 2. Open terminal uses live p.resume.session even when only resume changes while #hcard remains open.
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 1, scanned: now + 1, pucks: [repoA, repoB]});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  const repoANewSess = {...repoA, resume: {harness: "claude", session: "new-sess-A"}};
+  await page.evaluate(s => mc.update(s), {ts: now + 2, scanned: now + 2, pucks: [repoANewSess, repoB]});
+  await page.click("#hcard #ci-terminal");
+  const termPost = (await posts(page, "basement")).pop();
+  assert.equal(termPost?.path, "/w/repoA/fix-ci", "Open terminal targets Repo A's path");
+  assert.equal(termPost?.resume?.session, "new-sess-A", "Open terminal sends updated live resume session");
+
+  // 3. Equal suggest_key across two repos: caching Repo A's prompt never leaks to Repo B, and un-pathed ambiguous mc.suggest does not run A's prompt on B.
+  const sameA = {...repoA, sig: "same-sig", suggest_key: "same-key", suggestion: {label: "Run Repo A", prompt: "Prompt for Repo A"}};
+  const sameB = {...repoB, sig: "same-sig", suggest_key: "same-key"};
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await page.evaluate(s => { ui.acting = {}; ui.sug = {}; ui.autorun.clear(); window.__posts = []; mc.update(s) }, {ts: now + 3, scanned: now + 3, pucks: [sameA, sameB]});
+  await cells.nth(idxB).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#202"), null, {timeout: 3000});
+  assert.notEqual(await page.textContent("#hcard .btn.nx"), "Run Repo A", "Repo B must not display Repo A's cached suggestion");
+  assert.equal(await page.$eval("#hcard .btn.nx", b => b.disabled), true, "Repo B button stays disabled instead of using Repo A's prompt");
+  // Un-pathed mc.suggest with colliding key must not execute Repo A's prompt on Repo B; pathed mc.suggest must work.
+  await page.evaluate(() => {
+    window.__posts = [];
+    mc.suggest({name: "fix-ci", key: "same-key", label: "Run Repo A", prompt: "Prompt for Repo A"}, "");
+  });
+  assert.deepEqual(await posts(page, "run"), [], "ambiguous un-pathed suggest reply must not run on Repo B");
+  assert.notEqual(await page.textContent("#hcard .btn.nx"), "Run Repo A", "ambiguous reply must not populate Repo B's button");
+  await page.evaluate(() => mc.suggest({name: "fix-ci", path: "/w/repoB/fix-ci", key: "same-key", label: "Run Repo B", prompt: "Prompt for Repo B"}, ""));
+  assert.equal(await page.textContent("#hcard .btn.nx"), "Run Repo B", "pathed suggest reply populates Repo B");
+  await page.click("#hcard .btn.nx");
+  const runB = (await posts(page, "run")).pop();
+  assert.equal(runB?.path, "/w/repoB/fix-ci");
+  assert.equal(runB?.prompt, "Prompt for Repo B");
+
+  // 4. Reset attempts clears only the hovered repo's attempts (both pathed and pathless/disappeared edge cases).
+  const stuckA = {...repoA, attempts: {stuck: true, count: 3, reason: "A failed"}};
+  const stuckB = {...repoB, attempts: {stuck: true, count: 3, reason: "B failed"}};
+  await page.evaluate(s => { ui.acting = {}; window.__posts = []; mc.update(s) }, {ts: now + 4, scanned: now + 4, pucks: [stuckA, stuckB]});
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(idxA).hover();
+  await page.waitForFunction(() => document.getElementById("hcard")?.textContent.includes("#101"), null, {timeout: 3000});
+  await page.click("#hcard .also button:has-text('Reset')");
+  const resetPost = (await posts(page, "resetAttempts")).pop();
+  assert.equal(resetPost?.path, "/w/repoA/fix-ci", "Reset attempts posts Repo A's path");
+  const attState = await page.evaluate(() => ui.snap.pucks.map(p => [p.project, !!p.attempts]));
+  assert.deepEqual(attState, [["org/repoA", false], ["org/repoB", true]], "only Repo A's attempts cleared");
+
+  // Pathless same-named workspaces in two repos: resetting Repo B leaves Repo A's attempts intact, and resetting a removed workspace leaves the other intact.
+  const pathlessA = {...stuckA, state: "needs", path: ""};
+  const pathlessB = {...stuckB, state: "needs", path: ""};
+  const pathlessRes = await page.evaluate(([a, b, ts]) => {
+    mc.update({ts, scanned: ts, pucks: [a, b]});
+    resetAttemptsFor(ui.snap.pucks[1]);
+    const afterB = ui.snap.pucks.map(p => [p.project, !!p.attempts]);
+    mc.update({ts: ts + 1, scanned: ts + 1, pucks: [a]});
+    resetAttemptsFor(b);
+    const afterGone = ui.snap.pucks.map(p => [p.project, !!p.attempts]);
+    return {afterB, afterGone};
+  }, [pathlessA, pathlessB, now + 5]);
+  assert.deepEqual(pathlessRes.afterB, [["org/repoA", true], ["org/repoB", false]], "pathless Repo B reset does not clear Repo A");
+  assert.deepEqual(pathlessRes.afterGone, [["org/repoA", true]], "resetting a removed workspace does not clear same-named Repo A");
+
+  // 5. hoverThumbKey isolates verify screenshots across repos and across hosts.
+  const thumbRes = await page.evaluate(() => {
+    const base = {name: "fix-ci", path: "/w/fix-ci", project: "org/repoA", _runHost: "h1", mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"], thumbs: ["data:image/png;base64,AAA"]}}};
+    const otherRepo = {...base, project: "org/repoB", mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"]}}};
+    const otherHost = {...base, _runHost: "h2", mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"]}}};
+    hoverThumbs.clear();
+    rememberHoverThumbs(base);
+    return {
+      kA: hoverThumbKey(base),
+      kB: hoverThumbKey(otherRepo),
+      kH: hoverThumbKey(otherHost),
+      vB: verifyForCard(otherRepo)?.thumbs || null,
+      vH: verifyForCard(otherHost)?.thumbs || null,
+      vA: verifyForCard({...base, mr: {verify: {sha: "abc", ts: 1, screenshots: ["s1.png"]}}})?.thumbs || null,
+    };
+  });
+  assert.notEqual(thumbRes.kA, thumbRes.kB, "hoverThumbKey differs across repos");
+  assert.notEqual(thumbRes.kA, thumbRes.kH, "hoverThumbKey differs across hosts");
+  assert.equal(thumbRes.vB, null, "Repo A's hover thumbs do not leak to Repo B");
+  assert.equal(thumbRes.vH, null, "host 1's hover thumbs do not leak to host 2");
+  assert.deepEqual(thumbRes.vA, ["data:image/png;base64,AAA"], "Repo A's own cached thumbs still hit");
+
+  // 6. mc.pick opens hexOn(name)'s own puck (cell 0, not last-rendered ui.dk slot), and mc.steward keeps an open card on cell 1.
+  await page.evaluate(s => { ui.acting = {}; mc.update(s) }, {ts: now + 7, scanned: now + 7, pucks: [repoA, repoB]});
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => { hideCard(); mc.pick(["fix-ci"]) });
+  await page.waitForSelector("#hcard");
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[0].iid}`), `mc.pick should open cell 0 (#${order[0].iid}), not overwritten ui.dk`);
+
+  await page.mouse.click(1, 1);
+  await page.waitForSelector("#hcard", {state: "detached"});
+  await cells.nth(1).hover();
+  await page.waitForFunction(iid => document.getElementById("hcard")?.textContent.includes(`#${iid}`), order[1].iid, {timeout: 3000});
+  await page.evaluate(() => mc.steward({name: "fix-ci", op: "on", steward: true}));
+  assert.ok((await page.textContent("#hcard")).includes(`#${order[1].iid}`), "mc.steward keeps #hcard bound to cell 1");
 });
 
 (async () => {
