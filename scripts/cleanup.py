@@ -79,6 +79,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 NOW_MS = time.time() * 1000
 MR_REF = re.compile(r"^(?:Review|Merge) [!#](\d+)\b")  # greenlight's workspace comments: "Review !1768: ..." / "Merge #12: ..."
+REVIEW_REF = re.compile(r"^Review ([!#])(\d+)\b")  # detached-HEAD review checkout comment
 MR_BRANCH = re.compile(r"^mr-(\d+)$")  # review checkouts of someone else's MR: `mr-1768`
 GH_FORCE_PUSH_QUERY = (
     "query($owner:String!,$name:String!,$n:Int!,$after:String){"
@@ -119,6 +120,7 @@ GL_CLEANUP_MR_FIELDS = (
 
 _CACHE_LOCK = threading.Lock()
 _GH_ME_LOCK = threading.Lock()
+_GL_ME_LOCK = threading.Lock()
 _TURN_MS_CACHE: dict[tuple[str, int, int, int, int], float] = {}
 _LAST_ROWS_CACHE: tuple[tuple[str, int, int, int, int] | None, list] = (None, [])
 _LAST_DATA_CACHE: tuple[tuple[str, int, int, int, int] | None, dict] = (None, {})
@@ -295,11 +297,41 @@ class Repo:
         self._gh_found = found
         self._gh_truncated = truncated
 
-    def _github_me(self):
+    def github_me(self):
         with _GH_ME_LOCK:
             if getattr(self, "_gh_me", None) is None:
-                self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
+                login = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
+                if not isinstance(login, str) or not login:
+                    raise RuntimeError("missing GitHub login")
+                self._gh_me = login
             return self._gh_me
+
+    def gitlab_me(self):
+        with _GL_ME_LOCK:
+            if getattr(self, "_gl_me", None) is None:
+                username = self._glab("user")["username"]
+                if not isinstance(username, str) or not username:
+                    raise RuntimeError("missing GitLab username")
+                self._gl_me = username
+            return self._gl_me
+
+    def is_others_mr(self, mr):
+        """True when `mr` is known to be authored by someone else on this repo's forge (fails closed on error)."""
+        if not isinstance(mr, dict):
+            return False
+        author = mr.get("author")
+        if not isinstance(author, str) or not author:
+            return False
+        try:
+            if self.forge == "gitlab":
+                me = self.gitlab_me()
+            elif self.forge == "github":
+                me = self.github_me()
+            else:
+                return False
+        except Exception:  # noqa: BLE001 - fail closed when forge login can't be verified
+            return False
+        return isinstance(me, str) and bool(me) and author != me
 
     def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
@@ -327,7 +359,7 @@ class Repo:
             by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
                                         "--json", fields]).stdout)
         ps += by_branch
-        me = self._github_me() if any(p["state"] == "OPEN" for p in ps) else None
+        me = self.github_me() if any(p["state"] == "OPEN" for p in ps) else None
         # prefetch() leaves out the reviews: they matter only on someone else's open PR, which my approval finishes
         return [view(p["number"]) if "latestReviews" not in p and p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                 else p for p in ps], me
@@ -1214,34 +1246,19 @@ def _tip_in_finished_mrs(repo, path, tip, finished, *, strict_mr=False, allow_sq
     return _pushed_head_safe(repo, tip, finished, contains)
 
 
-REVIEW_REF = re.compile(r"^Review [!#]\d+\b")
-
-
-def _is_detached_review(wt, branch):
-    """True for a detached-HEAD review checkout (never scanned into last.json by greenlight.py)."""
-    if branch:
+def _is_detached_review(wt, branch, repo, mr):
+    """True for a detached-HEAD review checkout whose comment names `mr` (never scanned into last.json by greenlight.py)."""
+    if branch or not isinstance(mr, dict):
         return False
     comment = (wt.get("comment") or "").strip() if isinstance(wt, dict) else ""
-    return bool(REVIEW_REF.match(comment))
-
-
-def _is_others_mr(repo, mr):
-    """True when `mr` is known to be authored by someone else (post-merge steps only apply to your own MRs)."""
-    if not isinstance(mr, dict):
+    m = REVIEW_REF.match(comment)
+    if not m:
         return False
-    author = mr.get("author")
-    if not isinstance(author, str) or not author:
+    expected_prefix = "!" if repo.forge == "gitlab" else "#" if repo.forge == "github" else None
+    if m.group(1) != expected_prefix:
         return False
-    if repo.forge == "gitlab":
-        me_names = {u for u in (ME, greenlight._me()) if u}
-        return bool(me_names) and author not in me_names
-    if repo.forge == "github":
-        try:
-            me = repo._github_me()
-        except Exception:  # noqa: BLE001 - fail closed when GitHub login can't be verified
-            return False
-        return bool(me) and author != me
-    return False
+    iid = mr.get("iid")
+    return _is_int(iid) and int(m.group(2)) == iid
 
 
 def _evaluate_with_mrs(mrs, repo, path, tip, *, branch="", wt=None):
@@ -1250,9 +1267,9 @@ def _evaluate_with_mrs(mrs, repo, path, tip, *, branch="", wt=None):
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
         active = newest if newest["state"] == "open" else open_mrs[0]
         return ("keep", f"MR {active['label']} is open"), None
-    if (newest["state"] == "merged" and not _is_detached_review(wt, branch)
+    if (newest["state"] == "merged" and not _is_detached_review(wt, branch, repo, newest)
             and (left := post_merge_left(path, repo.project, repo.forge, newest))
-            and not _is_others_mr(repo, newest)):
+            and not repo.is_others_mr(newest)):
         return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
@@ -1571,7 +1588,7 @@ def _skip_code(reason):
 
 
 def _actionable_skips(rows):
-    return [r for r in rows if r["verdict"] == "skip" and ", but " in r["reason"]
+    return [r for r in rows if r["verdict"] == "skip" and not _lookup_failed(r) and ", but " in r["reason"]
             and "terminal was active" not in r["reason"] and "background shells" not in r["reason"]]
 
 
@@ -1619,26 +1636,32 @@ def _lookup_failed(r):
 
 
 def _read_skipped_file():
+    """Read cleanup_skipped.json. Returns {} when missing/corrupt; raises OSError on transient read failures."""
     try:
         raw = json.loads(_skipped_path().read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return {}
+    except ValueError:
         return {}
     return raw if isinstance(raw, dict) else {}
 
 
 def _merge_skipped(rows, prev):
     data = {os.path.normpath(r["path"]): _skip_entry(r) for r in _actionable_skips(rows) if r.get("path")}
+    preserved = {}
     for r in rows:
         if _lookup_failed(r) and r.get("path"):
             key = os.path.normpath(r["path"])
             if key in prev and key not in data:
+                preserved[key] = prev[key]
                 data[key] = prev[key]
-    return data
+    return data, preserved
 
 
 def save_skipped(rows):
     """Persist actionable skipped workspaces for dashboard/sidebar display, preserving prior entries on lookup errors."""
-    data = _merge_skipped(rows, _read_skipped_file())
+    prev = _read_skipped_file()
+    data, _ = _merge_skipped(rows, prev)
     _write_skipped_file(data)
     return data
 
@@ -1677,23 +1700,28 @@ def _skip_detail(r):
 
 
 def _open_chief_workspaces():
-    """Workspace names named in the currently open @cleanup outbox question, or empty set."""
+    """Workspace names named in currently open @cleanup outbox question(s), or empty set."""
+    names: set[str] = set()
     for ev in reversed(greenlight.outbox_events()):
         if ev.get("resolve") == CHIEF_KEY:
-            return set()
+            break
         if ev.get("key") == CHIEF_KEY and ("text" in ev or "reopen" in ev):
             ws = ev.get("ws")
-            return {str(w) for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
-    return set()
+            if isinstance(ws, list):
+                names.update(w for w in ws if isinstance(w, str) and w)
+    return names
 
 
-def _has_unresolved_lookup_failure(rows, saved):
+def _has_unresolved_lookup_failure(rows, preserved, *, prev_unreadable=False):
     """True when a previously skipped workspace couldn't be re-checked on this pass due to a lookup error."""
-    if saved:
+    if preserved:
         return True
-    failed_names = {r["name"] for r in rows if _lookup_failed(r) and r.get("name")}
-    if not failed_names:
+    failed = [r for r in rows if _lookup_failed(r)]
+    if not failed:
         return False
+    if prev_unreadable:
+        return True
+    failed_names = {r["name"] for r in failed if r.get("name")}
     return bool(failed_names & _open_chief_workspaces())
 
 
@@ -1701,17 +1729,24 @@ def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
     left = _actionable_skips(rows)
+    prev_unreadable = False
     try:
-        saved = save_skipped(rows)
+        prev = _read_skipped_file()
     except OSError:
-        saved = _merge_skipped(rows, _read_skipped_file())
+        prev, prev_unreadable = {}, True
+    if prev_unreadable:
+        preserved = {}
+    else:
+        data, preserved = _merge_skipped(rows, prev)
+        with contextlib.suppress(OSError):
+            _write_skipped_file(data)
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
                             + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
                             key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
-        elif CHIEF_KEY in greenlight.pinged() and not _has_unresolved_lookup_failure(rows, saved):
+        elif CHIEF_KEY in greenlight.pinged() and not _has_unresolved_lookup_failure(rows, preserved, prev_unreadable=prev_unreadable):
             greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 

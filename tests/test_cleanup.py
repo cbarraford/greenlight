@@ -30,11 +30,12 @@ def _mr(iid, state="merged", branch="b", sha=None, author=None):
 class World:
     """A fake GitLab project plus fake git worktrees. Every git/glab call cleanup.py makes goes through run()."""
 
-    def __init__(self, mrs=(), approvals=None, versions=None, cant=()):
+    def __init__(self, mrs=(), approvals=None, versions=None, cant=(), me=None):
         self.mrs = {m["iid"]: m for m in mrs}
         self.approvals = approvals or {}  # iid -> [username]
         self.versions = versions or {}  # iid -> [head sha], newest first
         self.cant = set(cant)  # iids GitLab won't let me approve
+        self.me = cleanup.ME if me is None else me
         self.trees = {}  # path -> {merge, tip, dirty, unpushed, ancestors}
         self.calls = []
 
@@ -48,14 +49,17 @@ class World:
             return subprocess.CompletedProcess(cmd, rc, out if isinstance(out, str) else json.dumps(out), "")
 
         if cmd[0] == "glab":
-            path = urllib.parse.urlparse(cmd[2])
+            endpoint = cmd[-1]
+            if endpoint == "user":
+                return ok({"username": self.me})
+            path = urllib.parse.urlparse(endpoint)
             parts = path.path.split("/")  # projects, pid, merge_requests[, iid[, approvals|versions]]
             if len(parts) == 3:
                 branch = urllib.parse.parse_qs(path.query)["source_branch"][0]
                 return ok(sorted((m for m in self.mrs.values() if m["source_branch"] == branch), key=lambda m: -m["iid"]))
             iid = int(parts[3])
             if iid not in self.mrs:
-                raise RuntimeError(f"glab api {cmd[2]}: 404 Not Found")
+                raise RuntimeError(f"glab api {endpoint}: 404 Not Found")
             if len(parts) == 4:
                 return ok(self.mrs[iid])
             if parts[4] == "approvals":
@@ -1452,7 +1456,7 @@ def _gh_world(prs, timeline_pages=None, objects=None, commit_pages=None):
         if cmd[0] != "gh":
             return base_run(cmd, cwd=cwd, timeout=timeout, check=check)
         world.calls.append(cmd)
-        if cmd[:3] == ["gh", "api", "user"]:
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"login": "gh-me"}), "")
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = next(p for p in prs if str(p["number"]) == cmd[3])
@@ -2432,22 +2436,28 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
     assert skipped[str(wt1)]["code"] == "local_commits"
     assert "@cleanup" in cleanup.greenlight.pinged()
 
-    # Pass 2a: ws2 hits transient MR lookup failure while ws1 remains actionable -> both preserved
+    # Pass 2a: ws2 hits transient MR lookup failure (including ", but " text) while ws1 remains actionable -> both preserved
     rows_partial = [
         {"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": skip_reason},
-        {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"},
+        {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip",
+         "reason": "MR lookup failed: request succeeded, but response was invalid"},
     ]
     with mock.patch.object(cleanup, "git", return_value=""):
         cleanup.ask_chief(rows_partial)
     skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
     assert set(skipped) == {str(wt1), str(wt2)}
     assert skipped[str(wt2)]["code"] == "dirty"
+    latest_ping = [e for e in cleanup.greenlight.outbox_events() if e.get("key") == "@cleanup" and "text" in e][-1]
+    assert latest_ping["ws"] == ["ws1"]
+    assert "MR lookup failed:" not in latest_ping["text"]
 
-    # Pass 2b: every skipped workspace fails lookup (MR lookup / repo / unexpected error) -> preserved & NOT resolved
+    # Pass 2b: every skipped workspace fails lookup (MR lookup / repo / error / unknown repo) -> preserved & NOT resolved
     for err_reason in (
         "MR lookup failed: API rate limit exceeded",
+        "MR lookup failed: request succeeded, but response was invalid",
         "repo: git fetch failed: offline",
         "error: timeout",
+        "unknown repo",
     ):
         rows_err = [{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": err_reason}]
         cleanup.ask_chief(rows_err)
@@ -2457,22 +2467,72 @@ def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_hom
         assert "@cleanup" in cleanup.greenlight.pinged(), err_reason
         assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events()), err_reason
 
+    # Pass 2c: transient read OSError on cleanup_skipped.json must NOT overwrite the existing file or resolve @cleanup
+    skipped_path = cleanup.greenlight.STATE / "cleanup_skipped.json"
+    before_bytes = skipped_path.read_text()
+    orig_read_text = cleanup.Path.read_text
+
+    def fail_skipped_read(self, *args, **kwargs):
+        if self == skipped_path:
+            raise PermissionError("transient read failure")
+        return orig_read_text(self, *args, **kwargs)
+
+    with mock.patch.object(cleanup.Path, "read_text", fail_skipped_read):
+        with pytest.raises(PermissionError):
+            cleanup.save_skipped([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip",
+                                   "reason": "MR lookup failed: API rate limit exceeded"}])
+        cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip",
+                            "reason": "MR lookup failed: API rate limit exceeded"}])
+    assert skipped_path.read_text() == before_bytes
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+    # Pass 2d: write OSError on cleanup_skipped.json still preserves @cleanup and merges only once
+    with (
+        mock.patch.object(cleanup, "_write_skipped_file", side_effect=OSError("disk full")),
+        mock.patch.object(cleanup, "_merge_skipped", wraps=cleanup._merge_skipped) as spy_merge,
+    ):
+        cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip",
+                            "reason": "MR lookup failed: API rate limit exceeded"}])
+    assert spy_merge.call_count == 1
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
     # Pass 3: once lookup succeeds and workspace is clean/candidate, skipped file clears and @cleanup resolves
     cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "candidate", "reason": "MR !1 merged"}])
     assert json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text()) == {}
     assert "@cleanup" not in cleanup.greenlight.pinged()
     assert any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
 
-    # Pass 4: name-only rows (no path in cleanup_skipped.json) also refuse to resolve @cleanup on lookup error
-    cleanup.ask_chief([{"name": "ws-nopath", "verdict": "skip", "reason": skip_reason}])
+    # Pass 4: name-only rows (no path in cleanup_skipped.json) survive partial lookup failures before recovery
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws-nopath-2", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ])
     assert "@cleanup" in cleanup.greenlight.pinged()
     resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
-    cleanup.ask_chief([{"name": "ws-nopath", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"}])
+    # Pass 4a: ws-nopath-1 stays actionable while ws-nopath-2 fails lookup -> narrower @cleanup ping emitted
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws-nopath-2", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"},
+    ])
+    # Pass 4b: ws-nopath-1 clears while ws-nopath-2 still fails lookup -> must NOT prematurely resolve @cleanup
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "ws-nopath-2", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"},
+    ])
     assert "@cleanup" in cleanup.greenlight.pinged()
     assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before
+    # Pass 4c: once ws-nopath-2 recovers and clears -> @cleanup resolves
+    cleanup.ask_chief([
+        {"name": "ws-nopath-1", "verdict": "candidate", "reason": "MR !1 merged"},
+        {"name": "ws-nopath-2", "verdict": "candidate", "reason": "MR !2 merged"},
+    ])
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before + 1
 
 
-def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home):
+def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home, monkeypatch):
     """Post-merge lifecycle steps apply only to your own MRs, never to someone else's merged MR or
     detached-HEAD review checkouts (which greenlight.py never scans into last.json)."""
     (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
@@ -2491,6 +2551,7 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home)
     gh_world.tree("/w/review-123", tip="h123")
     gh_world.tree("/w/mr-123", tip="h123")
     gh_world.tree("/w/my-deploy", tip="h126", merge="my-deploy")
+    gh_world.tree("/w/review-own-126", tip="h126")
     gh_rp = _gh_repo("acme/gizmos")
 
     assert _evaluate(
@@ -2498,6 +2559,24 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home)
         {"path": "/w/review-123", "branch": "", "comment": "Review #123: teammate fix"},
         gh_rp,
     ) == ("candidate", "MR #123 merged")
+    # Independent _is_detached_review coverage: detached "Review #126" of own merged PR clears post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review #126: self review"},
+        gh_rp,
+    ) == ("candidate", "MR #126 merged")
+    # Stale "Review #123" comment on a detached checkout linked to own newer PR #126 MUST NOT bypass #126's post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review #123: old review", "linkedPR": 126},
+        gh_rp,
+    ) == ("keep", "MR #126 merged, still to do: deploy")
+    # Wrong forge prefix ("!" on GitHub) MUST NOT bypass post-merge
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-own-126", "branch": "", "comment": "Review !126: wrong forge", "linkedPR": 126},
+        gh_rp,
+    ) == ("keep", "MR #126 merged, still to do: deploy")
     assert _evaluate(
         gh_world,
         {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
@@ -2510,13 +2589,14 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home)
         gh_rp,
     ) == ("keep", "MR #126 merged, still to do: deploy")
 
-    # Fail closed on GitHub when `gh api user` fails for a non-detached PR
+    # Fail closed on GitHub when `gh api user` fails for a non-detached PR, while detached matching Review still clears
     gh_err_world = _gh_world(gh_prs)
     gh_err_world.tree("/w/mr-123", tip="h123")
+    gh_err_world.tree("/w/review-123", tip="h123")
     orig_run = gh_err_world.run
 
     def fail_user(cmd, **kw):
-        if cmd[:3] == ["gh", "api", "user"]:
+        if cmd[:2] == ["gh", "api"] and cmd[-1] == "user":
             raise RuntimeError("rate limit")
         return orig_run(cmd, **kw)
 
@@ -2526,22 +2606,40 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home)
         {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
         _gh_repo("acme/gizmos"),
     ) == ("keep", "MR #123 merged, still to do: deploy")
+    assert _evaluate(
+        gh_err_world,
+        {"path": "/w/review-123", "branch": "", "comment": "Review #123: teammate fix"},
+        _gh_repo("acme/gizmos"),
+    ) == ("candidate", "MR #123 merged")
 
-    # GitLab: detached review checkout (comment and link-only) and branch review checkout of someone else's MR
-    gl_world = World([
-        _mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate"),
-        _mr(125, "merged", "my-gl-deploy", sha="h125", author=cleanup.ME),
-    ])
+    # GitLab: per-host `glab api user` identity (even when ME/greenlight._me() differs, e.g. GitHub fallback)
+    monkeypatch.setattr(cleanup, "ME", "gh-only-user")
+    monkeypatch.setattr(cleanup.greenlight, "_me", lambda: "gh-only-user")
+    gl_world = World(
+        [
+            _mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate"),
+            _mr(125, "merged", "my-gl-deploy", sha="h125", author="gl-self"),
+        ],
+        me="gl-self",
+    )
     gl_world.tree("/w/review-gl-124", tip="h124")
     gl_world.tree("/w/mr-124", tip="h124")
     gl_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
+    gl_world.tree("/w/review-gl-125", tip="h125")
     gl_rp = _repo("acme/gizmos")
+    gl_rp.host = "gitlab.internal"
+    gl_rp._forge = "gitlab"
 
     assert _evaluate(
         gl_world,
         {"path": "/w/review-gl-124", "branch": "", "comment": "Review !124: teammate fix"},
         gl_rp,
     ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-125", "branch": "", "comment": "Review !125: self review"},
+        gl_rp,
+    ) == ("candidate", "MR !125 merged")
     assert _evaluate(
         gl_world,
         {"path": "/w/review-gl-124", "branch": None, "linkedGitLabMR": 124},
@@ -2552,9 +2650,27 @@ def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home)
         {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
         gl_rp,
     ) == ("candidate", "MR !124 merged")
-    # Your own merged non-detached MR with unfinished post-merge step IS still kept
+    # Your own merged non-detached MR on self-hosted GitLab IS kept even though ME differs from gl-self
     assert _evaluate(
         gl_world,
         {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"},
         gl_rp,
     ) == ("keep", "MR !125 merged, still to do: deploy")
+    assert ["glab", "api", "--hostname", "gitlab.internal", "user"] in gl_world.calls
+
+    # Fail closed on GitLab when `glab api user` fails for a non-detached MR
+    gl_err_world = World([_mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate")], me="gl-self")
+    gl_err_world.tree("/w/mr-124", tip="h124")
+    orig_gl_run = gl_err_world.run
+
+    def fail_gl_user(cmd, **kw):
+        if cmd[0] == "glab" and cmd[-1] == "user":
+            raise RuntimeError("glab offline")
+        return orig_gl_run(cmd, **kw)
+
+    gl_err_world.run = fail_gl_user
+    assert _evaluate(
+        gl_err_world,
+        {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
+        _repo("acme/gizmos"),
+    ) == ("keep", "MR !124 merged, still to do: deploy")
