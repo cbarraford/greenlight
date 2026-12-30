@@ -294,3 +294,134 @@ def test_a_killed_tryout_leaves_the_test_macs_queue(net, tmp_path, sig):
     ssh_loopback._wait("the run to exit", lambda: subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode != 0)
     ssh_loopback._wait("its tree to go", lambda: not list((alpha.home / "gl-tryout/mirrors").iterdir()))
     assert ahead.exists(), "only its own place goes"
+
+
+def test_full_send_does_not_deadlock_after_peer_outage_when_alias_differs_from_hostname(net):
+    """Unreachable peer refresh must preserve the peer's learned hostname so Full send doesn't mutually deadlock."""
+    alpha, beta = net["alpha"], net["beta"]
+    a, b = workspace(alpha, "near-fix"), workspace(beta, "far-fix")
+    join = ("import fullsend, json, sys; r = json.loads(sys.argv[1]);"
+            "fullsend.set_member(r['path'], r['name'], r['card'], True, wid=r['id'], branch=r['branch']);"
+            "d = fullsend.load(); d['members'][fullsend.norm(r['path'])]['since'] = int(sys.argv[2]);"
+            "fullsend._write(fullsend._state() / 'fullsend.json', d)")
+    alpha.py(join, json.dumps(a), "1000")
+    beta.py(join, json.dumps(b), "2000")
+    # Initial exchange learns alpha-box / beta-box; alpha drives, beta yields.
+    assert hold(beta, b) == "alpha already drives this PR"
+    assert hold(alpha, a) == ""
+
+    # Alpha drops offline; beta refreshes and records unreachable while preserving alpha's learned hostname.
+    alpha.stop()
+    cached = boards(beta, "--refresh")["alpha"]
+    assert cached["err"] == "unreachable" and cached.get("host") == "alpha-box"
+    assert json.loads(beta.script("dash.py", "board", "--all", "--json").stdout)["peer_hosts"] == ["alpha-box"]
+
+    # Alpha returns; even before beta refreshes again, alpha sees itself in beta's peer_hosts and keeps driving.
+    alpha.start()
+    assert hold(alpha, a) == ""
+    assert hold(beta, b) == "alpha already drives this PR"
+
+
+def test_concurrent_boards_send_one_timer_ping(net):
+    """Concurrent peers.py boards --refresh processes emit exactly one @timer:<peer> automation-failed ping."""
+    alpha, beta = net["alpha"], net["beta"]
+    (beta.state / "automations.json").write_text(json.dumps({"orch": {"schedule": "* * * * *", "enabled": True}}))
+    (beta.state / "auto").mkdir(parents=True, exist_ok=True)
+    beat = beta.state / "auto" / "last_tick"
+    beat.touch()
+    old = time.time() - 10800
+    os.utime(beat, (old, old))
+    # Ensure beta reports real tick_age (not capped by short uptime).
+    cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py boards --refresh --json"
+    procs = [
+        subprocess.Popen([str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": cmd},
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL)
+        for _ in range(3)
+    ]
+    for p in procs:
+        out, err = p.communicate(timeout=30)
+        assert p.returncode == 0, err
+        assert json.loads(out)["beta"]["tick_age"] >= 7200
+    outbox = alpha.state / "outbox.jsonl"
+    events = [json.loads(ln) for ln in outbox.read_text().splitlines() if ln.strip()] if outbox.exists() else []
+    timer_pings = [e for e in events if e.get("key") == "@timer:beta" and e.get("kind") == "automation-failed"]
+    assert len(timer_pings) == 1, timer_pings
+
+
+def test_remote_dash_crash_is_reported_as_error_not_old_greenlight(net):
+    """Remote dash.py crashes (rc 1) or missing python3 (rc 127) report err='error', not 'runs an older greenlight'."""
+    alpha, beta = net["alpha"], net["beta"]
+    a = workspace(alpha, "near-fix")
+    alpha.py(
+        "import fullsend, json, sys; r = json.loads(sys.argv[1]);"
+        "fullsend.set_member(r['path'], r['name'], r['card'], True, wid=r['id'], branch=r['branch'])",
+        json.dumps(a),
+    )
+    py_bin = beta.home / ".local/bin/python3"
+    orig_py = py_bin.read_text()
+    try:
+        py_bin.write_text("#!/bin/sh\necho 'Traceback (most recent call last):' >&2\necho 'OSError: disk full' >&2\nexit 1\n")
+        py_bin.chmod(0o755)
+        assert boards(alpha, "--refresh")["beta"]["err"] == "error"
+        lines = alpha.py("import peers; print('\\n'.join(peers.board_lines()))")
+        assert lines == "(beta returned an error: its workspaces aren't listed)"
+        reason = hold(alpha, a)
+        assert "beta returned an error" in reason and "older greenlight" not in reason
+
+        py_bin.write_text("#!/bin/sh\necho 'python3: command not found' >&2\nexit 127\n")
+        py_bin.chmod(0o755)
+        assert boards(alpha, "--refresh")["beta"]["err"] == "error"
+    finally:
+        py_bin.write_text(orig_py)
+        py_bin.chmod(0o755)
+
+
+def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
+    """Mid-command network freeze disconnects peers.run and poke_cleanup via ServerAlive keepalives instead of hanging/leaking."""
+    alpha, beta = net["alpha"], net["beta"]
+    py_bin = beta.home / ".local/bin/python3"
+    orig_py = py_bin.read_text()
+    run_mark = beta.home / "run_started"
+    poke_mark = beta.home / "poke_started"
+    py_bin.write_text(
+        "#!/bin/sh\n"
+        f"case \"$*\" in *cleanup.py*) touch {poke_mark} ;; *) touch {run_mark} ;; esac\n"
+        "sleep 120\n"
+    )
+    py_bin.chmod(0o755)
+    run_cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py run beta -- dash.py board"
+    run_proc = subprocess.Popen(
+        [str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": run_cmd},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home, stdin=subprocess.DEVNULL,
+    )
+    poke_pid = None
+    try:
+        poke_pid = int(alpha.py(
+            "import peers, subprocess\n"
+            "real_popen = subprocess.Popen; pids = []\n"
+            "def track(*a, **kw):\n"
+            "    p = real_popen(*a, **kw); pids.append(p.pid); return p\n"
+            "subprocess.Popen = track; peers.poke_cleanup(); print(pids[0])"
+        ))
+        ssh_loopback._wait("peers.run to start on beta", run_mark.exists, 15)
+        ssh_loopback._wait("poke_cleanup to start on beta", poke_mark.exists, 15)
+        beta.freeze()
+        # Both must disconnect via SSH keepalives well below RUN_TIMEOUT (600s) and never orphan.
+        run_proc.wait(timeout=40)
+        assert run_proc.returncode == 255
+        ssh_loopback._wait(
+            "poke_cleanup ssh to exit",
+            lambda: subprocess.run(["ps", "-p", str(poke_pid)], capture_output=True).returncode != 0,
+            40,
+        )
+    finally:
+        beta.thaw()
+        if run_proc.poll() is None:
+            run_proc.kill()
+            run_proc.wait(5)
+        if poke_pid is not None:
+            with subprocess.Popen(["kill", "-9", str(poke_pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as kp:
+                kp.wait(5)
+        py_bin.write_text(orig_py)
+        py_bin.chmod(0o755)
+

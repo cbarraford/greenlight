@@ -909,3 +909,137 @@ def test_the_board_says_how_long_ago_this_host_ticked(gl_home, monkeypatch):
     assert dash.board_json()["tick_age"] == 40  # it slept, or just started: no tick was missed
     (gl_home / "automations.json").write_text(json.dumps({"a": {"schedule": "* * * * *", "enabled": False}}))
     assert dash.board_json()["tick_age"] is None
+
+
+def test_unreachable_refresh_preserves_learned_host(net, gl_home, tmp_path):
+    """A transient peer outage must not wipe the peer's learned hostname from peers-cache.json."""
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "alpha-host", "peers": ["devbox"], "peer_hosts": [], "full_send_incomplete": False,
+        "rows": [{**ROWS[0], "full_send": ""}],
+    }))
+    peers.boards(refresh=True)
+    assert peers.peer_hosts() == ["alpha-host"]
+    for outcome, expected_err, driver_state in (
+        (subprocess.CompletedProcess(["ssh"], 255, "", "Connection refused"), "unreachable", "unreachable"),
+        (subprocess.TimeoutExpired("ssh", 1), "timeout", "unreachable"),
+        (subprocess.CompletedProcess(["ssh"], 1, "", "Traceback (most recent call last):\nOSError: disk full\n"), "error", "error"),
+    ):
+        side_effect = outcome if isinstance(outcome, BaseException) else None
+        ret = None if side_effect else outcome
+        with mock.patch.object(peers.subprocess, "run", side_effect=side_effect, return_value=ret):
+            got = peers.boards(refresh=True)["buildbox"]
+        assert got["err"] == expected_err
+        assert got.get("host") == "alpha-host"
+        assert "rows" not in got
+        assert peers.peer_hosts() == ["alpha-host"]
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", driver_state)
+    # Once the peer answers with a new hostname, the learned hostname updates.
+    (tmp_path / "board.json").write_text(json.dumps({
+        "host": "alpha-v2", "peers": ["devbox"], "peer_hosts": [], "full_send_incomplete": False,
+        "rows": [{**ROWS[0], "full_send": ""}],
+    }))
+    peers.boards(refresh=True)
+    assert peers.peer_hosts() == ["alpha-v2"]
+
+
+def test_ssh_options_include_server_alive_keepalives(monkeypatch):
+    """peers.SSH must configure ServerAliveInterval/ServerAliveCountMax so frozen peers don't hang or leak."""
+    opts = {}
+    i = 0
+    while i < len(peers.SSH) - 1:
+        if peers.SSH[i] == "-o" and "=" in peers.SSH[i + 1]:
+            k, v = peers.SSH[i + 1].split("=", 1)
+            opts[k] = v
+            i += 2
+        else:
+            i += 1
+    assert "ServerAliveInterval" in opts and "ServerAliveCountMax" in opts
+    interval = int(opts["ServerAliveInterval"])
+    count_max = int(opts["ServerAliveCountMax"])
+    assert 0 < interval <= 15 and 0 < count_max <= 3 and interval * count_max <= 30
+    monkeypatch.setattr(peers, "peers", lambda: ["buildbox"])
+    launched = []
+    monkeypatch.setattr(peers.subprocess, "Popen", lambda cmd, **kw: launched.append(cmd) or mock.Mock())
+    peers.poke_cleanup()
+    assert f"ServerAliveInterval={interval}" in launched[0] and f"ServerAliveCountMax={count_max}" in launched[0]
+
+
+def test_concurrent_boards_never_regresses_cache_or_duplicates_timer_pings(net, gl_home, tmp_path, monkeypatch):
+    """Concurrent boards() calls lock cache updates, never let older fetches overwrite newer ones, and emit one timer ping."""
+    import threading
+    import greenlight
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(greenlight, "STATE", gl_home)
+    # 1. Older fetch must never overwrite a newer cached board or emit stale timer pings.
+    newer_at = time.time() + 10.0
+    older_at = newer_at - 5.0
+    peers._write_cache({"peers": {"buildbox": {
+        "at": newer_at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "newer-step", "full_send": ""}], "tick_age": 10,
+    }}, "told": []})
+    stale_fetch = {
+        "at": older_at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+        "incomplete": False, "rows": [{**ROWS[0], "step": "older-step", "full_send": ""}], "tick_age": 10800,
+    }
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", return_value=stale_fetch):
+        res = peers.boards(refresh=True)
+    assert res["buildbox"]["rows"][0]["step"] == "newer-step"
+    assert peers.read_cache()["peers"]["buildbox"]["rows"][0]["step"] == "newer-step"
+    assert len(greenlight.outbox_events()) == before_events
+
+    # 2. Concurrent overlapping refreshes of a late peer emit exactly one @timer ping.
+    peers._write_cache({"peers": {}, "told": []})
+    barrier = threading.Barrier(3, timeout=10)
+
+    def slow_fetch(peer):
+        at = time.time()
+        barrier.wait()
+        return {"at": at, "host": "buildbox", "peers": ["devbox"], "peer_hosts": [],
+                "incomplete": False, "rows": [], "tick_age": 10800}
+
+    before_events = len(greenlight.outbox_events())
+    with mock.patch.object(peers, "fetch", side_effect=slow_fetch):
+        threads = [threading.Thread(target=peers.boards, kwargs={"refresh": True}) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(15)
+            assert not t.is_alive()
+    new_pings = [e for e in greenlight.outbox_events()[before_events:] if e.get("key") == "@timer:buildbox"]
+    assert len(new_pings) == 1
+
+
+def test_fetch_distinguishes_remote_error_from_old_greenlight(net, gl_home, monkeypatch):
+    """Non-zero remote dash.py crashes / missing script / missing python3 report err='error', not err='old'."""
+    import fullsend
+
+    (gl_home / "config.json").write_text(json.dumps({"peers": ["buildbox"]}))
+    monkeypatch.setattr(peers, "refresh_later", lambda: None)
+    for rc, out, err in (
+        (1, "", "Traceback (most recent call last):\n  File 'dash.py', line 1\nOSError: [Errno 28] No space left on device\n"),
+        (2, "", "python3: can't open file '/srv/gl/.claude/skills/greenlight/scripts/dash.py': [Errno 2] No such file or directory\n"),
+        (127, "", "env: python3: No such file or directory\n"),
+        (1, "", "disk full\n"),
+    ):
+        cp = subprocess.CompletedProcess(["ssh"], rc, out, err)
+        with mock.patch.object(peers.subprocess, "run", return_value=cp):
+            got = peers.boards(refresh=True)["buildbox"]
+        assert got["err"] == "error", (rc, err, got)
+        lines = peers.board_lines()
+        assert lines == ["(buildbox returned an error: its workspaces aren't listed)"]
+        assert peers.driver(URL, 100, refresh=False) == ("buildbox", "error")
+        assert "returned an error" in fullsend.peer_hold_reason("buildbox", "error")
+        assert "older greenlight" not in fullsend.peer_hold_reason("buildbox", "error")
+
+    # Genuine older greenlight CLI usage output still reports err='old'.
+    for rc, out, err in (
+        (2, "usage: dash.py ...\n", ""),
+        (1, "", "dash: live data for the Greenlight left pane.\n    dash.py snapshot\n"),
+    ):
+        cp = subprocess.CompletedProcess(["ssh"], rc, out, err)
+        with mock.patch.object(peers.subprocess, "run", return_value=cp):
+            assert peers.fetch("buildbox")["err"] == "old"
+
