@@ -161,6 +161,7 @@ with tempfile.TemporaryDirectory() as td:
         "import os\nimport re\nimport datetime\nfrom .lifecycle import x\nfrom . import report\nos.path.join('a', 'b')\nos.getenv('X')\n",
         "import importlib as _il\n_il.import_module('json')\n",
         "from concurrent.futures import ThreadPoolExecutor\n",
+        "class Labels:\n    ProcessPoolExecutor = 'process'\nlabel = Labels.ProcessPoolExecutor\n",
     ):
         pure_target.write_text(ok_src, encoding="utf-8")
         assert check_safety.check_pure_core_effects(root) == [], ok_src
@@ -189,6 +190,8 @@ with tempfile.TemporaryDirectory() as td:
         ("import os\nos.lockf(3, os.F_LOCK, 0)\n", "`os.lockf`"),
         ("from concurrent.futures import ProcessPoolExecutor\n", "`ProcessPoolExecutor`"),
         ("from concurrent import futures\nfutures.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
+        ("import concurrent.futures\nconcurrent.futures.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
+        ("import concurrent.futures as cf\ncf.ProcessPoolExecutor()\n", "`ProcessPoolExecutor`"),
         ("import scripts._gl.proc as proc\n", "`_gl.proc`"),
         ("from scripts import some_script\n", "`some_script`"),
     ):
@@ -207,6 +210,7 @@ with tempfile.TemporaryDirectory() as td:
         ("import subprocess\n", "`subprocess`"),
         ("from ..forge import x\n", "`gl_core.forge`"),
         ("from .. import forge\n", "`gl_core.forge`"),
+        ("from ... import some_script\n", "`some_script`"),
     ):
         nested.write_text(bad_src, encoding="utf-8")
         nested_errs = check_safety.check_pure_core_effects(root)
@@ -214,6 +218,16 @@ with tempfile.TemporaryDirectory() as td:
         assert nested_errs[0].startswith("scripts/gl_core/sub/deep.py:"), nested_errs
     nested.write_text("from . import forge\nfrom ..lifecycle import x\n", encoding="utf-8")  # sub's own forge, not gl_core's
     assert check_safety.check_pure_core_effects(root) == []
+    effects = check_safety.EFFECT_MODULES
+    check_safety.EFFECT_MODULES = effects | {"gl_core.sub.io"}  # an effect module may be nested too
+    try:
+        nested.write_text("import gl_core.sub.io.client\n", encoding="utf-8")
+        assert [e.split(": ", 1)[1] for e in check_safety.check_pure_core_effects(root)] == [
+            "pure-core module must not import effect module `gl_core.sub.io`"]
+        nested.write_text("import gl_core.sub.iota\n", encoding="utf-8")
+        assert check_safety.check_pure_core_effects(root) == []
+    finally:
+        check_safety.EFFECT_MODULES = effects
     nested.unlink()
     nested.parent.rmdir()
     effect_target = root / "scripts" / "gl_core" / "forge.py"

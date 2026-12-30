@@ -405,13 +405,14 @@ def _import_from_targets(node: ast.ImportFrom, package: str) -> list[str]:
     if node.level:
         parents = package.split(".")
         base = ".".join([*parents[:len(parents) - node.level + 1], *([base] if base else [])])
-    return [base, *(f"{base}.{a.name}" for a in node.names)]
+    return [base, *(f"{base}.{a.name}".lstrip(".") for a in node.names)]
 
 
-def _pure_core_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
-    """Local names bound to the `os` module, and to `importlib.import_module` / `__import__` (as source text)."""
+def _pure_core_bindings(tree: ast.AST) -> tuple[set[str], set[str], set[str]]:
+    """Local names (as source text) bound to `os`, to `importlib.import_module` / `__import__`, and to `concurrent.futures`."""
     os_names: set[str] = set()
     importers = {"__import__"}
+    futures: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -419,16 +420,20 @@ def _pure_core_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
                     os_names.add(a.asname or "os")
                 elif a.name == "importlib" or (a.name.startswith("importlib.") and not a.asname):
                     importers.add(f"{a.asname or 'importlib'}.import_module")
+                elif a.name == "concurrent.futures":
+                    futures.add(a.asname or a.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "concurrent":
+            futures.update(a.asname or a.name for a in node.names if a.name == "futures")
         elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
             importers.update(a.asname or a.name for a in node.names if a.name == "import_module")
-    return os_names, importers
+    return os_names, importers, futures
 
 
 def _target_problem(module: str, target: str, scripts: set[str]) -> str:
     """Why pure-core `module` may not load the dotted name `target`; '' when it may."""
     parts = target.removeprefix("scripts.").split(".")
     top = parts[0]
-    if parts[-1] == "ProcessPoolExecutor":  # threads are fine: `concurrent.futures` itself stays allowed
+    if target == "concurrent.futures.ProcessPoolExecutor":  # threads are fine: `concurrent.futures` itself stays allowed
         return "must not use `ProcessPoolExecutor`"
     if top in IMPURE_IO_MODULES:
         return f"must not import I/O module `{top}`"
@@ -441,7 +446,7 @@ def _target_problem(module: str, target: str, scripts: set[str]) -> str:
 
 def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tuple[int, str]]:
     """(line, problem) for each effect a pure-core module reaches directly."""
-    os_names, importers = _pure_core_bindings(tree)
+    os_names, importers, futures = _pure_core_bindings(tree)
     errs: set[tuple[int, str]] = set()
     for node in ast.walk(tree):
         targets: list[str] = []
@@ -452,8 +457,8 @@ def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tup
             targets = _import_from_targets(node, module.rpartition(".")[0])
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_names:
             os_attr = node.attr
-        elif isinstance(node, ast.Attribute) and node.attr == "ProcessPoolExecutor":
-            targets = [node.attr]
+        elif isinstance(node, ast.Attribute) and node.attr == "ProcessPoolExecutor" and ast.unparse(node.value) in futures:
+            targets = [f"concurrent.futures.{node.attr}"]
         elif isinstance(node, ast.Call) and ast.unparse(node.func) in importers and node.args:
             arg = node.args[0]
             targets = [arg.value] if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else []
