@@ -401,7 +401,7 @@ def _add_blocked(seen, blocks, down):
 
 def candidates(forges=("gitlab", "github"), hosts=()):
     """-> (open MRs/PRs I wrote, was asked to review, or am blocking, deduped, newest activity first; whether the
-    blocking scan, role config, and every self-hosted server answered). Each MR I'm blocking carries c["block"] = its
+    blocking scan, all roles, and every self-hosted server answered). Each MR I'm blocking carries c["block"] = its
     reason. Only the forges the ADE has repos on are asked, so a GitHub-only setup never needs glab (and vice versa).
     `hosts`: (forge, host) of each self-hosted server."""
     seen: dict = {}
@@ -422,7 +422,8 @@ def candidates(forges=("gitlab", "github"), hosts=()):
     has_gitlab = "gitlab" in forges or any(f == "gitlab" for f, _ in hosts)
     blocks = blocking.blocks() if has_gitlab else {}
     _add_blocked(seen, blocks, down)
-    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), blocks is not None and roles_ok and not down
+    complete = blocks is not None and roles_ok and len(roles) == len(ROLES) and not down
+    return sorted(seen.values(), key=lambda c: c["updated_at"], reverse=True), complete
 
 
 def iso_ts(s):
@@ -621,16 +622,24 @@ def _fork_origin_for(path, project):
     return fo
 
 
-def _branch_covered(c, repo, covered_branch):
+def _branch_covered(c, repo, covered_branch, fo_cache=None):
     if (c["project"], c["source_branch"]) not in covered_branch:
         return False
     if not c.get("fork"):
         return True
-    fo = _fork_origin_for(repo.get("path") if repo else None, c.get("project"))
+    if c.get("role") != "author" or not repo or not repo.get("path"):
+        return False
+    key = (repo["path"], (c.get("project") or "").lower())
+    if fo_cache is not None and key in fo_cache:
+        fo = fo_cache[key]
+    else:
+        fo = _fork_origin_for(repo["path"], c.get("project"))
+        if fo_cache is not None:
+            fo_cache[key] = fo
     return _own_fork(c, fo)
 
 
-def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap):
+def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap, fo_cache=None):
     """Return `(verdict, reason, ok)` for one candidate `c`, appending to `create` when adopted."""
     k = c["key"]
     r_any, repo = repos.get(c["project"]), _repo_for(repos, c)
@@ -638,7 +647,7 @@ def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, cr
         return "skip", "ambiguous: several clones match this project path", True
     if r_any and not repo:
         return "skip", f"ambiguous: {c['project']} in the ADE belongs to another host/forge ({c.get('host') or c['forge']} skipped)", True
-    if k in cur or _branch_covered(c, repo, covered_branch):
+    if k in cur or _branch_covered(c, repo, covered_branch, fo_cache):
         return "skip", "covered: a workspace already has it", True
     if created.get(k, 0) > rows_ts:
         return "skip", "covered: created by an earlier adopt run, not scanned yet", True
@@ -658,7 +667,7 @@ def _evaluate_candidate(c, repos, ambig_low, case_ambig, cur, covered_branch, cr
 # --- the plan --------------------------------------------------------------------------------
 
 def plan(rows=None, rows_ts=None, cap=CAP, now=None):
-    """Decide everything, change nothing. -> {"items", "create", "dismissed", "seen", "pings"}."""
+    """Decide everything, change nothing. -> {"items", "create", "dismissed", "pruned", "seen", "pings"}."""
     now = now or time.time()
     if rows is None:
         rows, rows_ts = current_rows()
@@ -670,6 +679,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
     covered_branch = {(r["project"], r["branch"]) for r in rows}
     repos, items = repo_map(), []
     busy_cache: dict = {}
+    fo_cache: dict = {}
     create: list = []
     preserve_projs = {p for p, r in repos.items() if r.get("ambiguous")}
     ambig_low = {p.lower() for p in preserve_projs}
@@ -693,7 +703,7 @@ def plan(rows=None, rows_ts=None, cap=CAP, now=None):
 
     for c in cands:
         verdict, reason, ok = _evaluate_candidate(
-            c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap)
+            c, repos, ambig_low, case_ambig, cur, covered_branch, created, rows_ts, dismissed, busy_cache, create, cap, fo_cache)
         blocks_ok = blocks_ok and ok
         c.update(verdict=verdict, reason=reason)
         items.append(c)
@@ -896,12 +906,12 @@ def apply(p):
     d_f.parent.mkdir(parents=True, exist_ok=True)
     with (d_f.parent / "adopt.lock").open("a+") as lk:
         fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
-        cleared = {i["key"] for i in p.get("items") or () if i.get("cleared")}
-        pruned = _dict(p.get("pruned"))
-        cur_d = {
-            k: v for k, v in load(d_f, {}).items()
-            if k not in cleared and (k not in pruned or v != pruned[k])
-        }
+        if "pruned" in p:
+            pruned = _dict(p["pruned"])
+            cur_d = {k: v for k, v in load(d_f, {}).items() if k not in pruned or v != pruned[k]}
+        else:
+            cleared = {i["key"] for i in p.get("items") or () if i.get("cleared")}
+            cur_d = {k: v for k, v in load(d_f, {}).items() if k not in cleared}
         save(d_f, p["dismissed"] | cur_d)
     st = load(_state_file(), {})
     created = {k: t for k, t in _dict(st.get("created")).items() if k not in p["seen"]}

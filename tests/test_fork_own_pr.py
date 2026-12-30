@@ -174,14 +174,20 @@ def test_fork_clone_covered_branch_only_matches_own_fork_pr(fork, monkeypatch):
         "fork": True, "head_repo": "stranger/app", "updated_at": "2033-05-18T03:00:00Z", "sha": "b" * 40,
         "web_url": "https://github.com/org/app/pull/43", "_gh_login": "you", "_latest_reviews": [], "_review_requests": [],
     }
+    own_pr2 = dict(own_pr, key="org/app!44", iid=44, title="My second fork PR")
     rows = [{"id": "w-feat", "name": "feat", "project": "org/app", "branch": "feat", "linked_mr": None, "mr": None}]
     monkeypatch.setattr(adopt, "repo_map", lambda: {"org/app": {"id": str(main), "path": str(main), "forge": "github"}})
-    monkeypatch.setattr(adopt, "candidates", lambda *_a: ([dict(own_pr), dict(stranger_pr)], True))
+    monkeypatch.setattr(adopt, "candidates", lambda *_a: ([dict(own_pr), dict(own_pr2), dict(stranger_pr)], True))
     monkeypatch.setattr(adopt, "checked_out", lambda _p: {"feat": str(fork["wt"])})
+    real_fo = ade_common.fork_origin
+    fo_calls = []
+    monkeypatch.setattr(ade_common, "fork_origin", lambda p: (fo_calls.append(p), real_fo(p))[1])
     p = adopt.plan(rows, 1_999_999_940, now=2_000_000_000)
     by = {i["iid"]: (i["verdict"], i["reason"]) for i in p["items"]}
     assert by[42] == ("skip", "covered: a workspace already has it")
+    assert by[44] == ("skip", "covered: a workspace already has it")
     assert by[43][0] == "create" and [c["name"] for c in p["create"]] == ["mr-43"]
+    assert len(fo_calls) == 1, f"expected one cached fork_origin call per repo, got {len(fo_calls)}"
 
 
 def test_own_fork_pr_is_trusted_and_others_are_not(tmp_path, monkeypatch):

@@ -473,8 +473,8 @@ class SessionTrustTests(unittest.TestCase):
             f"#!/bin/sh\nif [ \"$3\" = switch ]; then\n"
             f"  : > '{lock}'\n"
             f"  git -C \"$2\" branch feature-from-fork '{self.sha}'\n"
-            f"  git -C \"$2\" config branch.feature-from-fork.description partial\n"
-            f"  exit 1\nfi\n"
+            f"  exec git -C \"$2\" config branch.feature-from-fork.description partial\n"
+            f"fi\n"
             f"exec '{self.fake_wt}' \"$@\"\n"
         )
         locking_wt.chmod(0o755)

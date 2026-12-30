@@ -1551,32 +1551,83 @@ def test_fork_pr_not_skipped_as_covered_branch(gl_home, tmp_path):
 
 
 def test_apply_prunes_closed_dismissed_and_preserves_concurrent(gl_home):
-    """apply() drops closed MRs pruned by plan() instead of resurrecting them, while keeping concurrent dismissals."""
+    """apply() drops closed and cleared tombstones via CAS while preserving concurrent additions and updates."""
     adopt.save(
         adopt.DISMISSED,
         {
-            "acme/widgets!5": {"ts": NOW - 3600, "why": "manual"},  # closed since
-            "acme/widgets!6": {"ts": NOW - 3600, "why": "manual"},  # still open
-            "acme/widgets!7": {"ts": NOW - 3600, "why": "manual"},  # closed, but concurrently re-dismissed
+            "acme/widgets!5": {"ts": NOW - 3600, "why": "manual"},   # closed since
+            "acme/widgets!6": {"ts": NOW - 3600, "why": "manual"},   # still open, concurrently updated
+            "acme/widgets!7": {"ts": NOW - 3600, "why": "manual"},   # closed, concurrently re-dismissed
+            "acme/widgets!8": {"ts": NOW - 3600, "why": "manual"},   # review re-requested (cleared), untouched on disk
+            "acme/widgets!9": {"ts": NOW - 3600, "why": "manual"},   # review re-requested (cleared), concurrently re-dismissed
+            "acme/widgets!10": {"ts": NOW - 3600, "why": "manual"},  # still open, untouched on disk
         },
     )
-    p, _ = _run_plan([_mr(6, updated="2033-05-18T02:00:00Z")], [])
-    assert set(p["dismissed"]) == {"acme/widgets!6"}
+    p, _ = _run_plan(
+        [_mr(6, updated="2033-05-18T02:00:00Z"), _mr(10, updated="2033-05-18T02:00:00Z")],
+        [
+            _mr(8, author="peer", updated="2033-05-18T03:00:00Z"),
+            _mr(9, author="peer", updated="2033-05-18T03:00:00Z"),
+        ],
+        reviewers={8: "unreviewed", 9: "unreviewed"},
+    )
+    assert set(p["dismissed"]) == {"acme/widgets!6", "acme/widgets!10"}
+    assert set(p["pruned"]) == {"acme/widgets!5", "acme/widgets!7", "acme/widgets!8", "acme/widgets!9"}
+    assert {i["key"] for i in p["items"] if i.get("cleared")} == {"acme/widgets!8", "acme/widgets!9"}
 
-    # Simulate concurrent `adopt.py dismiss` adding !99 and updating !7 between plan() and apply()
+    # Simulate concurrent `adopt.py dismiss` adding !99 and updating !6 (open), !7 (closed), and !9 (cleared)
     on_disk = json.loads(adopt.DISMISSED.read_text())
     on_disk["acme/widgets!99"] = {"ts": NOW + 5, "why": "ignored"}
+    on_disk["acme/widgets!6"] = {"ts": NOW + 5, "why": "ignored"}
     on_disk["acme/widgets!7"] = {"ts": NOW + 5, "why": "ignored"}
+    on_disk["acme/widgets!9"] = {"ts": NOW + 5, "why": "ignored"}
     adopt.save(adopt.DISMISSED, on_disk)
 
-    adopt.apply(p)
+    with mock.patch.object(adopt, "create", return_value={"path": "/w/created", "branch": "mr-8"}):
+        adopt.apply(p)
     after = json.loads(adopt.DISMISSED.read_text())
     assert "acme/widgets!5" not in after, f"closed MR !5 was resurrected: {after}"
-    assert after["acme/widgets!6"] == {"ts": NOW - 3600, "why": "manual"}
-    assert after["acme/widgets!99"] == {"ts": NOW + 5, "why": "ignored"}
+    assert "acme/widgets!8" not in after, f"cleared MR !8 was not removed: {after}"
+    assert after["acme/widgets!6"] == {"ts": NOW + 5, "why": "ignored"}
     assert after["acme/widgets!7"] == {"ts": NOW + 5, "why": "ignored"}
+    assert after["acme/widgets!9"] == {"ts": NOW + 5, "why": "ignored"}
+    assert after["acme/widgets!10"] == {"ts": NOW - 3600, "why": "manual"}
+    assert after["acme/widgets!99"] == {"ts": NOW + 5, "why": "ignored"}
 
     # Closed-then-reopened !5 is no longer tombstoned and gets adopted on the next tick
-    p2, _ = _run_plan([_mr(5), _mr(6, updated="2033-05-18T02:00:00Z")], [])
+    p2, _ = _run_plan([_mr(5), _mr(10, updated="2033-05-18T02:00:00Z")], [])
     assert _verdicts(p2)["5"] == ("create", "author MR with no workspace")
-    assert _verdicts(p2)["6"] == ("skip", "tombstoned")
+    assert _verdicts(p2)["10"] == ("skip", "tombstoned")
+
+    # Legacy/synthetic plan dicts without "pruned" still honor cleared items
+    adopt.save(adopt.DISMISSED, {"acme/widgets!11": {"ts": NOW, "why": "manual"}})
+    adopt.apply({"items": [{"key": "acme/widgets!11", "cleared": True}], "create": [], "dismissed": {}, "seen": {}, "pings": []})
+    assert json.loads(adopt.DISMISSED.read_text()) == {}
+
+
+def test_partial_roles_preserves_dismissed_on_apply(gl_home, monkeypatch):
+    """Excluding a role via adopt.roles must not prune dismissed entries for still-open MRs in that role."""
+    adopt.save(
+        adopt.DISMISSED,
+        {
+            "acme/widgets!20": {"ts": NOW - 3600, "why": "manual"},  # open review MR
+            "acme/widgets!21": {"ts": NOW - 3600, "why": "manual"},  # closed MR
+        },
+    )
+    review_mr = _mr(20, author="peer", updated="2033-05-18T02:00:00Z")
+
+    for partial in (["author"], ["reviewer"], None):
+        monkeypatch.setitem(greenlight.CONFIG, "adopt", {"roles": partial})
+        p, _ = _run_plan([], [review_mr])
+        assert p["pruned"] == {}, (partial, p["pruned"])
+        adopt.apply(p)
+        on_disk = json.loads(adopt.DISMISSED.read_text())
+        assert set(on_disk) == {"acme/widgets!20", "acme/widgets!21"}, (partial, on_disk)
+
+    # Restoring both roles keeps open !20 tombstoned (not recreated) and prunes closed !21
+    monkeypatch.setitem(greenlight.CONFIG, "adopt", {})
+    p_full, _ = _run_plan([], [review_mr])
+    assert _verdicts(p_full) == {"20": ("skip", "tombstoned")}
+    assert set(p_full["pruned"]) == {"acme/widgets!21"}
+    adopt.apply(p_full)
+    assert set(json.loads(adopt.DISMISSED.read_text())) == {"acme/widgets!20"}
