@@ -463,3 +463,28 @@ assert greenlight._list_one_project(("gitlab", "octo/app"))[1] == {("octo/app", 
 p = workspace("feature", track="develop")
 assert greenlight.lookup_branch(row("feature", p)) == ("feature", False)
 assert scanner({("octo/app", "develop"): 50}).find_mr(row("feature", p)) is None
+
+# 17. Stacked branch cut from origin/parent-feat (git autoSetupMerge sets branch.<child>.merge=refs/heads/parent-feat):
+# pushed under its own name without -u -> looked up by its own name, prefers its own open PR, never adopts parent's PR,
+# and isn't marked branch_gone when only origin/parent-feat is deleted.
+parent_p = workspace("parent-feat")
+git(parent_p, "push", "-q", "-u", "origin", "parent-feat")
+child_p = f"{T}/child-feat"
+git(main, "worktree", "add", "-q", "-b", "child-feat", child_p, "origin/parent-feat")
+commit(child_p, "child work")
+git(child_p, "push", "-q", "origin", "child-feat")  # no -u: still tracks refs/heads/parent-feat
+assert greenlight.lookup_branch(row("child-feat", child_p)) == ("child-feat", True)
+PRS.update({400: ("opened", git(parent_p, "rev-parse", "HEAD")), 500: ("opened", git(child_p, "rev-parse", "HEAD"))})
+assert scanner({("octo/app", "parent-feat"): 400, ("octo/app", "child-feat"): 500}).find_mr(row("child-feat", child_p))["iid"] == 500
+PRS.update({"parent-feat": 400, 400: ("merged", git(parent_p, "rev-parse", "HEAD"))})
+assert scanner().find_mr(row("child-feat", child_p)) is None
+git(main, "push", "-q", "origin", ":parent-feat")
+git(main, "fetch", "-q", "--prune", "origin")
+assert greenlight.upstream_gone(row("child-feat", child_p)) is False
+
+# A branch cut from a different non-base branch AFTER that branch's PR ended isn't matched to that old PR.
+after_p = workspace("cut-after", commits=0, track="parent-feat")
+EXTRA[400] = {"merged_at": "2024-01-02T03:04:05Z"}
+assert greenlight.born_after(after_p, "cut-after", "2024-01-02T03:04:05Z", "main") is True
+assert scanner().find_mr(row("cut-after", after_p)) is None
+
