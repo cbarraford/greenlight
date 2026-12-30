@@ -236,7 +236,6 @@ final class MenuBarCoordinator: NSObject, NSPopoverDelegate {
             } else {
                 app.greenlight.openPage(name)
             }
-        case .later: break
         case .quit: NSApp.terminate(nil)
         }
     }

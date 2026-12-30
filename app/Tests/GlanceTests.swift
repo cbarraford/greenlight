@@ -119,7 +119,7 @@ func runGlanceOfflineUnitTests(check: (String, Bool) -> Void) {
           && rFree.action != GlanceAction.inbox(qGeneral.id))
     check("glance actions: keepsGlanceOpen matches quiet, answer and retry alone",
           GlanceAction.quiet.keepsGlanceOpen && GlanceAction.answer(qShort.id, "Yes").keepsGlanceOpen
-          && GlanceAction.retry.keepsGlanceOpen && !GlanceAction.later.keepsGlanceOpen
+          && GlanceAction.retry.keepsGlanceOpen
           && !GlanceAction.inbox(qFree.id).keepsGlanceOpen && !GlanceAction.open("ws-1").keepsGlanceOpen)
     let attBlocked = glanceAttentionLine(counts: GlanceCounts(blocked: 1))
     let attNeeds = glanceAttentionLine(counts: GlanceCounts(needs: 2))
