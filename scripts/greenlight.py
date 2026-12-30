@@ -1285,6 +1285,10 @@ def mr_state(forge, project, iid):
     return _forge.mr_state(forge, project, iid, gl=_SELF)
 
 
+def branch_mr_state(forge, project, branch):
+    return _forge.branch_mr_state(forge, project, branch, gl=_SELF)
+
+
 def branch_exists(forge, project, branch):
     return _forge.branch_exists(forge, project, branch, gl=_SELF)
 
@@ -1322,6 +1326,99 @@ def cascade_of(r, mr, ctx):
     if got or children or ctx["graph"].get(k):
         r["stack"] = {"depth": ctx["depth"].get(k), "parent": mr.get("_base_mr") and ref(forge, mr["_base_mr"]),
                       "children": children, "phase": got and got["phase"]}
+
+
+def _live_retarget_target(forge, proj, default, hit, edge):
+    """Resolve a retarget cascade's destination branch live via stacks.resolve_target(); fail closed on forge error."""
+    start = hit.get("target") or (edge or {}).get("parent_target") or default
+    memo: dict[str, dict | None] = {}
+    failed = False
+
+    def fetch(branch):
+        nonlocal failed
+        if branch not in memo:
+            memo[branch] = branch_mr_state(forge, proj, branch)
+            if memo[branch] is None:
+                failed = True
+        return memo[branch]
+
+    def is_open(branch):
+        res = fetch(branch)
+        return bool(res and res.get("state") == "opened")
+
+    target = _mod("stacks").resolve_target(start, default, is_open, fetch)
+    return None if failed else target
+
+
+def _live_stranded(r, live, iid, default, base, edge, scanned, lookup):
+    """Verify a stranded (retarget/orphan) or open-parent stack edge against live forge state."""
+    known = bool(edge and edge.get("parent_branch") == base)
+    c = (edge or {}).get("cascade") or scanned or {}
+    mr_row = r.get("mr") or {}
+    forge, proj = r["forge"], r["project"]
+    if known:
+        parent = edge.get("parent")
+    elif c.get("parent") and c.get("sha") is None and base != c.get("target") and base == mr_row.get("target_branch"):
+        if branch_exists(forge, proj, base) is not False:
+            return None
+        parent = c["parent"]
+    else:
+        return None
+    hit = lookup(parent) if parent and parent != iid else None
+    if known and hit and hit.get("state") == "opened":
+        live["_base_mr"] = parent
+        return None
+    if not hit or hit.get("state") not in ("merged", "closed"):
+        return None
+    target = _live_retarget_target(forge, proj, default, hit, edge) if hit["state"] == "merged" else default
+    if target is None:
+        return None
+    got, _ = _mod("stacks").stranded(live, edge, parent, hit, target)
+    if got:
+        got["branch_alive"] = known and branch_exists(forge, proj, base) is not False
+    return got
+
+
+def live_cascade(r, live):
+    """Re-verify stack cascade state for a single live MR before evaluate() (e.g. orchestrate.current_mr_state).
+    Read-only: never writes stacks.json, and re-verifies every phase against `live` and live forge state."""
+    live.pop("_cascade", None)
+    live.pop("_base_mr", None)
+    if live.get("state") != "opened" or (live.get("author") or {}).get("username") != _me():
+        return None
+    mr_row = r.get("mr") or {}
+    iid = live.get("iid") or mr_row.get("iid")
+    if not iid:
+        return None
+    forge, proj = r["forge"], r["project"]
+    stacks_mod = _mod("stacks")
+    k = stacks_mod.key(forge, proj, iid)
+    edges = stacks_mod.load()["edges"]
+    edge = edges.get(k)
+    scanned = mr_row.get("cascade")
+    scanned = scanned if isinstance(scanned, dict) else None
+    if not edge and not scanned:
+        return None
+    lookup = lambda n: mr_state(forge, proj, n)
+    default, base = live.get("_default_branch"), live.get("target_branch")
+    if scanned and scanned.get("phase") == "cycle":
+        got = stacks_mod.verify_cycle(k, base, default, edges, scanned.get("members"), lookup)
+    else:
+        phase_edge = edge
+        if not phase_edge and scanned and scanned.get("phase") == "rebase":
+            parent = scanned.get("parent")
+            if parent and parent != iid and (lookup(parent) or {}).get("state") == "merged":
+                phase_edge = {"cascade": scanned}
+        got, change = stacks_mod.phase(live, phase_edge, None, lookup)
+        if got is None and change is False and default and base and base != default:
+            got = _live_stranded(r, live, iid, default, base, edge, scanned, lookup)
+    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(
+        live, _lifecycle.mr_merge_method(repo_merge_method(proj), live),
+    ):
+        got = None
+    if got:
+        live["_cascade"] = got
+    return got
 
 
 def stack_step(ws, mr):
@@ -2997,7 +3094,7 @@ _ROW_TYPES: dict[str, dict[str, Any]] = {
         | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
-    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str), "blocked_by": list},
+    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str), "blocked_by": list, "cascade": dict},
     "agent": {"state": str},
 }
 _SCAN_TYPES: dict[str, Any] = {"rows": list, "row_patches": list, "dashboard_merges": list, "scan_id": str, "scan_clock_id": str,
@@ -3463,6 +3560,7 @@ def mr_summary(r, mr):
         "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
         "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
         **({"blocked_by": known} if (known := [[p, i] for p, i in mr.get("_blocked_by_refs") or () if p]) else {}),
+        **({"cascade": dict(mr["_cascade"])} if mr.get("_cascade") else {}),
         "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
