@@ -1389,6 +1389,7 @@ def stock_agents(gl_home, monkeypatch):
     """Real executable lookup and local sign-in files, independent of this host."""
     monkeypatch.setenv("HOME", str(gl_home))
     monkeypatch.setenv("CODEX_HOME", str(gl_home / ".codex"))
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     for name in greenlight.DEFAULT_AGENTS:
@@ -1498,7 +1499,7 @@ def test_excluded_author_and_broken_auth_probe(stock_agents, monkeypatch):
 
 
 def test_local_login_status_and_blank_environment(stock_agents, monkeypatch):
-    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+    for key in ("CODEX_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         monkeypatch.setenv(key, "   ")
     (stock_agents / "claude").write_text("""#!/bin/sh
 echo '{"loggedIn":false}'

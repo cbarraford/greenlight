@@ -420,7 +420,8 @@ def interactive_flags(name, cwd=None, model=None, effort=None, trust_cwd=None):
 
 def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None):
     """The command line that starts `name` in a terminal (in cwd) with a first prompt (opencode's positional is a project dir;
-    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt).
+    gemini's positional runs headless when stdin isn't a TTY, and agy takes -i/--prompt-interactive for an initial prompt;
+    attached =form keeps a dash-prefixed prompt from being parsed as an option).
     It carries the same permission args as a headless run, and trust(name, cwd, trusted=trust_cwd). model (a routed one,
     e.g. config `routing`) wins over harnesses.<name>.model; it must look like a model id, never a flag."""
     name = canonical(name)
@@ -428,9 +429,9 @@ def interactive(name, prompt, cwd=None, model=None, effort=None, trust_cwd=None)
     base = [binary(name), *flags]
     if not prompt:
         return base
-    flag = {"opencode": ["--prompt"], "gemini": ["-i"], "agy": ["-i"]}.get(name)
+    flag = {"opencode": "--prompt", "gemini": "--prompt-interactive", "agy": "--prompt-interactive"}.get(name)
     if flag:
-        return [*base, *flag, prompt]
+        return [*base, f"{flag}={prompt}"]
     return [*base, "--", prompt]
 
 
@@ -632,7 +633,7 @@ def unavailable(name: str, sub: str = "default") -> str | None:
     if name == "claude":
         if not (claude_enterprise_auth() or _probe_login(name, env)):
             return "auth"
-    elif name == "codex" and not os.environ.get("OPENAI_API_KEY", "").strip():
+    elif name == "codex" and not os.environ.get("CODEX_API_KEY", "").strip():
         # A subscription at the CLI's own default directory runs with CODEX_HOME unset (subscriptions.child_env): ~/.codex.
         home = (os.environ if env is None else env).get("CODEX_HOME")
         auth = _credentials(Path(home or Path.home() / ".codex") / "auth.json")

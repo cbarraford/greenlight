@@ -143,6 +143,7 @@ def test_is_harness_ready_checks_install_cap_and_auth(monkeypatch, tmp_path, gl_
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     assert harness.unavailable("codex") == "auth"
     for invalid in ("{", "{}", "null", '{"tokens":"invalid"}', '{"tokens":{"access_token":"","refresh_token":null}}'):
@@ -155,7 +156,7 @@ def test_is_harness_ready_checks_install_cap_and_auth(monkeypatch, tmp_path, gl_
 
 def test_review_uses_an_uncapped_model_on_the_same_harness(synthetic_controls, monkeypatch, gl_home):
     monkeypatch.setattr(harness, "installed", lambda eng: eng in ("codex", "claude"))
-    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    monkeypatch.setenv("CODEX_API_KEY", "fixture")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture")
     monkeypatch.setitem(harness.CONFIG, "harnesses", {"claude": {"model": "opus"}})
     harness.record_limit("claude", "You have exhausted your daily quota on this model.", model="opus")
