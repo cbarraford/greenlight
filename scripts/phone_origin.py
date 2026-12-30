@@ -78,6 +78,8 @@ _TILDE = re.compile(rf"({QUOTED.pattern})|(^|[ \t;|&])~/")
 GREP_BARE = re.compile(r"-[ivnclLoHhrwxEFqsa]+|-[ABCm]\d+|--(?:in|ex)clude(?:-dir)?=.*|--(?:ignore-case|line-number|recursive|word-regexp|fixed-strings)")  # none takes a file
 _GREP_LINKS = re.compile(r"--de|--di|-[^-]*[RSd]")
 _GREP_RECURSIVE = re.compile(r"--rec|-[^-]*r")
+_GREP_FILE_FLAG = re.compile(r"-[^-e]*f|--(?:fil|exclude-f)")
+_DU_FILE_FLAG = re.compile(r"-[^-]*X|--exclude-f")
 _FILE_LIST_FLAG = re.compile(r"--files(?:0|-from)")
 _FILE_LIST_PREFIXES = {
     "sort": ("--fil", "--files0-from"),  # --fi is ambiguous with --field-separator
@@ -281,23 +283,52 @@ def _plain_segments(text: str) -> tuple[list[tuple[list[str], bool]], list[str]]
     return chief_perms._segments_with_ops(norm)
 
 
+def _split_plain_args(head: str, rest: list[str]) -> tuple[list[str], list[str]]:
+    """Split argv after the command into option flags (before `--`) and positional arguments (including anything after `--`)."""
+    if "--" in rest:
+        i = rest.index("--")
+        before, after = rest[:i], rest[i + 1:]
+    else:
+        before, after = rest, []
+    if head in GREPS:  # "-A 3" is "-A3" (only before `--`)
+        before = [a + nxt if re.fullmatch("-[ABCm]", a) and nxt.isdecimal() else a
+                  for prev, a, nxt in zip(["", *before], before, [*before[1:], ""], strict=False)
+                  if not (a.isdecimal() and re.fullmatch("-[ABCm]", prev))]
+    flags = [a for a in before if a.startswith("-") and a != "-"]
+    files = [a for a in before if a not in flags and a != "-"] + [a for a in after if a != "-"]
+    return flags, files
+
+
+def _flag_has_secret(head: str, flags: list[str], cwd: str, limits: _WalkLimits | None) -> bool:
+    """Whether any flag carries a path traversal, overlong cluster, or attached/inline secret path."""
+    for a in flags:
+        if "/" in a or ".." in a:
+            return True
+        paths = _word_paths(a)
+        if paths is None:
+            return True
+        for p in paths:
+            real = os.path.realpath(os.path.join(cwd, p))
+            if secret(real) or head not in ("ls", "du", "stat") and _has_secret(real, limits=limits):
+                return True
+    return False
+
+
 def _plain_ok(argv: list[str], cwd: str, *, perms: dict[str, list[str]] | None = None,
               limits: _WalkLimits | None = None) -> bool:
     """A command that only prints. The files it names must be ones Chief may read."""
     head, rest = argv[0], argv[1:]
     if head in NO_FILES:
         return True
-    if head in GREPS:  # "-A 3" is "-A3"
-        rest = [a + after if re.fullmatch("-[ABCm]", a) and after.isdecimal() else a for before, a, after in zip(["", *rest], rest, [*rest[1:], ""], strict=False)
-                if not (a.isdecimal() and re.fullmatch("-[ABCm]", before))]
-    flags = [a for a in rest if a.startswith("-") and a != "-"]
+    flags, files = _split_plain_args(head, rest)
     if any(_is_file_list_flag(head, a) for a in flags):
         return False
-    if head not in ("cut", "column") and any("/" in a or ".." in a for a in flags):  # grep -f/a/file, wc --files0-from=/a/file
+    if head == "du" and any(_DU_FILE_FLAG.match(a) for a in flags):
         return False
-    files = [a for a in rest if a not in flags and a != "-"]
+    if head not in ("cut", "column") and _flag_has_secret(head, flags, cwd, limits):
+        return False
     if head in GREPS:
-        if any(_GREP_LINKS.match(a) for a in flags):  # follows links out of the folder it searches
+        if any(_GREP_LINKS.match(a) or _GREP_FILE_FLAG.match(a) for a in flags):  # follows links or reads patterns from a file
             return False
         bare = all(GREP_BARE.fullmatch(a) for a in flags)
         recursive = any(_GREP_RECURSIVE.match(a) for a in flags)

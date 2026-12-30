@@ -125,3 +125,54 @@ def test_reading_a_pane_and_the_usage_need_no_approval(home, monkeypatch, tmp_pa
     monkeypatch.setattr(cp, "SCRIPTS", os.path.realpath(unsafe))
     monkeypatch.setattr(cp, "window_only", lambda: None)
     assert not any("greenlight.py" in r for r in cp.profile([])["permissions"]["allow"])
+
+
+def test_codex_and_agy_chief_args_deny_all_secret_rules(home, tmp_path, monkeypatch):
+    from _gl import harnesses_gen
+
+    (home / "diag").mkdir()
+    (home / "diag" / "salt").write_text("salt-secret")
+    for name in ("api.token", "live.key", "push.p8"):
+        (home / name).write_text("top-secret")
+    # secrets/ and webhooks/ intentionally do NOT exist yet
+    inside = tmp_path / "inside"
+    outside = tmp_path / "outside"
+    inside.mkdir()
+    outside.mkdir()
+    (home / "last.json").write_text(json.dumps({"rows": [{"path": str(inside)}, {"path": str(outside)}]}))
+    monkeypatch.setenv("GREENLIGHT_ONLY", json.dumps([str(inside)]))
+
+    prof = cp.profile()
+    secret_paths = (
+        f"{home}/diag/salt",
+        f"{home}/salt",
+        f"{home}/**/salt",
+        f"{home}/secrets",
+        f"{home}/webhooks",
+        f"{home}/*.token",
+        f"{home}/**/*.token",
+        f"{home}/*.key",
+        f"{home}/**/*.key",
+        f"{home}/*.p8",
+        f"{home}/**/*.p8",
+    )
+
+    codex_flags = cp.chief_args("codex", prof)
+    fs_flag = next(f for f in codex_flags if f.startswith("permissions.chief.filesystem="))
+    assert f'"{home}"="read"' in fs_flag
+    for pat in secret_paths:
+        assert f'"{pat}"="none"' in fs_flag, f"Codex missing deny for {pat}: {fs_flag}"
+
+    agy_flags = cp.chief_args("agy", prof)
+    agy_policy = json.loads(agy_flags[agy_flags.index("--settings") + 1])
+    agy_deny = set(agy_policy["permissions"]["deny"])
+    write_tools = ("write_file", "edit_file", "write_to_file", "replace_file_content",
+                   "multi_replace_file_content", "sed_file", "notebook_edit")
+    read_tools = ("read_file", "view_file", "grep_search", "list_dir", "find_by_name")
+    assert set(write_tools) <= set(harnesses_gen.AGY_TOOLS)
+    assert set(read_tools) <= set(harnesses_gen.AGY_TOOLS)
+    for tool in write_tools:
+        assert f"{tool}(*)" in agy_deny, f"agy missing write deny {tool}(*)"
+    for tool in read_tools:
+        for pat in (*secret_paths, f"{home}/secrets/**", f"{home}/webhooks/**", str(outside), f"{outside}/**"):
+            assert f"{tool}({pat})" in agy_deny, f"agy missing read deny {tool}({pat})"

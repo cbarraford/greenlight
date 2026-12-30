@@ -570,3 +570,42 @@ def test_the_hook_is_only_in_a_phone_turn(phone, monkeypatch):
     assert chief_perms.profile(["/w"])["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
     monkeypatch.delenv(phone_origin.ENV)
     assert "hooks" not in chief_perms.profile(["/w"])
+
+
+def test_grep_file_flags_and_double_dash_secrets_never_auto_allowed(phone):
+    (phone / "diag").mkdir()
+    (phone / "diag" / "salt").write_text("salt-secret")
+    for name in ("live.key", "apns.p8", "api.token", "-hidden.key"):
+        (phone / name).write_text("top-secret")
+    ask = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask"}}
+    allow = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+    cwd = str(phone)
+
+    for cmd in (
+        "gh pr list | grep -flive.key",
+        "gh pr list | grep --file=api.token",
+        "gh pr list | grep --fil=api.token",
+        "gh pr list | grep -f diag/salt",
+        "gh pr list | grep -iflive.key",
+        "gh pr list | egrep -flive.key",
+        "gh pr list | fgrep --file=apns.p8",
+        "gh pr list && echo SECRET | grep -F -fapns.p8",
+        "gh pr list | grep --exclude-from=live.key x",
+        "gh pr list && du -Xlive.key .",
+        "gh pr list && cat -- -hidden.key",
+    ):
+        assert phone_origin.may_tell(cmd, cwd), cmd
+        assert not phone_origin.free(cmd, cwd), cmd
+        assert phone_origin.held_command(cmd) == phone_origin.WHY, cmd
+        assert chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) == ask, cmd
+
+    # File-reading grep flags remain blocked even outside GREENLIGHT_HOME
+    for cmd in ("gh pr list | grep -fpasswd", "gh pr list | grep --file=passwd", "gh pr list | grep -f passwd"):
+        assert not phone_origin.free(cmd, "/etc"), cmd
+        assert phone_origin.held_command(cmd) == phone_origin.WHY, cmd
+
+    # Plain non-file grep flags remain auto-allowed
+    for cmd in ("gh pr list | grep -F foo", "gh pr list | grep --fixed-strings foo"):
+        assert phone_origin.free(cmd, cwd), cmd
+        assert phone_origin.held_command(cmd) is None, cmd
+        assert chief_perms.hook({"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": cwd}) == allow, cmd
