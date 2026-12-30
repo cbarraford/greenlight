@@ -492,6 +492,31 @@ def test_a_bigger_mac_can_take_more_jobs_at_once(isolated_env, tmp_path, monkeyp
     assert ["--max-slots 1" in runs[0], "--max-slots 2" in runs[1], len(runs)] == [True, True, 2]
 
 
+def test_a_macs_heavy_slots_and_longer_queue_reach_its_run(isolated_env, tmp_path, monkeypatch):
+    """`heavy_slots` goes only to the Mac it names, and the wait covers an iPhone suite the checkout gave more time."""
+    _, _, tryout, *_ = isolated_env
+    cfg = {"max_slots": 1, "host_slots": {"spare": 3}, "heavy_slots": {"spare": 2}, "remote_root": str(tmp_path), "gate_secs": {"test-ios": 11100}}
+    sent: list[tuple[str, int]] = []
+
+    def ssh(_host, cmd, *_a, **kw):
+        if "_exec-local" in cmd:
+            sent.append((cmd, kw["timeout"]))
+        return subprocess.CompletedProcess([], 1, b"", b"")
+
+    with mock.patch.object(tryout, "sync_to_remote", return_value={"ok": True, "remote_path": "/r"}), \
+            mock.patch.object(tryout, "_ssh_run", side_effect=ssh), mock.patch.object(tryout, "_pull_dir_tar", return_value=False):
+        for host in ("mini", "spare"):
+            tryout._run_remote_tryout(host, tmp_path, tmp_path / "out", ["typecheck"], "swift", str(tmp_path), cfg, False, False)
+    assert ["GREENLIGHT_TRYOUT_HEAVY_SLOTS=2" in cmd for cmd, _ in sent] == [False, True]
+    assert "GREENLIGHT_TRYOUT_HEAVY_SLOTS" not in sent[0][0]
+    assert ["--max-slots 1" in sent[0][0], "--max-slots 3" in sent[1][0]] == [True, True], "a Mac can have both limits"
+    assert [secs for _, secs in sent] == [1200 + 11100 + 300] * 2
+    monkeypatch.setenv("GREENLIGHT_TRYOUT_HEAVY_SLOTS", "2")
+    with mock.patch.object(tryout, "exec_local", return_value={"ok": True}) as execute:
+        tryout.main(["_exec-local", "--cwd", str(tmp_path), "--slot-dir", str(tmp_path), "--out", str(tmp_path)])
+    assert execute.call_args.kwargs["heavy_slots"] == 2
+
+
 def test_a_second_iphone_suite_waits_out_the_first_and_keeps_what_passed(isolated_env, tmp_path):
     _, _, tryout, *_ = isolated_env
     locks = tmp_path / "locks"
@@ -1399,17 +1424,18 @@ def test_tryout_gui_queue_keeps_explicit_limits(isolated_env, tmp_path):
         kw = remote.call_args.kwargs
         return kw["slot_wait_secs"], kw["ssh_timeout"]
 
-    assert limits(["test-ui"], tryout.load_config(tmp_path)) == (None, 3000)
-    assert limits(["test-ui"], {"split_pools": False}) == (None, 3600)
-    assert limits(["typecheck", "test-ui"], {}) == (None, 3600)
-    assert limits(["lint", "typecheck", "test-ui"], {}) == (None, 4200)
+    assert limits(["test-ui"], tryout.load_config(tmp_path)) == (None, 3900)
+    assert limits(["test-ui"], {"split_pools": False}) == (None, 4500)
+    assert limits(["typecheck", "test-ui"], {}) == (None, 5300)
+    assert limits(["lint", "typecheck", "test-ui"], {}) == (None, 5900)
     (tmp_path / ".greenlight-tryout.json").write_text('{"slot_wait_secs": 42}')
     assert limits(["test-ui"], tryout.load_config(tmp_path))[0] == 42
     assert limits(["test-ui"], {"slot_wait_secs": 0})[0] == 600
     assert limits(["test-ui"], {}, 40) == (10, 40)
-    assert limits(["typecheck"], {}) == (None, 1200)
-    assert limits(["test-ios"], {}) == limits(["typecheck", "test-ios"], {}) == (None, 17700)  # iOS queue cap + gate
-    assert limits(["test-ios", "test-ui"], {}) == (None, 19500)  # the iPhone pool is counted once
+    assert limits(["typecheck"], {}) == (None, 2000)
+    assert limits(["test-ios"], {}) == (None, 17700)
+    assert limits(["typecheck", "test-ios"], {}) == (None, 18500)  # iOS queue cap + gate
+    assert limits(["test-ios", "test-ui"], {}) == (None, 20400)  # the iPhone pool is counted once
     assert limits(["bughunt-fuzz"], {}) == (None, 4500)
     assert limits(["test-ios"], {"slot_wait_secs": 42}) == (42, 5142)
     assert limits(["test-ios"], {"split_pools": False}) == (None, 5100)
@@ -1423,7 +1449,7 @@ def test_the_iphone_suite_gets_longer_than_other_gates(isolated_env, tmp_path):
     with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
         for g in ("test-ios", "typecheck"):
             tryout._invoke_gate(tmp_path, g, tryout.GATE_CMDS[g], None, None)
-        assert given == {"test-ios": 3900, "typecheck": None}  # None: the runner's own 600
+        assert given == {"test-ios": 3900, "typecheck": 800}
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, gate_timeout=40)
         assert given["test-ios"] == 40
         tryout._invoke_gate(tmp_path, "test-ios", [], None, None, deadline=time.monotonic() + 40)
@@ -1443,7 +1469,7 @@ def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path)
         (tmp_path / ".greenlight-tryout.json").write_text(json.dumps({"gate_secs": limits}))
 
     says({"test-ios": 11100})
-    assert [gate("test-ios"), gate("typecheck"), gate("test-ios", gate_timeout=40)] == [11100, None, 40]
+    assert [gate("test-ios"), gate("typecheck"), gate("test-ios", gate_timeout=40)] == [11100, 800, 40]
     with mock.patch.object(tryout, "_run_remote_tryout") as remote:
         tryout._execute_pending_gates("mini", tmp_path, tmp_path, ["test-ios"], "full", "remote", tryout.load_config(tmp_path), ["test-ios"], False, False, True)
     assert remote.call_args.kwargs["ssh_timeout"] == 1200 + 11100 + 3 * (11100 + 300)
@@ -1451,8 +1477,12 @@ def test_a_checkout_can_ask_for_longer_for_its_own_suite(isolated_env, tmp_path)
             mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
         tryout.exec_local(tmp_path, tmp_path / "out", ["test-ios"], "ios", tmp_path / "locks", min_free_gb=0, split_pools=True)
     assert [c.kwargs["wait_secs"] for c in acquire.call_args_list] == [3 * (11100 + 300)]
+    with mock.patch.object(tryout, "_run_gate_batch", return_value=([], [], [], [], False)), \
+            mock.patch.object(tryout, "acquire_slot", wraps=tryout.acquire_slot) as acquire:
+        tryout.exec_local(tmp_path, tmp_path / "cpu", ["lint"], "full", tmp_path / "locks", min_free_gb=0, heavy_slots=1)
+    assert acquire.call_args.kwargs["wait_secs"] == 11100 + 300
     says({"test-ios": 60, "typecheck": 30})  # never less than what every checkout gets
-    assert [gate("test-ios"), gate("typecheck")] == [3900, None]
+    assert [gate("test-ios"), gate("typecheck")] == [3900, 800]
     says({"test-ios": 10**9})
     assert gate("test-ios") == tryout.MAX_GATE_SECS
     for bad in ("soon", None, True, 1.5):
@@ -1568,8 +1598,11 @@ def test_ci_native_suites_share_one_tryout_gui_slot(isolated_env, tmp_path, monk
             assert not bundle["gates"]
     seen = []
 
+    monkeypatch.setattr(tryout, "_small_mac_slots", lambda: 1)
+
     def suite(cmd, *, timeout, stream):
         assert slot.is_dir() and stream
+        assert (folder.parent / "heavy/slot-1.lock").is_dir()
         with pytest.raises(TimeoutError), tryout.acquire_slot(folder, wait_secs=0, label="other"):
             pytest.fail("two native jobs on one desktop")
         seen.append((cmd, timeout))
@@ -1675,6 +1708,7 @@ def test_bughunt_fuzz_gets_1500s_and_outlasts_prebake_budget(isolated_env, tmp_p
     _, _, tryout, *_ = isolated_env
     import orchestrate
 
+    assert not orchestrate._gate_outlasts(tmp_path, "origin/main", ["test-webkit", "typecheck"], orchestrate.GATE_BUDGET)
     assert tryout.GATE_SECS["bughunt-fuzz"] == 1500 and tryout.GATE_SECS["bughunt-fuzz"] > tryout.DEFAULT_GATE_SECS
     given = {}
     with mock.patch.object(tryout, "_run_gate_cmd", lambda _cwd, g, _argv, **kw: given.update({g: kw.get("timeout")}) or {"name": g, "ok": True}):
@@ -1691,6 +1725,7 @@ def test_a_checkouts_longer_gate_outlasts_the_prebake_budget_too(isolated_env, t
     import orchestrate
 
     with mock.patch.object(tryout, "_tree_and_base", return_value=("tree-long", "base-long")):
+        assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["test-ios"], 600) is True
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is False
         (tmp_path / ".greenlight-tryout.json").write_text('{"gate_secs": {"typecheck": 1800}}')
         assert orchestrate._gate_outlasts(tmp_path, "origin/main", ["typecheck"], 600) is True
@@ -1990,3 +2025,207 @@ def test_slot_timeout_preserves_partial_gates_through_parallel_failover_and_main
     assert out["unproven"] == ["gui busy"]
     assert out["telemetry"]["wait_secs"] == 19.2
     assert out["telemetry"]["gates_passed"] == 1
+
+
+def test_infrastructure_cannot_pass_or_trigger_a_fix(isolated_env, tmp_path):
+    _, vg, tryout, gl, *_ = isolated_env
+    import yolo
+
+    timeout = {"name": "test-ui", "ok": False, "timed_out": True}
+    boot = {"name": "test-ios", "ok": False, "detail": "simctl bootstatus failed: timeout"}
+    ios = tryout._gate_result("test-ios", 1, 12, "FAILED: iPhone tests, 12s", "iPhone tests failed: simctl bootstatus failed", False, 60)
+    listing = {**boot, "detail": "simctl list devices failed: xcrun timed out after 20s"}
+    launchd = {**boot, "detail": "Unable to boot the Simulator. launchd failed to respond."}
+    launch_timeout = {**boot, "detail": "Timed out trying to boot simulator after waiting 60.00s."}
+    for gate in (timeout, boot, ios, listing, launchd, launch_timeout, {**boot, "detail": "Failed to boot simulator"}):
+        grade = vg.grade_bundle({"tier": "full", "gates": [gate]})
+        assert grade["verdict"] == "uncertain" and grade["failed_gates"] == []
+        assert grade["infrastructure_gates"] == [gate["name"]] and "infrastructure" in grade["reason"]
+        row = {"next": {"step": "verified"}, "mr": {"verify": {"grade": grade, "phase": "escalated"}}}
+        assert yolo._escalated(row, []) == yolo.PARK
+    # Recorded without a grade, beside a finding: still missing evidence, so no builder is sent.
+    ungraded = {"phase": "escalated", "verdict": "uncertain", "defects": ["major: crash on load"], "unproven": ["infrastructure: test-ios (host lost)"]}
+    assert yolo._escalated({**row, "mr": {"verify": ungraded}}, []) == yolo.PARK
+    with mock.patch.object(tryout, "_invoke_gate", return_value=timeout):
+        assert tryout._run_gate_batch(tmp_path, ["lint"])[1] == []
+        assert tryout._run_gate_batch(tmp_path, ["lint", "test-py"])[1] == []
+    failed = tryout._gate_result("test-ui", 124, 60, "FAILED test_a\n" + "x" * 70000, "timeout", True, 60)
+    from orch.planner import failed_tryout_gates
+
+    for line in ("tests/x.py::test_a FAILED", "[gw0] FAILED x", "[gw0] [ 50%] FAILED x", "Test case A failed on 1",
+                 "Executed 5 tests, with 1 test skipped and 1 failure", "E   AssertionError", "✘ Test a failed", "Test Case X failed", "File.swift:12:5: Expectation failed"):
+        assert failed_tryout_gates([tryout._gate_result("lint", 124, 1, line, "", True, 1), boot])[0]["test_failed"]
+    assert vg.evaluate_grade(gates=[failed, boot])["verdict"] == "fail"
+    row["mr"]["verify"].update(verdict="fail", defects=["hard gate failure"])
+    assert yolo._escalated(row, [])["id"] == "fix"
+    with mock.patch.object(yolo, "TRIES", 0):
+        assert yolo._escalated(row, []) == yolo.PARK
+    assert tryout._reroute_info({"gates": [boot], "screenshots": ["one"]}, ["test-ios"], True, False)[2]
+    assert tryout._reroute_info({"gates": [boot], "telemetry": {"screenshots_complete": True}}, ["test-ios"], True, False)[2] is False
+    gl.verify_record("org/proj", 11, "auto", sha="b", gates=[failed, boot], trigger_microtick=False)
+    assert gl.verify_answer("org/proj", 11, "b", "fix", "fullsend")
+    rec = gl.verify_record("org/proj", 12, "auto", sha="a", gates=[timeout], trigger_microtick=False)
+    assert rec["grade"]["infrastructure_gates"] == ["test-ui"]
+    assert not gl.verify_answer("org/proj", 12, "a", "accept", "fullsend")
+
+
+def test_tryout_retries_only_missing_evidence_once(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    first = {"ok": False, "gates": [{"name": "typecheck", "ok": True}, {"name": "test-ui", "ok": False, "timed_out": True}]}
+    for ok in (True, False):
+        second = {"ok": ok, "gates": [{"name": "test-ui", "ok": ok, "timed_out": not ok}]}
+        with mock.patch.object(tryout, "_run_remote_tryout", side_effect=[first, second]) as run, \
+             mock.patch.object(tryout, "_is_this_machine", return_value=False):
+            b = tryout._run_remote_with_failover("one", ["one", "two"], tmp_path, tmp_path, ["typecheck", "test-ui"], "full", "~/x", {}, False, False)
+        assert b["ok"] is ok and run.call_count == 2
+        assert run.call_args.args[0] == "two" and run.call_args.args[3] == ["test-ui"]
+        assert [g["name"] for g in b["gates"]] == ["typecheck", "test-ui"]
+
+
+@pytest.mark.parametrize("cpu_gate,slots", [("typecheck", 1), ("lint", 0)])
+def test_one_heavy_slot_serializes_pools(isolated_env, tmp_path, monkeypatch, cpu_gate, slots):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "REMOTE_GUI_DIR", str(tmp_path / "locks/gui"))
+    monkeypatch.setattr(tryout.sys, "platform", "darwin")
+    monkeypatch.setattr(tryout, "local_gc", lambda *_a, **_kw: 0)  # it walks this machine's whole temp folder first, for seconds on a full one
+    started, release, done = threading.Event(), threading.Event(), threading.Event()
+    order = []
+
+    def gate(_cwd, name, *_args, **_kwargs):
+        order.append(name)
+        if name == "test-ios":
+            started.set()
+            assert release.wait(5)
+        else:
+            done.set()
+        return {"ok": True, "name": name}
+
+    def run(name):
+        return tryout.exec_local(tmp_path, tmp_path / name, [name], "full", tmp_path / "locks", min_free_gb=0,
+                                 split_pools=True, heavy_slots=slots, slot_wait_secs=5)
+
+    with mock.patch.object(tryout, "_small_mac_slots", return_value=1), \
+         mock.patch.object(tryout, "_run_gate_cmd", side_effect=gate), tryout.ThreadPoolExecutor(2) as pool:
+        ios = pool.submit(run, "test-ios")
+        assert started.wait(3)
+        cpu = pool.submit(run, cpu_gate)
+        assert not done.wait(0.2)
+        release.set()
+        assert ios.result()["ok"] and cpu.result()["ok"]
+    assert order == ["test-ios", cpu_gate]
+    _host_is(monkeypatch, "small.local")
+    assert tryout.host_heavy_slots({"heavy_slots": {"small": 1}}, "local") == 1
+    with mock.patch("subprocess.check_output", side_effect=[str(8 << 30), str(16 << 30)]):
+        assert tryout._small_mac_slots() == 1 and tryout._small_mac_slots() == 0
+    assert not tryout.gui_waiters(tmp_path / "locks/heavy")
+
+
+def test_wait_for_mapped_ci_and_require_push_test(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    assert tryout.load_config(tmp_path)["reuse_ci"] is True
+    checks = {"iphone (pair-and-answer)", "iphone (board)", "iphone (chief)", "iphone (live)", "iphone (remaining)"}
+    workflow = (SCRIPTS.parent / ".github/workflows/tests.yml").read_text()
+    assert {f"iphone ({x})" for x in re.findall(r"- shard: ([\w-]+)", workflow)} == checks
+    assert tryout.GATE_CMDS["test-ios-push"][-3:] == ["--preboot", "--only", "GreenlightUITests/Notifications"]
+    assert tryout.GATE_CMDS["test-ios-push"][-1] in workflow
+    selected = [test for group in re.findall(r"flag: --only\s+tests: (\S+)", workflow) for test in group.split(",")]
+    excluded = re.findall(r"flag: --skip\s+tests: (\S+)", workflow)
+    assert len(selected) == len(set(selected)) and len(excluded) == 1
+    assert sorted(excluded[0].split(",")) == sorted([*selected, tryout.GATE_CMDS["test-ios-push"][-1]])
+    answers = iter([set(), checks])
+
+    def fetch(_path, _sha, running):
+        green = next(answers)
+        running.update(checks - green)
+        return green
+
+    monkeypatch.setattr(tryout, "fetch_green_ci_checks", fetch)
+    with mock.patch.object(tryout.time, "sleep") as sleep:
+        cached, pending = tryout._resolve_cached_gates(tmp_path, "a", ["test-ios"], None, "", False, True, {})
+        assert sleep.call_count == 1 and not cached and pending == ["test-ios-push"]
+    answers = iter([checks - {"iphone (board)"}])
+    assert tryout._resolve_cached_gates(tmp_path, "a", ["test-ios"], None, "", False, True, {"ci_wait_secs": 0}) == ({}, ["test-ios"])
+    monkeypatch.setattr(tryout, "make_plan", lambda *a, **kw: {"host": kw["host"], "tier": "ios", "sha": "a", "files": [], "scenarios": [], "required_gates": ["test-ios"]})
+    monkeypatch.setattr(tryout, "_tree_and_base", lambda *a: ("tree", "base"))
+    monkeypatch.setattr(tryout, "_git_head", lambda *a: "a")
+    monkeypatch.setattr(tryout.lifestage, "committed_tree", lambda *a: "tree")
+    for ok in (False, True):
+        answers = iter([checks])
+        with mock.patch.object(tryout, "_execute_pending_gates", return_value={"ok": ok, "gates": [{"name": "test-ios-push", "ok": ok}]}) as run:
+            result = tryout.run_tryout(tmp_path, host="local", use_cache=False)
+        assert run.call_args.args[3] == ["test-ios-push"]
+        assert result["gates"] == [{"name": "test-ios", "ok": ok, "reused_ci": True}]
+
+
+def test_ci_running_requires_exact_sha_and_actions(isolated_env, tmp_path, monkeypatch):
+    _, _, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "_is_clean_worktree", lambda *_: True)
+    monkeypatch.setattr(tryout, "_github_repo_slug", lambda *_: "org/proj")
+    monkeypatch.setattr(tryout.shutil, "which", lambda *_: "/usr/bin/gh")
+    check = {"app": {"slug": "github-actions"}, "head_sha": "a", "status": "in_progress", "name": "iphone (board)"}
+    runs = [check, {**check, "id": 2, "head_sha": "b", "status": "completed"},
+            {**check, "id": 3, "app": {"slug": "other"}, "status": "completed"},
+            {**check, "name": "other", "head_sha": "b"}, {**check, "name": "also", "app": {"slug": "other"}}]
+    running = set()
+    with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, json.dumps({"check_runs": runs}), "")):
+        assert not tryout.fetch_green_ci_checks(tmp_path, "a", running)
+    assert running == {"iphone (board)"}
+
+
+@pytest.mark.parametrize("lost", [{"ssh_rc": 124}, {"ssh_rc": 255}, {"sync_ok": False}])
+def test_ssh_timeout_is_unproven(isolated_env, tmp_path, monkeypatch, lost):
+    _, vg, tryout, *_ = isolated_env
+    monkeypatch.setattr(tryout, "_is_this_machine", lambda _: False)
+    monkeypatch.setattr(tryout, "make_plan", lambda *a, **kw: {"host": kw["host"], "tier": "ios", "sha": "a", "files": [], "scenarios": [], "required_gates": ["test-ios"]})
+    monkeypatch.setattr(tryout, "_tree_and_base", lambda *a: ("tree", "base"))
+    monkeypatch.setattr(tryout, "_git_head", lambda *a: "a")
+    monkeypatch.setattr(tryout.lifestage, "committed_tree", lambda *a: "tree")
+    with mock.patch.object(tryout, "_run_remote_tryout", return_value={"ok": False, "gates": [], "telemetry": lost}):
+        bundle = tryout.run_tryout(tmp_path, host="remote", use_cache=False, reuse_ci=False)
+    assert vg.grade_bundle(bundle)["verdict"] == "uncertain"
+    assert bundle["unproven"] == ["infrastructure: test-ios (host lost)"]
+    with mock.patch.object(tryout, "_run_remote_tryout", return_value={"ok": False, "gates": [], "telemetry": lost}) as call, \
+            mock.patch.object(tryout, "select_remote_host", return_value="second"):
+        tryout._run_remote_with_failover("first", ["first", "second", "third"], tmp_path, tmp_path, ["test-ui"], "full",
+                                         "~/test", {"windowless_hosts": ["third"]}, False, False)
+        assert call.call_count == 2
+
+
+@pytest.mark.parametrize("first", [{"telemetry": {"sync_ok": False}}, {"gates": [{"name": "test-webkit", "ok": False, "timed_out": True}]}])
+@pytest.mark.parametrize("second,hosts", [
+    ({"gates": [], "telemetry": {"ssh_rc": 255}}, ["one", "two", "spare"]),  # nothing ran on either: the job is still unrun
+    ({"gates": [{"name": "typecheck", "ok": True}], "telemetry": {"ssh_rc": 255}}, ["one", "two"]),
+    ({"gates": [], "telemetry": {"ssh_rc": 124}}, ["one", "two"]),
+    ({"gates": [], "reroute_reason": "host_dropped", "reroute_gates": ["typecheck", "test-webkit"]}, ["one", "two"]),  # a worker lost mid-job
+    ({"gates": [{"name": "test-webkit", "ok": False, "timed_out": True}], "telemetry": {}}, ["one", "two"]),
+])
+def test_a_job_that_started_is_retried_once_even_with_a_spare_mac(isolated_env, tmp_path, first, second, hosts):
+    _, _, tryout, *_ = isolated_env
+    if first.get("gates"):
+        hosts = ["one", "two"]  # it ran on the first: the second was its retry
+    last = {"ok": True, "gates": [{"name": g, "ok": True} for g in ("typecheck", "test-webkit")]}
+    with mock.patch.object(tryout, "_run_remote_tryout", side_effect=[{"ok": False, "gates": [], **first}, {"ok": False, **second}, last]) as run, \
+            mock.patch.object(tryout, "_is_this_machine", return_value=False), \
+            mock.patch.object(tryout, "select_remote_host", side_effect=lambda c, *_a, **_k: c[0]):
+        b = tryout._run_remote_with_failover("one", ["one", "two", "spare"], tmp_path, tmp_path, ["typecheck", "test-webkit"], "full",
+                                             "~/x", {"windowless_hosts": ["spare"]}, False, False)
+    assert [c.args[0] for c in run.call_args_list] == hosts
+    assert b["ok"] is (len(hosts) == 3)
+
+
+def test_clean_ci_can_supply_a_timed_out_gate_once(isolated_env, tmp_path):
+    _, _, tryout, *_ = isolated_env
+    timeout = {"name": "test-swift", "ok": False, "timed_out": True}
+    with mock.patch.object(tryout, "fetch_green_ci_checks", return_value={"macos-swift (swift)"}) as fetch:
+        for tel in ({}, {"rerouted_from": "other"}):
+            b = {"ok": False, "gates": [timeout], "telemetry": tel}
+            tryout._resolve_infrastructure(b, ["test-swift"], tmp_path, "a", {}, True)
+            assert b["ok"] is (not tel)
+        assert fetch.call_count == 1
+
+
+def test_timeout_keeps_early_assertion_outside_retained_tail(isolated_env, tmp_path):
+    _, vg, tryout, *_ = isolated_env
+    cmd = [sys.executable, "-c", "import time; print('FAILED test_one'); print('x'*70000, flush=True); time.sleep(10)"]
+    gate = tryout._run_gate_cmd(tmp_path, "lint", cmd, timeout=5, cancel_event=threading.Event())
+    assert gate["timed_out"] and gate["test_failed"] and not vg.infrastructure_reason(gate)

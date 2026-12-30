@@ -543,9 +543,11 @@ def test_in_place_reopen_pushes_again_without_intervening_poll_and_ios_fixture_a
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     (host.home / mod.OWNED_MARKER).write_text("1")
-    monkeypatch.setattr(phone_live, "connect", phone_live.connect)  # Control replaces it: put back for the next test in this process
+    real_connect = phone_live.connect
+    monkeypatch.setattr(phone_live, "connect", real_connect)  # Control must leave it alone; if it ever doesn't, put it back for the next test in this process
     ctl = mod.Control(host.home, decisions, phone_api)
     try:
+        assert phone_live.connect is real_connect
         ctl.stop()  # stop background HTTP + _push threads before testing ask() synchronously
         asked = ctl.ask("job")
     finally:

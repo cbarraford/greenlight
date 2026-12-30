@@ -370,6 +370,26 @@ def normalize_scores(raw: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def infrastructure_reason(g: dict[str, Any]) -> str:
+    """A test failure printed before a timeout still counts, even when the runner needed killing."""
+    detail = str(g.get("detail") or "")
+    if g.get("test_failed") or TEST_FAILURE.search(detail):
+        return ""
+    if g.get("timed_out") or (not g.get("ok") and "simctl list devices failed: xcrun timed out" in detail):
+        return "timeout"
+    if g.get("infrastructure") in ("simulator boot failed", "host lost", "timeout"):
+        return str(g["infrastructure"])
+    if not g.get("ok") and re.search(r"simctl boot(?:status)? failed|(?:failed|unable|timed out trying) to boot (?:the )?simulator|simulator failed to boot", detail, re.I):
+        return "simulator boot failed"
+    return ""
+
+
+TEST_FAILURE = re.compile(
+    r"(?m)^[ \t]*(?:(?:\[gw\d+\]\s+(?:\[\s*\d+%\]\s+)?)?FAILED\b(?!: iPhone tests,)|FAIL[: ]|(?:E\s+)?AssertionError|Test [Cc]ase .+ failed|"
+    r"\S+::\S+\s+FAILED\b|[✘×]\s+|[1-9]\d* failed\b|Executed .+ with (?:\d+ tests? skipped and )?[1-9]\d* failures?|.*?\.swift:\d+(?::\d+)?: (?:error:|Expectation failed))"
+)
+
+
 def normalize_gates(raw: Any) -> list[dict[str, Any]]:
     """Normalize hard-gate results into `[{name, ok, secs?, detail?}]`."""
     if not raw:
@@ -379,6 +399,10 @@ def normalize_gates(raw: Any) -> list[dict[str, Any]]:
         if not isinstance(g, dict) or not str(g.get("name") or "").strip():
             continue
         item: dict[str, Any] = {"name": str(g["name"]).strip()[:64], "ok": g.get("ok") is True}
+        if g.get("timed_out") or g.get("test_failed"):
+            item["ok"] = False
+        if reason := infrastructure_reason(g):
+            item.update(ok=False, infrastructure=reason)
         if g.get("secs") is not None:
             item["secs"] = round(float(g["secs"]), 2)
         if g.get("detail"):
@@ -470,7 +494,8 @@ def evaluate_grade(
     unp = [str(u).strip() for u in (unproven or ()) if str(u).strip()]
     defs = [str(d).strip() for d in (defects or ()) if str(d).strip()]
     blocking = blocking_defects(defs)
-    failed_gates = [g["name"] for g in norm_gates if not g["ok"]]
+    infra = {g["name"]: g["infrastructure"] for g in norm_gates if g.get("infrastructure")}
+    failed_gates = [g["name"] for g in norm_gates if not g["ok"] and not g.get("infrastructure")]
     vals = [(k, v["score"]) for k, v in norm_scores.items()]
     avg = round(sum(s for _, s in vals) / len(vals), 2) if vals else None
     min_dim, min_score = min(vals, key=lambda x: x[1]) if vals else (None, None)
@@ -495,6 +520,8 @@ def evaluate_grade(
         computed = "uncertain"
         reason = (f"required scenarios unproven: {', '.join(missing_scenarios)}" if missing_scenarios
                   else "evidence did not verify the committed revision")
+    if computed != "fail" and infra:
+        computed, reason = "uncertain", "infrastructure: " + ", ".join(f"{k} ({v})" for k, v in infra.items())
     # auto and pass both take the computed verdict: nobody rubber-stamps a pass the grade doesn't reach.
     verdict = "fail" if req == "fail" or computed == "fail" else "uncertain" if req == "uncertain" else computed
 
@@ -507,6 +534,7 @@ def evaluate_grade(
         "scores": norm_scores,
         "gates": norm_gates,
         "failed_gates": failed_gates,
+        "infrastructure_gates": list(infra),
         "below_floor": [{"dim": k, "score": s} for k, s in below_floor],
         "missing_dims": missing_dims,
         "required_gates": req_gates,
@@ -572,7 +600,7 @@ def grade_bundle(
     missing = [] if docs_fasttrack else [k for k in req_dims if k not in scores]
     if docs_fasttrack:
         provider = provider or ("tests-fasttrack" if docs_fasttrack == "tests" else "docs-fasttrack")
-    if missing:
+    if missing and not any(g.get("infrastructure") for g in norm_gates):
         try:
             dec = decide_mod or importlib.import_module("decide")
             qs = {k: {"type": "score", "rubric": DIM_MAP[k]["rubric"]} for k in missing}

@@ -50,7 +50,7 @@ import SwiftUI
         #if DEBUG
         if argument("corrupt") == "1" { _ = storeVault.write(Data("not-valid-json{".utf8)) }
         #endif
-        return Store(vault: storeVault, known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Int.init) ?? 4))  // never the real pairings
+        return Store(vault: storeVault, known: Known(name: "test-" + vault), every: .seconds(argument("poll").flatMap(Double.init) ?? 4))  // never the real pairings
     }
 }
 
