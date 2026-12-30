@@ -422,7 +422,10 @@ extension Voice {
     /// Stop talking (you cut in, or said stop); the turn itself goes on.
     func hush() {
         muted = true
-        if isLive { liveDrop = true; dropReads() }
+        if isLive {
+            if !live.api.holdsCalls || liveTurnOpen || awaiting != nil { liveDrop = true }
+            dropReads()
+        }
         silence()
     }
 
@@ -447,6 +450,7 @@ extension Voice {
             if speaking > 0 { speaking = 0; newCaption = true }
             return
         }
+        if live.api.holdsCalls && isAudible { liveTurnOpen = true }
         if speaking == 0 {
             guard quietFor == 0 else { return }
             speaking = 1
@@ -469,7 +473,7 @@ extension Voice {
     /// Gemini Live's turn is over: speaking ends immediately when hardware AEC (`vp`) is active, or 0.5 s after what it sent
     /// has played when echo cancellation is off (to cover room echo for the mic gate), unless more came meanwhile.
     func liveTurnDone() {
-        liveDrop = false
+        liveDrop = false; liveTurnOpen = false
         guard speaking > 0 else { return moveIfIdle() }
         guard engine.attachedNodes.contains(player), engine.isRunning, player.isPlaying else {
             if engine.attachedNodes.contains(player) { player.stop() }

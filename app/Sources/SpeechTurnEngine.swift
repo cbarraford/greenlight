@@ -350,7 +350,7 @@ extension Voice {
             if awaiting != nil, awaitCall == id { awaiting = nil; flushLive() }  // it won't say the batch it was waiting to begin
             moveIfIdle()
         case .interrupted:
-            liveDrop = false
+            liveDrop = false; liveTurnOpen = false
             if speaking > 0 { player.stop(); liveAudioSeq += 1; speaking = 0; newCaption = true }  // you cut in: what's queued isn't played
         case .turnDone: liveTurnDone()
         case .goAway:
@@ -464,7 +464,7 @@ extension Voice {
     }
 
     /// The connection's gone, or voice mode is: its calls go with it, and so does whatever was waiting to be read or handed off.
-    func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; liveMoving = false; heard = ""; handleFresh = true }
+    func forgetCalls() { calls = []; asking = []; reads = []; liveBuf = []; awaiting = nil; liveTurnOpen = false; liveMoving = false; heard = ""; handleFresh = true }
 
     /// The reply is over: Gemini Live's last lines close its call (or, with none left, an empty response does). Only a turn that
     /// answers a call: core.run is still the run that's ending.

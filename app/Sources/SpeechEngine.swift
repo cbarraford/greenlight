@@ -40,8 +40,9 @@ final class Speech {
         set { procLock.withLock { _ready = newValue } }
     }
     var stopGen: Int { procLock.withLock { _stopGen } }
-    /// Test seam to launch a stub Kokoro process instead of `uv run kokoro.py`.
+    /// Test seams to launch a stub Kokoro process and synchronize restart races.
     var kokoroLaunch: (() -> (executable: String, arguments: [String], stderrPath: String?))?
+    var beforeKokoroRestart: (() -> Void)?
     private let statusLock = NSLock()
     private var _status = ""  // why the last line wasn't in the chosen voice, "" when it was
     var status: String {
@@ -182,7 +183,7 @@ final class Speech {
                 if let p, p.isRunning { p.terminate() }
                 try? self.kin?.close(); try? self.kout?.close()
                 self.kin = nil; self.kout = nil
-                if owned.wasReady { warm(expectedGen: g) }
+                if owned.wasReady { beforeKokoroRestart?(); warm(expectedGen: g) }
             }
             return nil
         }
