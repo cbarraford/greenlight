@@ -295,6 +295,12 @@ class Repo:
         self._gh_found = found
         self._gh_truncated = truncated
 
+    def _github_me(self):
+        with _GH_ME_LOCK:
+            if getattr(self, "_gh_me", None) is None:
+                self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
+            return self._gh_me
+
     def _gh_prs(self, branch, iids):
         """The PRs numbered iids, then every PR of `branch`: from prefetch() where it has them, else asked now."""
         fields = ("number,state,headRefOid,headRefName,author,latestReviews,mergedAt,closedAt,"
@@ -321,12 +327,7 @@ class Repo:
             by_branch = json.loads(run(["gh", "pr", "list", "-R", self._gh_repo(), "--head", branch, "--state", "all",
                                         "--json", fields]).stdout)
         ps += by_branch
-        me = None
-        if any(p["state"] == "OPEN" for p in ps):
-            with _GH_ME_LOCK:
-                if getattr(self, "_gh_me", None) is None:
-                    self._gh_me = json.loads(run(self._gh_api_cmd("user")).stdout)["login"]
-                me = self._gh_me
+        me = self._github_me() if any(p["state"] == "OPEN" for p in ps) else None
         # prefetch() leaves out the reviews: they matter only on someone else's open PR, which my approval finishes
         return [view(p["number"]) if "latestReviews" not in p and p["state"] == "OPEN" and (p["author"] or {}).get("login") != me
                 else p for p in ps], me
@@ -397,6 +398,7 @@ class Repo:
                 continue
             state = self._gl_mr_state(m, pid, branch)
             out[m["iid"]] = {"label": f"!{m['iid']}", "iid": m["iid"], "state": state, "sha": m.get("sha"),
+                             "author": (m.get("author") or {}).get("username"),
                              "source_branch": m.get("source_branch"),
                              "title": m.get("title"), "web_url": m.get("web_url"),
                              "merged_at": _ms(m.get("merged_at")), "target": m.get("target_branch"),
@@ -414,6 +416,7 @@ class Repo:
         # gh states are OPEN / MERGED / CLOSED: a merged or closed PR finishes the workspace like a merged/closed MR.
         # Review checkout: my approval finishes my part. ponytail: GitHub has no "can't approve" case to mirror
         out = {p["number"]: {"label": f"#{p['number']}", "iid": p["number"], "sha": p["headRefOid"],
+                             "author": (p.get("author") or {}).get("login"),
                              "source_branch": p.get("headRefName"),
                              "title": p.get("title"), "web_url": p.get("url"),
                              "merged_at": _ms(p.get("mergedAt")), "target": p.get("baseRefName"),
@@ -1211,13 +1214,45 @@ def _tip_in_finished_mrs(repo, path, tip, finished, *, strict_mr=False, allow_sq
     return _pushed_head_safe(repo, tip, finished, contains)
 
 
-def _evaluate_with_mrs(mrs, repo, path, tip):
+REVIEW_REF = re.compile(r"^Review [!#]\d+\b")
+
+
+def _is_detached_review(wt, branch):
+    """True for a detached-HEAD review checkout (never scanned into last.json by greenlight.py)."""
+    if branch:
+        return False
+    comment = (wt.get("comment") or "").strip() if isinstance(wt, dict) else ""
+    return bool(REVIEW_REF.match(comment))
+
+
+def _is_others_mr(repo, mr):
+    """True when `mr` is known to be authored by someone else (post-merge steps only apply to your own MRs)."""
+    if not isinstance(mr, dict):
+        return False
+    author = mr.get("author")
+    if not isinstance(author, str) or not author:
+        return False
+    if repo.forge == "gitlab":
+        me_names = {u for u in (ME, greenlight._me()) if u}
+        return bool(me_names) and author not in me_names
+    if repo.forge == "github":
+        try:
+            me = repo._github_me()
+        except Exception:  # noqa: BLE001 - fail closed when GitHub login can't be verified
+            return False
+        return bool(me) and author != me
+    return False
+
+
+def _evaluate_with_mrs(mrs, repo, path, tip, *, branch="", wt=None):
     newest = mrs[0]  # an open MR older than a merged one for the same work is stale; a closed duplicate never supersedes an open MR
     open_mrs = [m for m in mrs if m["state"] == "open"]
     if newest["state"] == "open" or (open_mrs and newest["state"] != "merged"):
         active = newest if newest["state"] == "open" else open_mrs[0]
         return ("keep", f"MR {active['label']} is open"), None
-    if newest["state"] == "merged" and (left := post_merge_left(path, repo.project, repo.forge, newest)):
+    if (newest["state"] == "merged" and not _is_detached_review(wt, branch)
+            and (left := post_merge_left(path, repo.project, repo.forge, newest))
+            and not _is_others_mr(repo, newest)):
         return ("keep", f"MR {newest['label']} merged, still to do: {left}"), None
     reason = f"MR {newest['label']} {newest['state']}"
     if open_mrs:
@@ -1382,7 +1417,7 @@ def evaluate(wt, repo, busy, *, allow_seed=True):
         except Exception as e:
             return "skip", f"MR lookup failed: {e}"
 
-    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip) if mrs
+    done, reason = (_evaluate_with_mrs(mrs, repo, path, tip, branch=branch, wt=wt) if mrs
                     else _evaluate_without_mrs(wt, repo, path, branch, tip, pushed_as_self))
     if done is not None:
         return done
@@ -1575,9 +1610,35 @@ def _write_skipped_file(data):
         raise
 
 
-def save_skipped(rows):
-    """Persist actionable skipped workspaces for dashboard/sidebar display."""
+def _lookup_failed(r):
+    """True when cleanup couldn't evaluate the workspace (forge/repo/unexpected error) rather than judging it clear."""
+    if r.get("verdict") != "skip":
+        return False
+    reason = r.get("reason") or ""
+    return reason.startswith(("MR lookup failed:", "repo:", "error:")) or reason == "unknown repo"
+
+
+def _read_skipped_file():
+    try:
+        raw = json.loads(_skipped_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _merge_skipped(rows, prev):
     data = {os.path.normpath(r["path"]): _skip_entry(r) for r in _actionable_skips(rows) if r.get("path")}
+    for r in rows:
+        if _lookup_failed(r) and r.get("path"):
+            key = os.path.normpath(r["path"])
+            if key in prev and key not in data:
+                data[key] = prev[key]
+    return data
+
+
+def save_skipped(rows):
+    """Persist actionable skipped workspaces for dashboard/sidebar display, preserving prior entries on lookup errors."""
+    data = _merge_skipped(rows, _read_skipped_file())
     _write_skipped_file(data)
     return data
 
@@ -1615,19 +1676,42 @@ def _skip_detail(r):
     return ""
 
 
+def _open_chief_workspaces():
+    """Workspace names named in the currently open @cleanup outbox question, or empty set."""
+    for ev in reversed(greenlight.outbox_events()):
+        if ev.get("resolve") == CHIEF_KEY:
+            return set()
+        if ev.get("key") == CHIEF_KEY and ("text" in ev or "reopen" in ev):
+            ws = ev.get("ws")
+            return {str(w) for w in ws if isinstance(w, str) and w} if isinstance(ws, list) else set()
+    return set()
+
+
+def _has_unresolved_lookup_failure(rows, saved):
+    """True when a previously skipped workspace couldn't be re-checked on this pass due to a lookup error."""
+    if saved:
+        return True
+    failed_names = {r["name"] for r in rows if _lookup_failed(r) and r.get("name")}
+    if not failed_names:
+        return False
+    return bool(failed_names & _open_chief_workspaces())
+
+
 def ask_chief(rows):
     """Finished workspaces apply couldn't clear go to Chief as one question, each with its reason; the question closes once
     none is left. A failed lookup, an agent mid-turn or one waiting on its background shells isn't asked about: the next tick retries it. Re-asked at most daily (greenlight.ping)."""
     left = _actionable_skips(rows)
-    with contextlib.suppress(OSError):
-        save_skipped(rows)
+    try:
+        saved = save_skipped(rows)
+    except OSError:
+        saved = _merge_skipped(rows, _read_skipped_file())
     with contextlib.redirect_stdout(sys.stderr):  # ping prints; `apply --json` owns stdout
         if left:
             greenlight.ping("Finished workspaces cleanup.py won't delete on its own (something could be lost):\n"
                             + "\n".join(f"- {r['name']}: {r['reason']}{_skip_detail(r)}" for r in left)
                             + "\nDelete them by hand once you've checked, or tell me what to keep.",
                             key=CHIEF_KEY, ws=[r["name"] for r in left], kind="cleanup")
-        elif CHIEF_KEY in greenlight.pinged():
+        elif CHIEF_KEY in greenlight.pinged() and not _has_unresolved_lookup_failure(rows, saved):
             greenlight.resolve(CHIEF_KEY, "nothing left that needs a human")
 
 

@@ -426,7 +426,7 @@ def test_post_merge_rejects_stale_and_ambiguous_done_rows(gl_home):
     assert _evaluate(world_reb, od, rp) == ("candidate", "MR !31 merged")
 
     # GitHub forge matching
-    gh_world = _gh_world([_gh_pr(31, "MERGED", "old-deploy", head_oid="h31")])
+    gh_world = _gh_world([_gh_pr(31, "MERGED", "old-deploy", head_oid="h31") | {"author": {"login": "gh-me"}}])
     gh_world.tree("/w/old-deploy", tip="h31", merge="old-deploy")
     gh_rp = _gh_repo("acme/gizmos")
     write_last({"rows": [done_row]})  # gitlab row does not unlock github PR
@@ -2409,3 +2409,152 @@ def test_gitlab_open_mr_not_overwritten_by_not_mine_to_approve(gl_home, monkeypa
     world.tree("/w/feat-2", tip="h55", merge="feat")
     wt = {"path": "/w/feat-2", "branch": "refs/heads/feat-2", "linkedGitLabMR": 55}
     assert _evaluate(world, wt) == ("keep", "MR !55 is open")
+
+
+def test_transient_lookup_error_preserves_skipped_and_open_chief_question(gl_home, tmp_path):
+    """Transient MR/repo/evaluation lookup errors must preserve cleanup_skipped.json entries and keep
+    the open @cleanup Desk question unresolved until those workspaces can actually be checked."""
+    wt1 = tmp_path / "ws1"
+    wt2 = tmp_path / "ws2"
+    wt1.mkdir()
+    wt2.mkdir()
+    skip_reason = "MR !1 merged, but local commits aren't in the MR head or any remote"
+
+    # Pass 1: actionable skip writes cleanup_skipped.json and opens @cleanup
+    rows_pass1 = [
+        {"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip", "reason": "MR !2 merged, but has uncommitted/untracked changes"},
+    ]
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief(rows_pass1)
+    skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
+    assert set(skipped) == {str(wt1), str(wt2)}
+    assert skipped[str(wt1)]["code"] == "local_commits"
+    assert "@cleanup" in cleanup.greenlight.pinged()
+
+    # Pass 2a: ws2 hits transient MR lookup failure while ws1 remains actionable -> both preserved
+    rows_partial = [
+        {"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": skip_reason},
+        {"name": "ws2", "path": str(wt2), "tip": "def456", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"},
+    ]
+    with mock.patch.object(cleanup, "git", return_value=""):
+        cleanup.ask_chief(rows_partial)
+    skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
+    assert set(skipped) == {str(wt1), str(wt2)}
+    assert skipped[str(wt2)]["code"] == "dirty"
+
+    # Pass 2b: every skipped workspace fails lookup (MR lookup / repo / unexpected error) -> preserved & NOT resolved
+    for err_reason in (
+        "MR lookup failed: API rate limit exceeded",
+        "repo: git fetch failed: offline",
+        "error: timeout",
+    ):
+        rows_err = [{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "skip", "reason": err_reason}]
+        cleanup.ask_chief(rows_err)
+        skipped = json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text())
+        assert list(skipped) == [str(wt1)], err_reason
+        assert skipped[str(wt1)]["code"] == "local_commits", err_reason
+        assert "@cleanup" in cleanup.greenlight.pinged(), err_reason
+        assert not any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events()), err_reason
+
+    # Pass 3: once lookup succeeds and workspace is clean/candidate, skipped file clears and @cleanup resolves
+    cleanup.ask_chief([{"name": "ws1", "path": str(wt1), "tip": "abc123", "verdict": "candidate", "reason": "MR !1 merged"}])
+    assert json.loads((cleanup.greenlight.STATE / "cleanup_skipped.json").read_text()) == {}
+    assert "@cleanup" not in cleanup.greenlight.pinged()
+    assert any(e.get("resolve") == "@cleanup" for e in cleanup.greenlight.outbox_events())
+
+    # Pass 4: name-only rows (no path in cleanup_skipped.json) also refuse to resolve @cleanup on lookup error
+    cleanup.ask_chief([{"name": "ws-nopath", "verdict": "skip", "reason": skip_reason}])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    resolves_before = sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup")
+    cleanup.ask_chief([{"name": "ws-nopath", "verdict": "skip", "reason": "MR lookup failed: API rate limit exceeded"}])
+    assert "@cleanup" in cleanup.greenlight.pinged()
+    assert sum(1 for e in cleanup.greenlight.outbox_events() if e.get("resolve") == "@cleanup") == resolves_before
+
+
+def test_post_merge_steps_skip_others_mrs_and_detached_review_checkouts(gl_home):
+    """Post-merge lifecycle steps apply only to your own MRs, never to someone else's merged MR or
+    detached-HEAD review checkouts (which greenlight.py never scans into last.json)."""
+    (cleanup.greenlight.STATE / "lifecycles").mkdir(exist_ok=True)
+    (cleanup.greenlight.STATE / "lifecycles/gizmos.md").write_text(
+        "# gizmos\n\n1. `merge` — x\n2. `deploy` — Prod runs it. Done: `signoff`\n"
+    )
+    (cleanup.greenlight.STATE / "last.json").write_text(json.dumps({"rows": []}))
+    cleanup.clear_caches()
+
+    # GitHub: detached-HEAD review checkout and branch review checkout of someone else's merged PR
+    gh_prs = [
+        _gh_pr(123, "MERGED", "teammate/fix", head_oid="h123") | {"author": {"login": "teammate"}},
+        _gh_pr(126, "MERGED", "my-deploy", head_oid="h126") | {"author": {"login": "gh-me"}},
+    ]
+    gh_world = _gh_world(gh_prs)
+    gh_world.tree("/w/review-123", tip="h123")
+    gh_world.tree("/w/mr-123", tip="h123")
+    gh_world.tree("/w/my-deploy", tip="h126", merge="my-deploy")
+    gh_rp = _gh_repo("acme/gizmos")
+
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/review-123", "branch": "", "comment": "Review #123: teammate fix"},
+        gh_rp,
+    ) == ("candidate", "MR #123 merged")
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
+        gh_rp,
+    ) == ("candidate", "MR #123 merged")
+    # Your own merged non-detached PR with unfinished post-merge step IS still kept
+    assert _evaluate(
+        gh_world,
+        {"path": "/w/my-deploy", "branch": "refs/heads/my-deploy"},
+        gh_rp,
+    ) == ("keep", "MR #126 merged, still to do: deploy")
+
+    # Fail closed on GitHub when `gh api user` fails for a non-detached PR
+    gh_err_world = _gh_world(gh_prs)
+    gh_err_world.tree("/w/mr-123", tip="h123")
+    orig_run = gh_err_world.run
+
+    def fail_user(cmd, **kw):
+        if cmd[:3] == ["gh", "api", "user"]:
+            raise RuntimeError("rate limit")
+        return orig_run(cmd, **kw)
+
+    gh_err_world.run = fail_user
+    assert _evaluate(
+        gh_err_world,
+        {"path": "/w/mr-123", "branch": "refs/heads/mr-123"},
+        _gh_repo("acme/gizmos"),
+    ) == ("keep", "MR #123 merged, still to do: deploy")
+
+    # GitLab: detached review checkout (comment and link-only) and branch review checkout of someone else's MR
+    gl_world = World([
+        _mr(124, "merged", "teammate/gl-fix", sha="h124", author="teammate"),
+        _mr(125, "merged", "my-gl-deploy", sha="h125", author=cleanup.ME),
+    ])
+    gl_world.tree("/w/review-gl-124", tip="h124")
+    gl_world.tree("/w/mr-124", tip="h124")
+    gl_world.tree("/w/my-gl-deploy", tip="h125", merge="my-gl-deploy")
+    gl_rp = _repo("acme/gizmos")
+
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-124", "branch": "", "comment": "Review !124: teammate fix"},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/review-gl-124", "branch": None, "linkedGitLabMR": 124},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/mr-124", "branch": "refs/heads/mr-124"},
+        gl_rp,
+    ) == ("candidate", "MR !124 merged")
+    # Your own merged non-detached MR with unfinished post-merge step IS still kept
+    assert _evaluate(
+        gl_world,
+        {"path": "/w/my-gl-deploy", "branch": "refs/heads/my-gl-deploy"},
+        gl_rp,
+    ) == ("keep", "MR !125 merged, still to do: deploy")
