@@ -1015,6 +1015,7 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     let t8Msgs = xdCore.msgs.map(\.text)
     check("meetTabs with forked_from copies local Mac transcript in parent-first order for reordered nested forks",
           t7Msgs == ["From Mac", "Mac answer"] && t8Msgs == ["From Mac", "Mac answer"])
+    xdCore.persistQ.sync {}
     try? FileManager.default.removeItem(at: xdCore.tabTranscriptFile(for: "tab-7", on: "local"))
     try? FileManager.default.removeItem(at: xdCore.tabTranscriptFile(for: "tab-8", on: "local"))
 
@@ -1026,6 +1027,7 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     savedPlain.asksPlainly = true
     let savedUrl = bgQ.tabTranscriptFile(for: "tab-9", on: "local")
     bgQ.saveTabTranscript([savedPlain], to: savedUrl)
+    bgQ.persistQ.sync {}
     bgQ.meetTabs([ChatTabInfo.mainDefault(), ChatTabInfo(id: "tab-9", title: "Saved Q", created: 1, updated: 1)], rev: 1, from: "local")
     check("background tab with saved plain question highlights immediately after meetTabs without opening it",
           bgQ.activeTabID == "main" && bgQ.tabHasOpenQuestion("tab-9"))
@@ -1038,6 +1040,7 @@ func runChatTabsUnitTests(check: (String, Bool) -> Void) {
     bgQ.msgs.append(Msg(.you, "Yes, merge it"))
     check("answering plain question clears open-question highlight on tab",
           !bgQ.tabHasOpenQuestion("tab-9"))
+    bgQ.persistQ.sync {}
     try? FileManager.default.removeItem(at: savedUrl)
 
     // 9. ChatTabStrip renders cleanly in Default (light & dark) and Phosphor, including highlighted asking tabs
