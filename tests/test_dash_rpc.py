@@ -2640,7 +2640,7 @@ def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, 
     fast_b = page_design.suggest("fix-ci", path=str(p_b))
     assert str(p_a) in fast_a["prompt"] and str(p_b) in fast_b["prompt"] and len(asked) == 2
 
-    # Clearing Repo A's suggest cache via run_ops.tree_reset_attempts leaves Repo B's cache intact
+    # Clearing Repo A's suggest cache via run_ops entry points leaves Repo B's cache intact
     from dash_rpc import run_ops
 
     run_ops.tree_reset_attempts(str(p_a))
@@ -2648,11 +2648,28 @@ def test_suggest_cache_isolates_duplicate_names_with_identical_key(monkeypatch, 
     still_b = page_design._fast_cached_suggest("fix-ci", None, path=str(p_b))
     assert still_b is not None and str(p_b) in still_b["prompt"]
 
+    # Verify tree_attempt, _record_run_launch, and _record_fresh_launch forward Repo A's path without evicting Repo B
+    cleared_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(dash, "_clear_suggest_cache", lambda *a: cleared_calls.append(a))
+    run_ops.tree_attempt(str(p_a), json.dumps({"step": "mr_open", "kind": "suggest"}))
+    assert cleared_calls[-1] == ("fix-ci", str(p_a))
+    monkeypatch.setattr(greenlight, "history_file", lambda _n: home / "hist.md")
+    run_ops._record_run_launch(
+        {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", "suggest", "board", False, "repoA:fix-ci", "codex", {"ok": True}, None
+    )
+    assert cleared_calls[-1] == ("fix-ci", str(p_a))
+    run_ops._record_fresh_launch(
+        {"path": str(p_a), "worktreeId": "wt-a"}, rows[0], "fix-ci", "do it", None, "codex", {"ok": True}, None
+    )
+    assert cleared_calls[-1] == ("fix-ci", str(p_a))
+
 
 def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_path):
+    import decisions
     import fullsend
     import greenlight
     import orchestrate
+    import time
     import ws_state
     from dash_rpc import admin
 
@@ -2661,6 +2678,8 @@ def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_pat
     monkeypatch.setenv("GREENLIGHT_HOME", str(home))
     monkeypatch.setattr(greenlight, "STATE", home)
     monkeypatch.setattr(ws_state, "DIR", home / "ws")
+    now_int = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: float(now_int) + 0.75)
     p_repo = tmp_path / "repo"
     p_sub = tmp_path / "repo-sub"
     p_repo.mkdir()
@@ -2672,20 +2691,25 @@ def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_pat
     (home / "last.json").write_text(json.dumps({"ts": 1, "rows": rows}))
 
     ws_state.set_steward("repo", True)
-    now_int = int(__import__("time").time())
+    old_rec = {"id": "d-old", "key": "@drift:repo:old111", "ts": 100, "last_ts": 100, "asked": 1, "open": True}
     open_pings = {
         "@drift:repo:old111": 100,
         "@drift:repo:fix-ci:other222": 100,
         "@drift:repo:same_sec": now_int,  # same integer second as confirm started (concurrent _act_drift race)
     }
-    resolved: list[str] = []
+    open_records: list[dict[str, object]] = [old_rec]
+    resolved: list[tuple[str, object]] = []
+    released: list[str] = []
     monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
-    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why: (resolved.append(pk), open_pings.pop(pk, None)))
+    monkeypatch.setattr(decisions, "load", lambda: list(open_records))
+    monkeypatch.setattr(decisions, "is_open", lambda r: bool(r.get("open", True)))
+    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why, only=None: (resolved.append((pk, only)), open_pings.pop(pk, None)))
+    monkeypatch.setattr(greenlight, "release_closed_key", lambda pk: (released.append(pk), open_pings.pop(pk, None), True)[2])
 
-    # Idempotent confirm on card `repo` closes ONLY its older orphan ping, NEVER `repo:fix-ci` or same-second concurrent ping
+    # Idempotent confirm on card `repo` closes ONLY its older orphan ping via conditional `only=rec`, NEVER `repo:fix-ci` or same-second ping
     out = admin.steward_op("confirm", "repo", path=str(p_repo))
     assert out["ok"] is True
-    assert resolved == ["@drift:repo:old111"]
+    assert resolved == [("@drift:repo:old111", old_rec)]
     assert "@drift:repo:fix-ci:other222" in open_pings
     assert "@drift:repo:same_sec" in open_pings
 
@@ -2697,14 +2721,16 @@ def test_steward_confirm_ping_isolation_and_concurrent_race(monkeypatch, tmp_pat
     open_pings["@drift:repo:active444"] = 200
     resolved.clear()
     admin.steward_op("confirm", "repo", path=str(p_repo))
-    assert resolved == ["@drift:repo:active444"]
+    assert resolved == [("@drift:repo:active444", None)]
     assert "@drift:repo:same_sec" in open_pings
 
     # Re-published last_pk in the same second is NOT closed by an idempotent confirm
-    open_pings["@drift:repo:active444"] = int(__import__("time").time())
+    open_pings["@drift:repo:active444"] = now_int
+    open_records[:] = [{"id": "d-new", "key": "@drift:repo:active444", "ts": now_int, "last_ts": now_int, "asked": 1, "open": True}]
     resolved.clear()
+    released.clear()
     admin.steward_op("confirm", "repo", path=str(p_repo))
-    assert resolved == []
+    assert resolved == [] and released == []
     assert "@drift:repo:active444" in open_pings
 
     # orchestrate._act_confirm_drift is a silent no-op if drift was already cleared concurrently
@@ -2762,6 +2788,11 @@ def test_dash_cli_opt_path_validation_and_fullsend_gone_fallback(monkeypatch, tm
     monkeypatch.setattr(dash, "suggest", lambda name, path=None, **_kw: seen_suggest.append((name, path)) or {"name": name})
     assert dash._cli_named_ws(["suggest", "--path", str(tmp_path), "-fix-ci"]) is True
     assert seen_suggest == [("-fix-ci", str(tmp_path))]
+    assert dash._cli_named_ws(["transcript", "--path", str(tmp_path), "--before", "s:1"]) is False
+    seen_transcript: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(dash, "transcript", lambda name, _before=None, path=None, **_kw: seen_transcript.append((name, path)) or {"entries": []})
+    assert dash._cli_named_ws(["transcript", "--path", str(tmp_path), "-fix-ci"]) is True
+    assert seen_transcript == [("-fix-ci", str(tmp_path))]
 
     # fullsend_op("off", ..., path=...) falls back to _leave_gone(path) when workspace disappeared from last.json
     gone_path = str(tmp_path / "repoB" / "gone-ws")

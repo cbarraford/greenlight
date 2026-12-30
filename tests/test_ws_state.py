@@ -370,22 +370,26 @@ def test_confirm_drift_is_idempotent_when_already_cleared(gl_home):
     card3, pk3 = ws_state.confirm_drift("ws-idle")
     assert pk3 is None and card3["steward_confirmed_prev"]["ping_key"] == "@drift:ws-idle:abc"
 
-    # Expected drift guard refuses to confirm a replacement drift that arrived concurrently
+    # Expected drift guard refuses to confirm a replacement drift (including same kind/sha/target with newer ts)
     stale = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 10}
-    replacement = {"kind": "target_changed", "sha": "new22222", "target": "release", "old_value": "main", "ping_key": "@drift:ws-idle:new", "ts": 20}
+    recreated = {"kind": "head_changed", "sha": "old11111", "old_value": "00001111", "ping_key": "@drift:ws-idle:old", "ts": 25}
     with ws_state.lock():
         c = ws_state.load("ws-idle")
-        c["steward_drift"] = replacement
+        c["steward_drift"] = recreated
         ws_state.save(c)
     c_mis, pk_mis = ws_state.confirm_drift("ws-idle", expected=stale)
-    assert pk_mis is None and c_mis["steward_drift"] == replacement
-    c_ok, pk_ok = ws_state.confirm_drift("ws-idle", expected=replacement)
-    assert pk_ok == "@drift:ws-idle:new" and c_ok["steward_drift"] is None
+    assert pk_mis is None and c_mis["steward_drift"] == recreated
+    c_ok, pk_ok = ws_state.confirm_drift("ws-idle", expected=recreated)
+    assert pk_ok == "@drift:ws-idle:old" and c_ok["steward_drift"] is None
 
 
 def test_cli_steward_ping_cleanup_isolation(gl_home, monkeypatch, capsys):
+    import decisions
     import greenlight
 
+    now_f = 1_700_000_000.75
+    now_int = 1_700_000_000
+    monkeypatch.setattr(ws_state.time, "time", lambda: now_f)
     ws_state.set_steward("repo", True)
     with ws_state.lock():
         c = ws_state.load("repo")
@@ -397,27 +401,50 @@ def test_cli_steward_ping_cleanup_isolation(gl_home, monkeypatch, capsys):
         "@rereview:repo:rr1": 10,
         "@rereview:repo:sub:rr2": 10,
     }
-    resolved = []
+    open_records: list[dict] = []
+    resolved: list[tuple[str, object]] = []
+    released: list[str] = []
     monkeypatch.setattr(greenlight, "pinged", lambda: dict(open_pings))
-    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why: (resolved.append(pk), open_pings.pop(pk, None)))
+    monkeypatch.setattr(decisions, "load", lambda: list(open_records))
+    monkeypatch.setattr(decisions, "is_open", lambda r: bool(r.get("open", True)))
+    monkeypatch.setattr(greenlight, "resolve", lambda pk, _why, only=None: (resolved.append((pk, only)), open_pings.pop(pk, None)))
+    monkeypatch.setattr(greenlight, "release_closed_key", lambda pk: (released.append(pk), open_pings.pop(pk, None), True)[2])
 
     ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
     capsys.readouterr()
-    assert resolved == ["@drift:repo:p1"]
+    assert resolved == [("@drift:repo:p1", None)]
     assert "@drift:repo:sub:other" in open_pings
 
-    # Idempotent CLI re-confirm resolves lingering older last_pk without touching sibling or same-second ping
+    # Idempotent CLI re-confirm resolves older open record via conditional `only=rec`
+    old_rec = {"id": "d1", "key": "@drift:repo:p1", "ts": 10, "last_ts": 10, "asked": 1, "open": True}
     open_pings["@drift:repo:p1"] = 10
+    open_records[:] = [old_rec]
     resolved.clear()
     ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
     capsys.readouterr()
-    assert resolved == ["@drift:repo:p1"]
+    assert resolved == [("@drift:repo:p1", old_rec)]
+
+    # Same-second re-published ping (ts == now_int) is NOT closed by idempotent CLI confirm
+    open_pings["@drift:repo:p1"] = now_int
+    open_records[:] = [{"id": "d2", "key": "@drift:repo:p1", "ts": now_int, "last_ts": now_int, "asked": 1, "open": True}]
+    resolved.clear()
+    released.clear()
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert resolved == [] and released == [] and "@drift:repo:p1" in open_pings
+
+    # Older orphan pinged entry with no open decision record uses atomic release_closed_key
+    open_pings["@drift:repo:p1"] = 10
+    open_records.clear()
+    ws_state._cli_steward(["steward", "repo", "confirm", "--json"], lambda _f: None)
+    capsys.readouterr()
+    assert released == ["@drift:repo:p1"] and resolved == []
 
     # CLI off closes only exact card's @rereview ping, not repo:sub's
     resolved.clear()
     ws_state._cli_steward(["steward", "repo", "off", "--json"], lambda _f: None)
     capsys.readouterr()
-    assert resolved == ["@rereview:repo:rr1"]
+    assert resolved == [("@rereview:repo:rr1", None)]
     assert "@rereview:repo:sub:rr2" in open_pings
 
 

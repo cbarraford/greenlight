@@ -13457,6 +13457,15 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   await page.evaluate(() => { ui.dqOut = {}; mc.steward({op: "confirm", name: "fix-ci", path: "/mac/repoB/fix-ci", host: "local", error: "transient error"}) });
   assert.equal(await page.locator("#dq .dqrow[data-key='d:fix-ci']").count(), 1, "only local drift row visibly reappears in Desk");
   assert.ok((await page.locator("#dq .dqrow[data-key='d:fix-ci']").getAttribute("data-id") || "").includes("/mac/repoB/fix-ci"), "restored row is the local twin");
+  // Vanished twin error hits liveIds fallback: clears vanished done entry while preserving live boxDrift done entry
+  await page.evaluate(() => {
+    const vanishedId = `d:${JSON.stringify(["fix-ci", "gone-mac", "/vanished/fix-ci"])}`;
+    ui.dq.done[vanishedId] = "sig-vanished";
+    mc.steward({op: "confirm", name: "fix-ci", path: "/vanished/fix-ci", host: "local", error: "gone"});
+  });
+  const dqIdsAfterVanished = await page.evaluate(() => Object.keys(ui.dq.done));
+  assert.ok(!dqIdsAfterVanished.some(id => id.includes("/vanished/fix-ci")), "vanished twin done entry cleared via fallback");
+  assert.ok(dqIdsAfterVanished.some(id => id.includes("/srv/repoB/fix-ci")), "live boxDrift done entry protected by liveIds");
   await page.evaluate(() => dqClose());
 
   // 1c. Steward broadcast for repoB must NOT overwrite an open hover card for repoA, and hover card Next step runs the hovered twin
@@ -13545,6 +13554,18 @@ test("duplicate-name cross-repo and dual-host twins post host and path on stewar
   });
   const sugAfterVanished = await page.evaluate(() => sugGet(ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci"))?.prompt);
   assert.equal(sugAfterVanished, "Fix repo A CI", "surviving twin keeps its own prompt");
+
+  // 4c-ii. Transient empty snapshot + late targeted suggest reply clears abandoned loading state so reappearance can retry
+  await page.evaluate(s => {
+    const a = ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci");
+    sugSet(a, {loading: true, sig: "keyA"});
+    mc.update({ts: 13, scanned: 13, pucks: []});
+    mc.suggest({name: "fix-ci", path: "/srv/repoA/fix-ci", host: "box", key: "keyA", sig: "sigA", error: "transient"}, "", []);
+    window.__posts = [];
+    mc.update(s);
+    suggestCon(ui.snap.pucks.find(p => p.path === "/srv/repoA/fix-ci"));
+  }, {ts: 14, scanned: 14, pucks: [repoA, repoBIdle]});
+  assert.equal((await posts(page, "suggest")).at(-1)?.path, "/srv/repoA/fix-ci", "abandoned loading cleared on empty-snapshot reply so reappearance can retry");
 
   // 4d. Clicking Next step on Repo B's hover card runs Repo B's own prompt and path (not Repo A's)
   await page.evaluate(() => {

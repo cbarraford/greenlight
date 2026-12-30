@@ -9935,7 +9935,7 @@ function sugGet(p){
 }
 function sugSet(p, val){
   if (!p) return;
-  const k = wsKey(p), v = {...val, _k: k};
+  const k = wsKey(p), v = {...val, _k: k, _name: p.name || "", _path: p.path || "", _runHost: p._runHost || ""};
   ui.sugByKey[k] = v;
   if (!ui.sug[p.name] || ui.sug[p.name]._k === k || actionPuck(p.name) === p) ui.sug[p.name] = v;
 }
@@ -10993,6 +10993,12 @@ window.mc = {
     const matched = targeted && arr(ui.snap?.pucks).find(x => x.name === name && (!r.path || x.path === r.path) && (!r.host || !x._runHost || x._runHost === r.host));
     if (targeted && !matched) {
       if (pending && (pending.retry === ticket || displaced.includes(pending.retry))) ui.autorun.delete(name);
+      for (const [k, v] of Object.entries(ui.sugByKey || {})) {
+        if (v?.loading && v._name === name && (!r.path || v._path === r.path) && (!r.host || !v._runHost || v._runHost === r.host)) {
+          delete ui.sugByKey[k];
+          if (ui.sug[name]?._k === k) delete ui.sug[name];
+        }
+      }
       return;
     }
     const pendingPuck = pending && arr(ui.snap?.pucks).find(x => x.name === name && nextTarget(x) === pending.target);

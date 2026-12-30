@@ -494,45 +494,6 @@ def settings(op: str, arg: str, stdin: str, *, source: DashDataSource | None = N
     )
 
 
-def _ping_for_card(ping_key: str, prefix: str, card_key: str) -> bool:
-    """Exact card match for `@<prefix>:<card_key>:<suffix>` (no prefix collision with `card_key:sub`)."""
-    return ping_key.startswith(f"@{prefix}:") and ping_key.rpartition(":")[0] == f"@{prefix}:{card_key}"
-
-
-def _ping_ts(raw: Any) -> float | None:
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return float(raw)
-    if isinstance(raw, dict):
-        ts = raw.get("ts")
-        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-            return float(ts)
-    return None
-
-
-def _resolve_steward_pings(op: str, key: str, card: dict[str, Any], ping_key: str | None, started: int) -> None:
-    import greenlight  # noqa: PLC0415
-    import ws_state  # noqa: PLC0415
-
-    with contextlib.suppress(Exception):
-        open_pings = greenlight.pinged()
-        to_close: list[str] = []
-        if ping_key and ping_key in open_pings:
-            to_close.append(ping_key)
-        elif op == "confirm" and ping_key is None and not ws_state.load(key).get("steward_drift"):
-            last_pk = (card.get("steward_confirmed_prev") or {}).get("ping_key")
-            candidates = [last_pk] if last_pk and last_pk in open_pings else (
-                [] if last_pk else [k for k in open_pings if _ping_for_card(k, "drift", key)]
-            )
-            for k in candidates:
-                ts = _ping_ts(open_pings.get(k)) if isinstance(open_pings, dict) else None
-                if ts is None or ts < started:
-                    to_close.append(k)
-        if op == "off":
-            to_close.extend(k for k in open_pings if _ping_for_card(k, "rereview", key))
-        for pk in dict.fromkeys(to_close):
-            greenlight.resolve(pk, f"steward {op}")
-
-
 def steward_op(op: str, arg: str, *, path: str | None = None) -> dict[str, Any]:
     """Toggle steward mode, confirm head/target drift, or read per-MR activity on a workspace card."""
     import time  # noqa: PLC0415
@@ -552,7 +513,7 @@ def steward_op(op: str, arg: str, *, path: str | None = None) -> dict[str, Any]:
     else:
         return {"error": f"unknown steward op: {op}"}
     if ping_key or op in ("off", "confirm"):
-        _resolve_steward_pings(op, key, c, ping_key, started)
+        ws_state.resolve_steward_pings(op, key, c, ping_key, started)
     resolved_path = (row or {}).get("path") or path
     return {
         "ok": True,
