@@ -403,14 +403,15 @@ let support: URL = {
 let transcript = support.appendingPathComponent(selftest ? "transcript-test.json" : "transcript.json")
 let questionsFile = support.appendingPathComponent(selftest ? "questions-test.json" : "questions.json")
 
-/// Splits a trailing "Options: a | b" line off greenlight's text.
+/// Splits a trailing "Options: a | b" line off greenlight's text (matching decisions.split_options).
 func splitOptions(_ text: String) -> (String, [String]) {
-    var lines = text.components(separatedBy: "\n")
-    guard let last = lines.last?.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "`")),
-          last.lowercased().hasPrefix("options:") else { return (text, []) }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    var lines = trimmed.components(separatedBy: "\n")
+    guard let last = lines.last?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "`")),
+          last.lowercased().hasPrefix("options:") else { return (trimmed, []) }
     lines.removeLast()
     return (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines),
-            last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+            last.dropFirst(8).split(separator: "|").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
 }
 
 /// The option a typed message is, whatever its case, spacing or closing punctuation (decisions.py chat_pick), else nil. "Merge it?" asks back.

@@ -50,6 +50,38 @@ def decisions_env(gl_home):
 def test_split_options():
     assert decisions.split_options("a?\n`Options: x | y |`") == ("a?", ["x", "y"])
     assert decisions.split_options("no options here") == ("no options here", [])
+    assert decisions.split_options("Deploy?\nOptions: Yes | No\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\n   \nOptions: Yes | No\n   \n\t\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\r\nOptions: Yes | No\r\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\n`Options: Yes | No | `\n") == ("Deploy?", ["Yes", "No"])
+    assert decisions.split_options("Deploy?\n  \n") == ("Deploy?", [])
+    assert decisions.split_options("  \n\t\n ") == ("", [])
+
+
+def test_ping_trailing_newline_tagged_answer_roundtrip(decisions_env):
+    """A ping ending in a trailing newline or whitespace-only lines settles under strict @record matching."""
+    greenlight.ping("Deploy?\nOptions: Yes | No\n", key="@test", kind="goal")
+    greenlight.ping("Deploy?\nOptions: Yes | No\n   \n\t\n", key="@test-ws", kind="goal")
+    recs = {r["key"]: r for r in decisions.load()}
+    r1, r2 = recs["@test"], recs["@test-ws"]
+    assert r1["question"] == "Deploy?" and r1["options"] == ["Yes", "No"]
+    assert r2["question"] == "Deploy?" and r2["options"] == ["Yes", "No"]
+
+    # Strict @record quote check still rejects unstripped raw outbox text or wrong ID
+    assert decisions.deliver(f'(Replying to your question@{r1["id"]}: "Deploy?\nOptions: Yes | No\n")\nYes') == {
+        "did": "stale",
+        "why": "the question changed",
+    }
+    assert decisions.deliver('(Replying to your question@unknown-id: "Deploy?")\nYes') == {
+        "did": "stale",
+        "why": "that question is no longer open",
+    }
+
+    # Normalized quote with exact @record settles each record cleanly
+    assert decisions.deliver(f'(Replying to your question@{r1["id"]}: "Deploy?")\nYes') == {"did": "chief", "id": r1["id"]}
+    assert decisions.deliver(f'(Replying to your question@{r2["id"]}: "Deploy?")\nNo') == {"did": "chief", "id": r2["id"]}
+    by_key = {r["key"]: r for r in decisions.load()}
+    assert by_key["@test"]["answer"] == "Yes" and by_key["@test-ws"]["answer"] == "No"
 
 
 def test_ping_inbox_answer_and_inferred_kinds(decisions_env):
