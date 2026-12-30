@@ -587,6 +587,26 @@ def test_empty_text_enter_send_skips_paste_buffer_and_presses_enter(monkeypatch)
     assert not any(c[0] == "send-keys" for c in tmux_calls)
 
 
+@pytest.mark.parametrize(
+    ("exc", "override", "expected"),
+    [
+        (FileNotFoundError("tmux"), None, "tmux isn't installed"),
+        (FileNotFoundError("tmux"), "/custom/tmux", "bins.tmux in config.json"),
+        (PermissionError(13, "Permission denied"), "/custom/tmux", "can't run (PermissionError): Permission denied"),
+    ],
+    ids=["missing-default", "missing-override", "oserror"],
+)
+def test_send_enter_reports_missing_or_unrunnable_tmux_binary(monkeypatch, exc, override, expected):
+    """Non-empty enter sends translate load-buffer FileNotFoundError/OSError into actionable RuntimeErrors."""
+    monkeypatch.setattr(ade_basement, "_leave_copy_mode", lambda _h: None)
+    monkeypatch.setattr(ade_basement, "tmux_bin", lambda: override or "tmux")
+    monkeypatch.setattr(ade_basement.bins, "configured", lambda _name: override)
+    monkeypatch.setattr(ade_basement.subprocess, "run", mock.Mock(side_effect=exc))
+    with pytest.raises(RuntimeError) as ei:
+        ade_basement.send("%1", "hello", True)
+    assert expected in str(ei.value)
+
+
 def test_empty_text_enter_send_submits_draft_in_real_tmux():
     """Real isolated tmux socket: sending empty text with enter=True submits an existing draft without buffer errors."""
     if not shutil.which("tmux"):
