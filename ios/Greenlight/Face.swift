@@ -302,7 +302,7 @@ struct Glance: Hashable {
         clock: @Sendable () -> Date = { .now },
         passcodeRefusal: @Sendable () -> String? = { AnswerQuestionIntent.passcodeRefusal() },
         loadHosts: @Sendable () -> Result<[Host], Vault.LoadError> = { Vault().load() },
-        send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a) },
+        send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a, retryLost: true) },
         fetch: @Sendable ([Host], String?) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0, first: $1) }
     ) async -> Feedback {
         let loadedWas = box.loadKnown()
@@ -480,7 +480,7 @@ struct AnswerQuestionIntent: AppIntent {
         clock: @Sendable () -> Date = { .now },
         passcodeRefusal: @Sendable () -> String? = { AnswerQuestionIntent.passcodeRefusal() },
         loadHosts: @Sendable () -> Result<[Host], Vault.LoadError> = { Vault().load() },
-        send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a) },
+        send: @Sendable (Host, String, String, String) async throws(Trouble) -> Outcome = { h, id, s, a throws(Trouble) in try await API.answer(h, id: id, seen: s, a, retryLost: true) },
         fetch: @Sendable ([Host], String?) async -> [(host: Host, questions: [Question]?)] = { await API.questions($0, first: $1) },
         reload: @Sendable (String) -> Void = { WidgetCenter.shared.reloadTimelines(ofKind: $0) }
     ) async -> Glance.Feedback {

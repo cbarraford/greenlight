@@ -829,10 +829,18 @@ private extension Glance.Box {
 
         let answered = NSLock()
         nonisolated(unsafe) var isSettled = false
+        nonisolated(unsafe) var dropCalls = 0
         let srv = try LocalHTTP { req in
             if req.method == "POST", req.path == "/v1/questions/q1/answer" {
                 answered.withLock { isSettled = true }
                 return .json(200, #"{"did":"tick"}"#)
+            }
+            if req.method == "POST", req.path == "/v1/questions/q-drop-once/answer" {
+                let n = answered.withLock { dropCalls += 1; return dropCalls }
+                return n == 1 ? .init(status: 0, headers: [], body: Data()) : .json(200, #"{"did":"tick"}"#)
+            }
+            if req.method == "POST", req.path == "/v1/questions/q-drop-all/answer" {
+                return .init(status: 0, headers: [], body: Data())
             }
             if req.method == "POST", req.path == "/v1/questions/a%2Fb/answer" {
                 return .json(200, #"{"did":"tick"}"#)
@@ -855,6 +863,15 @@ private extension Glance.Box {
                 _ = try await API.answer(a, id: bad, seen: "s", "Retry it")
             }
         }
+
+        // Widget retry on dropped reply: default (app) surfaces .unreachable once, widget retry recovers cleanly.
+        await #expect(throws: Trouble.unreachable) {
+            _ = try await API.answer(a, id: "q-drop-all", seen: "s", "Retry it")
+        }
+        #expect(srv.requests.filter { $0.path == "/v1/questions/q-drop-all/answer" }.count == 1)
+        let recovered = try await API.answer(a, id: "q-drop-once", seen: "s", "Retry it", retryLost: true)
+        #expect(recovered == .recorded)
+        #expect(srv.requests.filter { $0.path == "/v1/questions/q-drop-once/answer" }.count == 2)
 
         // Full default API.answer + API.questions path over LocalHTTP and shared Keychain Box.
         let fb = await Glance.answer(

@@ -421,7 +421,7 @@ enum API {
 
     private struct Fault: Decodable { let why: String?, did: String? }
 
-    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = usual) async throws(Trouble) -> (Int, Data, String?) {
+    private static func call(_ method: String, _ url: URL, token: String? = nil, etag: String? = nil, body: (any Encodable & Sendable)? = nil, secs: TimeInterval = usual, retryLost: Bool = false) async throws(Trouble) -> (Int, Data, String?) {
         var r = URLRequest(url: url, timeoutInterval: secs)
         r.httpMethod = method
         if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
@@ -431,8 +431,10 @@ enum API {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         var got = await load(r)
-        // a connection kept from before the phone moved networks is found dead on its next use; reading again is always safe
-        if case .failure(let e) = got, method == "GET", (e as? URLError)?.code == .networkConnectionLost, (try? await Task.sleep(for: .milliseconds(500))) != nil { got = await load(r) }
+        // a connection kept from before the phone moved networks or a widget extension woke is found dead on its next use; reads and idempotent widget answers are safe to send again
+        if case .failure(let e) = got, let code = (e as? URLError)?.code,
+           (method == "GET" && code == .networkConnectionLost) || (retryLost && (code == .networkConnectionLost || code == .timedOut)),
+           (try? await Task.sleep(for: .milliseconds(500))) != nil { got = await load(r) }
         guard case .success(let (data, reply)) = got, let http = reply as? HTTPURLResponse else { throw .unreachable }
         return (http.statusCode, data, http.value(forHTTPHeaderField: "ETag"))
     }
@@ -527,11 +529,11 @@ enum API {
     }
 
     /// Sends an answer using the `id` and `seen` shown on screen or in a widget.
-    static func answer(_ h: Host, id: String, seen: String, _ answer: String) async throws(Trouble) -> Outcome {
+    static func answer(_ h: Host, id: String, seen: String, _ answer: String, retryLost: Bool = false) async throws(Trouble) -> Outcome {
         let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean != ".", clean != ".." else { throw Trouble.refused("That question isn't valid.") }
         let url = h.url.appending(component: "v1").appending(component: "questions").appending(component: clean).appending(component: "answer")
-        let (code, data, _) = try await call("POST", url, token: h.token, body: ["seen": seen, "answer": answer])
+        let (code, data, _) = try await call("POST", url, token: h.token, body: ["seen": seen, "answer": answer], retryLost: retryLost)
         let f = try? JSONDecoder().decode(Fault.self, from: data)
         switch f?.did {
         case "changed": return .changed
