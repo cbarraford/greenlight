@@ -24,6 +24,7 @@ non-syntax findings on that line.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -32,6 +33,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 HTML_PAGES = ("dashboard.html", "terminal.html", "stage.html")
@@ -321,30 +323,170 @@ def extract_html_scripts(html_path: Path) -> list[ScriptBlock]:
     return blocks
 
 
+@dataclass(frozen=True)
+class SyntaxItem:
+    label: str
+    path: Path
+    source: str | None = None
+    line_offset: int = 0
+    is_module: bool = False
+    is_html: bool = False
+
+
+_BATCH_NODE_CHECK_JS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const CJS_PARAMS = ["exports", "require", "module", "__filename", "__dirname"];
+const items = JSON.parse(fs.readFileSync(0, "utf8"));
+const errors = [];
+
+function formatErr(err) {
+  const stack = err && err.stack ? String(err.stack) : String(err);
+  const lines = stack.split("\n");
+  const idx = lines.findIndex((l) => /^\s+at\s/.test(l));
+  return (idx > 0 ? lines.slice(0, idx) : lines).join("\n").trim();
+}
+
+function checkCjs(code, filename, lineOffset) {
+  const clean = code.charCodeAt(0) === 0xFEFF ? code.slice(1) : code;
+  const src = clean.startsWith("#!") ? "//" + clean.slice(2) : clean;
+  vm.compileFunction(src, CJS_PARAMS, { filename, lineOffset });
+}
+
+for (let i = 0; i < items.length; i++) {
+  const it = items[i];
+  const code = it.code !== undefined ? it.code : fs.readFileSync(it.path, "utf8");
+  const lineOffset = it.lineOffset || 0;
+  try {
+    if (it.isModule) {
+      if (typeof vm.SourceTextModule !== "function") {
+        errors.push({ index: i, detail: "", fallback: true });
+        continue;
+      }
+      new vm.SourceTextModule(code, { identifier: it.label, lineOffset });
+    } else if (it.isCjs) {
+      checkCjs(code, it.label, lineOffset);
+    } else {
+      try {
+        new vm.Script(code, { filename: it.label, lineOffset });
+      } catch (scriptErr) {
+        if (it.isHtml) throw scriptErr;
+        try {
+          checkCjs(code, it.label, lineOffset);
+        } catch (_cjsErr) {
+          if (typeof vm.SourceTextModule === "function") {
+            try {
+              new vm.SourceTextModule(code, { identifier: it.label, lineOffset });
+              continue;
+            } catch (_esmErr) {
+              // Fall through to report syntax error with exact filename:line
+            }
+          }
+          const esmHint = /\b(?:import|export)\b/.test(String(scriptErr && scriptErr.message || ""));
+          errors.push({ index: i, detail: formatErr(scriptErr), fallback: esmHint });
+        }
+      }
+    }
+  } catch (err) {
+    errors.push({ index: i, detail: formatErr(err), fallback: Boolean(it.isModule) });
+  }
+}
+process.stdout.write(JSON.stringify(errors));
+""".strip()
+
+
+def _node_check_fallback(node: str, item: SyntaxItem, initial_detail: str) -> str | None:
+    """Run `node --check` on one item when the batched pass needs exact ESM diagnostics (or lacks SourceTextModule)."""
+    if item.is_html:
+        ext = "mjs" if item.is_module else "js"
+        with tempfile.TemporaryDirectory(prefix="gl-js-check-") as tmp:
+            probe = Path(tmp) / f"{item.path.stem}.{ext}"
+            probe.write_text("\n" * item.line_offset + (item.source or ""), encoding="utf-8")
+            p = subprocess.run([node, "--check", str(probe)], capture_output=True, text=True, timeout=15)
+            targets = (str(probe.resolve()), str(probe))
+    else:
+        p = subprocess.run([node, "--check", str(item.path)], capture_output=True, text=True, timeout=15)
+        targets = (str(item.path.resolve()), str(item.path))
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout).strip()
+        for t in targets:
+            detail = detail.replace(t, item.label)
+        return detail
+    return initial_detail or None
+
+
+def batch_check_js_syntax(items: list[SyntaxItem], node: str) -> list[tuple[SyntaxItem, str]]:
+    """Syntax-check all JS files and inline HTML scripts in a single batched Node process."""
+    if not items:
+        return []
+    payload: list[dict[str, Any]] = []
+    for item in items:
+        entry: dict[str, Any] = {
+            "label": item.label,
+            "lineOffset": item.line_offset,
+            "isModule": item.is_module,
+            "isCjs": (not item.is_html) and item.path.suffix.lower() == ".cjs",
+            "isHtml": item.is_html,
+        }
+        if item.source is not None:
+            entry["code"] = item.source
+        else:
+            entry["path"] = str(item.path)
+        payload.append(entry)
+    p = subprocess.run(
+        [node, "--no-warnings", "--experimental-vm-modules", "-e", _BATCH_NODE_CHECK_JS],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if p.returncode != 0:
+        detail = (p.stderr or p.stdout).strip() or f"exit {p.returncode}"
+        return [(items[0], f"node batch syntax check failed: {detail[:300]}")]
+    try:
+        raw_errors = json.loads(p.stdout)
+    except ValueError as exc:
+        return [(items[0], f"node batch syntax check returned invalid JSON: {exc}")]
+    if not isinstance(raw_errors, list):
+        return [(items[0], "node batch syntax check returned unexpected output")]
+    results: list[tuple[SyntaxItem, str]] = []
+    for err in raw_errors:
+        idx = err.get("index")
+        if not isinstance(idx, int) or not (0 <= idx < len(items)):
+            continue
+        item = items[idx]
+        detail = str(err.get("detail") or "")
+        if err.get("fallback"):
+            resolved = _node_check_fallback(node, item, detail)
+            if resolved is None:
+                continue
+            detail = resolved
+        results.append((item, detail))
+    return results
+
+
 def _check_node_syntax(blocks: list[ScriptBlock], root: Path) -> list[Finding]:
     node = shutil.which("node")
     if not node:
         if os.environ.get("CI") == "true":
             return [Finding("js_lint", 1, "JS001", "node is required in CI for JS syntax checks")]
         return []
+    items = [
+        SyntaxItem(
+            label=_rel_path(blk.path, root),
+            path=blk.path,
+            source=blk.source if blk.is_html else None,
+            line_offset=blk.start_line - 1 if blk.is_html else 0,
+            is_module=blk.is_module,
+            is_html=blk.is_html,
+        )
+        for blk in blocks
+    ]
     findings: list[Finding] = []
-    with tempfile.TemporaryDirectory(prefix="gl-js-lint-") as tmp:
-        tmp_dir = Path(tmp)
-        for idx, blk in enumerate(blocks, 1):
-            rel = _rel_path(blk.path, root)
-            if blk.is_html:
-                ext = "mjs" if blk.is_module else "js"
-                probe = tmp_dir / f"{blk.path.stem}_{idx}.{ext}"
-                probe.write_text("\n" * (blk.start_line - 1) + blk.source, encoding="utf-8")
-                target = probe
-            else:
-                target = blk.path
-            p = subprocess.run([node, "--check", str(target)], capture_output=True, text=True, timeout=15)
-            if p.returncode != 0:
-                detail = (p.stderr or p.stdout).strip().replace(str(target), rel)
-                lineno = _parse_node_error_line(detail, blk.start_line)
-                first_msg = _first_syntax_message(detail)
-                findings.append(Finding(rel, lineno, "JS001", f"syntax error: {first_msg}"))
+    for item, detail in batch_check_js_syntax(items, node):
+        lineno = _parse_node_error_line(detail, item.line_offset + 1)
+        first_msg = _first_syntax_message(detail)
+        findings.append(Finding(item.label, lineno, "JS001", f"syntax error: {first_msg}"))
     return findings
 
 
