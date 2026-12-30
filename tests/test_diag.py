@@ -1702,21 +1702,26 @@ def test_doctor_driver_recognizes_auto_watch_and_disabled_automations(diag_env, 
         " 12 01:00 python3 scripts/auto.py watchtower\n",
         " 13 01:00 python3 /tmp/notauto.py watch\n",
         " 14 01:00 python3 /tmp/worker.py scripts/auto.py watch\n",
-        " 15 01:00 grep python3 scripts/auto.py watch\n",
-        " 16 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
-        " 17 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
-        " 18 01:00 /usr/bin/grep foo/bar/python3 scripts/auto.py watch\n",
-        " 19 01:00 python3\n 20 01:00 -u scripts/auto.py watch\n",
+        " 15 01:00 python3 -c auto.py watch\n",
+        " 16 01:00 python3 -m auto.py watch\n",
+        " 17 01:00 python3 -cprint(123) auto.py watch\n",
+        " 18 01:00 grep python3 scripts/auto.py watch\n",
+        " 19 01:00 grep /usr/bin/python3 scripts/auto.py watch\n",
+        " 20 01:00 grep foo/bar/python3 scripts/auto.py watch\n",
+        " 21 01:00 /usr/bin/grep foo/bar/python3 scripts/auto.py watch\n",
+        " 22 01:00 python3\n 23 01:00 -u scripts/auto.py watch\n",
     ):
         monkeypatch.setattr(diag.subprocess, "run", lambda *a, _l=fake, **k: subprocess.CompletedProcess(a, 0, _l, ""))
         out.clear()
         diag._doctor_driver(lambda check, ok, **kw: out.append({"check": check, "ok": ok, **kw}), disabled, now=1400.0)
         assert {c["check"]: c for c in out}["tick_driver"] == {"check": "tick_driver", "ok": False, "state": "none"}, fake
 
-    # 5. Linear-time check on long adversarial command lines (no quadratic backtracking)
+    # 5. Linear-time and filesystem-free on long adversarial command lines (no stat calls, no quadratic backtracking)
+    monkeypatch.setattr(diag.os.path, "isfile", lambda *a, **k: (_ for _ in ()).throw(AssertionError("unexpected stat")))
     t0 = time.monotonic()
     assert not diag._is_watch_cmd("/bin/x" + " ./x/python3" * 4000 + " no")
     assert not diag._is_watch_cmd("/opt/x" + " ./x/python3" * 4000 + " auto.py watch")
+    assert not diag._is_watch_cmd("/opt/x" + " dir" * 4000 + " auto.py watch")
     assert time.monotonic() - t0 < 0.2
 
 

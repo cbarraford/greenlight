@@ -1136,11 +1136,7 @@ def _is_watch_cmd(cmd):
         return False
     if _PY_BIN_RE.fullmatch(toks[0]):
         k = 0
-    elif (
-        toks[0].startswith(("/", "./", "../", "~/"))
-        and toks[0].rsplit("/", 2)[-2] not in ("bin", "sbin")
-        and not os.path.isfile(os.path.expanduser(toks[0]))
-    ):
+    elif toks[0].startswith(("/", "./", "../", "~/")) and toks[0].rsplit("/", 2)[-2] not in ("bin", "sbin"):
         k = -1
         for j in range(1, len(toks) - 2):
             if toks[j].startswith(("-", "/", "./", "../", "~/")):
@@ -1153,7 +1149,7 @@ def _is_watch_cmd(cmd):
     else:
         return False
     i = k + 1
-    while i < len(toks) - 2 and toks[i].startswith("-") and toks[i] not in ("-c", "-m"):
+    while i < len(toks) - 2 and toks[i].startswith("-") and not toks[i].startswith(("-c", "-m")):
         i += 1
     return toks[i].rsplit("/", 1)[-1].lower() in ("auto.py", "microtick.py") and toks[i + 1].lower() == "watch"
 
