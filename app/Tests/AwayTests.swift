@@ -131,12 +131,16 @@ func runAwayHoursUnitTests(check: (String, Bool) -> Void) {
         try? p3.write(to: tmpProj)
         try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 450.0)], ofItemAtPath: tmpProj.path)
         syncCore.syncProjects(with: "devbox", file: tmpProj, force: true)
+        try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0.0)], ofItemAtPath: tmpProj.path)
+        syncCore.syncProjects(with: "devbox", file: tmpProj, force: true)
         try? FileManager.default.removeItem(at: tmpProj)
-        check("projects sharing: shareProjects routes to hosts and syncProjects reads projects.json with its mtime",
-              syncMock.calls.count >= 2
+        check("projects sharing: shareProjects routes to hosts and syncProjects preserves mtime (including epoch 0)",
+              syncMock.calls.count >= 3
               && syncMock.calls.first?.remote.contains("/projects.py set --at 500.000") == true
+              && syncMock.calls[syncMock.calls.count - 2].host == "devbox"
+              && syncMock.calls[syncMock.calls.count - 2].remote.contains("/projects.py set --at 450.000") == true
               && syncMock.calls.last?.host == "devbox"
-              && syncMock.calls.last?.remote.contains("/projects.py set --at 450.000") == true
+              && syncMock.calls.last?.remote.contains("/projects.py set --at 0.000") == true
               && syncMock.calls.last?.stdin == String(decoding: p3, as: UTF8.self))
         try? FileManager.default.removeItem(at: projCore.transcriptFile)
         try? FileManager.default.removeItem(at: projCore.questionsURL)

@@ -687,9 +687,155 @@ import Testing
         #expect(store.filteredRunwayMerged.map(\.id) == ["m-b"])
 
         let resolver = store.makeProjectResolver()
-        let hosts = store.runwayMergedHosts
+        let copies = store.runwayMergedCopies
         let mergedB = try #require(store.runwayMerged.first { $0.id == "m-b" })
-        #expect(Runway.matchesMerged(mergedB, query: "retail", projects: resolver.searchTerms(for: [mergedB.project], onAny: hosts[mergedB.id] ?? [])))
+        #expect(Runway.matchesMerged(mergedB, query: "retail", projects: resolver.searchTerms(for: copies[mergedB.id] ?? [])))
+    }
+
+    @Test @MainActor func duplicateDecidedAndMergedAcrossHostsRetainPerCopyProvenance() throws {
+        let hA = host("box-a", "da"), hB = host("box-b", "db")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        known.keep(try decode(LoftPage.self, #"""
+        {"goals":[],"shipped":[{"id":"s-same","title":"Same ship","project":"acme/shop","at":10}],
+         "decided":[{"what":"Ship it","why":"green","goal":"g1","workspace":"w1","project":"acme/shop","at":10}],
+         "confidence":"auto","projects":[{"id":"p1","name":"Commerce","repos":["shop"]}]}
+        """#), "loft", hA)
+        known.keep(try decode(LoftPage.self, #"""
+        {"goals":[],"shipped":[{"id":"s-same","title":"Same ship","project":"acme/shop-b","at":20}],
+         "decided":[{"what":"Ship it","why":"green","goal":"g1","workspace":"w1","project":"acme/shop","at":10}],
+         "confidence":"auto","projects":[{"id":"p2","name":"Retail","repos":["shop","shop-b"]}]}
+        """#), "loft", hB)
+        known.keep(try decode(RunwayPage.self, #"""
+        {"stages":["Build"],"tracks":[],"merged":[{"id":"m-same","project":"acme/shop","pr":7,"ref":"#7","title":"Same merge","at":10,"checked":1,"part":0,"of":1,"summary":"ok"}],
+         "projects":[{"id":"p1","name":"Commerce","repos":["shop"]}]}
+        """#), "runway", hA)
+        known.keep(try decode(RunwayPage.self, #"""
+        {"stages":["Build"],"tracks":[],"merged":[{"id":"m-same","project":"acme/shop-b","pr":7,"ref":"#7","title":"Same merge","at":20,"checked":1,"part":0,"of":1,"summary":"ok"}],
+         "projects":[{"id":"p2","name":"Retail","repos":["shop","shop-b"]}]}
+        """#), "runway", hB)
+
+        let store = makeStore([hA, hB], known: known)
+        #expect(store.decided.count == 1)
+        #expect(store.shipped.count == 1)
+        #expect(store.runwayMerged.count == 1)
+
+        store.toggleProject("Retail")
+        #expect(store.filteredDecided.count == 1, "duplicate decision reported by box-b matches Retail")
+        #expect(store.filteredShipped.count == 1)
+        #expect(store.filteredRunwayMerged.count == 1)
+
+        store.clearProjectFilter()
+        store.toggleProject("Commerce")
+        #expect(store.filteredDecided.count == 1, "duplicate decision reported by box-a matches Commerce")
+        #expect(store.filteredShipped.count == 1, "older copy on box-a retains its own project for Commerce")
+        #expect(store.filteredRunwayMerged.count == 1, "older merge copy on box-a retains its own project for Commerce")
+
+        let resolver = store.makeProjectResolver()
+        let merged = try #require(store.runwayMerged.first)
+        let terms = resolver.searchTerms(for: store.runwayMergedCopies[merged.id] ?? [])
+        #expect(Runway.matchesMerged(merged, query: "commerce", projects: terms))
+        #expect(Runway.matchesMerged(merged, query: "retail", projects: terms))
+    }
+
+    @Test @MainActor func unchangedProjectHTTP200PreservesEnrichedBoardAcrossRelaunch() async throws {
+        final class Mode: @unchecked Sendable { var qSeq = 0 }
+        let mode = Mode()
+        let srv = try LocalHTTP(loft: { _ in
+            .json(200, #"""
+            {"goals":[],"shipped":[],"decided":[],"confidence":"auto",
+             "projects":[
+               {"id":"p1","name":"Commerce","repos":["shop-local","acme/shop"]},
+               {"id":"pchecked","name":"CheckedIn","repos":["acme/extra"]}
+             ]}
+            """#)
+        }) { req in
+            if req.path == "/v1/questions" {
+                mode.qSeq += 1
+                return .json(200, #"""
+                {"questions":[{"id":"q\#(mode.qSeq)","seen":"s\#(mode.qSeq)","question":"Shop?","asked":\#(10 + mode.qSeq),"options":[],"project":"acme/shop"}],
+                 "projects":[{"id":"p1","name":"Commerce","repos":["shop-local"]}]}
+                """#, headers: [("ETag", "\"v\(mode.qSeq)\"")])
+            }
+            return .json(404, #"{"error":"not_found"}"#)
+        }
+        defer { srv.stop() }
+        let h = Host(url: srv.url, name: "box", token: "t", device: "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let store = makeStore([h], known: known)
+        await store.refresh()
+        // New question arrives (HTTP 200) with unchanged projects: must not bump qprojects cache mtime.
+        await store.refreshQuestions()
+        #expect(store.availableProjects == ["CheckedIn", "Commerce"])
+
+        // Cold relaunch from disk cache must still pick the enriched board over unchanged qprojects.
+        let reloaded = makeStore([h], known: known)
+        #expect(reloaded.availableProjects == ["CheckedIn", "Commerce"])
+        reloaded.toggleProject("Commerce")
+        #expect(reloaded.filteredAsked.map(\.q.id) == ["q2"])
+    }
+
+    @Test @MainActor func repoRemovalAndReassignmentDoNotResurrectFromStaleBoard() async throws {
+        final class Mode: @unchecked Sendable { var stage = 0 }
+        let mode = Mode()
+        let srv = try LocalHTTP(loft: { _ in
+            .json(200, #"""
+            {"goals":[],"shipped":[],"decided":[],"confidence":"auto",
+             "projects":[
+               {"id":"p1","name":"Commerce","repos":["shop","acme/shop","docs","acme/docs"]},
+               {"id":"p2","name":"Retail","repos":["pos"]}
+             ]}
+            """#)
+        }) { req in
+            if req.path == "/v1/questions" {
+                let projectsJSON: String
+                switch mode.stage {
+                case 0:
+                    projectsJSON = #"[{"id":"p1","name":"Commerce","repos":["shop","docs"]},{"id":"p2","name":"Retail","repos":["pos"]}]"#
+                case 1:
+                    // docs removed from Commerce while board cache still has docs
+                    projectsJSON = #"[{"id":"p1","name":"Commerce","repos":["shop"]},{"id":"p2","name":"Retail","repos":["pos"]}]"#
+                default:
+                    // docs reassigned to Retail and Commerce renamed to Storefront before board refreshes
+                    projectsJSON = #"[{"id":"p1","name":"Storefront","repos":["shop"]},{"id":"p2","name":"Retail","repos":["pos","docs"]}]"#
+                }
+                return .json(200, #"""
+                {"questions":[
+                  {"id":"q-shop","seen":"s1","question":"Shop?","asked":10,"options":[],"project":"acme/shop"},
+                  {"id":"q-docs","seen":"s2","question":"Docs?","asked":11,"options":[],"project":"acme/docs"}
+                ],"projects":\#(projectsJSON)}
+                """#)
+            }
+            return .json(404, #"{"error":"not_found"}"#)
+        }
+        defer { srv.stop() }
+        let h = Host(url: srv.url, name: "box", token: "t", device: "d1")
+        let known = Known(name: "test-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: known.root) }
+
+        let store = makeStore([h], known: known)
+        await store.refresh()
+        store.toggleProject("Commerce")
+        #expect(store.filteredAsked.map(\.q.id).sorted() == ["q-docs", "q-shop"])
+
+        // Stage 1: remove docs from Commerce -> acme/docs must not be resurrected from stale board
+        mode.stage = 1
+        await store.refreshQuestions()
+        #expect(store.filteredAsked.map(\.q.id) == ["q-shop"])
+        #expect(store.availableProjects.contains("acme/docs"))
+
+        // Stage 2: move docs to Retail + rename Commerce -> Storefront -> Retail owns acme/docs, Storefront owns acme/shop
+        mode.stage = 2
+        await store.refreshQuestions()
+        store.clearProjectFilter()
+        store.toggleProject("Retail")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-docs"])
+        store.clearProjectFilter()
+        store.toggleProject("Storefront")
+        #expect(store.filteredAsked.map(\.q.id) == ["q-shop"])
     }
 }
 

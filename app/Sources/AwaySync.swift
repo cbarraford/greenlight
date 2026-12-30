@@ -108,7 +108,7 @@ extension Core {
             var st = stat()
             guard fstat(fh.fileDescriptor, &st) == 0, let data = try? fh.readToEnd() else { return }
             let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-            let at = mtime > 0 ? mtime : Date().timeIntervalSince1970
+            let at = max(0.0, mtime)
             let dispatch: () -> Void = { self?.sendProjects(data, at: at, to: h) }
             if Thread.isMainThread { dispatch() } else { DispatchQueue.main.async(execute: dispatch) }
         }
@@ -132,7 +132,8 @@ extension Core {
         let stamp = String(format: "%.3f", at)
         _ = executor.run("\(pyCmd(on: h))/projects.py set --at \(stamp)", on: h, stdin: body) { [weak self] r in
             guard let self else { return }
-            if !r.succeeded && r.exitCode != 127 && !r.stderrTail.contains("No such file") {
+            let missingScript = r.exitCode == 127 || (r.exitCode == 2 && r.stderrTail.contains("projects.py") && r.stderrTail.contains("No such file"))
+            if !r.succeeded && !missingScript {
                 Diag.event("action", ["cmd": "projects_sync_err"])
             }
             self.projectsSync.inFlight.remove(key)
