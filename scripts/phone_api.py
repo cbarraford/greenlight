@@ -238,12 +238,19 @@ def revoke(device: str, waiting: bool = False) -> bool:
 def _let_go() -> bool:
     """Stop what Chief is doing for a phone that isn't paired any more. False: it couldn't be stopped.
     The two files are read one after the other, never one inside the other: phone_push.register locks them in the opposite order."""
-    device = phone_chief.worker()
-    if not device or device in _paired():
+    active = phone_chief.workers()
+    if not active:
         return True
-    did = phone_chief.stop(only=device)["did"]
-    diag.event("phone", op="let_go", did=did, name_h=diag.h(device))
-    return bool(did == "stopped")
+    paired = _paired()
+    ok = True
+    for tab_id, device in active:
+        if not device or device in paired:
+            continue
+        did = phone_chief.stop(only=device, tab_id=tab_id)["did"]
+        diag.event("phone", op="let_go", did=did, name_h=diag.h(device))
+        if did != "stopped":
+            ok = False
+    return ok
 
 
 def _ask_here(device: str, name: str) -> None:

@@ -533,7 +533,7 @@ def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str |
     tid, err = _target_tab(tab_id)
     if err or tid is None:
         return err or dict(GONE)
-    _tidied(tid)
+    _run_tidied(tid)
     first_msg = False
     with _locked_thread(paired, tid, require_tab=True) as (doc, active, _known):
         if doc is None:
@@ -545,8 +545,8 @@ def send(mid: str, text: str, *, kind: str = "you", about: str = "", body: str |
         if _is_running(doc, tid) or kind == "answer" and _asking(doc, tid):
             return dict(BUSY)
         first_msg = kind == "you" and not doc["messages"]
-        res = _start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})},
-                     body if body is not None else text, [], tab_id=tid)
+        res = _run_start(doc, {"id": mid, "kind": kind, "text": text, **({"about": about} if about else {}), **({"by": by} if by else {})},
+                         body if body is not None else text, [], tid)
     if first_msg and res.get("did") == "sent":
         chat_tabs.rename(tid, text, auto=True)
     return res
@@ -583,7 +583,7 @@ def decide(mid: str, asked: str, ids: list[str], yes: bool, *, by: str = "", pai
         body = (f"(Greenlight, not typed by the user: they approved what your last turn was denied: {', '.join(f'`{w}`' for w in what)}. An approved command Greenlight "
                 "has already run for you, its output below; any other approved call is allowed for this turn only: make it now as it was. Then carry on with what they asked.)")
         model = ["--model", m["reply"]["model"]] if m["reply"].get("model") else []
-        res = _start(doc, {"id": mid, "kind": "allowed", "text": "\n".join(what)}, body, ["--approve", ",".join(ids), *model], tab_id=tid)
+        res = _run_start(doc, {"id": mid, "kind": "allowed", "text": "\n".join(what)}, body, ["--approve", ",".join(ids), *model], tid)
         if res["did"] == "failed":
             del m["decided"]
         return res
@@ -716,7 +716,7 @@ def _stop_turn(tid: str, tab_id: str = chat_tabs.MAIN_ID) -> bool:
         killed = _kill_booting(tid, tab_id)
         if not _events(tid, tab_id):
             return killed
-    return _quick("stop", tab_id=tab_id)  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
+    return _run_quick("stop", tab_id)  # raced past boot before SIGTERM: cancel cleanly now that turn.active exists
 
 
 def _stop_target(tab_id: str | None, only: str | None) -> tuple[str | None, bool, dict[str, Any] | None]:
@@ -771,7 +771,7 @@ def clear(*, by: str = "", paired: PairedLock | None = None, tab_id: str | None 
             return {"did": "revoked"}
         if _is_running(doc, tid):  # its log goes, and with it whether a model has the answer it carries
             return dict(BUSY)
-        if not _quick("new", tab_id=tid):
+        if not _run_quick("new", tid):
             return {"did": "failed", "why": "The host couldn't start this over."}
         for m in doc["messages"]:
             if m["kind"] == "answer" and m.get("reply") and not m["reply"]["took"]:
