@@ -388,6 +388,68 @@ func sshTest() -> Never {
         check("secondaryMetrics: scriptless probe collects live CPU, RAM, and disk over real SSH without Greenlight installed (#1307)",
               probedSnap != nil && probedSnap?.cpu != nil && probedSnap?.mem != nil && probedSnap?.disk != nil,
               String(describing: probedMetrics))
+
+        // Real SSH mux fallback followed by a hung fallback process: terminateHungProbes() must kill the live fallback and emit onProbeError without stale metrics (#1307)
+        let machineDir = (log as NSString).deletingLastPathComponent
+        let listenerPid = Int32((try? String(contentsOfFile: "\(machineDir)/sshd.pid", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) ?? "") ?? 0
+        defer { if listenerPid > 0 { kill(listenerPid, SIGCONT) } }
+        final class TrackingSSHExec: RemoteExecutor {
+            let inner = SSHExecutor()
+            let onFallbackSpawned: (Process) -> Void
+            var replacedProcs = [Process]()
+            init(onFallbackSpawned: @escaping (Process) -> Void) { self.onFallbackSpawned = onFallbackSpawned }
+            func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
+                inner.run(remote, on: h, stdin: stdin, mux: mux, onFinish: onFinish)
+            }
+            func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
+                        onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
+                        onFinish: @escaping (RPCResult) -> Void) -> Process {
+                inner.stream(remote, on: h, stdin: stdin, mux: mux, keepStdin: keepStdin,
+                             onReplace: { p in
+                                 self.onFallbackSpawned(p)
+                                 self.replacedProcs.append(p)
+                                 onReplace?(p)
+                             },
+                             onLine: onLine, onFinish: onFinish)
+            }
+        }
+        let hungPoller = SecondaryHostMetricsPoller()
+        let trackExec = TrackingSSHExec { _ in
+            // Freeze sshd immediately on fallback spawn (before the fresh ssh completes KEX) so the direct fallback hangs reliably
+            if listenerPid > 0 { kill(listenerPid, SIGSTOP) }
+        }
+        hungPoller.executor = trackExec
+        hungPoller.minInterval = 0
+        hungPoller.probeTimeout = 15
+        var hungClock = Date(timeIntervalSince1970: 9000)
+        hungPoller.now = { hungClock }
+        var lateFallbackMetrics = 0
+        var hungErrors = [String]()
+        hungPoller.onMetrics = { _, _ in lateFallbackMetrics += 1 }
+        hungPoller.onProbeError = { h in hungErrors.append(h) }
+        _ = spin(until: warm)
+        // lose-reply lets the command start over the warm mux, suppresses stdout, and drops the connection so ssh exits 255 (<3s, noOutput) -> SSHExecutor triggers direct fallback
+        machine("lose-reply")
+        hungPoller.probe(host: host, force: true)
+        let sawFallback = spin(8, until: { !trackExec.replacedProcs.isEmpty })
+        if sawFallback {
+            let fallbackProc = trackExec.replacedProcs[0]
+            let wasRunning = fallbackProc.isRunning
+            hungClock = Date(timeIntervalSince1970: 9020)  // +20s > 15s probeTimeout
+            hungPoller.terminateHungProbes()
+            let killed = spin(5, until: { !fallbackProc.isRunning })
+            if listenerPid > 0 { kill(listenerPid, SIGCONT) }
+            spin(0.3, until: { false })
+            check("secondaryMetrics: hung mux fallback over real SSH is killed by terminateHungProbes() and emits onProbeError without delivering metrics (#1307)",
+                  wasRunning && killed && !fallbackProc.isRunning && lateFallbackMetrics == 0 && hungErrors == [host],
+                  "wasRunning=\(wasRunning) killed=\(killed) running=\(fallbackProc.isRunning) late=\(lateFallbackMetrics) errors=\(hungErrors)")
+        } else {
+            if listenerPid > 0 { kill(listenerPid, SIGCONT) }
+            hungPoller.stopAll()
+            check("secondaryMetrics: mux fallback triggered over real SSH loopback (#1307)", false,
+                  "no fallback process observed errors=\(hungErrors) late=\(lateFallbackMetrics)")
+        }
+        _ = spin(until: warm)
         ui.check(); spin(until: { ui.busy.isEmpty })
         ui.install(); spin(90, until: { ui.busy.isEmpty })
         let now = (try? fm.destinationOfSymbolicLink(atPath: link)) ?? ""

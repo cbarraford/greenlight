@@ -106,6 +106,31 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
               sBsd?.cpu?.load1 == 1.45 && sBsd?.cpu?.cores == 4 && sBsd?.disk?.totalGb == 100.0 && sBsd?.disk?.freeGb == 50.0)
         check("secondaryMetrics: empty or garbage probe output returns nil",
               SecondaryHostMetrics.parse("", now: 1000) == nil && SecondaryHostMetrics.parse("Permission denied", now: 1000) == nil)
+
+        // Extreme numeric overflow in LOAD or Darwin SWAP drops only the bad field instead of poisoning JSONSerialization
+        let memBytes16GiB = UInt64(16) * 1024 * 1024 * 1024
+        let overflowOut = """
+        OS:Darwin
+        CORES:4
+        LOAD:1e308 0.5 0.5
+        MEMBYTES:\(memBytes16GiB)
+        SWAP:total = \(String(repeating: "9", count: 310))T  used = \(String(repeating: "9", count: 310))T
+        VM:Mach Virtual Memory Statistics: (page size of 4096 bytes)
+        VM:Pages active: 1048576.
+        DISK:/dev/disk1 209715200 104857600 104857600 50% /
+        """
+        let overflowParsed = SecondaryHostMetrics.parse(overflowOut, now: 1000)
+        check("secondaryMetrics: non-finite Double overflow drops only malformed fields and stays JSON-valid",
+              overflowParsed != nil && JSONSerialization.isValidJSONObject(overflowParsed!.metrics)
+              && overflowParsed?.metrics["cpu"] == nil && overflowParsed?.metrics["swap"] == nil
+              && overflowParsed?.metrics["mem"] != nil && overflowParsed?.metrics["disk"] != nil)
+
+        // Custom Thresholds can be constructed and applied
+        var custom = SecondaryHostMetrics.Thresholds()
+        custom.diskWarnPct = 40.0
+        let sCustom = SecondaryHostMetrics.parse(bsd, now: 1000, thresholds: custom).flatMap { HostMetricsSnapshot(dict: $0.metrics) }
+        check("secondaryMetrics: custom Thresholds are constructible and applied",
+              sCustom?.disk?.level == .warn && sCustom?.level == .warn)
     }
 
     // 4. openSecondaryHosts filtering (local primary vs remote primary, closed panes excluded)
@@ -137,20 +162,34 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
               && primWhenRemote.home == "/srv/gl-home" && primWhenRemote.code == "/srv/gl-code")
     }
 
-    // 6. SecondaryHostMetricsPoller: in-flight dedup, minInterval, CPU delta across polls, hung probe replacement, failure handling
+    // 6. SecondaryHostMetricsPoller: dedup, minInterval, CPU delta, superseded/stopped callback discard, mux onReplace tracking, onProbeError
     do {
         final class ScriptedExec: RemoteExecutor {
+            struct PendingStream {
+                let host: String
+                let proc: Process
+                let onReplace: ((Process) -> Void)?
+                let onLine: (String) -> Void
+                let onFinish: (RPCResult) -> Void
+                func deliver(stdout: String, exitCode: Int32 = 0, stderr: String = "") {
+                    for line in stdout.split(separator: "\n", omittingEmptySubsequences: false) where !line.isEmpty {
+                        onLine(String(line))
+                    }
+                    onFinish(RPCResult(stdout: "", stderrTail: stderr, exitCode: exitCode))
+                }
+            }
             var calls = [(host: String, cmd: String)]()
-            var pending = [(host: String, finish: (RPCResult) -> Void)]()
+            var pending = [PendingStream]()
             func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
-                calls.append((h, remote))
-                pending.append((h, onFinish))
-                return Process()
+                Process()
             }
             func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
                         onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
                         onFinish: @escaping (RPCResult) -> Void) -> Process {
-                Process()
+                let p = Process()
+                calls.append((h, remote))
+                pending.append(PendingStream(host: h, proc: p, onReplace: onReplace, onLine: onLine, onFinish: onFinish))
+                return p
             }
         }
         let exec = ScriptedExec()
@@ -161,14 +200,16 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
         var clock = Date(timeIntervalSince1970: 5000)
         poller.now = { clock }
         var delivered = [(String, [String: Any])]()
+        var errors = [String]()
         poller.onMetrics = { h, m in delivered.append((h, m)) }
+        poller.onProbeError = { h in errors.append(h) }
 
         poller.probe(host: "gpu")
         poller.probe(host: "gpu")  // deduplicated while in-flight
         check("secondaryMetrics: poller deduplicates concurrent in-flight probes for same host", exec.calls.count == 1 && exec.calls[0].host == "gpu")
 
         let out1 = "OS:Linux\nCORES:4\nLOAD:1.00 0.90 0.80\nSTAT:cpu 200 0 100 700 0\nMEM:MemTotal: 8388608\nMEM:MemAvailable: 4194304\n"
-        exec.pending.removeFirst().finish(RPCResult(stdout: out1, stderrTail: "", exitCode: 0))
+        exec.pending.removeFirst().deliver(stdout: out1)
         check("secondaryMetrics: poller delivers parsed 1st sample",
               delivered.count == 1 && delivered[0].0 == "gpu" && HostMetricsSnapshot(dict: delivered[0].1)?.mem?.totalGb == 8.0)
 
@@ -181,39 +222,82 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
         clock = Date(timeIntervalSince1970: 5015)
         poller.probe(host: "gpu")
         let out2 = "OS:Linux\nCORES:4\nLOAD:2.00 1.20 1.00\nSTAT:cpu 500 0 200 1300 0\nMEM:MemTotal: 8388608\nMEM:MemAvailable: 4194304\n"
-        exec.pending.removeFirst().finish(RPCResult(stdout: out2, stderrTail: "", exitCode: 0))
+        exec.pending.removeFirst().deliver(stdout: out2)
         let snap2 = delivered.last.flatMap { HostMetricsSnapshot(dict: $0.1) }
         check("secondaryMetrics: poller computes Linux CPU delta % across sequential polls",
               exec.calls.count == 2 && delivered.count == 2 && snap2?.cpu?.pct == 40.0)
 
-        // Hung probe past probeTimeout is replaced; failed exit does not deliver bogus metrics
+        // Hung probe past probeTimeout is replaced; superseded late callback MUST be discarded without corrupting prevCpu or publishing stale metrics
         clock = Date(timeIntervalSince1970: 5030)
         poller.probe(host: "gpu")
-        let hungFinish = exec.pending.removeFirst().finish
+        let hung = exec.pending.removeFirst()
         clock = Date(timeIntervalSince1970: 5050)  // +20s > 15s probeTimeout
         poller.probe(host: "gpu")
-        let freshFinish = exec.pending.removeFirst().finish
-        freshFinish(RPCResult(stdout: "", stderrTail: "ssh timeout", exitCode: 255))
-        hungFinish(RPCResult(stdout: out1, stderrTail: "", exitCode: 0))
-        check("secondaryMetrics: hung probe replaced after timeout and failed exit is ignored",
-              exec.calls.count == 4 && delivered.count == 3)
+        let fresh = exec.pending.removeFirst()
+        fresh.deliver(stdout: "", exitCode: 255, stderr: "ssh timeout")
+        hung.deliver(stdout: out1, exitCode: 0)  // superseded probe completing late must be ignored
+        // Next successful probe computes CPU delta against out2 (total=2000), NOT out1 (total=1000)
+        clock = Date(timeIntervalSince1970: 5065)
+        poller.probe(host: "gpu")
+        let out3 = "OS:Linux\nCORES:4\nLOAD:1.50 1.20 1.00\nSTAT:cpu 1000 0 200 1800 0\nMEM:MemTotal: 8388608\nMEM:MemAvailable: 4194304\n"
+        exec.pending.removeFirst().deliver(stdout: out3)
+        let snap3 = delivered.last.flatMap { HostMetricsSnapshot(dict: $0.1) }
+        check("secondaryMetrics: superseded probe callback is discarded, failed probe calls onProbeError, and prevCpu stays intact",
+              exec.calls.count == 5 && delivered.count == 3 && errors == ["gpu"] && snap3?.cpu?.pct == 50.0)
+
+        // Mux fallback replacement process is tracked and terminated by terminateHungProbes / stopAll, and late callback after stopAll is ignored
+        clock = Date(timeIntervalSince1970: 5080)
+        poller.probe(host: "gpu")
+        let muxProbe = exec.pending.removeFirst()
+        let fallbackProc = Process()
+        fallbackProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        fallbackProc.arguments = ["30"]
+        try? fallbackProc.run()
+        let fallbackStarted = fallbackProc.isRunning
+        muxProbe.onReplace?(fallbackProc)
+        clock = Date(timeIntervalSince1970: 5100)  // +20s > 15s probeTimeout
+        poller.terminateHungProbes()
+        fallbackProc.waitUntilExit()
+        muxProbe.deliver(stdout: out1)  // callback after terminateHungProbes must be ignored
+        check("secondaryMetrics: mux fallback replacement process is killed on terminateHungProbes and notifies onProbeError",
+              fallbackStarted && !fallbackProc.isRunning && delivered.count == 3 && errors == ["gpu", "gpu"])
+
+        // Late onReplace arriving AFTER stopAll() kills the orphaned fallback process immediately
+        clock = Date(timeIntervalSince1970: 5120)
+        poller.probe(host: "gpu")
+        let stoppedProbe = exec.pending.removeFirst()
+        poller.stopAll()
+        let lateFallback = Process()
+        lateFallback.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        lateFallback.arguments = ["30"]
+        try? lateFallback.run()
+        let lateStarted = lateFallback.isRunning
+        stoppedProbe.onReplace?(lateFallback)
+        lateFallback.waitUntilExit()
+        stoppedProbe.deliver(stdout: out1)
+        check("secondaryMetrics: stopAll discards late callbacks and immediately terminates late mux fallbacks",
+              lateStarted && !lateFallback.isRunning && delivered.count == 3)
     }
 
-    // 7. DashboardStreamCoordinator.askBridgeMetrics() probes open secondary hosts and propagates to Core & lastTreesObj
+    // 7. DashboardStreamCoordinator: askBridgeMetrics, error/stale transitions, ready-bridge exclusion, and async publishTrees/flushDirtyWebs race reconciliation
     do {
         final class SyncExec: RemoteExecutor {
             var hosts = [String]()
-            let stdout: String
+            var stdout: String
+            var exitCode: Int32 = 0
             init(stdout: String) { self.stdout = stdout }
             func run(_ remote: String, on h: String, stdin: String, mux: Bool, onFinish: @escaping (RPCResult) -> Void) -> Process {
-                hosts.append(h)
-                onFinish(RPCResult(stdout: stdout, stderrTail: "", exitCode: 0))
-                return Process()
+                Process()
             }
             func stream(_ remote: String, on h: String, stdin: String, mux: Bool, keepStdin: Bool,
                         onReplace: ((Process) -> Void)?, onLine: @escaping (String) -> Void,
                         onFinish: @escaping (RPCResult) -> Void) -> Process {
-                Process()
+                hosts.append(h)
+                for line in stdout.split(separator: "\n", omittingEmptySubsequences: false) where !line.isEmpty {
+                    onLine(String(line))
+                }
+                onFinish(RPCResult(stdout: "", stderrTail: "", exitCode: exitCode))
+                return Process()
             }
         }
         let testApp = App()
@@ -226,19 +310,68 @@ func runSecondaryHostMetricsTests(check: (String, Bool) -> Void) {
         testApp.ptyWs["0:1"] = "@" + secondaryName
         testApp.ptys["0:1"] = Pty()
 
+        // First probe fails before any reading -> records error: true (ignored by HostMetricsSnapshot / Core)
+        exec.exitCode = 255
+        coord.askBridgeMetrics()
+        let errEntry = coord.bridgeHostMetrics[secondaryName]
+        check("secondaryMetrics: initial probe failure records error status without polluting Core snapshot",
+              (errEntry?["error"] as? Bool) == true && testApp.greenlight.hostMetrics[secondaryName] == nil)
+
+        // Probe succeeds -> replaces error with live metrics across bridgeHostMetrics, lastTreesObj, and Core
+        exec.exitCode = 0
         coord.askBridgeMetrics()
         let stored = coord.bridgeHostMetrics[secondaryName].flatMap { HostMetricsSnapshot(dict: $0) }
         let treesHm = (coord.lastTreesObj?["hostMetrics"] as? [String: [String: Any]])?[secondaryName]
         let coreSnap = testApp.greenlight.hostMetrics[secondaryName]
         check("secondaryMetrics: askBridgeMetrics probes open secondary host and propagates to bridgeHostMetrics, lastTreesObj, and Core",
-              exec.hosts == [secondaryName] && stored?.level == .warn && stored?.reasons == ["ram"]
+              exec.hosts == [secondaryName, secondaryName] && stored?.level == .warn && stored?.reasons == ["ram"]
+              && (coord.bridgeHostMetrics[secondaryName]?["error"] == nil) && (coord.bridgeHostMetrics[secondaryName]?["stale"] == nil)
               && treesHm != nil && coreSnap?.mem?.totalGb == 16.0 && coreSnap?.disk?.freeGb == 100.0)
 
+        // Subsequent probe failure after a reading -> marks existing metrics stale: true; recovery clears stale
+        exec.exitCode = 255
+        coord.askBridgeMetrics()
+        let markedStale = (coord.bridgeHostMetrics[secondaryName]?["stale"] as? Bool) == true
+        exec.exitCode = 0
+        coord.askBridgeMetrics()
+        let clearedStale = coord.bridgeHostMetrics[secondaryName]?["stale"] == nil
+        check("secondaryMetrics: probe failure after reading marks metrics stale and subsequent success clears stale",
+              markedStale && clearedStale)
+
+        // Async publishTrees() race: metrics arriving between snapshot capture and async completion must not be overwritten by stale JSON
+        coord.asyncPublish = true
+        coord.serverTreesObj = ["trees": [[String: Any]](), "listOk": true]
+        coord.initialServerTreesDone = true
+        coord.bridgeHostMetrics[secondaryName] = ["level": "ok", "reasons": [], "ts": 100, "mem": ["used_gb": 4.0, "total_gb": 16.0, "pct": 25.0, "level": "ok"]]
+        coord.publishTrees()  // dispatches async encode on streamParseQ with mem=25%
+        // Immediately deliver fresher secondary metrics before streamParseQ completes on main
+        coord.receiveBridgeHostMetrics(secondaryName, ["level": "critical", "reasons": ["ram"], "ts": 200, "mem": ["used_gb": 15.0, "total_gb": 16.0, "pct": 93.75, "level": "critical"]])
+        let deadline = Date().addingTimeInterval(3.0)
+        while coord.lastTreesJSON == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let publishedSnap = ((coord.lastTreesObj?["hostMetrics"] as? [String: [String: Any]])?[secondaryName]).flatMap { HostMetricsSnapshot(dict: $0) }
+        let jsonSnap: HostMetricsSnapshot? = coord.lastTreesJSON?.text.data(using: .utf8)
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            .flatMap { ($0["hostMetrics"] as? [String: [String: Any]])?[secondaryName] }
+            .flatMap { HostMetricsSnapshot(dict: $0) }
+        coord.asyncPublish = false
+        check("secondaryMetrics: async publishTrees reconciles fresher bridgeHostMetrics instead of reverting to stale metrics",
+              publishedSnap?.level == .critical && publishedSnap?.mem?.pct == 93.75
+              && jsonSnap?.level == .critical && jsonSnap?.mem?.pct == 93.75)
+
         // Closing the pane stops further polling for that secondary host
+        let callsBeforeClose = exec.hosts.count
         testApp.ptys.removeValue(forKey: "0:1")
         testApp.ptyWs.removeValue(forKey: "0:1")
         coord.askBridgeMetrics()
         check("secondaryMetrics: askBridgeMetrics stops polling secondary host once all its panes close",
-              exec.hosts == [secondaryName])
+              exec.hosts.count == callsBeforeClose)
+
+        // BridgeContract.TerminalCommand decodes valid probeMetrics and rejects invalid hostnames
+        let validCmd = TerminalCommand.decode(["cmd": "probeMetrics", "host": "gpu-box.1"])
+        let badCmd = TerminalCommand.decode(["cmd": "probeMetrics", "host": "-oProxyCommand=evil"])
+        let validOk: Bool = { if case .probeMetrics(let h) = validCmd { return h == "gpu-box.1" }; return false }()
+        check("secondaryMetrics: TerminalCommand.probeMetrics validates host tokens", validOk && badCmd == nil)
     }
 }

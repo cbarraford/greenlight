@@ -2790,7 +2790,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSplitViewD
                 if !isRemote && directBin == nil && self.localTmux.isDeaf == false {
                     self.warmLocalTmux()
                 }
-                if isRemote && !sameHost(at.host, host) {
+                if isRemote && !sameHost(at.host, host) && !self.termBridge.isReady(on: at.host) {
                     self.dashStream.probeSecondaryHostMetrics(at.host)
                 }
                 Diag.event("pane_open", ["secs": (Date().timeIntervalSince(t0) * 1000).rounded() / 1000,

@@ -79,6 +79,7 @@ final class DashboardStreamCoordinator {
     var metricsAt = Date.distantPast
     var metricsAsks = 0
     var bridgeHostMetrics: [String: [String: Any]] = [:]
+    private var bridgeMetricsGen: UInt64 = 0
     let secondaryMetrics = SecondaryHostMetricsPoller()
     private var usageResetGate = UsageResetGate()
 
@@ -804,31 +805,68 @@ final class DashboardStreamCoordinator {
                 self?.receiveBridgeHostMetrics(h, m)
             }
         }
+        if secondaryMetrics.onProbeError == nil {
+            secondaryMetrics.onProbeError = { [weak self] h in
+                self?.receiveSecondaryProbeError(h)
+            }
+        }
+    }
+
+    private func pushMetricsToTerm(_ payload: [String: [String: Any]]) {
+        guard let app, let js = encodeJSONLiteral(payload) else { return }
+        for w in app.termWebs {
+            if isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
+            else { dirtyTermWebs.insert(ObjectIdentifier(w)) }
+        }
     }
 
     func receiveBridgeHostMetrics(_ h: String, _ m: [String: Any]) {
         guard let app, JSONSerialization.isValidJSONObject(m) else { return }
         bridgeHostMetrics[h] = m
+        bridgeMetricsGen &+= 1
         if var trees = lastTreesObj {
             var hm = (trees["hostMetrics"] as? [String: [String: Any]]) ?? [:]
             hm[h] = m
             trees["hostMetrics"] = hm
             lastTreesObj = trees
             lastTreesJSON = nil
+            treesFlushGen &+= 1
         }
-        let patch: [String: Any] = [h: m]
+        let patch: [String: [String: Any]] = [h: m]
         for c in app.allCenters { c.core.updateHostMetrics(patch, defaultHost: host) }
-        if let js = encodeJSONLiteral(patch) {
-            for w in app.termWebs {
-                if isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
-                else { dirtyTermWebs.insert(ObjectIdentifier(w)) }
-            }
+        pushMetricsToTerm(patch)
+    }
+
+    func receiveSecondaryProbeError(_ h: String) {
+        if var existing = bridgeHostMetrics[h],
+           existing["cpu"] != nil || existing["mem"] != nil || existing["disk"] != nil || existing["swap"] != nil {
+            if (existing["stale"] as? Bool) == true { return }
+            existing["stale"] = true
+            receiveBridgeHostMetrics(h, existing)
+            return
         }
+        if (bridgeHostMetrics[h]?["error"] as? Bool) == true { return }
+        receiveBridgeHostMetrics(h, ["error": true, "ts": Int(secondaryMetrics.now().timeIntervalSince1970)])
     }
 
     func probeSecondaryHostMetrics(_ targetHost: String, force: Bool = false) {
         guard !isLocalHost(targetHost), !sameHost(targetHost, host) else { return }
         ensureMetricsHandlers()
+        if (bridgeHostMetrics[targetHost]?["error"] as? Bool) == true,
+           bridgeHostMetrics[targetHost]?["cpu"] == nil,
+           bridgeHostMetrics[targetHost]?["mem"] == nil,
+           bridgeHostMetrics[targetHost]?["disk"] == nil,
+           bridgeHostMetrics[targetHost]?["swap"] == nil {
+            bridgeHostMetrics.removeValue(forKey: targetHost)
+            bridgeMetricsGen &+= 1
+            if var trees = lastTreesObj, var hm = trees["hostMetrics"] as? [String: [String: Any]] {
+                hm.removeValue(forKey: targetHost)
+                trees["hostMetrics"] = hm
+                lastTreesObj = trees
+                lastTreesJSON = nil
+                treesFlushGen &+= 1
+            }
+        }
         secondaryMetrics.probe(host: targetHost, force: force)
     }
 
@@ -850,13 +888,8 @@ final class DashboardStreamCoordinator {
             let sig = Core.jsonKey(stripped)
             guard sig != lastTermMetricsSig else { return }
             lastTermMetricsSig = sig
-            if lastTreesObj != nil { lastTreesObj?["hostMetrics"] = merged; lastTreesJSON = nil }
-            if let js = encodeJSONLiteral(merged) {
-                for w in app.termWebs {
-                    if isWebVisible(w) { w.terminalJS.setHostMetrics(js) }
-                    else { dirtyTermWebs.insert(ObjectIdentifier(w)) }
-                }
-            }
+            if lastTreesObj != nil { lastTreesObj?["hostMetrics"] = merged; lastTreesJSON = nil; treesFlushGen &+= 1 }
+            pushMetricsToTerm(merged)
         }
     }
 
@@ -952,8 +985,9 @@ final class DashboardStreamCoordinator {
         metricsAt = Date(); metricsAsks += 1
         ensureMetricsHandlers()
         app?.termBridge.requestMetricsForReady(excluding: Set([TermBridgePool.hostKey(host), "local"]))
-        if let hosts = app?.openSecondaryHosts(), !hosts.isEmpty {
-            secondaryMetrics.probeAll(hosts)
+        if let app {
+            let hosts = app.openSecondaryHosts().filter { !app.termBridge.isReady(on: $0) }
+            if !hosts.isEmpty { secondaryMetrics.probeAll(hosts) }
         }
     }
 
@@ -1037,6 +1071,7 @@ final class DashboardStreamCoordinator {
         let serverPending = !initialServerTreesDone
         let localPending = !initialLocalTreesDone && macSide
         let hmBridge = bridgeHostMetrics
+        let metricsGen = bridgeMetricsGen
         treesPublishGen &+= 1
         let gen = treesPublishGen
 
@@ -1066,6 +1101,14 @@ final class DashboardStreamCoordinator {
                 let js = encodeJSONLiteral(objBox.value)
                 DispatchQueue.main.async {
                     guard let self, gen == self.treesPublishGen else { return }
+                    if metricsGen != self.bridgeMetricsGen {
+                        var reconciled = objBox.value
+                        var hm = (reconciled["hostMetrics"] as? [String: [String: Any]]) ?? [:]
+                        for (k, v) in self.bridgeHostMetrics { hm[k] = v }
+                        if !hm.isEmpty { reconciled["hostMetrics"] = hm }
+                        self.applyPublishedTrees(obj: reconciled, js: encodeJSONLiteral(reconciled))
+                        return
+                    }
                     self.applyPublishedTrees(obj: objBox.value, js: js)
                 }
             }

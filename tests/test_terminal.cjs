@@ -6212,17 +6212,35 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
   assert.equal(await p.$eval("#shead .host", el => el.classList.contains("k-r") && el.querySelector("svg")?.dataset.icon === "crashed-fill"), true);
 
   // Open a shell on secondary host without metrics yet -> card must show "Reading metrics…" (not "Open a shell to read metrics"),
-  // switch to "Can't reach idlebox" if all panes disconnect, and update live when term.setHostMetrics arrives (#1307)
+  // show "Unavailable" + Retry on probe failure, show double-encoded "Unreachable" + Retry on disconnect, refresh on reconnect,
+  // show live metrics, mark stale on subsequent failure, override cached "Healthy" on post-sample disconnect, and refresh on clean close (#1307)
   await p.click('#tree .hchip[data-host="idlebox"]');
   await p.hover('#tree .hc > .ws[data-host="idlebox"]');
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
   assert.equal(await p.$eval("#card", el => el.textContent.includes("Open a shell to read metrics")), false);
+
+  // Probe failure before any reading -> double-encoded Unavailable pill + Retry that posts probeMetrics and flips back to Reading metrics…
+  await p.evaluate(() => term.setHostMetrics({idlebox: {error: true, ts: 998}}));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Couldn't read metrics"));
+  assert.equal(await p.$eval("#card", el => el.querySelector(".pill.k-o svg")?.dataset.icon === "needs-fill" && el.textContent.includes("Unavailable")), true);
+  await p.click('#card .hm-err button');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  assert.equal(await p.evaluate(() => window.__posts.some(m => m.cmd === "probeMetrics" && m.host === "idlebox")), true);
+
+  // All panes disconnect before metrics -> double-encoded Unreachable pill (k-r + crashed-fill) + Can't reach + Retry button
   await p.evaluate(() => {
     RECONN_BASE = 0;
     const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0];
     term.exited(idlePane.id, 255);
   });
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Can't reach idlebox"));
+  assert.equal(await p.$eval("#card", el => el.querySelector(".pill.k-r svg")?.dataset.icon === "crashed-fill" && el.textContent.includes("Unreachable") && !!el.querySelector(".hm-err.k-r button")), true);
+
+  // Clicking Retry inside #card triggers reconnect() and transitions card back to "Reading metrics…"
+  await p.click('#card .hm-err button');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+
+  // Live metrics arrive -> Healthy + RAM values
   await p.evaluate(() => term.setHostMetrics({
     idlebox: {
       level: "ok", reasons: [], ts: 1000,
@@ -6232,6 +6250,35 @@ test("host metrics: hover card on idle pills, active host rows, and header pill 
     },
   }));
   await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("8.0 / 16.0 GB"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Healthy")), true);
+
+  // Subsequent probe failure marks cached readings Stale (not Healthy)
+  await p.evaluate(() => term.setHostMetrics({
+    idlebox: {
+      level: "ok", reasons: [], ts: 1000, stale: true,
+      cpu: {pct: 25.0, load1: 1.0, cores: 4, level: "ok"},
+      mem: {used_gb: 8.0, total_gb: 16.0, pct: 50.0, level: "ok"},
+      disk: {free_gb: 120.0, total_gb: 250.0, pct: 52.0, level: "ok"},
+    },
+  }));
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Stale") && document.querySelector("#card")?.textContent?.includes("Couldn't refresh metrics"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Healthy")), false);
+
+  // Disconnecting all panes AFTER metrics arrived must show Unreachable (NOT stale Healthy), and Retry resumes Stale until fresh metrics arrive
+  await p.evaluate(() => {
+    const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0];
+    term.exited(idlePane.id, 255);
+  });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Can't reach idlebox"));
+  assert.equal(await p.$eval("#card", el => el.textContent.includes("Healthy")), false);
+  await p.click('#card .hm-err button');
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Stale"));
+
+  // Clean pane exit while #card is open on a host without metrics refreshes card back to "Open a shell to read metrics"
+  await p.evaluate(() => { delete hostMetrics.idlebox; hostCardContent($("card"), "idlebox"); });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Reading metrics…"));
+  await p.evaluate(() => { const idlePane = wsTabs("@idlebox").flatMap(paneOf)[0]; term.exited(idlePane.id, 0); });
+  await p.waitForFunction(() => document.querySelector("#card")?.textContent?.includes("Open a shell to read metrics"));
 
   // Verify light and dark themes both compute distinct status colors (no broken token references)
   for (const mode of ["dark", "light"]) {

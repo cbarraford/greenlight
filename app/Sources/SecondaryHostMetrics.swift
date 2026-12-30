@@ -11,24 +11,26 @@ enum SecondaryHostMetrics {
     }
 
     struct Thresholds: Sendable, Equatable {
-        let memWarnPct: Double = 80.0
-        let memCritPct: Double = 92.0
-        let diskWarnPct: Double = 85.0
-        let diskCritPct: Double = 95.0
-        let diskWarnFreeGb: Double = 10.0
-        let diskCritFreeGb: Double = 3.0
-        let cpuWarnPct: Double = 85.0
-        let cpuCritPct: Double = 95.0
-        let cpuWarnLoadRatio: Double = 1.5
-        let cpuCritLoadRatio: Double = 3.0
-        let swapWarnPct: Double = 50.0
-        let swapCritPct: Double = 80.0
+        var memWarnPct: Double = 80.0
+        var memCritPct: Double = 92.0
+        var diskWarnPct: Double = 85.0
+        var diskCritPct: Double = 95.0
+        var diskWarnFreeGb: Double = 10.0
+        var diskCritFreeGb: Double = 3.0
+        var cpuWarnPct: Double = 85.0
+        var cpuCritPct: Double = 95.0
+        var cpuWarnLoadRatio: Double = 1.5
+        var cpuCritLoadRatio: Double = 3.0
+        var swapWarnPct: Double = 50.0
+        var swapCritPct: Double = 80.0
     }
 
     static let defaultThresholds = Thresholds()
     static let cpuDeltaMaxAge: TimeInterval = 600.0
     private static let gib: Double = 1_073_741_824.0
     private static let mibKb: Double = 1_048_576.0
+    private static let swapTotalRe = try! NSRegularExpression(pattern: #"total\s*=\s*([\d.]+)\s*([BKMGT])"#, options: .caseInsensitive)
+    private static let swapUsedRe = try! NSRegularExpression(pattern: #"used\s*=\s*([\d.]+)\s*([BKMGT])"#, options: .caseInsensitive)
 
     /// POSIX `/bin/sh` probe that gathers CPU, RAM, swap, and disk readings on Linux, macOS, and generic POSIX hosts
     /// in one round-trip with no Python or Greenlight scripts required.
@@ -59,23 +61,15 @@ enum SecondaryHostMetrics {
         activePaneIds: Set<String>,
         primaryHost: String
     ) -> [String] {
-        let primaryKey = TermBridgePool.hostKey(primaryHost)
         var seen = Set<String>(), out = [String]()
         for (id, ws) in ptyWs where activePaneIds.contains(id) {
-            guard let target = paneWhere(ws), !isLocalHost(target.host) else { continue }
-            let key = TermBridgePool.hostKey(target.host)
-            guard key != primaryKey && key != "local" else { continue }
+            guard let target = paneWhere(ws), !isLocalHost(target.host), !sameHost(target.host, primaryHost) else { continue }
             if seen.insert(target.host).inserted { out.append(target.host) }
         }
         return out.sorted()
     }
 
-    static func parse(
-        _ output: String,
-        prevCpu: CpuSample? = nil,
-        now: TimeInterval = Date().timeIntervalSince1970,
-        thresholds: Thresholds = defaultThresholds
-    ) -> (metrics: [String: Any], cpuSample: CpuSample?)? {
+    private struct ExtractedLines {
         var osName = ""
         var cores = 1
         var loadLine = ""
@@ -87,42 +81,55 @@ enum SecondaryHostMetrics {
         var pressureLine = ""
         var vmLines = [String]()
         var diskLine = ""
+    }
 
+    private static func extractLines(_ output: String) -> ExtractedLines {
+        var fields = ExtractedLines()
         for rawLine in output.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
             if line.hasPrefix("OS:") {
-                osName = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                fields.osName = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("CORES:") {
-                if let n = Int(String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)), n > 0 { cores = n }
+                if let n = Int(String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)), n > 0 { fields.cores = n }
             } else if line.hasPrefix("LOAD:") {
-                loadLine = String(line.dropFirst(5))
+                fields.loadLine = String(line.dropFirst(5))
             } else if line.hasPrefix("UPTIME:") {
-                uptimeLine = String(line.dropFirst(7))
+                fields.uptimeLine = String(line.dropFirst(7))
             } else if line.hasPrefix("STAT:") {
-                statLine = String(line.dropFirst(5))
+                fields.statLine = String(line.dropFirst(5))
             } else if line.hasPrefix("MEM:") {
-                memLines.append(String(line.dropFirst(4)))
+                fields.memLines.append(String(line.dropFirst(4)))
             } else if line.hasPrefix("MEMBYTES:") {
-                memBytes = UInt64(String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces)) ?? 0
+                fields.memBytes = UInt64(String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces)) ?? 0
             } else if line.hasPrefix("SWAP:") {
-                swapLine = String(line.dropFirst(5))
+                fields.swapLine = String(line.dropFirst(5))
             } else if line.hasPrefix("PRESSURE:") {
-                pressureLine = String(line.dropFirst(9))
+                fields.pressureLine = String(line.dropFirst(9))
             } else if line.hasPrefix("VM:") {
-                vmLines.append(String(line.dropFirst(3)))
+                fields.vmLines.append(String(line.dropFirst(3)))
             } else if line.hasPrefix("DISK:") {
-                diskLine = String(line.dropFirst(5))
+                fields.diskLine = String(line.dropFirst(5))
             }
         }
+        return fields
+    }
 
-        let load1 = parseLoad1(loadLine) ?? parseUptimeLoad1(uptimeLine)
-        let cpuSample = parseProcStat(statLine, now: now)
+    static func parse(
+        _ output: String,
+        prevCpu: CpuSample? = nil,
+        now: TimeInterval = Date().timeIntervalSince1970,
+        thresholds: Thresholds = defaultThresholds
+    ) -> (metrics: [String: Any], cpuSample: CpuSample?)? {
+        let fields = extractLines(output)
+
+        let load1 = parseLoad1(fields.loadLine) ?? parseUptimeLoad1(fields.uptimeLine)
+        let cpuSample = parseProcStat(fields.statLine, now: now)
         let cpuPct = cpuPercent(current: cpuSample, prev: prevCpu)
 
         var cpuDict: [String: Any]?
         if load1 != nil || cpuPct != nil {
-            let lvl = classifyCpu(pct: cpuPct, load1: load1, cores: cores, thresholds: thresholds)
-            var d: [String: Any] = ["cores": cores, "level": lvl.rawValue]
+            let lvl = classifyCpu(pct: cpuPct, load1: load1, cores: fields.cores, thresholds: thresholds)
+            var d: [String: Any] = ["cores": fields.cores, "level": lvl.rawValue]
             if let cpuPct { d["pct"] = cpuPct }
             if let load1 { d["load1"] = load1 }
             cpuDict = d
@@ -130,16 +137,16 @@ enum SecondaryHostMetrics {
 
         var memDict: [String: Any]?
         var swapDict: [String: Any]?
-        if osName == "Linux" || !memLines.isEmpty {
-            let parsed = parseLinuxMeminfo(memLines, thresholds: thresholds)
+        if fields.osName == "Linux" || !fields.memLines.isEmpty {
+            let parsed = parseLinuxMeminfo(fields.memLines, thresholds: thresholds)
             memDict = parsed.mem
             swapDict = parsed.swap
-        } else if osName == "Darwin" || memBytes > 0 || !vmLines.isEmpty {
-            memDict = parseDarwinMem(vmLines: vmLines, totalBytes: memBytes, thresholds: thresholds)
-            swapDict = parseDarwinSwap(swapLine, pressure: pressureLine, thresholds: thresholds)
+        } else if fields.osName == "Darwin" || fields.memBytes > 0 || !fields.vmLines.isEmpty {
+            memDict = parseDarwinMem(vmLines: fields.vmLines, totalBytes: fields.memBytes, thresholds: thresholds)
+            swapDict = parseDarwinSwap(fields.swapLine, pressure: fields.pressureLine, thresholds: thresholds)
         }
 
-        let diskDict = parseDiskLine(diskLine, thresholds: thresholds)
+        let diskDict = parseDiskLine(fields.diskLine, thresholds: thresholds)
 
         guard cpuDict != nil || memDict != nil || swapDict != nil || diskDict != nil else { return nil }
 
@@ -170,7 +177,9 @@ enum SecondaryHostMetrics {
             .replacingOccurrences(of: ",", with: " ")
         guard let first = cleaned.split(whereSeparator: \.isWhitespace).first,
               let val = Double(first), val.isFinite, val >= 0 else { return nil }
-        return round2(val)
+        let rounded = round2(val)
+        guard rounded.isFinite else { return nil }
+        return rounded
     }
 
     private static func parseUptimeLoad1(_ raw: String) -> Double? {
@@ -271,13 +280,11 @@ enum SecondaryHostMetrics {
     }
 
     private static func parseDarwinSwap(_ raw: String, pressure: String, thresholds: Thresholds) -> [String: Any]? {
-        func extractGb(_ key: String) -> Double? {
-            let pattern = "\(key)\\s*=\\s*([\\d.]+)\\s*([BKMGT])"
-            guard let re = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-                  let m = re.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+        func extractGb(_ re: NSRegularExpression) -> Double? {
+            guard let m = re.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
                   let numR = Range(m.range(at: 1), in: raw),
                   let unitR = Range(m.range(at: 2), in: raw),
-                  let num = Double(raw[numR]) else { return nil }
+                  let num = Double(raw[numR]), num.isFinite else { return nil }
             let mult: Double
             switch raw[unitR].uppercased() {
             case "B": mult = 1.0 / gib
@@ -287,9 +294,11 @@ enum SecondaryHostMetrics {
             case "T": mult = 1024.0
             default: return nil
             }
-            return num * mult
+            let gb = num * mult
+            guard gb.isFinite else { return nil }
+            return gb
         }
-        guard let totalRaw = extractGb("total"), let usedRaw = extractGb("used") else { return nil }
+        guard let totalRaw = extractGb(swapTotalRe), let usedRaw = extractGb(swapUsedRe) else { return nil }
         if totalRaw <= 0 {
             return ["used_gb": 0.0, "total_gb": 0.0, "pct": 0.0, "level": HostMetricsLevel.ok.rawValue]
         }
@@ -297,6 +306,7 @@ enum SecondaryHostMetrics {
         let totalGb = round1(totalRaw)
         let usedGb = round1(clampedUsed)
         let pct = round1(clampedUsed * 100.0 / totalRaw)
+        guard totalGb.isFinite, usedGb.isFinite, pct.isFinite else { return nil }
         let baseLevel = classifySwap(pct: pct, totalGb: totalGb, thresholds: thresholds)
         let level = capMacosSwap(baseLevel, pressure: pressure)
         return ["used_gb": usedGb, "total_gb": totalGb, "pct": pct, "level": level.rawValue]
@@ -366,16 +376,18 @@ enum SecondaryHostMetrics {
 }
 
 /// Main-thread poller that runs `SecondaryHostMetrics.probeCommand` over `RemoteExecutor` (`sshRpcMux`) for secondary
-/// SSH hosts that have open terminal panes, tracking per-host Linux CPU deltas, deduplicating in-flight probes, and
-/// capping hung SSH probes.
+/// SSH hosts that have open terminal panes, tracking per-host Linux CPU deltas, deduplicating in-flight probes,
+/// tracking mux-fallback replacement processes, discarding superseded callbacks, and capping hung SSH probes.
 final class SecondaryHostMetricsPoller {
-    var executor: RemoteExecutor = SSHExecutor()
+    var executor: RemoteExecutor = defaultExecutor
     var minInterval: TimeInterval = 5
     var probeTimeout: TimeInterval = 15
     var now: () -> Date = Date.init
     var onMetrics: ((String, [String: Any]) -> Void)?
+    var onProbeError: ((String) -> Void)?
 
-    private var inFlight = [String: (proc: Process, startedAt: Date)]()
+    private var inFlight = [String: (proc: Process, startedAt: Date, gen: UInt64)]()
+    private var probeGen = [String: UInt64]()
     private var lastProbedAt = [String: Date]()
     private var prevCpu = [String: SecondaryHostMetrics.CpuSample]()
 
@@ -384,29 +396,65 @@ final class SecondaryHostMetricsPoller {
         let ts = now()
         if let active = inFlight[targetHost] {
             if ts.timeIntervalSince(active.startedAt) < probeTimeout { return }
+            probeGen[targetHost] = (probeGen[targetHost] ?? 0) &+ 1
             terminateProcessGroup(active.proc)
             inFlight[targetHost] = nil
         }
         if !force, let last = lastProbedAt[targetHost], ts.timeIntervalSince(last) < minInterval { return }
         lastProbedAt[targetHost] = ts
 
-        final class ProbeBox { var finished = false; var proc: Process? }
-        let box = ProbeBox()
-        let proc = executor.run(SecondaryHostMetrics.probeCommand, on: targetHost, stdin: "", mux: true) { [weak self] result in
-            box.finished = true
-            guard let self else { return }
-            if let expected = box.proc, self.inFlight[targetHost]?.proc === expected {
-                self.inFlight[targetHost] = nil
-            }
-            guard result.succeeded else { return }
-            let sampleNow = self.now().timeIntervalSince1970
-            guard let parsed = SecondaryHostMetrics.parse(result.stdout, prevCpu: self.prevCpu[targetHost], now: sampleNow) else { return }
-            if let sample = parsed.cpuSample { self.prevCpu[targetHost] = sample }
-            self.onMetrics?(targetHost, parsed.metrics)
+        let gen = (probeGen[targetHost] ?? 0) &+ 1
+        probeGen[targetHost] = gen
+
+        final class ProbeBox {
+            var finished = false
+            var lines = [String]()
+            var replacedProc: Process?
         }
-        box.proc = proc
-        if !box.finished {
-            inFlight[targetHost] = (proc: proc, startedAt: ts)
+        let box = ProbeBox()
+        let proc = executor.stream(
+            SecondaryHostMetrics.probeCommand,
+            on: targetHost,
+            stdin: "",
+            mux: true,
+            keepStdin: false,
+            onReplace: { [weak self] replacement in
+                guard let self, self.probeGen[targetHost] == gen else {
+                    terminateProcessGroup(replacement)
+                    return
+                }
+                box.lines.removeAll()
+                box.replacedProc = replacement
+                if let active = self.inFlight[targetHost], active.gen == gen {
+                    self.inFlight[targetHost] = (proc: replacement, startedAt: active.startedAt, gen: gen)
+                }
+            },
+            onLine: { [weak self] line in
+                guard let self, self.probeGen[targetHost] == gen else { return }
+                box.lines.append(line)
+            },
+            onFinish: { [weak self] result in
+                box.finished = true
+                guard let self, self.probeGen[targetHost] == gen else { return }
+                if self.inFlight[targetHost]?.gen == gen {
+                    self.inFlight[targetHost] = nil
+                }
+                guard result.succeeded else {
+                    self.onProbeError?(targetHost)
+                    return
+                }
+                let output = box.lines.isEmpty ? result.stdout : box.lines.joined(separator: "\n")
+                let sampleNow = self.now().timeIntervalSince1970
+                guard let parsed = SecondaryHostMetrics.parse(output, prevCpu: self.prevCpu[targetHost], now: sampleNow) else {
+                    self.onProbeError?(targetHost)
+                    return
+                }
+                if let sample = parsed.cpuSample { self.prevCpu[targetHost] = sample }
+                self.onMetrics?(targetHost, parsed.metrics)
+            }
+        )
+        if !box.finished && probeGen[targetHost] == gen {
+            inFlight[targetHost] = (proc: box.replacedProc ?? proc, startedAt: ts, gen: gen)
         }
     }
 
@@ -416,14 +464,21 @@ final class SecondaryHostMetricsPoller {
 
     func terminateHungProbes() {
         let ts = now()
+        var timedOut = [String]()
         for (h, active) in inFlight where ts.timeIntervalSince(active.startedAt) > probeTimeout {
+            probeGen[h] = (probeGen[h] ?? 0) &+ 1
             terminateProcessGroup(active.proc)
             inFlight[h] = nil
+            timedOut.append(h)
         }
+        for h in timedOut { onProbeError?(h) }
     }
 
     func stopAll() {
-        for (_, active) in inFlight { terminateProcessGroup(active.proc) }
+        for (h, active) in inFlight {
+            probeGen[h] = (probeGen[h] ?? 0) &+ 1
+            terminateProcessGroup(active.proc)
+        }
         inFlight.removeAll()
     }
 }

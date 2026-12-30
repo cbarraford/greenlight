@@ -156,6 +156,11 @@ extension App {
         case .trees:
             pushTrees()  // the sidebar's ↻: a fetch (its spinner stops on the list it publishes, which a poke's unchanged frame never does)
 
+        case .probeMetrics(let targetHost):
+            if openSecondaryHosts().contains(where: { sameHost($0, targetHost) }) {
+                dashStream.probeSecondaryHostMetrics(targetHost, force: true)
+            }
+
         case .rescan:
             rescan()  // the Basement footer's ↻, as Greenlight Center's
 
