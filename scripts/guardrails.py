@@ -624,7 +624,7 @@ def mark_stalled(r, stalled, live=None):
             return  # another agent took over
     elif not rec.get("killed") or ag.get("state") not in ("none", "done"):
         return
-    r["_watchdog"] = True
+    r.update(_watchdog=True, _scan_owner=nxt.get("owner"))
     r["next"] = {**nxt, "owner": "me", "action": rec["stalled"]}
 
 

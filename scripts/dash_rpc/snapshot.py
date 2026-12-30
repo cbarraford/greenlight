@@ -430,7 +430,7 @@ def board_json(*, source: DashDataSource | None = None) -> dict[str, Any]:
             "ref": ref,
             "url": mr.get("web_url"),
             "step": f"step {i + 1}/{len(steps)} {nxt['step']}" if steps and i is not None else nxt["step"],
-            "owner": nxt["owner"],
+            "owner": r.get("_scan_owner") or nxt["owner"],  # other hosts read a stall from `stalled`, below
             "state": st,
             "agent": (r.get("agent") or {}).get("state"),
             "detail": why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why),

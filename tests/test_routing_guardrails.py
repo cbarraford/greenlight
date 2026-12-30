@@ -1715,7 +1715,7 @@ def test_a_stalled_agent_reads_the_same_in_every_view(gl_home, monkeypatch):
                          (item["state"], item["owner"], item["why"])]
 
     r, got = views()
-    assert got == [("raised", "me", "agent stalled in %7")] * 3
+    assert got == [("raised", owner, "agent stalled in %7") for owner in ("agent", "me", "me")]  # the board sends other hosts the scan's owner
     assert dashboard_rows.advice(r).startswith("Look at the agent")
     assert parking.needs(r, {}, {}, {}) == {}  # its question is the need: a stall doesn't bring back what you parked
     for other in (views(at="basement:%9"), views(state="done")):  # another agent took over, or it stopped by itself
