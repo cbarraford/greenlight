@@ -768,7 +768,7 @@ struct ChatView: View, Looked {
     /// The name as the look prints it; double-click to rename (Return or click away saves). Only the display changes, never c.name.
     @ViewBuilder func nameView(_ shown: String, _ f: Font) -> some View {
         if c.editingName {
-            ChatNameField(c: c, font: f)
+            ChatNameField(name: $c.name, font: f, onDone: c.doneNaming)
         } else {
             Text(shown).font(f).lineLimit(1).truncationMode(.tail).layoutPriority(1).onTapGesture(count: 2) { c.editingName = true }.help("Double-click to rename")
         }
@@ -1425,30 +1425,34 @@ struct ChatScrollObserver: NSViewRepresentable {
 
 /// Inline chat header rename field: allows clearing or typing multi-word names in a local draft
 /// while `Core.name` and persisted `ud` always hold a normalized non-empty assistant name.
-private struct ChatNameField: View {
-    @ObservedObject var c: Core
+struct ChatNameField: View {
+    @Binding var name: String
     let font: Font
-    @StateObject private var draft: Draft  // not @State: see Config.swift
+    let onDone: () -> Void
+    @StateObject private var draft: AssistantNameDraft  // not @State: see Config.swift
 
-    init(c: Core, font: Font) {
-        self.c = c
+    init(name: Binding<String>, font: Font, onDone: @escaping () -> Void) {
+        self._name = name
         self.font = font
-        let d = Draft(); d.text = c.name
-        self._draft = StateObject(wrappedValue: d)
+        self.onDone = onDone
+        self._draft = StateObject(wrappedValue: AssistantNameDraft(name.wrappedValue))
     }
 
     private func commit() {
-        c.name = AppSettings.normalizedAssistantName(draft.text)
-        c.doneNaming()
+        draft.commit(currentName: name) { if name != $0 { name = $0 } }
+        onDone()
     }
 
     var body: some View {
         TextField("Name", text: $draft.text, onEditingChanged: { if !$0 { commit() } })
             .textFieldStyle(.plain).font(font).frame(width: 160)
+            .onAppear { draft.handleExternalNameChange(name) }
             .onSubmit(commit)
             .onChange(of: draft.text) { _, val in
-                let clean = AppSettings.normalizedAssistantName(val)
-                if c.name != clean { c.name = clean }
+                draft.handleTextChange(val) { if name != $0 { name = $0 } }
+            }
+            .onChange(of: name) { _, newName in
+                draft.handleExternalNameChange(newName)
             }
     }
 }

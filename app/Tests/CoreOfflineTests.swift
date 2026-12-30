@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Carbon
+import Combine
 import Foundation
 import Security
 import SwiftUI
@@ -1138,23 +1139,161 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
           && rs.autoOn["ci"] == 0 && rs.reviewOwn && rs.reviewVars.contains("{mr}") && rs.notes.count == 1 && rs.note.isEmpty)
     do {
         let savedName = ud.object(forKey: "name")
+        let savedAppearance = ud.object(forKey: "appearance")
         defer {
             if let savedName { ud.set(savedName, forKey: "name") } else { ud.removeObject(forKey: "name") }
+            if let savedAppearance { ud.set(savedAppearance, forKey: "appearance") } else { ud.removeObject(forKey: "appearance") }
         }
         ud.set("", forKey: "name")
         let s = AppSettings()
         let look = ChromeLook()
         let healedOnInit = s.name == "Greenlight" && look.name == "Greenlight"
+        var published: [String] = []
+        let sub = s.nameDidChange.sink { published.append($0) }
+        defer { sub.cancel() }
         s.name = "  Jarvis  "
-        let trimmed = s.name == "Jarvis" && ud.string(forKey: "name") == "Jarvis"
+        let trimmed = s.name == "Jarvis" && ud.string(forKey: "name") == "Jarvis" && published == ["Jarvis"]
+        s.name = "Jarvis"
+        let noopSilent = published == ["Jarvis"]
         s.name = "My Bot"
-        let spaced = s.name == "My Bot" && ud.string(forKey: "name") == "My Bot"
+        let spaced = s.name == "My Bot" && ud.string(forKey: "name") == "My Bot" && published == ["Jarvis", "My Bot"]
         s.name = ""
-        let emptyFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
+        let emptyFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published == ["Jarvis", "My Bot", "Greenlight"]
         s.name = "   \t\n  "
-        let wsFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight"
-        check("assistant name: clearing or loading empty name falls back to Greenlight instead of persisting empty string",
-              healedOnInit && trimmed && spaced && emptyFallback && wsFallback)
+        let wsFallback = s.name == "Greenlight" && ud.string(forKey: "name") == "Greenlight" && published.count == 3
+        check("assistant name: clearing or loading empty name falls back to Greenlight with single publish",
+              healedOnInit && trimmed && noopSilent && spaced && emptyFallback && wsFallback)
+
+        // Mount real AssistantNameField and ChatNameField in NSWindows and drive their NSTextFields
+        final class NameHostModel: ObservableObject {
+            @Published var name: String
+            @Published var look = 0
+            var doneCount = 0
+            init(_ name: String) { self.name = name }
+        }
+        struct AssistantFieldHost: View {
+            @ObservedObject var m: NameHostModel
+            var body: some View { AssistantNameField(name: $m.name, look: m.look).padding(12) }
+        }
+        struct ChatFieldHost: View {
+            @ObservedObject var m: NameHostModel
+            var body: some View { ChatNameField(name: $m.name, font: .system(size: 13), onDone: { m.doneCount += 1 }).padding(12) }
+        }
+        func allViews(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(allViews) }
+        func editableField(in h: NSView) -> NSTextField? {
+            allViews(h).compactMap { $0 as? NSTextField }.first(where: { $0.isEditable })
+        }
+        func typeInto(_ tf: NSTextField, in w: NSWindow, _ text: String) {
+            if w.firstResponder !== tf.currentEditor() { w.makeFirstResponder(tf) }
+            if let ed = tf.currentEditor() as? NSTextView {
+                ed.string = text
+                ed.didChangeText()
+            } else {
+                tf.stringValue = text
+                NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: tf)
+            }
+        }
+        func meanLuma(_ v: NSView) -> CGFloat {
+            v.layoutSubtreeIfNeeded()
+            _ = spin(until: { false }, secs: 0.12)
+            guard let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return -1 }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            var sum: CGFloat = 0, n = 0
+            for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+                for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        sum += 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+                        n += 1
+                    }
+                }
+            }
+            return n > 0 ? sum / CGFloat(n) : -1
+        }
+
+        // 0) AssistantNameDraft direct check: same-tick external rename after local edit never clobbered on commit
+        var draftShared = "Jarvis"
+        let directDraft = AssistantNameDraft(draftShared)
+        directDraft.text = "Local"
+        directDraft.handleTextChange("Local") { draftShared = $0 }
+        let localApplied = draftShared == "Local" && directDraft.dirty
+        draftShared = "Friday"  // external rename lands before onChange(of: name) runs
+        directDraft.commit(currentName: draftShared) { draftShared = $0 }
+        let sameTickExternalWon = draftShared == "Friday" && directDraft.text == "Friday" && !directDraft.dirty
+
+        NSApp.finishLaunching()
+        // 1) AssistantNameField: two-window external rename while focused must not be clobbered on blur/close
+        let m1 = NameHostModel("Jarvis")
+        let h1 = NSHostingView(rootView: AssistantFieldHost(m: m1))
+        let w1 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        w1.isReleasedWhenClosed = false
+        w1.colorSpace = .sRGB
+        w1.contentView = h1
+        w1.orderBack(nil)
+        defer { w1.orderOut(nil); w1.contentView = nil }
+        let tf1Ready = spin(until: { h1.layoutSubtreeIfNeeded(); return editableField(in: h1)?.stringValue == "Jarvis" }, secs: 2)
+        if let tf1 = editableField(in: h1) { _ = w1.makeFirstResponder(tf1) }
+        _ = spin(until: { false }, secs: 0.05)
+        m1.name = "Friday"
+        let extSynced1 = spin(until: { h1.layoutSubtreeIfNeeded(); return editableField(in: h1)?.stringValue == "Friday" }, secs: 2)
+        w1.makeFirstResponder(nil)
+        w1.contentView = nil
+        _ = spin(until: { false }, secs: 0.05)
+        let extNotClobbered1 = m1.name == "Friday"
+
+        // 2) AssistantNameField: typing spaces, clearing to blank, snapping back on submit, and live light/dark re-inking
+        let m2 = NameHostModel("Jarvis")
+        ud.set("light", forKey: "appearance")
+        let h2 = NSHostingView(rootView: AssistantFieldHost(m: m2))
+        let w2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        w2.isReleasedWhenClosed = false
+        w2.colorSpace = .sRGB
+        w2.contentView = h2
+        w2.orderBack(nil)
+        defer { w2.orderOut(nil); w2.contentView = nil }
+        var spacePreserved = false, multiWordSaved = false, blankAllowedWhileTyping = false, blankSnappedOnSubmit = false
+        if spin(until: { h2.layoutSubtreeIfNeeded(); return editableField(in: h2) != nil }, secs: 2), let tf2 = editableField(in: h2) {
+            typeInto(tf2, in: w2, "My ")
+            spacePreserved = spin(until: { m2.name == "My" }, secs: 2) && (tf2.currentEditor()?.string ?? tf2.stringValue) == "My "
+            typeInto(tf2, in: w2, "My Bot")
+            multiWordSaved = spin(until: { m2.name == "My Bot" }, secs: 2)
+            typeInto(tf2, in: w2, "")
+            blankAllowedWhileTyping = spin(until: { m2.name == "Greenlight" }, secs: 2) && (tf2.currentEditor()?.string ?? tf2.stringValue) == ""
+            if let ed = tf2.currentEditor() as? NSTextView { ed.insertNewline(nil) } else { _ = tf2.sendAction(tf2.action, to: tf2.target) }
+            w2.makeFirstResponder(nil)
+            blankSnappedOnSubmit = spin(until: { h2.layoutSubtreeIfNeeded(); return tf2.stringValue == "Greenlight" }, secs: 2) && m2.name == "Greenlight"
+        }
+        let lightLuma = meanLuma(h2)
+        ud.set("dark", forKey: "appearance")
+        m2.look += 1
+        let darkLuma = meanLuma(h2)
+        let reinkedOnFlip = lightLuma >= 0 && darkLuma >= 0 && (lightLuma - darkLuma) > 0.15
+
+        // 3) ChatNameField: external sync (no stale clobber), multi-word typing, blank fallback, and commit callback
+        let m3 = NameHostModel("Jarvis")
+        let h3 = NSHostingView(rootView: ChatFieldHost(m: m3))
+        let w3 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 220, height: 64), styleMask: [.titled], backing: .buffered, defer: false)
+        w3.isReleasedWhenClosed = false
+        w3.contentView = h3
+        w3.orderBack(nil)
+        defer { w3.orderOut(nil); w3.contentView = nil }
+        var chatExtSynced = false, chatTyped = false, chatBlankCommit = false
+        if spin(until: { h3.layoutSubtreeIfNeeded(); return editableField(in: h3)?.stringValue == "Jarvis" }, secs: 2), let tf3 = editableField(in: h3) {
+            m3.name = "Nova"
+            chatExtSynced = spin(until: { h3.layoutSubtreeIfNeeded(); return tf3.stringValue == "Nova" }, secs: 2)
+            _ = w3.makeFirstResponder(tf3)
+            if let ed = tf3.currentEditor() as? NSTextView { ed.insertNewline(nil) } else { _ = tf3.sendAction(tf3.action, to: tf3.target) }
+            chatExtSynced = chatExtSynced && spin(until: { m3.doneCount >= 1 }, secs: 2) && m3.name == "Nova"
+            typeInto(tf3, in: w3, "  My Bot  ")
+            chatTyped = spin(until: { m3.name == "My Bot" }, secs: 2)
+            typeInto(tf3, in: w3, "   ")
+            let beforeDone = m3.doneCount
+            if let ed = tf3.currentEditor() as? NSTextView { ed.insertNewline(nil) } else { _ = tf3.sendAction(tf3.action, to: tf3.target) }
+            chatBlankCommit = spin(until: { m3.name == "Greenlight" && m3.doneCount > beforeDone }, secs: 2)
+        }
+        check("assistant name UI: AssistantNameField and ChatNameField preserve spaces, fall back on blank, sync external renames, and re-ink on light/dark flip",
+              localApplied && sameTickExternalWon && tf1Ready && extSynced1 && extNotClobbered1 && spacePreserved && multiWordSaved
+              && blankAllowedWhileTyping && blankSnappedOnSubmit && reinkedOnFlip
+              && chatExtSynced && chatTyped && chatBlankCommit)
     }
     do {
         // lifecycleFlagOn parity with scripts/gl_core/lifecycle.py:flag_on
@@ -1162,7 +1301,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let offVals: [String?] = [nil, "false", "FALSE", " false ", "no", "NO", "off", "OFF", "0", " 0\n"]
         let flagParity = onVals.allSatisfy { lifecycleFlagOn($0) } && offVals.allSatisfy { !lifecycleFlagOn($0) }
 
-        // optBinding & humanApprovalBinding on RulesStore with explicit =false/=no/=off/=0 opt-outs
+        // optBinding, optChoice & humanApprovalBinding on RulesStore with explicit =false/=no/=off/=0 opt-outs and padded choices
         let optRS = RulesStore()
         optRS.repo = "demo"
         optRS.got([
@@ -1174,6 +1313,7 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
                 "merge_any_base": "off",
                 "auto_rebase": "0",
                 "no_human_approval": "false",
+                "merge_method": " SQUASH ",
             ],
             "rules": "", "intro": "", "source": "yours",
         ])
@@ -1181,10 +1321,24 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         let soloBind = SettingsView.optBinding("solo", in: optRS)
         let anyBaseBind = SettingsView.optBinding("merge_any_base", in: optRS)
         let rebaseBind = SettingsView.optBinding("auto_rebase", in: optRS)
+        let methodBind = SettingsView.optChoice("merge_method", in: optRS)
         let haBind = SettingsView.humanApprovalBinding(in: optRS)
 
         let allStartOff = !autoBind.wrappedValue && !soloBind.wrappedValue
-            && !anyBaseBind.wrappedValue && !rebaseBind.wrappedValue && haBind.wrappedValue == ""
+            && !anyBaseBind.wrappedValue && !rebaseBind.wrappedValue
+            && methodBind.wrappedValue == "squash" && haBind.wrappedValue == ""
+
+        // optChoice trims whitespace/case, keeps no-ops clean, restores loaded spelling on round-trip, and clears on ""
+        methodBind.wrappedValue = "squash"
+        let choiceNoopClean = optRS.options["merge_method"] == " SQUASH " && !optRS.lifecycleEdited
+        methodBind.wrappedValue = "rebase"
+        let choiceChanged = methodBind.wrappedValue == "rebase" && optRS.options["merge_method"] == "rebase" && optRS.lifecycleEdited
+        methodBind.wrappedValue = "squash"
+        let choiceRestored = methodBind.wrappedValue == "squash" && optRS.options["merge_method"] == " SQUASH " && !optRS.lifecycleEdited
+        methodBind.wrappedValue = ""
+        let choiceCleared = methodBind.wrappedValue == "" && optRS.options["merge_method"] == nil
+        methodBind.wrappedValue = "squash"
+        let choiceRestoredAfterClear = optRS.options["merge_method"] == " SQUASH " && !optRS.lifecycleEdited
 
         // Re-setting false on automerge=false keeps the opt-out (never deletes it to fall back to global auto_merge=true)
         autoBind.wrappedValue = false
@@ -1196,6 +1350,16 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         autoBind.wrappedValue = false
         let restoredOptOut = !autoBind.wrappedValue && optRS.options["automerge"] == "false" && !optRS.lifecycleEdited
 
+        // Custom truthy value survives an OFF -> ON round-trip without dirtying lifecycleEdited
+        let customRS = RulesStore()
+        customRS.repo = "custom"
+        customRS.got(["stages": [["key": "merge", "req": "merge", "done": ""]], "builtins": ["merge": "Merge"], "options": ["solo": "custom"], "rules": "", "intro": "", "source": "yours"])
+        let customSolo = SettingsView.optBinding("solo", in: customRS)
+        customSolo.wrappedValue = false
+        let customOff = !customSolo.wrappedValue && customRS.options["solo"] == nil && customRS.lifecycleEdited
+        customSolo.wrappedValue = true
+        let customRestored = customSolo.wrappedValue && customRS.options["solo"] == "custom" && !customRS.lifecycleEdited
+
         // Fresh unset option toggles ON to "" and OFF back to nil
         let freshRS = RulesStore()
         freshRS.repo = "fresh"
@@ -1206,11 +1370,15 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         freshAuto.wrappedValue = false
         let freshOff = !freshAuto.wrappedValue && freshRS.options["automerge"] == nil && !freshRS.lifecycleEdited
 
-        // humanApprovalBinding respects no_human_approval flag_on semantics and explicit human_approval precedence
+        // humanApprovalBinding respects no_human_approval flag_on semantics, round-trips loaded keys, and explicit human_approval precedence
         let haNoopKept = {
             haBind.wrappedValue = ""
             return optRS.options["no_human_approval"] == "false" && !optRS.lifecycleEdited
         }()
+        haBind.wrappedValue = "true"
+        let haPickedRequired = optRS.options["human_approval"] == "true" && optRS.options["no_human_approval"] == nil && optRS.lifecycleEdited
+        haBind.wrappedValue = ""
+        let haRoundTripRestored = optRS.options["human_approval"] == nil && optRS.options["no_human_approval"] == "false" && !optRS.lifecycleEdited
         optRS.options["no_human_approval"] = ""
         let legacyBareOff = haBind.wrappedValue == "false"
         optRS.options["no_human_approval"] = "yes"
@@ -1227,10 +1395,12 @@ func runCoreOfflineUnitTests(check: (String, Bool) -> Void) {
         haBind.wrappedValue = "false"
         let setExplicitFalse = optRS.options["human_approval"] == "false" && optRS.options["no_human_approval"] == nil
 
-        check("lifecycle options: flag_on parity, optBinding preserves automerge=false opt-out, and humanApprovalBinding respects falsy values",
-              flagParity && allStartOff && keptOffOnNoop && turnedOn && restoredOptOut
-              && freshOn && freshOff && haNoopKept && legacyBareOff && legacyYesOff
-              && legacyNoDefault && legacyOffDefault && legacyZeroDefault && explicitWins && setExplicitFalse)
+        check("lifecycle options: flag_on parity, optBinding/optChoice round-trips, and humanApprovalBinding respect falsy values",
+              flagParity && allStartOff && choiceNoopClean && choiceChanged && choiceRestored
+              && choiceCleared && choiceRestoredAfterClear && keptOffOnNoop && turnedOn && restoredOptOut
+              && customOff && customRestored && freshOn && freshOff && haNoopKept && haPickedRequired
+              && haRoundTripRestored && legacyBareOff && legacyYesOff && legacyNoDefault
+              && legacyOffDefault && legacyZeroDefault && explicitWins && setExplicitFalse)
     }
     do {
         let t0 = Date(timeIntervalSince1970: 1000), old = t0, new = t0.addingTimeInterval(60)

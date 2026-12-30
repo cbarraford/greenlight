@@ -1721,7 +1721,8 @@ final class Core: ObservableObject {
     }
 
     func doneNaming() {
-        name = AppSettings.normalizedAssistantName(name)
+        let clean = AppSettings.normalizedAssistantName(name)
+        if name != clean { name = clean }
         editingName = false
     }
 

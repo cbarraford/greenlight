@@ -1,41 +1,99 @@
 import AppKit
 import SwiftUI
 
+/// Local edit buffer for assistant-name text fields (`AssistantNameField` in Settings and `ChatNameField` in Chat).
+/// Lets the user clear the field or type spaces while keeping `AppSettings.name` normalized and non-empty,
+/// and reconciles external renames from other windows so a stale draft never overwrites a newer name.
+final class AssistantNameDraft: ObservableObject {
+    @Published var text: String
+    private var lastSyncedName: String
+    private var appliedText: String
+    private(set) var dirty = false
+
+    init(_ initialName: String) {
+        let clean = AppSettings.normalizedAssistantName(initialName)
+        self.text = clean
+        self.lastSyncedName = clean
+        self.appliedText = clean
+    }
+
+    /// Called when the text field's `text` changes. Ignores programmatic sync writes.
+    func handleTextChange(_ newText: String, updateName: (String) -> Void) {
+        guard newText != appliedText else { return }
+        appliedText = newText
+        dirty = true
+        let clean = AppSettings.normalizedAssistantName(newText)
+        lastSyncedName = clean
+        updateName(clean)
+    }
+
+    /// Called when the shared `name` binding changes. Accepts external renames (even while focused)
+    /// while ignoring echoes of our own live writes so cleared text or trailing spaces stay intact.
+    func handleExternalNameChange(_ newName: String) {
+        let clean = AppSettings.normalizedAssistantName(newName)
+        guard clean != lastSyncedName else { return }
+        lastSyncedName = clean
+        dirty = false
+        appliedText = clean
+        if text != clean { text = clean }
+    }
+
+    /// Commits on Return, focus loss, or view disappearance. Never overwrites a newer external `name`
+    /// when this field has no unapplied local edit; snaps cleared/whitespace drafts back to `"Greenlight"`.
+    func commit(currentName: String, updateName: (String) -> Void) {
+        let cleanCurrent = AppSettings.normalizedAssistantName(currentName)
+        let hasUnappliedKeystroke = text != appliedText
+        if !hasUnappliedKeystroke && (!dirty || cleanCurrent != lastSyncedName) {
+            dirty = false
+            lastSyncedName = cleanCurrent
+            appliedText = cleanCurrent
+            if text != cleanCurrent { text = cleanCurrent }
+            return
+        }
+        let clean = AppSettings.normalizedAssistantName(text)
+        dirty = false
+        lastSyncedName = clean
+        if cleanCurrent != clean { updateName(clean) }
+        appliedText = clean
+        if text != clean { text = clean }
+    }
+}
+
 /// Settings › General › Assistant name: keeps a local draft while typing (so clearing the field or typing spaces works)
 /// while ensuring `AppSettings.name` and persisted preferences fall back to `"Greenlight"` instead of storing `""`.
 struct AssistantNameField: View {
     @Binding var name: String
-    @StateObject private var draft: Draft  // not @State: see Config.swift
+    let look: Int
+    @StateObject private var draft: AssistantNameDraft  // not @State: see Config.swift
     @FocusState private var focused: Bool
 
-    init(name: Binding<String>) {
+    init(name: Binding<String>, look: Int) {
         self._name = name
-        let d = Draft(); d.text = name.wrappedValue
-        self._draft = StateObject(wrappedValue: d)
+        self.look = look
+        self._draft = StateObject(wrappedValue: AssistantNameDraft(name.wrappedValue))
     }
 
     private func commit() {
-        let clean = AppSettings.normalizedAssistantName(draft.text)
-        if name != clean { name = clean }
-        draft.text = clean
+        draft.commit(currentName: name) { if name != $0 { name = $0 } }
     }
 
     var body: some View {
+        let _ = look  // DSField snapshots isDark/accentSet on init; re-ink on live theme/appearance flips
         TextField(AppSettings.defaultAssistantName, text: $draft.text)
             .textFieldStyle(DSField())
             .frame(width: 208)
             .focused($focused)
             .accessibilityLabel("Assistant name")
+            .onAppear { draft.handleExternalNameChange(name) }
             .onSubmit(commit)
             .onChange(of: draft.text) { _, val in
-                let clean = AppSettings.normalizedAssistantName(val)
-                if name != clean { name = clean }
+                draft.handleTextChange(val) { if name != $0 { name = $0 } }
             }
             .onChange(of: focused) { _, isFocused in
                 if !isFocused { commit() }
             }
             .onChange(of: name) { _, newName in
-                if !focused && draft.text != newName { draft.text = newName }
+                draft.handleExternalNameChange(newName)
             }
             .onDisappear(perform: commit)
     }
@@ -82,7 +140,7 @@ extension SettingsView {
         }
         box("Chat") {
             row("Assistant name", "The name shown in chat and voice mode.") {
-                AssistantNameField(name: $c.name)
+                AssistantNameField(name: $c.name, look: settings.look)
             }
             row("Show or hide the assistant", "Works from any app.") { keycaps("⌃⌥M") }
         }

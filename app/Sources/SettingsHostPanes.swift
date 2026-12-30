@@ -653,10 +653,11 @@ extension SettingsView {
             if s.isEmpty { rs.options[k] = nil } else { rs.options[k] = s }
         })
     }
+    static func optChoice(_ k: String, in rs: RulesStore) -> Binding<String> {
+        Binding(get: { rs.choiceOption(k) }, set: { rs.setChoiceOption(k, $0) })
+    }
     func optChoice(_ k: String) -> Binding<String> {
-        Binding(get: { (rs.options[k] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }, set: { v in
-            if v.isEmpty { rs.options[k] = nil } else { rs.options[k] = v }
-        })
+        Self.optChoice(k, in: rs)
     }
     static func humanApprovalBinding(in rs: RulesStore) -> Binding<String> {
         Binding(get: { rs.humanApprovalOption() }, set: { rs.setHumanApprovalOption($0) })

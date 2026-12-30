@@ -766,10 +766,16 @@ final class RulesStore: ObservableObject {
     func flagOption(_ key: String) -> Bool {
         lifecycleFlagOn(options[key])
     }
-    /// Toggles a boolean lifecycle option without deleting an explicit `=false`/`=no`/`=off`/`=0` opt-out.
+    /// Toggles a boolean lifecycle option without deleting an explicit `=false`/`=no`/`=off`/`=0` opt-out
+    /// or losing the loaded spelling on a round-trip back to the loaded state.
     func setFlagOption(_ key: String, _ on: Bool) {
         if on {
-            if !lifecycleFlagOn(options[key]) { options[key] = "" }
+            if lifecycleFlagOn(options[key]) { return }
+            if let orig = loadedOptions[key], lifecycleFlagOn(orig) {
+                options[key] = orig
+            } else {
+                options[key] = ""
+            }
             return
         }
         if let cur = options[key], !lifecycleFlagOn(cur) { return }
@@ -779,19 +785,43 @@ final class RulesStore: ObservableObject {
             options[key] = nil
         }
     }
-    /// Reads the `human_approval` picker value (`"true"`, `"false"`, or `""` for global default),
-    /// matching `scripts/gl_core/lifecycle.py`'s `repo_human_approval`.
-    func humanApprovalOption() -> String {
-        if let v = options["human_approval"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+    /// Reads a lowercased, trimmed choice lifecycle option (e.g. `merge_method`).
+    func choiceOption(_ key: String) -> String {
+        (options[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    /// Sets a choice lifecycle option without dirtying `lifecycleEdited` on a no-op or round-trip back to the loaded value.
+    func setChoiceOption(_ key: String, _ value: String) {
+        let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm != choiceOption(key) else { return }
+        let loadedNorm = (loadedOptions[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if norm == loadedNorm {
+            options[key] = loadedOptions[key]
+            return
+        }
+        if norm.isEmpty { options[key] = nil } else { options[key] = norm }
+    }
+    private static func humanApprovalValue(in opts: [String: String]) -> String {
+        if let v = opts["human_approval"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            v == "true" || v == "false" {
             return v
         }
-        return lifecycleFlagOn(options["no_human_approval"]) ? "false" : ""
+        return lifecycleFlagOn(opts["no_human_approval"]) ? "false" : ""
     }
-    /// Sets `human_approval` (`"true"`, `"false"`, or `""` for default) and clears legacy `no_human_approval` on change.
+    /// Reads the `human_approval` picker value (`"true"`, `"false"`, or `""` for global default),
+    /// matching `scripts/gl_core/lifecycle.py`'s `repo_human_approval`.
+    func humanApprovalOption() -> String {
+        Self.humanApprovalValue(in: options)
+    }
+    /// Sets `human_approval` (`"true"`, `"false"`, or `""` for default) and clears legacy `no_human_approval` on change,
+    /// restoring the loaded approval keys when returning to the loaded selection.
     func setHumanApprovalOption(_ value: String) {
         let norm = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard norm != humanApprovalOption() else { return }
+        if norm == Self.humanApprovalValue(in: loadedOptions) {
+            options["human_approval"] = loadedOptions["human_approval"]
+            options["no_human_approval"] = loadedOptions["no_human_approval"]
+            return
+        }
         options["no_human_approval"] = nil
         if norm.isEmpty { options["human_approval"] = nil } else { options["human_approval"] = norm }
     }

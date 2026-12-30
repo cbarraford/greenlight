@@ -178,10 +178,14 @@ final class AppSettings: ObservableObject {
         return trimmed.isEmpty ? defaultAssistantName : trimmed
     }
 
+    private var lastPersistedName: String = ud.string(forKey: "name") ?? ""
+
     @Published var name: String = AppSettings.normalizedAssistantName(ud.string(forKey: "name")) {
         didSet {
             let clean = Self.normalizedAssistantName(name)
-            if name != clean { name = clean }
+            if name != clean { name = clean; return }
+            if clean == lastPersistedName, ud.string(forKey: "name") == clean { return }
+            lastPersistedName = clean
             ud.set(clean, forKey: "name")
             nameDidChange.send(clean)
         }
