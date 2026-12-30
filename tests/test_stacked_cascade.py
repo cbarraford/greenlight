@@ -130,7 +130,7 @@ def test_human_hold_counts_people_not_me_or_the_bot():
 
 def test_needs_rebase_only_when_the_parent_commits_were_rewritten():
     assert not stacks.needs_rebase(mr(), "merge")
-    assert stacks.needs_rebase(mr(), "squash") and stacks.needs_rebase(mr(), "rebase")
+    assert stacks.needs_rebase(mr(), "squash") and stacks.needs_rebase(mr(), "rebase") and stacks.needs_rebase(mr(), "")
     assert stacks.needs_rebase(mr(has_conflicts=True), "merge") and stacks.needs_rebase(mr(detailed_merge_status="need_rebase"), "merge")
 
 

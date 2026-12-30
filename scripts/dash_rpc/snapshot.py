@@ -22,6 +22,8 @@ from dash_rpc.page_design import STATES, cached_page, page_change, page_sigs, su
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
+    _is_keyable_row,
+    _last_rows,
     _load_last_json,
     _read_cached_json_file,
     current_source,
@@ -94,17 +96,12 @@ def _default_cleanup_skip_for(path: str | None, skipped: dict[str, Any] | None) 
 
 def window_scope_projects(only: Any = None) -> tuple[list[str], list[str]] | None:
     """``(inside, outside)`` project names for the chat window, or None with no window."""
-    import greenlight  # noqa: PLC0415
     import peers  # noqa: PLC0415
 
     scope = window_only(only)
     if scope is None:
         return None
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
-    except (OSError, ValueError, KeyError, TypeError):
-        rows = []
-    return window_projects([*rows, *peers.cached_rows()], scope)
+    return window_projects([*_last_rows(), *peers.cached_rows()], scope)
 
 
 def board(
@@ -123,7 +120,8 @@ def board(
     rows, blk, scanned, observed = _board_rows(unscanned_ok=only is not None, quick=quick, source=source)
     identity_counts: dict[tuple[Any, ...], int] = {}
     for r in rows:
-        ident = (r["name"], (r.get("mr") or {}).get("ref"), r["project"])
+        mr_ref = (r.get("mr") or {}).get("ref")
+        ident = (r["name"], mr_ref if isinstance(mr_ref, str) else None, r["project"])
         identity_counts[ident] = identity_counts.get(ident, 0) + 1
     lines, done, allowed = [], 0, BoardAllow()
     if only is not None:
@@ -156,9 +154,11 @@ def board(
             )
         _, steps, i = progress_fn(r)
         mr, nxt, ad = r.get("mr") or {}, r["next"], advice(r)
-        ref = f"[{mr['ref']}]({mr['web_url']})" if mr.get("ref") and mr.get("web_url") else mr.get("ref") or "no MR"
+        ref_str = mr["ref"] if isinstance(mr.get("ref"), str) else None
+        url_str = mr["web_url"] if isinstance(mr.get("web_url"), str) else None
+        ref = f"[{ref_str}]({url_str})" if ref_str and url_str else ref_str or "no MR"
         where = f"step {i + 1}/{len(steps)} {nxt['step']}" if steps and i is not None else nxt["step"]
-        ident = (r["name"], mr.get("ref"), r["project"])
+        ident = (r["name"], ref_str, r["project"])
         location = f", {r['path']}" if identity_counts[ident] > 1 else ""
         detail = why if (r.get("agent") or {}).get("state") == "waiting" else (nxt.get("action") or why)
         if r.get("local"):
@@ -238,6 +238,26 @@ def _scan_floor(snap: dict[str, Any], scanned: int | None) -> int | None:
     return min(started, scanned) if started is not None and scanned is not None else None
 
 
+def _load_board_snap(unscanned_ok: bool) -> tuple[dict[str, Any], float]:
+    import greenlight  # noqa: PLC0415
+
+    p = greenlight.STATE / "last.json"
+    scan_mtime = 0.0
+    try:
+        with p.open() as fh:
+            snap = json.load(fh)
+            scan_mtime = os.fstat(fh.fileno()).st_mtime
+    except (FileNotFoundError, ValueError):
+        if not unscanned_ok:
+            raise FileNotFoundError(f"{p} is missing or damaged; the next scan writes it again") from None
+        return {"rows": []}, 0.0
+    if not isinstance(snap, dict) or not isinstance(snap.get("rows"), list):
+        if not unscanned_ok:
+            raise FileNotFoundError(f"{p} is damaged; the next scan writes it again")
+        return {"rows": []}, 0.0
+    return snap, scan_mtime
+
+
 def _read_board_rows(
     unscanned_ok: bool = False,
     *,
@@ -247,20 +267,12 @@ def _read_board_rows(
     """Join the saved scan with worktrees, the blocking cache, scan timestamps, observation start floor, and the live listing (None: it failed)."""
     import blocking  # noqa: PLC0415
     import diag  # noqa: PLC0415
-    import greenlight  # noqa: PLC0415
     import guardrails  # noqa: PLC0415
     import parking  # noqa: PLC0415
 
-    scan_mtime = 0.0
-    try:
-        with (greenlight.STATE / "last.json").open() as fh:
-            snap = json.load(fh)
-            scan_mtime = os.fstat(fh.fileno()).st_mtime
-    except FileNotFoundError:
-        if not unscanned_ok:
-            raise
-        snap = {"rows": []}
-    rows, blk = snap["rows"], blocking.cached()
+    snap, scan_mtime = _load_board_snap(unscanned_ok)
+    rows = [r for r in snap["rows"] if isinstance(r, dict)]
+    blk = blocking.cached()
     scanned = _valid_scan_ts(snap.get("ts"))
     scan_floor = _scan_floor(snap, scanned)
     live_fn = resolve("live_agents", live_agents, source=source)
@@ -276,9 +288,13 @@ def _read_board_rows(
             if quick and live is not None:
                 _remember_board_agents(live, at)
     if live is not None:
-        scanned_ids = {r.get("id") for r in rows if isinstance(r, dict) and r.get("id")}
+        scanned_ids = {
+            r["id"] for r in rows
+            if isinstance(r.get("id"), str | int) and not isinstance(r.get("id"), bool) and r["id"]
+        }
         rows = live_rows(rows, live)
         for r in rows:
+            _normalize_row(r)
             if r.get("id") not in scanned_ids:
                 r["_live_only"] = True
             w, ag = live[r["id"]]
@@ -291,6 +307,8 @@ def _read_board_rows(
             if (nxt.get("step") == "parked" and not nxt.get("auto")
                     and parking.says_parked(r.get("comment")) and not parking.says_parked(w.get("comment"))):
                 r["next"] = {"step": "freeform", "owner": "greenlight", "action": NEXT_SCAN}  # unparked since that scan: it's worked on again
+    else:
+        rows = [_normalize_row(r) for r in rows if _is_keyable_row(r)]
     if any(not r.get("card") for r in rows):
         import ws_state  # noqa: PLC0415
 
@@ -520,18 +538,18 @@ def forge(repo: str | None = None, only: Any = None) -> str:
     """Open issues and MRs/PRs with their statuses, for the chat to suggest what to pick up."""
     import greenlight  # noqa: PLC0415
 
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
-    except (OSError, ValueError, KeyError):
-        rows = []
+    rows = _last_rows()
     ws = {
-        f"{r['project']}{'#' if (r.get('mr') or {}).get('forge', r.get('forge')) == 'github' else '!'}{r['mr']['iid']}": r["name"]
+        f"{r['project']}{'#' if r['mr'].get('forge', r.get('forge')) == 'github' else '!'}{r['mr']['iid']}": r["name"]
         for r in rows
-        if (r.get("mr") or {}).get("iid")
+        if isinstance(r.get("mr"), dict) and r["mr"].get("iid") and isinstance(r.get("project"), str) and isinstance(r.get("name"), str)
     }
     items, errs, me = [], [], greenlight.ME
     if repo:
-        forge_of = next((r.get("forge") or (r.get("mr") or {}).get("forge") for r in rows if r["project"] == repo), None)
+        forge_of = next(
+            (r.get("forge") or (r["mr"].get("forge") if isinstance(r.get("mr"), dict) else None) for r in rows if r.get("project") == repo),
+            None,
+        )
         try:
             if forge_of != "gitlab":
                 items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"), host=greenlight._gh_host_flags(repo))
@@ -577,14 +595,7 @@ def forge(repo: str | None = None, only: Any = None) -> str:
 
 def _scan_of(wid: str) -> dict[str, Any]:
     """The last scan's row for worktree ``wid``, or {}."""
-    import greenlight  # noqa: PLC0415
-
-    try:
-        snap = json.loads((greenlight.STATE / "last.json").read_text())
-    except (OSError, ValueError):
-        return {}
-    rows = snap.get("rows") if isinstance(snap, dict) else None
-    return next((r for r in rows if isinstance(r, dict) and r.get("id") == wid), {}) if isinstance(rows, list) else {}
+    return next((r for r in _last_rows() if r.get("id") == wid), {})
 
 
 def _seed_display_mains(rows: Any, cache: dict[str, Any], remotes: dict[str, str] | None = None) -> None:
@@ -749,7 +760,7 @@ def snapshot(
     live = live_fn(frame=frame) if live is None else live
     now = time.time() * 1000
     frame.bases = greenlight.base_branches([w for w, _ in live.values()])
-    fleet = frame.cards.keyed(live_rows(snap["rows"], live, bases=frame.bases))
+    fleet = frame.cards.keyed(live_rows(snap.get("rows"), live, bases=frame.bases))
     frame.shared = {n for n, k in Counter(r["name"] for r in fleet).items() if k > 1}
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     members = fullsend.members()
@@ -875,6 +886,9 @@ def quick_puck_snapshot(
     matches, idx, ws_path = found
 
     cloned = [_clone_row(m) for m in matches]
+    for m in cloned:
+        if not isinstance(m.get("card"), str | None):
+            m.pop("card", None)
     r = frame.cards.keyed(cloned)[idx]
     _normalize_row(r)
     r.setdefault("goal", "")
@@ -922,13 +936,16 @@ def _puck_mr(r: dict[str, Any], frame: DisplayFrame, *, include_thumbs: bool = T
             "pipeline_url", "threads_total", "sha", "verify", "updated_at", "merged_at",
         )
     }
-    if isinstance(mr_out, dict) and isinstance(mr_out.get("verify"), dict):
-        verify = {k: v for k, v in mr_out["verify"].items() if k not in ("thumbs", "thumbs_hash")}
-        mr_out["verify"] = verify
-        if include_thumbs:
-            thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
-            if thumbs:
-                verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
+    if isinstance(mr_out, dict):
+        if isinstance(mr_out.get("verify"), dict):
+            verify = {k: v for k, v in mr_out["verify"].items() if k not in ("thumbs", "thumbs_hash")}
+            mr_out["verify"] = verify
+            if include_thumbs:
+                thumbs, thumbs_hash = frame.thumbnails.read(r.get("path") or "", verify)
+                if thumbs:
+                    verify.update(thumbs=thumbs, thumbs_hash=thumbs_hash)
+        elif mr_out.get("verify") is not None:
+            mr_out["verify"] = None
     return mr_out
 
 
@@ -959,7 +976,7 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     mr = row.get("mr") or {}
     wait = _live_wait(row, agent)
     if rebase := row.get("rebase"):
-        files = rebase["files"]
+        files = [str(f) for f in rf] if isinstance(rf := rebase.get("files"), list) else []
         prefix = "Rebasing" if agent.get("state") == "working" else "Rebase interrupted"
         if wait:
             return f"Decision required · {wait} · {prefix} · {', '.join(files)}"
@@ -973,14 +990,15 @@ def _full_send_status(row: dict[str, Any], card: dict[str, Any], agent: dict[str
     if wait:
         return "Decision required · " + wait
     hold = card.get("rereview_hold") or {}
-    if hold.get("sha") and hold["sha"] == mr.get("sha") and hold.get("target") == mr.get("target_branch"):
+    mr_sha = mr["sha"] if isinstance(mr.get("sha"), str) else ""
+    if hold.get("sha") and mr_sha and hold["sha"] == mr_sha and hold.get("target") == mr.get("target_branch"):
         detail = hold.get("summary") or next(
             (
                 e.get("detail")
                 for e in card.get("activity") or []
                 if e.get("kind") == "rereview"
                 and e.get("ok") is False
-                and e.get("sha") == mr["sha"][:12]
+                and e.get("sha") == mr_sha[:12]
                 and e.get("target") == hold.get("target")
             ),
             "",
@@ -1098,7 +1116,7 @@ def _dashboard_puck(
         **({"nativeHost": False} if w.get("hostId") not in (None, "", "local") else {}),
         "puck": page_data.get("layout", {}).get("puck"),
         "blocking": (block_of(r, blk) or {}).get("reason"),
-        "life": live_stage(r, r.get("life") or lifestage.place(r), blk),
+        "life": live_stage(r, life if isinstance(life := r.get("life"), dict) and "pile" in life and "by" in life else lifestage.place(r), blk),
     }
     cleanup_skip_fn = resolve("_cleanup_skip_for", _default_cleanup_skip_for, source=source)
     if (cs := cleanup_skip_fn(r["path"], frame.cleanup_skipped)) and (
@@ -1145,13 +1163,14 @@ def _board_snapshot(
         ),
         key=lambda x: (not x["main"], x["project"], x["name"]),
     )
+    scanned_ts = _valid_scan_ts(snap.get("ts")) or 0
     hm = resolve("host_metrics_now", host_metrics_now, source=source)()
-    ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or snap.get("ts") or 0)
+    ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or scanned_ts)
     cap = _max_concurrent_agents()
     merged = greenlight.merged_rows()
     return {
         "ts": int(time.time()),
-        "scanned": snap["ts"],
+        "scanned": scanned_ts,
         "scan_started": snap.get("started"),
         "pucks": pucks,
         "trees": trees_list,
@@ -1160,7 +1179,7 @@ def _board_snapshot(
         **({"hostMetrics": hm} if hm else {}),
         "full_send": _full_send_conf(),
         **({"max_concurrent_agents": cap} if cap is not None else {}),
-        **({"scan_error": err} if (err := resolve("scan_error", scan_error, source=source)(snap["ts"], snap.get("started"))) else {}),
+        **({"scan_error": err} if (err := resolve("scan_error", scan_error, source=source)(scanned_ts, snap.get("started"))) else {}),
     }
 
 

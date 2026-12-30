@@ -25,6 +25,9 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from chat_core import fast_entry as _cc_fast  # noqa: E402
 
 if __name__ == "__main__":
+    if _cc_fast.wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        sys.exit(0)
     _fast_rc = _cc_fast.maybe_run_fast(os.path.realpath(__file__), sys.argv[1:])
     if _fast_rc is not None:
         sys.exit(_fast_rc)
@@ -727,6 +730,7 @@ RETRY_PREFIX = "Your previous reply ignored the user's message. Answer it now: "
 from chat_norm import (
     THINKING as THINKING,
     Norm as Norm,
+    _as_dict as _as_dict,
     call as call,
     clip as clip,
     cmd_title as cmd_title,
@@ -1296,7 +1300,7 @@ def _emit_run_events(evs, engine, sid, norm, defer_done, hiding, needles, state)
             _write_bg_shells(e["shells"], hiding, needles)
             continue
         if e["e"] == "done" and not e["ok"]:
-            norm.last_failure = str(e["text"] or "")
+            norm.last_failure = "\n".join(filter(None, (str(e["text"] or ""), str(norm.last_error or ""))))
         if e["e"] == "done" and state["done"]:  # opencode can report one failure twice
             continue
         if e["e"] == "done":
@@ -1334,12 +1338,12 @@ def _clean_error_event(norm, engine, event):
 def _image_events(norm, engine, event, unread, *, check=False):
     """Only accept an agy answer after a successful image read for each path in this attempt."""
     if unread:
-        step = event.get("step_update") or {}
-        info = step.get("tool_info") or {}
+        step = _as_dict(event.get("step_update"))
+        info = _as_dict(step.get("tool_info"))
         # agy reports the path on DONE, not the pixels. Corrupt files produce ERROR even on a SUCCESS turn.
         if (event.get("event") == "step_update" and step.get("step_type") == "tool" and step.get("state") == "DONE"
                 and (step.get("tool_name") or info.get("name")) in ("read_file", "view_file") and not info.get("error")):
-            args = info.get("parameters") or {}
+            args = _as_dict(info.get("parameters"))
             path = args.get("Path") or args.get("AbsolutePath")
             if isinstance(path, str):
                 with contextlib.suppress(ValueError):  # no file has such a path
@@ -1394,9 +1398,30 @@ def _apply_warm_sentinel(p, d, stderr_buf):
     return False
 
 
+def _record_norm_error(norm, engine, event, exc, state):
+    """Record an unforeseen normalizer crash; fail the turn only when the skipped event was terminal."""
+    diag.event("dash_error", phase="norm", engine=engine, **diag.failure(exc))
+    et, ev = event.get("type"), event.get("event")
+    if et not in ("result", "turn.failed", "error", "agent_end") and ev not in ("result", "error"):
+        return
+    state["norm_error"] = True
+    with contextlib.suppress(Exception):
+        res = event.get("result")
+        err_obj = event.get("error") or (res.get("error") if isinstance(res, dict) else None)
+        if not err_obj and (et in ("turn.failed", "error") or ev == "error"):
+            err_obj = event.get("message")
+        elif not err_obj and et == "result" and event.get("is_error"):
+            err_obj = event.get("errors") or res
+        if err_obj:
+            hint = _reason_text(err_obj)
+            if norm.images:
+                hint = attach.without_paths(DIR, hint, norm.stored)
+            norm.note_error(hint)
+
+
 def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, stderr_buf=None, on_pid=None):
-    sid, private = None, set[str]()
-    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": ""}
+    sid, private = None, set[str | None]()
+    state: dict[str, Any] = {"done": False, "failed_done": None, "heard": False, "plain": "", "lost": "", "norm_error": False}
     for sid_, _ in norm.running:  # a rerun is a new process: steps the last one left open ended with it
         emit(e="step_done", id=sid_, ok=False, out="interrupted")
     if norm.plan_keys is not None:  # …and its plan and pace aren't this one's
@@ -1436,7 +1461,11 @@ def _stream_run_stdout(p, engine, norm, check, guard, defer_done, kill_child, st
         TURN.setdefault("first", time.monotonic())  # the turn's first stream line: first_secs
         state["heard"] = True
         sid = _extract_sid(d, sid)
-        raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
+        try:
+            raw = _image_events(norm, engine, d, unread, check=check) if norm.images else getattr(norm, engine)(d)
+        except Exception as exc:  # a future CLI schema quirk must never abort the turn or skip fallbacks
+            _record_norm_error(norm, engine, d, exc, state)
+            continue
         _mask_attachment_events(raw, hiding, needles, private)
         evs = norm.phrase(norm.track(raw))  # track first, so its "Thinking" gets a phrase too
         if check and not norm.denials and any(e["e"] == "done" and e["ok"] and IGNORED.match(e["text"] or "") for e in evs):
@@ -1483,6 +1512,8 @@ def _finalize_run(p, sid, state, engine, norm, defer_done, stderr_buf):
     if not done and not p.returncode and engine in LOST_SESSION_RES and heard and not norm.text.strip():
         norm.plain_exit = True
         return sid, cli_error or NO_REPLY_ERR  # these end with a result event: a clean exit after others, with no reply, was cut off
+    if not done and not p.returncode and state.get("norm_error"):
+        return sid, cli_error or f"{engine} stream error"
     if not done and not p.returncode:  # opencode has no final event: its clean exit is the done
         if sid:
             session(engine, sid)
@@ -3452,8 +3483,11 @@ def run_turn(tid, args):
 
 
 def main():
-    _ensure_chat_dir()
     args = sys.argv[1:]
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
+    _ensure_chat_dir()
     cmd = args[0] if args else "send"
     if cmd == "_check_merge":
         sys.exit(0 if _live_merge_matches(json.load(sys.stdin)) else 1)
@@ -3566,6 +3600,9 @@ def allow_cmd(args):
 
 
 def dispatch(args):
+    if _cc_fast.wants_help(args):
+        print((__doc__ or "").strip())
+        return
     _ensure_chat_dir()
     cmd = args[0] if args else "send"
     opt = lambda k: args[i + 1] if k in args and (i := args.index(k)) + 1 < len(args) else None

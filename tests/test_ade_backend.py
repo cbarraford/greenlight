@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1143,6 +1145,158 @@ def test_agy_pane_child_fallback_prevents_none_flicker(home, monkeypatch):
     monkeypatch.setattr(ade_basement, "_kids", lambda fresh=False: {})
     kind2, st2, _ask2, _shells2, gone2 = ade_basement._pane_agent_status(pane, owner=str(home), recs={}, now_ms=10_000)
     assert (kind2, st2, gone2) == (None, None, False)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [subprocess.TimeoutExpired(["ps"], 10), OSError("ps exited 1")],
+    ids=["timeout", "oserror"],
+)
+def test_kids_failure_degrades_cleanly_in_child_agent_and_status(home, monkeypatch, exc):
+    """When ps times out or fails, _pane_child_agent degrades to None and _pane_agent_status only queries ps once."""
+    pane = {
+        "handle": "%31", "session": "mc-agy2", "title": "agy",
+        "cmd": "zsh", "cwd": str(home), "pid": "1000",
+    }
+    monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+    ps_mock = mock.Mock(side_effect=exc)
+    monkeypatch.setattr(ade_basement.external, "ps_kids", ps_mock)
+    assert ade_basement._pane_child_agent(pane) is None
+    assert ps_mock.call_count == 1
+    assert ade_basement._pane_child_agent(pane, rec={"session": "mc-agy2", "harness": "codex"}) is None
+    assert ps_mock.call_count == 2
+    assert ade_basement._pane_agent_status(pane, owner=str(home), recs={}, now_ms=10_000) == (None, None, None, False, False)
+    assert ps_mock.call_count == 3
+
+
+def test_worktree_list_bounds_failed_ps_across_workers_and_live_and_retries_next_scan(home, monkeypatch, tmp_path):
+    """Real isolated tmux listing with 6 agy-titled panes + Codex + Claude bounds failing ps to one attempt per scan,
+    preserves lookup_failed in revive.json, and retries ps on the next scan once ps recovers."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux not installed")
+    real_ps = shutil.which("ps")
+    if not real_ps:
+        pytest.skip("ps not installed")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "README.md").write_text("hi\n")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    calls_log = tmp_path / "ps.calls"
+    fail_flag = tmp_path / "ps.fail"
+    fail_flag.write_text("1\n")
+
+    ps_shim = fake_bin / "ps"
+    ps_shim.write_text(
+        f"#!/bin/sh\nprintf '1\\n' >> {shlex.quote(str(calls_log))}\n"
+        f"if [ -f {shlex.quote(str(fail_flag))} ]; then exit 1; fi\nexec {shlex.quote(real_ps)} \"$@\"\n"
+    )
+    ps_shim.chmod(0o755)
+    real_sleep = shutil.which("sleep")
+    if not real_sleep:
+        pytest.skip("sleep not installed")
+    for agent_name in ("codex", "claude"):
+        os.symlink(real_sleep, fake_bin / agent_name)
+
+    sock = f"gl-psbound-{os.getpid()}-{secrets.token_hex(4)}"
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(ade_basement, "_KIDS", ade_basement._KIDS_INIT)
+    monkeypatch.setattr(ade_basement.external, "_read_mac_native", lambda: None)
+    saved_cache = dict(ade_basement.external._CACHE)
+    ade_basement.external._CACHE.update(at=0.0, val=None, failed=0.0)
+    ade_basement.external.clear_ps_cache()
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    # On macOS, one ps snapshot runs two parallel ps commands (args + stat); on Linux it runs one.
+    max_per_scan = 2 if sys.platform == "darwin" else 1
+
+    def ps_call_count() -> int:
+        return len(calls_log.read_text().splitlines()) if calls_log.exists() else 0
+
+    try:
+        for i in range(1, 7):
+            sess = f"mc-agy{i}"
+            subprocess.run(
+                ["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", sess, "-c", str(repo), real_sleep, "60"],
+                check=True,
+            )
+            subprocess.run(["tmux", "-L", sock, "select-pane", "-t", sess, "-T", "agy"], check=True)
+        subprocess.run(
+            ["tmux", "-L", sock, "new-session", "-d", "-s", "mc-codex", "-c", str(repo), str(fake_bin / "codex"), "60"],
+            check=True,
+        )
+        subprocess.run(["tmux", "-L", sock, "select-pane", "-t", "mc-codex", "-T", "codex"], check=True)
+        subprocess.run(
+            ["tmux", "-L", sock, "new-session", "-d", "-s", "mc-claude", "-c", str(repo), str(fake_bin / "claude"), "60"],
+            check=True,
+        )
+        subprocess.run(["tmux", "-L", sock, "select-pane", "-t", "mc-claude", "-T", "✳ Done"], check=True)
+
+        # Wait until all 8 panes are visible with expected commands
+        by_s: dict[str, dict] = {}
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            by_s = {p["session"]: p for p in ade_basement.panes()}
+            if len(by_s) == 8 and by_s["mc-codex"]["cmd"] == "codex" and by_s["mc-claude"]["cmd"] == "claude":
+                break
+            time.sleep(0.05)
+        assert len(by_s) == 8 and by_s["mc-codex"]["cmd"] == "codex" and by_s["mc-claude"]["cmd"] == "claude", by_s
+
+        # Scan 1 (failing ps): bounded to one ps snapshot across all 6 agy panes, Claude, Codex, and _live
+        rows1 = ade_basement.call("worktree", "list")["worktrees"]
+        assert any(os.path.realpath(r["path"]) == os.path.realpath(str(repo)) for r in rows1)
+        c1 = ps_call_count()
+        assert 1 <= c1 <= max_per_scan, f"expected 1 ps snapshot during failing scan 1, got {c1}"
+        revive1 = json.loads(ade_basement._revive_file().read_text())
+        assert revive1["agents"]["mc-codex"].get("lookup_failed") is True
+        assert "sid" not in revive1["agents"]["mc-codex"]
+
+        # Scan 2 (still failing ps, even with external.TTL == 0): retries once and bounds to one snapshot
+        with mock.patch.object(ade_basement.external, "TTL", 0):
+            ade_basement.call("worktree", "list")
+        c2 = ps_call_count()
+        assert 1 <= (c2 - c1) <= max_per_scan, f"expected 1 retry snapshot on scan 2, got delta {c2 - c1}"
+
+        # TimeoutExpired from ps is also bounded to one attempt per listing and preserves lookup_failed
+        timeout_mock = mock.Mock(side_effect=subprocess.TimeoutExpired(["ps"], 10))
+        with mock.patch.object(ade_basement.external, "_read_ps_snapshot", timeout_mock):
+            ade_basement.call("worktree", "list")
+        assert timeout_mock.call_count == 1
+        revive_to = json.loads(ade_basement._revive_file().read_text())
+        assert revive_to["agents"]["mc-codex"].get("lookup_failed") is True
+        assert "sid" not in revive_to["agents"]["mc-codex"]
+
+        # Display listing, targeted scan_worktrees, show(), and pane_states() each bound failing ps to one snapshot too
+        for fn in (
+            ade_basement.display_listing,
+            lambda: ade_basement.scan_worktrees(str(repo)),
+            lambda: ade_basement.show(str(repo)),
+            ade_basement.pane_states,
+        ):
+            before = ps_call_count()
+            fn()
+            delta = ps_call_count() - before
+            assert 1 <= delta <= max_per_scan, f"expected 1 bounded snapshot, got {delta}"
+
+        # Scan 3 (ps recovers): next scan retries, succeeds, and clears lookup_failed on mc-codex
+        fail_flag.unlink()
+        before_ok = ps_call_count()
+        ade_basement.call("worktree", "list")
+        delta_ok = ps_call_count() - before_ok
+        assert 1 <= delta_ok <= max_per_scan, f"expected 1 recovery snapshot, got {delta_ok}"
+        revive3 = json.loads(ade_basement._revive_file().read_text())
+        assert revive3["agents"]["mc-codex"].get("lookup_failed") is not True
+        assert revive3["agents"]["mc-codex"].get("pids")
+    finally:
+        subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+        ade_basement.external._CACHE.update(saved_cache)
+        ade_basement.external.clear_ps_cache()
 
 
 def test_ade_terminal_read_names_its_session(monkeypatch, capsys):
