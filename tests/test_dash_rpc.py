@@ -984,3 +984,174 @@ def test_tree_diff_names_non_ascii_files_as_they_are(tmp_path):
     git("add", ".")
     d = trees_mod.tree_diff(str(tmp_path), "head")
     assert d["files"] == [["café.txt", "1", "0"]] and "b/café.txt" in d["patch"]
+
+
+def _git_run(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _init_committed_repo(path: Path, branch: str = "main") -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    _git_run(path, "init", "-q", "-b", branch)
+    (path / "base.txt").write_text("base\n")
+    _git_run(path, "add", "base.txt")
+    _git_run(path, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "init")
+
+
+def test_tree_diff_branch_local_bare_and_non_origin_remotes(tmp_path):
+    """board-6: tree_diff(mode='branch') resolves local main, bare-clone worktrees, and non-origin remotes."""
+    from dash_rpc import trees as trees_mod
+
+    # 1. Local-only repo (no remote): feature branch off main works; sitting on main itself still errors.
+    local = tmp_path / "local"
+    _init_committed_repo(local, "main")
+    assert "error" in trees_mod.tree_diff(str(local), "branch")
+    _git_run(local, "checkout", "-q", "-b", "feat-local")
+    (local / "local.txt").write_text("hello\n")
+    _git_run(local, "add", "local.txt")
+    _git_run(local, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "feat")
+    d_local = trees_mod.tree_diff(str(local), "branch")
+    assert "error" not in d_local, d_local
+    assert d_local["base"] == "main"
+    assert d_local["files"] == [["local.txt", "1", "0"]]
+
+    # 2. Bare clone + linked worktree off main: worktree diffs against main; bare clone reports bare error.
+    src = tmp_path / "src"
+    _init_committed_repo(src, "main")
+    bare = tmp_path / "myrepo.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True, capture_output=True)
+    wt = tmp_path / "feat-bare"
+    _git_run(bare, "worktree", "add", "-q", "-b", "feat-bare", str(wt), "main")
+    (wt / "bare.txt").write_text("work\n")
+    _git_run(wt, "add", "bare.txt")
+    _git_run(wt, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "bare feat")
+    d_wt = trees_mod.tree_diff(str(wt), "branch")
+    assert "error" not in d_wt, d_wt
+    assert d_wt["base"] == "main"
+    assert d_wt["files"] == [["bare.txt", "1", "0"]]
+    d_bare = trees_mod.tree_diff(str(bare), "branch")
+    assert "open one of its worktrees" in d_bare.get("error", ""), d_bare
+
+    # 3. Non-origin remote (`git clone -o upstream` and custom remote `corp`): branch diff resolves remote default.
+    for remote_name in ("upstream", "corp"):
+        clone = tmp_path / f"clone-{remote_name}"
+        subprocess.run(["git", "clone", "-q", "-o", remote_name, str(src), str(clone)], check=True, capture_output=True)
+        _git_run(clone, "checkout", "-q", "-b", f"feat-{remote_name}")
+        (clone / f"{remote_name}.txt").write_text("remote\n")
+        _git_run(clone, "add", f"{remote_name}.txt")
+        _git_run(clone, "-c", "user.name=a", "-c", "user.email=a", "commit", "-q", "-m", "remote feat")
+        d_rem = trees_mod.tree_diff(str(clone), "branch")
+        assert "error" not in d_rem, d_rem
+        assert d_rem["base"] == "main"
+        assert d_rem["files"] == [[f"{remote_name}.txt", "1", "0"]]
+
+
+def test_tree_info_and_tree_cfg_handle_bare_clone(tmp_path):
+    """board-8: bare clones return structured info in tree_info and refuse writes in tree_cfg."""
+    from dash_rpc import trees as trees_mod
+
+    src = tmp_path / "src"
+    _init_committed_repo(src, "main")
+    bare = tmp_path / "myrepo.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True, capture_output=True)
+
+    src_hooks = DashDataSource(
+        tree=lambda _p: (None, {"isMainWorktree": True}),
+        outside_agent=lambda _p: None,
+        repo_cfg=lambda _p: None,
+        main_of=lambda _p: None,
+    )
+    info = trees_mod.tree_info(str(bare), source=src_hooks)
+    assert "error" not in info, info
+    assert info["bare"] is True
+    assert info["dirty"] == 0 and info["unpushed"] == 0 and info["untracked"] == 0
+    assert info["files"] == [] and info["commits"] == []
+    assert info["added"] == 0 and info["removed"] == 0
+    assert isinstance(info["commit"], int) and info["commit"] > 0
+
+    cfg_res = trees_mod.tree_cfg(str(bare), json.dumps({"auto_merge": True}), source=src_hooks)
+    assert "error" in cfg_res and "bare" in cfg_res["error"].lower(), cfg_res
+    assert not (bare / ".greenlight.json").exists()
+    assert not (bare / ".greenlight").exists()
+
+
+def test_damaged_last_json_rows_and_shapes_do_not_crash_snapshot_or_board(tmp_path, monkeypatch):
+    """board-11: damaged last.json rows (non-dict, partial dict) and bad top-level shapes never raise TypeError."""
+    import greenlight
+    from dash_rpc import snapshot as snap_mod
+    from dash_rpc import source as src_mod
+    from dash_rpc import trees as trees_mod
+
+    monkeypatch.setattr(greenlight, "STATE", tmp_path)
+    src_mod.clear_caches()
+
+    valid_row = {
+        "id": "w-good",
+        "name": "good",
+        "path": "/srv/w/good",
+        "project": "acme/widgets",
+        "goal": "ship",
+        "mr": None,
+        "next": {"step": "freeform", "owner": "me", "action": "keep going"},
+        "agent": {"state": "idle", "type": None, "last": ""},
+    }
+    live_good = (
+        {"worktreeId": "w-good", "displayName": "good", "path": "/srv/w/good", "repo": "widgets", "branch": "feat"},
+        {"state": "idle"},
+    )
+    live_partial = (
+        {"worktreeId": "w-partial", "displayName": "partial", "path": "/srv/w/partial", "repo": "widgets", "branch": "feat2"},
+        {"state": "idle"},
+    )
+
+    last_file = tmp_path / "last.json"
+    last_file.write_text(json.dumps({
+        "ts": 1700,
+        "rows": [123, None, {"id": 5, "name": None}, {"id": "w-partial", "name": None}, valid_row],
+    }))
+    src_mod.clear_caches()
+
+    hooks = DashDataSource(
+        live_agents=lambda **kw: {"w-good": live_good, "w-partial": live_partial},
+        usage_now=lambda since=0: [],
+        host_metrics_now=lambda: None,
+        add_resume=lambda *a, **kw: True,
+        add_sessions=lambda *a, **kw: None,
+        scan_error=lambda *a, **kw: None,
+    )
+    snap = snap_mod.snapshot(source=hooks)
+    assert sorted(p["name"] for p in snap["pucks"]) == ["good", "partial"]
+
+    empty_hooks = hooks.with_overrides(live_agents=lambda **kw: {})
+    snap_empty = snap_mod.snapshot(source=empty_hooks)
+    assert snap_empty["pucks"] == []
+
+    # board() with live listing and with scan-only fallback (live_agents raising)
+    board_live = snap_mod.board(source=hooks)
+    assert "good" in board_live and "partial" in board_live
+    scan_only_hooks = hooks.with_overrides(live_agents=lambda **kw: (_ for _ in ()).throw(RuntimeError("no ADE")))
+    board_scan = snap_mod.board(source=scan_only_hooks)
+    assert "good" in board_scan
+
+    bj = snap_mod.board_json(source=scan_only_hooks)
+    assert [r["name"] for r in bj["rows"]] == ["good"]
+
+    # Other last.json readers in dash_rpc tolerate damaged rows
+    assert src_mod._scanned_row_for(path="/srv/w/good")["name"] == "good"
+    assert snap_mod.window_scope_projects({"paths": ["/srv/w/good"], "repos": []}) is not None
+    assert "error" in trees_mod.tree_ready("/srv/w/missing")
+
+    # Bad top-level shapes: '[]' and '{"ts": 1700, "rows": null}'
+    for bad_payload in ("[]", '{"ts": 1700, "rows": null}'):
+        last_file.write_text(bad_payload)
+        src_mod.clear_caches()
+        assert snap_mod.snapshot(source=empty_hooks)["pucks"] == []
+        assert snap_mod.board_json(source=scan_only_hooks)["rows"] == []
+        assert src_mod._scanned_row_for(path="/srv/w/good") == {}
+        assert snap_mod.window_scope_projects({"paths": ["/srv/w/good"], "repos": []}) is not None
+        with pytest.raises(FileNotFoundError):
+            snap_mod.board(source=empty_hooks)
+        monkeypatch.setattr(dash, "board", lambda **kw: snap_mod.board(source=empty_hooks, **kw))
+        with pytest.raises(SystemExit) as exc:
+            dash._cli_board_or_forge(["board"])
+        assert "no scan yet" in str(exc.value)

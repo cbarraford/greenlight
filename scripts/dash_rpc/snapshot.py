@@ -22,6 +22,7 @@ from dash_rpc.page_design import STATES, cached_page, page_change, page_sigs, su
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
+    _last_rows,
     _load_last_json,
     _read_cached_json_file,
     current_source,
@@ -94,17 +95,12 @@ def _default_cleanup_skip_for(path: str | None, skipped: dict[str, Any] | None) 
 
 def window_scope_projects(only: Any = None) -> tuple[list[str], list[str]] | None:
     """``(inside, outside)`` project names for the chat window, or None with no window."""
-    import greenlight  # noqa: PLC0415
     import peers  # noqa: PLC0415
 
     scope = window_only(only)
     if scope is None:
         return None
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
-    except (OSError, ValueError, KeyError, TypeError):
-        rows = []
-    return window_projects([*rows, *peers.cached_rows()], scope)
+    return window_projects([*_last_rows(), *peers.cached_rows()], scope)
 
 
 def board(
@@ -238,6 +234,26 @@ def _scan_floor(snap: dict[str, Any], scanned: int | None) -> int | None:
     return min(started, scanned) if started is not None and scanned is not None else None
 
 
+def _load_board_snap(unscanned_ok: bool) -> tuple[dict[str, Any], float]:
+    import greenlight  # noqa: PLC0415
+
+    p = greenlight.STATE / "last.json"
+    scan_mtime = 0.0
+    try:
+        with p.open() as fh:
+            snap = json.load(fh)
+            scan_mtime = os.fstat(fh.fileno()).st_mtime
+    except (FileNotFoundError, ValueError):
+        if not unscanned_ok:
+            raise FileNotFoundError(f"{p} is missing or damaged; the next scan writes it again") from None
+        return {"rows": []}, 0.0
+    if not isinstance(snap, dict) or not isinstance(snap.get("rows"), list):
+        if not unscanned_ok:
+            raise FileNotFoundError(f"{p} is damaged; the next scan writes it again")
+        return {"rows": []}, 0.0
+    return snap, scan_mtime
+
+
 def _read_board_rows(
     unscanned_ok: bool = False,
     *,
@@ -247,20 +263,12 @@ def _read_board_rows(
     """Join the saved scan with worktrees, the blocking cache, scan timestamps, observation start floor, and the live listing (None: it failed)."""
     import blocking  # noqa: PLC0415
     import diag  # noqa: PLC0415
-    import greenlight  # noqa: PLC0415
     import guardrails  # noqa: PLC0415
     import parking  # noqa: PLC0415
 
-    scan_mtime = 0.0
-    try:
-        with (greenlight.STATE / "last.json").open() as fh:
-            snap = json.load(fh)
-            scan_mtime = os.fstat(fh.fileno()).st_mtime
-    except FileNotFoundError:
-        if not unscanned_ok:
-            raise
-        snap = {"rows": []}
-    rows, blk = snap["rows"], blocking.cached()
+    snap, scan_mtime = _load_board_snap(unscanned_ok)
+    rows = [r for r in snap["rows"] if isinstance(r, dict)]
+    blk = blocking.cached()
     scanned = _valid_scan_ts(snap.get("ts"))
     scan_floor = _scan_floor(snap, scanned)
     live_fn = resolve("live_agents", live_agents, source=source)
@@ -276,9 +284,10 @@ def _read_board_rows(
             if quick and live is not None:
                 _remember_board_agents(live, at)
     if live is not None:
-        scanned_ids = {r.get("id") for r in rows if isinstance(r, dict) and r.get("id")}
+        scanned_ids = {r.get("id") for r in rows if r.get("id")}
         rows = live_rows(rows, live)
         for r in rows:
+            _normalize_row(r)
             if r.get("id") not in scanned_ids:
                 r["_live_only"] = True
             w, ag = live[r["id"]]
@@ -291,6 +300,8 @@ def _read_board_rows(
             if (nxt.get("step") == "parked" and not nxt.get("auto")
                     and parking.says_parked(r.get("comment")) and not parking.says_parked(w.get("comment"))):
                 r["next"] = {"step": "freeform", "owner": "greenlight", "action": NEXT_SCAN}  # unparked since that scan: it's worked on again
+    else:
+        rows = [_normalize_row(r) for r in rows if isinstance(r.get("id"), str) and r["id"] and isinstance(r.get("name"), str) and r["name"]]
     if any(not r.get("card") for r in rows):
         import ws_state  # noqa: PLC0415
 
@@ -520,18 +531,18 @@ def forge(repo: str | None = None, only: Any = None) -> str:
     """Open issues and MRs/PRs with their statuses, for the chat to suggest what to pick up."""
     import greenlight  # noqa: PLC0415
 
-    try:
-        rows = json.loads((greenlight.STATE / "last.json").read_text())["rows"]
-    except (OSError, ValueError, KeyError):
-        rows = []
+    rows = _last_rows()
     ws = {
-        f"{r['project']}{'#' if (r.get('mr') or {}).get('forge', r.get('forge')) == 'github' else '!'}{r['mr']['iid']}": r["name"]
+        f"{r['project']}{'#' if r['mr'].get('forge', r.get('forge')) == 'github' else '!'}{r['mr']['iid']}": r["name"]
         for r in rows
-        if (r.get("mr") or {}).get("iid")
+        if isinstance(r.get("mr"), dict) and r["mr"].get("iid") and isinstance(r.get("project"), str) and isinstance(r.get("name"), str)
     }
     items, errs, me = [], [], greenlight.ME
     if repo:
-        forge_of = next((r.get("forge") or (r.get("mr") or {}).get("forge") for r in rows if r["project"] == repo), None)
+        forge_of = next(
+            (r.get("forge") or (r["mr"].get("forge") if isinstance(r.get("mr"), dict) else None) for r in rows if r.get("project") == repo),
+            None,
+        )
         try:
             if forge_of != "gitlab":
                 items = gh_work((f"repo:{repo} is:pr", "open"), (f"repo:{repo} is:issue", "open"), host=greenlight._gh_host_flags(repo))
@@ -577,14 +588,7 @@ def forge(repo: str | None = None, only: Any = None) -> str:
 
 def _scan_of(wid: str) -> dict[str, Any]:
     """The last scan's row for worktree ``wid``, or {}."""
-    import greenlight  # noqa: PLC0415
-
-    try:
-        snap = json.loads((greenlight.STATE / "last.json").read_text())
-    except (OSError, ValueError):
-        return {}
-    rows = snap.get("rows") if isinstance(snap, dict) else None
-    return next((r for r in rows if isinstance(r, dict) and r.get("id") == wid), {}) if isinstance(rows, list) else {}
+    return next((r for r in _last_rows() if r.get("id") == wid), {})
 
 
 def _seed_display_mains(rows: Any, cache: dict[str, Any], remotes: dict[str, str] | None = None) -> None:
@@ -749,7 +753,8 @@ def snapshot(
     live = live_fn(frame=frame) if live is None else live
     now = time.time() * 1000
     frame.bases = greenlight.base_branches([w for w, _ in live.values()])
-    fleet = frame.cards.keyed(live_rows(snap["rows"], live, bases=frame.bases))
+    snap_rows = [r for r in snap.get("rows") or [] if isinstance(r, dict)]
+    fleet = frame.cards.keyed(live_rows(snap_rows, live, bases=frame.bases))
     frame.shared = {n for n, k in Counter(r["name"] for r in fleet).items() if k > 1}
     rows = fleet if only_name is None else [r for r in fleet if r["name"] == only_name]
     members = fullsend.members()
@@ -1145,13 +1150,15 @@ def _board_snapshot(
         ),
         key=lambda x: (not x["main"], x["project"], x["name"]),
     )
+    raw_ts = snap.get("ts")
+    scanned_ts = raw_ts if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool) else 0
     hm = resolve("host_metrics_now", host_metrics_now, source=source)()
-    ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or snap.get("ts") or 0)
+    ug = resolve("usage_now", usage_now, source=source)(since=snap.get("started") or scanned_ts)
     cap = _max_concurrent_agents()
     merged = greenlight.merged_rows()
     return {
         "ts": int(time.time()),
-        "scanned": snap["ts"],
+        "scanned": scanned_ts,
         "scan_started": snap.get("started"),
         "pucks": pucks,
         "trees": trees_list,
@@ -1160,7 +1167,7 @@ def _board_snapshot(
         **({"hostMetrics": hm} if hm else {}),
         "full_send": _full_send_conf(),
         **({"max_concurrent_agents": cap} if cap is not None else {}),
-        **({"scan_error": err} if (err := resolve("scan_error", scan_error, source=source)(snap["ts"], snap.get("started"))) else {}),
+        **({"scan_error": err} if (err := resolve("scan_error", scan_error, source=source)(scanned_ts, snap.get("started"))) else {}),
     }
 
 

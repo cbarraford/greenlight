@@ -23,6 +23,7 @@ from agent_sessions import add_sessions, agent_sessions, created, harness_bin
 from dash_rpc.source import (
     DashDataSource,
     _clone_last_json,
+    _last_rows,
     _scanned_row_for,
     bind_source,
     resolve,
@@ -267,7 +268,8 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
         }
         snap["dashboard_merges"] = (snap.get("dashboard_merges") or []) + [patch]
         patched = [pt["row"] for pt in snap.get("row_patches") or [] if isinstance(pt, dict) and isinstance(pt.get("row"), dict)]
-        for peer in snap["rows"] + patched:
+        snap_rows = [row for row in (snap.get("rows") or []) if isinstance(row, dict)]
+        for peer in snap_rows + patched:
             pmr = peer.get("mr") or {}
             if (peer.get("forge"), peer.get("project"), pmr.get("iid")) != mr_identity[1:4] or pmr.get("state") == "merged":
                 continue
@@ -278,7 +280,7 @@ def _record_merged_snapshot(r: dict[str, Any], mr_identity: tuple[Any, ...]) -> 
             snap["scan_id"] = uuid.uuid4().hex
             snap["scan_started_ns"] = time.monotonic_ns()
             snap["scan_clock_id"] = current_clock
-            for row in snap["rows"]:
+            for row in snap_rows:
                 row["_scan_id"] = snap["scan_id"]
         tmp = greenlight.STATE / f"last.dashboard.{uuid.uuid4().hex}.json"
         marker = greenlight.STATE / f"scan_id.dashboard.{uuid.uuid4().hex}"
@@ -328,7 +330,7 @@ def tree_merge(
 
     if phone_origin.here():
         return {"error": phone_origin.WHY}
-    rows = {r["path"]: r for r in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}
+    rows = {r["path"]: r for r in _last_rows() if isinstance(r.get("path"), str)}
     r = rows.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "merge"), None) if r else None
@@ -359,7 +361,7 @@ def tree_ready(path: str, *, source: DashDataSource | None = None) -> dict[str, 
     """The card's Mark ready: greenlight's own ready cmd for this workspace's draft."""
     import greenlight  # noqa: PLC0415
 
-    r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
+    r = {x["path"]: x for x in _last_rows() if isinstance(x.get("path"), str)}.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
     if not r or not any(x["kind"] == "ready" for x in moves_fn(r)):
         return {"op": "ready", "path": path, "error": "greenlight doesn't say this is waiting to come out of draft"}
@@ -374,7 +376,7 @@ def tree_signoff(path: str, *, source: DashDataSource | None = None) -> dict[str
     if phone_origin.here():
         return {"error": phone_origin.WHY}
 
-    r = {x["path"]: x for x in json.loads((greenlight.STATE / "last.json").read_text())["rows"]}.get(path) or {}
+    r = {x["path"]: x for x in _last_rows() if isinstance(x.get("path"), str)}.get(path) or {}
     moves_fn = resolve("moves", _default_moves, source=source)
     m = next((x for x in moves_fn(r) if x["kind"] == "signoff"), None) if r else None
     base = {
@@ -741,17 +743,61 @@ def tree(path: str, every: bool = False) -> Any:
     raise LookupError(f"no workspace at {path}{peers.hint(path)}")
 
 
-def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
-    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
-    remote's default branch. ("", "") when there's no such ref here."""
+def _is_bare_repo(path: str) -> bool:
+    """True when ``path`` is a bare git repository (no working tree)."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--is-bare-repository"],
+            capture_output=True, text=True, errors="replace", timeout=10,
+        )
+        return r.returncode == 0 and r.stdout.strip() == "true"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _non_origin_remotes(path: str, git_fn: Any) -> list[str]:
     import ade_common  # noqa: PLC0415
 
-    mr = _scanned_row_for(path=path).get("mr") or {}
-    target = ade_common.target_refs(path, mr["target_branch"]) if mr.get("target_branch") else []
-    for ref in (*target, *ade_common.default_branch_refs(path), "origin/develop"):
+    ordered: list[str] = []
+    base_rem = ade_common.base_remote(path, git_fn=lambda _p, *a: git_fn(*a).stdout.strip())[0]
+    if base_rem and base_rem != "origin":
+        ordered.append(base_rem)
+    for rem in git_fn("remote").stdout.splitlines():
+        name = rem.strip()
+        if name and name != "origin" and name not in ordered:
+            ordered.append(name)
+    return ordered
+
+
+def _first_merge_base(git_fn: Any, refs: list[str] | tuple[str, ...]) -> tuple[str, str]:
+    for ref in refs:
         if base := git_fn("merge-base", "HEAD", ref).stdout.strip():
             return base, ref
     return "", ""
+
+
+def _branch_base(path: str, git_fn: Any) -> tuple[str, str]:
+    """(commit, ref) a branch's own changes start from: its open MR's target (a stacked MR, a release branch), else the
+    remote's default branch (origin, then another remote like upstream), else a local default branch when HEAD is on
+    another branch. ("", "") when there's no such ref here."""
+    import ade_common  # noqa: PLC0415
+
+    mr = _scanned_row_for(path=path).get("mr") or {}
+    target_branch = mr.get("target_branch") if isinstance(mr, dict) else None
+    target = ade_common.target_refs(path, target_branch) if target_branch else []
+    base, ref = _first_merge_base(git_fn, (*target, *ade_common.default_branch_refs(path), "origin/develop"))
+    if base:
+        return base, ref
+    for rem in _non_origin_remotes(path, git_fn):
+        cands = ([f"{rem}/{target_branch}"] if target_branch else []) + [
+            f"{rem}/HEAD", f"{rem}/main", f"{rem}/master", f"{rem}/develop",
+        ]
+        base, ref = _first_merge_base(git_fn, cands)
+        if base:
+            return base, ref
+    cur = git_fn("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+    local_refs = [f"refs/heads/{b}" for b in dict.fromkeys(([target_branch] if target_branch else []) + ["main", "master", "develop"]) if b != cur]
+    return _first_merge_base(git_fn, local_refs)
 
 
 def _tree_info_shortstat(path: str, git_fn: Any) -> str:
@@ -783,7 +829,24 @@ def tree_info(path: str, *, source: DashDataSource | None = None) -> dict[str, A
         f_cmd = pool.submit(lambda: (cfg_fn(main_fn(path)) or {}).get("teardown"))
         st = f_st.result()
         if st.returncode:
-            return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": f_out.result()}
+            if git("rev-parse", "--is-bare-repository").stdout.strip() != "true":
+                return {"error": (st.stderr.strip() or "not a git checkout")[:200], "outside": f_out.result()}
+            last, lp, out_ag, cmd = f_last.result(), f_ports.result(), f_out.result(), f_cmd.result()
+            return {
+                "bare": True,
+                "dirty": 0,
+                "unpushed": 0,
+                "commit": int(last) * 1000 if last.isdigit() else None,
+                "ports": [p for p, _ in lp],
+                "procs": {str(p): c for p, c in lp},
+                "untracked": 0,
+                "files": [],
+                "commits": [],
+                "teardown": cmd if isinstance(cmd, str) else "",
+                "outside": out_ag,
+                "added": 0,
+                "removed": 0,
+            }
         last, ahead, sh, lp, out_ag, cmd = f_last.result(), f_ahead.result(), f_sh.result(), f_ports.result(), f_out.result(), f_cmd.result()
     lines = st.stdout.splitlines()
     n = lambda w: int(m[1]) if (m := re.search(rf"(\d+) {w}", sh)) else 0
@@ -1088,6 +1151,8 @@ def tree_cfg(path: str, text: str, *, source: DashDataSource | None = None) -> d
     _, w = resolve("tree", tree, source=source)(path)
     if not w.get("isMainWorktree"):
         return {"error": "only a repo's main checkout holds .greenlight.json"}
+    if _is_bare_repo(path):
+        return {"error": "this is a bare clone, with no working tree to hold .greenlight.json"}
     try:
         o = json.loads(text)
     except (ValueError, RecursionError):
@@ -1393,8 +1458,13 @@ def tree_diff(path: str, mode: str) -> dict[str, Any]:
     if mode == "branch":
         base, ref = _branch_base(path, git)
         if not base:
+            if git("rev-parse", "--is-bare-repository").stdout.strip() == "true":
+                return {"error": "this is a bare clone, with no files of its own: open one of its worktrees"}
             return {"error": "no origin/HEAD, main, master or develop to compare with"}
-        label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
+        if ref.startswith("refs/heads/"):
+            label = ref.removeprefix("refs/heads/")
+        else:
+            label = git("rev-parse", "--abbrev-ref", ref).stdout.strip().removeprefix(f"{ref.partition('/')[0]}/") or ref
     elif git("rev-parse", "--verify", "-q", "HEAD").returncode:  # no commit yet: against nothing, git's empty tree
         base = git("hash-object", "-t", "tree", "/dev/null").stdout.strip() or "HEAD"
     num = git("diff", "--numstat", base)

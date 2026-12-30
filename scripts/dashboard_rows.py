@@ -240,8 +240,12 @@ def live_rows(rows, live, *, bases=None):
     rows for new workspaces. The ADE repo name groups each window's projects."""
     if bases is None:
         bases = greenlight.base_branches([w for w, _ in live.values()])
-    rows = [r for r in rows if r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)  # a scan from before on_base
-            and not hidden_tree(live[r["id"]][0], r)]  # a scan from before scratch_row
+    rows = [
+        r for r in (rows if isinstance(rows, list) else ())
+        if isinstance(r, dict) and isinstance(r.get("id"), str | int) and not isinstance(r.get("id"), bool)
+        and r["id"] in live and not greenlight.on_base(live[r["id"]][0], bases)  # a scan from before on_base
+        and not hidden_tree(live[r["id"]][0], r)  # a scan from before scratch_row
+    ]
     known = {r["id"] for r in rows}
     for wid, (w, ag) in live.items():  # with an agent or a goal
         if wid in known or w.get("isMainWorktree") or w.get("isArchived") or not w.get("branch") or greenlight.on_base(w, bases) \
@@ -256,6 +260,10 @@ def live_rows(rows, live, *, bases=None):
         r["repo"] = w.get("repo") or ""
         if not (isinstance(r.get("path"), str) and r["path"]):  # a corrupt scan row: the live worktree knows where it is
             r["path"] = w["path"]
+        if not (isinstance(r.get("name"), str) and r["name"]):
+            r["name"] = w.get("displayName") or ""
+        if not isinstance(r.get("goal"), str):
+            r["goal"] = (w.get("comment") or "").strip()
     return rows
 
 
