@@ -13501,14 +13501,30 @@ test("dashboard polish: narrow seg/dock, List copy, centred top bar + kbd + scro
   assert.deepEqual(agInfo, {quiet: true, text: "No agents running", hasHead: false, hasPop: false, borderBottom: "0px"},
     "0 running agents collapses Agents strip to a single caption line");
   // Transition out of quietEmpty when an agent starts working, then back when idle again
-  const activeSnap = {...snap, ts: 11, pucks: [...snap.pucks, puck("live-worker", "Run benchmarks", "working")]};
+  const activeSnap = {
+    ...snap, ts: 11,
+    pucks: [...snap.pucks, {...puck("live-worker", "Run benchmarks", "working"), mr: {iid: 42, ref: "!42", pipeline: "pending", title: "Run benchmarks", state: "opened"}}],
+  };
   await page.evaluate(s => window.mc.update(s), activeSnap);
   const agActive = await page.evaluate(() => {
     const sec = document.querySelector("#main > section.agents");
-    return {quiet: sec?.classList.contains("quiet"), hasQuietCaption: !!sec?.querySelector(".aquiet"), hasHead: !!sec?.querySelector(".shead"), cards: sec?.querySelectorAll(".acard").length || 0};
+    const nonSg12 = sec?.querySelector(".acard .asig svg[data-icon='queued'][width='12']");
+    const hex16 = document.querySelector("#main .hx.st-queued svg.hg[data-icon='queued'][width='16']");
+    return {
+      quiet: sec?.classList.contains("quiet"),
+      hasQuietCaption: !!sec?.querySelector(".aquiet"),
+      hasHead: !!sec?.querySelector(".shead"),
+      cards: sec?.querySelectorAll(".acard").length || 0,
+      nonSg12StrokeW: nonSg12 ? parseFloat(getComputedStyle(nonSg12).strokeWidth) : 0,
+      hex16StrokeW: hex16 ? parseFloat(getComputedStyle(hex16).strokeWidth) : 0,
+    };
   });
-  assert.deepEqual(agActive, {quiet: false, hasQuietCaption: false, hasHead: true, cards: 1},
-    "Agents strip removes .aquiet and restores header/cards when an agent starts");
+  assert.equal(agActive.quiet, false, "Agents strip leaves quiet mode when an agent starts");
+  assert.equal(agActive.hasQuietCaption, false, "Agents strip removes .aquiet when an agent starts");
+  assert.equal(agActive.hasHead, true, "Agents strip restores header when an agent starts");
+  assert.equal(agActive.cards, 1, "Agents strip renders live agent card");
+  assert.ok(agActive.nonSg12StrokeW >= 1.9, `12px queued icon outside .sg (.asig) gets 2 viewBox stroke: ${agActive.nonSg12StrokeW}`);
+  assert.ok(agActive.hex16StrokeW > 0 && agActive.hex16StrokeW <= 1.6, `16px queued icon stays at 1.5 viewBox stroke: ${agActive.hex16StrokeW}`);
   await page.evaluate(s => window.mc.update(s), snap);
   assert.equal(await page.$eval("#main > section.agents", el => el.classList.contains("quiet") && el.textContent.trim() === "No agents running"), true,
     "Agents strip returns to quiet caption once agents stop");
@@ -13536,34 +13552,44 @@ test("dashboard polish: narrow seg/dock, List copy, centred top bar + kbd + scro
         await page.emulateMedia({colorScheme: theme, contrast: "no-preference"});
         await page.evaluate(shotContrastJs(theme, true));
       }
-      const hi = await page.evaluate(() => {
-        const probe = v => { const s = document.createElement("span"); s.style.color = `var(${v})`; document.body.append(s); const c = getComputedStyle(s).color; s.remove(); return c };
+      const hi = await page.evaluate(s => {
+        const probe = v => { const el = document.createElement("span"); el.style.color = `var(${v})`; document.body.append(el); const c = getComputedStyle(el).color; el.remove(); return c };
         const muted = probe("--ds-fg-muted"), faint = probe("--faint");
         const qsg = document.querySelector(".whead .lg .sg");
         const sock = document.querySelector("#dock .dslot .sock polygon");
         const qwrap = document.querySelector("#bar .qwrap");
+        const qinp = document.querySelector("#bar .search");
         const qic = qwrap.querySelector(".ic");
-        const ph = getComputedStyle(document.querySelector("#bar .search"), "::placeholder").color;
-        qwrap.classList.add("wait");
-        const waitIc = getComputedStyle(qic).color;
-        const waitPh = getComputedStyle(document.querySelector("#bar .search"), "::placeholder").color;
-        qwrap.classList.remove("wait");
-        return {
+        const qkbd = qwrap.querySelector(".qkbd");
+        const out = {
           muted, faint,
           qsgColor: qsg ? getComputedStyle(qsg).color : "",
           sockStroke: sock ? getComputedStyle(sock).stroke : "",
           qicColor: qic ? getComputedStyle(qic).color : "",
-          phColor: ph,
-          waitIc, waitPh,
+          phColor: getComputedStyle(qinp, "::placeholder").color,
         };
-      });
+        // Drive real empty-board disabled Search state through mc.update()
+        window.mc.update({...s, ts: s.ts + 1, pucks: []});
+        out.waitClass = qwrap.classList.contains("wait");
+        out.waitReadOnly = qinp.readOnly;
+        out.waitAriaDisabled = qinp.getAttribute("aria-disabled");
+        out.waitIc = getComputedStyle(qic).color;
+        out.waitPh = getComputedStyle(qinp, "::placeholder").color;
+        out.waitKbd = getComputedStyle(qkbd).color;
+        window.mc.update(s);
+        return out;
+      }, snap);
       assert.equal(hi.qsgColor, hi.muted, `${theme} (${via}): Queued glyph steps up to fg.muted in Increase Contrast`);
       assert.equal(hi.sockStroke, hi.muted, `${theme} (${via}): Context dashed hex steps up to fg.muted in Increase Contrast`);
       assert.notEqual(hi.sockStroke, std.sockStroke, `${theme} (${via}): Context dashed hex changes in Increase Contrast`);
       assert.equal(hi.qicColor, hi.muted, `${theme} (${via}): Search icon steps up to fg.muted in Increase Contrast`);
       assert.equal(hi.phColor, hi.muted, `${theme} (${via}): Search placeholder steps up to fg.muted in Increase Contrast`);
+      assert.equal(hi.waitClass, true, `${theme} (${via}): empty snapshot puts Search in .wait state`);
+      assert.equal(hi.waitReadOnly, true, `${theme} (${via}): empty snapshot sets Search readOnly`);
+      assert.equal(hi.waitAriaDisabled, "true", `${theme} (${via}): empty snapshot sets Search aria-disabled`);
       assert.equal(hi.waitIc, hi.faint, `${theme} (${via}): disabled .qwrap.wait icon stays faint in Increase Contrast`);
       assert.equal(hi.waitPh, hi.faint, `${theme} (${via}): disabled .qwrap.wait placeholder stays faint in Increase Contrast`);
+      assert.equal(hi.waitKbd, hi.faint, `${theme} (${via}): disabled .qwrap.wait kbd chip stays faint in Increase Contrast`);
       if (via === "shot") await page.evaluate(shotContrastJs(theme, false));
     }
   }
