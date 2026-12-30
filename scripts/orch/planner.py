@@ -47,18 +47,16 @@ def as_builder_fix(r: dict[str, Any], res: dict[str, Any], *, failure_text: str)
     return {**r, "mr": {**mr, "verify": v}, "next": nxt}
 
 
+def failed_tryout_gates(gates: list[Any]) -> list[dict[str, Any]]:
+    import verify_grade  # noqa: PLC0415
+    return [g for g in gates if isinstance(g, dict) and not g.get("ok") and not verify_grade.infrastructure_reason(g)
+            and (g.get("test_failed") or (not g.get("budget_clipped") and g.get("rc") != 124))]
+
+
 def as_tryout_builder_fix(r: dict[str, Any], bundle: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Convert a failed deterministic tryout pre-bake into a builder-fix turn."""
     mr = r.get("mr") or {}
-    failed = [
-        g
-        for g in (bundle.get("gates") or ())
-        if isinstance(g, dict)
-        and not g.get("ok")
-        and not g.get("budget_clipped")
-        and not g.get("timed_out")
-        and g.get("rc") != 124
-    ]
+    failed = failed_tryout_gates(bundle.get("gates") or [])
     names = [str(g.get("name") or "gate") for g in failed] or ["tryout"]
     defects = [f"hard gate `{g.get('name')}` failed: {g.get('detail') or 'failed'}" for g in failed] or list(
         bundle.get("defects") or ()

@@ -857,7 +857,9 @@ def _gate_outlasts(path, base, gates, budget):
     """True when a gate needs longer than `budget` and has no cached pass: cutting it off wastes the tick and strands its simulator."""
     import tryout  # noqa: PLC0415
     cfg = tryout.load_config(path)
-    slow = [g for g in gates if tryout.gate_secs(cfg, g) > budget]
+    # The built-in limits above 600 s are hang guards: these gates still usually finish within a tick, as before. Simulators and fuzz don't.
+    slow = [g for g in gates if tryout.gate_secs(cfg, g) > budget
+            and (g in tryout.IOS_REMOTE_GATES | {"bughunt-fuzz"} or tryout.gate_secs(cfg, g) > tryout.GATE_SECS.get(g, 0))]
     if not slow:
         return False
     tree, base_sha = tryout._tree_and_base(Path(path), base)
@@ -4146,10 +4148,7 @@ def _prepare_verified_turn(r, name, key, ref, v):
         pb = prebake["bundle"]
         pb_gates = pb.get("gates") if isinstance(pb.get("gates"), list) else []
         pb_tel = pb.get("telemetry") if isinstance(pb.get("telemetry"), dict) else {}
-        real_failed = [
-            g for g in pb_gates
-            if isinstance(g, dict) and not g.get("ok") and not g.get("budget_clipped") and not g.get("timed_out") and g.get("rc") != 124
-        ]
+        real_failed = _orch_planner.failed_tryout_gates(pb_gates)
         if real_failed:
             r2, tryout_failed = as_tryout_builder_fix(r, pb)
             return r2, None, tryout_failed, None

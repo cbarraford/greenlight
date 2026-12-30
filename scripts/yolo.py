@@ -190,6 +190,9 @@ def _escalated(row, recs):
         return None
     if v.get("stale"):
         return {"id": "verify", "label": "Verify the new commits", "does": "Starts the rounds over with a fresh independent verifier on the current commit."}
+    infra = (v.get("grade") or {}).get("infrastructure_gates") or any(str(u).startswith("infrastructure:") for u in v.get("unproven") or ())
+    if infra and v.get("verdict") != "fail":
+        return PARK
     left = [str(x) for x in (*(v.get("defects") or ()), *(v.get("unproven") or ()))]
     if any(FOUND_SECRET_RE.search(x) for x in left) or any(greenlight.SIGNOFF_GAP_RE.search(str(u)) for u in v.get("unproven") or ()):
         return PARK
@@ -197,6 +200,8 @@ def _escalated(row, recs):
         fixes = [r for r in _mine(row, recs) if (decisions.chosen(r) or {}).get("id") == "fix"]
         return PARK if len(fixes) >= TRIES else {"id": "fix", "label": "Fix them and verify again",
                                                  "does": "Sends a builder the verifier's list, then a fresh verifier checks it."}
+    if infra:
+        return PARK
     later(row, left)
     return {"id": "accept", "label": "Accept it as is", "does": "Every round is used up: counts this verdict as a pass, and what it found becomes follow-ups."}
 

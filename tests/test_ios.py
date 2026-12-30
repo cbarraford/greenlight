@@ -545,6 +545,8 @@ def test_build_test_run_and_crashes(gl_home, tmp_path, monkeypatch):
     ios.test_app(ws, only="DemoTests/testA,OtherTests")
     assert [x for x in asked[-1] if x.startswith("-only")] == ["-only-testing:DemoTests/testA", "-only-testing:OtherTests"]
     assert not any(x.startswith("-parallel") for x in asked[-1])
+    ios.test_app(ws, skip="DemoTests/testB,MoreTests")
+    assert [x for x in asked[-1] if x.startswith("-skip")] == ["-skip-testing:DemoTests/testB", "-skip-testing:MoreTests"]
     ios.test_app(ws, workers=3)
     assert asked[-1][-5:] == ["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", "3", "test"]
     with pytest.raises(ValueError, match="workers"):
@@ -1019,3 +1021,39 @@ def test_test_app_fails_with_diagnostic_on_suite_setup_failure(gl_home, tmp_path
     ios._print_human("test", res)
     printed = capsys.readouterr().out
     assert "FAIL: test Demo" in printed and "Suite Set Up" in printed
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_only_a_caller_that_asks_gets_a_cold_simulators_time(gl_home, tmp_path, monkeypatch, cold):
+    """The limits follow `--cold`, never a guess from the environment that a test or CI is running."""
+    monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.setenv("TEST_RUNNER_GL_CONTROL", "http://127.0.0.1:1")
+    monkeypatch.setattr(ios.sys, "platform", "darwin")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    asked = {}
+
+    def run(argv, **kw):
+        asked[argv[2] if argv[0] == "xcrun" else argv[0]] = kw.get("timeout")
+        return _cp(argv, stdout="U2\n" if "clone" in argv else _sim_list_json())
+
+    monkeypatch.setattr(ios, "_run", run)
+    flag = ["--cold"] if cold else []
+    parse = ios._build_parser().parse_args
+    assert ios._dispatch(parse(["sim", "boot", "--cwd", str(ws), *flag]))["ok"]
+    assert (asked["list"], asked["bootstatus"]) == ((120, 420) if cold else (20, 120))
+    for args in (["test", "--cwd", str(ws)], ["sim", "list"], ["sim", "ensure", "--cwd", str(ws)]):
+        asked.clear()
+        ios._dispatch(parse([*args, *flag]))
+        assert asked["list"] == (120 if cold else 20), args
+    sent = []
+    monkeypatch.setattr(ios, "_maybe_delegate_mac", lambda _op, _ws, _mac, extra, **_kw: sent.append(extra) or {"ok": True})
+    ios.sim_action("boot", ws, mac_host="mini", cold=cold)
+    ios.test_app(ws, mac_host="mini", cold=cold)
+    assert ["--cold" in extra for extra in sent] == [cold, cold]
+
+
+def test_a_simulator_listing_that_times_out_is_an_error(gl_home, monkeypatch):
+    monkeypatch.setattr(ios, "_run", lambda argv, **_kw: _cp(argv, 124, stderr="xcrun timed out"))
+    with pytest.raises(RuntimeError, match="simctl list devices failed"):
+        ios._simctl_devices(cold=True)
