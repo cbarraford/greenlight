@@ -10,9 +10,25 @@ import calendar
 import datetime as dt
 import re
 import sys
-import time
 from typing import Any
 
+from .capabilities import (
+    AuditMergeContext,
+    CheckMergeContext,
+    Clock,
+    CustomStepContext,
+    EvaluatorContext,
+    FullSendMergeContext,
+    GoalStepContext,
+    IntentContext,
+    MergeApprovalContext,
+    MetadataContext,
+    ParkedStepContext,
+    StepResultContext,
+    ThreadReader,
+    VerifyReader,
+    today_iso,
+)
 from .lifecycle import BUILTIN, flag_on, mr_merge_method, opt_val, split_merge
 
 KEEP_DRAFT_RE = re.compile(r"(?<![\w-])(stay|keep|remain)s? (?:a |as )?draft(?![\w-])", re.I)
@@ -337,7 +353,7 @@ def _apply_model_intents(
             out[k] = True
 
 
-def intents(ws: dict[str, Any], mr: dict[str, Any] | None = None, *, gl: Any) -> dict[str, Any]:
+def intents(ws: dict[str, Any], mr: dict[str, Any] | None = None, *, gl: IntentContext) -> dict[str, Any]:
     """Parse goal intents (`is_held`, `stay_draft`, `is_parked`, `revisit_date`, optional `paused_on`)."""
     if "_intents" in ws:
         return ws["_intents"]
@@ -375,7 +391,7 @@ def intents(ws: dict[str, Any], mr: dict[str, Any] | None = None, *, gl: Any) ->
     return out
 
 
-def full_send_may_merge(ws: dict[str, Any], mr: dict[str, Any], proj: str, checks: list[str], *, gl: Any) -> bool:
+def full_send_may_merge(ws: dict[str, Any], mr: dict[str, Any], proj: str, checks: list[str], *, gl: FullSendMergeContext) -> bool:
     """True when Full Send is allowed to take the merge on behalf of the user."""
     if not checks or not gl._full_send_is_member(ws):
         return False
@@ -402,7 +418,7 @@ def _check_custom_check(name: str, req: str, want: str, own: str, mr: dict[str, 
     return own or "agent", f"{name}: {req} (check `{want}` has not passed)", None
 
 
-def check_custom(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], *, gl: Any) -> tuple[str, str, Any] | None:
+def check_custom(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], *, gl: CustomStepContext) -> tuple[str, str, Any] | None:
     """Evaluate a repo's own custom stage: `label=x`, `check=name`, or `signoff`."""
     proj = ws["project"]
     stage = next(s for s in gl.lifecycle_doc(proj)["stages"] if s["key"] == step)
@@ -424,7 +440,7 @@ def check_custom(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], *, gl
     return own or "me", f"{name}: {req} Sign it off?", ["python3", str(gl.HERE / "greenlight.py"), "signoff", proj, ref_id, step]
 
 
-def check_verify(proj: str, mr: dict[str, Any], workspace: Any = None, *, gl: Any) -> tuple[str, str, Any] | None:
+def check_verify(proj: str, mr: dict[str, Any], workspace: Any = None, *, gl: VerifyReader) -> tuple[str, str, Any] | None:
     """Evaluate the built-in `verified` step."""
     v = gl.verify_status(proj, mr["iid"], mr.get("sha"), workspace)
     if v and v["phase"] == "verify" and v.get("verdict") == "pass" and (carry := gl._carry_verify(proj, mr, workspace)):
@@ -437,7 +453,8 @@ def check_verify(proj: str, mr: dict[str, Any], workspace: Any = None, *, gl: An
         return None
     if v.get("pins_changed"):
         return "agent", "Verify required scenarios (fresh verifier)", None
-    grade = v.get("grade") if isinstance(v.get("grade"), dict) else {}
+    raw_grade = v.get("grade")
+    grade: dict[str, Any] = raw_grade if isinstance(raw_grade, dict) else {}
     gtag = f" [grade {grade['average']:.2f}/5]" if isinstance(grade.get("average"), int | float) else ""
     why = v.get("summary") or grade.get("reason") or (v.get("defects") or ["see the verification evidence"])[0]
     if v["phase"] == "escalated":
@@ -462,7 +479,7 @@ def check_pipeline(mr: dict[str, Any]) -> tuple[str, str, Any] | None:
     return "agent", f"Fix CI (pipeline {st}: {mr['head_pipeline']['web_url']})", None
 
 
-def check_threads(mr: dict[str, Any], *, gl: Any) -> tuple[str, str, Any] | None:
+def check_threads(mr: dict[str, Any], *, gl: ThreadReader) -> tuple[str, str, Any] | None:
     ds = gl.unresolved(mr)
     todo = [d for d in ds if gl.awaiting_me(d)]
     if ds and not todo:
@@ -472,7 +489,7 @@ def check_threads(mr: dict[str, Any], *, gl: Any) -> tuple[str, str, Any] | None
     return None
 
 
-def _check_review_bot(mr: dict[str, Any], proj: str, github: bool, upd: list[str], *, gl: Any) -> tuple[str, str, Any] | None:
+def _check_review_bot(mr: dict[str, Any], proj: str, github: bool, upd: list[str], *, gl: MetadataContext) -> tuple[str, str, Any] | None:
     bot = gl.repo_bot(proj)
     if not bot:
         return None
@@ -492,7 +509,7 @@ def _check_milestone(mr: dict[str, Any], milestone: dict[str, Any] | None, upd: 
     return "greenlight", f"set milestone {milestone['title']}", upd + ["--milestone", milestone["title"]]
 
 
-def check_metadata(step: str, mr: dict[str, Any], ws: dict[str, Any], milestone: dict[str, Any] | None, *, gl: Any) -> tuple[str, str, Any] | None:
+def check_metadata(step: str, mr: dict[str, Any], ws: dict[str, Any], milestone: dict[str, Any] | None, *, gl: MetadataContext) -> tuple[str, str, Any] | None:
     """Build the forge edit for review assignment, milestone, or draft transition."""
     iid, proj = mr["iid"], ws["project"]
     github = ws.get("forge") == "github"
@@ -540,7 +557,7 @@ def blocked_merge(mr: dict[str, Any], opts: Any, project: str = "") -> tuple[str
     return "me", f"not mergeable: {st}", None
 
 
-def audited_merge(ws: dict[str, Any], mr: dict[str, Any], merge: list[str], *, full_send: bool = False, gl: Any) -> tuple[str, str, Any]:
+def audited_merge(ws: dict[str, Any], mr: dict[str, Any], merge: list[str], *, full_send: bool = False, gl: AuditMergeContext) -> tuple[str, str, Any]:
     """Pin both reviewed head and audited base for any unattended merge route."""
     if why := gl._mod("fullsend").peer_hold({**ws, "mr": mr}):
         return "dependency", f"waiting on another host: {why}", None
@@ -567,7 +584,7 @@ def audited_merge(ws: dict[str, Any], mr: dict[str, Any], merge: list[str], *, f
     return "greenlight", f"merge (semantic audit passed){via}", pin
 
 
-def merge_approval(ws: dict[str, Any], mr: dict[str, Any], opts: Any, merge: list[str], *, gl: Any) -> tuple[str, str, Any]:
+def merge_approval(ws: dict[str, Any], mr: dict[str, Any], opts: Any, merge: list[str], *, gl: MergeApprovalContext) -> tuple[str, str, Any]:
     """Decide who may merge after forge, hold, and base checks pass."""
     proj = ws["project"]
     keys = [s["key"] for s in gl.lifecycle_doc(proj)["stages"]]
@@ -594,7 +611,7 @@ def merge_approval(ws: dict[str, Any], mr: dict[str, Any], opts: Any, merge: lis
     return "me", "mergeable, nothing blocks it: merge it?", merge
 
 
-def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str, str, Any]:
+def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: CheckMergeContext) -> tuple[str, str, Any]:
     proj, iid = ws["project"], mr["iid"]
     opts = gl.lifecycle_opts(proj)
     if mr.get("detailed_merge_status") != "mergeable":
@@ -618,7 +635,7 @@ def check_merge(mr: dict[str, Any], ws: dict[str, Any], *, gl: Any) -> tuple[str
     return merge_approval(ws, mr, opts, merge, gl=gl)
 
 
-def check(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], milestone: dict[str, Any] | None, *, gl: Any) -> tuple[str, str, Any] | None:
+def check(step: str, mr: dict[str, Any] | None, ws: dict[str, Any], milestone: dict[str, Any] | None, *, gl: EvaluatorContext) -> tuple[str, str, Any] | None:
     """Return None if `step` passes, otherwise `(owner, action, command_or_None)`."""
     if step not in BUILTIN:
         return check_custom(step, mr, ws, gl=gl)
@@ -651,7 +668,7 @@ def step_result(
     hit: tuple[str, str, Any],
     name: str,
     *,
-    gl: Any,
+    gl: StepResultContext,
     mr: dict[str, Any] | None = None,
     ws: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -667,7 +684,7 @@ def step_result(
     return out
 
 
-def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: Any) -> dict[str, Any] | None:
+def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: ParkedStepContext, clock: Clock | None = None) -> dict[str, Any] | None:
     goal = gl.intents(ws, mr)
     snooze = goal["revisit_date"]
     if PLAN_RE.match(ws["goal"]):
@@ -686,7 +703,7 @@ def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: Any) -> di
     if goal["is_parked"]:
         return {"step": "parked", "owner": "parked", "action": "parked until you unpark it", "hidden": True}
     if (
-        snooze and snooze > time.strftime("%Y-%m-%d")
+        snooze and snooze > today_iso(clock)
         and (ws.get("_revisit", {}).get("resumes_work") or REVISIT_RE.search(said(ws, mr or {})))
     ):
         return {
@@ -699,7 +716,7 @@ def parked_step(ws: dict[str, Any], mr: dict[str, Any] | None, *, gl: Any) -> di
     return None
 
 
-def goal_step(ws: dict[str, Any], milestone: dict[str, Any] | None, name: str, steps: list[str], *, gl: Any) -> dict[str, Any]:
+def goal_step(ws: dict[str, Any], milestone: dict[str, Any] | None, name: str, steps: list[str], *, gl: GoalStepContext) -> dict[str, Any]:
     """Evaluate a workspace that has no MR yet."""
     if ws.get("branch_gone"):
         return {"step": "done", "owner": "done", "action": "its branch was deleted on the remote, so the change is over: cleanup.py removes it if its commits are on the remote, else delete it yourself"}
@@ -718,7 +735,7 @@ def goal_step(ws: dict[str, Any], milestone: dict[str, Any] | None, name: str, s
     return {"step": "freeform", "owner": "agent", "action": f"work toward goal: {ws['goal']}"}
 
 
-def review_step(mr: dict[str, Any], me: str, *, gl: Any) -> dict[str, Any]:
+def review_step(mr: dict[str, Any], me: str, *, gl: ThreadReader) -> dict[str, Any]:
     if me in mr.get("_approved_by", []):
         return {"step": "done", "owner": "done", "action": "approved by me: remove workspace"}
     mine = [d for d in gl.unresolved(mr) if d["notes"][0]["author"]["username"] == me]
@@ -731,9 +748,9 @@ def review_step(mr: dict[str, Any], me: str, *, gl: Any) -> dict[str, Any]:
     return {"step": "review", "owner": "author", "action": f"{len(mine)} of your threads open, waiting on author"}
 
 
-def evaluate(ws: dict[str, Any], mr: dict[str, Any] | None, milestone: dict[str, Any] | None, *, gl: Any) -> dict[str, Any]:
+def evaluate(ws: dict[str, Any], mr: dict[str, Any] | None, milestone: dict[str, Any] | None, *, gl: EvaluatorContext, clock: Clock | None = None) -> dict[str, Any]:
     """Resolve the first applicable lifecycle step and who should act on it."""
-    if parked := parked_step(ws, mr, gl=gl):
+    if parked := parked_step(ws, mr, gl=gl, clock=clock):
         return parked
     name, steps = gl.lifecycle(ws["project"])
     if not mr:

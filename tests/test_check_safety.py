@@ -153,6 +153,52 @@ with tempfile.TemporaryDirectory() as td:
     (root / "app" / "kokoro.py").unlink()
     assert check_safety.check_python_shell_true(root) == []
 
+    # 5b. Pure-core modules can't reach an effect: directly, by alias, dynamically, through a sibling or a top-level script
+    (root / "scripts" / "gl_core").mkdir(exist_ok=True)
+    (root / "scripts" / "some_script.py").write_text("X = 1\n", encoding="utf-8")
+    pure_target = root / "scripts" / "gl_core" / "brand_new.py"  # listed nowhere: pure by default
+    for ok_src in (
+        "import os\nimport re\nimport datetime\nfrom .lifecycle import x\nfrom . import report\nos.path.join('a', 'b')\nos.getenv('X')\n",
+        "import importlib as _il\n_il.import_module('json')\n",
+    ):
+        pure_target.write_text(ok_src, encoding="utf-8")
+        assert check_safety.check_pure_core_effects(root) == [], ok_src
+    for bad_src, named in (
+        ("import subprocess\n", "`subprocess`"),
+        ("def f():\n    import subprocess as sp\n", "`subprocess`"),
+        ("import re, urllib.request\n", "`urllib`"),
+        ("from http import client\n", "`http`"),
+        ("from socket import create_connection\n", "`socket`"),
+        ("import fcntl\n", "`fcntl`"),
+        ("import os as _os\n_os.system('ls')\n", "`os.system`"),
+        ("import os.path\nos.popen('ls')\n", "`os.popen`"),
+        ("import os\nrun = os.execvp\n", "`os.execvp`"),
+        ("import os\nos.posix_spawn('a', [], {})\n", "`os.posix_spawn`"),
+        ("from os import kill as k\n", "`os.kill`"),
+        ("__import__('ftplib')\n", "`ftplib`"),
+        ("import importlib as _il\n_il.import_module('smtplib')\n", "`smtplib`"),
+        ("from importlib import import_module as _im\n_im('xmlrpc.client')\n", "`xmlrpc`"),
+        ("from . import lifecycle, forge\n", "`gl_core.forge`"),
+        ("from .verify_store import f\n", "`gl_core.verify_store`"),
+        ("from _gl import state_io\n", "`_gl.state_io`"),
+        ("import _gl.proc\n", "`_gl.proc`"),
+        ("import some_script\n", "`some_script`"),
+    ):
+        pure_target.write_text(bad_src, encoding="utf-8")
+        pure_errs = check_safety.check_pure_core_effects(root)
+        assert len(pure_errs) == 1 and named in pure_errs[0], (bad_src, pure_errs)
+        assert pure_errs[0].startswith("scripts/gl_core/brand_new.py:"), pure_errs
+        assert pure_errs[0] in check_safety.run_all(root)
+    pure_target.write_text("def broken(:\n", encoding="utf-8")
+    syn_errs = check_safety.check_pure_core_effects(root)
+    assert len(syn_errs) == 1 and "syntax error" in syn_errs[0], syn_errs
+    pure_target.unlink()
+    effect_target = root / "scripts" / "gl_core" / "forge.py"
+    effect_target.write_text("import subprocess\n", encoding="utf-8")
+    assert check_safety.check_pure_core_effects(root) == []
+    effect_target.unlink()
+    (root / "scripts" / "some_script.py").unlink()
+
     # 6. Catches missing CSP and inline handlers (even on the same line as allowed avatar onerror)
     (root / "app" / "dashboard.html").write_text('<button onclick="evil()">x</button>\n')
     html_errs = check_safety.check_html_csp_and_handlers(root)
@@ -408,5 +454,10 @@ claude_settings = json.loads((ROOT / ".claude" / "settings.json").read_text())
 for event in ("PreToolUse", "PostToolUse"):
     cmds = [h["command"] for grp in claude_settings["hooks"][event] for h in grp["hooks"]]
     assert cmds and all("$CLAUDE_PROJECT_DIR" in c for c in cmds), cmds
+
+# 12b. This repo's pure core is clean, and no exemption outlives the module it names
+assert check_safety.check_pure_core_effects(ROOT) == []
+for _module in check_safety.EFFECT_MODULES | {m for m, _ in check_safety.PURE_CORE_IMPORT_EXEMPT}:
+    assert (ROOT / "scripts" / f"{_module.replace('.', '/')}.py").is_file(), f"stale pure-core exemption: {_module}"
 
 print("ok  test_check_safety.py passed")

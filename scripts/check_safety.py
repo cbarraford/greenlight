@@ -13,6 +13,9 @@ Run locally (`make lint`) and in CI to prevent AI-introduced regressions:
   9. Design-token zero-drift check: no literal colours, font sizes, radii or shadows in app/*.html (outside the
      generated `ds-tokens` block and `drift-ok` exemptions) or in Swift (outside ThemeBridge.swift and Tokens.swift).
  10. No `@State` / `@Observable` in Swift: SwiftUI macros the Command Line Tools swiftc can't expand (use @StateObject).
+ 11. Pure-core effect boundaries: every module in `scripts/_gl/`, `scripts/gl_core/` and `scripts/orch/` not listed in
+     EFFECT_MODULES may not import process, network or file-lock modules, start or signal a process through `os`, or
+     import an effect module or a top-level script.
 """
 import ast
 import os
@@ -378,6 +381,100 @@ def check_gl_layering(root=ROOT):
     return errs
 
 
+IMPURE_IO_MODULES: frozenset[str] = frozenset({
+    "asyncio", "fcntl", "ftplib", "http", "multiprocessing", "pty", "smtplib", "socket", "socketserver", "ssl", "subprocess",
+    "urllib", "xmlrpc",
+})
+IMPURE_OS_CALL = re.compile(r"(system|popen|kill|killpg|fork|forkpty|exec[lv]\w*|spawn[lv]\w*|posix_spawnp?)")
+
+PURE_CORE_PACKAGES: tuple[str, ...] = ("_gl", "gl_core", "orch")
+# The packages' imperative shell: everything else in them is pure core, so a new module is checked unless it's added here.
+EFFECT_MODULES: frozenset[str] = frozenset({
+    "_gl.apple_common", "_gl.capture_job", "_gl.config_store", "_gl.forge_limit", "_gl.proc", "_gl.quick_http",
+    "_gl.repo_config", "_gl.ssh_util", "_gl.state_io",
+    "gl_core.forge", "gl_core.verify_store",
+    "orch.phases",
+})
+# Top-level scripts a pure module may still import, for pure helpers that haven't moved.
+PURE_CORE_IMPORT_EXEMPT: frozenset[tuple[str, str]] = frozenset({("orch.planner", "verify_grade")})
+
+
+def _import_from_targets(node: ast.ImportFrom, package: str) -> list[str]:
+    """Dotted names a `from … import …` may load, relative ones resolved against `package`."""
+    base = node.module or ""
+    if node.level == 1:
+        base = f"{package}.{base}" if base else package
+    return [base, *(f"{base}.{a.name}" for a in node.names)]
+
+
+def _pure_core_bindings(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Local names bound to the `os` module, and to `importlib.import_module` / `__import__` (as source text)."""
+    os_names: set[str] = set()
+    importers = {"__import__"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "os" or (a.name.startswith("os.") and not a.asname):
+                    os_names.add(a.asname or "os")
+                elif a.name == "importlib" or (a.name.startswith("importlib.") and not a.asname):
+                    importers.add(f"{a.asname or 'importlib'}.import_module")
+        elif isinstance(node, ast.ImportFrom) and node.module == "importlib":
+            importers.update(a.asname or a.name for a in node.names if a.name == "import_module")
+    return os_names, importers
+
+
+def _pure_core_errors(module: str, tree: ast.AST, scripts: set[str]) -> list[tuple[int, str]]:
+    """(line, problem) for each effect a pure-core module reaches directly."""
+    os_names, importers = _pure_core_bindings(tree)
+    errs: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        targets: list[str] = []
+        os_attr = ""
+        if isinstance(node, ast.Import):
+            targets = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            targets = _import_from_targets(node, module.split(".")[0])
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_names:
+            os_attr = node.attr
+        elif isinstance(node, ast.Call) and ast.unparse(node.func) in importers and node.args:
+            arg = node.args[0]
+            targets = [arg.value] if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else []
+        line = getattr(node, "lineno", 0)
+        for name in [*(t[3:] for t in targets if t.startswith("os.")), os_attr]:
+            if IMPURE_OS_CALL.fullmatch(name):
+                errs.add((line, f"must not use `os.{name}`"))
+        for t in targets:
+            top = t.split(".")[0]
+            effect = ".".join(t.split(".")[:2])
+            if top in IMPURE_IO_MODULES:
+                errs.add((line, f"must not import I/O module `{top}`"))
+            elif effect in EFFECT_MODULES:
+                errs.add((line, f"must not import effect module `{effect}`"))
+            elif top in scripts and (module, top) not in PURE_CORE_IMPORT_EXEMPT:
+                errs.add((line, f"must not import top-level script `{top}`"))
+    return sorted(errs)
+
+
+def check_pure_core_effects(root=ROOT):
+    """Keep the shared packages' pure modules free of process, network and lock effects, direct or through an import."""
+    scripts_dir = Path(root) / "scripts"
+    scripts = {p.stem for p in scripts_dir.glob("*.py")}
+    errs = []
+    for package in PURE_CORE_PACKAGES:
+        for path in sorted((scripts_dir / package).glob("*.py")):
+            module = f"{package}.{path.stem}"
+            if module in EFFECT_MODULES:
+                continue
+            rel = path.relative_to(root)
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            except SyntaxError as exc:
+                errs.append(f"{rel}:{exc.lineno or 1}: syntax error in pure-core module: {exc.msg}")
+                continue
+            errs.extend(f"{rel}:{line}: pure-core module {why}" for line, why in _pure_core_errors(module, tree, scripts))
+    return errs
+
+
 def run_all(root=ROOT):
     errs = []
     errs.extend(check_swift_eval_js(root))
@@ -386,6 +483,7 @@ def run_all(root=ROOT):
     errs.extend(check_stage_web_isolated(root))
     errs.extend(check_python_shell_true(root))
     errs.extend(check_gl_layering(root))
+    errs.extend(check_pure_core_effects(root))
     errs.extend(check_html_csp_and_handlers(root))
     errs.extend(check_js_syntax(root))
     errs.extend(check_js_unsafe_patterns(root))
