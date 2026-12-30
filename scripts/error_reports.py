@@ -78,12 +78,26 @@ def signature(e, where):
     return "gle-" + hashlib.sha256(key.encode()).hexdigest()[:12].translate(str.maketrans("0123456789", "ghijklmnop"))
 
 
-def _collect_groups(s, app_events, now, upto=None, after_by_sig=None, skip_done=True):
+def _trail_reader():
+    """Cache `diag.read(after, kinds=KINDS)` across calls in one command, re-reading only for an earlier cutoff."""
+    cached: tuple[float, list[dict]] | None = None
+
+    def get(after):
+        nonlocal cached
+        if cached is None or after < cached[0]:
+            cached = (after, diag.read(after, kinds=KINDS))
+        return cached[1]
+
+    return get
+
+
+def _collect_groups(s, app_events, now, upto=None, after_by_sig=None, skip_done=True, read_trail=None):
     """Group matching crash/js_error events since the baseline by signature."""
     after, seen = max(s["since"], now - 7 * DAY), set()
     groups: dict[str, dict] = {}
     sent = [e for e in app_events if isinstance(e, dict) and isinstance(e.get("ts"), int | float)]
-    for e in sorted(map(diag.clean, [*diag.read(after, kinds=KINDS), *sent]), key=lambda e: e.get("ts", 0)):
+    trail = read_trail(after) if read_trail is not None else diag.read(after, kinds=KINDS)
+    for e in sorted(map(diag.clean, [*trail, *sent]), key=lambda e: e.get("ts", 0)):
         ts, key, at = e.get("ts", 0), json.dumps(e, sort_keys=True), place(e)
         if not at or key in seen or ts <= after or (upto and ts > upto) or (e["kind"] == "uncaught" and e.get("v") not in s["versions"]):
             continue
@@ -99,9 +113,9 @@ def _collect_groups(s, app_events, now, upto=None, after_by_sig=None, skip_done=
     return groups
 
 
-def found(s, app_events, now, upto=None):
+def found(s, app_events, now, upto=None, read_trail=None):
     """Errors since the baseline that nobody has filed or skipped, newest first."""
-    groups = _collect_groups(s, app_events, now, upto=upto, skip_done=True)
+    groups = _collect_groups(s, app_events, now, upto=upto, skip_done=True, read_trail=read_trail)
     # settled: filed or skipped in this version, or less than a day ago (a version can change many times a day)
     old = s["done"]
     return sorted((g for k, g in groups.items() if k not in old or (g["e"].get("v") != old[k]["v"] and g["last"] - old[k]["at"] >= DAY)),
@@ -116,10 +130,10 @@ def event_version(e, j):
     return v
 
 
-def _reopen_groups(s, store, app_events, now, j, upto=None):
+def _reopen_groups(s, store, app_events, now, j, upto=None, read_trail=None):
     """Recent error occurrences after the fix for tracked fixed signatures."""
     floors = {r["sig"]: bug_notices.recurrence_floor(r) for r in store["records"] if r["sig"] and r["status"] == "fixed" and r["fix_commit"]}
-    groups = _collect_groups(s, app_events, now, upto=upto, after_by_sig=floors, skip_done=False) if floors else {}
+    groups = _collect_groups(s, app_events, now, upto=upto, after_by_sig=floors, skip_done=False, read_trail=read_trail) if floors else {}
     for g in groups.values():
         g["v"] = event_version(g["e"], j)
     return groups
@@ -167,18 +181,20 @@ def _current(fixes, moved):
     return [f for f in fixes if not any(bug_notices.split_token(i)[0] in moved for i in f["record_ids"])]
 
 
-def _check_notices(s, j, app_events, now):
+def _check_notices(s, j, app_events, now, read_trail=None):
     """Sync tracked bug records and return (fixed_notices, reopen_candidate, suppressed_sigs). Asks GitHub: call it with no lock held."""
     cur_v = j.get("current_version") if isinstance(j.get("current_version"), str) else None
     held = set(j["held_ids"]) if isinstance(j.get("held_ids"), list) else set()  # shown in the update prompt; its acknowledgment is on its way
 
     def work(store, api):
         if j.get("op") == "status":  # not in manual mode, which looks for no errors
-            for g in found(s, app_events, now):
+            for g in found(s, app_events, now, read_trail=read_trail):
                 if not bug_notices.find_record(store, sig=g["id"]):
                     _track(store, g, j, now, "detected")
         bug_notices.sync_records(store, now=now, fetch=api)
-        reopen, suppressed, _ = bug_notices.find_reopen_candidate(store, _reopen_groups(s, store, app_events, now, j), now=now, fetch=api)
+        reopen, suppressed, _ = bug_notices.find_reopen_candidate(
+            store, _reopen_groups(s, store, app_events, now, j, read_trail=read_trail), now=now, fetch=api,
+        )
         fixes, _ = bug_notices.installed_fixes(store, current_version=cur_v, now=now, fetch=api, sync=False)
         return fixes, reopen, suppressed
 
@@ -190,9 +206,9 @@ def _check_notices(s, j, app_events, now):
     return fixes, None if reopen and reopen["id"] in moved else reopen, suppressed
 
 
-def status(s, j, app_events, now, notices):
+def status(s, j, app_events, now, notices, read_trail=None):
     fixed_notices, reopen, suppressed = notices
-    gs = [g for g in found(s, app_events, now) if g["id"] not in suppressed]
+    gs = [g for g in found(s, app_events, now, read_trail=read_trail) if g["id"] not in suppressed]
     if "auto_since" in j:  # automatic: one that can file itself isn't held up behind one that waits for a click
         gs.sort(key=lambda g: waiting(g, j, now))
     rs = [render(g) | ({"waiting": True} if "auto_since" in j and waiting(g, j, now) else {}) for g in gs]
@@ -337,11 +353,12 @@ def _asking(op, j, app, now):
     lock = state_path().with_suffix(".lock")
     with state_io.file_lock(lock):
         s = load(now)
-    fixed_notices, reopen, suppressed = _check_notices(s, j, app, now)
+    read_trail = _trail_reader()
+    fixed_notices, reopen, suppressed = _check_notices(s, j, app, now, read_trail=read_trail)
     if op == "notices":
         return {"ok": True, "fixed_notices": fixed_notices, "reopen": reopen}
     with state_io.file_lock(lock):
-        return status(load(now), j, app, now, (fixed_notices, reopen, suppressed))
+        return status(load(now), j, app, now, (fixed_notices, reopen, suppressed), read_trail=read_trail)
 
 
 def run(j):

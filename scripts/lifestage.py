@@ -45,6 +45,8 @@ as `life["checks"]`:
                         Self-test when it failed or the code changed since. checks.self_test says which.
 
     lifestage.py selftest [--] <cmd...>     run the tests in this worktree and put the result on record (exits with theirs)
+    lifestage.py scenarios [--set <text>...] [--clear] [--json] [--min N]  pin or check acceptance scenarios for this worktree
+    lifestage.py reviewed <project> <iid> <sha> <target> <base>            record the head and base SHA reviewed for a PR
 
 Stdlib only, and it never imports greenlight.py.
 """
@@ -612,10 +614,17 @@ def block_of(r, roster):
 WAS = ("pile", "by", "holder", "do", "why", "suggestion", "blocker", "stage", "stage_name", "sub", "sub_name", "at")
 
 
-def now(life, agent_state, logged_out=False, block=None, asking=None):
+def stall_advice(agent_state):
+    """What to do about an agent the watchdog holds as stalled: it still runs, or greenlight ended its session."""
+    if agent_state == "working":
+        return "Look at the agent, then stop it or tell it what to do."
+    return "Greenlight ended the stalled agent. Look at what it left before you start another."
+
+
+def now(life, agent_state, logged_out=False, block=None, asking=None, stalled=False):
     """`life` with what's true right now applied: a waiting agent makes it yours (asking: the prompt it's stopped on,
     ade_common.prompt_ask's), a working one means it's in hand, and an MR the roster says I'm blocking (block:
-    blocking.py's entry for it) is mine whatever the threads' last authors say."""
+    blocking.py's entry for it) is mine whatever the threads' last authors say. A stalled agent is mine too, whoever's step it is."""
     life = {k: v for k, v in life.items() if k != "_was"} | life.get("_was", {})  # undo an earlier now()
     was = {k: life.get(k) for k in WAS}
     if agent_state == "waiting":
@@ -638,6 +647,9 @@ def now(life, agent_state, logged_out=False, block=None, asking=None):
                        "do": f"Someone is waiting on you here: {what}. " + ("Review it, then approve or leave threads." if block.get("reason") == "approval"
                                                                            else "Reply in the thread." if block.get("reason") == "discussion" else "Clear it."),
                        "suggestion": {"label": BLOCK_MOVES.get(block.get("reason"), "See what's waiting on you"), "kind": "you"}}
+    elif stalled:
+        life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent stalled", "do": stall_advice(agent_state),
+                       "suggestion": {"label": "Look at your agent", "kind": "you"}}
     elif life["by"] == "agent" and logged_out:
         life = life | {"pile": "yours", "by": "you", "holder": "you", "why": "your agent is logged out",
                        "do": "Your agent is logged out, so the work has stopped. Log it back in and Greenlight starts it again.",
@@ -708,7 +720,25 @@ def _scenarios_cli(argv):
     return 0
 
 
+def _wants_help(argv: list[str]) -> bool:
+    cmd = argv[0] if argv else ""
+    if cmd == "selftest":
+        return argv[1:2] in (["-h"], ["--help"])
+    if cmd == "scenarios":
+        it = iter(argv[1:])
+        for a in it:
+            if a in ("--set", "--min"):
+                next(it, None)
+            elif a in ("-h", "--help"):
+                return True
+        return False
+    return any(a in ("-h", "--help") for a in argv)
+
+
 def main():
+    if _wants_help(sys.argv[1:]):
+        print((__doc__ or "").strip())
+        return
     if sys.argv[1:2] == ["selftest"]:
         cmd = sys.argv[2:][sys.argv[2:3] == ["--"]:]
         sys.exit(selftest(cmd) if cmd else "usage: lifestage.py selftest [--] <test command...>")
@@ -759,5 +789,6 @@ def evidence(ck):
 
 
 if __name__ == "__main__":
-    diag.check_state()
+    if not _wants_help(sys.argv[1:]):
+        diag.check_state()
     main()

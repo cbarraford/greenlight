@@ -16,7 +16,7 @@ import ade_common
 from _gl.state_io import write_json_atomic as _write_json
 from agent_sessions import _codex_rollout_head, _explicit_session_id, _valid_session_id
 from dash_rpc.source import DashDataSource, _load_last_json, dash_dir, resolve, safe
-from dash_rpc.transcripts import _agy_transcript_path, _transcript_stem, transcript_files
+from dash_rpc.transcripts import _agy_transcript_path, _direct_session_files, _transcript_stem, transcript_files
 from prompt_store import _strip_ctrl
 
 MENU_RE = re.compile(r"^\s*(?:[❯›●▸>]\s*)?(\d)\.\s+(\S.*)$")
@@ -472,11 +472,14 @@ def pending_questions(
     if not path or (want and want not in readers):
         return None
     files_fn = resolve("transcript_files", transcript_files, source=source)
-    fs = [
-        (f, kind)
-        for f, kind in files_fn(path)
-        if kind in readers and (not want or kind == want) and (not sid or _transcript_id(f, kind) == sid)
-    ]
+    fs = _direct_session_files(path, want, sid) if want and sid else []
+    if not fs:
+        raw_files = transcript_files(path, kind=want) if files_fn is transcript_files else files_fn(path)
+        fs = [
+            (f, kind)
+            for f, kind in raw_files
+            if kind in readers and (not want or kind == want) and (not sid or _transcript_id(f, kind) == sid)
+        ]
     if want == "agy" and not fs and (sid_s := _valid_session_id(sid)):
         fs = [(_agy_transcript_path(sid_s), "agy")]
     for f, kind in fs[:5]:

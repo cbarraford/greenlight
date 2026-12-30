@@ -21,10 +21,13 @@ import ast
 import os
 import re
 import shutil
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import js_lint  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -243,42 +246,37 @@ def check_html_csp_and_handlers(root=ROOT):
 
 
 def check_js_syntax(root=ROOT):
-    """Verify inline <script> blocks in app/*.html and JS test files parse cleanly with `node --check`."""
+    """Verify inline <script> blocks in app/*.html and JS test files parse cleanly in a single Node pass."""
     node = shutil.which("node")
     if not node:
         return ["node is required in CI to check JS syntax"] if os.environ.get("CI") == "true" else []
-    errs = []
     root = Path(root)
     script_re = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.S | re.I)
-    with tempfile.TemporaryDirectory(prefix="gl-js-check-") as tmp:
-        tmp_dir = Path(tmp)
-        for name in ("dashboard.html", "terminal.html", "stage.html"):
-            path = root / "app" / name
-            if not path.is_file():
+    items = []
+    for name in ("dashboard.html", "terminal.html", "stage.html"):
+        path = root / "app" / name
+        if not path.is_file():
+            continue
+        text = path.read_text()
+        rel = str(path.relative_to(root))
+        for m in script_re.finditer(text):
+            attrs, body = m.group(1), m.group(2)
+            if re.search(r"\bsrc\s*=", attrs, re.I) or not body.strip():
                 continue
-            text = path.read_text()
-            for idx, m in enumerate(script_re.finditer(text), 1):
-                attrs, body = m.group(1), m.group(2)
-                if re.search(r"\bsrc\s*=", attrs, re.I) or not body.strip():
-                    continue
-                is_module = bool(re.search(r'\btype\s*=\s*["\']module["\']', attrs, re.I))
-                line_offset = text[:m.start(2)].count("\n")
-                probe = tmp_dir / f"{path.stem}_{idx}.{'mjs' if is_module else 'js'}"
-                probe.write_text("\n" * line_offset + body)
-                p = subprocess.run([node, "--check", str(probe)], capture_output=True, text=True, timeout=15)
-                if p.returncode != 0:
-                    detail = (p.stderr or p.stdout).strip().replace(str(probe), str(path.relative_to(root)))
-                    errs.append(f"{path.relative_to(root)}: JS syntax error:\n{detail[:400]}")
-        tests_dir, scripts_dir = root / "tests", root / "scripts"
-        js_files = [*tests_dir.glob("*.cjs"), *tests_dir.glob("*.js")] if tests_dir.is_dir() else []
-        js_files += list(scripts_dir.glob("*.cjs")) if scripts_dir.is_dir() else []
-        if js_files:
-            for js_path in sorted(js_files):
-                p = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
-                if p.returncode != 0:
-                    detail = (p.stderr or p.stdout).strip()
-                    errs.append(f"{js_path.relative_to(root)}: JS syntax error:\n{detail[:400]}")
-    return errs
+            is_module = bool(re.search(r'\btype\s*=\s*["\']module["\']', attrs, re.I))
+            line_offset = text[:m.start(2)].count("\n")
+            items.append(js_lint.SyntaxItem(rel, path, source=body, line_offset=line_offset, is_module=is_module, is_html=True))
+    tests_dir, scripts_dir = root / "tests", root / "scripts"
+    js_files = [*tests_dir.glob("*.cjs"), *tests_dir.glob("*.js")] if tests_dir.is_dir() else []
+    js_files += list(scripts_dir.glob("*.cjs")) if scripts_dir.is_dir() else []
+    items.extend(
+        js_lint.SyntaxItem(str(js_path.relative_to(root)), js_path, is_module=js_path.suffix == ".mjs")
+        for js_path in sorted(js_files)
+    )
+    return [
+        f"{item.label}: JS syntax error:\n{detail[:400]}"
+        for item, detail in js_lint.batch_check_js_syntax(items, node)
+    ]
 
 
 def check_js_unsafe_patterns(root=ROOT):
@@ -391,8 +389,8 @@ PROCESS_POOL = "must not use `ProcessPoolExecutor`"
 PURE_CORE_PACKAGES: tuple[str, ...] = ("_gl", "gl_core", "orch")
 # The packages' imperative shell: everything else in them is pure core, so a new module is checked unless it's added here.
 EFFECT_MODULES: frozenset[str] = frozenset({
-    "_gl.apple_common", "_gl.capture_job", "_gl.config_store", "_gl.forge_limit", "_gl.proc", "_gl.quick_http",
-    "_gl.repo_config", "_gl.ssh_util", "_gl.state_io",
+    "_gl.apple_common", "_gl.capture_job", "_gl.config_store", "_gl.forge_limit", "_gl.glab_http", "_gl.proc",
+    "_gl.quick_http", "_gl.repo_config", "_gl.ssh_util", "_gl.state_io",
     "gl_core.forge", "gl_core.verify_store",
     "orch.phases",
 })

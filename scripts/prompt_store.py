@@ -205,10 +205,15 @@ def _strip_ctrl(text):
     return CTRL_RE.sub("", text) if isinstance(text, str) else text
 
 
+def _step_owner(r):
+    """Whose move the step is by the scan: a stalled agent makes the row yours (guardrails.mark_stalled), not the step."""
+    return r.get("_scan_owner") or (r.get("next") or {}).get("owner")
+
+
 def _signoff_move(r):
     """Sign-off move for a custom stage waiting on `me` (pre-MR, pre-merge, or post-merge), or None."""
     mr, nxt = r.get("mr") or {}, r.get("next") or {}
-    if nxt.get("owner") != "me" or "signoff" not in (nxt.get("cmd") or []):
+    if _step_owner(r) != "me" or "signoff" not in (nxt.get("cmd") or []):
         return None
     greenlight.seed_row_main(r)
     step = nxt.get("step")
@@ -374,7 +379,7 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
         return []
     mine = mr.get("role") == "author"
     sm = None if stale_forge else _signoff_move(r)
-    review = nxt.get("owner") == "me" and not sm and (nxt.get("step") == "review" or "review it" in nxt.get("action", ""))
+    review = _step_owner(r) == "me" and not sm and (nxt.get("step") == "review" or "review it" in nxt.get("action", ""))
     v, base = mr.get("verify") or {}, r.get("_base_next") or nxt  # the verified step: a fresh verifier's turn (not while the builder fixes its defects);
     # base: the step's own owner, before the scan's agent overlay says "working" (the card disables the button while one works)
     on = {"conflicts": mr.get("conflicts"), "ci": mr.get("pipeline") == "failed", "threads": mr.get("todo_threads"),  # the fixes: on any MR, yours or a review
@@ -386,7 +391,7 @@ def moves(r, blk=None, card=None, attempts=None, full_send=False, *, autorun_con
     fix = any(m["kind"] not in ("review", "verify") for m in out)  # conflicts, CI or threads: fix those first
     if not fix and not stale_forge and nxt.get("step") == "merge" and (cmd[:1] in (["gh"], ["glab"]) or cmd[2:3] == ["checked-merge"]):
         out.append({"kind": "merge", "how": merge_how(cmd), "target": mr.get("target_branch")})
-    if not fix and not stale_forge and nxt.get("step") == "ready" and nxt.get("owner") == "me" and cmd[:1] in (["gh"], ["glab"]):
+    if not fix and not stale_forge and nxt.get("step") == "ready" and _step_owner(r) == "me" and cmd[:1] in (["gh"], ["glab"]):
         out.append({"kind": "ready"})
     if not fix and not stale_forge and sm:
         out.append(sm)

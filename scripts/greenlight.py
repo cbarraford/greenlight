@@ -1072,6 +1072,7 @@ def mr_reusable(mr, forge=None):
 _BRANCH_MISS: Any = object()
 BY_BRANCH_FOUND_TTL = 86400  # ... and a PR it found: the branch's next PR is in the open listing, which wins
 BY_BRANCH_CACHE_TTL = 300  # seconds to reuse by_branch() results (including None misses) while HEAD is unchanged
+NOT_FOUND_CACHE_TTL = 6 * 3600  # seconds to avoid repeating expected 404 lookups (e.g. non-existent GitLab issue refs)
 
 
 class MrCache(_forge.MrCache):
@@ -1088,6 +1089,54 @@ class MrCache(_forge.MrCache):
         self.branch_written: dict[str, Any] = {}
         self.branch_deleted: set[str] = set()
         self.branch_hits = self.branch_misses = 0
+        nf = raw.get("not_found") if isinstance(raw, dict) else None
+        self.nf_entries: dict[str, float] = self._parse_not_found(nf)
+        self.nf_seen: set[str] = set()
+        self.nf_written: dict[str, float] = {}
+        self.nf_deleted: set[str] = set()
+
+    @staticmethod
+    def _parse_not_found(raw: Any) -> dict[str, float]:
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            k: float(v) for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, int | float) and not isinstance(v, bool)
+        }
+
+    def is_not_found(self, key: str) -> bool:
+        with self.lock:
+            if self.force:
+                return False
+            self.nf_seen.add(key)
+            at = self.nf_entries.get(key)
+            return at is not None and 0 <= time.time() - at <= NOT_FOUND_CACHE_TTL
+
+    def put_not_found(self, key: str) -> None:
+        with self.lock:
+            now = time.time()
+            self.nf_seen.add(key)
+            self.nf_entries[key] = now
+            self.nf_written[key] = now
+            self.nf_deleted.discard(key)
+
+    def clear_not_found(self, key: str) -> None:
+        with self.lock:
+            self.nf_entries.pop(key, None)
+            self.nf_written.pop(key, None)
+            self.nf_seen.discard(key)
+            self.nf_deleted.add(key)
+
+    def _merge_disk_not_found(
+        self, disk: Any, snap_written: dict[str, float], snap_deleted: set[str],
+    ) -> dict[str, float]:
+        raw = disk.get("not_found") if isinstance(disk, dict) else None
+        merged = self._parse_not_found(raw)
+        for k in snap_deleted:
+            merged.pop(k, None)
+        merged.update(snap_written)
+        now = time.time()
+        return {k: v for k, v in merged.items() if 0 <= now - v <= NOT_FOUND_CACHE_TTL}
 
     @staticmethod
     def branch_key(forge, project, branch):
@@ -1143,6 +1192,8 @@ class MrCache(_forge.MrCache):
             snap_written, snap_deleted = dict(self.written), set(self.deleted)
             snap_b_entries, snap_b_seen = dict(self.branch_entries), set(self.branch_seen)
             snap_b_written, snap_b_deleted = dict(self.branch_written), set(self.branch_deleted)
+            snap_nf_entries, snap_nf_seen = dict(self.nf_entries), set(self.nf_seen)
+            snap_nf_written, snap_nf_deleted = dict(self.nf_written), set(self.nf_deleted)
             scans = self.scans
         with contextlib.suppress(OSError):
             self.state.mkdir(parents=True, exist_ok=True)
@@ -1162,10 +1213,20 @@ class MrCache(_forge.MrCache):
                         if k not in snap_b_deleted and (k in snap_b_seen or k.startswith(kept_b))
                         and self._branch_live(e, now)
                     }
+                    keep_nf = {
+                        k: v for k, v in snap_nf_entries.items()
+                        if k not in snap_nf_deleted and (k in snap_nf_seen or k.startswith(kept_b))
+                        and 0 <= now - v <= NOT_FOUND_CACHE_TTL
+                    }
                     out: dict[str, Any] = {"scans": scans, "mrs": keep_mrs, "branches": keep_b}
+                    if keep_nf:
+                        out["not_found"] = keep_nf
                 else:
                     out = self._merge_disk(snap_written, snap_deleted, scans)
                     out["branches"] = self._merge_disk_branches(disk, snap_b_written, snap_b_deleted)
+                    merged_nf = self._merge_disk_not_found(disk, snap_nf_written, snap_nf_deleted)
+                    if merged_nf:
+                        out["not_found"] = merged_nf
                 tmp = self.file.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
                 try:
                     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1207,6 +1268,14 @@ def gh_branch_prs(project, branches, *, head_repo=""):
     return _forge.gh_branch_prs(project, branches, head_repo=head_repo, gl=_SELF)
 
 
+def gl_live(project, numbers):
+    return _forge.gl_live(project, numbers, gl=_SELF)
+
+
+def gl_branch_mrs(project, branches):
+    return _forge.gl_branch_mrs(project, branches, gl=_SELF)
+
+
 def branch_cache_key(branch, head_repo=""):
     """Cache key for branch -> PR lookups: scoped by fork head repo when pushing from a fork."""
     return f"{head_repo.lower()}:{branch}" if head_repo else branch
@@ -1214,6 +1283,10 @@ def branch_cache_key(branch, head_repo=""):
 
 def mr_state(forge, project, iid):
     return _forge.mr_state(forge, project, iid, gl=_SELF)
+
+
+def branch_mr_state(forge, project, branch):
+    return _forge.branch_mr_state(forge, project, branch, gl=_SELF)
 
 
 def branch_exists(forge, project, branch):
@@ -1253,6 +1326,99 @@ def cascade_of(r, mr, ctx):
     if got or children or ctx["graph"].get(k):
         r["stack"] = {"depth": ctx["depth"].get(k), "parent": mr.get("_base_mr") and ref(forge, mr["_base_mr"]),
                       "children": children, "phase": got and got["phase"]}
+
+
+def _live_retarget_target(forge, proj, default, hit, edge):
+    """Resolve a retarget cascade's destination branch live via stacks.resolve_target(); fail closed on forge error."""
+    start = hit.get("target") or (edge or {}).get("parent_target") or default
+    memo: dict[str, dict | None] = {}
+    failed = False
+
+    def fetch(branch):
+        nonlocal failed
+        if branch not in memo:
+            memo[branch] = branch_mr_state(forge, proj, branch)
+            if memo[branch] is None:
+                failed = True
+        return memo[branch]
+
+    def is_open(branch):
+        res = fetch(branch)
+        return bool(res and res.get("state") == "opened")
+
+    target = _mod("stacks").resolve_target(start, default, is_open, fetch)
+    return None if failed else target
+
+
+def _live_stranded(r, live, iid, default, base, edge, scanned, lookup):
+    """Verify a stranded (retarget/orphan) or open-parent stack edge against live forge state."""
+    known = bool(edge and edge.get("parent_branch") == base)
+    c = (edge or {}).get("cascade") or scanned or {}
+    mr_row = r.get("mr") or {}
+    forge, proj = r["forge"], r["project"]
+    if known:
+        parent = edge.get("parent")
+    elif c.get("parent") and c.get("sha") is None and base != c.get("target") and base == mr_row.get("target_branch"):
+        if branch_exists(forge, proj, base) is not False:
+            return None
+        parent = c["parent"]
+    else:
+        return None
+    hit = lookup(parent) if parent and parent != iid else None
+    if known and hit and hit.get("state") == "opened":
+        live["_base_mr"] = parent
+        return None
+    if not hit or hit.get("state") not in ("merged", "closed"):
+        return None
+    target = _live_retarget_target(forge, proj, default, hit, edge) if hit["state"] == "merged" else default
+    if target is None:
+        return None
+    got, _ = _mod("stacks").stranded(live, edge, parent, hit, target)
+    if got:
+        got["branch_alive"] = known and branch_exists(forge, proj, base) is not False
+    return got
+
+
+def live_cascade(r, live):
+    """Re-verify stack cascade state for a single live MR before evaluate() (e.g. orchestrate.current_mr_state).
+    Read-only: never writes stacks.json, and re-verifies every phase against `live` and live forge state."""
+    live.pop("_cascade", None)
+    live.pop("_base_mr", None)
+    if live.get("state") != "opened" or (live.get("author") or {}).get("username") != _me():
+        return None
+    mr_row = r.get("mr") or {}
+    iid = live.get("iid") or mr_row.get("iid")
+    if not iid:
+        return None
+    forge, proj = r["forge"], r["project"]
+    stacks_mod = _mod("stacks")
+    k = stacks_mod.key(forge, proj, iid)
+    edges = stacks_mod.load()["edges"]
+    edge = edges.get(k)
+    scanned = mr_row.get("cascade")
+    scanned = scanned if isinstance(scanned, dict) else None
+    if not edge and not scanned:
+        return None
+    lookup = lambda n: mr_state(forge, proj, n)
+    default, base = live.get("_default_branch"), live.get("target_branch")
+    if scanned and scanned.get("phase") == "cycle":
+        got = stacks_mod.verify_cycle(k, base, default, edges, scanned.get("members"), lookup)
+    else:
+        phase_edge = edge
+        if not phase_edge and scanned and scanned.get("phase") == "rebase":
+            parent = scanned.get("parent")
+            if parent and parent != iid and (lookup(parent) or {}).get("state") == "merged":
+                phase_edge = {"cascade": scanned}
+        got, change = stacks_mod.phase(live, phase_edge, None, lookup)
+        if got is None and change is False and default and base and base != default:
+            got = _live_stranded(r, live, iid, default, base, edge, scanned, lookup)
+    if got and got["phase"] == "rebase" and not stacks_mod.needs_rebase(
+        live, _lifecycle.mr_merge_method(repo_merge_method(proj), live),
+    ):
+        got = None
+    if got:
+        live["_cascade"] = got
+    return got
 
 
 def stack_step(ws, mr):
@@ -1634,48 +1800,84 @@ def _local_head_sha(r):
     return ade_common.git(path, "rev-parse", "--verify", "-q", "HEAD")
 
 
+def has_own_remote_ref(path, branch, *, base_remote="origin"):
+    """True when `branch` already exists on the user's push remote (`origin`, or `base_remote` when there is no
+    `origin` remote): pushed under its own name, not a renamed alias for `branch.<local>.merge`."""
+    if not (path and branch and os.path.isdir(path)):
+        return False
+    if ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}"):
+        return True
+    if base_remote and base_remote != "origin" and not ade_common.git(path, "remote", "get-url", "origin"):
+        return bool(ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/remotes/{base_remote}/{branch}"))
+    return False
+
+
 def upstream_gone(r):
     """The branch was pushed and its remote branch has since been deleted (as of the checkout's last `fetch --prune`,
     which cleanup.py runs). Merged or abandoned on the forge: either way the change is over."""
     if not os.path.isdir(r["path"]):
         return False
     cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
-    if cache and (entry := cache.get(r.get("repo_id"))):
-        gone_map = entry[1]
-        if r["branch"] in gone_map:
-            return gone_map[r["branch"]]
-    p = subprocess.run(["git", "-C", r["path"], "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{r['branch']}"],
-                       capture_output=True, text=True)
-    return p.stdout.strip() == "[gone]"
+    entry = cache.get(r.get("repo_id")) if cache else None
+    if entry and r["branch"] in entry[1]:
+        gone = entry[1][r["branch"]]
+    else:
+        p = subprocess.run(["git", "-C", r["path"], "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{r['branch']}"],
+                           capture_output=True, text=True)
+        gone = p.stdout.strip() == "[gone]"
+    return gone and not has_own_remote_ref(r["path"], r["branch"], base_remote=r.get("_base_remote") or "origin")
 
 
 BASE_NAMES = frozenset(("main", "master", "develop", "development", "dev", "trunk", "staging", "next"))
 # ponytail: long-lived branches known by name; ask the forge for its protected ones if a repo's own (release/1.x) gets confused
 
 
+def resolve_upstream(path, branch, default_branch="", *, base_remote="origin", upstream=None):
+    """Resolve `(lookup_branch, kind)` for a local branch (`kind` in `self`, `base`, `own_remote`, `local`, `upstream`, `none`).
+    Keeps `branch` when `branch.<b>.merge` is empty, equals `branch`, names a base branch, already exists on the user's
+    push remote, or tracks a local-only upstream (`branch.<b>.remote == "."`)."""
+    if not branch:
+        return branch, "none"
+    if upstream is None:
+        upstream = ade_common.git(path, "config", f"branch.{branch}.merge").removeprefix("refs/heads/")
+    if not upstream:
+        return branch, "none"
+    if upstream == branch:
+        return branch, "self"
+    base = default_branch or (_repo_default_branch(path) if os.path.isdir(path) else "")
+    if upstream in (base, *BASE_NAMES):
+        return branch, "base"
+    if has_own_remote_ref(path, branch, base_remote=base_remote):
+        return branch, "own_remote"
+    if os.path.isdir(path) and ade_common.git(path, "config", f"branch.{branch}.remote") == ".":
+        return branch, "local"
+    return upstream, "upstream"
+
+
 def lookup_branch(r):
     """(head branch to find r's MR/PR by, whether a finished one found by that name is trusted). The branch it pushes to
-    (branch.<b>.merge) unless that's the default branch or another base (BASE_NAMES): a worktree made from origin/main tracks main, and a PR whose head
-    is main is never this workspace's (a fork's main could be one), so its own name, untrusted (holds_tip checks the
+    (branch.<b>.merge) unless that's the default branch or another base (BASE_NAMES), a local-only upstream (remote='.'),
+    or the branch already has its own remote ref (e.g. a stacked branch cut from origin/<parent> and pushed without -u):
+    a worktree made from origin/main or a local branch tracks that base, so its own name, untrusted (holds_tip checks the
     commits). No upstream, or not local: its own name, trusted as always."""
     if not os.path.isdir(r.get("path") or ""):
         return r["branch"], True
     cache = getattr(_SCAN_BRANCH_INFO, "by_repo", None)
-    if cache and (entry := cache.get(r.get("repo_id"))):
-        upstream = entry[0].get(r["branch"], "")
-    else:
-        upstream = ade_common.git(r["path"], "config", f"branch.{r['branch']}.merge").removeprefix("refs/heads/")
-    if upstream and upstream in (r.get("_base_branch") or _repo_default_branch(r["path"]), *BASE_NAMES):
-        return r["branch"], upstream == r["branch"]
-    return upstream or r["branch"], True  # no upstream (or not a checkout git can read): its own name, as always
+    upstream = entry[0].get(r["branch"], "") if (cache and (entry := cache.get(r.get("repo_id")))) else None
+    lookup, kind = resolve_upstream(
+        r["path"], r["branch"], r.get("_base_branch") or "",
+        base_remote=r.get("_base_remote") or "origin", upstream=upstream,
+    )
+    return lookup, kind not in ("base", "local")
 
 
-def born_after(path, branch, ended, base=""):
+def born_after(path, branch, ended):
     """This checkout made `branch` after `ended` (ISO time, or unix ms), when an MR/PR found only by its name was merged or
-    closed: a reused name, not that change's branch. Never for one that pushes to its own remote branch (a merged PR checked
-    out later), nor when the time or the reflog entry that made the branch isn't known."""
+    closed: a reused name or a stacked branch cut from a merged parent, not that change's branch. Never for one that pushes
+    to its own remote branch (a merged PR checked out later), nor when the time or the reflog entry that made the branch
+    isn't known."""
     pushes_to = ade_common.git(path, "config", f"branch.{branch}.merge").removeprefix("refs/heads/")
-    if not ended or pushes_to == branch or pushes_to and pushes_to not in (base, *BASE_NAMES):
+    if not ended or pushes_to == branch:
         return False
     try:
         at = ended / 1000 if isinstance(ended, int | float) else datetime.datetime.fromisoformat(ended).timestamp()
@@ -1696,6 +1898,20 @@ def strangers_fork(mr):
     return bool(fork) and (who.get("login") or who.get("username")) != _me()
 
 
+def _git_is_ancestor(path, a, b):
+    return subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
+                          capture_output=True, timeout=30).returncode == 0
+
+
+def _mr_pushed_heads(r, mr):
+    """Commit SHAs previously pushed to `mr` on the forge (GitLab versions or GitHub PR commits)."""
+    if r["forge"] == "gitlab":
+        return [v.get("head_commit_sha") for v in gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100")]
+    return [c["sha"] for page in gh("api", *_gh_host_flags(r["project"]), "--paginate", "--slurp",
+                                    f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
+            for c in page]
+
+
 def holds_tip(r, mr):
     """The MR/PR is this branch's work: its head is the local tip, or one holds the other with that commit not on the
     default branch, or the head is behind the tip and the branch's own work put it there (a follow-up after a merge-commit
@@ -1711,29 +1927,81 @@ def holds_tip(r, mr):
     rems = tuple(dict.fromkeys((base_rem, "origin")))
     default = next((ref for b in (r.get("_base_branch"), _repo_default_branch(path), "main", "master") if b
                     for rem in rems if ade_common.git(path, "rev-parse", "--verify", "-q", ref := f"refs/remotes/{rem}/{b}")), None)
-    anc = lambda a, b: subprocess.run(bins.argv(["git", "-C", path, "merge-base", "--is-ancestor", a, b]),
-                                      capture_output=True, timeout=30).returncode == 0
+    anc = lambda a, b: _git_is_ancestor(path, a, b)
     off_default = lambda a, b: bool(default) and anc(a, b) and not anc(a, default)
     was_at = lambda h: h in _own_reflog(path, r["branch"])
     sha = mr.get("sha")
     if not tip or sha and (tip == sha or off_default(tip, sha) or off_default(sha, tip) or
                            bool(default) and anc(sha, tip) and was_at(sha)):
         return bool(tip)
-    if r["forge"] == "gitlab":
-        heads = [v.get("head_commit_sha") for v in gl(f"projects/{pid(r['project'])}/merge_requests/{mr['iid']}/versions?per_page=100")]
-    else:
-        heads = [c["sha"] for page in gh("api", *_gh_host_flags(r["project"]), "--paginate", "--slurp",
-                                         f"repos/{r['project']}/pulls/{mr['iid']}/commits?per_page=100")
-                 for c in page]
-    return any(h and (tip == h or off_default(tip, h) or bool(default) and anc(h, tip) and was_at(h)) for h in heads)
+    return any(h and (tip == h or off_default(tip, h) or bool(default) and anc(h, tip) and was_at(h))
+               for h in _mr_pushed_heads(r, mr))
+
+
+def _direct_commit(gs):
+    """A reflog subject for a commit directly authored on this branch (excludes bare `rebase (finish)`, which a
+    0-commit stacked branch records when rebasing onto main or an updated parent)."""
+    return (gs.startswith(("commit", "revert:", "am:"))
+            or gs.startswith("cherry-pick:") and gs != "cherry-pick: fast-forward"
+            or gs.startswith(("merge ", "pull")) and "Merge made" in gs)
 
 
 def _made_commit(gs):
     """A reflog subject for a commit this branch made: a commit (amend, merge, initial), revert, am, cherry-pick, a rebase
     or `pull --rebase` that finished, or a merge or pull that made a merge commit. Never a fast-forward, fetch, push,
     update-ref, reset or rename: those move it to a commit made elsewhere (main's head, for a reused name)."""
-    return (gs.startswith(("commit", "revert:", "am:")) or gs.startswith("cherry-pick:") and gs != "cherry-pick: fast-forward"
-            or gs.startswith(("rebase", "pull")) and "(finish)" in gs or gs.startswith(("merge ", "pull")) and "Merge made" in gs)
+    return _direct_commit(gs) or gs.startswith(("rebase", "pull")) and "(finish)" in gs
+
+
+def upstream_reflog_info(path, branch, upstream, base=""):
+    """For an MR found only via a different upstream branch name (`branch.<local>.merge`), inspect `branch`'s reflog
+    since its latest creation or reset and return `(allowed, stacked_cut)`:
+    - `allowed`: True only when post-reset reflog entries prove ownership (explicit rename from `refs/heads/<upstream>`
+      or a directly authored commit on `branch`). Missing/empty reflogs and bare rebases fail closed.
+    - `stacked_cut`: True unless proven renamed from `upstream` or created directly from a base branch without a reset."""
+    if not (path and os.path.exists(path)):  # synthetic/non-existent paths in mocked tests; real dirs fail closed below
+        return True, False
+    out = ade_common.git(path, "reflog", "--format=%H%x09%gs", f"refs/heads/{branch}")
+    if not out:
+        return False, True
+    want_rename = f"Branch: renamed refs/heads/{upstream} to refs/heads/{branch}"
+    base_names = {b for b in (base, *BASE_NAMES) if b}
+    renamed = committed = created_from_base = False
+    for ln in out.splitlines():
+        h, _, gs = ln.partition("\t")
+        if gs == want_rename:
+            renamed = True
+        elif h and _direct_commit(gs):
+            committed = True
+        elif gs.startswith(("branch: Reset", "reset:")):
+            break
+        elif gs.startswith("branch: Created"):
+            if gs.startswith("branch: Created from "):
+                src = gs.removeprefix("branch: Created from ").strip()
+                src_branch = src.removeprefix("refs/heads/")
+                if src.startswith("refs/remotes/"):
+                    src_branch = src.removeprefix("refs/remotes/").partition("/")[2]
+                elif "/" in src and src.partition("/")[0] in set((ade_common.git(path, "remote") or "origin").splitlines()):
+                    src_branch = src.partition("/")[2]
+                created_from_base = src_branch != upstream and src_branch in base_names
+            break
+    stacked_cut = not (renamed or created_from_base)
+    return renamed or committed, stacked_cut
+
+
+def _upstream_mr_matches_tip(r, mr, stacked_cut):
+    """Check that a finished MR found only via a different upstream branch name isn't a stacked parent's PR."""
+    path, branch = r["path"], r["branch"]
+    sha = mr.get("sha")
+    tip = ade_common.git(path, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    if not (sha and tip):
+        return not stacked_cut
+    if stacked_cut:
+        if tip == sha or _git_is_ancestor(path, tip, sha):
+            return True
+        heads = [h for h in _mr_pushed_heads(r, mr) if h]
+        return tip in heads or any(_git_is_ancestor(path, tip, h) for h in heads)
+    return not (tip != sha and _git_is_ancestor(path, sha, tip) and sha not in _own_reflog(path, branch))
 
 
 def _own_reflog(path, branch):
@@ -2932,7 +3200,7 @@ _ROW_TYPES: dict[str, dict[str, Any]] = {
         | dict.fromkeys(("mr", "agent", "next", "life", "_base_next", "_revisit"), dict)
         | dict.fromkeys(("_stale_since", "_stale_seen"), (int, float)) | {"overlaps": list},
     "next": dict.fromkeys(("step", "owner", "action", "phase"), str),
-    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str), "blocked_by": list},
+    "mr": dict.fromkeys(("ref", "state", "sha", "title"), str) | {"iid": (int, str), "blocked_by": list, "cascade": dict},
     "agent": {"state": str},
 }
 _SCAN_TYPES: dict[str, Any] = {"rows": list, "row_patches": list, "dashboard_merges": list, "scan_id": str, "scan_clock_id": str,
@@ -3392,12 +3660,14 @@ def mr_summary(r, mr):
         "source_branch": mr.get("source_branch"), "target_branch": mr.get("target_branch"), "labels": mr.get("labels", []),
         "description": (mr.get("description") or "")[:2000],  # Basement ⌘J matches on it; ponytail: first 2000 chars
         "milestone": (mr.get("milestone") or {}).get("title"), "approved_by": mr.get("_approved_by", []),
+        "can_approve": bool(mr.get("_can_approve", True)),
         "pipeline_url": (mr.get("head_pipeline") or {}).get("web_url"),
         "sha": mr.get("sha"), "reviewed_sha": mr.get("_reviewed_sha"),  # the review prompt's {sha} and {last_review_sha}
         "reviewed_base": mr.get("_reviewed_base"),  # and {last_review_base}: GitLab's only, a GitHub review carries none
         "todo_threads": [thread_line(d) for d in unresolved(mr) if awaiting_me(d)][:40],
         "failed_jobs": mr.get("_failed_jobs", [])[:40],  # the Resolve threads / Fix CI prompts' {threads} / {failed_jobs}
         **({"blocked_by": known} if (known := [[p, i] for p, i in mr.get("_blocked_by_refs") or () if p]) else {}),
+        **({"cascade": dict(mr["_cascade"])} if mr.get("_cascade") else {}),
         "threads_total": sum(1 for d in mr.get("_discussions", []) if d["notes"] and d["notes"][0].get("resolvable")),
         "verify": verify_status(r["project"], mr["iid"], mr.get("sha"), r)}
 
@@ -3457,32 +3727,51 @@ class RowScanner:
             if head_repo := _row_head_repo(r):
                 return self.closes_by_fork.get((r["project"], head_repo.lower(), issue))
             return self.closes.get((r["project"], issue))
+        nf_key = f"gitlab:{r['project']}:issue#{issue}"
+        if self.cache is not None and hasattr(self.cache, "is_not_found") and self.cache.is_not_found(nf_key):
+            return None
         try:
             hits = [m for m in gl(f"projects/{pid(r['project'])}/issues/{issue}/closed_by") if m["state"] == "opened"]
-        except RuntimeError:  # no such issue (or not visible): fall back to the branch
+        except RuntimeError as e:  # no such issue (or not visible): fall back to the branch
+            if getattr(e, "_gl_class", None) == "not_found":
+                if self.cache is not None and hasattr(self.cache, "put_not_found"):
+                    self.cache.put_not_found(nf_key)
             return None
+        if self.cache is not None and hasattr(self.cache, "clear_not_found"):
+            self.cache.clear_not_found(nf_key)
         return hits[0]["iid"] if hits else None
 
     def look_up_branches(self, rows):
-        """Ask GitHub once per repo, not once per branch, for the PRs of the branches by_branch() has no answer for."""
-        want: dict[tuple[str, str], set[str]] = {}
+        """Ask GitHub/GitLab once per repo, not once per branch, for the PRs/MRs of branches by_branch() has no answer for."""
+        want_gh: dict[tuple[str, str], set[str]] = {}
+        want_gl: dict[str, set[str]] = {}
         for r in rows:
-            if r["forge"] != "github" or r["linked_mr"]:
+            if r["linked_mr"]:
                 continue
             head_repo = _row_head_repo(r)
             branch = lookup_branch(r)[0]
-            if branch and self._open_for(r, branch, head_repo) is None and \
-                    self.cache.get_branch("github", r["project"], branch_cache_key(branch, head_repo), _local_head_sha(r)) is _BRANCH_MISS:
-                want.setdefault((r["project"], head_repo.lower()), set()).add(branch)
-        for (project, hr), branches in want.items():
+            for b in dict.fromkeys((r["branch"], branch)):
+                if not b or self._open_for(r, b, head_repo) is not None:
+                    continue
+                if self.cache.get_branch(r["forge"], r["project"], branch_cache_key(b, head_repo), _local_head_sha(r)) is not _BRANCH_MISS:
+                    continue
+                if r["forge"] == "github":
+                    want_gh.setdefault((r["project"], head_repo.lower()), set()).add(b)
+                elif r["forge"] == "gitlab":
+                    want_gl.setdefault(r["project"], set()).add(b)
+        for (project, hr), branches in want_gh.items():
             if len(branches) > 1:
                 found = gh_branch_prs(project, branches, head_repo=hr)
-                self.looked_up |= {(project, hr, b): n for b, n in found.items()}
+                self.looked_up |= {("github", project, hr, b): n for b, n in found.items()}
+        for project, branches in want_gl.items():
+            if len(branches) > 1:
+                found = gl_branch_mrs(project, branches)
+                self.looked_up |= {("gitlab", project, "", b): n for b, n in found.items()}
 
     def _by_branch_forge(self, r, branch, head_repo=""):
         """Query the forge directly for the newest MR/PR of any state whose source branch is `branch`."""
         if r["forge"] == "github":
-            key = (r["project"], head_repo.lower(), branch)
+            key = ("github", r["project"], head_repo.lower(), branch)
             if key in self.looked_up:
                 return self.looked_up[key]
             if head_repo:
@@ -3492,6 +3781,9 @@ class RowScanner:
                 return _BRANCH_TRUNCATED if truncated else None
             hits = gh("pr", "list", "-R", forge_repo(r["project"]), "--head", branch, "--state", "all", "--limit", "1", "--json", "number")
             return hits[0]["number"] if hits else None
+        key = ("gitlab", r["project"], "", branch)
+        if key in self.looked_up:
+            return self.looked_up[key]
         q = urllib.parse.urlencode({"source_branch": branch, "state": "all", "order_by": "created_at"})
         hits = gl(f"projects/{pid(r['project'])}/merge_requests?{q}")
         return hits[0]["iid"] if hits else None
@@ -3514,9 +3806,9 @@ class RowScanner:
             self.cache.put_branch(r["forge"], r["project"], ckey, head_sha, iid)
         return iid
 
-    def is_ours(self, r, mr, tracked):
+    def is_ours(self, r, mr, tracked, *, via_upstream=""):
         """An MR/PR found only by its branch's name is this workspace's work: not a stranger's from their fork, nor an older
-        finished one whose name was reused."""
+        finished one whose name was reused, nor a stacked parent's PR."""
         head_repo = _row_head_repo(r)
         if head_repo:
             if not _forge.gh_matches_head_repo(mr, head_repo) and not holds_tip(r, mr):
@@ -3525,33 +3817,17 @@ class RowScanner:
             return False
         if mr.get("state") == "opened":
             return True
-        return (tracked or holds_tip(r, mr)) and not born_after(
-            r["path"], r["branch"], mr.get("merged_at") or mr.get("closed_at"), r.get("_base_branch") or "")
+        if born_after(r["path"], r["branch"], mr.get("merged_at") or mr.get("closed_at")):
+            return False
+        if via_upstream and via_upstream != r["branch"]:
+            allowed, stacked_cut = upstream_reflog_info(
+                r["path"], r["branch"], via_upstream, r.get("_base_branch") or "",
+            )
+            if not allowed or not _upstream_mr_matches_tip(r, mr, stacked_cut):
+                return False
+        return tracked or holds_tip(r, mr)
 
-    def find_mr(self, r):
-        upstream, tracked = lookup_branch(r)
-        gitlab = r["forge"] == "gitlab"
-        head_repo = _row_head_repo(r)
-        named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
-        open_up = self._open_for(r, upstream, head_repo)
-        open_br = self._open_for(r, r["branch"], head_repo)
-        if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
-            if open_up is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(upstream, head_repo))
-            if open_br is not None:
-                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(r["branch"], head_repo))
-        iid = r["linked_mr"] or open_up or open_br or (named and int(named[1]))
-        if not iid and gitlab:
-            iid = _evaluator.own_mr_ref(r["comment"])  # old status line: "Thread !129 — dispatched …"
-        elif not iid and (m := re.search(r"^(?:Review|Merge) #(\d+)", r["comment"])):
-            iid = int(m[1])
-        if not iid and (m := ISSUE_GOAL_RE.match(r["goal"])):  # a sent plan: the MR/PR that closes its issue
-            iid = self.closing(r, int(m[1]))
-        by_name = not iid
-        if by_name:
-            iid = self.by_branch(r, upstream, head_sha=_local_head_sha(r), head_repo=head_repo)
-        if not iid:
-            return None
+    def _load_mr(self, r, iid):
         listed_row = self.listed.get((r["project"], iid))
         pre = self.prefetched.get((r["project"], iid))
         if pre is not None:
@@ -3563,8 +3839,43 @@ class RowScanner:
                 same = pre.get("state") != "opened"
             if not same:
                 pre = None
-        mr = cached_mr_details(r["project"], iid, r["forge"], listed_row, self.cache, full=pre)
-        if by_name and not self.is_ours(r, mr, tracked):
+        return cached_mr_details(r["project"], iid, r["forge"], listed_row, self.cache, full=pre)
+
+    def find_mr(self, r):
+        upstream, tracked = lookup_branch(r)
+        gitlab = r["forge"] == "gitlab"
+        head_repo = _row_head_repo(r)
+        named = re.fullmatch(r"mr-(\d+)(?:-.*)?", r["branch"])  # review checkouts: mr-5191 (adopt names PR ones mr-N too)
+        open_br = self._open_for(r, r["branch"], head_repo)
+        open_up = self._open_for(r, upstream, head_repo) if upstream != r["branch"] else None
+        if self.cache is not None and hasattr(self.cache, "invalidate_branch"):
+            if open_up is not None:
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(upstream, head_repo))
+            if open_br is not None:
+                self.cache.invalidate_branch(r["forge"], r["project"], branch_cache_key(r["branch"], head_repo))
+        iid = r["linked_mr"] or open_br or open_up or (named and int(named[1]))
+        if not iid and gitlab:
+            iid = _evaluator.own_mr_ref(r["comment"])  # old status line: "Thread !129 — dispatched …"
+        elif not iid and (m := re.search(r"^(?:Review|Merge) #(\d+)", r["comment"])):
+            iid = int(m[1])
+        if not iid and (m := ISSUE_GOAL_RE.match(r["goal"])):  # a sent plan: the MR/PR that closes its issue
+            iid = self.closing(r, int(m[1]))
+        mr = None
+        if iid:
+            mr = self._load_mr(r, iid)
+        else:
+            head_sha = _local_head_sha(r)
+            for candidate in dict.fromkeys((r["branch"], upstream)):
+                cand_iid = self.by_branch(r, candidate, head_sha=head_sha, head_repo=head_repo)
+                if not cand_iid:
+                    continue
+                cand_mr = self._load_mr(r, cand_iid)
+                via_up = upstream if candidate != r["branch"] else ""
+                cand_tracked = tracked and (candidate == upstream)
+                if self.is_ours(r, cand_mr, cand_tracked, via_upstream=via_up):
+                    mr = cand_mr
+                    break
+        if not mr:
             return None
         if mr.get("_default_branch") and mr.get("target_branch") != mr["_default_branch"]:
             mr["_base_mr"] = self.open_by_branch.get((r["project"], mr["target_branch"]))  # stacked: the PR its base comes from
@@ -3945,6 +4256,7 @@ def _scan(save=True, only=None, fresh=False, _backfill_retries=0):
     mr_cache = MrCache(full_scan=only is None, force_refresh=fresh or only is not None)
     with diag.span("scan_phase", name="renew", one=only is not None):
         _forge.gh_renew(mr_cache, listed, gl=_SELF)
+        _forge.gl_renew(mr_cache, listed, gl=_SELF)
     scanner = RowScanner((open_by_branch, closes, milestones, listed), mr_cache, backfills, terminals,
                          _mod("lifestage").blocks(), save, prev_rows=prev_rows, prefetched=prefetched)  # blocks(): MRs someone is waiting on me for
     scanner.stack_ctx = stack_context(listed, failed, scanned_pairs)  # a partial listing cannot prune other edges

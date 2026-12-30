@@ -249,7 +249,8 @@ def current_mr_state(r):
     mr = r.get("mr") or {}
     if not mr.get("iid"):
         return None
-    live = greenlight.mr_details(r["project"], mr["iid"], r["forge"])
+    live = dict(greenlight.mr_details(r["project"], mr["iid"], r["forge"]))
+    greenlight.live_cascade(r, live)
     candidate = greenlight.release_milestone(r["project"], r["forge"]) if not live.get("milestone") and "milestone" in greenlight.lifecycle(r["project"])[1] else None
     nxt = greenlight.evaluate(r, live, candidate)
     threads = (hashlib.sha1(json.dumps(sorted(greenlight.thread_line(d) for d in greenlight.unresolved(live))).encode()).hexdigest()[:12]
@@ -849,10 +850,118 @@ def _prebake_path(path):
     return greenlight.STATE / "prebake" / hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()
 
 
+def _prebake_retry_path(path):
+    return _prebake_path(path).with_suffix(".retry.json")
+
+
+def _load_prebake_retry(job, *, prune=False):
+    """The first failed iPhone run on this job, or {} before one: {"job", "first", "avoid_host",
+    "final": evidence once the retry is judged}."""
+    p = _prebake_retry_path(job["path"])
+    try:
+        rec = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    if isinstance(rec, dict) and rec.get("job") == job:
+        return rec
+    if prune:
+        p.unlink(missing_ok=True)
+        diag.event("prebake", did="voided", reason=_prebake_mismatch_reason(rec.get("job") if isinstance(rec, dict) else None, job))
+    return {}
+
+
+def _save_prebake_retry(path, rec):
+    from _gl.state_io import write_private_atomic  # noqa: PLC0415
+    p = _prebake_retry_path(path)
+    if rec is None:
+        p.unlink(missing_ok=True)
+    else:
+        write_private_atomic(p, json.dumps(rec))
+
+
+def _prebake_mismatch_reason(old, new):
+    if not isinstance(old, dict):
+        return "inputs_changed"
+    old_mr, new_mr = old.get("mr") or {}, new.get("mr") or {}
+    if old_mr.get("sha") != new_mr.get("sha"):
+        return "sha_changed"
+    if old.get("base_sha") != new.get("base_sha"):
+        return "base_changed"
+    if old.get("_fs_generation") != new.get("_fs_generation"):
+        return "generation"
+    if old_mr.get("target_branch") != new_mr.get("target_branch"):
+        return "target_changed"
+    return "inputs_changed"
+
+
+def _ios_runner_host(bundle):
+    runner = str((bundle or {}).get("runner") or "").strip()
+    if "->" in runner:
+        runner = runner.rsplit("->", 1)[-1].strip()
+    if "+" in runner:
+        parts = [p.strip() for p in runner.split("+") if p.strip() and p.strip() != "local"]
+        runner = parts[-1] if parts else ""
+    return "" if runner in ("", "local", "cache") else runner
+
+
+def _ios_failure_summary(gate):
+    tests = gate.get("failed_tests")
+    if isinstance(tests, list) and tests:
+        return ", ".join(str(t) for t in tests[:10])
+    return str(gate.get("detail") or "failed").strip()
+
+
+def _failed_ios_gates(evidence):
+    import tryout  # noqa: PLC0415
+    bundle = evidence.get("bundle") if isinstance(evidence, dict) else None
+    gates = bundle.get("gates") if isinstance(bundle, dict) else None
+    if not isinstance(gates, list):
+        return []
+    failed = _orch_planner.failed_tryout_gates(gates)
+    return failed if failed and all(g.get("name") in tryout.IOS_REMOTE_GATES for g in failed) else []
+
+
+def _merge_ios_retry(first, second):
+    """The retry's evidence with the first run's iPhone failures that it didn't pass, or None when it passed them all."""
+    gates = [g for g in ((second or {}).get("bundle") or {}).get("gates") or () if isinstance(g, dict)]
+    if second is None:  # the retry said nothing: the first run's evidence stands
+        second, gates = first, [g for g in first["bundle"]["gates"] if isinstance(g, dict) and g.get("ok")]
+    owed = {g["name"]: g for g in _failed_ios_gates(first)}
+    passed = {g.get("name") for g in gates if g.get("ok")}
+    if not owed.keys() - passed:
+        return None
+    failed_again = {g["name"]: g for g in _orch_planner.failed_tryout_gates(gates) if g.get("name") in owed}
+    merged = [g for g in gates if g.get("name") not in owed or g.get("ok")]
+    for name, gate in owed.items():
+        if name not in passed:
+            again = _ios_failure_summary(failed_again[name]) if name in failed_again else "no result"
+            merged.append({**gate, "detail": f"run 1: {_ios_failure_summary(gate)}; run 2: {again}"})
+    return {**second, "bundle": {**second["bundle"], "ok": False, "gates": merged}}
+
+
+def _consume_prebake_evidence(lock, job, evidence, retry):
+    """The evidence to act on. The first failed iPhone run starts its one retry instead; what that retry leaves failed is final."""
+    if not retry:
+        if not _failed_ios_gates(evidence):
+            return evidence
+        _save_prebake_retry(job["path"], {"job": job, "first": evidence,
+                                          "avoid_host": _ios_runner_host(evidence["bundle"])})
+        diag.event("prebake", did="retry", reason="ios_failed")
+        _start_worker(lock, job, "prebake")
+        fullsend.wake(job, time.time() + 600)
+        return {"pending": True}
+    merged = _merge_ios_retry(retry["first"], evidence)
+    _save_prebake_retry(job["path"], merged and {**retry, "final": merged})
+    return merged or evidence
+
+
 def _prebake_job(r, plan):
     import local_gates  # noqa: PLC0415
-    base = local_gates._git(r["path"], "rev-parse", "--verify", plan["base"] + "^{commit}")
-    if not base or not plan["sha"] or plan["sha"] != r["mr"].get("sha"):
+    if not plan.get("sha") or plan["sha"] != r["mr"].get("sha"):
+        return None
+    base = (local_gates._git(r["path"], "merge-base", plan["base"], plan["sha"])
+            or local_gates._git(r["path"], "rev-parse", "--verify", plan["base"] + "^{commit}"))
+    if not base:
         return None
     return {"path": r["path"], "id": r["id"], "project": r["project"], "goal": r.get("goal"),
             "mr": {k: r["mr"].get(k) for k in ("iid", "sha", "source_branch", "target_branch", "title")},
@@ -891,12 +1000,17 @@ def _queue_prebake(job):
         except BlockingIOError:
             fullsend.wake(job, time.time() + 60)
             return {"pending": True}
+        retry = _load_prebake_retry(job, prune=True)
+        if retry.get("final"):
+            return retry["final"]
         result = path.with_suffix(".json")
         if result.exists():
             try:
                 rec = json.loads(result.read_text())
                 if rec.get("job") == job and 0 <= time.time() - rec["ts"] < 1800:
-                    return rec["evidence"]
+                    return _consume_prebake_evidence(lock, job, rec["evidence"], retry)
+                reason = "expired" if rec.get("job") == job else _prebake_mismatch_reason(rec.get("job"), job)
+                diag.event("prebake", did="voided", reason=reason)
             finally:
                 result.unlink(missing_ok=True)
         _start_worker(lock, job, "prebake")
@@ -910,17 +1024,26 @@ def _run_prebake(job, lock=None):
     path, gen = job["path"], job["_fs_generation"]
     try:
         if fullsend.generation(job) != gen:
+            diag.event("prebake", did="voided", reason="generation")
             return
         with diag.span("prebake"):
             evidence = prebake_tryout(job)
         if fullsend.generation(job) == gen:
             result = _prebake_path(path).with_suffix(".json")
             write_private_atomic(result, json.dumps({"job": job, "ts": time.time(), "evidence": evidence}))
+        else:
+            diag.event("prebake", did="voided", reason="generation")
     finally:
         if lock:
             fcntl.flock(lock, fcntl.LOCK_UN)
         if microtick.orchestrator_enabled():
             microtick.enqueue(path, "verify", immediate=True, generation=gen)
+
+
+def _prebake_void(worker, reason):
+    if worker:
+        diag.event("prebake", did="voided", reason=reason)
+    return None
 
 
 def prebake_tryout(r):
@@ -932,13 +1055,14 @@ def prebake_tryout(r):
     sha = mr.get("sha") or ""
     if not path or not os.path.isdir(path):
         return None
+    worker = "base_sha" in r
     try:
         import local_gates  # noqa: PLC0415
         import tryout  # noqa: PLC0415
         if sha and local_gates.head_sha(path) != sha:
-            return None
+            return _prebake_void(worker, "head_moved")
         if local_gates.dirty(path) is not False:
-            return None
+            return _prebake_void(worker, "dirty")
         _gate_deadline = _gate_deadline or time.monotonic() + TICK_GATE_BUDGET
         budget = max(0.0, min(GATE_BUDGET, _gate_deadline - time.monotonic()))
         if TICK_LOCK_FD is None and budget < 30:
@@ -952,23 +1076,30 @@ def prebake_tryout(r):
         if TICK_LOCK_FD is not None:
             job = _prebake_job(r, plan)
             return _queue_prebake(job) if job else None
-        if "base_sha" in r:
+        if worker:
             if _prebake_job(r, plan) != r:
-                return None
+                return _prebake_void(True, "inputs_changed")
         elif _gate_outlasts(path, base, plan.get("required_gates") or [], budget):
             return None
         pure_docs = bool(plan.get("pure_docs")) and plan.get("tier") == "docs" and not (plan.get("scenarios") or ())
         shows_mac_app = bool({"web", "swift", "macos"} & set(plan.get("tiers") or ()))  # the shots are of the Mac app, never the iPhone's
         cfg = tryout.load_config(path)
         want_shots = shows_mac_app and bool(tryout.configured_hosts(cfg))
-        if "base_sha" in r:
+        avoid_host = ""
+        if worker:
             budget = 1200 + sum(tryout.gate_secs(cfg, g) or tryout.DEFAULT_GATE_SECS for g in plan.get("required_gates") or ())
+            avoid_host = _load_prebake_retry(r).get("avoid_host") or ""
         bundle = tryout.run_tryout(
             cwd=path, base=base, reuse_ci=True, want_screenshots=want_shots,
-            fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget,
+            fail_fast=True, goal=r.get("goal") or mr.get("title") or "", budget_secs=budget, avoid_host=avoid_host,
         )
-        if "base_sha" in r and (bundle.get("sha") != sha or not bundle.get("revision_verified") or _prebake_job(r, plan) != r):
-            return None
+        if worker:
+            if bundle.get("sha") != sha:
+                return _prebake_void(True, "sha_mismatch")
+            if not bundle.get("revision_verified"):
+                return _prebake_void(True, "unverified")
+            if _prebake_job(r, plan) != r:
+                return _prebake_void(True, "inputs_changed")
         return {"bundle": bundle, "plan": plan, "pure_docs": pure_docs, "tests_only": bundle.get("tests_only") is True and not plan.get("scenarios")}
     except Exception:  # noqa: BLE001 - pre-bake is best-effort; verifier still runs if it errors
         return None
@@ -3590,9 +3721,39 @@ def _merge_after_ready(r, generation, peers):
     if len(actions) != 1 or actions[0].get("do") != "cmd" or actions[0].get("cmd") != cmd or actions[0].get("generation") != generation:
         return None
     result = act_one(row, row["name"], actions[0], {}, peers=peers)
-    if any(x.startswith("ran ") for x in result):
+    if row.get("_merged_now"):
         r["_merged_now"] = True
     return result
+
+
+def _merge_fs_member(r):
+    """Snapshot the matching Full send membership before a merge command or forge lookup runs."""
+    if not r.get("path"):
+        return None
+    with contextlib.suppress(Exception):
+        cur = fullsend.member(r["path"], wid=r.get("id"), branch=fullsend._branch(r))
+        gen = r.get("_fs_generation")
+        if cur and (not gen or (cur.get("generation") or str(cur.get("since") or "legacy")) == gen):
+            return cur
+    return None
+
+
+def _post_merge(r, fs_member=None):
+    """Confirm forge state after a merge command exits 0 before marking merged or ending Full send."""
+    iid = (r.get("mr") or {}).get("iid")
+    result = None
+    if iid and r.get("project") and r.get("forge"):
+        with contextlib.suppress(Exception):
+            result = task_forge_state("mr", r["project"], iid, r["forge"])
+    is_merged, merged_at = (True, result[1]) if isinstance(result, tuple) and result[0] == "merged" else (False, None)
+    if is_merged:
+        r["_merged_now"] = True
+        with contextlib.suppress(Exception):
+            _stop_merged_agents([r], force_attached=True)
+    if (is_merged or result == "closed") and fs_member and r.get("path"):
+        with contextlib.suppress(Exception):
+            stamp = fullsend.merge_time(merged_at) if is_merged else None
+            fullsend.remove_if_same(r["path"], fs_member, merged_ms=stamp, closed=result == "closed", merged=is_merged)
 
 
 def _act_cmd(r, name, a, key, ref, snapshot, peers):
@@ -3600,24 +3761,11 @@ def _act_cmd(r, name, a, key, ref, snapshot, peers):
     if why:
         greenlight.note(name, f"{ref} {a['action']} → not run: {why} (orchestrator)")
         return [f"left {name}: {why}"]
+    is_merge = _is_merge_cmd(a["cmd"])
+    fs_member = _merge_fs_member(r) if is_merge else None
     ok, out = run_cmd(cmd)
-    if ok and _is_merge_cmd(a["cmd"]):
-        r["_merged_now"] = True
-        with contextlib.suppress(Exception):
-            _stop_merged_agents([r], force_attached=True)
-        if r.get("path"):
-            with contextlib.suppress(Exception):
-                if cur := fullsend.member(r["path"], wid=r.get("id")):
-                    iid = (r.get("mr") or {}).get("iid")
-                    result = None
-                    if iid and r.get("project") and r.get("forge"):
-                        result = task_forge_state("mr", r["project"], iid, r["forge"])
-                    if result != "opened":  # a queued or locked merge still belongs to this handoff until the next scan
-                        if isinstance(result, tuple) and result[0] == "merged":
-                            stamp, is_merged = fullsend.merge_time(result[1]), True
-                        else:
-                            stamp, is_merged = None, False
-                        fullsend.remove_if_same(r["path"], cur, merged_ms=stamp, closed=result == "closed", merged=is_merged)
+    if ok and is_merge:
+        _post_merge(r, fs_member)
     # the checkout and project too: the outcome ledger credits this merge to the decision about it alone (decisions.py)
     log({"ws": name, "mr": _merge_ref(ref, cmd), "did": f"ran {' '.join(a['cmd'][:4])}", "ok": ok}
         | {k: v for k, v in (("path", r.get("path") or greenlight.decisions.worktree_path(r.get("id"))), ("id", r.get("id")), ("repo", r.get("project")),
@@ -4405,7 +4553,15 @@ def _record_wait(r, a):
     return True
 
 
+def _run_cmd_action(orig_r, r, name, a, key, ref, snapshot, peers):
+    out = _act_cmd(r, name, a, key, ref, snapshot, peers)
+    if r.get("_merged_now"):
+        orig_r["_merged_now"] = True
+    return out
+
+
 def act_one(r, name, a, cards, snapshot=None, peers=()):
+    orig_r = r
     key, ref = r["card"], ref_of(r)
     if a.get("generation"):
         r = {**r, "_fs_generation": a["generation"]}
@@ -4427,7 +4583,7 @@ def act_one(r, name, a, cards, snapshot=None, peers=()):
     if a["do"] == "goal":
         return _act_goal(r, name, a, ref, snapshot)
     if a["do"] == "cmd":
-        return _act_cmd(r, name, a, key, ref, snapshot, peers)
+        return _run_cmd_action(orig_r, r, name, a, key, ref, snapshot, peers)
     if a["do"] == "dispatch" or (a["do"] == "fork" and a.get("verdict")):
         return _act_dispatch_or_fork(r, name, a, key, ref, cards, snapshot, peers)
     if a["do"] in ("skip", "fork"):
