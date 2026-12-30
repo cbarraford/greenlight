@@ -115,6 +115,10 @@ struct Root: View {
             await store.syncAway()
         }
         .onChange(of: store.shown) { Task { await push.tidy() } }
+        // asked for while the app is open: iOS can suspend it before the `tidy` of going to the background gets that far
+        .onChange(of: store.hosts.map(\.boardPage.page)) {
+            if GreenlightApp.argument("vault") == nil { WidgetCenter.shared.reloadTimelines(ofKind: CenterGlance.widgetKind) }
+        }
         .onChange(of: "\(store.floor) \(chiefHost)") { Task { await push.tidy() } }
         .onChange(of: store.opened, initial: true) {
             guard let id = store.opened else { return }

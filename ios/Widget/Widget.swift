@@ -37,7 +37,7 @@ struct RunwayWidget: Widget {
 
 struct CenterWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "center", provider: CenterProvider()) { e in
+        StaticConfiguration(kind: CenterGlance.widgetKind, provider: CenterProvider()) { e in
             CenterFamilyFace(glance: e.glance)
                 .widgetURL(AppLink.center.url)
                 .containerBackground(Color.canvas, for: .widget)

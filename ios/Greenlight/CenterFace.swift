@@ -3,6 +3,7 @@ import WidgetKit
 
 /// What the Center widget knows across all paired hosts: workspaces ordered most urgent first, with state counts and staleness.
 struct CenterGlance: Codable, Hashable, Sendable {
+    static let widgetKind = "center"
     static let smallLimit = 8    // 3-2-3 honeycomb
     static let largeLimit = 14   // 4-3-4-3 honeycomb
     static let defaultFile = URL.cachesDirectory.appending(path: "center.json")
