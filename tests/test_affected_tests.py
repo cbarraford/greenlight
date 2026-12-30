@@ -533,6 +533,8 @@ def test_run_py_tests_affected_files_list_and_execution(sample_repo: Path, monke
         run_py_tests.main(["--files", "scripts/a.py", "--tests-dir", tests_dir])
     with pytest.raises(SystemExit, match="2"):
         run_py_tests.main(["--base", "main", "--tests-dir", tests_dir])
+    with pytest.raises(SystemExit, match="2"):
+        run_py_tests.main(["-x", "--tests-dir", tests_dir])
 
 
 def test_run_py_tests_affected_fallback_and_unqueued_lock(sample_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
