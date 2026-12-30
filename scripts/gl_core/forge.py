@@ -684,7 +684,7 @@ def _norm_mr_state(forge: Any, item: Any, *, strict: bool = False) -> dict[str, 
         return None
     raw_state = item.get("state")
     if forge == "github":
-        state = GH_STATE.get(raw_state) if raw_state in GH_STATE else (raw_state.lower() if isinstance(raw_state, str) else None)
+        state = GH_STATE.get(raw_state, raw_state.lower()) if isinstance(raw_state, str) else None
         target, sha = item.get("baseRefName"), item.get("headRefOid")
     else:
         state = raw_state if isinstance(raw_state, str) else None

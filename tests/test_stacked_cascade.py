@@ -829,24 +829,43 @@ def test_branch_mr_state_queries_open_first_and_validates_payloads():
     assert len(seen_gh) == 1 and "--state" in seen_gh[0] and "open" in seen_gh[0]
 
     # Empty open query falls back to state=all for merged/closed ancestor
-    with mock.patch.object(greenlight, "gh", side_effect=[[], [{"state": "MERGED", "baseRefName": "main", "headRefOid": "m1"}]]):
+    gh_calls: list[tuple] = []
+    gh_replies = iter([[], [{"state": "MERGED", "baseRefName": "main", "headRefOid": "m1"}]])
+    with mock.patch.object(greenlight, "gh", side_effect=lambda *a: gh_calls.append(a) or next(gh_replies)):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "merged", "target": "main", "sha": "m1"}
+    assert len(gh_calls) == 2 and "open" in gh_calls[0] and "all" in gh_calls[1]
     with mock.patch.object(greenlight, "gh", side_effect=[[], []]):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") == {"state": "none"}
     with mock.patch.object(greenlight, "gh", side_effect=RuntimeError("boom")):
         assert greenlight.branch_mr_state("github", "octo/app", "gp") is None
     # Malformed payloads fail closed (return None, never collide with "none" or raise TypeError)
-    for bad in ([{}], [{"state": "MERGED", "baseRefName": ["main"]}], [{"state": "MERGED", "baseRefName": ""}], "not-a-list"):
+    for bad in (
+        [{}],
+        [{"state": ["OPEN"]}],
+        [{"state": "MERGED", "baseRefName": ["main"]}],
+        [{"state": "MERGED", "baseRefName": ""}],
+        [{"state": "OPEN", "baseRefName": "main", "headRefOid": 123}],
+        "not-a-list",
+    ):
         with mock.patch.object(greenlight, "gh", return_value=bad):
             assert greenlight.branch_mr_state("github", "octo/app", "gp") is None, bad
 
-    # GitLab: open-first, merged fallback, empty, and error
-    with mock.patch.object(greenlight, "gl", return_value=[{"state": "opened", "target_branch": "main", "sha": "o1"}]):
+    # GitLab: open-first, merged fallback, empty, malformed, and error
+    gl_calls: list[str] = []
+    with mock.patch.object(greenlight, "gl", side_effect=lambda u: gl_calls.append(u) or [
+        {"state": "opened", "target_branch": "main", "sha": "o1"},
+    ]):
         assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "opened", "target": "main", "sha": "o1"}
-    with mock.patch.object(greenlight, "gl", side_effect=[[], [{"state": "merged", "target_branch": "develop", "sha": "g1"}]]):
+    assert len(gl_calls) == 1 and "state=opened" in gl_calls[0] and "per_page=1" in gl_calls[0]
+    gl_calls.clear()
+    gl_replies = iter([[], [{"state": "merged", "target_branch": "develop", "sha": "g1"}]])
+    with mock.patch.object(greenlight, "gl", side_effect=lambda u: gl_calls.append(u) or next(gl_replies)):
         assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "merged", "target": "develop", "sha": "g1"}
+    assert len(gl_calls) == 2 and "state=opened" in gl_calls[0] and "state=all" in gl_calls[1] and "order_by=created_at" in gl_calls[1]
     with mock.patch.object(greenlight, "gl", side_effect=[[], []]):
         assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") == {"state": "none"}
+    with mock.patch.object(greenlight, "gl", return_value=[{"state": "locked", "target_branch": "main", "sha": "x"}]):
+        assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") is None
     with mock.patch.object(greenlight, "gl", side_effect=RuntimeError("boom")):
         assert greenlight.branch_mr_state("gitlab", "grp/app", "gp") is None
 
@@ -869,4 +888,19 @@ def test_stacks_parse_key_and_verify_cycle_fail_closed():
     assert stacks.verify_cycle(k5, "other", "main", edges | {other: edge(iid=6, parent=5, parent_branch="child")}, [k5, other], ok_lookup) is None
     assert stacks.verify_cycle(k5, "other", "main", edges | {k6: edge(iid=6, parent=9, parent_branch="child")}, [k5, k6], ok_lookup) is None
     assert stacks.verify_cycle(k5, "main", "main", edges, [k5, k6], ok_lookup) is None
+    # Parity with cycle_of() beyond 32 combined nodes: 33-node cycle and 31-node chain into a 2-node cycle
+    big_loop = [stacks.key("github", "octo/app", i) for i in range(1, 34)]
+    big_edges = {big_loop[i]: edge(iid=i + 1, parent=(i + 1) % 33 + 1, parent_branch=f"b{(i + 1) % 33 + 1}") for i in range(33)}
+    assert stacks.verify_cycle(
+        big_loop[0], "b2", "main", big_edges, big_loop, lambda n: {"state": "opened", "target": f"b{n % 33 + 1}"},
+    ) == {"phase": "cycle", "members": big_loop}
+    tail_edges = {
+        **{stacks.key("github", "octo/app", i): edge(iid=i, parent=i + 1, parent_branch=f"b{i + 1}") for i in range(1, 33)},
+        stacks.key("github", "octo/app", 33): edge(iid=33, parent=32, parent_branch="b32"),
+    }
+    tail_members = [stacks.key("github", "octo/app", 32), stacks.key("github", "octo/app", 33)]
+    assert stacks.verify_cycle(
+        stacks.key("github", "octo/app", 1), "b2", "main", tail_edges, tail_members,
+        lambda n: {"state": "opened", "target": "b32" if n == 33 else f"b{n + 1}"},
+    ) == {"phase": "cycle", "members": tail_members}
 

@@ -172,11 +172,9 @@ def verify_cycle(k, target_branch, default, edges, members, lookup):
         return None
     forge, project, _ = parsed_k
     seen: list[str] = []
-    chain: list[tuple[str, int, str]] = []
+    chain: list[tuple[int, str]] = []
     cur = k
     while cur not in seen:
-        if len(seen) >= MAX_DEPTH:
-            return None
         parsed = parse_key(cur)
         edge = edges.get(cur)
         if not parsed or parsed[:2] != (forge, project) or not edge or not edge.get("parent_branch") or not edge.get("parent"):
@@ -184,11 +182,11 @@ def verify_cycle(k, target_branch, default, edges, members, lookup):
         if cur == k and target_branch != edge["parent_branch"]:
             return None
         seen.append(cur)
-        chain.append((cur, parsed[2], edge["parent_branch"]))
+        chain.append((parsed[2], edge["parent_branch"]))
         cur = key(forge, project, edge["parent"])
     if not _cycle_loop_matches(seen[seen.index(cur):], members):
         return None
-    for _, m_iid, parent_branch in chain[1:]:
+    for m_iid, parent_branch in chain[1:]:
         hit = lookup(m_iid) or {}
         if hit.get("state") != "opened" or hit.get("target") != parent_branch:
             return None
