@@ -68,15 +68,41 @@ struct TableBlock: Codable, Equatable, Sendable {
         return tones[row]
     }
 
-    func detail(at row: Int) -> String {
-        if row >= 0, row < details.count, !details[row].isEmpty { return details[row] }
-        guard row >= 0, row < rows.count else { return "" }
+    private static let detailColumnKeywords = ["blocker", "reason", "next", "detail", "why", "action", "notes"]
+
+    func detailSource(at row: Int) -> (text: String, columnIndex: Int?) {
+        if row >= 0, row < details.count, !details[row].isEmpty { return (details[row], nil) }
+        guard row >= 0, row < rows.count else { return ("", nil) }
         // Fallback: if there is a blocker/reason/next/detail column, surface it cleanly.
-        let detailCols = ["blocker", "reason", "next", "detail", "why", "action", "notes"]
-        for (idx, col) in columns.enumerated() where detailCols.contains(where: { col.lowercased().contains($0) }) {
-            if idx < rows[row].count, !rows[row][idx].isEmpty { return rows[row][idx] }
+        for (idx, col) in columns.enumerated() where Self.detailColumnKeywords.contains(where: { col.lowercased().contains($0) }) {
+            if idx < rows[row].count, !rows[row][idx].isEmpty { return (rows[row][idx], idx) }
         }
-        return ""
+        return ("", nil)
+    }
+
+    func detail(at row: Int) -> String { detailSource(at: row).text }
+
+    /// Key-value cell pairs for the row inspector, omitting only the specific column already surfaced in the header or detail text.
+    func inspectorPairs(at row: Int, fallbackHost: String? = nil) -> [(String, String)] {
+        guard row >= 0, row < rows.count else { return [] }
+        let ws = workspace(at: row)
+        let rowHost = host(at: row, fallback: fallbackHost)
+        let detailSrc = detailSource(at: row)
+        let detailTrimmed = unmark(detailSrc.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        return rows[row].enumerated().compactMap { idx, raw in
+            let val = unmark(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else { return nil }
+            let col = idx < columns.count ? unmark(columns[idx]) : "Column \(idx + 1)"
+            let low = col.lowercased()
+            if let ws, val == ws && (low.contains("workspace") || low == "ws" || low == "name") { return nil }
+            if let rowHost, val == rowHost && low == "host" { return nil }
+            if let srcIdx = detailSrc.columnIndex {
+                if idx == srcIdx { return nil }
+            } else if !detailTrimmed.isEmpty && val == detailTrimmed && Self.detailColumnKeywords.contains(where: { low.contains($0) }) {
+                return nil
+            }
+            return (col, val)
+        }
     }
 
     func workspace(at row: Int) -> String? {
@@ -275,11 +301,10 @@ struct ChartBarLayout: Equatable, Sendable {
 
 /// Derived row summary for a native bar chart row (shared by rendering, VoiceOver, and tests).
 struct ChartBarRowSummary: Equatable, Sendable {
-    let label: String
     let values: [Double?]
+    let formattedValues: [String]
     let knownCount: Int
     let hasMissing: Bool
-    let stackSum: Double
     let valueText: String
     let accessibilityLabel: String
 }
@@ -320,39 +345,37 @@ struct ChartBlock: Codable, Equatable, Sendable {
         let l = layout ?? barLayout()
         let lbl = idx >= 0 && idx < labels.count ? labels[idx] : ""
         let rowVals = series.map { idx >= 0 && idx < $0.values.count ? $0.values[idx] : nil }
+        let formattedValues = rowVals.map { $0.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown" }
         let known = rowVals.compactMap { $0 }
         let hasMissing = known.count < rowVals.count
-        let sum = known.reduce(0, +)
         let valueText: String
         let a11y: String
         if !l.multi {
-            let v = rowVals.first ?? nil
-            valueText = v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown"
+            valueText = formattedValues.first ?? "Unknown"
             a11y = "\(lbl): \(valueText)"
         } else if l.isStacked {
             if known.isEmpty {
                 valueText = "Unknown"
                 a11y = "\(lbl): Unknown"
             } else {
-                let sumStr = formatChartNumber(sum, unit: meta.unit)
+                let sumStr = formatChartNumber(known.reduce(0, +), unit: meta.unit)
                 valueText = hasMissing ? "\(sumStr) + ?" : sumStr
                 a11y = hasMissing ? "\(lbl): \(sumStr) plus Unknown" : "\(lbl): \(sumStr)"
             }
         } else {
             let parts = series.enumerated().map { si, s in
-                let v = si < rowVals.count ? rowVals[si] : nil
                 let name = s.name.isEmpty ? "Series \(si + 1)" : s.name
-                return "\(name) \(v.map { formatChartNumber($0, unit: meta.unit) } ?? "Unknown")"
+                let fmt = si < formattedValues.count ? formattedValues[si] : "Unknown"
+                return "\(name) \(fmt)"
             }
             valueText = parts.joined(separator: ", ")
             a11y = "\(lbl): \(valueText)"
         }
         return ChartBarRowSummary(
-            label: lbl,
             values: rowVals,
+            formattedValues: formattedValues,
             knownCount: known.count,
             hasMissing: hasMissing,
-            stackSum: sum,
             valueText: valueText,
             accessibilityLabel: a11y
         )
@@ -1009,11 +1032,11 @@ private func matchesStatus(_ re: NSRegularExpression, in text: String) -> Bool {
 }
 
 private func inferRowTone(cells: [String]) -> String {
-    let joined = cells.map { unmark($0).lowercased() }.joined(separator: " ")
-    if matchesStatus(badStatusRe, in: joined) { return "bad" }
-    if matchesStatus(needsStatusRe, in: joined) { return "needs" }
-    if matchesStatus(nowStatusRe, in: joined) { return "now" }
-    if matchesStatus(okStatusRe, in: joined) { return "ok" }
+    let norm = cells.map { unmark($0).lowercased() }
+    if norm.contains(where: { matchesStatus(badStatusRe, in: $0) }) { return "bad" }
+    if norm.contains(where: { matchesStatus(needsStatusRe, in: $0) }) { return "needs" }
+    if norm.contains(where: { matchesStatus(nowStatusRe, in: $0) }) { return "now" }
+    if norm.contains(where: { matchesStatus(okStatusRe, in: $0) }) { return "ok" }
     return ""
 }
 

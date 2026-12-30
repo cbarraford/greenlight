@@ -575,18 +575,7 @@ struct InlineTableView: View, Looked {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            let cells = block.rows[rowIdx]
-            let detailTrimmed = unmark(detail).trimmingCharacters(in: .whitespacesAndNewlines)
-            let cellPairs: [(String, String)] = cells.enumerated().compactMap { idx, raw in
-                let val = unmark(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !val.isEmpty else { return nil }
-                let col = idx < block.columns.count ? unmark(block.columns[idx]) : "Column \(idx + 1)"
-                let low = col.lowercased()
-                if let ws, val == ws && (low.contains("workspace") || low == "ws" || low == "name") { return nil }
-                if let rowHost, val == rowHost && low == "host" { return nil }
-                if !detailTrimmed.isEmpty && val == detailTrimmed { return nil }
-                return (col, val)
-            }
+            let cellPairs = block.inspectorPairs(at: rowIdx, fallbackHost: fallbackHost)
             if !cellPairs.isEmpty {
                 VStack(alignment: .leading, spacing: DS.Space.s2) {
                     ForEach(Array(cellPairs.enumerated()), id: \.offset) { _, pair in
@@ -827,7 +816,7 @@ struct InlineChartView: View, Looked {
                                             }
                                         }
                                         .frame(height: 6)
-                                        Text(v.map { formatChartNumber($0, unit: block.meta.unit) } ?? "Unknown")
+                                        Text(si < rowSummary.formattedValues.count ? rowSummary.formattedValues[si] : "Unknown")
                                             .font(ui(DS.TypeRole.caption).monospacedDigit())
                                             .foregroundColor(v == nil ? dim : fg)
                                             .frame(minWidth: 56, alignment: .trailing)

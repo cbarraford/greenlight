@@ -410,6 +410,44 @@ func runReplyBlocksUnitTests(check: (String, Bool) -> Void) {
             check("reply-blocks: zero-decision markdown table parsed", false)
         }
 
+        // Cross-column boundary: a 0/No/Not cell must not suppress a status keyword in the next column
+        let crossColMd = """
+        | Workspace | Failures | Status |
+        | --- | --- | --- |
+        | api | 0 | Blocked |
+        | web | 0 | Failed |
+        | worker | No | Waiting on you |
+        """
+        if case .table(_, let ccTbl) = parseReplyBlocks(crossColMd, streaming: false).first {
+            check("reply-blocks: zero or No in an adjacent column does not suppress Blocked/Failed/Waiting status in the next column",
+                  ccTbl.tone(at: 0) == "needs" && ccTbl.rowNeedsUser(0)
+                  && ccTbl.tone(at: 1) == "bad" && ccTbl.rowNeedsUser(1)
+                  && ccTbl.tone(at: 2) == "needs" && ccTbl.rowNeedsUser(2))
+        } else {
+            check("reply-blocks: cross-column status table parsed", false)
+        }
+
+        // Row inspector deduplication omits only the column supplying detail, preserving repeated values in other columns
+        let dupUnknownTbl = TableBlock(
+            columns: ["Workspace", "Host", "Blocker", "Owner", "ETA"],
+            rows: [["api", "mini", "Unknown", "Unknown", "Unknown"]]
+        )
+        let dupPairs = dupUnknownTbl.inspectorPairs(at: 0)
+        check("reply-blocks: inspectorPairs suppresses only the detail source column and keeps repeated Unknown values in other columns",
+              dupPairs.count == 2
+              && dupPairs[0].0 == "Owner" && dupPairs[0].1 == "Unknown"
+              && dupPairs[1].0 == "ETA" && dupPairs[1].1 == "Unknown")
+        let explicitDetailTbl = TableBlock(
+            columns: ["Workspace", "Blocker", "Owner", "ETA"],
+            rows: [["api", "Unknown", "Unknown", "Unknown"]],
+            details: ["Unknown"]
+        )
+        let expPairs = explicitDetailTbl.inspectorPairs(at: 0)
+        check("reply-blocks: inspectorPairs with explicit detail keeps unrelated columns that share the same value",
+              expPairs.count == 2
+              && expPairs[0].0 == "Owner" && expPairs[0].1 == "Unknown"
+              && expPairs[1].0 == "ETA" && expPairs[1].1 == "Unknown")
+
         // Native bar chart layout & row summary: negative stacked fallback, partial-stack +?, all-unknown, measured zero
         let negStackedChart = ChartBlock(
             kind: "bar",

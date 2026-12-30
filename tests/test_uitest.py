@@ -244,13 +244,22 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     assert r_shot["ok"], r_shot
     assert_png(s_chat)
     verify_run_looks(ui1, shot_dir)
-    # the chat canvas (issue 208 phase 7): no canvas for prose; a typed reply with a table draws it above the transcript and says
-    # so under the reply; the header collapses it, and the choice is kept
+    # inline visuals & chat canvas (#1308 + #208 phase 7): a typed reply with a table renders inline without auto-opening
+    # the canvas above the transcript; expanding it draws the same table in the canvas, and collapsing toggles and is kept
     st = ui1.state()
     assert st["canvasShown"] is False and st["lastChatCanvas"] is False, st
     assert ui1.action("sendChat", text="Show the MRs as a uitest-table")["ok"]
-    st = wait_state(ui1, lambda s: not s["coreBusy"] and s.get("lastChatCanvas") is True, desc="a reply that draws the canvas", timeout=20.0)
-    assert st["canvasShown"] is True and "| !12 | passed |" in st["lastChatText"], st
+    st = wait_state(
+        ui1,
+        lambda s: not s["coreBusy"] and "table" in s.get("lastChatBlockKinds", []),
+        desc="a reply with an inline table",
+        timeout=20.0,
+    )
+    assert st["canvasShown"] is False and st["lastChatCanvas"] is False, st
+    assert "| !12 | passed |" in st["lastChatText"], st
+    r_exp = ui1.action("expandLastVisual")
+    assert r_exp["ok"] and r_exp["canvasShown"] is True, r_exp
+    st = wait_state(ui1, lambda s: s.get("canvasShown") is True, desc="expanded inline table in canvas", timeout=10.0)
     drawn = None
     for _ in range(40):  # the canvas page loads, then draws the reply's table (its own web view, the stage's page): read its DOM
         r = ui1.eval("canvas", "JSON.stringify([...document.querySelectorAll('#s table.grid td')].map(t => t.textContent))")
@@ -270,7 +279,7 @@ def verify_chat_and_inbox(ui1: uitest.UITestSession, shot_dir: Path) -> None:
     s_canvas_c = shot_dir / "chat-canvas-collapsed.png"
     assert ui1.screenshot(s_canvas_c, window="dashboard")["ok"]
     assert ui1.action("toggleCanvas")["collapsed"] is was
-    print(f"ok  chat canvas: a reply with a table draws it, marked under the reply; collapsing toggles and is kept ({s_canvas.stat().st_size} bytes)")
+    print(f"ok  chat canvas: a reply with a table renders inline and expands into canvas; collapsing toggles and is kept ({s_canvas.stat().st_size} bytes)")
 
     assert ui1.action("sendChat", text="uitest-chat-question-one")["ok"]
     wait_state(ui1, lambda s: not s["coreBusy"] and any(q["text"] == "First run?" for q in s["chatQuestions"]), "first chat question", 20)

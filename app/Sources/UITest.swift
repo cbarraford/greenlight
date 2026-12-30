@@ -1025,6 +1025,12 @@ final class UITestServer {
             case "toggleCanvas":  // the chat canvas's header (#208): collapse or show it
                 app.greenlight.canvas.collapsed.toggle()
                 done(["ok": true, "collapsed": app.greenlight.canvas.collapsed])
+            case "expandLastVisual":  // inline visual header's Expand in Canvas button (#1308)
+                guard let block = app.greenlight.msgs.last?.resolvedBlocks.first(where: \.isVisual) else {
+                    return done(["ok": false, "error": "no visual block in last reply"])
+                }
+                app.greenlight.canvas.inspect(block, popout: req["popout"] as? Bool ?? false)
+                done(["ok": true, "canvasShown": app.greenlight.canvas.has])
             case "openPalette":
                 app.basement()
                 (app.termWindow.contentView as? WKWebView)?.callJS("window.term && term.palette", [true])
