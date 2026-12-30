@@ -456,3 +456,191 @@ def test_frozen_peer_exits_via_keepalive_for_run_and_poke_cleanup(net):
         py_bin.write_text(orig_py)
         py_bin.chmod(0o755)
 
+
+def test_clock_rollback_race_both_sides_over_ssh(net):
+    """Cover both sides of clock rollback in one loopback SSH race: future disk loses to healthy refresh, and delayed future fetch loses too."""
+    alpha, beta = net["alpha"], net["beta"]
+    workspace(beta, "far-fix", step="healthy")
+    (beta.state / "automations.json").write_text(json.dumps({"orch": {"schedule": "* * * * *", "enabled": True}}))
+    (beta.state / "auto").mkdir(parents=True, exist_ok=True)
+    beat = beta.state / "auto" / "last_tick"
+    beat.touch()
+    now_beat = time.time() - 10
+    os.utime(beat, (now_beat, now_beat))
+
+    # Pre-seed alpha's cache with a future-dated stale entry (Side 1: post-rollback healthy refresh must replace it).
+    (alpha.state / "peers-cache.json").write_text(json.dumps({
+        "peers": {"beta": {
+            "at": time.time() + 3600.0, "host": "beta-box", "peers": ["alpha"], "peer_hosts": ["alpha-box"],
+            "incomplete": False, "rows": [{"name": "far-fix", "step": "future-disk", "full_send": ""}], "tick_age": 10800,
+        }},
+        "told": [],
+    }))
+
+    alpha_site = alpha.root / "site" / "sitecustomize.py"
+    beta_site = beta.root / "site" / "sitecustomize.py"
+    py_bin = beta.home / ".local/bin/python3"
+    orig_alpha_site = alpha_site.read_text()
+    orig_beta_site = beta_site.read_text()
+    orig_py = py_bin.read_text()
+    beta_scripts = str(beta.home / ".claude/skills/greenlight/scripts")
+
+    shift_flag = alpha.root / "time_shift_plus_3600"
+    delay_flag = beta.root / "delay_once"
+    started_flag = beta.root / "delay_started"
+    release_flag = beta.root / "delay_release"
+    delayed_proc: subprocess.Popen[str] | None = None
+    try:
+        alpha_site.write_text(
+            orig_alpha_site
+            + "\nimport os as _os, time as _time\n"
+            + "_real_time = _time.time\n"
+            + f"_time.time = lambda: _real_time() + (3600.0 if _os.path.exists({str(shift_flag)!r}) else 0.0)\n"
+        )
+        beta_site.write_text(
+            orig_beta_site
+            + f"\nimport sys\nsys.path.insert(0, {beta_scripts!r})\nimport diag\ndiag._awake_secs = lambda: 1e9\n"
+        )
+        stale_payload = json.dumps({
+            "host": "beta-box", "peers": ["alpha"], "peer_hosts": ["alpha-box"],
+            "full_send_incomplete": False, "tick_age": 10800,
+            "rows": [{"name": "far-fix", "step": "future-inflight", "full_send": ""}],
+        })
+        py_bin.write_text(
+            "#!/bin/sh\n"
+            f'if [ -f {shlex.quote(str(delay_flag))} ]; then\n'
+            f'  rm -f {shlex.quote(str(delay_flag))}\n'
+            f'  touch {shlex.quote(str(started_flag))}\n'
+            f'  while [ ! -f {shlex.quote(str(release_flag))} ]; do sleep 0.05; done\n'
+            f'  printf %s\\\\n {shlex.quote(stale_payload)}\n'
+            "  exit 0\n"
+            "fi\n"
+            + orig_py.split("\n", 1)[1]
+        )
+        py_bin.chmod(0o755)
+
+        shift_flag.touch()
+        delay_flag.touch()
+        cmd = f"python3 {alpha.home}/.claude/skills/greenlight/scripts/peers.py boards --refresh --json"
+        delayed_proc = subprocess.Popen(
+            [str(alpha.root / "shell")], env={"SSH_ORIGINAL_COMMAND": cmd},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=alpha.home,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        ssh_loopback._wait("delayed future refresh to reach beta", started_flag.exists, 15)
+
+        # Restore local clock to real time and run a healthy post-rollback refresh (Side 1).
+        shift_flag.unlink()
+        healthy_got = boards(alpha, "--refresh")["beta"]
+        assert healthy_got["rows"][0]["step"] == "healthy" and healthy_got["tick_age"] < 60
+        disk_mid = json.loads((alpha.state / "peers-cache.json").read_text())["peers"]["beta"]
+        assert disk_mid["rows"][0]["step"] == "healthy" and disk_mid["tick_age"] < 60
+
+        # Release the pre-rollback delayed SSH reply (Side 2: must not overwrite healthy disk/CLI or ping).
+        release_flag.touch()
+        out, err = delayed_proc.communicate(timeout=30)
+        assert delayed_proc.returncode == 0, err
+        delayed_cli = json.loads(out)["beta"]
+        assert delayed_cli["rows"][0]["step"] == "healthy" and delayed_cli["tick_age"] < 60
+        disk_after = json.loads((alpha.state / "peers-cache.json").read_text())["peers"]["beta"]
+        assert disk_after["rows"][0]["step"] == "healthy" and disk_after["tick_age"] < 60
+    finally:
+        release_flag.touch()
+        if delayed_proc is not None:
+            if delayed_proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(delayed_proc.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.SubprocessError):
+                delayed_proc.communicate(timeout=5)
+        alpha_site.write_text(orig_alpha_site)
+        beta_site.write_text(orig_beta_site)
+        py_bin.write_text(orig_py)
+        py_bin.chmod(0o755)
+
+    outbox = alpha.state / "outbox.jsonl"
+    events = [json.loads(ln) for ln in outbox.read_text().splitlines() if ln.strip()] if outbox.exists() else []
+    assert [e for e in events if e.get("key") == "@timer:beta"] == []
+
+
+def test_cache_enospc_does_not_repeat_timer_alerts_over_ssh(net):
+    """ENOSPC only on .peers-cache.json.*.tmp while outbox stays writable emits zero unpersisted alerts and one after recovery."""
+    alpha, beta = net["alpha"], net["beta"]
+    workspace(beta, "far-fix")
+    (beta.state / "automations.json").write_text(json.dumps({"orch": {"schedule": "* * * * *", "enabled": True}}))
+    (beta.state / "auto").mkdir(parents=True, exist_ok=True)
+    beat = beta.state / "auto" / "last_tick"
+    beat.touch()
+
+    alpha_site = alpha.root / "site" / "sitecustomize.py"
+    beta_site = beta.root / "site" / "sitecustomize.py"
+    orig_alpha_site = alpha_site.read_text()
+    orig_beta_site = beta_site.read_text()
+    beta_scripts = str(beta.home / ".claude/skills/greenlight/scripts")
+    enospc_flag = alpha.root / "enospc_cache_tmp"
+    try:
+        beta_site.write_text(
+            orig_beta_site
+            + f"\nimport sys\nsys.path.insert(0, {beta_scripts!r})\nimport diag\ndiag._awake_secs = lambda: 1e9\n"
+        )
+        # Seed healthy cache first.
+        assert boards(alpha, "--refresh")["beta"]["tick_age"] < 60
+        old = time.time() - 10800
+        os.utime(beat, (old, old))
+
+        alpha_site.write_text(
+            orig_alpha_site
+            + "\nimport errno as _errno, os as _os\n"
+            + "_real_open = _os.open\n"
+            + "def _enospc_open(path, flags, *a, **kw):\n"
+            + "    name = _os.path.basename(_os.fspath(path))\n"
+            + f"    if _os.path.exists({str(enospc_flag)!r}) and name.startswith('.peers-cache.json.') and name.endswith('.tmp'):\n"
+            + "        raise OSError(_errno.ENOSPC, 'No space left on device')\n"
+            + "    return _real_open(path, flags, *a, **kw)\n"
+            + "_os.open = _enospc_open\n"
+        )
+        enospc_flag.touch()
+        for _ in range(2):
+            assert boards(alpha, "--refresh")["beta"]["tick_age"] >= 7200
+        outbox = alpha.state / "outbox.jsonl"
+        during_enospc = [json.loads(ln) for ln in outbox.read_text().splitlines() if ln.strip()] if outbox.exists() else []
+        assert [e for e in during_enospc if e.get("key") == "@timer:beta"] == []
+        assert json.loads((alpha.state / "peers-cache.json").read_text()).get("told", []) == []
+
+        enospc_flag.unlink()
+        for _ in range(2):
+            assert boards(alpha, "--refresh")["beta"]["tick_age"] >= 7200
+    finally:
+        enospc_flag.unlink(missing_ok=True)
+        alpha_site.write_text(orig_alpha_site)
+        beta_site.write_text(orig_beta_site)
+
+    outbox = alpha.state / "outbox.jsonl"
+    events = [json.loads(ln) for ln in outbox.read_text().splitlines() if ln.strip()] if outbox.exists() else []
+    timer_pings = [e for e in events if e.get("key") == "@timer:beta" and e.get("kind") == "automation-failed"]
+    assert len(timer_pings) == 1, timer_pings
+    assert json.loads((alpha.state / "peers-cache.json").read_text())["told"] == ["beta"]
+
+
+def test_invalid_utf8_stderr_isolated_to_failing_peer_over_ssh(git_repo):
+    """Non-UTF-8 0xff on one peer's stderr with rc=1 classifies that peer as err='error' and preserves healthy peers' JSON."""
+    if not ssh_loopback.sshd_bin():
+        if os.environ.get("CI"):
+            pytest.fail("no sshd on this runner: install openssh-server, or nothing checks greenlight over ssh")
+        pytest.skip("needs sshd (openssh-server)")
+    with ssh_loopback.Net("alpha", "beta", "gamma") as n:
+        alpha, beta, gamma = n["alpha"], n["beta"], n["gamma"]
+        alpha.config(peers=["beta", "gamma"])
+        (gamma.state / "repos.json").write_text(json.dumps([str(git_repo(str(gamma.home / "g")))]))
+        workspace(gamma, "good-fix")
+        py_bin = beta.home / ".local/bin/python3"
+        orig_py = py_bin.read_text()
+        try:
+            py_bin.write_text("#!/bin/sh\nprintf '\\377' >&2\nexit 1\n")
+            py_bin.chmod(0o755)
+            got = boards(alpha, "--refresh")
+            assert got["beta"]["err"] == "error"
+            assert [r["name"] for r in got["gamma"]["rows"]] == ["good-fix"]
+        finally:
+            py_bin.write_text(orig_py)
+            py_bin.chmod(0o755)
+

@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import socket
 import subprocess
@@ -148,7 +149,12 @@ def _merge_peer(prev, got, now):
     if not isinstance(prev, dict):
         return got, True
     prev_at, got_at = _at(prev), _at(got)
-    keep_prev = got_at < prev_at and (prev_at <= now or got_at > now)
+    if prev_at <= 0:
+        keep_prev = False
+    elif (prev_at > now) != (got_at > now):
+        keep_prev = got_at > now
+    else:
+        keep_prev = got_at < prev_at
     winner, fallback = (prev, got) if keep_prev else (got, prev)
     if not winner.get("host"):
         learned = _short(str(fallback.get("host") or ""))
@@ -223,11 +229,17 @@ def _rows(data):
     return out
 
 
+def _as_text(val):
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return val or ""
+
+
 def _is_old_dash_usage(p):
     """True when a peer's dash.py rejected `board --all --json` with CLI usage (an older greenlight)."""
     if p.returncode not in (1, 2):
         return False
-    combined = f"{p.stdout}\n{p.stderr}"
+    combined = f"{_as_text(p.stdout)}\n{_as_text(p.stderr)}"
     if "Traceback (" in combined or "can't open file" in combined:
         return False
     return "usage: dash.py" in combined or "dash.py snapshot" in combined
@@ -266,7 +278,7 @@ def fetch(peer):
     failed), or old (its greenlight has no `board --json` yet, or answered something else)."""
     at = time.time()
     try:
-        p = subprocess.run([*SSH, peer, remote("dash.py", ["board", "--all", "--json"])], capture_output=True, text=True,
+        p = subprocess.run([*SSH, peer, remote("dash.py", ["board", "--all", "--json"])], capture_output=True,
                            timeout=LIST_TIMEOUT, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return {"at": at, "err": "timeout"}
@@ -277,38 +289,126 @@ def fetch(peer):
     if p.returncode != 0:
         return {"at": at, "err": "old" if _is_old_dash_usage(p) else "error"}
     try:
-        # one line of JSON, the last printed: a peer's .bashrc may print its own before it
-        return _parse_board_entry(at, json.loads(p.stdout.rstrip().rpartition("\n")[2]))
+        # one line of JSON, the last printed: a peer's .bashrc may print its own (even non-UTF-8) before it
+        out = p.stdout if isinstance(p.stdout, bytes) else (p.stdout or "")
+        sep = b"\n" if isinstance(out, bytes) else "\n"
+        return _parse_board_entry(at, json.loads(out.rstrip().rpartition(sep)[2]))
     except (ValueError, TypeError):
         return {"at": at, "err": "old"}
 
 
 def _late(got):
-    return (got.get("tick_age") or 0) >= LATE_TICK
+    raw = got.get("tick_age") if isinstance(got, dict) else None
+    return isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= LATE_TICK
 
 
 def _told_by_another(peer, got, known):
     """Whether another host that ticks and lists this late one tells you, as its name comes before ours: one ping, not one per watcher."""
     names = {_short(peer), _short(got.get("host") or peer)}
-    return any(q != peer and _short(g.get("host") or q) < here() and g.get("tick_age") is not None and not _late(g)
-               and names & {_short(x) for x in [*(g.get("peers") or []), *(g.get("peer_hosts") or [])]}
-               for q, g in known.items())
+    for q, g in known.items():
+        if q == peer or not isinstance(g, dict) or _short(g.get("host") or q) >= here():
+            continue
+        age = g.get("tick_age")
+        if not (isinstance(age, (int, float)) and not isinstance(age, bool) and math.isfinite(age)) or age >= LATE_TICK:
+            continue
+        raw_listed, raw_hosts = g.get("peers"), g.get("peer_hosts")
+        listed = raw_listed if isinstance(raw_listed, list) else []
+        hosts = raw_hosts if isinstance(raw_hosts, list) else []
+        if names & {_short(x) for x in (*listed, *hosts)}:
+            return True
+    return False
 
 
-def _check_ticks(fresh, known, told):
-    """One ping for each peer just listed whose automations are on but haven't ticked for LATE_TICK, closed once it ticks again.
-    Mutates `told` in place so callers persist partial progress if a later ping fails. A failed listing says nothing about the timer."""
+def _reconcile_peer(p, marker, recs, sent_ids, told, fresh, known, decisions_mod):
+    """Reconcile one pending peer entry; returns 'drop', 'keep', or 'retire'."""
+    key = f"@timer:{p}"
+    if marker == "resolve":
+        if any(r.get("key") == key and decisions_mod.is_open(r) for r in recs):
+            return "retire"
+        told.discard(p)
+        return "drop"
+    matched = [r for r in recs if r.get("key") == key and r.get("timer_token") == marker]
+    if any(r.get("id") in sent_ids or r.get("answer") is not None for r in matched):
+        told.add(p)
+        return "drop"
+    has_open_undelivered = any(
+        r.get("key") == key and r.get("timer_token") and decisions_mod.is_open(r) and r.get("id") not in sent_ids
+        for r in recs
+    )
+    if has_open_undelivered:
+        got = fresh.get(p)
+        if not (isinstance(got, dict) and "tick_age" in got):
+            return "keep"
+        if not _late(got) or _told_by_another(p, got, known):
+            return "retire"
+        return "drop"
+    return "drop"
+
+
+def _reconcile_pending(pending, told, fresh, known):
+    """Reconcile interrupted timer pings/resolves against decisions + outbox; returns peers with open alerts to retire."""
+    if not pending:
+        return []
+    import decisions  # noqa: PLC0415
+    recs = [r for r in decisions.load() if isinstance(r, dict)]
+    sent_ids = {e.get("record") for e in _gl().outbox_events() if isinstance(e, dict) and e.get("record") and "text" in e}
+    retire = []
+    for p, marker in list(pending.items()):
+        action = _reconcile_peer(p, marker, recs, sent_ids, told, fresh, known, decisions)
+        if action == "drop":
+            pending.pop(p, None)
+        elif action == "retire":
+            retire.append(p)
+    return retire
+
+
+def _plan_ticks(fresh, known, told, skip=()):
+    """Return `(to_resolve, to_ping)` for peer timer state changes without mutating `told`."""
+    to_resolve, to_ping = [], []
     for p, got in fresh.items():
-        if "tick_age" not in got or (p in told) == _late(got):
+        if p in skip or "tick_age" not in got or (p in told) == _late(got):
             continue
         if p in told:
-            _gl().resolve(f"@timer:{p}", f"{p} ticks again, or has no automation on")
-            told.remove(p)
+            to_resolve.append(p)
         elif not _told_by_another(p, got, known):
-            _gl().ping(f"{got.get('host') or p} hasn't run its automations for {got['tick_age'] / 3600:.3g} h, though one is on: nothing "
-                       "moves there until its timer runs again. On it, `diag.py doctor` says what's wrong and `auto.py install` "
-                       "starts the timer.\nOptions: look into it | ignore", key=f"@timer:{p}", kind="automation-failed", dedupe=False)
-            told.add(p)
+            to_ping.append((p, got))
+    return to_resolve, to_ping
+
+
+def _apply_ticks(to_resolve, to_ping, markers, told, remaining):
+    """Deliver planned timer resolves/pings, updating `told` and `remaining` after each completed side effect."""
+    for p in to_resolve:
+        _gl().resolve(f"@timer:{p}", f"{p} ticks again, or has no automation on")
+        told.discard(p)
+        remaining.pop(p, None)
+    for p, got in to_ping:
+        _gl().ping(f"{got.get('host') or p} hasn't run its automations for {got['tick_age'] / 3600:.3g} h, though one is on: nothing "
+                   "moves there until its timer runs again. On it, `diag.py doctor` says what's wrong and `auto.py install` "
+                   "starts the timer.\nOptions: look into it | ignore", key=f"@timer:{p}", kind="automation-failed",
+                   dedupe=False, meta={"timer_token": markers[p]})
+        told.add(p)
+        remaining.pop(p, None)
+
+
+def _load_tick_state(disk):
+    was = disk.get("told")
+    told = {p for p in was if isinstance(p, str)} if isinstance(was, list) else set()
+    raw = disk.get("pending")
+    pending = {p: t for p, t in raw.items() if isinstance(p, str) and isinstance(t, str) and t} if isinstance(raw, dict) else {}
+    return told, pending
+
+
+def _save_cache(saved_peers, told, pending):
+    payload = {"peers": saved_peers, "told": sorted(told)}
+    if pending:
+        payload["pending"] = dict(sorted(pending.items()))
+    try:
+        _write_cache(payload)
+        return True
+    except OSError as e:
+        import diag  # noqa: PLC0415
+        diag.event("peers", op="cache", **diag.failure(e))
+        return False
 
 
 def _gl():
@@ -316,8 +416,29 @@ def _gl():
     return greenlight
 
 
+def _run_tick_phase(saved_peers, told_set, pending, to_resolve, to_ping, *, resolve_only=()):
+    """Persist pending markers, deliver resolves/pings, and commit updated tick state. Returns True if final save succeeded."""
+    new_pending = {p: "resolve" for p in to_resolve} | {p: secrets.token_hex(8) for p, _ in to_ping}
+    all_resolve = [*to_resolve, *resolve_only]
+    staged = pending | new_pending
+    if not _save_cache(saved_peers, told_set, staged):
+        return False
+    if not (all_resolve or to_ping):
+        return True
+    remaining = dict(staged)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):  # what a ping prints isn't this listing
+            _apply_ticks(all_resolve, to_ping, new_pending, told_set, remaining)
+    except Exception as e:  # noqa: BLE001 - a ping that can't be sent never stops the listing
+        import diag  # noqa: PLC0415
+        diag.event("peers", op="ticks", **diag.failure(e))
+    pending.clear()
+    pending.update(remaining)
+    return _save_cache(saved_peers, told_set, pending)
+
+
 def _commit_boards(ps, got):
-    """Lock peers-cache.json, merge fresh fetches without regressing newer entries, check peer timers, and save."""
+    """Lock peers-cache.json, merge fresh fetches without regressing newer entries, persist before pinging, and check timers."""
     with _cache_lock() as locked:
         now = time.time()
         disk = read_cache()
@@ -331,18 +452,28 @@ def _commit_boards(ps, got):
                 fresh[p] = best
         if not locked:
             return merged
-        was = disk.get("told")
-        told_set = {p for p in was if isinstance(p, str)} if isinstance(was, list) else set()
-        if fresh:
-            known = {p: g for p, g in merged.items() if p in ps and isinstance(g, dict)}
-            try:
-                with contextlib.redirect_stdout(sys.stderr):  # what a ping prints isn't this listing
-                    _check_ticks(fresh, known, told_set)
-            except Exception as e:  # noqa: BLE001 - a ping that can't be sent never stops the listing
-                import diag  # noqa: PLC0415
-                diag.event("peers", op="ticks", **diag.failure(e))
-        with contextlib.suppress(OSError):  # unwritable: the listing still answers this call
-            _write_cache({"peers": {p: merged[p] for p in merged if p in ps}, "told": sorted(told_set)})
+        told_set, pending = _load_tick_state(disk)
+        known = {p: g for p, g in merged.items() if p in ps and isinstance(g, dict)}
+        to_resolve, to_ping, retire = [], [], []
+        try:
+            retire = _reconcile_pending(pending, told_set, fresh, known)
+            if fresh:
+                to_resolve, to_ping = _plan_ticks(fresh, known, told_set, skip=pending)
+        except Exception as e:  # noqa: BLE001 - a timer check error never stops the listing
+            import diag  # noqa: PLC0415
+            diag.event("peers", op="ticks", **diag.failure(e))
+        saved_peers = {p: merged[p] for p in merged if p in ps}
+        if _run_tick_phase(saved_peers, told_set, pending, to_resolve, to_ping, resolve_only=retire):
+            follow_fresh = {p: fresh[p] for p in retire if p in fresh and p not in pending and p not in told_set and _late(fresh[p])}
+            if follow_fresh:
+                try:
+                    _, follow_ping = _plan_ticks(follow_fresh, known, told_set)
+                except Exception as e:  # noqa: BLE001 - a timer check error never stops the listing
+                    import diag  # noqa: PLC0415
+                    diag.event("peers", op="ticks", **diag.failure(e))
+                    follow_ping = []
+                if follow_ping:
+                    _run_tick_phase(saved_peers, told_set, pending, [], follow_ping)
         return merged
 
 
