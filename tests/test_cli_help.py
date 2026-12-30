@@ -1,6 +1,7 @@
 """Regression tests ensuring user-facing CLI scripts handle --help/-h without side effects."""
 import json
 import os
+import runpy
 import stat
 import subprocess
 import sys
@@ -221,3 +222,27 @@ def test_in_process_help_helpers_and_dispatch(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(sys, "argv", ["host_metrics.py", "--help"])
     assert host_metrics.main() == 0
     assert "host_metrics.py" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("script", "marker"),
+    [
+        ("chat.py", "chat.py"),
+        ("conflict_radar.py", "conflict_radar.py"),
+        ("decisions.py", "decisions.py"),
+        ("external.py", "external.py"),
+        ("host_metrics.py", "host_metrics.py"),
+        ("importers.py", "importers.py"),
+        ("lifestage.py", "lifestage.py"),
+        ("usage.py", "usage.py"),
+    ],
+)
+def test_main_guard_help_in_process(
+    script: str, marker: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cover each script's __main__ --help fast-exit guard in-process."""
+    monkeypatch.setattr(sys, "argv", [script, "--help"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(SCRIPTS / script), run_name="__main__")
+    assert exc.value.code == 0
+    assert marker in capsys.readouterr().out
