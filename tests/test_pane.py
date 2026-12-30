@@ -559,6 +559,82 @@ def test_a_typed_semicolon_reaches_the_pane():
             subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
 
 
+def test_empty_text_enter_send_skips_paste_buffer_and_presses_enter(monkeypatch):
+    """Empty-text send with enter=True skips load-buffer/paste-buffer (which fails with no buffer) and sends Enter."""
+    tmux_calls: list[tuple[str, ...]] = []
+
+    def fake_tmux(*args: str) -> str:
+        tmux_calls.append(args)
+        if args[:1] == ("display-message",):
+            return "%1\n"
+        return ""
+
+    run_mock = mock.Mock()
+    sleep_mock = mock.Mock()
+    monkeypatch.setattr(ade_basement, "tmux", fake_tmux)
+    monkeypatch.setattr(ade_basement.subprocess, "run", run_mock)
+    monkeypatch.setattr(ade_basement.time, "sleep", sleep_mock)
+
+    ade_basement.send("%1", "", True)
+    assert run_mock.call_count == 0
+    assert sleep_mock.call_count == 0
+    assert not any(c[0] == "paste-buffer" for c in tmux_calls)
+    assert ("send-keys", "-t", "%1", "Enter") in tmux_calls
+
+    tmux_calls.clear()
+    ade_basement.send("%1", "", False)
+    assert run_mock.call_count == 0
+    assert tmux_calls == []
+
+
+@pytest.mark.parametrize(
+    ("exc", "override", "expected"),
+    [
+        (FileNotFoundError("tmux"), None, "tmux isn't installed"),
+        (FileNotFoundError("tmux"), "/custom/tmux", "bins.tmux in config.json"),
+        (PermissionError(13, "Permission denied"), "/custom/tmux", "can't run (PermissionError): Permission denied"),
+    ],
+    ids=["missing-default", "missing-override", "oserror"],
+)
+def test_send_enter_reports_missing_or_unrunnable_tmux_binary(monkeypatch, exc, override, expected):
+    """Non-empty enter sends translate load-buffer FileNotFoundError/OSError into actionable RuntimeErrors."""
+    monkeypatch.setattr(ade_basement, "_leave_copy_mode", lambda _h: None)
+    monkeypatch.setattr(ade_basement, "tmux_bin", lambda: override or "tmux")
+    monkeypatch.setattr(ade_basement.bins, "configured", lambda _name: override)
+    monkeypatch.setattr(ade_basement.subprocess, "run", mock.Mock(side_effect=exc))
+    with pytest.raises(RuntimeError) as ei:
+        ade_basement.send("%1", "hello", True)
+    assert expected in str(ei.value)
+
+
+def test_empty_text_enter_send_submits_draft_in_real_tmux():
+    """Real isolated tmux socket: sending empty text with enter=True submits an existing draft without buffer errors."""
+    if not shutil.which("tmux"):
+        return
+    sock = f"gl-empty-{os.getpid()}"
+    with mock.patch.object(ade_basement, "TMUX_SOCKET", sock):
+        try:
+            subprocess.run(
+                ["tmux", "-L", sock, "-f", "/dev/null", "new-session", "-d", "-s", "mc-empty", "-x", "80", "-y", "10", "/bin/cat"],
+                check=True,
+            )
+            pane.send_pane("mc-empty", "pending-draft", enter=False)
+            pane.send_pane("mc-empty", "", enter=True)
+            deadline = time.monotonic() + 10
+            while (seen := pane.capture_pane("mc-empty")["text"].split("\n")).count("pending-draft") < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert seen.count("pending-draft") >= 2, seen
+
+            handle = pane.send_pane("mc-empty", "via-ade", enter=False)["pane_id"]
+            ade_basement.call("terminal", "send", "--terminal", handle, "--enter")
+            deadline = time.monotonic() + 10
+            while (seen2 := pane.capture_pane("mc-empty")["text"].split("\n")).count("via-ade") < 2 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert seen2.count("via-ade") >= 2, seen2
+        finally:
+            subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True)
+
+
 def test_vanished_pane_mid_read():
     """A pane that closes between panes() and capture-pane is skipped in list_panes() and reported missing in wait_pane()."""
     with tempfile.TemporaryDirectory(prefix="gl-pane-gone-") as td:
@@ -603,6 +679,181 @@ def test_vanished_pane_mid_read():
                     raise AssertionError("expected non-missing tmux error to propagate")
                 except RuntimeError as exc:
                     assert "unknown flag" in str(exc)
+
+
+def test_spawn_session_empty_cmd_uses_direct_bin_sh(tmp_path, monkeypatch):
+    """Empty command sessions exec /bin/sh directly (never $SHELL -c) before handing off to $SHELL -l."""
+    work = tmp_path / "it's a folder"
+    work.mkdir()
+    calls: list[tuple[str, ...]] = []
+
+    def fake_tmux(*args: str) -> str:
+        calls.append(args)
+        return "%9\n" if args[:1] == ("display-message",) else ""
+
+    monkeypatch.setattr(ade_basement, "tmux", fake_tmux)
+    monkeypatch.setattr(pane, "_attach_recorder_args", lambda _s, _c: [])
+    monkeypatch.setenv("SHELL", "/bin/tcsh")
+    pane._spawn_session(str(work), [])
+    assert calls[0][-3:-1] == ("/bin/sh", "-c"), calls[0]
+    assert 'exec "${SHELL:-/bin/sh}" -l' in calls[0][-1]
+
+
+@pytest.mark.parametrize(
+    ("shell_name", "expect_posix"),
+    [
+        ("tcsh", False),
+        ("csh", False),
+        ("fish", False),
+        ("nu", False),
+        ("xonsh", False),
+        ("pwsh", False),
+        ("elvish", False),
+        ("", False),
+        ("zsh", True),
+        ("bash", True),
+        ("dash", True),
+        ("ksh", True),
+        ("sh", True),
+    ],
+)
+@pytest.mark.parametrize("with_rc", [True, False], ids=["rc_file", "plain"])
+def test_spawn_session_argv_and_runtime_shell_dispatch(tmp_path, monkeypatch, shell_name, expect_posix, with_rc):
+    """tmux execs /bin/sh directly and dispatches on runtime $SHELL (independent of client $SHELL)."""
+    work = tmp_path / "it's a folder"
+    work.mkdir()
+    calls: list[tuple[str, ...]] = []
+
+    def fake_tmux(*args: str) -> str:
+        calls.append(args)
+        return "%9\n" if args[:1] == ("display-message",) else ""
+
+    monkeypatch.setattr(ade_basement, "tmux", fake_tmux)
+    monkeypatch.setattr(pane, "_attach_recorder_args", lambda _s, _c: [])
+    # Client $SHELL intentionally disagrees with the pane's runtime $SHELL below.
+    monkeypatch.setenv("SHELL", "/bin/tcsh" if expect_posix else "/bin/bash")
+
+    rc_out = tmp_path / "out.rc"
+    plain_marker = tmp_path / "plain.ran"
+    cmd = ["/bin/sh", "-c", "exit 7"] if with_rc else ["/bin/sh", "-c", f"echo ok > {shlex.quote(str(plain_marker))}"]
+    pane._spawn_session(str(work), cmd, rc_file=rc_out if with_rc else None)
+    new_sess = calls[0]
+    assert new_sess[-3:-1] == ("/bin/sh", "-c"), new_sess
+    script = new_sess[-1]
+
+    env = {k: v for k, v in os.environ.items() if k != "SHELL"}
+    env["HOME"] = str(tmp_path)
+    log = tmp_path / "probe.log"
+    if shell_name:
+        probe = tmp_path / shell_name
+        probe.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+            'if [ "$1" = "-lic" ]; then exit 9; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        probe.chmod(0o755)
+        env["SHELL"] = str(probe)
+    proc = subprocess.run(
+        ["/bin/sh", "-c", script],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    if with_rc:
+        got_rc = int(rc_out.read_text(encoding="utf-8").strip())
+        if expect_posix:
+            assert got_rc == 9, f"expected POSIX shell {shell_name} to receive -lic, got rc={got_rc}"
+            assert "-lic " in log.read_text(encoding="utf-8")
+        else:
+            assert got_rc == 7, f"expected non-POSIX shell {shell_name!r} to run via /bin/sh -lc, got rc={got_rc}"
+            if shell_name:
+                assert "-lic" not in log.read_text(encoding="utf-8")
+    elif expect_posix:
+        assert "-lic " in log.read_text(encoding="utf-8")
+        assert not plain_marker.exists()
+    else:
+        assert plain_marker.exists()
+        if shell_name:
+            assert "-lic" not in log.read_text(encoding="utf-8")
+
+
+def test_pane_runs_commands_when_login_shell_is_non_posix(tmp_path, monkeypatch):
+    """pane new/split/run work when tmux $SHELL rejects -c/-lic, including client/server $SHELL mismatch."""
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+    fake_shell = tmp_path / "tcsh"
+    fake_shell.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" != "-l" ]; then echo "Unknown option: $1" >&2; exit 1; fi\n'
+        'echo "login shell in $PWD"\n'
+        'exec sleep 60\n',
+        encoding="utf-8",
+    )
+    fake_shell.chmod(0o755)
+    work = tmp_path / "it's a folder"
+    work.mkdir()
+    sock = f"gl-pane-nonposix-{os.getpid()}-{pane.secrets.token_hex(4)}"
+    monkeypatch.setattr(ade_basement, "TMUX_SOCKET", sock)
+    monkeypatch.setattr(pane, "_attach_recorder_args", lambda _s, _c: [])
+    monkeypatch.setenv("SHELL", str(fake_shell))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TMUX", raising=False)
+
+    def wait_for_screen(handle: str, needle: str, timeout: float = 15.0) -> str:
+        end, text = time.monotonic() + timeout, ""
+        while needle not in text and time.monotonic() < end:
+            text = _tmux_out(sock, "capture-pane", "-p", "-J", "-t", handle)
+            time.sleep(0.05)
+        return text
+
+    try:
+        res_wait = pane._spawn_session(str(work), ["/bin/sh", "-c", "pwd; echo ok-wait; exit 3"], wait=True, timeout=15)
+        assert res_wait["exit_code"] == 3 and not res_wait["timed_out"] and not res_wait["exited"], res_wait
+        assert "ok-wait" in res_wait["output"] and "it's a folder" in res_wait["output"], res_wait
+        assert "login shell in" in wait_for_screen(res_wait["pane_id"], "login shell in")
+
+        # Client SHELL disagrees with the running tmux server's non-POSIX SHELL (e.g. bash caller -> tcsh server).
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        res_mismatch = pane._spawn_session(str(work), ["/bin/sh", "-c", "echo ok-mismatch; exit 5"], wait=True, timeout=15)
+        assert res_mismatch["exit_code"] == 5 and not res_mismatch["timed_out"] and not res_mismatch["exited"], res_mismatch
+        assert "ok-mismatch" in res_mismatch["output"] and "Unknown option" not in res_mismatch["output"], res_mismatch
+        assert "login shell in" in wait_for_screen(res_mismatch["pane_id"], "login shell in")
+
+        # Command payload ~10 KiB exceeds half of tmux's 16 KiB MAX_IMSGSIZE cap; must not be duplicated in wrapper.
+        res_large = pane._spawn_session(
+            str(work),
+            ["/bin/sh", "-c", f"echo ok-large; : {'x' * 10000}; exit 0"],
+            wait=True,
+            timeout=15,
+        )
+        assert res_large["exit_code"] == 0 and not res_large["timed_out"] and not res_large["exited"], res_large
+        assert "ok-large" in res_large["output"], res_large
+
+        marker = work / "ran-plain"
+        res_plain = pane._spawn_session(str(work), ["touch", str(marker)])
+        deadline = time.monotonic() + 15
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert marker.exists()
+        assert "login shell in" in wait_for_screen(res_plain["pane_id"], "login shell in")
+
+        res_empty = pane._spawn_session(str(work), [])
+        out_empty = wait_for_screen(res_empty["pane_id"], "login shell in")
+        assert "login shell in" in out_empty and "it's a folder" in out_empty, out_empty
+
+        if Path("/bin/tcsh").exists():
+            _tmux_out(sock, "kill-server")
+            monkeypatch.setenv("SHELL", "/bin/tcsh")
+            res_real = pane._spawn_session(str(work), ["/bin/sh", "-c", "echo real-tcsh-ok; exit 0"], wait=True, timeout=15)
+            assert res_real["exit_code"] == 0 and not res_real["timed_out"] and not res_real["exited"], res_real
+            assert "real-tcsh-ok" in res_real["output"] and "Unknown option" not in res_real["output"], res_real
+    finally:
+        _tmux_out(sock, "kill-server")
 
 
 def test_gemini_node_panes_list_and_wait():
